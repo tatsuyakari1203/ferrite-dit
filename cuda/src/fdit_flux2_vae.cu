@@ -177,6 +177,19 @@ __global__ void vae_gn32_stats_coalesced_kernel(
             sh_s[warp][g0 + 1] = ds[1];
             sh_q[warp][g0 + 1] = dq[1];
         }
+    } else if (C == 512) {
+        /* C == 512: tpr == 64, 4 pixels per 256-thread CTA. lane = threadIdx.x & 63; group g = lane >> 1
+         * (adjacent lanes 2g/2g+1 hold the 2 uint4 halves of group g). Fold even/odd pair via shfl_down(1)
+         * within each warp (warp covers lanes 0..31 or 32..63 of one pixel -> never mixes groups!), then
+         * ONLY even lanes write sh_s[row_in_cta][g] with row_in_cta = threadIdx.x >> 6 (0..3). */
+        const int32_t g = lane >> 1;
+        ds[0] += __shfl_down_sync(0xffffffffu, ds[0], 1);
+        dq[0] += __shfl_down_sync(0xffffffffu, dq[0], 1);
+        const int32_t row_in_cta = threadIdx.x >> 6; /* 0..3 */
+        if ((wl & 1) == 0) {
+            sh_s[row_in_cta][g] = ds[0];
+            sh_q[row_in_cta][g] = dq[0];
+        }
     } else {
         /* C == 256: tpr == 32, wl == lane == g0 (0..31), 1 pixel per warp -> no intra-warp shuffle! */
         sh_s[warp][g0] = ds[0];
@@ -185,9 +198,10 @@ __global__ void vae_gn32_stats_coalesced_kernel(
     __syncthreads();
     if (threadIdx.x < 32) {
         const int32_t g = threadIdx.x;
+        const int32_t nrows = (C == 512) ? (blockDim.x >> 6) : (blockDim.x >> 5); /* fixed-order sum over CTA rows */
         double ts = 0.0, tq = 0.0;
         #pragma unroll
-        for (int w = 0; w < 8; ++w) {
+        for (int w = 0; w < nrows; ++w) {
             ts += sh_s[w][g];
             tq += sh_q[w][g];
         }
@@ -964,10 +978,9 @@ struct FditFlux2Vae {
         int64_t per_grp = static_cast<int64_t>(npix) * (gn.C >> 5);
         int64_t gx = (per_grp + 255LL) / 256LL;
         if (gx > 128LL) gx = 128LL;
-        /* Coalesced path covers C in {128,256} only: tpr<=32 so one uint4 == one (or two adjacent)
-         * group(s) with a unique owner thread in the final warp0 store. C==512 (tpr=64) would make
-         * two threads share g0=lane>>1 and half the groups go unwritten -> fall back to strided kernel. */
-        if ((gn.C == 128 || gn.C == 256) && (gn.C % 8 == 0) && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
+        /* Coalesced path covers C in {128,256,512}: tpr<=64 so each uint4 belongs to exactly one group
+         * (C==512: adjacent lane pair folds via shfl_down(1), even lanes own the group slot). */
+        if ((gn.C == 128 || gn.C == 256 || gn.C == 512) && (gn.C % 8 == 0) && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
             vae_gn32_stats_coalesced_kernel<<<dim3(static_cast<uint32_t>(gx), 1u), 256, 0, stream>>>(x, d_gn_psum, d_gn_psq, npix, gn.C);
         } else {
             dim3 grid(static_cast<uint32_t>(gx), static_cast<uint32_t>(kNumGroups));
