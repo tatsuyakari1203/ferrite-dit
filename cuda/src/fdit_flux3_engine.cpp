@@ -515,6 +515,9 @@ struct FditFlux3Engine {
     std::vector<void*> weight_allocs;
     cudaStream_t upload_stream = nullptr; /* async H2D weight upload stream; drained in ~FditFlux3Engine */
     std::thread lt_warmup_thread; /* Phase K-12d: overlapped cuBLASLt BF16 warmup; joined FIRST in dtor. */
+    std::unique_ptr<MappedFile> pending_unmap; /* K-19c: deferred MappedFile unmap (~100 ms TLB shootdown). */
+    std::thread unmap_thread;     /* K-19c: async munmap started on Step 2 (avoids Step 0/1 mmap_lock stall). */
+    uint64_t forward_calls = 0;
     size_t weights_bytes = 0;
     int32_t i8_count = 0;
     int32_t w4a8_count = 0;
@@ -1216,6 +1219,8 @@ struct FditFlux3Engine {
     ~FditFlux3Engine() {
         /* Phase K-12d: join the cuBLASLt warmup thread FIRST so it can never outlive lt/lt_ws on any path. */
         if (lt_warmup_thread.joinable()) lt_warmup_thread.join();
+        if (unmap_thread.joinable()) unmap_thread.join(); /* K-19c: async munmap finishes before destroy returns. */
+        pending_unmap.reset(); /* Sync unmap if engine destroyed before Step 2. */
         /* P1 teardown order: drain & destroy the async upload stream BEFORE freeing weight_allocs,
          * so any in-flight H2D copy completes while mf.data is still mapped (delete eng runs inside
          * the try-block before MappedFile unmaps). */
@@ -1259,7 +1264,9 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
     *out_engine = nullptr;
 
     FditFlux3Engine* eng = nullptr;
-    MappedFile mf; /* K-10b fix2: declared OUTSIDE try so mf outlives `delete eng` in catch(...) */
+    auto mf_ptr = std::unique_ptr<MappedFile>(new (std::nothrow) MappedFile()); /* K-10b fix2: outside try so mf outlives `delete eng` in catch(...); happy path hands ownership to unmap_thread. */
+    if (!mf_ptr) return -4;
+    MappedFile& mf = *mf_ptr;
     try {
         auto t0 = std::chrono::steady_clock::now();
         if (!mf.open_ro(safetensors_path)) return -2;
@@ -1898,6 +1905,12 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             if (se != cudaSuccess) { delete eng; return -11; }
         }
 
+        /* K-19c: defer MappedFile munmap (~84-100 ms Linux TLB shootdown) to Step 2 of fdit_flux3_forward
+         * so it neither blocks fdit_flux3_create return nor stalls Step 0/1 mmap_lock (cudaMalloc/VAE/SOL). */
+        if (!env_flag_enabled("FDIT_NO_ASYNC_UNMAP") && mf_ptr && mf_ptr->data) {
+            eng->pending_unmap = std::move(mf_ptr);
+        }
+
         /* Phase K-12d: happy path — join warmup thread now so it never outlives this engine. */
         if (eng->lt_warmup_thread.joinable()) eng->lt_warmup_thread.join();
 
@@ -2016,6 +2029,19 @@ FDIT_API int32_t fdit_flux3_forward(
 
     try {
         if (!eng->ensure_scratch(n_img, txt_len)) return -3;
+
+        /* K-19c: launch deferred async munmap on Step 2 (zero mmap/cudaMalloc contention behind Step 2..N!). */
+        if (eng->pending_unmap && eng->forward_calls >= 2) {
+            MappedFile* raw_mf = eng->pending_unmap.release();
+            try {
+                eng->unmap_thread = std::thread([raw_mf]() noexcept {
+                    delete raw_mf; /* pure OS munmap + close(fd), zero CUDA calls */
+                });
+            } catch (...) {
+                delete raw_mf; /* sync fallback if thread spawn fails */
+            }
+        }
+        ++eng->forward_calls;
 
         /* #322 P2-4: drain stream (and streamer H2D DMA!) on any early error before caller calls destroy()! */
         struct SyncOnEarlyExit {
