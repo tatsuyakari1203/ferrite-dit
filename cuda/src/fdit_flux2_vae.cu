@@ -1954,6 +1954,7 @@ __device__ __forceinline__ void ig_mma_m16n8k16_bf16(
 /* swz4(row, col_u4) = col_u4 ^ (row & 3): bank-conflict-free for cp.async & ldmatrix.x4. */
 __device__ __forceinline__ int ig_swz4(int row, int col_u4) { return col_u4 ^ (row & 3); }
 
+template <bool EmitGn = false>
 __global__ __launch_bounds__(256, 2) void vae_conv3x3_igemm_bf16_kernel(
     const __nv_bfloat16* __restrict__ slab,   /* 0-based [slab_h, W, Cin] */
     const __nv_bfloat16* __restrict__ w,      /* OHWI row-major [Cout, 9*Cin] */
@@ -1961,7 +1962,8 @@ __global__ __launch_bounds__(256, 2) void vae_conv3x3_igemm_bf16_kernel(
     const __nv_bfloat16* __restrict__ residual, /* optional [H, W, Cout] */
     __nv_bfloat16* __restrict__ out,          /* [H, W, Cout] */
     int32_t H, int32_t W, int32_t Cin, int32_t Cout,
-    int32_t y0, int32_t m_pix, int32_t slab_y0)
+    int32_t y0, int32_t m_pix, int32_t slab_y0,
+    float* __restrict__ gn_sum_cta = nullptr, float* __restrict__ gn_sq_cta = nullptr, int32_t cta_base = 0)
 {
     constexpr int BM = 128, BN = 128, BK = 32;
     __shared__ alignas(16) uint4 sA[2][BM][BK / 8];
@@ -2082,29 +2084,95 @@ __global__ __launch_bounds__(256, 2) void vae_conv3x3_igemm_bf16_kernel(
     /* Fused epilogue: F32 bias + optional BF16 residual. */
     const int g = lane >> 2;          /* 0..7 */
     const int t2 = (lane & 3) << 1;   /* 0,2,4,6 */
-    #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
-        const int r0 = m0 + warp_m * 32 + mi * 16 + g;
-        const int r1 = r0 + 8;
+    if constexpr (EmitGn) {
+        /* K-21d: zero-atomic producer-fused GroupNorm-32 epilogue (Cout==128 -> gridDim.y==1, n0==0).
+         * Reuse the dead sA buffer: 4*32 floats = 512 B each, total 1 KiB << 16 KiB sA. +0 B SMEM. */
+        float* s_gn_s = reinterpret_cast<float*>(&sA[0][0][0]);
+        float* s_gn_q = s_gn_s + 128;
         #pragma unroll
         for (int ni = 0; ni < 8; ++ni) {
-            const int co = n0 + warp_n * 64 + ni * 8 + t2;
-            const float b0 = bias[co], b1 = bias[co + 1];
-            if (r0 < m_pix) {
-                float f0[2] = {acc[mi][ni][0] + b0, acc[mi][ni][1] + b1};
-                if (residual) {
-                    const float2 rv = ld_bf16x2_f2(residual + (static_cast<int64_t>(y0) * W + r0) * Cout + co);
-                    f0[0] += rv.x; f0[1] += rv.y;
+            float gs = 0.0f, gq = 0.0f;   /* only 2 scalar accumulators live at once -> STACK:0 */
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int r0 = m0 + warp_m * 32 + mi * 16 + g;
+                const int r1 = r0 + 8;
+                const int co = n0 + warp_n * 64 + ni * 8 + t2;
+                const float b0 = bias[co], b1 = bias[co + 1];
+                if (r0 < m_pix) {
+                    float f[2] = {acc[mi][ni][0] + b0, acc[mi][ni][1] + b1};
+                    if (residual) {
+                        const float2 rv = ld_bf16x2_f2(residual + (static_cast<int64_t>(y0) * W + r0) * Cout + co);
+                        f[0] += rv.x; f[1] += rv.y;
+                    }
+                    st_f2_bf16x2(out + (static_cast<int64_t>(y0) * W + r0) * Cout + co, {f[0], f[1]});
+                    const __nv_bfloat162 qh = __floats2bfloat162_rn(f[0], f[1]);
+                    const float2 rf = __bfloat1622float2(qh);
+                    gs += rf.x + rf.y;
+                    gq += rf.x * rf.x + rf.y * rf.y;
                 }
-                st_f2_bf16x2(out + (static_cast<int64_t>(y0) * W + r0) * Cout + co, {f0[0], f0[1]});
+                if (r1 < m_pix) {
+                    float f[2] = {acc[mi][ni][2] + b0, acc[mi][ni][3] + b1};
+                    if (residual) {
+                        const float2 rv = ld_bf16x2_f2(residual + (static_cast<int64_t>(y0) * W + r1) * Cout + co);
+                        f[0] += rv.x; f[1] += rv.y;
+                    }
+                    st_f2_bf16x2(out + (static_cast<int64_t>(y0) * W + r1) * Cout + co, {f[0], f[1]});
+                    const __nv_bfloat162 qh = __floats2bfloat162_rn(f[0], f[1]);
+                    const float2 rf = __bfloat1622float2(qh);
+                    gs += rf.x + rf.y;
+                    gq += rf.x * rf.x + rf.y * rf.y;
+                }
             }
-            if (r1 < m_pix) {
-                float f1[2] = {acc[mi][ni][2] + b0, acc[mi][ni][3] + b1};
-                if (residual) {
-                    const float2 rv = ld_bf16x2_f2(residual + (static_cast<int64_t>(y0) * W + r1) * Cout + co);
-                    f1[0] += rv.x; f1[1] += rv.y;
+            /* Fold pair {0,1}+{2,3} and {4,5}+{6,7}: 4 channels = 1 GN-32 group (128/32 = 4). */
+            gs += __shfl_xor_sync(0xffffffffu, gs, 1);
+            gq += __shfl_xor_sync(0xffffffffu, gq, 1);
+            /* Fold all 8 rows g = 0..7. */
+            gs += __shfl_xor_sync(0xffffffffu, gs, 4);
+            gq += __shfl_xor_sync(0xffffffffu, gq, 4);
+            gs += __shfl_xor_sync(0xffffffffu, gs, 8);
+            gq += __shfl_xor_sync(0xffffffffu, gq, 8);
+            gs += __shfl_xor_sync(0xffffffffu, gs, 16);
+            gq += __shfl_xor_sync(0xffffffffu, gq, 16);
+            if (lane == 0 || lane == 2) {
+                const int grp = warp_n * 16 + ni * 2 + (lane >> 1);
+                s_gn_s[warp_m * 32 + grp] = gs;
+                s_gn_q[warp_m * 32 + grp] = gq;
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            /* Fixed ascending sum across k = 0..3 -> deterministic. */
+            float ts = ((s_gn_s[0 * 32 + lane] + s_gn_s[1 * 32 + lane]) + s_gn_s[2 * 32 + lane]) + s_gn_s[3 * 32 + lane];
+            float tq = ((s_gn_q[0 * 32 + lane] + s_gn_q[1 * 32 + lane]) + s_gn_q[2 * 32 + lane]) + s_gn_q[3 * 32 + lane];
+            const int64_t cta_id = static_cast<int64_t>(cta_base) + blockIdx.x;
+            gn_sum_cta[cta_id * 32 + lane] = ts;
+            gn_sq_cta[cta_id * 32 + lane] = tq;
+        }
+    } else {
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            const int r0 = m0 + warp_m * 32 + mi * 16 + g;
+            const int r1 = r0 + 8;
+            #pragma unroll
+            for (int ni = 0; ni < 8; ++ni) {
+                const int co = n0 + warp_n * 64 + ni * 8 + t2;
+                const float b0 = bias[co], b1 = bias[co + 1];
+                if (r0 < m_pix) {
+                    float f0[2] = {acc[mi][ni][0] + b0, acc[mi][ni][1] + b1};
+                    if (residual) {
+                        const float2 rv = ld_bf16x2_f2(residual + (static_cast<int64_t>(y0) * W + r0) * Cout + co);
+                        f0[0] += rv.x; f0[1] += rv.y;
+                    }
+                    st_f2_bf16x2(out + (static_cast<int64_t>(y0) * W + r0) * Cout + co, {f0[0], f0[1]});
                 }
-                st_f2_bf16x2(out + (static_cast<int64_t>(y0) * W + r1) * Cout + co, {f1[0], f1[1]});
+                if (r1 < m_pix) {
+                    float f1[2] = {acc[mi][ni][2] + b0, acc[mi][ni][3] + b1};
+                    if (residual) {
+                        const float2 rv = ld_bf16x2_f2(residual + (static_cast<int64_t>(y0) * W + r1) * Cout + co);
+                        f1[0] += rv.x; f1[1] += rv.y;
+                    }
+                    st_f2_bf16x2(out + (static_cast<int64_t>(y0) * W + r1) * Cout + co, {f1[0], f1[1]});
+                }
             }
         }
     }
@@ -4036,6 +4104,29 @@ struct FditFlux2Vae {
             int32_t h_chunk_ig = opt_gn ? static_cast<int32_t>(avail_ig / row_in_bytes_ig) : H;
             if (h_chunk_ig < 1) h_chunk_ig = 1;           /* fallback handled by caller below */
             if (h_chunk_ig > H) h_chunk_ig = H;
+            /* K-21d: producer-fused GN-32 emission for Cout==128 IGEMM path. */
+            bool ig_emit_gn = want_gn && !vae_no_fused_gn() && cv.c_out == 128;
+            float* ig_gn_sum = nullptr; float* ig_gn_sq = nullptr;
+            int32_t ig_cta_base = 0;
+            if (ig_emit_gn) {
+                int64_t total_ctas = 0;
+                for (int32_t y0 = 0; y0 < H; y0 += h_chunk_ig) {
+                    const int32_t ch = std::min(h_chunk_ig, H - y0);
+                    total_ctas += (static_cast<int64_t>(ch) * W + 127) / 128;
+                }
+                const size_t need = static_cast<size_t>(total_ctas) * 32u * sizeof(float) * 2u;
+                const size_t x_bytes   = size_t(H) * W * cv.c_in * 2u;
+                const size_t out_bytes = size_t(H) * W * cv.c_out * 2u;
+                const size_t res_bytes = (residual != nullptr) ? out_bytes : 0u;
+                uint8_t* base = try_alloc_gn_slab(need, x, x_bytes, out, out_bytes, residual, res_bytes, stream);
+                if (base != nullptr) {
+                    ig_gn_sum = reinterpret_cast<float*>(base);
+                    ig_gn_sq  = reinterpret_cast<float*>(base + static_cast<size_t>(total_ctas) * 32u * sizeof(float));
+                } else {
+                    ig_emit_gn = false;   /* slab alloc failed -> fall back to non-emitting */
+                }
+            }
+            bool ig_all_emitted = true;
             for (int32_t y0 = 0; y0 < H; y0 += h_chunk_ig) {
                 int32_t ch = H - y0;
                 if (ch > h_chunk_ig) ch = h_chunk_ig;
@@ -4065,11 +4156,28 @@ struct FditFlux2Vae {
                 }
                 const int64_t mp64 = static_cast<int64_t>(ch) * W;
                 dim3 igrid(static_cast<uint32_t>((mp64 + 127LL) / 128LL), static_cast<uint32_t>(cv.c_out / 128), 1u);
-                vae_conv3x3_igemm_bf16_kernel<<<igrid, 256, 0, stream>>>(
-                    slab_ptr, cv.w, cv.b, residual, out,
-                    H, W, cv.c_in, cv.c_out, y0, static_cast<int32_t>(mp64), slab_y0);
+                if (ig_emit_gn && ig_gn_sum != nullptr && ig_gn_sq != nullptr) {
+                    vae_conv3x3_igemm_bf16_kernel<true><<<igrid, 256, 0, stream>>>(
+                        slab_ptr, cv.w, cv.b, residual, out,
+                        H, W, cv.c_in, cv.c_out, y0, static_cast<int32_t>(mp64), slab_y0,
+                        ig_gn_sum, ig_gn_sq, ig_cta_base);
+                } else {
+                    vae_conv3x3_igemm_bf16_kernel<<<igrid, 256, 0, stream>>>(
+                        slab_ptr, cv.w, cv.b, residual, out,
+                        H, W, cv.c_in, cv.c_out, y0, static_cast<int32_t>(mp64), slab_y0);
+                }
                 cudaError_t ie = cudaGetLastError();
-                if (ie != cudaSuccess) return ie;
+                if (ie != cudaSuccess) { ig_all_emitted = false; return ie; }
+                ig_cta_base += static_cast<int32_t>(igrid.x);
+            }
+            /* K-21d: publish GN cache descriptor iff all chunks emitted. */
+            if (ig_emit_gn && ig_all_emitted && ig_gn_sum != nullptr && ig_gn_sq != nullptr) {
+                gn_stat_ptr = out;
+                gn_stat_H = H; gn_stat_W = W; gn_stat_C = 128;
+                gn_stat_nctas = ig_cta_base;
+                gn_stat_sum = ig_gn_sum; gn_stat_sq = ig_gn_sq;
+            } else {
+                clear_gn_stat();
             }
             return cudaSuccess;
             } /* avail_ig == 0 -> fall through to im2col */
