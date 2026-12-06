@@ -46,6 +46,13 @@ static inline size_t default_im2col_cap_bytes(int l2_bytes) {
     return (l2_bytes >= (40 << 20)) ? (size_t)(48ULL << 20) : (size_t)(24ULL << 20);
 }
 
+/* Portable trailing-zero count for positive power-of-two (MSVC + GCC + Clang). */
+static inline int32_t ctz_pow2_i32(int32_t v) {
+    int32_t s = 0;
+    while (v > 1) { v >>= 1; ++s; }
+    return s;
+}
+
 /* ---- CUDA Kernels (all STACK:0 LOCAL:0, sm_86 + sm_120) ---- */
 
 __device__ __forceinline__ float warp_sum_f32(float v) {
@@ -73,7 +80,8 @@ __device__ __forceinline__ float warp_max_f32(float v) {
 }
 
 __device__ __forceinline__ float silu_f32(float x) {
-    return x / (1.0f + expf(-x));
+    /* MUFU.EX2 fast path (__expf) instead of libdevice expf; PSNR gate verified. */
+    return x / (1.0f + __expf(-x));
 }
 
 /* [128, th, tw] NCHW BF16 -> (z * bn_std + bn_mean) -> unpatchify 2x2 -> [2*th, 2*tw, 32] NHWC BF16.
@@ -497,6 +505,80 @@ __global__ void vae_im2col_3x3_upsample2x_kernel(
             d4[i] = zero4;
         } else {
             d4[i] = s4[(static_cast<int64_t>(uy >> 1) * Win + (ux >> 1)) * cv + c_idx];
+        }
+    }
+}
+
+/* Div/mod-free structured-grid im2col 3x3 (J-2b): blockIdx.z = output row dy, blockIdx.y*blockDim.x+threadIdx.x
+ * = linear (ox, c_idx) within the row (t = ox<<cvsh | c_idx, cv power of two -> shift/mask only). kh/kw come from
+ * an unrolled k=0..8 loop so every index is a constant-folded shift/add. Host guards gridDim.y/z <= 65535 and
+ * falls back to the grid-stride kernels above otherwise. int64 address math keeps 4096^2 overflow-free. */
+__global__ void vae_im2col_3x3_slab_struct_kernel(
+    const __nv_bfloat16* __restrict__ slab,
+    __nv_bfloat16* __restrict__ col,
+    int32_t H_full, int32_t W, int32_t C,
+    int32_t y0, int32_t out_h, int32_t slab_y0, int32_t cvsh)
+{
+    const int32_t cv = C >> 3;
+    const int32_t vmask = cv - 1;               /* cv power of two (host-guarded) */
+    const int64_t dy = blockIdx.z;              /* output row */
+    if (dy >= out_h) return;
+    const int32_t t = blockIdx.y * blockDim.x + threadIdx.x;   /* (ox, c_idx) within row */
+    if (t >= W * cv) return;
+    const int32_t ox = t >> cvsh;
+    const int32_t c_idx = t & vmask;
+    const uint4* s4 = reinterpret_cast<const uint4*>(slab);
+    uint4* d4 = reinterpret_cast<uint4*>(col);
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    const int64_t row_base = dy * static_cast<int64_t>(W) * (9 * cv);
+    #pragma unroll
+    for (int k = 0; k < 9; ++k) {
+        const int32_t kh = k / 3;               /* k unrolled -> constant-folded */
+        const int32_t kw = k - kh * 3;
+        const int32_t sy = (y0 + static_cast<int32_t>(dy)) + kh - 1;
+        const int32_t sx = ox + kw - 1;
+        const int64_t d_idx = row_base + static_cast<int64_t>(ox) * (9 * cv) + k * cv + c_idx;
+        if (sy < 0 || sy >= H_full || sx < 0 || sx >= W) {
+            d4[d_idx] = zero4;
+        } else {
+            const int32_t ls = sy - slab_y0;
+            d4[d_idx] = s4[(static_cast<int64_t>(ls) * W + sx) * cv + c_idx];
+        }
+    }
+}
+
+/* Div/mod-free structured-grid fused 2x-upsample + 3x3 im2col (J-2b), same layout as the slab struct kernel. */
+__global__ void vae_im2col_3x3_upsample2x_struct_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ col,
+    int32_t Hin, int32_t Win, int32_t C,
+    int32_t y0, int32_t out_h, int32_t cvsh)
+{
+    const int32_t Hout = Hin << 1;
+    const int32_t Wout = Win << 1;
+    const int32_t cv = C >> 3;
+    const int32_t vmask = cv - 1;
+    const int64_t dy = blockIdx.z;
+    if (dy >= out_h) return;
+    const int32_t t = blockIdx.y * blockDim.x + threadIdx.x;
+    if (t >= Wout * cv) return;
+    const int32_t ox = t >> cvsh;
+    const int32_t c_idx = t & vmask;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    uint4* d4 = reinterpret_cast<uint4*>(col);
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    const int64_t row_base = dy * static_cast<int64_t>(Wout) * (9 * cv);
+    #pragma unroll
+    for (int k = 0; k < 9; ++k) {
+        const int32_t kh = k / 3;
+        const int32_t kw = k - kh * 3;
+        const int32_t uy = (y0 + static_cast<int32_t>(dy)) + kh - 1;
+        const int32_t ux = ox + kw - 1;
+        const int64_t d_idx = row_base + static_cast<int64_t>(ox) * (9 * cv) + k * cv + c_idx;
+        if (uy < 0 || uy >= Hout || ux < 0 || ux >= Wout) {
+            d4[d_idx] = zero4;
+        } else {
+            d4[d_idx] = s4[(static_cast<int64_t>(uy >> 1) * Win + (ux >> 1)) * cv + c_idx];
         }
     }
 }
@@ -1061,11 +1143,21 @@ struct FditFlux2Vae {
             }
             __nv_bfloat16* col_ptr = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
             off = align_up(off + static_cast<size_t>(ch) * row_col_bytes);
-            int64_t col_vecs = static_cast<int64_t>(ch) * W * 9LL * (cv.c_in >> 3);
-            int64_t cblk = (col_vecs + 255LL) / 256LL;
-            if (cblk > 8192LL) cblk = 8192LL;
-            vae_im2col_3x3_slab_kernel<<<static_cast<uint32_t>(cblk), 256, 0, stream>>>(
-                slab_ptr, col_ptr, H, W, cv.c_in, y0, ch, slab_y0);
+            const int32_t cvv = cv.c_in >> 3;   /* uint4 vectors per pixel (power of two) */
+            const int64_t rowpix = static_cast<int64_t>(W) * cvv;
+            const int64_t yblk64 = (rowpix + 255LL) / 256LL;
+            if (cvv > 0 && ch > 0 && ch <= 65535 && yblk64 > 0 && yblk64 <= 65535 && (256 % cvv) == 0) {
+                /* Div/mod-free structured grid: z = output row, y = (ox,c_idx) chunks. */
+                dim3 sgrid(1u, static_cast<uint32_t>(yblk64), static_cast<uint32_t>(ch));
+                vae_im2col_3x3_slab_struct_kernel<<<sgrid, 256, 0, stream>>>(
+                    slab_ptr, col_ptr, H, W, cv.c_in, y0, ch, slab_y0, ctz_pow2_i32(cvv));
+            } else {
+                int64_t col_vecs = static_cast<int64_t>(ch) * W * 9LL * cvv;
+                int64_t cblk = (col_vecs + 255LL) / 256LL;
+                if (cblk > 8192LL) cblk = 8192LL;
+                vae_im2col_3x3_slab_kernel<<<static_cast<uint32_t>(cblk), 256, 0, stream>>>(
+                    slab_ptr, col_ptr, H, W, cv.c_in, y0, ch, slab_y0);
+            }
 
             int32_t m_pix = ch * W;
             if (out_rgb_f32) {
@@ -1115,11 +1207,20 @@ struct FditFlux2Vae {
         for (int32_t y0 = 0; y0 < Hout; y0 += h_chunk) {
             int32_t ch = Hout - y0;
             if (ch > h_chunk) ch = h_chunk;
-            int64_t vecs = static_cast<int64_t>(ch) * Wout * 9LL * (cv.c_in >> 3);
-            int64_t blk = (vecs + 255LL) / 256LL;
-            if (blk > 8192LL) blk = 8192LL;
-            vae_im2col_3x3_upsample2x_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(
-                src, col_ptr, Hin, Win, cv.c_in, y0, ch);
+            const int32_t cvv = cv.c_in >> 3;
+            const int64_t rowpix = static_cast<int64_t>(Wout) * cvv;
+            const int64_t yblk64 = (rowpix + 255LL) / 256LL;
+            if (cvv > 0 && ch > 0 && ch <= 65535 && yblk64 > 0 && yblk64 <= 65535 && (256 % cvv) == 0) {
+                dim3 sgrid(1u, static_cast<uint32_t>(yblk64), static_cast<uint32_t>(ch));
+                vae_im2col_3x3_upsample2x_struct_kernel<<<sgrid, 256, 0, stream>>>(
+                    src, col_ptr, Hin, Win, cv.c_in, y0, ch, ctz_pow2_i32(cvv));
+            } else {
+                int64_t vecs = static_cast<int64_t>(ch) * Wout * 9LL * cvv;
+                int64_t blk = (vecs + 255LL) / 256LL;
+                if (blk > 8192LL) blk = 8192LL;
+                vae_im2col_3x3_upsample2x_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(
+                    src, col_ptr, Hin, Win, cv.c_in, y0, ch);
+            }
             int32_t m_pix = ch * Wout;
             __nv_bfloat16* dp = dst + static_cast<int64_t>(y0) * Wout * cv.c_out;
             bool bias_applied = false;
