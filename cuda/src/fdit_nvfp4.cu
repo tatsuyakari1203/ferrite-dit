@@ -299,6 +299,8 @@ __global__ void nvfp4_quant_bf16_kernel(
 }
 
 /* ---- Fused SwiGLU ([M, 2*K] -> silu(gate)*up [* inv_s]) -> absmax + quant ---- */
+/* K-22a: division-free 2D row/column grid-stride (blockIdx.x = row, threadIdx.x = col).
+ * max is associative+commutative so this is 0-ULP identical to the old i/vk grid-stride. */
 __global__ void nvfp4_swiglu_absmax_kernel(
     const __nv_bfloat16* __restrict__ gu,
     const __nv_bfloat16* __restrict__ inv_s,
@@ -306,23 +308,21 @@ __global__ void nvfp4_swiglu_absmax_kernel(
     int32_t M, int32_t K)
 {
     int32_t vk = K >> 3;
-    int64_t total = static_cast<int64_t>(M) * vk;
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
     float lm = 0.0f;
-    for (int64_t i = idx; i < total; i += stride) {
-        int32_t r = static_cast<int32_t>(i / vk);
-        int32_t k0 = static_cast<int32_t>((i - static_cast<int64_t>(r) * vk) << 3);
+    for (int32_t r = static_cast<int32_t>(blockIdx.x); r < M; r += static_cast<int32_t>(gridDim.x)) {
         const __nv_bfloat16* row = gu + static_cast<int64_t>(r) * (2LL * K);
-        float ga[8], up[8], vs[8];
-        load_bf16x8(row + k0, ga);
-        load_bf16x8(row + K + k0, up);
-        if (inv_s) load_bf16x8(inv_s + k0, vs);
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            float y = silu_f32(ga[j]) * up[j];
-            if (inv_s) y *= vs[j];
-            lm = fmaxf(lm, abs_finite(y));
+        for (int32_t c = static_cast<int32_t>(threadIdx.x); c < vk; c += static_cast<int32_t>(blockDim.x)) {
+            int32_t k0 = c << 3;
+            float ga[8], up[8], vs[8];
+            load_bf16x8(row + k0, ga);
+            load_bf16x8(row + K + k0, up);
+            if (inv_s) load_bf16x8(inv_s + k0, vs);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float y = silu_f32(ga[j]) * up[j];
+                if (inv_s) y *= vs[j];
+                lm = fmaxf(lm, abs_finite(y));
+            }
         }
     }
     lm = warp_max_f32(lm);
@@ -392,32 +392,31 @@ __global__ void nvfp4_concat_swiglu_absmax_kernel(
 {
     int32_t K = H + mlp_h;
     int32_t vk = K >> 3;
-    int64_t total = static_cast<int64_t>(M) * vk;
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    /* K-22a: division-free 2D row/column grid-stride; max is associative+commutative -> 0-ULP identical. */
     float lm = 0.0f;
-    for (int64_t i = idx; i < total; i += stride) {
-        int32_t r = static_cast<int32_t>(i / vk);
-        int32_t k0 = static_cast<int32_t>((i - static_cast<int64_t>(r) * vk) << 3);
-        float y[8], vs[8];
-        if (k0 < H) {
-            load_bf16x8(attn + static_cast<int64_t>(r) * H + k0, y);
-        } else {
-            int32_t m0 = k0 - H;
-            const __nv_bfloat16* row = mlp_gu + static_cast<int64_t>(r) * (2LL * mlp_h);
-            float ga[8], up[8];
-            load_bf16x8(row + m0, ga);
-            load_bf16x8(row + mlp_h + m0, up);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) y[j] = silu_f32(ga[j]) * up[j];
-        }
-        if (inv_s) {
-            load_bf16x8(inv_s + k0, vs);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) lm = fmaxf(lm, abs_finite(y[j] * vs[j]));
-        } else {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) lm = fmaxf(lm, abs_finite(y[j]));
+    for (int32_t r = static_cast<int32_t>(blockIdx.x); r < M; r += static_cast<int32_t>(gridDim.x)) {
+        for (int32_t c = static_cast<int32_t>(threadIdx.x); c < vk; c += static_cast<int32_t>(blockDim.x)) {
+            int32_t k0 = c << 3;
+            float y[8], vs[8];
+            if (k0 < H) {
+                load_bf16x8(attn + static_cast<int64_t>(r) * H + k0, y);
+            } else {
+                int32_t m0 = k0 - H;
+                const __nv_bfloat16* row = mlp_gu + static_cast<int64_t>(r) * (2LL * mlp_h);
+                float ga[8], up[8];
+                load_bf16x8(row + m0, ga);
+                load_bf16x8(row + mlp_h + m0, up);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) y[j] = silu_f32(ga[j]) * up[j];
+            }
+            if (inv_s) {
+                load_bf16x8(inv_s + k0, vs);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) lm = fmaxf(lm, abs_finite(y[j] * vs[j]));
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) lm = fmaxf(lm, abs_finite(y[j]));
+            }
         }
     }
     lm = warp_max_f32(lm);
@@ -457,6 +456,261 @@ __global__ void nvfp4_concat_swiglu_quant_kernel(
         return;
     }
     float ts = *d_tscale;
+    if (!isfinite(ts) || !(ts > 0.0f)) ts = 1.0f;
+    int32_t k0 = g << 4;
+    float v[16];
+    if (k0 < H) {
+        const __nv_bfloat16* ap = attn + static_cast<int64_t>(r) * H + k0;
+        load_bf16x8(ap, v); load_bf16x8(ap + 8, v + 8);
+    } else {
+        int32_t m0 = k0 - H;
+        const __nv_bfloat16* row = mlp_gu + static_cast<int64_t>(r) * (2LL * mlp_h);
+        float ga[16], up[16];
+        load_bf16x8(row + m0, ga);             load_bf16x8(row + m0 + 8, ga + 8);
+        load_bf16x8(row + mlp_h + m0, up);     load_bf16x8(row + mlp_h + m0 + 8, up + 8);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] = silu_f32(ga[i]) * up[i];
+    }
+    if (inv_s) {
+        float s[16];
+        load_bf16x8(inv_s + k0, s); load_bf16x8(inv_s + k0 + 8, s + 8);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] *= s[i];
+    }
+    uint2 q_u2;
+    uint8_t bs_u8;
+    pack_16_to_nvfp4(v, ts, &q_u2, &bs_u8);
+    *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = q_u2;
+    bs_out[bs_idx] = bs_u8;
+}
+
+/* ---- K-22a: speculative power-of-2 ts0 1-pass SwiGLU / Concat+SwiGLU NVFP4 quant ---- */
+
+/* Convert accumulated global max_u32 -> true_ts; write layer_ts_out = true_ts*1.25f (if non-null)
+ * and used_ts = (true_ts <= ts0) ? ts0 : true_ts back into max_to_used_ts. */
+__global__ void nvfp4_finalize_spec_tscale_kernel(
+    uint32_t* max_to_used_ts,
+    float* layer_ts_out, /* nullable: if non-null, writes true_ts * 1.25f */
+    float ts0)
+{
+    uint32_t bits = *max_to_used_ts;
+    float mx = 0.0f;
+    memcpy(&mx, &bits, 4);
+    float true_ts = (isfinite(mx) && mx > 0.0f) ? fmaxf(mx / kNvfp4Denom, kNvfp4MinTs) : 1.0f;
+    if (layer_ts_out != nullptr) *layer_ts_out = true_ts * 1.25f;
+    float used_ts = (true_ts <= ts0) ? ts0 : true_ts;
+    uint32_t ob;
+    memcpy(&ob, &used_ts, 4);
+    *max_to_used_ts = ob;
+}
+
+/* 1-pass spec quant: reads gu ONCE, quantizes with ts0 AND records exact global max via atomic.
+ * NOTE: threads with g >= ng must NOT return before __syncthreads() (zero deadlock on tail CTAs). */
+__global__ void nvfp4_swiglu_quant_spec_kernel(
+    const __nv_bfloat16* __restrict__ gu,
+    const __nv_bfloat16* __restrict__ inv_s,
+    uint32_t* __restrict__ max_u32,
+    uint8_t* __restrict__ q_out,
+    uint8_t* __restrict__ bs_out,
+    int32_t M, int32_t M_pad16, int32_t M_pad128, int32_t K, float ts0)
+{
+    int32_t ng = K >> 4;
+    int32_t n_col_blocks = (ng + 3) >> 2;
+    int32_t r = static_cast<int32_t>(blockIdx.x);
+    int32_t g = static_cast<int32_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (r >= M_pad128) return;
+    if (r >= M) {
+        if (g < ng) {
+            size_t bs_idx = swizzle_bscale_idx(r, g, n_col_blocks);
+            bs_out[bs_idx] = 0u;
+            if (r < M_pad16)
+                *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = make_uint2(0u, 0u);
+        }
+        return; /* uniform across all 256 threads in CTA (r == blockIdx.x) */
+    }
+    float lm = 0.0f;
+    if (g < ng) {
+        size_t bs_idx = swizzle_bscale_idx(r, g, n_col_blocks);
+        int32_t k0 = g << 4;
+        const __nv_bfloat16* row = gu + static_cast<int64_t>(r) * (2LL * K);
+        float ga[16], up[16], v[16];
+        load_bf16x8(row + k0, ga);         load_bf16x8(row + k0 + 8, ga + 8);
+        load_bf16x8(row + K + k0, up);     load_bf16x8(row + K + k0 + 8, up + 8);
+        if (inv_s) {
+            float s[16];
+            load_bf16x8(inv_s + k0, s); load_bf16x8(inv_s + k0 + 8, s + 8);
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) v[i] = silu_f32(ga[i]) * up[i] * s[i];
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) v[i] = silu_f32(ga[i]) * up[i];
+        }
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) lm = fmaxf(lm, abs_finite(v[i]));
+        uint2 q_u2;
+        uint8_t bs_u8;
+        pack_16_to_nvfp4(v, ts0, &q_u2, &bs_u8);
+        *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = q_u2;
+        bs_out[bs_idx] = bs_u8;
+    }
+    /* CTA-wide max reduction (unconditional for all 256 threads -> zero deadlock / race-free). */
+    lm = warp_max_f32(lm);
+    __shared__ float s_w[8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) s_w[warp] = lm;
+    __syncthreads();
+    if (warp == 0) {
+        float bm = (lane < 8) ? s_w[lane] : 0.0f;
+        bm = warp_max_f32(bm);
+        if (lane == 0 && bm > 0.0f) atomic_max_pos_f32(max_u32, bm);
+    }
+}
+
+/* Zero-host-sync overflow fallback: identical to nvfp4_swiglu_quant_kernel but re-quants with the
+ * finalized ts only when an overflow occurred (*d_tscale > ts0); otherwise instant uniform no-op. */
+__global__ void nvfp4_swiglu_quant_if_overflow_kernel(
+    const __nv_bfloat16* __restrict__ gu,
+    const __nv_bfloat16* __restrict__ inv_s,
+    const float* __restrict__ d_tscale,
+    uint8_t* __restrict__ q_out,
+    uint8_t* __restrict__ bs_out,
+    int32_t M, int32_t M_pad16, int32_t M_pad128, int32_t K, float ts0)
+{
+    float ts_chk = *d_tscale;
+    if (!(ts_chk > ts0)) return; /* no overflow: spec output already exact */
+
+    int32_t ng = K >> 4;
+    int32_t n_col_blocks = (ng + 3) >> 2;
+    int32_t r = static_cast<int32_t>(blockIdx.x);
+    int32_t g = static_cast<int32_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (g >= ng || r >= M_pad128) return;
+
+    size_t bs_idx = swizzle_bscale_idx(r, g, n_col_blocks);
+    if (r >= M) {
+        bs_out[bs_idx] = 0u;
+        if (r < M_pad16)
+            *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = make_uint2(0u, 0u);
+        return;
+    }
+    float ts = ts_chk;
+    if (!isfinite(ts) || !(ts > 0.0f)) ts = 1.0f;
+    int32_t k0 = g << 4;
+    const __nv_bfloat16* row = gu + static_cast<int64_t>(r) * (2LL * K);
+    float ga[16], up[16], v[16];
+    load_bf16x8(row + k0, ga);         load_bf16x8(row + k0 + 8, ga + 8);
+    load_bf16x8(row + K + k0, up);     load_bf16x8(row + K + k0 + 8, up + 8);
+    if (inv_s) {
+        float s[16];
+        load_bf16x8(inv_s + k0, s); load_bf16x8(inv_s + k0 + 8, s + 8);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] = silu_f32(ga[i]) * up[i] * s[i];
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] = silu_f32(ga[i]) * up[i];
+    }
+    uint2 q_u2;
+    uint8_t bs_u8;
+    pack_16_to_nvfp4(v, ts, &q_u2, &bs_u8);
+    *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = q_u2;
+    bs_out[bs_idx] = bs_u8;
+}
+
+/* Concat+SwiGLU spec quant: [attn[M,H] | swiglu(mlp_gu[M,2*mlp_h])] [* inv_s], 1-pass with ts0. */
+__global__ void nvfp4_concat_swiglu_quant_spec_kernel(
+    const __nv_bfloat16* __restrict__ attn,
+    const __nv_bfloat16* __restrict__ mlp_gu,
+    const __nv_bfloat16* __restrict__ inv_s,
+    uint32_t* __restrict__ max_u32,
+    uint8_t* __restrict__ q_out,
+    uint8_t* __restrict__ bs_out,
+    int32_t M, int32_t M_pad16, int32_t M_pad128, int32_t H, int32_t mlp_h, float ts0)
+{
+    int32_t K = H + mlp_h;
+    int32_t ng = K >> 4;
+    int32_t n_col_blocks = (ng + 3) >> 2;
+    int32_t r = static_cast<int32_t>(blockIdx.x);
+    int32_t g = static_cast<int32_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (r >= M_pad128) return;
+    if (r >= M) {
+        if (g < ng) {
+            size_t bs_idx = swizzle_bscale_idx(r, g, n_col_blocks);
+            bs_out[bs_idx] = 0u;
+            if (r < M_pad16)
+                *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = make_uint2(0u, 0u);
+        }
+        return; /* uniform across all 256 threads in CTA */
+    }
+    float lm = 0.0f;
+    if (g < ng) {
+        size_t bs_idx = swizzle_bscale_idx(r, g, n_col_blocks);
+        int32_t k0 = g << 4;
+        float v[16];
+        if (k0 < H) {
+            const __nv_bfloat16* ap = attn + static_cast<int64_t>(r) * H + k0;
+            load_bf16x8(ap, v); load_bf16x8(ap + 8, v + 8);
+        } else {
+            int32_t m0 = k0 - H;
+            const __nv_bfloat16* row = mlp_gu + static_cast<int64_t>(r) * (2LL * mlp_h);
+            float ga[16], up[16];
+            load_bf16x8(row + m0, ga);             load_bf16x8(row + m0 + 8, ga + 8);
+            load_bf16x8(row + mlp_h + m0, up);     load_bf16x8(row + mlp_h + m0 + 8, up + 8);
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) v[i] = silu_f32(ga[i]) * up[i];
+        }
+        if (inv_s) {
+            float s[16];
+            load_bf16x8(inv_s + k0, s); load_bf16x8(inv_s + k0 + 8, s + 8);
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) v[i] *= s[i];
+        }
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) lm = fmaxf(lm, abs_finite(v[i]));
+        uint2 q_u2;
+        uint8_t bs_u8;
+        pack_16_to_nvfp4(v, ts0, &q_u2, &bs_u8);
+        *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = q_u2;
+        bs_out[bs_idx] = bs_u8;
+    }
+    lm = warp_max_f32(lm);
+    __shared__ float s_w[8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) s_w[warp] = lm;
+    __syncthreads();
+    if (warp == 0) {
+        float bm = (lane < 8) ? s_w[lane] : 0.0f;
+        bm = warp_max_f32(bm);
+        if (lane == 0 && bm > 0.0f) atomic_max_pos_f32(max_u32, bm);
+    }
+}
+
+/* Concat+SwiGLU zero-host-sync overflow fallback re-quant. */
+__global__ void nvfp4_concat_swiglu_quant_if_overflow_kernel(
+    const __nv_bfloat16* __restrict__ attn,
+    const __nv_bfloat16* __restrict__ mlp_gu,
+    const __nv_bfloat16* __restrict__ inv_s,
+    const float* __restrict__ d_tscale,
+    uint8_t* __restrict__ q_out,
+    uint8_t* __restrict__ bs_out,
+    int32_t M, int32_t M_pad16, int32_t M_pad128, int32_t H, int32_t mlp_h, float ts0)
+{
+    float ts_chk = *d_tscale;
+    if (!(ts_chk > ts0)) return; /* no overflow: spec output already exact */
+
+    int32_t K = H + mlp_h;
+    int32_t ng = K >> 4;
+    int32_t n_col_blocks = (ng + 3) >> 2;
+    int32_t r = static_cast<int32_t>(blockIdx.x);
+    int32_t g = static_cast<int32_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (g >= ng || r >= M_pad128) return;
+
+    size_t bs_idx = swizzle_bscale_idx(r, g, n_col_blocks);
+    if (r >= M) {
+        bs_out[bs_idx] = 0u;
+        if (r < M_pad16)
+            *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = make_uint2(0u, 0u);
+        return;
+    }
+    float ts = ts_chk;
     if (!isfinite(ts) || !(ts > 0.0f)) ts = 1.0f;
     int32_t k0 = g << 4;
     float v[16];
@@ -1137,10 +1391,9 @@ FDIT_API cudaError_t fdit_swiglu_nvfp4_quant_bf16(
 
     cudaError_t e = cudaMemsetAsync(tscale_dev_f32, 0, sizeof(float), stream);
     if (e != cudaSuccess) return e;
-    int64_t total_vec = static_cast<int64_t>(M) * (K >> 3);
-    int64_t blocks = (total_vec + 255LL) / 256LL;
-    if (blocks > 1024LL) blocks = 1024LL;
-    nvfp4_swiglu_absmax_kernel<<<static_cast<uint32_t>(blocks), 256, 0, stream>>>(
+    /* K-22a: 2D row/col grid-stride -> one CTA per row chunk, capped at 1024. */
+    uint32_t blocks = static_cast<uint32_t>(M < 1024 ? M : 1024);
+    nvfp4_swiglu_absmax_kernel<<<blocks, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x_gate_up_bf16),
         static_cast<const __nv_bfloat16*>(inv_smooth_bf16),
         reinterpret_cast<uint32_t*>(tscale_dev_f32), M, K);
@@ -1193,10 +1446,9 @@ FDIT_API cudaError_t fdit_concat_swiglu_nvfp4_quant_bf16(
     int32_t K = static_cast<int32_t>(K64);
     cudaError_t e = cudaMemsetAsync(tscale_dev_f32, 0, sizeof(float), stream);
     if (e != cudaSuccess) return e;
-    int64_t total_vec = static_cast<int64_t>(M) * (K >> 3);
-    int64_t blocks = (total_vec + 255LL) / 256LL;
-    if (blocks > 1024LL) blocks = 1024LL;
-    nvfp4_concat_swiglu_absmax_kernel<<<static_cast<uint32_t>(blocks), 256, 0, stream>>>(
+    /* K-22a: 2D row/col grid-stride -> one CTA per row chunk, capped at 1024. */
+    uint32_t blocks = static_cast<uint32_t>(M < 1024 ? M : 1024);
+    nvfp4_concat_swiglu_absmax_kernel<<<blocks, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(attn_bf16),
         static_cast<const __nv_bfloat16*>(mlp_gu_bf16),
         static_cast<const __nv_bfloat16*>(inv_smooth_bf16),
@@ -1714,6 +1966,102 @@ FDIT_DETAIL_HIDDEN cudaError_t gated_res_adaln_nvfp4_quant_1pass_bf16(
     nvfp4_gated_res_adaln_quant_1pass_reg_kernel<<<static_cast<uint32_t>(m_pad128), 256, 0, stream>>>(
         x, out, gate0, gate1, scale0, shift0, scale1, shift1, span_eff, inv_s, d_tscale, q_out, bs_out,
         M, m_pad16, m_pad128, K, eps);
+    return cudaGetLastError();
+}
+
+/* K-22a: speculative power-of-2 ts0 1-pass SwiGLU NVFP4 quant (Step-0 record path). */
+FDIT_DETAIL_HIDDEN cudaError_t swiglu_nvfp4_quant_spec_bf16(
+    const void* gu, const void* inv_s, void* q_out, void* bs_out,
+    float* tscale_dev_f32, float* layer_ts_out, float ts0, int32_t M, int32_t K, cudaStream_t stream)
+{
+    if (!gu || !q_out || !bs_out || !tscale_dev_f32) return cudaErrorInvalidValue;
+    if (gu == q_out || gu == bs_out || q_out == bs_out ||
+        (inv_s != nullptr && (inv_s == q_out || inv_s == bs_out)))
+        return cudaErrorInvalidValue;
+    if (M <= 0 || K <= 0 || (K & 63) != 0 || M > kNvfp4MaxM || K > kNvfp4MaxK) return cudaErrorInvalidValue;
+    if (!isfinite(ts0) || !(ts0 > 0.0f)) return cudaErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(gu) & 15u) != 0u) ||
+        (inv_s != nullptr && (reinterpret_cast<uintptr_t>(inv_s) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(q_out) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(bs_out) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(tscale_dev_f32) & 3u) != 0u))
+        return cudaErrorMisalignedAddress;
+
+    cudaError_t e = cudaMemsetAsync(tscale_dev_f32, 0, sizeof(float), stream);
+    if (e != cudaSuccess) return e;
+    int32_t m_pad16  = round_up_i32(M, 16);
+    int32_t m_pad128 = round_up_i32(M, 128);
+    int32_t ng = K >> 4;
+    dim3 grid(static_cast<uint32_t>(m_pad128), static_cast<uint32_t>((ng + 255) / 256));
+    nvfp4_swiglu_quant_spec_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(gu),
+        static_cast<const __nv_bfloat16*>(inv_s),
+        reinterpret_cast<uint32_t*>(tscale_dev_f32),
+        static_cast<uint8_t*>(q_out),
+        static_cast<uint8_t*>(bs_out),
+        M, m_pad16, m_pad128, K, ts0);
+    nvfp4_finalize_spec_tscale_kernel<<<1, 1, 0, stream>>>(
+        reinterpret_cast<uint32_t*>(tscale_dev_f32), layer_ts_out, ts0);
+    nvfp4_swiglu_quant_if_overflow_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(gu),
+        static_cast<const __nv_bfloat16*>(inv_s),
+        tscale_dev_f32,
+        static_cast<uint8_t*>(q_out),
+        static_cast<uint8_t*>(bs_out),
+        M, m_pad16, m_pad128, K, ts0);
+    return cudaGetLastError();
+}
+
+/* K-22a: speculative power-of-2 ts0 1-pass Concat+SwiGLU NVFP4 quant (FLUX.2 Step-0 record path). */
+FDIT_DETAIL_HIDDEN cudaError_t concat_swiglu_nvfp4_quant_spec_bf16(
+    const void* attn, const void* mlp_gu, const void* inv_s, void* q_out, void* bs_out,
+    float* tscale_dev_f32, float* layer_ts_out, float ts0, int32_t M, int32_t H, int32_t mlp_h,
+    cudaStream_t stream)
+{
+    if (!attn || !mlp_gu || !q_out || !bs_out || !tscale_dev_f32) return cudaErrorInvalidValue;
+    if (attn == q_out || attn == bs_out ||
+        mlp_gu == q_out || mlp_gu == bs_out ||
+        q_out == bs_out ||
+        (inv_s != nullptr && (inv_s == q_out || inv_s == bs_out)))
+        return cudaErrorInvalidValue;
+    if (M <= 0 || H <= 0 || mlp_h <= 0 || (H & 63) != 0 || (mlp_h & 63) != 0 || M > kNvfp4MaxM)
+        return cudaErrorInvalidValue;
+    int64_t K64 = static_cast<int64_t>(H) + static_cast<int64_t>(mlp_h);
+    if (K64 > kNvfp4MaxK) return cudaErrorInvalidValue;
+    if (!isfinite(ts0) || !(ts0 > 0.0f)) return cudaErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(attn) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(mlp_gu) & 15u) != 0u) ||
+        (inv_s != nullptr && (reinterpret_cast<uintptr_t>(inv_s) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(q_out) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(bs_out) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(tscale_dev_f32) & 3u) != 0u))
+        return cudaErrorMisalignedAddress;
+
+    int32_t K = static_cast<int32_t>(K64);
+    cudaError_t e = cudaMemsetAsync(tscale_dev_f32, 0, sizeof(float), stream);
+    if (e != cudaSuccess) return e;
+    int32_t m_pad16  = round_up_i32(M, 16);
+    int32_t m_pad128 = round_up_i32(M, 128);
+    int32_t ng = K >> 4;
+    dim3 grid(static_cast<uint32_t>(m_pad128), static_cast<uint32_t>((ng + 255) / 256));
+    nvfp4_concat_swiglu_quant_spec_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(attn),
+        static_cast<const __nv_bfloat16*>(mlp_gu),
+        static_cast<const __nv_bfloat16*>(inv_s),
+        reinterpret_cast<uint32_t*>(tscale_dev_f32),
+        static_cast<uint8_t*>(q_out),
+        static_cast<uint8_t*>(bs_out),
+        M, m_pad16, m_pad128, H, mlp_h, ts0);
+    nvfp4_finalize_spec_tscale_kernel<<<1, 1, 0, stream>>>(
+        reinterpret_cast<uint32_t*>(tscale_dev_f32), layer_ts_out, ts0);
+    nvfp4_concat_swiglu_quant_if_overflow_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(attn),
+        static_cast<const __nv_bfloat16*>(mlp_gu),
+        static_cast<const __nv_bfloat16*>(inv_s),
+        tscale_dev_f32,
+        static_cast<uint8_t*>(q_out),
+        static_cast<uint8_t*>(bs_out),
+        M, m_pad16, m_pad128, H, mlp_h, ts0);
     return cudaGetLastError();
 }
 
