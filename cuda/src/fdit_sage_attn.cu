@@ -1106,7 +1106,7 @@ sage_attn_int8_kernel(
     float* s_qsc = s_ksc + kBufs * kSG_Bc;                                        /* [128] */
     float* s_qmean = kUseSol ? (s_qsc + kSG_Br) : nullptr;                        /* [128] */
     float* s_ps    = kUseSol ? (s_qmean + kSG_D) : nullptr;                       /* [16]: [0..7] sum_p, [8..15] sum_p2 */
-    float* s_pscore = kUseSol ? (s_ps + 16) : nullptr;                            /* [kSolScoreCap] */
+    [[maybe_unused]] float* s_pscore = kUseSol ? (s_ps + 16) : nullptr;           /* [kSolScoreCap] */
 
     const int32_t q_blk = blockIdx.x;
     const int32_t head  = blockIdx.y;
@@ -1120,7 +1120,7 @@ sage_attn_int8_kernel(
     const int64_t stride_qkv = static_cast<int64_t>(3) * Hdim;
     const int32_t q_row0 = q_blk * kSG_Br;
     const int32_t n_kt = N_pad / kSG_Bc;
-    const float scale_log2 = 0.08838834764831844f * 1.4426950408889634f;
+    [[maybe_unused]] const float scale_log2 = 0.08838834764831844f * 1.4426950408889634f;
 
     /* 1. Prologue: stage INT8 Q[128, 128] -> first 16,384 B of smem_raw (swizzled for XOR-free ldmatrix!) */
     if constexpr (kPreQuantQ) {
@@ -1148,7 +1148,7 @@ sage_attn_int8_kernel(
         }
     } else {
         int8_t* sq_bytes = reinterpret_cast<int8_t*>(smem_raw);
-        float qm_acc0 = 0.0f, qm_acc1 = 0.0f, qm_acc2 = 0.0f, qm_acc3 = 0.0f;
+        [[maybe_unused]] float qm_acc0 = 0.0f, qm_acc1 = 0.0f, qm_acc2 = 0.0f, qm_acc3 = 0.0f;
         for (int r = warp; r < kSG_Br; r += 8) {
             int32_t gr = q_row0 + r;
             int c16 = lane >> 2; /* 0..7 */
@@ -1206,7 +1206,7 @@ sage_attn_int8_kernel(
     const int wr0 = warp * 16 + g;
     const int wr1 = wr0 + 8;
 
-    float sol_thr = -1e30f;
+    [[maybe_unused]] float sol_thr = -1e30f;
     if constexpr (kUseSol) {
         int32_t qlive = N - q_row0;
         if (qlive > kSG_Br) qlive = kSG_Br;
@@ -1494,8 +1494,8 @@ sage_attn_int8_kernel(
     const float v_sc = v_head_scale[head];
     const float inv_l0 = v_sc / fmaxf(l0, 1e-30f);
     const float inv_l1 = v_sc / fmaxf(l1, 1e-30f);
-    const int32_t gr0 = q_row0 + wr0;
-    const int32_t gr1 = q_row0 + wr1;
+    [[maybe_unused]] const int32_t gr0 = q_row0 + wr0;
+    [[maybe_unused]] const int32_t gr1 = q_row0 + wr1;
     if constexpr (kEmitNvfp4) {
         /* K-22b: reuse dead smem_raw (16,384 B <= 24,576 B) as 8 warp-private 8x128 BF16 slices
          * (2,048 B/warp) -> coalesced 32-lane NVFP4 stores at full 2 CTAs/SM occupancy! */

@@ -33,6 +33,11 @@ static __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + expf(-x));
 }
 
+/* Portable device -inf without MSVC UCRT INFINITY overflow macro (#221-D under NVCC). */
+static __device__ __forceinline__ float neg_inf_f32() {
+    return __int_as_float(static_cast<int>(0xff800000u));
+}
+
 static __device__ __forceinline__ float warp_sum(float v) {
     v += __shfl_xor_sync(0xffffffffu, v, 16);
     v += __shfl_xor_sync(0xffffffffu, v, 8);
@@ -384,10 +389,10 @@ flash_attn_mma_qkv_bf16_kernel(
         for (int jb = 0; jb < 8; ++jb) {
             int c_a = k_row0 + jb * 8 + t;
             int c_b = c_a + 1;
-            float v0a = (c_a < N) ? (s_reg[jb][0] * scale_log2) : -INFINITY;
-            float v0b = (c_b < N) ? (s_reg[jb][1] * scale_log2) : -INFINITY;
-            float v1a = (c_a < N) ? (s_reg[jb][2] * scale_log2) : -INFINITY;
-            float v1b = (c_b < N) ? (s_reg[jb][3] * scale_log2) : -INFINITY;
+            float v0a = (c_a < N) ? (s_reg[jb][0] * scale_log2) : neg_inf_f32();
+            float v0b = (c_b < N) ? (s_reg[jb][1] * scale_log2) : neg_inf_f32();
+            float v1a = (c_a < N) ? (s_reg[jb][2] * scale_log2) : neg_inf_f32();
+            float v1b = (c_b < N) ? (s_reg[jb][3] * scale_log2) : neg_inf_f32();
             s_reg[jb][0] = v0a; s_reg[jb][1] = v0b; s_reg[jb][2] = v1a; s_reg[jb][3] = v1b;
             rm0 = fmaxf(rm0, fmaxf(v0a, v0b));
             rm1 = fmaxf(rm1, fmaxf(v1a, v1b));

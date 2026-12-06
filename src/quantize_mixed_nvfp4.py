@@ -36,23 +36,12 @@ from safetensors.torch import save_file
 
 
 def _load_fdit_lib() -> ctypes.CDLL:
-    candidates = [
-        os.environ.get("FERRITE_DIT_LIB", ""),
-        os.path.expanduser("~/.cache/ferrite-dit/cuda-build/bin/libferrite_dit.so"),
-        os.path.join(os.path.dirname(__file__), "..", "cuda", "build", "bin", "libferrite_dit.so"),
-    ]
-    for p in candidates:
-        if p and os.path.isfile(p):
-            lib = ctypes.CDLL(p)
-            vp, ci, cs = ctypes.c_void_p, ctypes.c_int32, ctypes.c_size_t
-            lib.fdit_fwht256_f32.argtypes = [vp, vp, ci, ci, vp]
-            lib.fdit_fwht256_f32.restype = ci
-            lib.fdit_nvfp4_bscale_bytes.argtypes = [ci, ci]
-            lib.fdit_nvfp4_bscale_bytes.restype = cs
-            lib.fdit_nvfp4_quant_bf16.argtypes = [vp, vp, vp, vp, vp, ci, ci, vp]
-            lib.fdit_nvfp4_quant_bf16.restype = ci
-            return lib
-    raise FileNotFoundError(f"Could not find libferrite_dit.so in {candidates}")
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from src.fdit_cuda_ext import load_lib
+
+    return load_lib()
 
 
 def _read_meta(path: str) -> Dict[str, str]:

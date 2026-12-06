@@ -486,7 +486,7 @@ wxa8_gemm_bf16_fused_kernel(
         } ab;
         uint32_t epi[kGM * (kGN / 2)];
     } smem;
-    __shared__ float s_cb[16];
+    [[maybe_unused]] __shared__ float s_cb[16];
     if constexpr (kBits == 4) {
         if (tid < 16) s_cb[tid] = codebook ? codebook[tid] : (static_cast<float>(tid) - 8.0f);
         __syncthreads();
@@ -505,8 +505,8 @@ wxa8_gemm_bf16_fused_kernel(
     const int8_t* g_a1 = q_x + static_cast<int64_t>(p_a1 ? gm1 : (M - 1)) * K64 + (c_ld << 4);
     const uint8_t* g_w0 = q_w + static_cast<int64_t>(n_base + r0_ld) * w_stride + (static_cast<int64_t>(c_ld) << 3);
     const uint8_t* g_w1 = q_w + static_cast<int64_t>(n_base + r1_ld) * w_stride + (static_cast<int64_t>(c_ld) << 3);
-    const uint8_t* g_h0 = q_w + static_cast<int64_t>(n_base + r0_ld) * w_stride + (K64 >> 1) + (static_cast<int64_t>(c_ld) << 2);
-    const uint8_t* g_h1 = q_w + static_cast<int64_t>(n_base + r1_ld) * w_stride + (K64 >> 1) + (static_cast<int64_t>(c_ld) << 2);
+    [[maybe_unused]] const uint8_t* g_h0 = q_w + static_cast<int64_t>(n_base + r0_ld) * w_stride + (K64 >> 1) + (static_cast<int64_t>(c_ld) << 2);
+    [[maybe_unused]] const uint8_t* g_h1 = q_w + static_cast<int64_t>(n_base + r1_ld) * w_stride + (K64 >> 1) + (static_cast<int64_t>(c_ld) << 2);
     const uint8_t* g_s0 = s_rel + static_cast<int64_t>(n_base + r0_ld) * sr_stride + c_ld;
     const uint8_t* g_s1 = s_rel + static_cast<int64_t>(n_base + r1_ld) * sr_stride + c_ld;
 
@@ -547,7 +547,7 @@ wxa8_gemm_bf16_fused_kernel(
         int cur = kt & 1;
         int nxt = cur ^ 1;
         uint2 lo0_n{}, lo1_n{};
-        uint32_t h0_n = 0u, h1_n = 0u;
+        [[maybe_unused]] uint32_t h0_n = 0u, h1_n = 0u;
         uint8_t s0_n = 0u, s1_n = 0u;
         bool has_nxt = (kt + 1 < num_k);
         if (has_nxt) {

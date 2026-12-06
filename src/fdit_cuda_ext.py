@@ -10,6 +10,73 @@ from typing import Optional, Tuple
 import torch
 
 _LIB: Optional[ctypes.CDLL] = None
+_WIN_DLL_DIRS: list = []
+
+
+def _register_win_dll_dirs(dll_path: str) -> None:
+    """Register DLL search directories on Windows Python 3.8+ (ignores PATH for ctypes.CDLL)."""
+    if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
+        return
+    dll_p = Path(dll_path).resolve()
+    # Inspect the DLL's import table to prefer the exact CUDA major toolkit (13 vs 12) it links against.
+    want_major: Optional[int] = None
+    try:
+        raw = dll_p.read_bytes()
+        if b"cudart64_13.dll" in raw:
+            want_major = 13
+        elif b"cudart64_12.dll" in raw:
+            want_major = 12
+    except OSError:
+        pass
+
+    def _ver_key(p: Path) -> Tuple[int, int, int]:
+        name = p.parent.name if p.name.lower() == "bin" else p.name
+        s = name.lstrip("vV")
+        parts = []
+        for tok in s.replace("_", ".").split("."):
+            if tok.isdigit():
+                parts.append(int(tok))
+        maj = parts[0] if len(parts) > 0 else 0
+        minv = parts[1] if len(parts) > 1 else 0
+        match_pri = 1 if (want_major is not None and maj == want_major) else 0
+        return (match_pri, maj, minv)
+
+    cuda_bins: list[Path] = []
+    for k, v in os.environ.items():
+        if (k == "CUDA_PATH" or k == "CUDA_HOME" or k.startswith("CUDA_PATH_V")) and v:
+            b = Path(v) / "bin"
+            if b.is_dir():
+                cuda_bins.append(b)
+    cuda_root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "NVIDIA GPU Computing Toolkit" / "CUDA"
+    if cuda_root.is_dir():
+        for child in cuda_root.iterdir():
+            b = child / "bin"
+            if b.is_dir():
+                cuda_bins.append(b)
+    cuda_bins.sort(key=_ver_key, reverse=True)
+
+    dirs: list[Path] = [dll_p.parent]
+    dirs.extend(cuda_bins)
+    try:
+        torch_lib = Path(torch.__file__).resolve().parent / "lib"
+        if torch_lib.is_dir():
+            dirs.append(torch_lib)
+    except Exception:
+        pass
+
+    seen = set()
+    for d in dirs:
+        try:
+            key = str(d.resolve()).lower()
+        except OSError:
+            continue
+        if key in seen or not d.is_dir():
+            continue
+        seen.add(key)
+        try:
+            _WIN_DLL_DIRS.append(os.add_dll_directory(str(d)))
+        except OSError:
+            pass
 
 
 def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
@@ -37,6 +104,7 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
                 break
         if path is None:
             raise FileNotFoundError(f"Could not locate {fname} in {candidates}")
+    _register_win_dll_dirs(path)
     lib = ctypes.CDLL(path)
     c_vp, c_i32, c_f32, c_sz = ctypes.c_void_p, ctypes.c_int32, ctypes.c_float, ctypes.c_size_t
     lib.fdit_fwht256_f32.argtypes = [c_vp, c_vp, c_i32, c_i32, c_vp]

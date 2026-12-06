@@ -34,12 +34,12 @@ from src.fdit_cuda_ext import (
 )
 
 CACHE = Path.home() / ".cache" / "ferrite-dit" / "folded"
-F3_I8 = CACHE / "flux3_base_distil4_sr_int8_convrot.safetensors"
-F3_W6 = CACHE / "flux3_base_distil4_sr_mixed_w6a8.safetensors"
-F3_W4 = CACHE / "flux3_base_distil4_sr_mixed_w4a8.safetensors"
-F3_NV = CACHE / "flux3_nvfp4_bal_g16_a085.safetensors"
-F2_W4 = CACHE / "flux2_klein9b_mixed_w4a8.safetensors"
-F2_NV = CACHE / "flux2_klein9b_nvfp4_bal_g16_a065.safetensors"
+F3_I8 = Path(os.environ.get("FDIT_F3_I8", str(CACHE / "flux3_base_distil4_sr_int8_convrot.safetensors")))
+F3_W6 = Path(os.environ.get("FDIT_F3_W6", str(CACHE / "flux3_base_distil4_sr_mixed_w6a8.safetensors")))
+F3_W4 = Path(os.environ.get("FDIT_F3_W4", str(CACHE / "flux3_base_distil4_sr_mixed_w4a8.safetensors")))
+F3_NV = Path(os.environ.get("FDIT_F3_NV", str(CACHE / "flux3_nvfp4_bal_g16_a085.safetensors")))
+F2_W4 = Path(os.environ.get("FDIT_F2_W4", str(CACHE / "flux2_klein9b_mixed_w4a8.safetensors")))
+F2_NV = Path(os.environ.get("FDIT_F2_NV", str(CACHE / "flux2_klein9b_nvfp4_bal_g16_a065.safetensors")))
 VAE_PATH = Path(os.environ.get("FDIT_VAE_PATH", str(Path.home() / "ComfyUI" / "models" / "vae" / "flux2-vae.safetensors")))
 
 
@@ -812,7 +812,7 @@ def test_phase_h_fbc_stream2048_and_nodes(lib: ctypes.CDLL) -> None:
         h = ctypes.c_void_p()
         assert lib.fdit_flux3_create(os.fsencode(str(dp)), ctypes.byref(h)) != 0 and not h.value
         assert lib.fdit_flux3_create(os.fsencode(td), ctypes.byref(h)) != 0 and not h.value
-        assert lib.fdit_flux3_create(b"/dev/null", ctypes.byref(h)) != 0 and not h.value
+        assert lib.fdit_flux3_create(os.fsencode(os.devnull), ctypes.byref(h)) != 0 and not h.value
 
     # 2) FBC C-ABI primitives: guards + exact values + NaN propagation
     stream = torch.cuda.current_stream().cuda_stream
