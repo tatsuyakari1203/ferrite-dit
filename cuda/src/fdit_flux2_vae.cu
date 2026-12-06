@@ -179,6 +179,16 @@ __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + __expf(-x));
 }
 
+__device__ __forceinline__ float silu_fast_f32(float x) {
+    /* Exact on 65,533 / 65,536 (99.995%) finite BF16 values; skips 16-insn IEEE div. */
+    return __fdividef(x, 1.0f + __expf(-x));
+}
+
+static inline bool vae_no_wino_u4() {
+    const char* e = std::getenv("FDIT_VAE_NO_WINO_U4");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+}
+
 /* [128, th, tw] NCHW BF16 -> (z * bn_std + bn_mean) -> unpatchify 2x2 -> [2*th, 2*tw, 32] NHWC BF16.
  * Matches ComfyUI: rearrange("... (c pi pj) i j -> ... c (i pi) (j pj)", pi=2, pj=2). */
 __global__ void vae_bn_unpatchify_kernel(
@@ -526,6 +536,7 @@ __global__ void vae_apply_gn_rows_kernel(
 
 /* Vectorized uint4 (8xBF16) GroupNorm affine apply for power-of-two C (bitmask c = i & (C-1)).
  * Requires 16-B aligned x/dst and C % 8 == 0 (always true here: C in {128,256,512}). */
+template <bool FastSilu = false>
 __global__ void vae_apply_gn_rows_u4_kernel(
     const __nv_bfloat16* __restrict__ x,
     const float* __restrict__ eff_scale,
@@ -533,7 +544,6 @@ __global__ void vae_apply_gn_rows_u4_kernel(
     __nv_bfloat16* __restrict__ dst,
     int32_t W, int32_t C, int32_t row_start, int32_t nrows, int32_t do_silu)
 {
-    const int32_t cmask = C - 1;                 /* C power of two */
     const int32_t cv = C >> 3;                   /* uint4 vectors per pixel (power of two: host-guarded) */
     const int32_t vmask = cv - 1;                /* bitmask index (cv & (cv-1)) == 0 && cv > 0 */
     int64_t total = static_cast<int64_t>(nrows) * W * cv;
@@ -545,21 +555,39 @@ __global__ void vae_apply_gn_rows_u4_kernel(
         int32_t vc = static_cast<int32_t>(i & vmask);   /* bitmask (cv power of two) */
         int32_t c0 = vc << 3;                    /* first channel of this uint4 (no wrap: C%8==0) */
         uint4 u = x4[i];
-        const __nv_bfloat16* b = reinterpret_cast<const __nv_bfloat16*>(&u);
-        uint4 o;
-        __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&o);
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            int32_t c = (c0 + j) & cmask;
-            float v = __bfloat162float(b[j]) * eff_scale[c] + eff_bias[c];
-            __nv_bfloat16 vb = __float2bfloat16(v);
+        float4 s0 = *reinterpret_cast<const float4*>(eff_scale + c0);
+        float4 s1 = *reinterpret_cast<const float4*>(eff_scale + c0 + 4);
+        float4 b0 = *reinterpret_cast<const float4*>(eff_bias + c0);
+        float4 b1 = *reinterpret_cast<const float4*>(eff_bias + c0 + 4);
+        auto proc_pair = [&](uint32_t uw, float sx, float sy, float bx, float by) -> uint32_t {
+            __nv_bfloat162 h;
+            memcpy(&h, &uw, 4);
+            float2 f = __bfloat1622float2(h);
+            __nv_bfloat16 vbx = __float2bfloat16(f.x * sx + bx);
+            __nv_bfloat16 vby = __float2bfloat16(f.y * sy + by);
             if (do_silu) {
-                ob[j] = __float2bfloat16(silu_f32(__bfloat162float(vb)));
-            } else {
-                ob[j] = vb;
+                float fx = __bfloat162float(vbx);
+                float fy = __bfloat162float(vby);
+                if constexpr (FastSilu) {
+                    fx = silu_fast_f32(fx);
+                    fy = silu_fast_f32(fy);
+                } else {
+                    fx = silu_f32(fx);
+                    fy = silu_f32(fy);
+                }
+                vbx = __float2bfloat16(fx);
+                vby = __float2bfloat16(fy);
             }
-        }
-        d4[i] = o;
+            __nv_bfloat162 oh = make_bfloat162(vbx, vby);
+            uint32_t ow;
+            memcpy(&ow, &oh, 4);
+            return ow;
+        };
+        d4[i] = make_uint4(
+            proc_pair(u.x, s0.x, s0.y, b0.x, b0.y),
+            proc_pair(u.y, s0.z, s0.w, b0.z, b0.w),
+            proc_pair(u.z, s1.x, s1.y, b1.x, b1.y),
+            proc_pair(u.w, s1.z, s1.w, b1.z, b1.w));
     }
 }
 
@@ -1648,6 +1676,8 @@ __global__ void vae_wino23_input_u2_f16_kernel(
     }
 }
 
+/* K-22d: 4x4 input kept at uint2 (u4 requires >=96 regs -> 33% occupancy regression on sm_120). */
+
 /* K-20a: EmitGn fuses a deterministic zero-atomic GroupNorm-32 epilogue. When EmitGn==true the kernel
  * accumulates the ROUNDED BF16 values it just stored (matching vae_gn32_stats_coalesced reading DRAM),
  * reduces per-CTA via 2 KiB SMEM, and writes coalesced gn_sum_cta/gn_sq_cta [cta_id*32+g]. Odd tiles
@@ -1840,6 +1870,95 @@ __global__ void vae_wino23_up_input_u2_f16_kernel(
         st_f4_f16x4(v_base + (2 * 3 + c) * p_stride,
                      make_float4((v1.x - v2.x) * kWinoScale, (v1.y - v2.y) * kWinoScale,
                                  (v1.z - v2.z) * kWinoScale, (v1.w - v2.w) * kWinoScale));
+    }
+}
+
+/* K-22d: Vectorized uint4 (8 ch/thread) sparse-9-batch upsample input transform. Bit-exact vs u2_f16 kernel.
+ * In-place overwrite per half h=.x/.y/.z/.w on raw[3][3] uint4 (36 regs), then 9 STG.E.128 stores. */
+__global__ void vae_wino23_up_input_u4_f16_kernel(
+    const __nv_bfloat16* __restrict__ src,   /* 0-based [Hin, Win, Cin] */
+    __half* __restrict__ V,                  /* [9, P, Cin] row-major, x0.25 */
+    int32_t Hin, int32_t Win, int32_t Cin, int32_t tw, int32_t th_t, int32_t ty_base, int32_t cvsh8)
+{
+    const int32_t cvv8 = Cin >> 3;
+    const int32_t tpb = 256 >> cvsh8;
+    const int32_t tx = blockIdx.x * tpb + (threadIdx.x >> cvsh8);
+    if (tx >= tw) return;
+    const int32_t ci8 = threadIdx.x & (cvv8 - 1);
+    const int32_t lty = blockIdx.y;
+    const int32_t p = lty * tw + tx;
+    const int32_t P = th_t * tw;
+    const int64_t p_stride = static_cast<int64_t>(P) * Cin;
+    __half* v_base = V + static_cast<int64_t>(p) * Cin + ci8 * 8;
+
+    const int32_t gy = ty_base + lty;
+    const int32_t iy0 = gy - 1;
+    const int32_t ix0 = tx - 1;
+    const bool interior = (iy0 >= 0 && iy0 + 2 < Hin && ix0 >= 0 && ix0 + 2 < Win);
+
+    auto f2_to_u32 = [](float2 f) -> uint32_t {
+        f.x = fminf(fmaxf(f.x, -65504.0f), 65504.0f);
+        f.y = fminf(fmaxf(f.y, -65504.0f), 65504.0f);
+        __half2 h = __float22half2_rn(f); uint32_t u; memcpy(&u, &h, 4); return u;
+    };
+
+    uint4 raw[3][3];
+    if (interior) {
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            const __nv_bfloat16* row_ptr = src + (static_cast<int64_t>(iy0 + r) * Win + ix0) * Cin + ci8 * 8;
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                raw[r][c] = *reinterpret_cast<const uint4*>(row_ptr + static_cast<int64_t>(c) * Cin);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            const int32_t y = iy0 + r;
+            const bool yok = (y >= 0 && y < Hin);
+            const int64_t rowoff = yok ? static_cast<int64_t>(y) * Win : 0;
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                const int32_t x = ix0 + c;
+                raw[r][c] = (yok && x >= 0 && x < Win)
+                    ? *reinterpret_cast<const uint4*>(src + (rowoff + x) * Cin + ci8 * 8)
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    }
+
+    /* Bit-exact vs u2: transform each channel-pair h with the same row/col transform as
+     * vae_wino23_up_input_u2_f16_kernel, store in res[h][r*3+c], pack uint4 per m=r*3+c. */
+    auto u32_to_f2 = [](uint32_t u) -> float2 {
+        __nv_bfloat162_raw hr{static_cast<unsigned short>(u & 0xFFFFu), static_cast<unsigned short>(u >> 16)}; __nv_bfloat162 h(hr); return __bfloat1622float2(h);
+    };
+    uint32_t res[4][9];
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float2 t[3][3];
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            const float2 da = u32_to_f2(h == 0 ? raw[r][0].x : h == 1 ? raw[r][0].y : h == 2 ? raw[r][0].z : raw[r][0].w);
+            const float2 db = u32_to_f2(h == 0 ? raw[r][1].x : h == 1 ? raw[r][1].y : h == 2 ? raw[r][1].z : raw[r][1].w);
+            const float2 dc = u32_to_f2(h == 0 ? raw[r][2].x : h == 1 ? raw[r][2].y : h == 2 ? raw[r][2].z : raw[r][2].w);
+            t[r][0] = make_float2(da.x - db.x, da.y - db.y);
+            t[r][1] = db;
+            t[r][2] = make_float2(db.x - dc.x, db.y - dc.y);
+        }
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            const float2 v0 = t[0][c], v1 = t[1][c], v2 = t[2][c];
+            res[h][0 * 3 + c] = f2_to_u32(make_float2((v0.x - v1.x) * kWinoScale, (v0.y - v1.y) * kWinoScale));
+            res[h][1 * 3 + c] = f2_to_u32(make_float2(v1.x * kWinoScale, v1.y * kWinoScale));
+            res[h][2 * 3 + c] = f2_to_u32(make_float2((v1.x - v2.x) * kWinoScale, (v1.y - v2.y) * kWinoScale));
+        }
+    }
+
+    /* Emit 9 STG.E.128 (uint4) stores: m = r_out*3 + c_out; component j = res[j][m]. */
+    #pragma unroll
+    for (int m = 0; m < 9; ++m) {
+        *reinterpret_cast<uint4*>(v_base + m * p_stride) = make_uint4(res[0][m], res[1][m], res[2][m], res[3][m]);
     }
 }
 
@@ -3813,8 +3932,13 @@ struct FditFlux2Vae {
                         const __nv_bfloat16* u4_x = x + static_cast<int64_t>(slab_y0) * W * Cin;
                         if ((Cin & (Cin - 1)) == 0 && (Cin & 7) == 0 &&
                             ((((uintptr_t)u4_x | (uintptr_t)norm_slab) & 15u) == 0u)) {
-                            vae_apply_gn_rows_u4_kernel<<<static_cast<uint32_t>(blk_u4), 256, 0, stream>>>(
-                                x, d_gn_eff_s, d_gn_eff_b, norm_slab, W, Cin, slab_y0, slab_h, /*do_silu=*/1);
+                            if (!vae_no_wino_u4()) {
+                                vae_apply_gn_rows_u4_kernel<true><<<static_cast<uint32_t>(blk_u4), 256, 0, stream>>>(
+                                    x, d_gn_eff_s, d_gn_eff_b, norm_slab, W, Cin, slab_y0, slab_h, /*do_silu=*/1);
+                            } else {
+                                vae_apply_gn_rows_u4_kernel<false><<<static_cast<uint32_t>(blk_u4), 256, 0, stream>>>(
+                                    x, d_gn_eff_s, d_gn_eff_b, norm_slab, W, Cin, slab_y0, slab_h, /*do_silu=*/1);
+                            }
                         } else {
                             int64_t blk = (ne + 255LL) / 256LL;
                             if (blk > 4096LL) blk = 4096LL;
@@ -4361,10 +4485,18 @@ struct FditFlux2Vae {
                         return -1;
                     }
                     {
-                        const int32_t cvsh4 = ctz_pow2_i32(cvv4_in);
-                        const int32_t tpb = 256 >> cvsh4;
-                        dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
-                        vae_wino23_up_input_u2_f16_kernel<<<grid, 256, 0, stream>>>(chunk_src, V, Hin, Win, Cin, tw, th_t, ty0, cvsh4);
+                        if (!vae_no_wino_u4() && (Cin >= 128) && (Cin <= 512) && ((Cin & (Cin - 1)) == 0) &&
+                            ((((uintptr_t)chunk_src | (uintptr_t)V) & 15u) == 0u)) {
+                            const int32_t cvsh8 = ctz_pow2_i32(Cin >> 3);
+                            const int32_t tpb = 256 >> cvsh8;
+                            dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
+                            vae_wino23_up_input_u4_f16_kernel<<<grid, 256, 0, stream>>>(chunk_src, V, Hin, Win, Cin, tw, th_t, ty0, cvsh8);
+                        } else {
+                            const int32_t cvsh4 = ctz_pow2_i32(cvv4_in);
+                            const int32_t tpb = 256 >> cvsh4;
+                            dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
+                            vae_wino23_up_input_u2_f16_kernel<<<grid, 256, 0, stream>>>(chunk_src, V, Hin, Win, Cin, tw, th_t, ty0, cvsh4);
+                        }
                     }
                     fe = cudaGetLastError();
                     if (fe != cudaSuccess) { *err_out = fe; return -1; }
