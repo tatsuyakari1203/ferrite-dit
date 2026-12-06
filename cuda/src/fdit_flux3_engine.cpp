@@ -381,7 +381,6 @@ struct FditFlux3Engine {
     /* Optional 1-step CUDA Graph capture cache (FDIT_CUDA_GRAPH=1; zero extra VRAM!). */
     cudaGraphExec_t step_graph = nullptr;
     StepGraphKey graph_key{};
-    cudaStream_t graph_last_stream = nullptr;
     cudaStream_t graph_internal_stream = nullptr;
     cudaEvent_t  graph_sync_ev = nullptr;
     bool graph_warmed = false;
@@ -389,12 +388,12 @@ struct FditFlux3Engine {
 
     void invalidate_graph() {
         if (step_graph) {
-            if (graph_last_stream) (void)cudaStreamSynchronize(graph_last_stream);
-            else if (graph_internal_stream) (void)cudaStreamSynchronize(graph_internal_stream);
+            /* #460 P2-1: forward() and SyncOnEarlyExit already synchronize caller streams before returning,
+             * so never sync a stored caller stream handle that the caller may have destroyed! */
+            if (graph_internal_stream) (void)cudaStreamSynchronize(graph_internal_stream);
             (void)cudaGraphExecDestroy(step_graph);
             step_graph = nullptr;
         }
-        graph_last_stream = nullptr;
         graph_warmed = false;
         graph_capture_failed = false;
     }
@@ -429,6 +428,42 @@ struct FditFlux3Engine {
     bool     nv_1pass_active = false; /* step-scoped flag: true during Step 1..N when FDIT_NVFP4_1PASS=1 */
     bool     nv_1pass_record = false; /* step-scoped flag: true during Step 0 when FDIT_NVFP4_1PASS=1 */
 
+    /* Opt-in First-Block Cache (FBC / Wavespeed): lazy-allocated ONLY when fbc_thr > 0 (0 B when off!). */
+    float    fbc_thr = 0.0f;
+    int32_t  fbc_max_consec = 1;
+    int32_t  fbc_consec = 0;
+    int32_t  fbc_total_skips = 0;
+    float    fbc_last_l1 = -1.0f;
+    bool     fbc_valid = false;
+    int32_t  fbc_cap_img = 0;
+    void*    d_fbc_prev_b0 = nullptr;  /* BF16 [fbc_cap_img, H] */
+    void*    d_fbc_residual = nullptr; /* BF16 [fbc_cap_img, H] */
+    float*   d_fbc_sums2 = nullptr;    /* F32 [2] */
+
+    void free_fbc() {
+        if (d_fbc_prev_b0) { cudaFree(d_fbc_prev_b0); d_fbc_prev_b0 = nullptr; }
+        if (d_fbc_residual) { cudaFree(d_fbc_residual); d_fbc_residual = nullptr; }
+        if (d_fbc_sums2) { cudaFree(d_fbc_sums2); d_fbc_sums2 = nullptr; }
+        fbc_cap_img = 0;
+        fbc_valid = false;
+        fbc_consec = 0;
+        fbc_last_l1 = -1.0f;
+    }
+
+    bool ensure_fbc(int32_t n_img) {
+        if (n_img <= fbc_cap_img && d_fbc_prev_b0 && d_fbc_residual && d_fbc_sums2) return true;
+        free_fbc();
+        size_t nb = static_cast<size_t>(n_img) * static_cast<size_t>(H) * 2u;
+        if (cudaMalloc(&d_fbc_prev_b0, nb) != cudaSuccess ||
+            cudaMalloc(&d_fbc_residual, nb) != cudaSuccess ||
+            cudaMalloc(&d_fbc_sums2, 2u * sizeof(float)) != cudaSuccess) {
+            free_fbc();
+            return false;
+        }
+        fbc_cap_img = n_img;
+        return true;
+    }
+
     /* Small fixed modulation scratch (~1 MiB); 3 separate d_temb slots avoid NonBlocking stream race (#282 P1-1)! */
     void* d_temb[3] = {nullptr, nullptr, nullptr}; /* BF16 [256] x 3 */
     __nv_bfloat16* h_temb_pinned[3] = {nullptr, nullptr, nullptr};
@@ -458,6 +493,7 @@ struct FditFlux3Engine {
 
     void free_scratch() {
         invalidate_graph();
+        free_fbc();
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         cf(d_xq); cf(d_xsc); cf(d_qkv); cf(d_mlp); cf(d_attn); cf(d_out);
         cf(d_x_joint); cf(d_img_tok); cf(d_txt_states); cf(d_txt_in_cache); cf(d_patch_tmp);
@@ -1516,6 +1552,33 @@ FDIT_API void fdit_flux3_set_attn_callback(FditFlux3Engine* engine, FditAttnCall
     engine->attn_ctx = user_ctx;
 }
 
+FDIT_API void fdit_flux3_set_fbc(FditFlux3Engine* engine, float rel_l1_thr, int32_t max_consecutive_skips) {
+    if (!engine) return;
+    if (!isfinite(rel_l1_thr) || rel_l1_thr <= 0.0f) {
+        engine->fbc_thr = 0.0f;
+        return;
+    }
+    engine->fbc_thr = rel_l1_thr;
+    engine->fbc_max_consec = (max_consecutive_skips > 0) ? max_consecutive_skips : 1;
+    engine->invalidate_graph();
+}
+
+FDIT_API void fdit_flux3_reset_fbc(FditFlux3Engine* engine) {
+    if (!engine) return;
+    engine->fbc_valid = false;
+    engine->fbc_consec = 0;
+    engine->fbc_total_skips = 0;
+    engine->fbc_last_l1 = -1.0f;
+}
+
+FDIT_API int32_t fdit_flux3_get_fbc_skips(const FditFlux3Engine* engine) {
+    return engine ? engine->fbc_total_skips : 0;
+}
+
+FDIT_API float fdit_flux3_get_fbc_last_l1(const FditFlux3Engine* engine) {
+    return engine ? engine->fbc_last_l1 : -1.0f;
+}
+
 FDIT_API int32_t fdit_flux3_get_stats(const FditFlux3Engine* engine, FditFlux3Stats* out_stats) {
     if (!engine || !out_stats) return -1;
     out_stats->load_ms = engine->load_ms;
@@ -1577,9 +1640,10 @@ FDIT_API int32_t fdit_flux3_forward(
         /* Execute a heavy step body either eagerly or via 1-step opt-in CUDA Graph (FDIT_CUDA_GRAPH=1).
          * Note: d_patch_tmp holds pre-transposed x_in on entry and pre-transposed output on exit,
          * so the captured graph is pointer-invariant to caller x_in/out allocations (0 B extra VRAM!). */
+        const bool want_fbc = (eng->fbc_thr > 0.0f) && (eng->depth_single > 1);
         const bool want_nv_1pass = (eng->nvfp4_count > 0) && env_flag_enabled("FDIT_NVFP4_1PASS");
         const bool want_graph = env_flag_enabled("FDIT_CUDA_GRAPH") &&
-            eng->attn_cb == nullptr && !eng->has_streamed_blocks();
+            eng->attn_cb == nullptr && !eng->has_streamed_blocks() && !want_fbc;
         cudaStreamCaptureStatus outer_cap = cudaStreamCaptureStatusActive;
         const bool outer_capturing = (cudaStreamIsCapturing(stream, &outer_cap) == cudaSuccess &&
                                       outer_cap != cudaStreamCaptureStatusNone);
@@ -1590,7 +1654,47 @@ FDIT_API int32_t fdit_flux3_forward(
         };
         if (eng->cached_pos_h != lat_h || eng->cached_pos_w != lat_w || eng->cached_pos_t != txt_len) {
             eng->nv_ts_valid = false;
+            eng->fbc_valid = false;
+            eng->fbc_consec = 0;
         }
+        const bool fbc_active = want_fbc && !outer_capturing && eng->ensure_fbc(n_img);
+        auto fbc_eval_after_b0 = [&](void* img_joint_ptr, size_t img_bytes_sz, bool is_new_txt,
+                                     bool& out_skipped, bool& out_record, cudaStream_t st) -> cudaError_t {
+            out_skipped = false;
+            out_record = false;
+            if (!fbc_active) return cudaSuccess;
+            const int64_t ne64 = static_cast<int64_t>(n_img) * static_cast<int64_t>(eng->H);
+            if (ne64 > static_cast<int64_t>(INT32_MAX)) return cudaSuccess;
+            const int32_t ne = static_cast<int32_t>(ne64);
+            if (eng->fbc_valid && !is_new_txt && eng->fbc_consec < eng->fbc_max_consec) {
+                cudaError_t fe = fdit_fbc_delta_l1_bf16(
+                    img_joint_ptr, eng->d_img_tok, eng->d_fbc_prev_b0, eng->d_fbc_sums2, ne, st);
+                if (fe != cudaSuccess) return fe;
+                float hs[2] = {0.0f, 0.0f};
+                fe = cudaMemcpyAsync(hs, eng->d_fbc_sums2, sizeof(hs), cudaMemcpyDeviceToHost, st);
+                if (fe != cudaSuccess) return fe;
+                fe = cudaStreamSynchronize(st);
+                if (fe != cudaSuccess) return fe;
+                float rel_l1 = (isfinite(hs[0]) && isfinite(hs[1]) && hs[1] > 1e-6f) ? (hs[0] / hs[1]) : 1e9f;
+                eng->fbc_last_l1 = rel_l1;
+                if (rel_l1 < eng->fbc_thr) {
+                    fe = fdit_add_bf16(img_joint_ptr, eng->d_fbc_residual, img_joint_ptr, ne, st);
+                    if (fe != cudaSuccess) return fe;
+                    eng->fbc_consec++;
+                    eng->fbc_total_skips++;
+                    out_skipped = true;
+                    return cudaSuccess;
+                }
+            } else {
+                eng->fbc_last_l1 = eng->fbc_valid ? -2.0f : -1.0f;
+            }
+            cudaError_t fe = fdit_sub_bf16(img_joint_ptr, eng->d_img_tok, eng->d_fbc_prev_b0, ne, st);
+            if (fe != cudaSuccess) return fe;
+            fe = cudaMemcpyAsync(eng->d_img_tok, img_joint_ptr, img_bytes_sz, cudaMemcpyDeviceToDevice, st);
+            if (fe != cudaSuccess) return fe;
+            out_record = true;
+            return cudaSuccess;
+        };
         eng->nv_1pass_active = false;
         eng->nv_1pass_record = false;
         if (want_graph && !(cur_gkey == eng->graph_key)) {
@@ -1672,7 +1776,6 @@ FDIT_API int32_t fdit_flux3_forward(
                 }
                 eng->graph_key = cur_gkey;
             }
-            eng->graph_last_stream = gstream;
             cudaError_t el = cudaGraphLaunch(eng->step_graph, gstream);
             if (el != cudaSuccess) return -205;
             if (stream == nullptr) {
@@ -1835,8 +1938,13 @@ FDIT_API int32_t fdit_flux3_forward(
                                      eng->d_img_tok, img_bytes, cudaMemcpyDeviceToDevice, st);
                 if (be != cudaSuccess) return -51;
 
+                if (need_txt) {
+                    eng->fbc_valid = false; eng->fbc_consec = 0; eng->fbc_total_skips = 0; eng->fbc_last_l1 = -1.0f;
+                }
+                void* f2_img_joint = static_cast<uint8_t*>(eng->d_x_joint) + txt_bytes;
+                bool fbc_skipped = false, fbc_record = false;
                 for (int32_t i = 0; i < n_sres; ++i) {
-                    if (!eng->stream_sync_mode && n_sst > 0 && i == n_sres - 1 && !s0_prefetched) {
+                    if (!eng->stream_sync_mode && n_sst > 0 && i == n_sres - 1 && !s0_prefetched && !(fbc_active && i == 0)) {
                         be = eng->streamer.prefetch(0, eng->f2_single_streamed[0].pinned->ptr,
                                                     eng->f2_single_streamed[0].pinned->bytes);
                         if (be != cudaSuccess) return -100 - n_sres;
@@ -1845,8 +1953,13 @@ FDIT_API int32_t fdit_flux3_forward(
                     bool is_bnd = (i < 2 || i >= eng->depth_single - 2);
                     be = eng->run_f2_single_block(eng->f2_single_blocks[static_cast<size_t>(i)], n_tot, is_bnd, st);
                     if (be != cudaSuccess) return -100 - i;
+                    if (fbc_active && i == 0) {
+                        be = fbc_eval_after_b0(f2_img_joint, img_bytes, need_txt, fbc_skipped, fbc_record, st);
+                        if (be != cudaSuccess) return -198;
+                        if (fbc_skipped) break;
+                    }
                 }
-                if (n_sst > 0) {
+                if (!fbc_skipped && n_sst > 0) {
                     if (!s0_prefetched) {
                         be = eng->streamer.prefetch(0, eng->f2_single_streamed[0].pinned->ptr,
                                                     eng->f2_single_streamed[0].pinned->bytes);
@@ -1854,22 +1967,33 @@ FDIT_API int32_t fdit_flux3_forward(
                     }
                     for (int32_t si = 0; si < n_sst; ++si) {
                         const int cur = si & 1, nxt = cur ^ 1;
-                        if (!eng->stream_sync_mode && si + 1 < n_sst) {
+                        const int32_t gi = n_sres + si;
+                        const bool defer_pf = (fbc_active && gi == 0);
+                        if (!eng->stream_sync_mode && !defer_pf && si + 1 < n_sst) {
                             be = eng->streamer.prefetch(nxt, eng->f2_single_streamed[static_cast<size_t>(si + 1)].pinned->ptr,
                                                         eng->f2_single_streamed[static_cast<size_t>(si + 1)].pinned->bytes);
-                            if (be != cudaSuccess) return -100 - (n_sres + si);
+                            if (be != cudaSuccess) return -100 - gi;
                         }
                         void* dev_p = nullptr;
                         be = eng->streamer.acquire(cur, st, &dev_p);
-                        if (be != cudaSuccess) return -100 - (n_sres + si);
+                        if (be != cudaSuccess) return -100 - gi;
                         Flux2SingleBlockW tmp = eng->f2_single_streamed[static_cast<size_t>(si)].rebase(
                             static_cast<uint8_t*>(dev_p), eng->H, eng->mlp_h);
-                        int32_t gi = n_sres + si;
                         bool is_bnd = (gi < 2 || gi >= eng->depth_single - 2);
                         be = eng->run_f2_single_block(tmp, n_tot, is_bnd, st);
                         if (be != cudaSuccess) return -100 - gi;
                         be = eng->streamer.release(cur, st);
                         if (be != cudaSuccess) return -100 - gi;
+                        if (defer_pf) {
+                            be = fbc_eval_after_b0(f2_img_joint, img_bytes, need_txt, fbc_skipped, fbc_record, st);
+                            if (be != cudaSuccess) return -198;
+                            if (fbc_skipped) break;
+                            if (!eng->stream_sync_mode && si + 1 < n_sst) {
+                                be = eng->streamer.prefetch(nxt, eng->f2_single_streamed[static_cast<size_t>(si + 1)].pinned->ptr,
+                                                            eng->f2_single_streamed[static_cast<size_t>(si + 1)].pinned->bytes);
+                                if (be != cudaSuccess) return -100 - gi;
+                            }
+                        }
                         if (eng->stream_sync_mode && si + 1 < n_sst) {
                             be = cudaStreamSynchronize(st);
                             if (be != cudaSuccess) return -100 - gi;
@@ -1878,6 +2002,13 @@ FDIT_API int32_t fdit_flux3_forward(
                             if (be != cudaSuccess) return -100 - gi;
                         }
                     }
+                }
+                if (fbc_record) {
+                    be = fdit_sub_bf16(f2_img_joint, eng->d_img_tok, eng->d_fbc_residual,
+                                       static_cast<int32_t>(static_cast<int64_t>(n_img) * eng->H), st);
+                    if (be != cudaSuccess) return -199;
+                    eng->fbc_valid = true;
+                    eng->fbc_consec = 0;
                 }
 
                 be = eng->compute_mod(eng->d_vec_img, eng->final_mod, eng->d_mod_fin, st);
@@ -2029,9 +2160,13 @@ FDIT_API int32_t fdit_flux3_forward(
                                  eng->d_txt_states, txt_bytes, cudaMemcpyDeviceToDevice, st);
             if (be != cudaSuccess) return -51;
 
-            /* 8. 28x single_blocks (joint [image, txt] self-attention; first 2 & last 2 are boundary blocks!) */
+            /* 8. 28x single_blocks (joint [image, txt] self-attention + optional First-Block Cache!) */
+            if (need_txt) {
+                eng->fbc_valid = false; eng->fbc_consec = 0; eng->fbc_total_skips = 0; eng->fbc_last_l1 = -1.0f;
+            }
+            bool fbc_skipped = false, fbc_record = false;
             for (int32_t i = 0; i < n_sres; ++i) {
-                if (!eng->stream_sync_mode && n_sst > 0 && i == n_sres - 1 && !s0_prefetched) {
+                if (!eng->stream_sync_mode && n_sst > 0 && i == n_sres - 1 && !s0_prefetched && !(fbc_active && i == 0)) {
                     be = eng->streamer.prefetch(0, eng->single_streamed[0].pinned->ptr,
                                                 eng->single_streamed[0].pinned->bytes);
                     if (be != cudaSuccess) return -100 - n_sres;
@@ -2041,8 +2176,13 @@ FDIT_API int32_t fdit_flux3_forward(
                 be = eng->run_block(eng->single_blocks[static_cast<size_t>(i)], eng->d_x_joint,
                                     n_tot, n_img, eng->d_mod_si, eng->d_mod_st, eng->d_pos_joint, is_bnd, st);
                 if (be != cudaSuccess) return -100 - i;
+                if (fbc_active && i == 0) {
+                    be = fbc_eval_after_b0(eng->d_x_joint, img_bytes, need_txt, fbc_skipped, fbc_record, st);
+                    if (be != cudaSuccess) return -198;
+                    if (fbc_skipped) break;
+                }
             }
-            if (n_sst > 0) {
+            if (!fbc_skipped && n_sst > 0) {
                 if (!s0_prefetched) {
                     be = eng->streamer.prefetch(0, eng->single_streamed[0].pinned->ptr,
                                                 eng->single_streamed[0].pinned->bytes);
@@ -2050,21 +2190,32 @@ FDIT_API int32_t fdit_flux3_forward(
                 }
                 for (int32_t si = 0; si < n_sst; ++si) {
                     const int cur = si & 1, nxt = cur ^ 1;
-                    if (!eng->stream_sync_mode && si + 1 < n_sst) {
+                    const int32_t gi = n_sres + si;
+                    const bool defer_pf = (fbc_active && gi == 0);
+                    if (!eng->stream_sync_mode && !defer_pf && si + 1 < n_sst) {
                         be = eng->streamer.prefetch(nxt, eng->single_streamed[static_cast<size_t>(si + 1)].pinned->ptr,
                                                     eng->single_streamed[static_cast<size_t>(si + 1)].pinned->bytes);
-                        if (be != cudaSuccess) return -100 - (n_sres + si);
+                        if (be != cudaSuccess) return -100 - gi;
                     }
                     void* dev_p = nullptr;
                     be = eng->streamer.acquire(cur, st, &dev_p);
-                    if (be != cudaSuccess) return -100 - (n_sres + si);
+                    if (be != cudaSuccess) return -100 - gi;
                     Flux3BlockW tmp = eng->single_streamed[static_cast<size_t>(si)].rebase(static_cast<uint8_t*>(dev_p));
-                    int32_t gi = n_sres + si;
                     bool is_bnd = (gi < 2 || gi >= eng->depth_single - 2);
                     be = eng->run_block(tmp, eng->d_x_joint, n_tot, n_img, eng->d_mod_si, eng->d_mod_st, eng->d_pos_joint, is_bnd, st);
                     if (be != cudaSuccess) return -100 - gi;
                     be = eng->streamer.release(cur, st);
                     if (be != cudaSuccess) return -100 - gi;
+                    if (defer_pf) {
+                        be = fbc_eval_after_b0(eng->d_x_joint, img_bytes, need_txt, fbc_skipped, fbc_record, st);
+                        if (be != cudaSuccess) return -198;
+                        if (fbc_skipped) break;
+                        if (!eng->stream_sync_mode && si + 1 < n_sst) {
+                            be = eng->streamer.prefetch(nxt, eng->single_streamed[static_cast<size_t>(si + 1)].pinned->ptr,
+                                                        eng->single_streamed[static_cast<size_t>(si + 1)].pinned->bytes);
+                            if (be != cudaSuccess) return -100 - gi;
+                        }
+                    }
                     if (eng->stream_sync_mode && si + 1 < n_sst) {
                         be = cudaStreamSynchronize(st);
                         if (be != cudaSuccess) return -100 - gi;
@@ -2073,6 +2224,13 @@ FDIT_API int32_t fdit_flux3_forward(
                         if (be != cudaSuccess) return -100 - gi;
                     }
                 }
+            }
+            if (fbc_record) {
+                be = fdit_sub_bf16(eng->d_x_joint, eng->d_img_tok, eng->d_fbc_residual,
+                                   static_cast<int32_t>(static_cast<int64_t>(n_img) * eng->H), st);
+                if (be != cudaSuccess) return -199;
+                eng->fbc_valid = true;
+                eng->fbc_consec = 0;
             }
 
             /* 9. FinalLayer (image tokens only): adaLN(shift, scale) -> linear -> [HW, 128] */

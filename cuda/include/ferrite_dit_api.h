@@ -272,6 +272,20 @@ FDIT_API cudaError_t fdit_silu_bf16(const void* in_bf16, void* out_bf16, int32_t
 /* Elementwise add on BF16 tensor [n]: out[i] = a[i] + b[i]. */
 FDIT_API cudaError_t fdit_add_bf16(const void* a_bf16, const void* b_bf16, void* out_bf16, int32_t n, cudaStream_t stream);
 
+/* Elementwise subtract on BF16 tensor [n]: out[i] = a[i] - b[i]. */
+FDIT_API cudaError_t fdit_sub_bf16(const void* a_bf16, const void* b_bf16, void* out_bf16, int32_t n, cudaStream_t stream);
+
+/* Compute L1 delta sums for First-Block Cache (FBC):
+ *   sums2_dev_f32[0] = sum(|(after_b0[i] - before_b0[i]) - prev_delta[i]|)
+ *   sums2_dev_f32[1] = sum(|prev_delta[i]|). */
+FDIT_API cudaError_t fdit_fbc_delta_l1_bf16(
+    const void* after_b0_bf16,
+    const void* before_b0_bf16,
+    const void* prev_delta_bf16,
+    float* sums2_dev_f32,
+    int32_t n,
+    cudaStream_t stream);
+
 /* Transpose [C, HW] <-> [HW, C] in BF16 (patch latent layout conversion). */
 FDIT_API cudaError_t fdit_transpose_2d_bf16(const void* in_bf16, void* out_bf16, int32_t rows, int32_t cols, cudaStream_t stream);
 
@@ -316,6 +330,12 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
 FDIT_API void    fdit_flux3_set_attn_mode(FditFlux3Engine* engine, int32_t mode, float sol_tau, int32_t keep_boundary);
 FDIT_API void    fdit_flux3_set_sparge_sim(FditFlux3Engine* engine, float k_sim_thr);
 FDIT_API void    fdit_flux3_set_attn_callback(FditFlux3Engine* engine, FditAttnCallback cb, void* user_ctx);
+/* Opt-in First-Block Cache (FBC / Wavespeed): skips single_blocks[1..N-1] and reuses cached residual
+ * when relative L1 change of single_blocks[0] image-token delta < rel_l1_thr (<= 0 disables). */
+FDIT_API void    fdit_flux3_set_fbc(FditFlux3Engine* engine, float rel_l1_thr, int32_t max_consecutive_skips);
+FDIT_API void    fdit_flux3_reset_fbc(FditFlux3Engine* engine);
+FDIT_API int32_t fdit_flux3_get_fbc_skips(const FditFlux3Engine* engine);
+FDIT_API float   fdit_flux3_get_fbc_last_l1(const FditFlux3Engine* engine);
 FDIT_API int32_t fdit_flux3_get_stats(const FditFlux3Engine* engine, FditFlux3Stats* out_stats);
 
 /* Run one full 43-block FLUX.3 denoising step (B=1, no-ref t2i; txt_states cached automatically when reuse_txt != 0!).

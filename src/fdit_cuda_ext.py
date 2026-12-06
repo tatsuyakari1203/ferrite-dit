@@ -85,6 +85,18 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
     lib.fdit_flux3_set_attn_mode.restype = None
     lib.fdit_flux3_set_sparge_sim.argtypes = [c_vp, c_f32]
     lib.fdit_flux3_set_sparge_sim.restype = None
+    lib.fdit_flux3_set_fbc.argtypes = [c_vp, c_f32, c_i32]
+    lib.fdit_flux3_set_fbc.restype = None
+    lib.fdit_flux3_reset_fbc.argtypes = [c_vp]
+    lib.fdit_flux3_reset_fbc.restype = None
+    lib.fdit_flux3_get_fbc_skips.argtypes = [c_vp]
+    lib.fdit_flux3_get_fbc_skips.restype = c_i32
+    lib.fdit_flux3_get_fbc_last_l1.argtypes = [c_vp]
+    lib.fdit_flux3_get_fbc_last_l1.restype = c_f32
+    lib.fdit_sub_bf16.argtypes = [c_vp, c_vp, c_vp, c_i32, c_vp]
+    lib.fdit_sub_bf16.restype = c_i32
+    lib.fdit_fbc_delta_l1_bf16.argtypes = [c_vp, c_vp, c_vp, c_vp, c_i32, c_vp]
+    lib.fdit_fbc_delta_l1_bf16.restype = c_i32
     lib.fdit_flux3_get_stats.argtypes = [c_vp, ctypes.POINTER(FditFlux3Stats)]
     lib.fdit_flux3_get_stats.restype = c_i32
     lib.fdit_flux3_forward.argtypes = [
@@ -264,6 +276,28 @@ class FditFlux3Runner:
         if not self._handle.value:
             raise RuntimeError("FditFlux3Runner is closed")
         self._lib.fdit_flux3_set_sparge_sim(self._handle, float(k_sim_thr))
+
+    def set_fbc(self, rel_l1_thr: float = 0.0, max_consecutive_skips: int = 1) -> None:
+        if not self._handle.value:
+            raise RuntimeError("FditFlux3Runner is closed")
+        self._lib.fdit_flux3_set_fbc(self._handle, float(rel_l1_thr), int(max_consecutive_skips))
+
+    def reset_fbc(self) -> None:
+        if not self._handle.value:
+            raise RuntimeError("FditFlux3Runner is closed")
+        self._lib.fdit_flux3_reset_fbc(self._handle)
+
+    @property
+    def fbc_skips(self) -> int:
+        if not self._handle.value:
+            return 0
+        return int(self._lib.fdit_flux3_get_fbc_skips(self._handle))
+
+    @property
+    def fbc_last_l1(self) -> float:
+        if not self._handle.value:
+            return -1.0
+        return float(self._lib.fdit_flux3_get_fbc_last_l1(self._handle))
 
     def stats(self) -> FditFlux3Stats:
         if not self._handle.value:

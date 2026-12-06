@@ -1,9 +1,14 @@
-# Windows 10/11 Native Build Script (MSVC 2022 + CUDA 12.x/13.x Toolkit)
-# Produces: build-win\bin\Release\ferrite_dit.dll, test_fwht256.exe, ferrite_dit_cli.exe
+# Windows 10/11 Native Build Script (MSVC 2022 + CUDA 12.x/13.x Toolkit, CMake >= 3.22)
+# Builds dual-arch sm_86 (RTX 3060 8/12GB) + sm_120 (RTX 5060 Ti 16GB):
+#   - ferrite_dit.dll  (includes FLUX.2/3 engine + INT8/W6A8/W4A8/NVFP4 + Sage/Sol/Sparge +
+#                       async pinned-ring streaming + CudaGraph + FBC + zero-cuDNN Hann Tiled BF16 VAE)
+#   - ferrite_dit_cli.exe (standalone zero-Python E2E DiT + VAE -> PNG/PPM CLI)
+#   - test_fwht256.exe    (bit-exact FWHT-256 + memory bandwidth unit test)
 param(
     [string]$Archs = "86;120",
     [string]$BuildDir = "build-win",
-    [string]$Config = "Release"
+    [string]$Config = "Release",
+    [int]$ExpectedExports = 48
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,5 +22,32 @@ cmake -S $CudaSrc -B $OutDir `
 
 cmake --build $OutDir --config $Config --parallel
 
-Write-Host "Built successfully:"
-Get-ChildItem (Join-Path $OutDir "bin\$Config") -ErrorAction SilentlyContinue | Format-Table Name, Length
+$BinDir = Join-Path $OutDir "bin\$Config"
+if (-not (Test-Path $BinDir)) {
+    $BinDir = Join-Path $OutDir "bin"
+}
+
+$Required = @("ferrite_dit.dll", "ferrite_dit_cli.exe", "test_fwht256.exe")
+foreach ($f in $Required) {
+    $p = Join-Path $BinDir $f
+    if (-not (Test-Path $p)) {
+        throw "Missing expected build artifact: $p"
+    }
+}
+
+Write-Host "Built successfully in ${BinDir}:"
+Get-ChildItem $BinDir | Where-Object { $Required -contains $_.Name } | Format-Table Name, Length
+
+# Verify exported FDIT_API count when MSVC dumpbin is available in Developer PowerShell
+$dumpbin = Get-Command dumpbin -ErrorAction SilentlyContinue
+if ($dumpbin) {
+    $dllPath = Join-Path $BinDir "ferrite_dit.dll"
+    $exports = & dumpbin /nologo /exports $dllPath | Select-String -Pattern "\bfdit_[a-z0-9_]+\b"
+    $count = ($exports | Measure-Object).Count
+    Write-Host "Exported fdit_* C ABI symbols: $count (expected >= $ExpectedExports)"
+    if ($count -lt $ExpectedExports) {
+        throw "Export count mismatch: got $count, expected >= $ExpectedExports"
+    }
+} else {
+    Write-Host "Note: dumpbin not in PATH; skipping DLL export count verification."
+}

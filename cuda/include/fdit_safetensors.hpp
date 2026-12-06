@@ -21,6 +21,9 @@
   #ifndef WIN32_LEAN_AND_MEAN
     #define WIN32_LEAN_AND_MEAN
   #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
   #include <windows.h>
 #else
   #include <fcntl.h>
@@ -68,7 +71,7 @@ struct MappedFile {
         fd = ::open(path, O_RDONLY);
         if (fd < 0) return false;
         struct stat st{};
-        if (::fstat(fd, &st) != 0 || st.st_size <= 0) { close_file(); return false; }
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) { close_file(); return false; }
         size = static_cast<size_t>(st.st_size);
         void* p = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) { close_file(); return false; }
@@ -224,7 +227,8 @@ inline bool parse_safetensors_header(
                 (void)cur.consume(',');
             }
             if (info.end < info.begin || info.end > file_size - data_base_off) return false;
-            out_map.emplace(std::move(name), std::move(info));
+            /* #460 P2-2: reject duplicate tensor names rather than silently dropping the second entry. */
+            if (!out_map.emplace(std::move(name), std::move(info)).second) return false;
         }
         if (cur.consume('}')) break;
         if (!cur.consume(',')) return false;

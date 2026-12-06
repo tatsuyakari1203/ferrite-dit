@@ -860,6 +860,8 @@ struct FditFlux2Vae {
         /* 2. If Cin == 2*Cout (512->256 or 256->128), overwrite first half of d_buf_a with nin_shortcut(x)
          *    chunk-by-chunk via d_im2col staging (mathematically 100% disjoint, ZERO extra VRAM!). */
         if (rb.has_shortcut) {
+            /* #460 P2-3: lock in-place disjoint overwrite invariant (512->256, 256->128). */
+            if (rb.shortcut.c_in < rb.shortcut.c_out) return cudaErrorInvalidValue;
             int32_t npix = H * W;
             int32_t chunk_pix = static_cast<int32_t>(im2col_bytes / (static_cast<size_t>(rb.shortcut.c_out) * 2u));
             if (chunk_pix < 1) chunk_pix = 1;
@@ -1205,6 +1207,8 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
     cudaStream_t stream)
 {
     if (!vae || !latent_bf16 || !out_rgb8_host) return -1;
+    /* #460 P2-4: lat_h/lat_w <= 1024 (up to 16384x16384; multi-tile host acc+wsum is ~16 B/px,
+     * i.e. 256 MiB @ 4096^2 and up to ~4.3 GiB @ 16384^2, caught cleanly via std::bad_alloc -> -99). */
     if (lat_h <= 0 || lat_w <= 0 || lat_h > 1024 || lat_w > 1024) return -1;
     if (!isfinite(gn_blend_alpha)) return -1;
     if (gn_blend_alpha < 0.0f) gn_blend_alpha = 0.0f;

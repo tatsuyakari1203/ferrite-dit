@@ -864,6 +864,59 @@ FDIT_API cudaError_t fdit_silu_bf16(const void* in_bf16, void* out_bf16, int32_t
     return cudaGetLastError();
 }
 
+__global__ void sub_bf16_kernel(
+    const __nv_bfloat16* __restrict__ a,
+    const __nv_bfloat16* __restrict__ b,
+    __nv_bfloat16* __restrict__ out,
+    int32_t n)
+{
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = __float2bfloat16(__bfloat162float(a[i]) - __bfloat162float(b[i]));
+    }
+}
+
+__global__ void fbc_delta_l1_kernel(
+    const __nv_bfloat16* __restrict__ after_b0,
+    const __nv_bfloat16* __restrict__ before_b0,
+    const __nv_bfloat16* __restrict__ prev_delta,
+    float* __restrict__ sums2,
+    int32_t n)
+{
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    float s_diff = 0.0f;
+    float s_ref = 0.0f;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        float cur = __bfloat162float(after_b0[i]) - __bfloat162float(before_b0[i]);
+        float prv = __bfloat162float(prev_delta[i]);
+        s_diff += fabsf(cur - prv);
+        s_ref  += fabsf(prv);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        s_diff += __shfl_down_sync(0xffffffffu, s_diff, off);
+        s_ref  += __shfl_down_sync(0xffffffffu, s_ref, off);
+    }
+    __shared__ float sd[8], sr[8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) { sd[warp] = s_diff; sr[warp] = s_ref; }
+    __syncthreads();
+    if (warp == 0) {
+        int nw = blockDim.x >> 5;
+        float bd = (lane < nw) ? sd[lane] : 0.0f;
+        float br = (lane < nw) ? sr[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            bd += __shfl_down_sync(0xffffffffu, bd, off);
+            br += __shfl_down_sync(0xffffffffu, br, off);
+        }
+        if (lane == 0) {
+            atomicAdd(&sums2[0], bd);
+            atomicAdd(&sums2[1], br);
+        }
+    }
+}
+
 FDIT_API cudaError_t fdit_add_bf16(const void* a_bf16, const void* b_bf16, void* out_bf16, int32_t n, cudaStream_t stream) {
     if (!a_bf16 || !b_bf16 || !out_bf16 || n <= 0) return cudaErrorInvalidValue;
     int64_t grid = (static_cast<int64_t>(n) + 255) / 256;
@@ -872,6 +925,40 @@ FDIT_API cudaError_t fdit_add_bf16(const void* a_bf16, const void* b_bf16, void*
         static_cast<const __nv_bfloat16*>(a_bf16),
         static_cast<const __nv_bfloat16*>(b_bf16),
         static_cast<__nv_bfloat16*>(out_bf16), n);
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_sub_bf16(const void* a_bf16, const void* b_bf16, void* out_bf16, int32_t n, cudaStream_t stream) {
+    if (!a_bf16 || !b_bf16 || !out_bf16 || n <= 0) return cudaErrorInvalidValue;
+    int64_t grid = (static_cast<int64_t>(n) + 255) / 256;
+    if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
+    sub_bf16_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(a_bf16),
+        static_cast<const __nv_bfloat16*>(b_bf16),
+        static_cast<__nv_bfloat16*>(out_bf16), n);
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_fbc_delta_l1_bf16(
+    const void* after_b0_bf16,
+    const void* before_b0_bf16,
+    const void* prev_delta_bf16,
+    float* sums2_dev_f32,
+    int32_t n,
+    cudaStream_t stream)
+{
+    if (!after_b0_bf16 || !before_b0_bf16 || !prev_delta_bf16 || !sums2_dev_f32 || n <= 0)
+        return cudaErrorInvalidValue;
+    if ((reinterpret_cast<uintptr_t>(sums2_dev_f32) & 3u) != 0u) return cudaErrorMisalignedAddress;
+    cudaError_t e = cudaMemsetAsync(sums2_dev_f32, 0, 2u * sizeof(float), stream);
+    if (e != cudaSuccess) return e;
+    int64_t blocks = (static_cast<int64_t>(n) + 255LL) / 256LL;
+    if (blocks > 512LL) blocks = 512LL;
+    fbc_delta_l1_kernel<<<static_cast<uint32_t>(blocks), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(after_b0_bf16),
+        static_cast<const __nv_bfloat16*>(before_b0_bf16),
+        static_cast<const __nv_bfloat16*>(prev_delta_bf16),
+        sums2_dev_f32, n);
     return cudaGetLastError();
 }
 
