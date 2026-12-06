@@ -1800,10 +1800,96 @@ static void vae_disk_save(const std::string& key, int idx, uint64_t sig) {
 
 } /* namespace */
 
+/* K-14c: per-device one-time claim mask for the overlapped cuBLASLt warmup thread. */
+static std::atomic<uint64_t> g_vae_lt_warmed_mask{0};
+
+/* K-14c: one-time cuBLASLt warmup body (runs on a background thread overlapped with the
+ * Phase-2 weight transpose/H2D). Loads the BF16->BF16 (+bias) and BF16->F32 cubins lazily
+ * so the first fdit_flux2_vae_decode_hann_rgb8 no longer pays ~88 ms of cold cubin loading.
+ * Operands are zeroed non-overlapping 256B-aligned slices of the VAE's own lt_ws via
+ * cudaMemsetAsync (values irrelevant, shapes drive cubin selection); sub-workspace = ws + 2 MiB .. end.
+ * Returns true iff all 3 matmuls ran successfully. Never throws out of the loop body. */
+static bool vae_lt_warmup(cublasLtHandle_t lt, void* ws, size_t ws_bytes) {
+    if (!lt || !ws || ws_bytes < (4ULL << 20)) return false;
+    char* base = reinterpret_cast<char*>(ws);
+    void* A    = base;                 /* [0, 256 KiB)          */
+    void* B    = base + (256u << 10);  /* [256 KiB, 512 KiB)    */
+    void* C    = base + (512u << 10);  /* [512 KiB, 1 MiB)      */
+    void* bias = base + (1024u << 10); /* [1 MiB, 1 MiB + 4 KiB) */
+    void* sub_ws = base + (2u << 20);
+    const size_t sub_ws_bytes = ws_bytes - (2u << 20);
+
+    cudaStream_t wst = nullptr;
+    if (cudaStreamCreateWithFlags(&wst, cudaStreamNonBlocking) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    if (cudaMemsetAsync(base, 0, (1024u << 10) + 4096u, wst) != cudaSuccess) { cudaStreamDestroy(wst); (void)cudaGetLastError(); return false; }
+
+    struct WC { int32_t M, N, K; bool out_f32, pv, bias; };
+    const WC calls[3] = {
+        { 256, 128, 128, false, false, true  },  /* BF16 -> BF16 + EPILOGUE_BIAS */
+        { 256, 256, 512, true,  false, false },  /* BF16 -> F32 QK^T             */
+        { 256, 512, 256, true,  true,  false },  /* BF16 -> F32 PV               */
+    };
+    bool all_ok = true;
+    for (const WC& c : calls) {
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr, layD = nullptr;
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulHeuristicResult_t hr{};
+        int n_ret = 0;
+        bool ok = false;
+        cublasOperation_t opA = c.pv ? CUBLAS_OP_N : CUBLAS_OP_T;
+        cublasOperation_t opB = CUBLAS_OP_N;
+        cudaDataType_t dt_out = c.out_f32 ? CUDA_R_32F : CUDA_R_16BF;
+        do {
+            if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) break;
+            if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)) != CUBLAS_STATUS_SUCCESS ||
+                cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)) != CUBLAS_STATUS_SUCCESS) break;
+            if (c.bias) {
+                cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
+                cudaDataType_t bdt = CUDA_R_16BF;
+                const void* bp = bias;
+                if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep)) != CUBLAS_STATUS_SUCCESS ||
+                    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bdt, sizeof(bdt)) != CUBLAS_STATUS_SUCCESS ||
+                    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bp, sizeof(bp)) != CUBLAS_STATUS_SUCCESS) break;
+            }
+            cublasStatus_t ls = c.pv
+                ? cublasLtMatrixLayoutCreate(&layA, CUDA_R_16BF, c.N, c.K, c.N)
+                : cublasLtMatrixLayoutCreate(&layA, CUDA_R_16BF, c.K, c.N, c.K);
+            if (ls != CUBLAS_STATUS_SUCCESS ||
+                cublasLtMatrixLayoutCreate(&layB, CUDA_R_16BF, c.K, c.M, c.K) != CUBLAS_STATUS_SUCCESS ||
+                cublasLtMatrixLayoutCreate(&layC, dt_out, c.N, c.M, c.N) != CUBLAS_STATUS_SUCCESS ||
+                cublasLtMatrixLayoutCreate(&layD, dt_out, c.N, c.M, c.N) != CUBLAS_STATUS_SUCCESS) break;
+            if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) break;
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &sub_ws_bytes, sizeof(sub_ws_bytes));
+            if (cublasLtMatmulAlgoGetHeuristic(lt, desc, layA, layB, layC, layD, pref, 1, &hr, &n_ret) != CUBLAS_STATUS_SUCCESS || n_ret <= 0) break;
+            if (hr.state != CUBLAS_STATUS_SUCCESS || hr.workspaceSize > sub_ws_bytes) break;
+            float ta = 1.0f, tb = 0.0f;
+            if (cublasLtMatmul(lt, desc, &ta, A, layA, B, layB, &tb, C, layC, C /*in-place D*/, layD,
+                               &hr.algo, sub_ws, sub_ws_bytes, wst) != CUBLAS_STATUS_SUCCESS) break;
+            ok = true;
+        } while (false);
+        /* Destroy pref/layA/layB/layC/layD/desc on every path (0 B leak). */
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (layA) cublasLtMatrixLayoutDestroy(layA);
+        if (layB) cublasLtMatrixLayoutDestroy(layB);
+        if (layC) cublasLtMatrixLayoutDestroy(layC);
+        if (layD) cublasLtMatrixLayoutDestroy(layD);
+        if (desc) cublasLtMatmulDescDestroy(desc);
+        if (!ok) all_ok = false;
+    }
+    if (cudaStreamSynchronize(wst) != cudaSuccess) all_ok = false;
+    cudaStreamDestroy(wst);
+    (void)cudaGetLastError();   /* clear any non-fatal CUDA error inside warmup */
+    return all_ok;
+}
+
 struct FditFlux2Vae {
     cublasLtHandle_t lt = nullptr;
     void* lt_ws = nullptr;
     size_t lt_ws_bytes = 8ULL << 20; /* 8 MiB cuBLASLt workspace */
+    /* K-14c: overlapped one-time cuBLASLt warmup thread (joined in ~FditFlux2Vae as the very
+     * first line and on the happy path of fdit_flux2_vae_create before load_ms is recorded). */
+    std::thread lt_warmup_thread;
     std::unordered_map<VaeGemmKey, VaeCachedAlgo, VaeGemmHash> algo_cache;
 
     std::vector<void*> weight_allocs;
@@ -2886,6 +2972,8 @@ struct FditFlux2Vae {
     }
 
     ~FditFlux2Vae() {
+        /* K-14c: VERY FIRST LINE - join the warmup thread before touching lt/lt_ws (0 B leak). */
+        if (lt_warmup_thread.joinable()) lt_warmup_thread.join();
         free_scratch();
         cleanup_algo_cache();   /* destroy all cached cuBLASLt desc/layouts (0 B leak) */
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
@@ -2918,6 +3006,33 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
         if (!vae) return -4;
         if (cublasLtCreate(&vae->lt) != CUBLAS_STATUS_SUCCESS) { delete vae; return -4; }
         if (cudaMalloc(&vae->lt_ws, vae->lt_ws_bytes) != cudaSuccess) { delete vae; return -5; }
+
+        /* K-14c: spawn the one-time per-device overlapped cuBLASLt warmup BEFORE the Phase-2
+         * 8-thread transpose & cudaMemcpy. Guards: FDIT_NO_LT_WARMUP=1 opt-out; >=4 MiB ws;
+         * valid device id; per-device claim bit. Main thread must NOT touch vae->lt / vae->lt_ws
+         * until the thread is joined (dtor + happy path). On spawn throw or warmup failure, clear
+         * the guard bit so a later create retries. */
+        {
+            const char* ew = std::getenv("FDIT_NO_LT_WARMUP");
+            const bool no_warm = (ew && ew[0] == '1' && ew[1] == '\0');
+            int dev = -1;
+            if (!no_warm && vae->lt_ws_bytes >= (4ULL << 20) &&
+                cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+                const uint64_t bit = 1ULL << dev;
+                if ((g_vae_lt_warmed_mask.fetch_or(bit, std::memory_order_acq_rel) & bit) == 0ULL) {
+                    try {
+                        vae->lt_warmup_thread = std::thread([lt = vae->lt, ws = vae->lt_ws, ws_bytes = vae->lt_ws_bytes, bit, dev]() {
+                            bool ok = false;
+                            try { ok = (cudaSetDevice(dev) == cudaSuccess) && vae_lt_warmup(lt, ws, ws_bytes); } catch (...) { ok = false; }
+                            (void)cudaGetLastError();
+                            if (!ok) g_vae_lt_warmed_mask.fetch_and(~bit, std::memory_order_acq_rel);
+                        });
+                    } catch (...) {
+                        g_vae_lt_warmed_mask.fetch_and(~bit, std::memory_order_acq_rel);
+                    }
+                }
+            }
+        }
         /* K-10a: per-instance compute-capability major (safe fallback 8 on any CUDA error). */
         {
             int dev = 0, cc = 0;
@@ -3213,6 +3328,9 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
 
         /* Drain default-stream H2D weight copies before caller uses non-blocking stream! */
         if (cudaStreamSynchronize(nullptr) != cudaSuccess) { delete vae; return -10; }
+
+        /* K-14c: join the warmup thread on the happy path before recording load_ms. */
+        if (vae->lt_warmup_thread.joinable()) vae->lt_warmup_thread.join();
 
         vae->stats.load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         vae->stats.weights_vram_bytes = vae->weights_bytes;
