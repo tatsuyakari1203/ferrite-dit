@@ -794,7 +794,215 @@ __global__ void vae_wino23_output_kernel(
     }
 }
 
-/* Add per-channel F32 bias (+ optional BF16 residual) in-place on NHWC [npix, C]. */
+/* ------------------------------------------------------------------------ */
+/* K-4: BF16 Tensor Core Implicit-GEMM 3x3 conv (zero cuDNN, zero im2col).  */
+/* Reads slab_ptr directly via cp.async.cg.16 into swizzled SMEM double      */
+/* buffer, mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32, fused        */
+/* F32 bias + optional BF16 residual epilogue.                               */
+/* ------------------------------------------------------------------------ */
+__device__ __forceinline__ void ig_cp_async_cg_16(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s_addr), "l"(gmem_src) : "memory");
+#else
+    *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
+#endif
+}
+
+__device__ __forceinline__ void ig_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+template <int kKeep>
+__device__ __forceinline__ void ig_cp_async_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(kKeep) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void ig_ldmatrix_x4(uint32_t r[4], const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s_addr) : "memory");
+#else
+    (void)smem_ptr;
+    r[0] = r[1] = r[2] = r[3] = 0u;
+#endif
+}
+
+__device__ __forceinline__ void ig_mma_m16n8k16_bf16(
+    float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1, const float c[4]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b0), "r"(b1),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+}
+
+/* swz4(row, col_u4) = col_u4 ^ (row & 3): bank-conflict-free for cp.async & ldmatrix.x4. */
+__device__ __forceinline__ int ig_swz4(int row, int col_u4) { return col_u4 ^ (row & 3); }
+
+__global__ __launch_bounds__(256, 2) void vae_conv3x3_igemm_bf16_kernel(
+    const __nv_bfloat16* __restrict__ slab,   /* 0-based [slab_h, W, Cin] */
+    const __nv_bfloat16* __restrict__ w,      /* OHWI row-major [Cout, 9*Cin] */
+    const float* __restrict__ bias,           /* [Cout] F32 */
+    const __nv_bfloat16* __restrict__ residual, /* optional [H, W, Cout] */
+    __nv_bfloat16* __restrict__ out,          /* [H, W, Cout] */
+    int32_t H, int32_t W, int32_t Cin, int32_t Cout,
+    int32_t y0, int32_t m_pix, int32_t slab_y0)
+{
+    constexpr int BM = 128, BN = 128, BK = 32;
+    __shared__ alignas(16) uint4 sA[2][BM][BK / 8];
+    __shared__ alignas(16) uint4 sB[2][BN][BK / 8];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int warp_m = warp >> 1;   /* 0..3 -> 32 pixels each */
+    const int warp_n = warp & 1;    /* 0..1 -> 64 out channels each */
+
+    const int32_t m0 = static_cast<int32_t>(blockIdx.x) * BM;
+    const int32_t n0 = static_cast<int32_t>(blockIdx.y) * BN;
+
+    /* Precompute output (oy, ox) ONCE: zero divisions inside the K-loop. */
+    int32_t oy_a[2], ox_a[2];
+    bool valid_a[2];
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int idx = tid + it * 256;
+        const int ar = idx >> 2;
+        const int ac = idx & 3;
+        (void)ar; (void)ac;
+        const int32_t m_idx = m0 + ar;
+        const bool v = (m_idx < m_pix);
+        const int32_t dy = v ? (m_idx / W) : 0;
+        oy_a[it] = y0 + dy;
+        ox_a[it] = v ? (m_idx - dy * W) : 0;
+        valid_a[it] = v;
+    }
+
+    float acc[2][8][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) acc[mi][ni][q] = 0.0f;
+
+    const int k_blocks = Cin >> 5;
+    const int n_steps = 9 * k_blocks;
+    int kh = 0, kw = 0, kb = 0;
+
+    /* Stage one K-step into SMEM buffer `buf`. */
+    auto stage = [&](int buf, int kh_, int kw_, int tap, int kbase) {
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int idx = tid + it * 256;
+            const int ar = idx >> 2;
+            const int ac = idx & 3;
+            const int32_t iy = oy_a[it] + kh_ - 1;
+            const int32_t ix = ox_a[it] + kw_ - 1;
+            if (valid_a[it] && iy >= 0 && iy < H && ix >= 0 && ix < W) {
+                ig_cp_async_cg_16(&sA[buf][ar][ig_swz4(ar, ac)],
+                    slab + ((static_cast<int64_t>(iy - slab_y0) * W + ix) * Cin + kbase + ac * 8));
+            } else {
+                sA[buf][ar][ig_swz4(ar, ac)] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int idx = tid + it * 256;
+            const int br = idx >> 2;   /* co = n0 + br, always in-bounds: Cout % 128 == 0 */
+            const int bc = idx & 3;
+            ig_cp_async_cg_16(&sB[buf][br][ig_swz4(br, bc)],
+                w + ((static_cast<int64_t>(n0 + br) * 9 + tap) * Cin + kbase + bc * 8));
+        }
+    };
+
+    /* Prologue: issue step 0 into buf=0. */
+    stage(0, 0, 0, 0, 0);
+    ig_cp_async_commit();
+
+    int buf = 0;
+    for (int step = 0; step < n_steps; ++step) {
+        if (step + 1 < n_steps) {
+            /* Advance tap counters for the NEXT step (no div/mod). */
+            int nkh = kh, nkw = kw, nkb = kb + 1;
+            if (nkb == k_blocks) { nkb = 0; nkw += 1; if (nkw == 3) { nkw = 0; nkh += 1; } }
+            stage(buf ^ 1, nkh, nkw, nkh * 3 + nkw, nkb << 5);
+            ig_cp_async_commit();
+            ig_cp_async_wait<1>();
+        } else {
+            ig_cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const int c0_u4 = kk * 2;
+            uint32_t a_frag[2][4];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int r = warp_m * 32 + mi * 16 + (lane & 15);
+                const int c = c0_u4 + (lane >> 4);
+                ig_ldmatrix_x4(a_frag[mi], &sA[buf][r][ig_swz4(r, c)]);
+            }
+            #pragma unroll
+            for (int nj = 0; nj < 4; ++nj) {
+                uint32_t bf[4];
+                const int nr = warp_n * 64 + nj * 16 + (lane & 15);
+                const int nc = c0_u4 + (lane >> 4);
+                ig_ldmatrix_x4(bf, &sB[buf][nr][ig_swz4(nr, nc)]);
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    ig_mma_m16n8k16_bf16(acc[mi][nj * 2 + 0], a_frag[mi], bf[0], bf[2], acc[mi][nj * 2 + 0]);
+                    ig_mma_m16n8k16_bf16(acc[mi][nj * 2 + 1], a_frag[mi], bf[1], bf[3], acc[mi][nj * 2 + 1]);
+                }
+            }
+        }
+        __syncthreads();
+        buf ^= 1;
+
+        /* Advance tap counters for the next iteration. */
+        if (++kb == k_blocks) { kb = 0; if (++kw == 3) { kw = 0; ++kh; } }
+    }
+
+    /* Fused epilogue: F32 bias + optional BF16 residual. */
+    const int g = lane >> 2;          /* 0..7 */
+    const int t2 = (lane & 3) << 1;   /* 0,2,4,6 */
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0 = m0 + warp_m * 32 + mi * 16 + g;
+        const int r1 = r0 + 8;
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+            const int co = n0 + warp_n * 64 + ni * 8 + t2;
+            const float b0 = bias[co], b1 = bias[co + 1];
+            if (r0 < m_pix) {
+                float f0[2] = {acc[mi][ni][0] + b0, acc[mi][ni][1] + b1};
+                if (residual) {
+                    const float2 rv = ld_bf16x2_f2(residual + (static_cast<int64_t>(y0) * W + r0) * Cout + co);
+                    f0[0] += rv.x; f0[1] += rv.y;
+                }
+                st_f2_bf16x2(out + (static_cast<int64_t>(y0) * W + r0) * Cout + co, {f0[0], f0[1]});
+            }
+            if (r1 < m_pix) {
+                float f1[2] = {acc[mi][ni][2] + b0, acc[mi][ni][3] + b1};
+                if (residual) {
+                    const float2 rv = ld_bf16x2_f2(residual + (static_cast<int64_t>(y0) * W + r1) * Cout + co);
+                    f1[0] += rv.x; f1[1] += rv.y;
+                }
+                st_f2_bf16x2(out + (static_cast<int64_t>(y0) * W + r1) * Cout + co, {f1[0], f1[1]});
+            }
+        }
+    }
+}
+
 __global__ void vae_add_bias_bf16_kernel(
     __nv_bfloat16* __restrict__ out,
     const float* __restrict__ bias,
@@ -1462,18 +1670,80 @@ struct FditFlux2Vae {
         const __nv_bfloat16* residual, bool out_rgb_f32, float* rgb_out, cudaStream_t stream)
     {
         cudaError_t e = cudaSuccess;
+        /* Dynamic conv-mode switch: FDIT_VAE_CONV_MODE = auto (default) | igemm | wino | im2col.
+         * auto routes BW-bound 128->128 (up0_res) to BF16 TC Implicit-GEMM and math-bound >=256
+         * layers to Winograd F(2x2,3x3), with im2col fallback for small/odd shapes. */
+        enum ConvMode { kCmAuto = 0, kCmIgemm = 1, kCmWino = 2, kCmIm2col = 3 };
+        ConvMode cm = kCmAuto;
+        if (const char* s = std::getenv("FDIT_VAE_CONV_MODE")) {
+            if (strcmp(s, "igemm") == 0)       cm = kCmIgemm;
+            else if (strcmp(s, "wino") == 0)   cm = kCmWino;
+            else if (strcmp(s, "im2col") == 0) cm = kCmIm2col;
+        }
+        const bool try_igemm = (cm == kCmIgemm) || (cm == kCmAuto && cv.c_in == 128 && cv.c_out == 128);
+        const bool try_wino  = (cm == kCmWino)  || (cm == kCmAuto && !try_igemm);
         if (opt_gn) {
             e = prepare_gn(x, H, W, *opt_gn, gn_idx, gn_mode, gn_alpha, stream);
             if (e != cudaSuccess) return e;
         }
         /* Winograd F(2x2,3x3) fast path (zero cuDNN, reuses d_im2col, 0 extra VRAM). */
-        if (!out_rgb_f32 && cv.ksz == 3 && cv.c_in >= 128 && cv.c_out >= 128 &&
+        if (try_wino && !out_rgb_f32 && cv.ksz == 3 && cv.c_in >= 128 && cv.c_out >= 128 &&
             (cv.c_in & 7) == 0 && (cv.c_out & 7) == 0 && cv.c_out == cv.c_out_pad &&
             H >= 2 && W >= 2 && (H & 1) == 0 && (W & 1) == 0) {
             cudaError_t werr = cudaSuccess;
             int wres = run_conv3x3_winograd23(x, out, H, W, cv, opt_gn, gn_idx, gn_mode, gn_alpha, residual, stream, &werr);
             if (wres == 1) return cudaSuccess;
             if (wres == -1) return werr;
+        }
+        /* K-4: BF16 Tensor Core Implicit-GEMM fast path (zero cuDNN, zero im2col scratch). */
+        if (try_igemm && !out_rgb_f32 && cv.ksz == 3 && cv.c_in >= 128 && cv.c_out >= 128 &&
+            (cv.c_in & 31) == 0 && (cv.c_out & 127) == 0 && cv.c_out == cv.c_out_pad) {
+            const size_t row_in_bytes_ig = static_cast<size_t>(W) * static_cast<size_t>(cv.c_in) * 2u;
+            const size_t halo_bytes_ig = opt_gn ? align_up(2u * row_in_bytes_ig) : 0u;
+            const size_t avail_ig = (im2col_bytes > halo_bytes_ig + row_in_bytes_ig + 1024u)
+                                    ? (im2col_bytes - halo_bytes_ig - 1024u) : 0u;
+            if (opt_gn && avail_ig == 0u) { /* cannot fit even 1 row + halo: fall through to im2col */ }
+            else {
+            int32_t h_chunk_ig = opt_gn ? static_cast<int32_t>(avail_ig / row_in_bytes_ig) : H;
+            if (h_chunk_ig < 1) h_chunk_ig = 1;           /* fallback handled by caller below */
+            if (h_chunk_ig > H) h_chunk_ig = H;
+            for (int32_t y0 = 0; y0 < H; y0 += h_chunk_ig) {
+                int32_t ch = H - y0;
+                if (ch > h_chunk_ig) ch = h_chunk_ig;
+                int32_t slab_y0 = (y0 > 0) ? (y0 - 1) : 0;
+                int32_t slab_y1 = (y0 + ch < H) ? (y0 + ch + 1) : H;
+                int32_t slab_h = slab_y1 - slab_y0;
+                size_t off = 0;
+                const __nv_bfloat16* slab_ptr = x + static_cast<int64_t>(slab_y0) * W * cv.c_in;
+                if (opt_gn) {
+                    __nv_bfloat16* norm_slab = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
+                    off = align_up(off + static_cast<size_t>(slab_h) * row_in_bytes_ig);
+                    int64_t ne = static_cast<int64_t>(slab_h) * W * cv.c_in;
+                    int64_t blk_u4 = (int)(((ne >> 3) + 255) / 256);
+                    if (blk_u4 > 4096) blk_u4 = 4096;
+                    const __nv_bfloat16* u4_x = x + static_cast<int64_t>(slab_y0) * W * cv.c_in;
+                    if ((cv.c_in & (cv.c_in - 1)) == 0 && (cv.c_in & 7) == 0 &&
+                        ((((uintptr_t)u4_x | (uintptr_t)norm_slab) & 15u) == 0u)) {
+                        vae_apply_gn_rows_u4_kernel<<<static_cast<uint32_t>(blk_u4), 256, 0, stream>>>(
+                            x, d_gn_eff_s, d_gn_eff_b, norm_slab, W, cv.c_in, slab_y0, slab_h, /*do_silu=*/1);
+                    } else {
+                        int64_t blk = (ne + 255LL) / 256LL;
+                        if (blk > 4096LL) blk = 4096LL;
+                        vae_apply_gn_rows_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(
+                            x, d_gn_eff_s, d_gn_eff_b, norm_slab, W, cv.c_in, slab_y0, slab_h, /*do_silu=*/1);
+                    }
+                    slab_ptr = norm_slab;
+                }
+                const int64_t mp64 = static_cast<int64_t>(ch) * W;
+                dim3 igrid(static_cast<uint32_t>((mp64 + 127LL) / 128LL), static_cast<uint32_t>(cv.c_out / 128), 1u);
+                vae_conv3x3_igemm_bf16_kernel<<<igrid, 256, 0, stream>>>(
+                    slab_ptr, cv.w, cv.b, residual, out,
+                    H, W, cv.c_in, cv.c_out, y0, static_cast<int32_t>(mp64), slab_y0);
+                cudaError_t ie = cudaGetLastError();
+                if (ie != cudaSuccess) return ie;
+            }
+            return cudaSuccess;
+            } /* avail_ig == 0 -> fall through to im2col */
         }
         const size_t row_in_bytes  = static_cast<size_t>(W) * static_cast<size_t>(cv.c_in) * 2u;
         const size_t row_col_bytes = static_cast<size_t>(W) * static_cast<size_t>(cv.c_in) * 9u * 2u;
