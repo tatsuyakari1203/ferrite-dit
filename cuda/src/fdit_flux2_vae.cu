@@ -1787,14 +1787,61 @@ struct FditFlux2Vae {
                 if (!bok) { destroy_cached_algo(fresh); return cudaErrorInvalidValue; }
             }
             cublasLtMatmulPreference_t pref = nullptr;
-            cublasLtMatmulHeuristicResult_t res{};
+            constexpr int kMaxCand = 8;
+            const int req = (batch > 1) ? kMaxCand : 1;
+            cublasLtMatmulHeuristicResult_t cands[kMaxCand]{};
             int n_ret = 0;
             bool ok = false;
             if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
                 cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes, sizeof(lt_ws_bytes));
-                cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, fresh.desc, fresh.layA, fresh.layB, fresh.layC, fresh.layD, pref, 1, &res, &n_ret);
+                cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, fresh.desc, fresh.layA, fresh.layB, fresh.layC, fresh.layD, pref, req, cands, &n_ret);
                 cublasLtMatmulPreferenceDestroy(pref);
-                if (hs == CUBLAS_STATUS_SUCCESS && n_ret > 0) { fresh.algo = res.algo; fresh.ws_size = res.workspaceSize; ok = true; }
+                int best_idx = -1; float best_ms = -1.0f;
+                if (hs == CUBLAS_STATUS_SUCCESS && n_ret > 0) {
+                    for (int i = 0; i < n_ret; ++i) {
+                        if (cands[i].state == CUBLAS_STATUS_SUCCESS && cands[i].workspaceSize <= lt_ws_bytes) { best_idx = i; break; }
+                    }
+                    if (best_idx >= 0) { fresh.algo = cands[best_idx].algo; fresh.ws_size = cands[best_idx].workspaceSize; ok = true; }
+                }
+                /* Strided-batched (batch > 1) heuristic autotune: micro-benchmark valid candidates.
+                 * Deterministic 3% hysteresis prevents jitter flipping. Cold tune runs once per shape. */
+                if (ok && batch > 1 && n_ret > 1 && !beta1 && !want_bias && D != X && D != W_or_V && M >= 64) {
+                    const char* nt = std::getenv("FDIT_VAE_LT_NO_TUNE");
+                    if (!(nt && nt[0] == '1' && nt[1] == '\0')) {
+                        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                        const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                                                cap_st != cudaStreamCaptureStatusNone);
+                        if (!capturing) {
+                            /* Non-captured: event-based micro-benchmark with 3% hysteresis. */
+                            cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                            if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+                                for (int i = 0; i < n_ret; ++i) {
+                                    if (cands[i].state != CUBLAS_STATUS_SUCCESS || cands[i].workspaceSize > lt_ws_bytes) continue;
+                                    float ta = 1.0f, tb = 0.0f;
+                                    /* 1 warmup call. */
+                                    if (cublasLtMatmul(lt, fresh.desc, &ta, W_or_V, fresh.layA, X, fresh.layB, &tb,
+                                                       D, fresh.layC, D, fresh.layD, &cands[i].algo, lt_ws, lt_ws_bytes, stream)
+                                        != CUBLAS_STATUS_SUCCESS) continue;
+                                    if (cudaEventRecord(ev0, stream) != cudaSuccess) break;
+                                    /* 2 timed calls. */
+                                    if (cublasLtMatmul(lt, fresh.desc, &ta, W_or_V, fresh.layA, X, fresh.layB, &tb,
+                                                       D, fresh.layC, D, fresh.layD, &cands[i].algo, lt_ws, lt_ws_bytes, stream)
+                                        != CUBLAS_STATUS_SUCCESS) continue;
+                                    if (cublasLtMatmul(lt, fresh.desc, &ta, W_or_V, fresh.layA, X, fresh.layB, &tb,
+                                                       D, fresh.layC, D, fresh.layD, &cands[i].algo, lt_ws, lt_ws_bytes, stream)
+                                        != CUBLAS_STATUS_SUCCESS) continue;
+                                    if (cudaEventRecord(ev1, stream) != cudaSuccess || cudaEventSynchronize(ev1) != cudaSuccess) break;
+                                    float ms = 0.0f;
+                                    if (cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess || !(ms > 0.0f)) continue;
+                                    if (best_ms < 0.0f || ms < best_ms * 0.97f) { best_ms = ms; best_idx = i; }
+                                }
+                            }
+                            if (ev0) cudaEventDestroy(ev0);
+                            if (ev1) cudaEventDestroy(ev1);
+                        }
+                        if (best_idx >= 0) { fresh.algo = cands[best_idx].algo; fresh.ws_size = cands[best_idx].workspaceSize; }
+                    }
+                }
             }
             if (!ok && want_bias) {
                 /* EPILOGUE_BIAS unsupported for this shape: build a plain EPILOGUE_DEFAULT slot
@@ -1897,22 +1944,24 @@ struct FditFlux2Vae {
         const int32_t tw = W >> 1, th_total = H >> 1;
         if (tw < 1 || th_total < 1) return 0;
         const size_t u_bytes = align_up(16ULL * static_cast<size_t>(Cout) * Cin * 2ULL);
-        const size_t halo_bytes = opt_gn ? align_up(2ULL * static_cast<size_t>(W) * Cin * 2ULL) : 0ULL;
         const size_t slack = 4096u;
-        if (u_bytes + halo_bytes + slack >= im2col_bytes) return 0;
+        if (u_bytes + slack >= im2col_bytes) return 0;
         const size_t avail = im2col_bytes - u_bytes - slack;
-        /* Conservative per-tile-row cost: GN 2 rows + V(16*tw*Cin) + M(16*tw*Cout). */
-        const size_t per_trow = (opt_gn ? (2ULL * static_cast<size_t>(W) * Cin * 2ULL) : 0ULL)
-                              + 16ULL * tw * Cin * 2ULL + 16ULL * tw * static_cast<size_t>(Cout) * 2ULL;
+        /* Layout [U][V][shared(norm_slab | M)]: V(16*tw*Cin) + max(M(16*tw*Cout), GN slab(2*W*Cin)). */
+        const size_t v_row = 16ULL * tw * static_cast<size_t>(Cin) * 2ULL;
+        const size_t m_row = 16ULL * tw * static_cast<size_t>(Cout) * 2ULL;
+        const size_t gn_row = opt_gn ? (2ULL * static_cast<size_t>(W) * static_cast<size_t>(Cin) * 2ULL) : 0ULL;
+        const size_t per_trow = v_row + ((m_row > gn_row) ? m_row : gn_row);
         int32_t th_chunk = static_cast<int32_t>(avail / per_trow);
         if (th_chunk < 1) return 0;
         if (th_chunk > th_total) th_chunk = th_total;
-        /* Clamp so worst-case chunk (slab_h <= 2*th+2 rows) fits in avail. */
+        /* Clamp so worst-case chunk (slab_h <= 2*th+2 rows) fits in avail (V + shared, 256B-aligned). */
         while (th_chunk >= 1) {
             int32_t sh = (2 * th_chunk + 2 < H) ? (2 * th_chunk + 2) : H;
-            size_t need = (opt_gn ? align_up(static_cast<size_t>(sh) * static_cast<size_t>(W) * Cin * 2ULL) : 0ULL)
-                        + align_up(16ULL * th_chunk * tw * Cin * 2ULL)
-                        + align_up(16ULL * th_chunk * tw * static_cast<size_t>(Cout) * 2ULL);
+            size_t v_b = align_up(16ULL * static_cast<size_t>(th_chunk) * tw * Cin * 2ULL);
+            size_t m_b = align_up(16ULL * static_cast<size_t>(th_chunk) * tw * static_cast<size_t>(Cout) * 2ULL);
+            size_t n_b = opt_gn ? align_up(static_cast<size_t>(sh) * static_cast<size_t>(W) * Cin * 2ULL) : 0ULL;
+            size_t need = v_b + ((m_b > n_b) ? m_b : n_b);
             if (need <= avail) break;
             --th_chunk;
         }
@@ -1946,11 +1995,20 @@ struct FditFlux2Vae {
             int32_t slab_y1 = (2 * (ty0 + th_t) + 1 < H) ? (2 * (ty0 + th_t) + 1) : H;
             int32_t slab_h = slab_y1 - slab_y0;
 
-            size_t off = u_bytes;
+            const size_t v_b = align_up(16ULL * static_cast<size_t>(P) * Cin * 2ULL);
+            const size_t m_b = align_up(16ULL * static_cast<size_t>(P) * static_cast<size_t>(Cout) * 2ULL);
+            const size_t n_b = opt_gn ? align_up(static_cast<size_t>(slab_h) * static_cast<size_t>(W) * Cin * 2ULL) : 0ULL;
+            const size_t shared_b = (m_b > n_b) ? m_b : n_b;
+            if (u_bytes + v_b + shared_b > im2col_bytes) {
+                if (ty0 == 0) return 0;
+                *err_out = cudaErrorMemoryAllocation;
+                return -1;
+            }
+            __nv_bfloat16* V = reinterpret_cast<__nv_bfloat16*>(d_im2col + u_bytes);
+            __nv_bfloat16* shared_ptr = reinterpret_cast<__nv_bfloat16*>(d_im2col + u_bytes + v_b);
             const __nv_bfloat16* slab_ptr = x + static_cast<int64_t>(slab_y0) * W * Cin;
             if (opt_gn) {
-                __nv_bfloat16* norm_slab = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
-                off = align_up(off + static_cast<size_t>(slab_h) * static_cast<size_t>(W) * Cin * 2ULL);
+                __nv_bfloat16* norm_slab = shared_ptr;
                 int64_t ne = static_cast<int64_t>(slab_h) * W * Cin;
                 int blk_u4 = (int)(((ne >> 3) + 255) / 256);
                 if (blk_u4 > 4096) blk_u4 = 4096;
@@ -1967,14 +2025,9 @@ struct FditFlux2Vae {
                 }
                 slab_ptr = norm_slab;
             }
-            __nv_bfloat16* V = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
-            off = align_up(off + 16ULL * P * Cin * 2ULL);
-            __nv_bfloat16* M = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
-            if (off + align_up(16ULL * P * static_cast<size_t>(Cout) * 2ULL) > im2col_bytes) {
-                if (ty0 == 0) return 0;
-                *err_out = cudaErrorMemoryAllocation;
-                return -1;
-            }
+            /* M aliases the dead norm_slab region: written by run_gemm(V,U,M) strictly after
+             * vae_wino23_input_kernel completes on the same stream, read by the output kernel. */
+            __nv_bfloat16* M = shared_ptr;
 
             /* Input transform. */
             {
