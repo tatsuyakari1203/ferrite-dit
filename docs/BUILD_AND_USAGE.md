@@ -1,0 +1,279 @@
+# Build, Installation & Usage Guide
+
+## Prerequisites
+
+- **GPU:** NVIDIA Ampere (`sm_80`, `sm_86`), Ada (`sm_89`), Hopper (`sm_90`), or Blackwell (`sm_120`).
+  - *Native `NVFP4` (W4A4 E2M1) GEMM requires Blackwell (`sm_120+`). On Ampere/Ada (`sm_80/86/89`), use `INT8 ConvRot`, `W6A8`, or `W4A8` checkpoints.*
+- **CUDA Toolkit:** `12.8+` or `13.x` (`13.0+` recommended for `sm_120` NVFP4 support).
+- **Compiler:** GCC `11+` / Clang `15+` (Linux) or MSVC 2022 / `clang-cl` (Windows 10/11).
+- **CMake:** `>= 3.22`.
+- **Runtime Dependencies:** Only `CUDA::cudart` and `CUDA::cublasLt` (zero Python, PyTorch, cuDNN, or libpng needed for `ferrite_dit_cli` / `libferrite_dit`).
+- **Optional Python Helpers:** Python `3.10+`, `torch`, `safetensors`, `numpy`, `Pillow` (only needed for offline checkpoint re-quantization, ComfyUI custom nodes, or encoding text prompts / I2I source images).
+
+---
+
+## Building from Source
+
+Always build **out-of-source** so the repository checkout stays clean.
+
+### Linux (GCC / Clang)
+
+```bash
+# Default dual-arch: sm_86 (RTX 3060) + sm_120 (RTX 5060 Ti)
+cmake -S cuda -B /tmp/ferrite-dit-build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES="86;120"
+
+cmake --build /tmp/ferrite-dit-build -j"$(nproc)"
+```
+
+To include datacenter Ampere (`sm_80`, e.g. A100):
+
+```bash
+cmake -S cuda -B /tmp/ferrite-dit-build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES="80;86;120"
+
+cmake --build /tmp/ferrite-dit-build -j"$(nproc)"
+```
+
+Build outputs are placed under `<build_dir>/bin/`:
+- `libferrite_dit.so` — Shared library exporting exactly `50` `FDIT_API` C ABI functions.
+- `ferrite_dit_cli` — Standalone zero-Python T2I / I2I / VAE-only CLI (`RFC-2083` PNG & `P6` PPM output).
+- `test_fwht256` — Unit parity & HBM bandwidth benchmark for Regular FWHT-256 ConvRot kernels.
+
+### Windows 10 / 11 (MSVC 2022 Developer PowerShell)
+
+```powershell
+.\scripts\build_windows.ps1 -Archs "86;120" -Config Release
+```
+
+Produces `ferrite_dit.dll`, `ferrite_dit_cli.exe`, and `test_fwht256.exe` in the same `bin\Release` directory (no `PATH` changes needed) and verifies `dumpbin /exports` contains all `50` `fdit_*` entry points.
+
+---
+
+## Offline Checkpoint Preparation
+
+Ferrite-DiT keeps original checkpoints strictly read-only and writes re-quantized `.safetensors` files to your cache directory (e.g. `~/.cache/ferrite-dit/folded/`).
+
+### SmoothQuant Mixed-Precision `NVFP4` (Blackwell `sm_120+`)
+
+Automatically detects `single_blocks` depth (`20` for `FLUX.2 [klein] 4B`, `24` for `FLUX.2 [klein] 9B` / `9B KV`, `28` for `FLUX.3`, `48` for `FLUX.2 [dev] 32B`) and protects first/last boundary blocks plus embedding, modulation, `guidance_in`, and output head layers in higher precision.
+
+```bash
+# Optional: calibrate per-channel raw activation max(|X_j|) on 4 steps
+python src/quantize_mixed_nvfp4.py \
+  --src /path/to/flux3_int8_convrot.safetensors \
+  --run-calib \
+  --cond ~/.cache/ferrite-dit/conds/flux3_default_cond.pt \
+  --noise ~/.cache/ferrite-dit/calib/noise.pt \
+  --calib ~/.cache/ferrite-dit/calib/flux3_act_max.pt
+
+# Export SmoothQuant NVFP4 (intra-g16 RMS equalization, alpha=0.85 for FLUX.3 / 0.65 for FLUX.2 9B)
+python src/quantize_mixed_nvfp4.py \
+  --src /path/to/flux3_int8_convrot.safetensors \
+  --out ~/.cache/ferrite-dit/folded/flux3_nvfp4_bal.safetensors \
+  --profile balanced \
+  --alpha 0.85 \
+  --calib ~/.cache/ferrite-dit/calib/flux3_act_max.pt
+```
+
+### Mixed-Precision `W4A8` / `W6A8` (Ampere `sm_80/86`, Ada `sm_89`, Blackwell `sm_120`)
+
+```bash
+python src/quantize_mixed_w4a8.py \
+  --src /path/to/model_int8_convrot.safetensors \
+  --out ~/.cache/ferrite-dit/folded/model_w4a8.safetensors \
+  --profile balanced --bits 4
+```
+
+---
+
+## Standalone C++ CLI (`ferrite_dit_cli`)
+
+### 1. Text-to-Image (T2I) — `FLUX.3 NVFP4` (`1024×1024`, 4 steps)
+
+```bash
+FDIT_NVFP4_1PASS=1 ./bin/ferrite_dit_cli \
+  --safetensors /path/to/flux3_nvfp4_bal.safetensors \
+  --txt-bin /path/to/prompt_bf16.bin \
+  --seed 42 \
+  --lat-h 64 --lat-w 64 \
+  --steps 4 --prog-ramp \
+  --vae /path/to/flux2-vae.safetensors \
+  --vae-tile 64 --vae-overlap 12 --vae-sync-gn 0 \
+  --out-png out_1024.png
+```
+
+> **Resolution alignment:** Latent dimensions use patchified `16×` spatial downsampling (`width = lat_w * 16`, `height = lat_h * 16`). For example, `1344×768` is `--lat-w 84 --lat-h 48`, and the nearest 16-aligned 1080p size (`1920×1088`) is `--lat-w 120 --lat-h 68`.
+
+### 2. Text-to-Image (T2I) — `FLUX.2 Klein 9B` (`NVFP4` or `INT8 ConvRot` / `9B KV`)
+
+```bash
+FDIT_NVFP4_1PASS=1 ./bin/ferrite_dit_cli \
+  --safetensors /path/to/flux2_klein9b_nvfp4_bal.safetensors \
+  --txt-bin /path/to/prompt_f2_bf16.bin \
+  --seed 42 \
+  --lat-h 64 --lat-w 64 \
+  --steps 4 --attn sol --sol-tau 0.25 \
+  --vae /path/to/flux2-vae.safetensors \
+  --out-png out_f2_1024.png
+```
+
+For `FLUX.2 [dev]` checkpoints carrying `guidance_in`, pass `--guidance 4.0` (or set `FDIT_GUIDANCE=4.0`).
+
+### 3. Image-to-Image (I2I) — Latent Denoise Blending
+
+Pass a `[1, 128, lat_h, lat_w]` raw BF16 latent (`--init-latent`) encoded by `flux2-vae.safetensors` (or saved via `--save-latent`) together with `--denoise <strength>` in `(0, 1]`:
+
+```bash
+FDIT_NVFP4_1PASS=1 ./bin/ferrite_dit_cli \
+  --safetensors /path/to/flux3_nvfp4_bal.safetensors \
+  --init-latent source_lat_bf16.bin \
+  --denoise 0.55 \
+  --txt-bin /path/to/edit_prompt_bf16.bin \
+  --seed 2027 \
+  --lat-h 52 --lat-w 76 \
+  --steps 4 --prog-sparge \
+  --vae /path/to/flux2-vae.safetensors \
+  --vae-tile 64 --vae-overlap 12 --vae-sync-gn 1 \
+  --out-png out_i2i_055.png
+```
+
+### 4. Standalone `4K` (`4096×4096`) Zero-cuDNN Hann-Tiled VAE Decode
+
+```bash
+# 5x5 Hann grid (tile=64, overlap=12, sync_gn=1) — ~1.05 GiB VRAM on RTX 5060 Ti
+./bin/ferrite_dit_cli --vae-only \
+  --vae /path/to/flux2-vae.safetensors \
+  --latent-bin lat_256x256_bf16.bin \
+  --lat-h 256 --lat-w 256 \
+  --vae-tile 64 --vae-overlap 12 --vae-sync-gn 1 \
+  --out-png out_4k.png
+
+# Ultra-low-VRAM 7x7 Hann grid (tile=44, overlap=8, sync_gn=1) — ~642 MiB VRAM!
+./bin/ferrite_dit_cli --vae-only \
+  --vae /path/to/flux2-vae.safetensors \
+  --latent-bin lat_256x256_bf16.bin \
+  --lat-h 256 --lat-w 256 \
+  --vae-tile 44 --vae-overlap 8 --vae-sync-gn 1 \
+  --out-png out_4k_lowvram.png
+```
+
+### 5. Low-VRAM Consumer GPUs (6–8 GB VRAM)
+
+Enable async double-buffered PCIe block streaming (`fdit_pinned_ring`):
+
+```bash
+# Stream single_blocks only (keeps double/early blocks resident)
+FDIT_NVFP4_1PASS=1 FDIT_STREAM_BLOCKS=1 ./bin/ferrite_dit_cli ...
+
+# Stream ALL transformer blocks (lowest peak VRAM)
+FDIT_NVFP4_1PASS=1 FDIT_STREAM_BLOCKS=2 ./bin/ferrite_dit_cli ...
+
+# Fine-grained control: keep N single_blocks resident in VRAM
+FDIT_NVFP4_1PASS=1 FDIT_RESIDENT_BLOCKS=8 ./bin/ferrite_dit_cli ...
+```
+
+### 6. CLI Flag Reference
+
+| Flag | Default | Description |
+|---|---|---|
+| `--safetensors <path>` | required | Path to `FLUX.2` or `FLUX.3` `.safetensors` (`INT8`/`W6A8`/`W4A8`/`NVFP4`) |
+| `--txt-bin <path>` | constant stub | Raw BF16 prompt embedding `[txt_len, txt_in_dim]` |
+| `--noise-bin <path>` | seeded | Raw BF16 Gaussian noise `[1, 128, lat_h, lat_w]` |
+| `--seed <u64>` | `42` | Deterministic SplitMix64 Box-Muller seed |
+| `--init-latent <path>` | none | Raw BF16 source latent `[1, 128, lat_h, lat_w]` for I2I (implies `--euler`) |
+| `--denoise <float>` | `1.0` | I2I denoise strength in `(0, 1]` |
+| `--guidance <float>` | `4.0` (if present) | Embedded guidance scale for `FLUX.2` models with `guidance_in` |
+| `--lat-h / --lat-w <int>` | `64 / 64` | Latent height / width (`pixels = lat * 16`, range `1..1024`) |
+| `--steps <int>` | `4` | Euler denoising steps |
+| `--attn <mode>` | `sage` | `bf16` (FA-2) \| `sage` (INT8) \| `sol` (sparse) \| `sparge` (edge-guarded sparse) |
+| `--prog-ramp` | off | Progressive Sol-Attn ramp (Step 0 dense, Steps `1..N-1` `tau: -0.50 → +0.50`) |
+| `--prog-sparge` | off | Progressive SpargeAttn ramp (adds `k_sim` edge guard) |
+| `--sol-tau <float>` | `0.50` | Sol-Attn pruning threshold (`mean + tau * std`) |
+| `--sparge-sim <float>` | `0.55` | SpargeAttn K-tile self-similarity force-keep threshold |
+| `--sol-keep-boundary <0\|1>` | `1` | Keep first 2 and last 2 `single_blocks` dense |
+| `--fbc-thr <float>` | `0.0` | First-Block Cache relative L1 skip threshold (`<= 0` disabled) |
+| `--fbc-max <int>` | `1` | Max consecutive FBC skipped steps |
+| `--save-latent <path>` | none | Save final BF16 latent `[1, 128, lat_h, lat_w]` |
+| `--vae <path>` | none | Path to `flux2-vae.safetensors` for stage-2 decode |
+| `--vae-only` | off | Skip DiT; decode `--latent-bin` directly |
+| `--vae-tile / --vae-overlap` | `64 / 12` | Latent tile size and overlap (`tile=48` or `44` for 4–8 GB VRAM) |
+| `--vae-sync-gn <0\|1>` | `1` | Global FP32 GroupNorm statistics sync across tiles |
+| `--vae-gn-alpha <float>` | `1.0` | GroupNorm sync blend factor `[0.0, 1.0]` |
+| `--out-png / --out-ppm` | none | Output RGB8 image path (zero-dep RFC-2083 PNG or P6 PPM) |
+| `--verify-dump <dir>` | none | Verify single-step cosine/RMSE against PyTorch oracle (`meta.txt`, `x.bin`, `txt.bin`, `ref_out.bin`) |
+
+---
+
+## Runtime Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `FDIT_NVFP4_1PASS` | `0` | `1` enables 1-pass cached NVFP4 tensor scales on Steps `1..N-1` |
+| `FDIT_NO_SPEC_SWIGLU` | `0` | `1` disables Step-0 speculative `ts0=0.5f` 1-pass SwiGLU (restores 2-pass exact bit parity) |
+| `FDIT_SPEC_SWIGLU_TS` | `0.5` | Override Step-0 speculative power-of-2 tensor scale |
+| `FDIT_NO_FUSE_ATTN_NVFP4` | `0` | `1` disables fused NVFP4 output epilogue in `sage_attn_int8_kernel` |
+| `FDIT_NO_FUSE_SAGE_Q` | `0` | `1` disables in-place INT8 `Q` pre-quantization inside QKNorm+RoPE |
+| `FDIT_NO_FUSE_RES_ADALN` | `0` | `1` disables fused gated-residual + AdaLN |
+| `FDIT_NO_FUSE_ROPE_KMEAN` | `0` | `1` disables fused RoPE + K-mean/V-max stats |
+| `FDIT_NO_ASYNC_UNMAP` | `0` | `1` disables deferred Step-2 async `munmap` |
+| `FDIT_NO_PRELOAD_VAE` | `0` | `1` disables overlapped background VAE weight preload & teardown |
+| `FDIT_NO_LT_WARMUP` | `0` | `1` skips overlapped `cuBLASLt` warmup thread |
+| `FDIT_NO_WEIGHT_ARENA` | `0` | `1` allocates weights individually instead of single contiguous arena |
+| `FDIT_STREAM_BLOCKS` | `0` | `1` stream single blocks, `2` stream all blocks via `fdit_pinned_ring` |
+| `FDIT_RESIDENT_BLOCKS` | `-1` | Explicit count of resident `single_blocks` (`-1` = auto) |
+| `FDIT_CUDA_GRAPH` | `0` | `1` enables CUDA graph capture for fixed attention-mode loops |
+| `FDIT_LOW_VRAM` | `0` | `1` enables conservative scratch/workspace sizing |
+| `FDIT_GUIDANCE` | `4.0` | Embedded guidance scale when checkpoint contains `guidance_in` |
+| `FDIT_NVFP4_ALGO_CACHE` | `~/.cache/ferrite-dit/nvfp4_lt_v1.txt` | Disk cache path for tuned NVFP4 `cuBLASLt` algorithm IDs |
+| `FDIT_VAE_CONV_MODE` | `auto` | `auto` \| `wino` \| `igemm` \| `im2col` |
+| `FDIT_VAE_WINO_FP16` | auto | `0` forces BF16 `C32F` Winograd on consumer GPUs (auto `1` on `sm_86/89/120+`, `0` on `sm_80`) |
+| `FDIT_VAE_MID_FP16` | auto | `0` forces BF16 `C32F` on `mid.attn_1` |
+| `FDIT_VAE_NO_FUSED_GN` | `0` | `1` disables producer-fused GroupNorm-32 epilogues (restores standalone GN pass) |
+| `FDIT_VAE_NO_WINO_U4` | `0` | `1` disables `uint4` sparse Winograd upsample transform |
+| `FDIT_VAE_NO_INPLACE_UP` | `0` | `1` disables in-place bottom-to-top upsample convolution |
+| `FDIT_VAE_LT_NO_TUNE` | `0` | `1` skips first-run VAE `cuBLASLt` heuristic sweep |
+| `FDIT_VAE_ALGO_CACHE` | `~/.cache/ferrite-dit/vae_lt_v1.txt` | Disk cache path for tuned VAE `cuBLASLt` algorithm IDs |
+
+### Restoring Golden Bit-Exact Reference Output (`BF16` VAE + 2-Pass SwiGLU)
+
+```bash
+FDIT_NVFP4_1PASS=1 FDIT_NO_SPEC_SWIGLU=1 \
+FDIT_VAE_WINO_FP16=0 FDIT_VAE_MID_FP16=0 FDIT_VAE_NO_FUSED_GN=1 \
+./bin/ferrite_dit_cli --safetensors flux3_nvfp4_bal.safetensors ...
+```
+
+---
+
+## ComfyUI Integration (Opt-In Custom Nodes)
+
+Copy or symlink `comfy_node/` into `<ComfyUI>/custom_nodes/ferrite_dit` (requires **zero** edits to ComfyUI core):
+
+```bash
+ln -s /path/to/ferrite-dit/comfy_node /path/to/ComfyUI/custom_nodes/ferrite_dit
+```
+
+Four nodes appear under the **`Ferrite-DiT`** category:
+1. **`FerriteDiTFlux3SampleStandalone`** — Standalone C++/CUDA `FLUX.2`/`FLUX.3` Euler sampler (`INT8`/`W6A8`/`W4A8`/`NVFP4`, 1-pass NVFP4, Sol/SpargeAttn, FBC, TaylorSeer, `fdit_pinned_ring` streaming).
+2. **`FerriteDiTVAEDecodeCpp`** — Direct zero-cuDNN C++/CUDA Hann-tiled VAE decoder (`~642–1,052 MiB` VRAM at `4K`).
+3. **`FerriteDiTVAEDecodeHannTiled`** — Hann-tiled VAE decoder with selectable `cpp_zero_cudnn` or `pytorch_bf16` backend.
+4. **`FerriteDiTLoraFoldConvRot`** — Single-rotation Regular Hadamard LoRA folding or exact rank-$r$ BF16 bypass.
+
+Set `FERRITE_DIT_LIB=/path/to/libferrite_dit.so` (or `.dll` on Windows) if the library is built outside `~/.cache/ferrite-dit/cuda-build/bin/` or `cuda/build/bin/`.
+
+---
+
+## Verification & Self-Tests
+
+```bash
+# 1. FWHT-256 bit-exact parity & HBM bandwidth test
+./bin/test_fwht256
+
+# 2. Repeated-cycle VAE VRAM leak & determinism test
+python tests/stress_test_ferrite_dit.py vae
+
+# 3. Unfiltered CUDA memory safety & leak check
+compute-sanitizer --tool memcheck --leak-check full --error-exitcode 99 ./bin/test_fwht256
+```

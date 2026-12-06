@@ -1,0 +1,110 @@
+# Ferrite-DiT Architecture
+
+Ferrite-DiT is a standalone, cross-platform C++17 / CUDA 17 inference library and CLI for open-weight FLUX diffusion transformers (`FLUX.2` and `FLUX.3`, with `FLUX.1` planned on the roadmap). Its runtime links **only** `libcudart` and `libcublasLt` — no Python interpreter, no PyTorch, no cuDNN, no zlib/libpng, and no runtime shader compiler are required.
+
+## System Overview
+
+```mermaid
+flowchart LR
+    subgraph Offline["Stage 1: Conditioning & Optional Quantization"]
+        TE["Text Encoder<br/>(Qwen3-VL-4B / Qwen3-8B)<br/>cached BF16 .bin"]
+        QUANT["Offline Re-Quantizer<br/>(FWHT-256 ConvRot / SmoothQuant NVFP4)"]
+        IMG["Optional Init Image<br/>VAE Encode -> x0.bin (I2I)"]
+    end
+
+    subgraph Runtime["Zero-Python C++/CUDA Runtime (libferrite_dit.so / .dll)"]
+        MMAP["mmap Safetensors Loader<br/>+ Async H2D Upload<br/>+ Step-2 Async munmap"]
+        RING["Optional fdit_pinned_ring<br/>Double-Buffered PCIe<br/>Block Streamer (6-8 GB GPUs)"]
+        DIT["FditFlux3Engine<br/>(FLUX.2 & FLUX.3 Auto-Detect)<br/>AdaLN + QKNorm+RoPE +<br/>SageAttn-2 / Sol / Sparge +<br/>NVFP4 / W4A8 / W6A8 / INT8 GEMM"]
+        EULER["GPU-Resident FP32 Euler Loop<br/>(fdit_euler_step_f32_bf16)<br/>T2I & I2I (denoise in (0,1])"]
+        VAE["FditFlux2Vae<br/>Zero-cuDNN Winograd F(2,3) &<br/>Implicit GEMM Decoder<br/>2D-Hann Tiling + Sync GroupNorm"]
+        PNG["Parallel Zero-Dep<br/>RFC-2083 PNG / P6 PPM Writer<br/>(Slice-by-8 CRC-32 + Adler-32)"]
+    end
+
+    TE --> DIT
+    QUANT --> MMAP
+    IMG --> EULER
+    MMAP --> DIT
+    MMAP -. low-VRAM .-> RING
+    RING -.-> DIT
+    DIT <--> EULER
+    EULER -- "strict 2-stage teardown<br/>(free DiT before VAE scratch)" --> VAE
+    VAE --> PNG
+```
+
+## Supported Transformer Families
+
+Checkpoint architecture is auto-detected from the `.safetensors` header at load time:
+
+| Architectural Property | `FDIT_ARCH_FLUX3` (`FLUX.3`) | `FDIT_ARCH_FLUX2` (`FLUX.2`) |
+|---|---|---|
+| Detection key | Default when `double_stream_modulation_img` absent | `double_stream_modulation_img.lin.weight` |
+| Sequence ordering | `[img, txt]` (image tokens first) | `[txt, img]` (text tokens first) |
+| RoPE 4-axis base $\theta$ / scale | $\theta = 10000$, spatial scale $0.5$ | $\theta = 2000$, spatial scale $1.0$ |
+| Early / double blocks | `content_mode_blocks.image` + `txt_mode_blocks` (auto-counted) | `double_blocks.0..(nd-1)` (auto-counted: 5 / 8 / ...) |
+| Single-stream blocks | `single_blocks.0..(ns-1)` (auto-counted: 28 / ...) | `single_blocks.0..(ns-1)` (auto-counted: 20 / 24 / 48 / ...) |
+| Text input projection | `txt_in` (20480 → H, cached across steps) | `txt_in` (7680 / 12288 / 15360 → H, cached across steps) |
+| Modulation vectors | `time_in(t)`, `time_in(0)`, optional `ref_time_in(next_sigma)` | `time_in(t)` + optional `guidance_in(g)` (`FDIT_GUIDANCE`, default `4.0`) |
+| Single-block MLP concat | Separate `qkv`/`mlp_in` (shared AdaLN) | Fused `linear1` (`3H + 2*mlp_h`), `linear2` (`H + mlp_h`) |
+| Mixed quantization per layer | Auto-dispatched per linear: `NVFP4`, `W4A8`, `W6A8`, `INT8`, `BF16` | Auto-dispatched per linear: `NVFP4`, `W4A8`, `W6A8`, `INT8`, `BF16` |
+
+## Memory Management & Cold-Start Pipeline
+
+Consumer GPUs (8–16 GB VRAM) suffer severe latency cliffs if text encoders, transformers, and VAE scratch buffers co-reside in VRAM. Ferrite-DiT eliminates PCIe thrashing through four cooperating mechanisms:
+
+1. **Strict Two-Stage Zero-Swap Execution:** In `ferrite_dit_cli`, `FditFlux3Engine` allocates a single weight arena plus dynamic per-resolution scratch. After the final Euler step copies the compact `[1, 128, H/16, W/16]` BF16 latent (`1 MiB` at `1024²`), the engine and all scratch buffers are freed before VAE scratch is allocated. On GPUs with `>= 2 GiB` free VRAM, the lightweight `94.8 MiB` VAE decoder weights (without scratch) preload asynchronously on a background thread during the Euler loop (`FDIT_NO_PRELOAD_VAE=1` disables).
+2. **Deferred Async `munmap` (`Step 2`):** Unmapping a `3.5–5.7 GiB` memory-mapped checkpoint triggers `~80–100 ms` of OS kernel TLB shootdowns (`mm->mmap_lock`). Scheduling `munmap` on a RAII-joined background thread at `forward_calls >= 2` (after Step 0 scratch setup and Step 1 sparse-attention cubin init) hides the full shootdown with zero step stall (`FDIT_NO_ASYNC_UNMAP=1` opts out).
+3. **Async Double-Buffered PCIe Block Streaming (`fdit_pinned_ring`):** Setting `FDIT_STREAM_BLOCKS=1` (stream single blocks), `FDIT_STREAM_BLOCKS=2` (stream all blocks), or `FDIT_RESIDENT_BLOCKS=N` keeps a contiguous packed weight block in page-locked host memory and overlaps `cudaMemcpyAsync` H2D for block `i+1` behind compute of block `i` using two device staging slots. This allows `FLUX.3` and `FLUX.2` to run within **1.2–4.2 GiB VRAM** on 6–8 GB laptops and desktop GPUs.
+4. **Two-Phase VAE Loader & Arch-Scoped `cuBLASLt` Warmup:** `fdit_flux2_vae_create` parses the safetensors JSON header and faults **only** the `94.8 MiB` decoder + batch-norm tensors (never paging in the `~225 MiB` encoder weights). `cuBLASLt` heuristic warmup runs concurrently on a background thread and compiles only the compute mode active for the current GPU architecture (`FP16 C16F` on `sm_86/89/120+`, `BF16 C32F` on `sm_80/90/100`), saving `137.6 MiB` of CUDA driver context memory.
+
+## Image-to-Image (I2I) Rectified-Flow Pipeline
+
+`ferrite_dit_cli` supports latent-space image-to-image transformation via `--init-latent <x0.bin> --denoise <strength>` (`strength` $\in (0, 1]$):
+
+1. Encode an input RGB image to `[1, 128, H/16, W/16]` BF16 latent `x0` using `flux2-vae.safetensors` (matching ComfyUI's standard latent normalization).
+2. Blend in FP32 with deterministic SplitMix64 Box-Muller Gaussian noise (or `--noise-bin`):
+   $$x_{\text{init}} = (1 - d)\,x_0 + d\,\varepsilon, \qquad d = \text{denoise}$$
+3. Integrate `steps` rectified-flow Euler steps over the linearly spaced schedule $\sigma_s = d\,(1 - s/\text{steps}) \to 0$ on the GPU-resident FP32 latent via `fdit_euler_step_f32_bf16`.
+4. Decode the resulting latent through the zero-cuDNN Hann-tiled VAE.
+
+When `--init-latent` is omitted and `--denoise == 1.0`, the code path executes the unmodified T2I schedule with 0-ULP identity.
+
+## Zero-cuDNN Hann-Tiled VAE Decoder
+
+The FLUX.2 / FLUX.3 VAE uses 128 latent channels (32 channels × 2×2 patchify with running batch-norm statistics, spatial factor `16×`). Ferrite-DiT's standalone decoder replaces cuDNN with custom CUDA kernels:
+
+- **Winograd $F(2\times2, 3\times3)$ (`auto` / `wino`):** `2.25×` arithmetic reduction on `3×3` convolutions with vectorized `uint2`/`uint4` transforms and batched `cuBLASLt` GEMM (`16` independent frequency slices). On consumer GPUs (`sm_86/89/120+`), `FP16` tensor-core accumulation (`C16F`) executes at `2×` peak throughput vs `FP32` accumulation with **higher** PSNR vs FP64/FP32 reference (`+1.14 dB` over BF16 due to 10-bit vs 7-bit mantissa). Datacenter GPUs (`sm_80/90/100`) automatically retain `BF16 C32F`.
+- **Implicit GEMM (`igemm`):** Used in `auto` mode for small/high-resolution shapes where Winograd transform overhead is suboptimal, featuring a zero-atomic `+0 B` SMEM-reusing fused GroupNorm-32 epilogue (`Cout=128`).
+- **Producer-Fused GroupNorm-32 Epilogue:** Both FP16 and BF16 Winograd outputs and `igemm` accumulate the exact rounded BF16 output values into per-tile partial `(sum, sum_sq)` sums during store, eliminating `3.50 GB` of GroupNorm DRAM re-reads at `1024²` (`0` extra VRAM, `0` global atomics, deterministic bitwise reproducibility; opt-out via `FDIT_VAE_NO_FUSED_GN=1`).
+- **In-Place Bottom-to-Top `upsample_conv3x3`:** Eliminates `99.3%` (`208 MiB` at `1K`) of temporary upsample D2D copies.
+- **Border-Aware 2D Raised-Cosine Hann Blending + Global GroupNorm Sync:** Any resolution (`512²` through `4096²` and arbitrary non-square multiples of 16) is tiled over `tile_latent × tile_latent` regions (`default 64`, or `48`/`44` for 4–8 GB GPUs) with `overlap_latent` (`default 12`). When `tiles > 1`, an optional strided FP32 global GroupNorm statistics pass (`sync_groupnorm=1`, blend factor `gn_blend_alpha`) locks tile luminance and contrast together, completely removing visible grid seams while keeping `4096²` peak VRAM down to **`641.6–1,051.6 MiB`**.
+
+## C ABI Stability Contract
+
+`cuda/include/ferrite_dit_api.h` exposes **exactly 50** `extern "C"` `FDIT_API` symbols (`nm -D --defined-only` `ALL_T == 50`, zero leaked internal symbols). All internal fused helpers reside in `namespace fdit_detail` with `FDIT_DETAIL_HIDDEN` (`__attribute__((visibility("hidden")))` on ELF, omitted `__declspec(dllexport)` on Windows PE).
+
+## Repository Layout
+
+```text
+ferrite-dit/
+├── cuda/
+│   ├── CMakeLists.txt           # Dual/triple-arch CUDA build (links only cudart + cublasLt)
+│   ├── include/ferrite_dit_api.h # 50 exported C ABI entry points
+│   ├── src/
+│   │   ├── fdit_convrot_fwht256.cu  # Regular FWHT-256 & triple-fused AdaLN/SwiGLU INT8 quant
+│   │   ├── fdit_flux3_ops.cu        # AdaLN, QKNorm+4D RoPE, FlashAttn-2 BF16, Euler, W4/W6
+│   │   ├── fdit_int8_gemm.cu        # cuBLASLt IMMA INT8 / BF16 GEMM & fused epilogues
+│   │   ├── fdit_nvfp4.cu            # Native sm_120 NVFP4 (W4A4 E2M1 + UE4M3 g16) & speculative S0
+│   │   ├── fdit_sage_attn.cu        # Deterministic INT8 SageAttn-2 + Sol/Sparge + NVFP4 epilogue
+│   │   ├── fdit_flux2_vae.cu        # Zero-cuDNN Winograd/IGEMM Hann-tiled VAE decoder
+│   │   └── fdit_flux3_engine.cpp    # Opaque FLUX.2/FLUX.3 runtime, mmap loader, pinned ring
+│   └── tests/
+│       ├── test_fwht256.cu          # FWHT-256 parity & HBM bandwidth benchmark
+│       └── test_flux3_engine.cpp    # Standalone `ferrite_dit_cli` binary
+├── src/                         # Python bindings, offline quantizers (NVFP4/W4A8/TE), LoRA fold
+├── comfy_node/                  # Opt-in ComfyUI custom nodes (zero core modifications)
+├── scripts/                     # Windows PowerShell build, 3-stage zero-swap runner
+├── benchmarks/                  # Step oracle dumper & multi-stage benchmark driver
+├── tests/                       # VRAM leak & determinism stress suite
+└── docs/                        # Architecture, kernels, build guide, benchmarks, showcase assets
+```
