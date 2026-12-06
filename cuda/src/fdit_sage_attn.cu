@@ -67,7 +67,7 @@ static __device__ __forceinline__ int8_t q_i8(float v, float inv_s) {
 static __device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_src) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s_addr), "l"(gmem_src) : "memory");
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(s_addr), "l"(gmem_src) : "memory");
 #else
     *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
 #endif
@@ -170,19 +170,24 @@ static __device__ __forceinline__ uint32_t hmul2_u32(uint32_t a, uint32_t b) {
 }
 
 /* ---- Pass 1a: Parallel multi-block per-chunk K partial sums [n_chunks, H, 128] + V max [H].
- * Deterministic: each chunk writes its own slice (no atomicAdd); stage 1b reduces in fixed order. ---- */
+ * Deterministic: each chunk writes its own slice (no atomicAdd); stage 1b reduces in fixed order.
+ * K-13b: 4 warps/block, each warp = one (chunk, head) slice; uint2 LDG.E.64 vector loads
+ * (4 contiguous BF16 per lane), same ascending-t order -> bit-exact vs scalar version. ---- */
 __global__ void sage_k_mean_parallel_kernel(
     const __nv_bfloat16* __restrict__ qkv,
     float* __restrict__ partial_k_mean, /* [n_chunks, H, 128] per-chunk partial sums */
     uint32_t* __restrict__ v_max_u32,   /* pre-zeroed [H] (positive IEEE754 float bits for atomicMax!) */
     int32_t N,
     int32_t num_heads,
-    float inv_N)
+    float inv_N,
+    int32_t n_chunks)
 {
     int32_t head = blockIdx.y;
-    int32_t d = threadIdx.x; /* 0..127 */
-    int32_t chunk = blockIdx.x;
-    int32_t n_chunks = gridDim.x;
+    int32_t w    = threadIdx.x >> 5;   /* warp 0..3 */
+    int32_t lane = threadIdx.x & 31;   /* 0..31 */
+    int32_t chunk = blockIdx.x * 4 + w;
+    if (chunk >= n_chunks) return;
+
     int32_t t_per = (N + n_chunks - 1) / n_chunks;
     int32_t t0 = chunk * t_per;
     int32_t t1 = t0 + t_per;
@@ -191,19 +196,33 @@ __global__ void sage_k_mean_parallel_kernel(
 
     int32_t Hdim = num_heads * kSG_D;
     int64_t stride = static_cast<int64_t>(3) * Hdim;
-    int64_t k_col = static_cast<int64_t>(Hdim) + static_cast<int64_t>(head) * kSG_D + d;
+    int64_t k_col = static_cast<int64_t>(Hdim) + static_cast<int64_t>(head) * kSG_D + lane * 4;
     int64_t v_col = k_col + Hdim;
-    float sum = 0.0f;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
     float vm = 0.0f;
     for (int32_t t = t0; t < t1; ++t) {
         int64_t row_off = static_cast<int64_t>(t) * stride;
-        sum += __bfloat162float(qkv[row_off + k_col]);
-        float vv = fabsf(__bfloat162float(qkv[row_off + v_col]));
-        if (isfinite(vv)) vm = fmaxf(vm, vv);
+        uint2 kraw = *reinterpret_cast<const uint2*>(qkv + row_off + k_col);
+        __nv_bfloat162 kh0, kh1;
+        memcpy(&kh0, &kraw.x, 4); memcpy(&kh1, &kraw.y, 4);
+        float2 kf0 = __bfloat1622float2(kh0), kf1 = __bfloat1622float2(kh1);
+        sum0 += kf0.x; sum1 += kf0.y; sum2 += kf1.x; sum3 += kf1.y;
+
+        uint2 vraw = *reinterpret_cast<const uint2*>(qkv + row_off + v_col);
+        __nv_bfloat162 vh0, vh1;
+        memcpy(&vh0, &vraw.x, 4); memcpy(&vh1, &vraw.y, 4);
+        float2 vf0 = __bfloat1622float2(vh0), vf1 = __bfloat1622float2(vh1);
+        /* fix1: per-element isfinite guard — exact NaN/Inf parity with the original scalar kernel. */
+        float a0 = fabsf(vf0.x); if (isfinite(a0)) vm = fmaxf(vm, a0);
+        float a1 = fabsf(vf0.y); if (isfinite(a1)) vm = fmaxf(vm, a1);
+        float a2 = fabsf(vf1.x); if (isfinite(a2)) vm = fmaxf(vm, a2);
+        float a3 = fabsf(vf1.y); if (isfinite(a3)) vm = fmaxf(vm, a3);
     }
-    partial_k_mean[(static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + d] = sum * inv_N;
+    float4 outv = make_float4(sum0 * inv_N, sum1 * inv_N, sum2 * inv_N, sum3 * inv_N);
+    *reinterpret_cast<float4*>(partial_k_mean + (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4) = outv;
+
     vm = warp_max_f(vm);
-    if ((d & 31) == 0) {
+    if (lane == 0) {
         uint32_t bits;
         memcpy(&bits, &vm, 4);
         atomicMax(&v_max_u32[head], bits); /* associative & deterministic: max of positive floats */
@@ -218,13 +237,15 @@ __global__ void sage_k_mean_reduce_kernel(
     int32_t n_chunks,
     int32_t num_heads)
 {
-    int32_t hd = blockIdx.x * blockDim.x + threadIdx.x; /* 0..H*128-1 */
-    if (hd >= num_heads * kSG_D) return;
-    float acc = 0.0f;
+    int32_t hd4 = blockIdx.x * blockDim.x + threadIdx.x; /* 0..H*32-1 */
+    if (hd4 >= num_heads * (kSG_D >> 2)) return;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (int32_t c = 0; c < n_chunks; ++c) {
-        acc += partial_k_mean[(static_cast<int64_t>(c) * num_heads) * kSG_D + hd];
+        float4 v = *reinterpret_cast<const float4*>(
+            partial_k_mean + (static_cast<int64_t>(c) * num_heads) * kSG_D + hd4 * 4);
+        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
     }
-    k_mean[hd] = acc;
+    *reinterpret_cast<float4*>(k_mean + hd4 * 4) = acc;
 }
 
 /* ---- Pass 2: Pre-quantize K -> INT8 [H, N_pad, 128] (smoothed by -k_mean, per-token scale)
@@ -370,10 +391,15 @@ __global__ void sage_prep_kv_kernel(
  *                                    + s_ksc[2][64](512) + s_qsc[128](512) = 50,176 B
  *   Sol   (1-stage + centroids):     s_k[1][64][128](8192)  + s_v[1][64][128](16384)
  *                                    + s_ksc[64](256) + s_qsc[128](512) + s_qmean[128](512)
- *                                    + s_ps[8](32) = 25,888 B
+ *                                    + s_ps[16](64) + s_pscore[512](2048) = 27,968 B
  */
 constexpr size_t kSmemDenseBytes = 2u * 8192u + 2u * 16384u + 2u * 256u + 512u;
-constexpr size_t kSmemSolBytes   = 1u * 8192u + 1u * 16384u + 1u * 256u + 512u + 512u + 32u;
+constexpr size_t kSmemSolBytes   = 1u * 8192u + 1u * 16384u + 1u * 256u + 512u + 512u + 64u + 2048u;
+
+/* K-13b: SMEM score cache for SOL prologue (covers up to N=32768 tokens). */
+constexpr int kSolScoreCap = 512;
+static_assert((1u * (8192u + 16384u) + 1u * 256u + 512u) % 16u == 0u,
+              "s_qmean must be 16-byte aligned for float4 loads");
 
 /* ---- Shared inline tile compute: QK^T (m16n8k32.s8, kd-outer 8-way ILP!)
  *      -> online softmax (exact m-shift overflow guard!)
@@ -527,7 +553,8 @@ sage_attn_int8_kernel(
     float* s_ksc = reinterpret_cast<float*>(smem_raw + kBufs * (8192u + 16384u)); /* [kBufs][64] */
     float* s_qsc = s_ksc + kBufs * kSG_Bc;                                        /* [128] */
     float* s_qmean = kUseSol ? (s_qsc + kSG_Br) : nullptr;                        /* [128] */
-    float* s_ps    = kUseSol ? (s_qmean + kSG_D) : nullptr;                       /* [8] */
+    float* s_ps    = kUseSol ? (s_qmean + kSG_D) : nullptr;                       /* [16]: [0..7] sum_p, [8..15] sum_p2 */
+    float* s_pscore = kUseSol ? (s_ps + 16) : nullptr;                            /* [kSolScoreCap] */
 
     const int32_t q_blk = blockIdx.x;
     const int32_t head  = blockIdx.y;
@@ -619,18 +646,46 @@ sage_attn_int8_kernel(
         }
         __syncthreads();
 
-        float qm = (tid < kSG_D) ? s_qmean[tid] : 0.0f;
-        float sum_p = 0.0f, sum_p2 = 0.0f;
+        /* K-13b: Parallel 8-warp prologue — eliminates ~276 __syncthreads() barriers.
+ * Each warp handles kt = warp, warp+8, ...; lane loads 4 scalars from s_qmean & k_summary.
+ * fix1: exact per-group warp_sum_f dot (0-ULP identical to baseline p0+p1+p2+p3)*scale_log2. */
+        const float qm0 = s_qmean[lane + 0], qm1 = s_qmean[lane + 32],
+                    qm2 = s_qmean[lane + 64], qm3 = s_qmean[lane + 96]; /* hoist once, 4 regs */
+        float w_sum_p = 0.0f, w_sum_p2 = 0.0f;
         int64_t hb_sum = static_cast<int64_t>(head) * n_kt;
-        for (int32_t kt = 0; kt < n_kt; ++kt) {
-            float d = (tid < kSG_D) ? (qm * k_summary[(hb_sum + kt) * kSG_D + tid]) : 0.0f;
-            d = warp_sum_f(d);
-            if (lane == 0 && warp < 4) s_ps[warp] = d;
+        for (int32_t kt = warp; kt < n_kt; kt += 8) {
+            const float* ksp = k_summary + (hb_sum + kt) * kSG_D;
+            float p0 = warp_sum_f(qm0 * ksp[lane + 0]);
+            float p1 = warp_sum_f(qm1 * ksp[lane + 32]);
+            float p2 = warp_sum_f(qm2 * ksp[lane + 64]);
+            float p3 = warp_sum_f(qm3 * ksp[lane + 96]);
+            float sc = (p0 + p1 + p2 + p3) * scale_log2;
+            if (lane == 0) {
+                w_sum_p += sc;
+                w_sum_p2 += sc * sc;
+                if (kt < kSolScoreCap) s_pscore[kt] = sc;
+            }
+        }
+        __syncthreads(); /* publish s_pscore before the ascending reduction reads it */
+        float sum_p, sum_p2;
+        if (n_kt <= kSolScoreCap) {
+            /* fix1: strict ascending per-thread FP32 reduction over s_pscore — 0-ULP
+             * bit-identical to the original scalar baseline; uniform SMEM broadcast, no extra barrier. */
+            sum_p = 0.0f; sum_p2 = 0.0f;
+            for (int32_t kt = 0; kt < n_kt; ++kt) {
+                float sc = s_pscore[kt];
+                sum_p += sc;
+                sum_p2 += sc * sc;
+            }
+        } else {
+            /* Huge N (>32,768): deterministic 8-warp reduction via s_ps[0..15]. */
+            if (lane == 0) {
+                s_ps[warp] = w_sum_p;
+                s_ps[8 + warp] = w_sum_p2;
+            }
             __syncthreads();
-            float sc = (s_ps[0] + s_ps[1] + s_ps[2] + s_ps[3]) * scale_log2;
-            __syncthreads();
-            sum_p += sc;
-            sum_p2 += sc * sc;
+            sum_p = ((s_ps[0] + s_ps[1]) + s_ps[2] + s_ps[3]) + ((s_ps[4] + s_ps[5]) + s_ps[6] + s_ps[7]);
+            sum_p2 = ((s_ps[8] + s_ps[9]) + s_ps[10] + s_ps[11]) + ((s_ps[12] + s_ps[13]) + s_ps[14] + s_ps[15]);
         }
         float mean_p = sum_p / static_cast<float>(n_kt);
         float var_p = fmaxf(sum_p2 / static_cast<float>(n_kt) - mean_p * mean_p, 1e-6f);
@@ -711,13 +766,20 @@ sage_attn_int8_kernel(
                 force_exact = (k_sim[static_cast<int64_t>(head) * n_kt + kt] < k_sim_thr);
             }
             if (!force_exact) {
-                int64_t soff = (static_cast<int64_t>(head) * n_kt + kt) * kSG_D;
-                float d = (tid < kSG_D) ? (s_qmean[tid] * k_summary[soff + tid]) : 0.0f;
-                d = warp_sum_f(d);
-                if (lane == 0 && warp < 4) s_ps[warp] = d;
-                __syncthreads();
-                float pscore = (s_ps[0] + s_ps[1] + s_ps[2] + s_ps[3]) * scale_log2;
-                __syncthreads();
+                /* K-13b: read cached score from SMEM (zero global read, zero barriers) for kt < cap. */
+                float pscore;
+                const int64_t soff = (static_cast<int64_t>(head) * n_kt + kt) * kSG_D;
+                if (kt < kSolScoreCap) {
+                    pscore = s_pscore[kt];
+                } else {
+                    /* Fallback for huge N > 32768: recompute with warp reduction. */
+                    float d = (tid < kSG_D) ? (s_qmean[tid] * k_summary[soff + tid]) : 0.0f;
+                    d = warp_sum_f(d);
+                    if (lane == 0 && warp < 4) s_ps[warp] = d;
+                    __syncthreads();
+                    pscore = (s_ps[0] + s_ps[1] + s_ps[2] + s_ps[3]) * scale_log2;
+                    __syncthreads();
+                }
                 if (pscore < sol_thr) {
                     int32_t live = N - k_row0;
                     if (live > kSG_Bc) live = kSG_Bc;
@@ -1010,13 +1072,13 @@ static cudaError_t launch_sage_attn_impl(
     int32_t km_chunks = (N + 255) / 256;
     if (km_chunks > 32) km_chunks = 32;
     if (km_chunks < 1) km_chunks = 1;
-    dim3 g_km(static_cast<uint32_t>(km_chunks), static_cast<uint32_t>(num_heads));
-    sage_k_mean_parallel_kernel<<<g_km, kSG_D, 0, stream>>>(
-        qkv, partial_k_mean, v_max_u32, N, num_heads, 1.0f / static_cast<float>(N));
+    dim3 g_km(static_cast<uint32_t>((km_chunks + 3) / 4), static_cast<uint32_t>(num_heads));
+    sage_k_mean_parallel_kernel<<<g_km, 128, 0, stream>>>(
+        qkv, partial_k_mean, v_max_u32, N, num_heads, 1.0f / static_cast<float>(N), km_chunks);
 
     /* Stage 1b: deterministic ascending-order reduce (no atomics, no host sync). */
-    int32_t hd_total = num_heads * kSG_D;
-    dim3 g_red((static_cast<uint32_t>(hd_total) + 255u) / 256u);
+    int32_t hd4_total = num_heads * (kSG_D >> 2);
+    dim3 g_red((static_cast<uint32_t>(hd4_total) + 255u) / 256u);
     sage_k_mean_reduce_kernel<<<g_red, 256, 0, stream>>>(
         partial_k_mean, k_mean, km_chunks, num_heads);
 
