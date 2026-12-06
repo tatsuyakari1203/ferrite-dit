@@ -1,6 +1,7 @@
 #ifndef FERRITE_DIT_API_H
 #define FERRITE_DIT_API_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <cuda_runtime.h>
 
@@ -19,11 +20,24 @@ extern "C" {
 #endif
 
 /*
- * Portable Windows + Linux C ABI for Ferrite-DiT Phase B kernels.
- * Supports Ampere (sm_86: RTX 3060 8GB/12GB) through Blackwell (sm_120: RTX 5060 Ti 16GB).
- * All pointers to BF16/I8 matrices must be 16-byte aligned; K must be a positive multiple of 256.
+ * Portable Windows (MSVC / clang-cl .dll) + Linux (GCC / Clang .so) C ABI for Ferrite-DiT.
+ * Targets Ampere (sm_86: RTX 3060 8/12GB) through Blackwell (sm_120: RTX 5060 Ti 16GB).
+ *
+ * Alignment contracts:
+ *   - BF16 / F32 matrix pointers: 16-byte aligned (for uint4 / float4 vectorized loads).
+ *   - INT8 q_out / q_in matrix pointers: 8-byte aligned for FWHT quant kernels (uint2 stores),
+ *     16-byte aligned for cuBLASLt IMMA INT8 GEMM (cudaMalloc guarantees 256-byte alignment).
+ *   - K must be a positive multiple of 256 for Regular Hadamard ConvRot kernels.
  * Regular Hadamard basis: H_256 = H_4^{kron 4} / 16 where H_4 = J_4 - 2*anti_diag(I_4).
  */
+
+/* F32 regular FWHT-256 (supports safe in-place x_in == y_out!). */
+FDIT_API cudaError_t fdit_fwht256_f32(
+    const float* x_in,
+    float* y_out,
+    int32_t M,
+    int32_t K,
+    cudaStream_t stream);
 
 /* Fused BF16 [M, K] -> Regular FWHT-256 -> Rowwise symmetric INT8 [M, K] + F32 scale [M]. */
 FDIT_API cudaError_t fdit_convrot_quant_i8_bf16(
@@ -35,7 +49,7 @@ FDIT_API cudaError_t fdit_convrot_quant_i8_bf16(
     cudaStream_t stream);
 
 /* Triple-fused AdaLN (LayerNorm(x, eps)*(1+scale)+shift) -> Regular FWHT-256 -> Rowwise INT8.
- * Eliminates 2 full [M, K] HBM roundtrips per DiT block (86 passes/step on FLUX.3!). */
+ * Requires eps > 0.0f (finite). Eliminates 2 full [M, K] HBM passes per DiT block! */
 FDIT_API cudaError_t fdit_adaln_convrot_quant_i8_bf16(
     const void* x_bf16,
     const void* mod_scale_bf16,  /* [K] */
@@ -47,8 +61,7 @@ FDIT_API cudaError_t fdit_adaln_convrot_quant_i8_bf16(
     float eps,
     cudaStream_t stream);
 
-/* Triple-fused SwiGLU (silu(gate)*up) -> Regular FWHT-256 -> Rowwise INT8 for mlp_out.
- * Input x_bf16 has shape [M, 2*K] ([gate | up] halves per row); output q_out is [M, K]. */
+/* Triple-fused SwiGLU ([gate|up] -> silu(gate)*up) -> Regular FWHT-256 -> Rowwise INT8. */
 FDIT_API cudaError_t fdit_swiglu_convrot_quant_i8_bf16(
     const void* x_gate_up_bf16,  /* [M, 2*K] */
     int8_t* q_out,               /* [M, K] */
@@ -57,13 +70,135 @@ FDIT_API cudaError_t fdit_swiglu_convrot_quant_i8_bf16(
     int32_t K,
     cudaStream_t stream);
 
-/* Portable float32 regular FWHT-256 test/utility kernel (for LoRA A_rot folding on GPU!). */
-FDIT_API cudaError_t fdit_fwht256_f32(
-    const float* x_in,
-    float* y_out,
+/* ---- Phase B Standalone Flux3 Building Blocks ---- */
+
+/* cuBLASLt IMMA INT8 GEMM: out_bf16[M, N] = (q_x[M, K] @ q_w[N, K]^T) * sx[M] * sw[N] [+ residual].
+ * scratch_i32 must hold at least M * N int32 elements; lt_ws may be NULL or >= lt_ws_bytes. */
+FDIT_API cudaError_t fdit_int8_gemm_bf16(
+    void* cublaslt_handle,       /* cublasLtHandle_t */
+    const int8_t* q_x,           /* [M, K] row-major */
+    const int8_t* q_w,           /* [N, K] row-major */
+    const float* scale_x,        /* [M] */
+    const float* scale_w,        /* [N] */
+    const void* residual_bf16,   /* optional [M, N] (may alias out_bf16!) or NULL */
+    void* out_bf16,              /* [M, N] row-major */
+    int32_t* scratch_i32,        /* [M, N] int32 accumulator buffer */
+    void* lt_ws,                 /* optional cuBLASLt workspace */
+    size_t lt_ws_bytes,
     int32_t M,
+    int32_t N,
     int32_t K,
     cudaStream_t stream);
+
+/* cuBLASLt BF16 GEMM (FP32 accumulate): out_bf16[M, N] = x[M, K] @ w[N, K]^T. */
+FDIT_API cudaError_t fdit_bf16_gemm_bf16(
+    void* cublaslt_handle,
+    const void* x_bf16,          /* [M, K] row-major */
+    const void* w_bf16,          /* [N, K] row-major */
+    void* out_bf16,              /* [M, N] row-major */
+    void* lt_ws,
+    size_t lt_ws_bytes,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    cudaStream_t stream);
+
+/* Fused in-place RMSNorm(128, eps) + 4-axis RoPE ([32,32,32,32], theta=10000) on fused qkv [N, 3*H*128].
+ * pos4_f32 has shape [N, 4] containing (t, row*0.5, col*0.5, layer_or_txt_idx). */
+FDIT_API cudaError_t fdit_qknorm_rope_4d_qkv_bf16(
+    void* qkv_bf16,              /* [N, 3*H*128], q=[0..H*128), k=[H*128..2*H*128) */
+    const void* q_scale_bf16,    /* [128] */
+    const void* k_scale_bf16,    /* [128] */
+    const float* pos4_f32,       /* [N, 4] */
+    int32_t N,
+    int32_t num_heads,
+    float eps,
+    float theta,
+    cudaStream_t stream);
+
+/* Online-softmax tiled FlashAttention-style kernel reading directly from fused qkv [N, 3*H*128]
+ * (head_dim == 128, WMMA BF16->FP32 tensor cores, zero O(N^2) global memory!). Writes out [N, H*128]. */
+FDIT_API cudaError_t fdit_flash_attn_qkv_bf16(
+    const void* qkv_bf16,        /* [N, 3*H*128] */
+    void* out_bf16,              /* [N, H*128] */
+    int32_t N,
+    int32_t num_heads,
+    cudaStream_t stream);
+
+/* Gated residual add: x[0..rows, c] += out[0..rows, c] * gate[c] (in-place on span pointers). */
+FDIT_API cudaError_t fdit_gated_residual_add_bf16(
+    void* x_bf16,
+    const void* out_bf16,
+    const void* gate_bf16,       /* [K] */
+    int32_t rows,
+    int32_t K,
+    cudaStream_t stream);
+
+/* Unquantized AdaLN -> BF16 (used for final_layer before BF16 linear projection). */
+FDIT_API cudaError_t fdit_adaln_bf16(
+    const void* x_bf16,
+    const void* mod_scale_bf16,
+    const void* mod_shift_bf16,
+    void* out_bf16,
+    int32_t M,
+    int32_t K,
+    float eps,
+    cudaStream_t stream);
+
+/* Elementwise SiLU on BF16 tensor [n] (supports in-place). */
+FDIT_API cudaError_t fdit_silu_bf16(const void* in_bf16, void* out_bf16, int32_t n, cudaStream_t stream);
+
+/* Elementwise add on BF16 tensor [n]: out[i] = a[i] + b[i]. */
+FDIT_API cudaError_t fdit_add_bf16(const void* a_bf16, const void* b_bf16, void* out_bf16, int32_t n, cudaStream_t stream);
+
+/* Transpose [C, HW] <-> [HW, C] in BF16 (patch latent layout conversion). */
+FDIT_API cudaError_t fdit_transpose_2d_bf16(const void* in_bf16, void* out_bf16, int32_t rows, int32_t cols, cudaStream_t stream);
+
+/* ---- Opaque Standalone 43-Block Flux3 Engine C ABI (Zero Python / Zero PyTorch!) ---- */
+
+typedef struct FditFlux3Engine FditFlux3Engine;
+
+typedef struct FditFlux3Stats {
+    double load_ms;
+    double forward_ms;
+    double preprocess_txt_ms;
+    size_t weights_vram_bytes;
+    size_t scratch_vram_bytes;
+    int32_t i8_layers;
+    int32_t bf16_layers;
+    int32_t hidden_size;
+    int32_t num_heads;
+    int32_t depth_early;
+    int32_t depth_single;
+    int32_t flow_map;
+} FditFlux3Stats;
+
+/* Optional external attention callback (e.g. plug in INT8 SageAttention / sol_attn!). */
+typedef cudaError_t (*FditAttnCallback)(
+    const void* qkv_bf16, void* out_bf16, int32_t N, int32_t num_heads, cudaStream_t stream, void* user_ctx);
+
+FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine** out_engine);
+FDIT_API void    fdit_flux3_set_attn_callback(FditFlux3Engine* engine, FditAttnCallback cb, void* user_ctx);
+FDIT_API int32_t fdit_flux3_get_stats(const FditFlux3Engine* engine, FditFlux3Stats* out_stats);
+
+/* Run one full 43-block FLUX.3 denoising step (B=1, no-ref t2i; txt_states cached automatically when reuse_txt != 0!).
+ * x_in_bf16 & out_bf16: [1, 128, lat_h, lat_w] on device.
+ * txt_bf16: [1, txt_len, 20480] on device (ignored when reuse_txt != 0 and cache valid).
+ * next_sigma_f32: only used when flow_map == 1 (FLUX.3 SD). */
+FDIT_API int32_t fdit_flux3_forward(
+    FditFlux3Engine* engine,
+    const void* x_in_bf16,
+    int32_t lat_h,
+    int32_t lat_w,
+    float timestep_f32,
+    float next_sigma_f32,
+    const void* txt_bf16,
+    int32_t txt_len,
+    int32_t reuse_txt,
+    void* out_bf16,
+    cudaStream_t stream);
+
+FDIT_API void fdit_flux3_destroy(FditFlux3Engine* engine);
 
 #ifdef __cplusplus
 }

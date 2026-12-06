@@ -113,7 +113,13 @@ def get_or_create_noise(width: int, height: int, seed: int) -> "torch.Tensor":
     return t
 
 
-def encode_prompt_te(prompt: str, te_path: str, cond_path: Path, force: bool = False) -> Dict[str, Any]:
+def encode_prompt_te(
+    prompt: str,
+    te_path: str,
+    cond_path: Path,
+    force: bool = False,
+    clip_type_name: str = "flux3",
+) -> Dict[str, Any]:
     import torch
     import comfy.model_management as mm
     import comfy.sd
@@ -121,12 +127,13 @@ def encode_prompt_te(prompt: str, te_path: str, cond_path: Path, force: bool = F
     if cond_path.exists() and not force:
         return {"cached": True, "te_wall_s": 0.0, "cond_path": str(cond_path)}
 
+    ctype = comfy.sd.CLIPType.FLUX2 if clip_type_name == "flux2" else comfy.sd.CLIPType.FLUX3
     torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
     clip = comfy.sd.load_clip(
         ckpt_paths=[te_path],
         embedding_directory=None,
-        clip_type=comfy.sd.CLIPType.FLUX3,
+        clip_type=ctype,
     )
     t_load = time.perf_counter() - t0
     t1 = time.perf_counter()
@@ -221,6 +228,8 @@ def run_dit_sampling(
     profiler: OpProfiler,
     keep_te_resident: Optional[Any] = None,
     taylorseer: bool = False,
+    sol_tau: Optional[float] = None,
+    sol_keep_boundary: bool = False,
 ) -> Tuple["torch.Tensor", Dict[str, Any]]:
     import torch
     import comfy.model_management as mm
@@ -258,6 +267,30 @@ def run_dit_sampling(
         else:
             raise ValueError(f"Unknown lora_mode: {lora_mode}")
     t_lora = time.perf_counter() - t_lora0
+
+    # Optional runtime sol_attn (sparse top-K INT8 attention) override without rewriting checkpoint!
+    sol_info: Optional[Dict[str, Any]] = None
+    if sol_tau is not None:
+        import functools
+        from comfy.ldm.modules.attention import attention_comfy_kitchen_sol, attention_comfy_kitchen_int8
+        dm = model.model.diffusion_model
+        n_sol, n_dense = 0, 0
+        for mname, mod in dm.named_modules():
+            if hasattr(mod, "comfy_attention"):
+                is_bnd = sol_keep_boundary and (
+                    mname.startswith("content_mode_blocks.")
+                    or mname.startswith("txt_mode_blocks.")
+                    or mname in ("single_blocks.0", "single_blocks.1", "single_blocks.26", "single_blocks.27")
+                )
+                if is_bnd:
+                    mod.comfy_attention.function = attention_comfy_kitchen_int8
+                    mod.comfy_attention.method = "comfy_kitchen_int8"
+                    n_dense += 1
+                else:
+                    mod.comfy_attention.function = functools.partial(attention_comfy_kitchen_sol, tau=float(sol_tau))
+                    mod.comfy_attention.method = "comfy_kitchen_sol"
+                    n_sol += 1
+        sol_info = {"tau": float(sol_tau), "keep_boundary": sol_keep_boundary, "sol_blocks": n_sol, "dense_blocks": n_dense}
 
     # Optional TaylorSeer step wrapper (2nd-order middle-step feature prediction)
     ts_evals = {"exact": 0, "pred": 0}
@@ -366,6 +399,7 @@ def run_dit_sampling(
         "op_counts": op_counts,
         "fold_stats": fold_stats,
         "taylorseer": ts_evals if taylorseer else None,
+        "sol_attn": sol_info,
         "keep_te_resident": keep_te_resident is not None,
     }
 
@@ -406,6 +440,10 @@ def main() -> None:
     ap.add_argument("--mem-frac", type=float, default=None, help="torch.cuda.set_per_process_memory_fraction")
     ap.add_argument("--force-te", action="store_true", help="Re-encode TE even if .fcond exists")
     ap.add_argument("--taylorseer", action="store_true", help="Enable middle-step 2nd-order TaylorSeer")
+    ap.add_argument("--sol-tau", type=float, default=None, help="Runtime comfy_kitchen_sol tau override")
+    ap.add_argument("--sol-keep-boundary", action="store_true", help="Keep early & first/last single blocks dense INT8")
+    ap.add_argument("--clip-type", type=str, default="flux3", choices=["flux3", "flux2"])
+    ap.add_argument("--cond-path", type=str, default=None, help="Explicit .fcond path")
     ap.add_argument("--compare-dir", type=str, default=None, help="Baseline directory to compare PNG & latent")
     ap.add_argument("--latent-in", type=str, default=None, help="Input latent .pt for stage3_vae")
     ap.add_argument("--out-dir", type=str, default=None)
@@ -421,7 +459,7 @@ def main() -> None:
 
     out_dir = Path(args.out_dir) if args.out_dir else (CACHE_ROOT / "outputs" / args.tag)
     out_dir.mkdir(parents=True, exist_ok=True)
-    cond_path = CACHE_ROOT / "conds" / f"flux3_default_cond.pt"
+    cond_path = Path(args.cond_path) if args.cond_path else (CACHE_ROOT / "conds" / f"{args.clip_type}_default_cond.pt")
     lora_specs = [parse_lora_spec(s) for s in args.lora]
 
     result: Dict[str, Any] = {
@@ -443,7 +481,7 @@ def main() -> None:
 
     with NvidiaSmiPoller(0.05) as smi:
         if args.mode == "stage1_te":
-            result["te"] = encode_prompt_te(args.prompt, args.te, cond_path, force=args.force_te)
+            result["te"] = encode_prompt_te(args.prompt, args.te, cond_path, force=args.force_te, clip_type_name=args.clip_type)
         elif args.mode == "stage2_dit":
             cond_pos, cond_neg = load_cached_cond(cond_path)
             noise = get_or_create_noise(args.width, args.height, args.seed)
@@ -452,6 +490,7 @@ def main() -> None:
                 cond_pos, cond_neg, noise,
                 args.steps, args.cfg, args.sampler, args.scheduler, args.seed,
                 profiler, taylorseer=args.taylorseer,
+                sol_tau=args.sol_tau, sol_keep_boundary=args.sol_keep_boundary,
             )
             torch.save(samples, out_dir / "latent.pt")
             result["dit"] = dit_stats
@@ -498,7 +537,7 @@ def main() -> None:
                     "te_peak_alloc_mib": round(torch.cuda.max_memory_allocated() / (1024 ** 2), 1),
                 }
             else:
-                result["te"] = encode_prompt_te(args.prompt, args.te, cond_path, force=args.force_te)
+                result["te"] = encode_prompt_te(args.prompt, args.te, cond_path, force=args.force_te, clip_type_name=args.clip_type)
                 cond_pos, cond_neg = load_cached_cond(cond_path)
 
             noise = get_or_create_noise(args.width, args.height, args.seed)
@@ -507,6 +546,7 @@ def main() -> None:
                 cond_pos, cond_neg, noise,
                 args.steps, args.cfg, args.sampler, args.scheduler, args.seed,
                 profiler, keep_te_resident=keep_clip, taylorseer=args.taylorseer,
+                sol_tau=args.sol_tau, sol_keep_boundary=args.sol_keep_boundary,
             )
             del keep_clip
             torch.save(samples, out_dir / "latent.pt")

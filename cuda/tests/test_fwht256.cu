@@ -181,7 +181,11 @@ int main() {
     CHECK_CUDA(cudaMalloc(&dxb, static_cast<size_t>(M_b) * K_b * 2));
     CHECK_CUDA(cudaMalloc(&dq, static_cast<size_t>(M_b) * K_b));
     CHECK_CUDA(cudaMalloc(&dsc, static_cast<size_t>(M_b) * 4));
-    CHECK_CUDA(cudaMemset(dxb, 0x3c, static_cast<size_t>(M_b) * K_b * 2));
+    /* Fill with non-compressible pseudo-random BF16 data (#263 P2-4) */
+    std::vector<__nv_bfloat16> hrand(static_cast<size_t>(M_b) * K_b);
+    for (size_t i = 0; i < hrand.size(); ++i) hrand[i] = __float2bfloat16(rand_sym() * 2.0f);
+    CHECK_CUDA(cudaMemcpy(dxb, hrand.data(), hrand.size() * 2, cudaMemcpyHostToDevice));
+    hrand.clear(); hrand.shrink_to_fit();
     cudaEvent_t ev0, ev1;
     CHECK_CUDA(cudaEventCreate(&ev0));
     CHECK_CUDA(cudaEventCreate(&ev1));
@@ -210,7 +214,10 @@ int main() {
     CHECK_CUDA(cudaMalloc(&dgu, static_cast<size_t>(M_b) * 2 * K_m * 2));
     CHECK_CUDA(cudaMalloc(&dqm, static_cast<size_t>(M_b) * K_m));
     CHECK_CUDA(cudaMalloc(&dsm, static_cast<size_t>(M_b) * 4));
-    CHECK_CUDA(cudaMemset(dgu, 0x3c, static_cast<size_t>(M_b) * 2 * K_m * 2));
+    std::vector<__nv_bfloat16> hrand_sw(static_cast<size_t>(M_b) * 2 * K_m);
+    for (size_t i = 0; i < hrand_sw.size(); ++i) hrand_sw[i] = __float2bfloat16(rand_sym() * 2.0f);
+    CHECK_CUDA(cudaMemcpy(dgu, hrand_sw.data(), hrand_sw.size() * 2, cudaMemcpyHostToDevice));
+    hrand_sw.clear(); hrand_sw.shrink_to_fit();
     for (int i = 0; i < 3; ++i) CHECK_CUDA(fdit_swiglu_convrot_quant_i8_bf16(dgu, dqm, dsm, M_b, K_m, nullptr));
     CHECK_CUDA(cudaEventRecord(ev0));
     for (int i = 0; i < ITERS; ++i) CHECK_CUDA(fdit_swiglu_convrot_quant_i8_bf16(dgu, dqm, dsm, M_b, K_m, nullptr));

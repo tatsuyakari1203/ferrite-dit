@@ -38,11 +38,15 @@ def _is_sensitive_layer(weight_key: str, profile: str) -> bool:
     """Return True if this I8 layer should STAY in full INT8 ConvRot."""
     if profile == "all_w4a8":
         return False
-    # Always keep boundary image/single blocks and qkv of block 0/last in INT8 for crisp edges
+    # Always keep boundary image/single blocks in INT8 for crisp edges (FLUX.3 & FLUX.2 Klein 9B!)
     if any(p in weight_key for p in (
         "content_mode_blocks.image.0.",
+        "double_blocks.0.",
         "single_blocks.0.",
-        "single_blocks.27.",
+        "single_blocks.23.",   # last single_block in FLUX.2 Klein 9B (24 single_blocks: 0..23)
+        "single_blocks.27.",   # last single_block in FLUX.3 Klein (28 single_blocks: 0..27)
+        "txt_in.",
+        "final_layer.",
     )):
         return True
     if profile == "mlp_only":

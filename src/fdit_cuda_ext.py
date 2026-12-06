@@ -19,7 +19,9 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
     if path is None:
         fname = "ferrite_dit.dll" if sys.platform == "win32" else "libferrite_dit.so"
         candidates = [
+            Path(__file__).resolve().parent.parent / "cuda" / "build" / "bin" / fname,
             Path(__file__).resolve().parent.parent / "cuda" / "build" / fname,
+            Path.home() / ".cache" / "ferrite-dit" / "cuda-build" / "bin" / fname,
             Path.home() / ".cache" / "ferrite-dit" / "cuda-build" / fname,
         ]
         for c in candidates:

@@ -1,0 +1,796 @@
+/*
+ * Ferrite-DiT Phase B — Standalone Flux3 CUDA Operators (sm_86 + sm_120, Win/Linux).
+ *
+ * Includes:
+ *   1. cuBLASLt IMMA INT8 GEMM (s8 x s8 -> s32) + fused per-row (sx * sw) [+ residual] -> BF16.
+ *   2. cuBLASLt BF16 GEMM (bf16 x bf16 -> fp32 acc -> bf16) for unquantized layers.
+ *   3. Register-resident fused RMSNorm(128) + 4-axis RoPE ([32,32,32,32]) on packed qkv.
+ *   4. WMMA BF16->FP32 online-softmax tiled FlashAttention (D=128, zero O(N^2) VRAM!).
+ *   5. Gated residual add, AdaLN->BF16, SiLU, Add, 2D transpose.
+ */
+#include "ferrite_dit_api.h"
+
+#include <cublasLt.h>
+#include <cuda_bf16.h>
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+#include <mutex>
+#include <unordered_map>
+
+namespace {
+
+static __device__ __forceinline__ float silu_f32(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+static __device__ __forceinline__ float warp_sum(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+}
+
+/* ---- 1. Fused INT32 -> BF16 dequantization epilogue (optional residual add, in-place safe) ---- */
+__global__ void dequant_i32_to_bf16_vec4_kernel(
+    const int32_t* __restrict__ acc,
+    const float* __restrict__ sx,
+    const float* __restrict__ sw,
+    const __nv_bfloat16* residual,
+    __nv_bfloat16* out,
+    int32_t M,
+    int32_t N)
+{
+    int64_t idx4 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int32_t n4 = N >> 2;
+    int64_t total4 = static_cast<int64_t>(M) * n4;
+    if (idx4 >= total4) return;
+    int32_t row = static_cast<int32_t>(idx4 / n4);
+    int32_t col = static_cast<int32_t>(idx4 - static_cast<int64_t>(row) * n4) << 2;
+    int64_t off = static_cast<int64_t>(row) * N + col;
+
+    float s_row = sx[row];
+    int4 iv = *reinterpret_cast<const int4*>(acc + off);
+    float4 wv = *reinterpret_cast<const float4*>(sw + col);
+
+    float f0 = static_cast<float>(iv.x) * (s_row * wv.x);
+    float f1 = static_cast<float>(iv.y) * (s_row * wv.y);
+    float f2 = static_cast<float>(iv.z) * (s_row * wv.z);
+    float f3 = static_cast<float>(iv.w) * (s_row * wv.w);
+
+    if (residual != nullptr) {
+        uint2 rraw = *reinterpret_cast<const uint2*>(residual + off);
+        __nv_bfloat162 r0, r1;
+        memcpy(&r0, &rraw.x, sizeof(r0));
+        memcpy(&r1, &rraw.y, sizeof(r1));
+        float2 rf0 = __bfloat1622float2(r0);
+        float2 rf1 = __bfloat1622float2(r1);
+        /* Match comfy_kitchen epilogue: round GEMM output to BF16 before residual add! */
+        f0 = __bfloat162float(__float2bfloat16(f0)) + rf0.x;
+        f1 = __bfloat162float(__float2bfloat16(f1)) + rf0.y;
+        f2 = __bfloat162float(__float2bfloat16(f2)) + rf1.x;
+        f3 = __bfloat162float(__float2bfloat16(f3)) + rf1.y;
+    }
+
+    __nv_bfloat162 o0 = __floats2bfloat162_rn(f0, f1);
+    __nv_bfloat162 o1 = __floats2bfloat162_rn(f2, f3);
+    uint2 oraw;
+    memcpy(&oraw.x, &o0, sizeof(o0));
+    memcpy(&oraw.y, &o1, sizeof(o1));
+    *reinterpret_cast<uint2*>(out + off) = oraw;
+}
+
+__global__ void dequant_i32_to_bf16_scalar_kernel(
+    const int32_t* __restrict__ acc,
+    const float* __restrict__ sx,
+    const float* __restrict__ sw,
+    const __nv_bfloat16* residual,
+    __nv_bfloat16* out,
+    int32_t M,
+    int32_t N)
+{
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total = static_cast<int64_t>(M) * N;
+    if (idx >= total) return;
+    int32_t row = static_cast<int32_t>(idx / N);
+    int32_t col = static_cast<int32_t>(idx - static_cast<int64_t>(row) * N);
+    float v = static_cast<float>(acc[idx]) * (sx[row] * sw[col]);
+    if (residual != nullptr) {
+        v = __bfloat162float(__float2bfloat16(v)) + __bfloat162float(residual[idx]);
+    }
+    out[idx] = __float2bfloat16(v);
+}
+
+/* Heuristic algo cache keyed by (kind, M, N, K) so steady-state forward does 0 heuristic searches! */
+struct GemmKey {
+    int32_t dev;
+    int32_t kind; /* 0 = INT8, 1 = BF16 */
+    int32_t M, N, K;
+    bool operator==(const GemmKey& o) const {
+        return dev == o.dev && kind == o.kind && M == o.M && N == o.N && K == o.K;
+    }
+};
+
+struct GemmKeyHash {
+    size_t operator()(const GemmKey& k) const {
+        uint64_t h = (static_cast<uint64_t>(k.dev) << 4) ^ static_cast<uint64_t>(k.kind);
+        h = (h * 1315423911ULL) ^ static_cast<uint64_t>(k.M);
+        h = (h * 1315423911ULL) ^ static_cast<uint64_t>(k.N);
+        h = (h * 1315423911ULL) ^ static_cast<uint64_t>(k.K);
+        return static_cast<size_t>(h);
+    }
+};
+
+static std::mutex g_algo_mu;
+static std::unordered_map<GemmKey, cublasLtMatmulAlgo_t, GemmKeyHash> g_algo_cache;
+
+/* ---- 2. Fused RMSNorm(128, eps) + 4-axis RoPE ([32,32,32,32]) on packed qkv [N, 3*H*128] ---- */
+__global__ void qknorm_rope_4d_qkv_kernel(
+    __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ q_scale,
+    const __nv_bfloat16* __restrict__ k_scale,
+    const float* __restrict__ pos4,
+    int32_t N,
+    int32_t num_heads,
+    float eps,
+    float log_theta)
+{
+    /* 1 warp (32 lanes x 4 floats = 128) handles one (token, head, is_k) vector! */
+    int64_t work = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int64_t total = static_cast<int64_t>(N) * num_heads * 2;
+    if (work >= total) return;
+
+    int32_t lane = threadIdx.x & 31;
+    int32_t is_k = static_cast<int32_t>(work & 1);
+    int64_t th = work >> 1;
+    int32_t head = static_cast<int32_t>(th % num_heads);
+    int32_t tok  = static_cast<int32_t>(th / num_heads);
+
+    int32_t Hdim = num_heads * 128;
+    int64_t base = static_cast<int64_t>(tok) * (3 * Hdim) + (is_k ? Hdim : 0) + head * 128 + lane * 4;
+    const __nv_bfloat16* w_sc = (is_k ? k_scale : q_scale) + lane * 4;
+
+    uint2 xraw = *reinterpret_cast<const uint2*>(qkv + base);
+    uint2 sraw = *reinterpret_cast<const uint2*>(w_sc);
+    __nv_bfloat162 x0, x1, s0, s1;
+    memcpy(&x0, &xraw.x, sizeof(x0));
+    memcpy(&x1, &xraw.y, sizeof(x1));
+    memcpy(&s0, &sraw.x, sizeof(s0));
+    memcpy(&s1, &sraw.y, sizeof(s1));
+    float2 fx0 = __bfloat1622float2(x0);
+    float2 fx1 = __bfloat1622float2(x1);
+    float2 fs0 = __bfloat1622float2(s0);
+    float2 fs1 = __bfloat1622float2(s1);
+
+    float ss = fx0.x * fx0.x + fx0.y * fx0.y + fx1.x * fx1.x + fx1.y * fx1.y;
+    float inv_rms = rsqrtf(warp_sum(ss) * (1.0f / 128.0f) + eps);
+
+    float v0 = fx0.x * inv_rms * fs0.x;
+    float v1 = fx0.y * inv_rms * fs0.y;
+    float v2 = fx1.x * inv_rms * fs1.x;
+    float v3 = fx1.y * inv_rms * fs1.y;
+
+    /* 4 axes of 32 dims = 8 lanes per axis (lane >> 3); each lane holds 2 complex pairs! */
+    int32_t axis = lane >> 3;          /* 0..3 */
+    int32_t pair0 = (lane & 7) * 2;    /* 0,2,4,...,14 */
+    int32_t pair1 = pair0 + 1;         /* 1,3,5,...,15 */
+    float p = pos4[static_cast<int64_t>(tok) * 4 + axis];
+
+    /* Match double-precision omega = 1.0 / (theta ** (2*j / 32)) from flux/math.py:27-28 */
+    float om0 = static_cast<float>(exp(-static_cast<double>(log_theta) * (static_cast<double>(pair0) / 16.0)));
+    float om1 = static_cast<float>(exp(-static_cast<double>(log_theta) * (static_cast<double>(pair1) / 16.0)));
+    float sn0, cs0, sn1, cs1;
+    sincosf(p * om0, &sn0, &cs0);
+    sincosf(p * om1, &sn1, &cs1);
+
+    float r0 = v0 * cs0 - v1 * sn0;
+    float r1 = v0 * sn0 + v1 * cs0;
+    float r2 = v2 * cs1 - v3 * sn1;
+    float r3 = v2 * sn1 + v3 * cs1;
+
+    __nv_bfloat162 o0 = __floats2bfloat162_rn(r0, r1);
+    __nv_bfloat162 o1 = __floats2bfloat162_rn(r2, r3);
+    uint2 oraw;
+    memcpy(&oraw.x, &o0, sizeof(o0));
+    memcpy(&oraw.y, &o1, sizeof(o1));
+    *reinterpret_cast<uint2*>(qkv + base) = oraw;
+}
+
+/* ---- 3. Register-Only mma.sync.m16n8k16 FlashAttention-2 (D=128, sm_80/86/89/120!) ----
+ * Grid: (ceil(N / 64), num_heads). Block: 128 threads (4 warps x 16 query rows).
+ * Zero SMEM for S, P, or O rescaling! Both softmax & O accumulation stay 100% in registers!
+ * SMEM = s_k[64][136] + s_v[64][136] bf16 = 34,816 B (< 48 KiB -> 2 CTAs/SM occupancy!).
+ */
+constexpr int kFA_Br = 64;
+constexpr int kFA_Bc = 64;
+constexpr int kFA_D  = 128;
+constexpr int kFA_LD = 136; /* +8 bf16 padding to avoid SMEM bank conflicts on V loads */
+
+static __device__ __forceinline__ void mma_m16n8k16_bf16(
+    float d[4], const uint32_t a[4], const uint32_t b[2], const float c[4])
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+#else
+    (void)a; (void)b;
+    d[0] = c[0]; d[1] = c[1]; d[2] = c[2]; d[3] = c[3];
+#endif
+}
+
+static __device__ __forceinline__ uint32_t pack_bf16x2_u32(float f0, float f1) {
+    __nv_bfloat162 h = __floats2bfloat162_rn(f0, f1);
+    uint32_t u;
+    memcpy(&u, &h, sizeof(u));
+    return u;
+}
+
+static __device__ __forceinline__ uint32_t load_bf16x2_u32(const __nv_bfloat16* p) {
+    uint32_t u;
+    memcpy(&u, p, sizeof(u));
+    return u;
+}
+
+static __device__ __forceinline__ uint32_t pack_two_bf16(__nv_bfloat16 a, __nv_bfloat16 b) {
+    uint16_t ua, ub;
+    memcpy(&ua, &a, sizeof(ua));
+    memcpy(&ub, &b, sizeof(ub));
+    return static_cast<uint32_t>(ua) | (static_cast<uint32_t>(ub) << 16);
+}
+
+__global__ void __launch_bounds__(128, 2)
+flash_attn_mma_qkv_bf16_kernel(
+    const __nv_bfloat16* __restrict__ qkv,
+    __nv_bfloat16* __restrict__ out,
+    int32_t N,
+    int32_t num_heads)
+{
+    const int32_t q_blk = blockIdx.x;
+    const int32_t head  = blockIdx.y;
+    const int32_t tid   = threadIdx.x;
+    const int32_t warp  = tid >> 5;
+    const int32_t lane  = tid & 31;
+    const int32_t g     = lane >> 2;        /* 0..7 */
+    const int32_t t     = (lane & 3) << 1;  /* 0, 2, 4, 6 */
+
+    const int32_t Hdim = num_heads * kFA_D;
+    const int32_t stride_qkv = 3 * Hdim;
+    const int32_t q_row0 = q_blk * kFA_Br;
+    /* Multiply in log2 domain so we can use fast hardware exp2f! (1/sqrt(128) * log2(e)) */
+    const float scale_log2 = 0.08838834764831844f * 1.4426950408889634f;
+
+    __shared__ __align__(16) __nv_bfloat16 s_k[kFA_Bc][kFA_LD];
+    __shared__ __align__(16) __nv_bfloat16 s_v[kFA_Bc][kFA_LD];
+
+    /* 1. Stage Q [64, 128] once through s_k, then keep Q permanently in 32 registers/thread! */
+    for (int i = tid; i < (kFA_Br * kFA_D) / 8; i += 128) {
+        int r = i >> 4;
+        int c = (i & 15) << 3;
+        int gr = q_row0 + r;
+        uint4 qv = (gr < N)
+            ? *reinterpret_cast<const uint4*>(qkv + static_cast<int64_t>(gr) * stride_qkv + head * kFA_D + c)
+            : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&s_k[r][c]) = qv;
+    }
+    __syncthreads();
+
+    uint32_t q_reg[8][4];
+    const int wr0 = warp * 16 + g;
+    const int wr1 = wr0 + 8;
+    #pragma unroll
+    for (int kd = 0; kd < 8; ++kd) {
+        int c0 = kd * 16 + t;
+        q_reg[kd][0] = load_bf16x2_u32(&s_k[wr0][c0]);
+        q_reg[kd][1] = load_bf16x2_u32(&s_k[wr1][c0]);
+        q_reg[kd][2] = load_bf16x2_u32(&s_k[wr0][c0 + 8]);
+        q_reg[kd][3] = load_bf16x2_u32(&s_k[wr1][c0 + 8]);
+    }
+    __syncthreads();
+
+    /* 2. Output accumulator O[16, 128] = 16 tiles of m16n8 (64 floats) in registers! */
+    float o_reg[16][4];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        o_reg[j][0] = 0.0f; o_reg[j][1] = 0.0f; o_reg[j][2] = 0.0f; o_reg[j][3] = 0.0f;
+    }
+    float m0 = -1e30f, m1 = -1e30f;
+    float l0 = 0.0f,   l1 = 0.0f;
+
+    const int32_t num_ktiles = (N + kFA_Bc - 1) / kFA_Bc;
+    for (int32_t kt = 0; kt < num_ktiles; ++kt) {
+        const int32_t k_row0 = kt * kFA_Bc;
+        /* Coalesced 16-byte loads of K[64,128] and V[64,128] */
+        for (int i = tid; i < (kFA_Bc * kFA_D) / 8; i += 128) {
+            int r = i >> 4;
+            int c = (i & 15) << 3;
+            int gr = k_row0 + r;
+            uint4 kv = make_uint4(0, 0, 0, 0);
+            uint4 vv = make_uint4(0, 0, 0, 0);
+            if (gr < N) {
+                int64_t off = static_cast<int64_t>(gr) * stride_qkv + head * kFA_D + c;
+                kv = *reinterpret_cast<const uint4*>(qkv + off + Hdim);
+                vv = *reinterpret_cast<const uint4*>(qkv + off + 2 * Hdim);
+            }
+            *reinterpret_cast<uint4*>(&s_k[r][c]) = kv;
+            *reinterpret_cast<uint4*>(&s_v[r][c]) = vv;
+        }
+        __syncthreads();
+
+        /* S[16, 64] = Q[16, 128] @ K^T[128, 64] = 8 tiles of m16n8 in registers! */
+        float s_reg[8][4];
+        #pragma unroll
+        for (int jb = 0; jb < 8; ++jb) {
+            s_reg[jb][0] = 0.0f; s_reg[jb][1] = 0.0f; s_reg[jb][2] = 0.0f; s_reg[jb][3] = 0.0f;
+            int kr = jb * 8 + g;
+            #pragma unroll
+            for (int kd = 0; kd < 8; ++kd) {
+                int kc = kd * 16 + t;
+                uint32_t kb[2];
+                kb[0] = load_bf16x2_u32(&s_k[kr][kc]);
+                kb[1] = load_bf16x2_u32(&s_k[kr][kc + 8]);
+                mma_m16n8k16_bf16(s_reg[jb], q_reg[kd], kb, s_reg[jb]);
+            }
+        }
+
+        /* Mask out-of-bounds key columns and find row max across 4-lane quad (masks 1, 2) */
+        float rm0 = -1e30f, rm1 = -1e30f;
+        #pragma unroll
+        for (int jb = 0; jb < 8; ++jb) {
+            int c_a = k_row0 + jb * 8 + t;
+            int c_b = c_a + 1;
+            float v0a = (c_a < N) ? (s_reg[jb][0] * scale_log2) : -INFINITY;
+            float v0b = (c_b < N) ? (s_reg[jb][1] * scale_log2) : -INFINITY;
+            float v1a = (c_a < N) ? (s_reg[jb][2] * scale_log2) : -INFINITY;
+            float v1b = (c_b < N) ? (s_reg[jb][3] * scale_log2) : -INFINITY;
+            s_reg[jb][0] = v0a; s_reg[jb][1] = v0b; s_reg[jb][2] = v1a; s_reg[jb][3] = v1b;
+            rm0 = fmaxf(rm0, fmaxf(v0a, v0b));
+            rm1 = fmaxf(rm1, fmaxf(v1a, v1b));
+        }
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+        float m0_new = fmaxf(m0, rm0);
+        float m1_new = fmaxf(m1, rm1);
+        float a0 = (kt > 0) ? exp2f(m0 - m0_new) : 0.0f;
+        float a1 = (kt > 0) ? exp2f(m1 - m1_new) : 0.0f;
+        m0 = m0_new;
+        m1 = m1_new;
+
+        /* Rescale O accumulator 100% IN REGISTERS (0 SMEM traffic!!) */
+        if (kt > 0) {
+            #pragma unroll
+            for (int od = 0; od < 16; ++od) {
+                o_reg[od][0] *= a0; o_reg[od][1] *= a0;
+                o_reg[od][2] *= a1; o_reg[od][3] *= a1;
+            }
+        }
+
+        /* Compute P = exp2(S - m_new), rowsum, and pack P directly into m16n8k16 A fragments! */
+        float ps0 = 0.0f, ps1 = 0.0f;
+        uint32_t p_reg[4][4];
+        #pragma unroll
+        for (int kp = 0; kp < 4; ++kp) {
+            int j0 = kp * 2;
+            int j1 = j0 + 1;
+            float p00 = isfinite(s_reg[j0][0]) ? exp2f(s_reg[j0][0] - m0) : 0.0f;
+            float p01 = isfinite(s_reg[j0][1]) ? exp2f(s_reg[j0][1] - m0) : 0.0f;
+            float p10 = isfinite(s_reg[j0][2]) ? exp2f(s_reg[j0][2] - m1) : 0.0f;
+            float p11 = isfinite(s_reg[j0][3]) ? exp2f(s_reg[j0][3] - m1) : 0.0f;
+            float q00 = isfinite(s_reg[j1][0]) ? exp2f(s_reg[j1][0] - m0) : 0.0f;
+            float q01 = isfinite(s_reg[j1][1]) ? exp2f(s_reg[j1][1] - m0) : 0.0f;
+            float q10 = isfinite(s_reg[j1][2]) ? exp2f(s_reg[j1][2] - m1) : 0.0f;
+            float q11 = isfinite(s_reg[j1][3]) ? exp2f(s_reg[j1][3] - m1) : 0.0f;
+            ps0 += (p00 + p01) + (q00 + q01);
+            ps1 += (p10 + p11) + (q10 + q11);
+            p_reg[kp][0] = pack_bf16x2_u32(p00, p01);
+            p_reg[kp][1] = pack_bf16x2_u32(p10, p11);
+            p_reg[kp][2] = pack_bf16x2_u32(q00, q01);
+            p_reg[kp][3] = pack_bf16x2_u32(q10, q11);
+        }
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
+        l0 = l0 * a0 + ps0;
+        l1 = l1 * a1 + ps1;
+
+        /* O[16, 128] += P[16, 64] @ V[64, 128] via native mma.sync.m16n8k16! */
+        #pragma unroll
+        for (int kp = 0; kp < 4; ++kp) {
+            int vr = kp * 16 + t;
+            #pragma unroll
+            for (int od = 0; od < 16; ++od) {
+                int vc = od * 8 + g;
+                uint32_t vb[2];
+                vb[0] = pack_two_bf16(s_v[vr][vc],     s_v[vr + 1][vc]);
+                vb[1] = pack_two_bf16(s_v[vr + 8][vc], s_v[vr + 9][vc]);
+                mma_m16n8k16_bf16(o_reg[od], p_reg[kp], vb, o_reg[od]);
+            }
+        }
+        __syncthreads();
+    }
+
+    /* 3. Normalize by 1/l and store BF16x2 directly to global memory (0 SMEM epilogue!) */
+    const float inv_l0 = 1.0f / fmaxf(l0, 1e-30f);
+    const float inv_l1 = 1.0f / fmaxf(l1, 1e-30f);
+    const int32_t gr0 = q_row0 + wr0;
+    const int32_t gr1 = q_row0 + wr1;
+    #pragma unroll
+    for (int od = 0; od < 16; ++od) {
+        int col = head * kFA_D + od * 8 + t;
+        if (gr0 < N) {
+            uint32_t u0 = pack_bf16x2_u32(o_reg[od][0] * inv_l0, o_reg[od][1] * inv_l0);
+            memcpy(out + static_cast<int64_t>(gr0) * Hdim + col, &u0, sizeof(u0));
+        }
+        if (gr1 < N) {
+            uint32_t u1 = pack_bf16x2_u32(o_reg[od][2] * inv_l1, o_reg[od][3] * inv_l1);
+            memcpy(out + static_cast<int64_t>(gr1) * Hdim + col, &u1, sizeof(u1));
+        }
+    }
+}
+
+/* ---- 4. Small glue kernels ---- */
+__global__ void gated_residual_add_kernel(
+    __nv_bfloat16* x,
+    const __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ gate,
+    int32_t rows,
+    int32_t K)
+{
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total = static_cast<int64_t>(rows) * K;
+    if (idx >= total) return;
+    int32_t col = static_cast<int32_t>(idx % K);
+    float xv = __bfloat162float(x[idx]);
+    float ov = __bfloat162float(out[idx]);
+    float gv = __bfloat162float(gate[col]);
+    x[idx] = __float2bfloat16(fmaf(ov, gv, xv));
+}
+
+__global__ void adaln_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ scale,
+    const __nv_bfloat16* __restrict__ shift,
+    __nv_bfloat16* __restrict__ out,
+    int32_t K,
+    float eps)
+{
+    int32_t row = blockIdx.x;
+    int32_t tid = threadIdx.x;
+    int32_t warp = tid >> 5;
+    int32_t lane = tid & 31;
+    int32_t n_warps = blockDim.x >> 5;
+    const __nv_bfloat16* xr = x + static_cast<int64_t>(row) * K;
+    __nv_bfloat16* yr = out + static_cast<int64_t>(row) * K;
+
+    __shared__ float s_sum[16];
+    float ls = 0.0f;
+    for (int c = tid; c < K; c += blockDim.x) ls += __bfloat162float(xr[c]);
+    ls = warp_sum(ls);
+    if (lane == 0) s_sum[warp] = ls;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < n_warps) ? s_sum[lane] : 0.0f;
+        w = warp_sum(w);
+        if (lane == 0) s_sum[0] = w;
+    }
+    __syncthreads();
+    float mean = s_sum[0] / static_cast<float>(K);
+    __syncthreads();
+
+    float lv = 0.0f;
+    for (int c = tid; c < K; c += blockDim.x) {
+        float d = __bfloat162float(xr[c]) - mean;
+        lv = fmaf(d, d, lv);
+    }
+    lv = warp_sum(lv);
+    if (lane == 0) s_sum[warp] = lv;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < n_warps) ? s_sum[lane] : 0.0f;
+        w = warp_sum(w);
+        if (lane == 0) s_sum[0] = w;
+    }
+    __syncthreads();
+    float istd = rsqrtf(s_sum[0] / static_cast<float>(K) + eps);
+    __syncthreads();
+
+    for (int c = tid; c < K; c += blockDim.x) {
+        float nv = (__bfloat162float(xr[c]) - mean) * istd;
+        float sc = 1.0f + __bfloat162float(scale[c]);
+        float sh = __bfloat162float(shift[c]);
+        yr[c] = __float2bfloat16(fmaf(nv, sc, sh));
+    }
+}
+
+__global__ void silu_bf16_kernel(const __nv_bfloat16* in, __nv_bfloat16* out, int32_t n) {
+    int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2bfloat16(silu_f32(__bfloat162float(in[i])));
+}
+
+__global__ void add_bf16_kernel(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int32_t n) {
+    int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i]));
+}
+
+__global__ void transpose_2d_bf16_kernel(const __nv_bfloat16* __restrict__ in, __nv_bfloat16* __restrict__ out, int32_t rows, int32_t cols) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total = static_cast<int64_t>(rows) * cols;
+    if (idx >= total) return;
+    int32_t r = static_cast<int32_t>(idx / cols);
+    int32_t c = static_cast<int32_t>(idx - static_cast<int64_t>(r) * cols);
+    out[static_cast<int64_t>(c) * rows + r] = in[idx];
+}
+
+} /* namespace */
+
+extern "C" {
+
+FDIT_API cudaError_t fdit_int8_gemm_bf16(
+    void* cublaslt_handle,
+    const int8_t* q_x,
+    const int8_t* q_w,
+    const float* scale_x,
+    const float* scale_w,
+    const void* residual_bf16,
+    void* out_bf16,
+    int32_t* scratch_i32,
+    void* lt_ws,
+    size_t lt_ws_bytes,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    cudaStream_t stream)
+{
+    if (!cublaslt_handle || !q_x || !q_w || !scale_x || !scale_w || !out_bf16 || !scratch_i32)
+        return cudaErrorInvalidValue;
+    if (M <= 0 || N <= 0 || K <= 0 || (K & 3) != 0)
+        return cudaErrorInvalidValue;
+
+    cublasLtHandle_t lt = static_cast<cublasLtHandle_t>(cublaslt_handle);
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
+    cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+
+    /* Row-major C[M,N] = X[M,K] @ W[N,K]^T  <==>  Col-major C[N,M] = W^T[N,K] @ X[K,M] */
+    cublasOperation_t op_t = CUBLAS_OP_T;
+    cublasOperation_t op_n = CUBLAS_OP_N;
+    st = cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32I, CUDA_R_32I);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t));
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n));
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_8I, K, N, K);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_8I, K, M, K);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_32I, N, M, N);
+
+    if (st == CUBLAS_STATUS_SUCCESS) {
+        int cur_dev = 0;
+        (void)cudaGetDevice(&cur_dev);
+        GemmKey key{cur_dev, 0, M, N, K};
+        cublasLtMatmulAlgo_t algo{};
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(g_algo_mu);
+            auto it = g_algo_cache.find(key);
+            if (it != g_algo_cache.end()) { algo = it->second; found = true; }
+        }
+        if (!found) {
+            cublasLtMatmulPreference_t pref = nullptr;
+            st = cublasLtMatmulPreferenceCreate(&pref);
+            if (st == CUBLAS_STATUS_SUCCESS) {
+                st = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes, sizeof(lt_ws_bytes));
+            }
+            cublasLtMatmulHeuristicResult_t res{};
+            int n_ret = 0;
+            if (st == CUBLAS_STATUS_SUCCESS) {
+                st = cublasLtMatmulAlgoGetHeuristic(lt, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &res, &n_ret);
+            }
+            if (pref) cublasLtMatmulPreferenceDestroy(pref);
+            if (st == CUBLAS_STATUS_SUCCESS && n_ret > 0) {
+                algo = res.algo;
+                found = true;
+                std::lock_guard<std::mutex> lk(g_algo_mu);
+                g_algo_cache[key] = algo;
+            }
+        }
+        if (st == CUBLAS_STATUS_SUCCESS) {
+            int32_t alpha = 1, beta = 0;
+            st = cublasLtMatmul(
+                lt, op_desc, &alpha,
+                q_w, a_desc,
+                q_x, b_desc,
+                &beta,
+                scratch_i32, c_desc,
+                scratch_i32, c_desc,
+                found ? &algo : nullptr,
+                lt_ws, lt_ws_bytes,
+                stream);
+        }
+    }
+
+    if (c_desc) cublasLtMatrixLayoutDestroy(c_desc);
+    if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);
+    if (a_desc) cublasLtMatrixLayoutDestroy(a_desc);
+    if (op_desc) cublasLtMatmulDescDestroy(op_desc);
+    if (st != CUBLAS_STATUS_SUCCESS) return cudaErrorUnknown;
+
+    const bool vec4_ok = ((N & 3) == 0) &&
+        ((reinterpret_cast<uintptr_t>(scratch_i32) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(scale_w) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_bf16) & 7u) == 0u) &&
+        (residual_bf16 == nullptr || ((reinterpret_cast<uintptr_t>(residual_bf16) & 7u) == 0u));
+
+    if (vec4_ok) {
+        int64_t total4 = static_cast<int64_t>(M) * (N >> 2);
+        int64_t grid = (total4 + 255) / 256;
+        dequant_i32_to_bf16_vec4_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
+            scratch_i32, scale_x, scale_w,
+            static_cast<const __nv_bfloat16*>(residual_bf16),
+            static_cast<__nv_bfloat16*>(out_bf16), M, N);
+    } else {
+        int64_t total = static_cast<int64_t>(M) * N;
+        int64_t grid = (total + 255) / 256;
+        dequant_i32_to_bf16_scalar_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
+            scratch_i32, scale_x, scale_w,
+            static_cast<const __nv_bfloat16*>(residual_bf16),
+            static_cast<__nv_bfloat16*>(out_bf16), M, N);
+    }
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_bf16_gemm_bf16(
+    void* cublaslt_handle,
+    const void* x_bf16,
+    const void* w_bf16,
+    void* out_bf16,
+    void* lt_ws,
+    size_t lt_ws_bytes,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    cudaStream_t stream)
+{
+    if (!cublaslt_handle || !x_bf16 || !w_bf16 || !out_bf16 || M <= 0 || N <= 0 || K <= 0)
+        return cudaErrorInvalidValue;
+
+    cublasLtHandle_t lt = static_cast<cublasLtHandle_t>(cublaslt_handle);
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
+    cublasOperation_t op_t = CUBLAS_OP_T, op_n = CUBLAS_OP_N;
+    cublasStatus_t st = cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t));
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n));
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_16BF, K, N, K);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_16BF, K, M, K);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_16BF, N, M, N);
+
+    if (st == CUBLAS_STATUS_SUCCESS) {
+        float alpha = 1.0f, beta = 0.0f;
+        st = cublasLtMatmul(
+            lt, op_desc, &alpha,
+            w_bf16, a_desc,
+            x_bf16, b_desc,
+            &beta,
+            out_bf16, c_desc,
+            out_bf16, c_desc,
+            nullptr, lt_ws, lt_ws_bytes, stream);
+    }
+    if (c_desc) cublasLtMatrixLayoutDestroy(c_desc);
+    if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);
+    if (a_desc) cublasLtMatrixLayoutDestroy(a_desc);
+    if (op_desc) cublasLtMatmulDescDestroy(op_desc);
+    return (st == CUBLAS_STATUS_SUCCESS) ? cudaSuccess : cudaErrorUnknown;
+}
+
+FDIT_API cudaError_t fdit_qknorm_rope_4d_qkv_bf16(
+    void* qkv_bf16,
+    const void* q_scale_bf16,
+    const void* k_scale_bf16,
+    const float* pos4_f32,
+    int32_t N,
+    int32_t num_heads,
+    float eps,
+    float theta,
+    cudaStream_t stream)
+{
+    if (!qkv_bf16 || !q_scale_bf16 || !k_scale_bf16 || !pos4_f32) return cudaErrorInvalidValue;
+    if (N <= 0 || num_heads <= 0 || !(eps > 0.0f) || !isfinite(eps) || !(theta > 0.0f) || !isfinite(theta))
+        return cudaErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(qkv_bf16) & 7u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(q_scale_bf16) & 7u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(k_scale_bf16) & 7u) != 0u))
+        return cudaErrorMisalignedAddress;
+    int64_t total_warps = static_cast<int64_t>(N) * num_heads * 2;
+    constexpr int wpb = 8;
+    int64_t grid = (total_warps + wpb - 1) / wpb;
+    if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
+    qknorm_rope_4d_qkv_kernel<<<static_cast<uint32_t>(grid), wpb * 32, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(qkv_bf16),
+        static_cast<const __nv_bfloat16*>(q_scale_bf16),
+        static_cast<const __nv_bfloat16*>(k_scale_bf16),
+        pos4_f32, N, num_heads, eps, logf(theta));
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_flash_attn_qkv_bf16(
+    const void* qkv_bf16,
+    void* out_bf16,
+    int32_t N,
+    int32_t num_heads,
+    cudaStream_t stream)
+{
+    if (!qkv_bf16 || !out_bf16 || N <= 0 || num_heads <= 0 || num_heads > 65535)
+        return cudaErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(qkv_bf16) & 15u) != 0u))
+        return cudaErrorMisalignedAddress;
+    dim3 grid(static_cast<uint32_t>((N + kFA_Br - 1) / kFA_Br), static_cast<uint32_t>(num_heads));
+    flash_attn_mma_qkv_bf16_kernel<<<grid, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(qkv_bf16),
+        static_cast<__nv_bfloat16*>(out_bf16),
+        N, num_heads);
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_gated_residual_add_bf16(
+    void* x_bf16, const void* out_bf16, const void* gate_bf16, int32_t rows, int32_t K, cudaStream_t stream)
+{
+    if (!x_bf16 || !out_bf16 || !gate_bf16 || rows <= 0 || K <= 0) return cudaErrorInvalidValue;
+    int64_t total = static_cast<int64_t>(rows) * K;
+    int64_t grid = (total + 255) / 256;
+    gated_residual_add_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(x_bf16),
+        static_cast<const __nv_bfloat16*>(out_bf16),
+        static_cast<const __nv_bfloat16*>(gate_bf16),
+        rows, K);
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_adaln_bf16(
+    const void* x_bf16, const void* mod_scale_bf16, const void* mod_shift_bf16,
+    void* out_bf16, int32_t M, int32_t K, float eps, cudaStream_t stream)
+{
+    if (!x_bf16 || !mod_scale_bf16 || !mod_shift_bf16 || !out_bf16 || M <= 0 || K <= 0 || !(eps > 0.0f) || !isfinite(eps))
+        return cudaErrorInvalidValue;
+    adaln_bf16_kernel<<<static_cast<uint32_t>(M), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x_bf16),
+        static_cast<const __nv_bfloat16*>(mod_scale_bf16),
+        static_cast<const __nv_bfloat16*>(mod_shift_bf16),
+        static_cast<__nv_bfloat16*>(out_bf16),
+        K, eps);
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_silu_bf16(const void* in_bf16, void* out_bf16, int32_t n, cudaStream_t stream) {
+    if (!in_bf16 || !out_bf16 || n <= 0) return cudaErrorInvalidValue;
+    silu_bf16_kernel<<<static_cast<uint32_t>((n + 255) / 256), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(in_bf16), static_cast<__nv_bfloat16*>(out_bf16), n);
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_add_bf16(const void* a_bf16, const void* b_bf16, void* out_bf16, int32_t n, cudaStream_t stream) {
+    if (!a_bf16 || !b_bf16 || !out_bf16 || n <= 0) return cudaErrorInvalidValue;
+    add_bf16_kernel<<<static_cast<uint32_t>((n + 255) / 256), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(a_bf16),
+        static_cast<const __nv_bfloat16*>(b_bf16),
+        static_cast<__nv_bfloat16*>(out_bf16), n);
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_transpose_2d_bf16(const void* in_bf16, void* out_bf16, int32_t rows, int32_t cols, cudaStream_t stream) {
+    if (!in_bf16 || !out_bf16 || rows <= 0 || cols <= 0 || in_bf16 == out_bf16) return cudaErrorInvalidValue;
+    int64_t total = static_cast<int64_t>(rows) * cols;
+    transpose_2d_bf16_kernel<<<static_cast<uint32_t>((total + 255) / 256), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(in_bf16), static_cast<__nv_bfloat16*>(out_bf16), rows, cols);
+    return cudaGetLastError();
+}
+
+} /* extern "C" */

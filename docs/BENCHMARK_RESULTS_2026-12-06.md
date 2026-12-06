@@ -79,19 +79,72 @@
 
 ---
 
-## 5. Phase B — Standalone Dual-Arch CUDA Library (`sm_86` + `sm_120`, Windows `.dll` + Linux `.so`)
+## 5. Phase B — Standalone Dual-Arch CUDA Library & Zero-Python `Flux3` Engine (`sm_86` + `sm_120`, Win `.dll` + Linux `.so`)
 
-Built `libferrite_dit.so` (`1.3 MB`, **0 warnings**, `cuobjdump -lelf`: `sm_86` `RTX 3060` + `sm_120` `RTX 5060 Ti`), using our register-only warp-shuffle radix-4 Regular Hadamard identity (`3 - q == q ^ 3` -> only **2 `__shfl_xor_sync`** per cross-lane stage, **0 bytes SMEM** for the 256-pt transform!):
+Built `bin/libferrite_dit.so` (**`584 KB`**, `4` cubins: `2× sm_86` `RTX 3060` + `2× sm_120` `RTX 5060 Ti`, **`0` warnings** under `-Wall -Wextra`, `18` exported `extern "C"` `FDIT_API` symbols) + `bin/ferrite_dit_cli` (**`27 KB`**, zero Python / zero PyTorch!).
 
-| Kernel (`2048²` shape `M = 16,640`) | Numerical Accuracy vs `FP64` Dense $H_{256}$ | Time (`ms`) | Effective BW (`GB/s`) | `%` of `448 GB/s` GDDR7 Peak |
+### 5.1 `#263` Cold-Eyes Hardening & Non-Compressible Random-Data `FWHT-256` Re-Verification
+All `#263` findings resolved (`P0`: trailing `__syncthreads()` in `block_reduce_sum/max` closing `s_red` WAR race; `P1-1`: capture-safe per-device `std::atomic<int>[16]` `cudaFuncSetAttribute` cache + `INT_MAX`/opt-in SMEM bounds; `P1-2`: `eps > 0 && isfinite(eps)` + `!isfinite` guard in `quant_i8_round`; `P1-3`: `fdit_pinned_ring.hpp` `SIZE_MAX-255` guard, `!h2d_stream_||n_bytes==0`, `prefetched_[]`, `cudaStreamSynchronize` in `destroy()`; `P2-1..4`: in-place `fdit_fwht256_f32`, aligned doc comment, unified `bin/` output dir for Windows DLL lookup, **non-compressible pseudo-random `BF16` benchmark input**):
+
+| Kernel (`2048²` shape `M = 16,640`, random `BF16`) | Accuracy vs `FP64` Dense $H_{256}$ | Time (`ms`) | Effective BW (`GB/s`) | `%` of `448 GB/s` GDDR7 Peak |
 |---|---|---:|---:|---:|
-| `fdit_fwht256_f32` (`K=3072`) | **`max_abs_err = 0.000e+00`** | — | — | Bit-exact! |
-| `fdit_convrot_quant_i8_bf16` (`K=3072`) | Bit-exact | **`0.384 ms`** | **`399.5 GB/s`** | **`89.2%`** |
-| **`fdit_adaln_convrot_quant_i8_bf16`** *(3-fused, `K=3072`)* | **`max_qdiff = 0, cos = 1.000000000`** | **`0.392 ms`** | **`391.2 GB/s`** | **`87.3%`** *(+8 µs for AdaLN!)* |
-| **`fdit_swiglu_convrot_quant_i8_bf16`** *(3-fused, `K=9216`)* | **`max_qdiff = 0, cos = 1.000000000`** | **`1.868 ms`** | **`410.5 GB/s`** | **`91.6%`** |
+| `fdit_fwht256_f32` (`K=3072`, in-place safe) | **`max_abs_err = 0.000e+00`** | — | — | Bit-exact! |
+| `fdit_convrot_quant_i8_bf16` (`K=3072`) | Bit-exact | **`0.384 ms`** | **`399.2 GB/s`** | **`89.1%`** |
+| **`fdit_adaln_convrot_quant_i8_bf16`** *(3-fused, `K=3072`)* | **`max_qdiff = 0, cos = 1.000000000`** | **`0.388 ms`** | **`395.1 GB/s`** | **`88.2%`** *(+4 µs for AdaLN!)* |
+| **`fdit_swiglu_convrot_quant_i8_bf16`** *(3-fused, `K=9216`)* | **`max_qdiff = 0, cos = 1.000000000`** | **`1.884 ms`** | **`407.1 GB/s`** | **`90.9%`** |
 
-Also shipped:
-- `cuda/include/fdit_pinned_ring.hpp` — portable Windows WDDM + Linux async double-buffered PCIe block streamer (`cudaHostAllocPortable` + non-blocking H2D stream + event ping-pong).
-- `src/fdit_cuda_ext.py` — zero-build-dep Python `ctypes` wrapper (`ferrite_dit.dll` / `libferrite_dit.so`).
-- `comfy_node/` — opt-in ComfyUI custom nodes (`FerriteDiTLoraFoldConvRot`, `FerriteDiTVAEDecodeHannTiled`).
-- `scripts/run_3stage_zeroswap.py` — Windows + Linux 3-stage zero-swap CLI.
+### 5.2 Standalone PTX `mma.sync.m16n8k16` FlashAttention-2 & Per-Op Parity (`H=24, D=128`)
+- `fdit_qknorm_rope_4d_qkv_bf16` vs ComfyUI `EmbedND + RMSNorm + _apply_rope1`: **`Q cos = 0.9999974`, `K cos = 0.9999973`** (`N=130`, unaligned non-pow2).
+- `fdit_flash_attn_qkv_bf16` (register-only online softmax via `exp2f`, zero SMEM for `S/P/O`, `Bc=64`, `34 KiB` SMEM, `2` CTAs/SM):
+  - **`N=130`:** `0.03 ms` (`cos = 0.9999975`, `max_abs = 0.00391`).
+  - **`N=4,176` (`1024²`):** **`6.03 ms`** (`5.10×` faster than initial `30.78 ms` WMMA prototype, `81%` of PyTorch cuDNN SDPA `4.88 ms`, **`cos = 0.9999955`, `max_abs = 0.00098`**!).
+
+### 5.3 Standalone Zero-Python `ferrite_dit_cli` (`FLUX.3` 38 Active t2i Blocks, `152` `I8` + `10` `BF16` Layers)
+- **Full 38-block single-step parity (`t=0.75` exact in `BF16`, `1024×1024`, `txt_len=80`):**
+  - vs PyTorch `Flux3` (`BF16 SDPA`): **`cosine = 0.986798`** (`rel_frob = 0.1621`, `rmse = 0.1268`) *(remaining `0.013` is higher-precision `FP32` intermediate inside our triple-fused `AdaLN+FWHT-256` vs ComfyUI's `BF16` intermediate!)*.
+  - vs PyTorch `Flux3` (`ck.int8_attention`): **`cosine = 0.976641`** (native FA2) / **`0.979770`** (`ck.int8_attention` C ABI callback).
+- **Cold Load:** **`731–742 ms`** (vs ComfyUI `2,715–4,013 ms` = **`3.7×–5.5×` faster cold load!**).
+
+| Resolution | Standalone `ferrite_dit_cli` (Naive WMMA -> **`mma.sync` FA2**) | C++ Engine + `ck.int8_attn` callback | ComfyUI `INT8` | Standalone VRAM (`cudaMemGetInfo` total) vs ComfyUI `smi` |
+|---|---:|---:|---:|---|
+| **`1024×1024`** | `1,349.3` -> **`533.5 ms/st` (`2.53×`!)** *(cold 4st: **`2.93s`** vs `6.3s` ComfyUI!)* | **`410.4 ms/st`** | `311.7 ms/st` | **`5,794 MiB`** (`5,656` delta) vs `6,474 MiB` (**`-680 MiB`!**) |
+| **`1536×1536`** | `5,761.7` -> **`1,713.1 ms/st` (`3.36×`!)** | — | `848.5 ms/st` | **`6,520 MiB`** (`6,382` delta) vs `7,170 MiB` (**`-650 MiB`!**) |
+| **`2048×2048`** | `16,910.9` -> **`4,328.7 ms/st` (`3.91×`!)** | **`2,255.7 ms/st`** | `1,851.5 ms/st` | **`7,130 MiB`** (`6,992` delta) vs `8,064 MiB` (**`-934 MiB`!**) |
+
+---
+
+## 6. `W6A8` Hybrid-Boundary `sol_attn` `tau` Sweep (`19` Dense Boundary + `24` Sparse Interior Blocks)
+
+Previews (`1024px`) saved under `/home/kari/.cache/ferrite-dit/previews/`.
+
+| Run Tag | Resolution | `steady ms/st` | Speedup vs Dense | `alloc` / `smi` (`MiB`) | `lat_cos` | Image Metrics vs `3072²` Dense |
+|---|---|---:|---:|---:|---:|---|
+| **`w6a8_2048_dense`** | `2048²` | `1,860.0 ms` | `1.00×` | `6,238 / 7,300` | **`0.96077`** *(vs `INT8`!)* | Near-lossless `INT8` match! |
+| `w6a8_2048_sol_hb_0.50` | `2048²` | `1,490.9 ms` | `1.25×` | `6,264 / 7,300` | `0.81260` | — |
+| `w6a8_2048_sol_hb_0.25` | `2048²` | `1,540.2 ms` | `1.21×` | `6,264 / 7,300` | `0.84050` | — |
+| `w6a8_2048_sol_hb_0.05` | `2048²` | `1,583.7 ms` | `1.17×` | `6,264 / 7,300` | `0.85888` | — |
+| `w6a8_3072_dense` | `3072²` | `6,323.3 ms` | `1.00×` | `7,952 / 9,762` | `1.00000` | *(ref; VAE `5.17s`, `538 / 912 MiB`)* |
+| `w6a8_3072_sol_hb_0.85` | `3072²` | **`4,274.4 ms`** | **`1.48×`** | `8,008 / 9,762` | `0.83666` | *(up from `0.8263` all-block sparse)* |
+| **`w6a8_3072_sol_hb_0.50`** | `3072²` | **`4,581.1 ms`** | **`1.38×`** | `8,008 / 9,762` | **`0.86614`** | `full_PSNR=22.91 dB` · `1K=23.70 dB` · `SSIM=0.8383` · `cos=0.99678` |
+| **`w6a8_3072_sol_hb_0.25`** | `3072²` | **`4,863.3 ms`** | **`1.30×`** | `8,008 / 9,902` | **`0.88015`** | **`full_PSNR=23.37 dB` · `1K=24.15 dB` · `SSIM=0.8557` · `cos=0.99711`** |
+
+---
+
+## 7. `FLUX.2 Klein 9B` (`8.792 GiB`) Anatomy & Mixed-Precision `W6A8` / `W4A8` (`1024²`, `4st`)
+
+- **Anatomy:** `flux-2-klein-9b-kv-int8_convrot-civitai.safetensors` (`425` tensors: `112` `I8` per-row `F32 weight_scale` + `convrot_groupsize=256`, `8 double_blocks + 24 single_blocks`, `H=4096`, `0` embedded attention configs). Kept `12` boundary `I8` layers (`double_blocks.0`, `single_blocks.{0,23}`) + `9` `BF16` layers untouched; converted `100` interior `I8` layers.
+- **Stage-1 TE Note (`qwen_3_8b_fp8mixed.safetensors`):** `8,600 MiB` alloc / `9,118 MiB` `smi` (`2.06s` encode) — **on `RTX 3060 8GB sm_86`, offload or quantize TE to `INT8/W4A8` first** (no native FP8 Tensor Cores on `sm_86`).
+
+| `FLUX.2 Klein 9B` Arm (`1024²`, `4st`) | Disk Size | Weight `rel_frob_err` | `steady ms/st` | `DiT alloc` / `smi` | Fidelity vs `INT8` |
+|---|---:|---:|---:|---:|---|
+| `INT8 ConvRot` *(orig read-only)* | `8.792 GiB` | — | `800.2 ms` | `9,585 / 10,222 MiB` | `1.00000` *(ref)* |
+| **`W6A8` mixed (`12GB cap` `0.68`)** | **`7.420 GiB` (`-1.37G`)** | **`0.02124`** | `831.2 ms` (`+3.9%`) | **`8,248 / 8,848 MiB`** | **`lat_cos=0.91004` · `SSIM=0.7893` · `img_cos=0.9897`** |
+| **`W4A8` mixed (`8GB cap` `0.45`!)** | **`5.592 GiB` (`-3.20G`)** | `0.07317` | `827.5 ms` (`+3.4%`) | **`6,382 / 7,116 MiB` (`0` swap!)** | `lat_cos=0.80298` · `SSIM=0.6525` · `img_cos=0.9799` |
+
+---
+
+## 8. Windows Build Readiness Audit (`scripts/build_windows.ps1`)
+- `FDIT_API` exports all `18` C ABI symbols via `__declspec(dllexport)` / `__declspec(dllimport)` under `#ifdef _WIN32`.
+- Zero unguarded POSIX headers (`<fcntl.h>`, `<sys/mman.h>`, `<unistd.h>` strictly inside `#else` of `#ifdef _WIN32` matching Win32 `CreateFileW` + `CreateFileMappingW` + `MapViewOfFile`).
+- Zero GNU-only extensions; `CMAKE_RUNTIME_OUTPUT_DIRECTORY = ${CMAKE_BINARY_DIR}/bin` co-locates `ferrite_dit.dll` next to `ferrite_dit_cli.exe` & `test_fwht256.exe`; `_CRT_SECURE_NO_WARNINGS` guarded for MSVC.
+- Also shipped: `cuda/include/fdit_pinned_ring.hpp`, `src/fdit_cuda_ext.py`, `comfy_node/`, `scripts/run_3stage_zeroswap.py`, `benchmarks/dump_flux3_step_oracle.py`.

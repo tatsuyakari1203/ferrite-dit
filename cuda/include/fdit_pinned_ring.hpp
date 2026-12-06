@@ -9,6 +9,7 @@
  * Zero POSIX dependencies; compiles identically under MSVC, clang-cl, GCC, and Clang.
  */
 #include <cuda_runtime.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -46,7 +47,10 @@ public:
 
     cudaError_t init(size_t max_block_bytes) {
         destroy();
-        if (max_block_bytes == 0) return cudaErrorInvalidValue;
+        /* Guard size_t wrap before 256-byte round-up (#263 P1-3). */
+        if (max_block_bytes == 0 || max_block_bytes > (SIZE_MAX - 255u)) {
+            return cudaErrorInvalidValue;
+        }
         slot_bytes_ = (max_block_bytes + 255u) & ~size_t(255u);
         cudaError_t e = cudaStreamCreateWithFlags(&h2d_stream_, cudaStreamNonBlocking);
         if (e != cudaSuccess) { destroy(); return e; }
@@ -58,14 +62,17 @@ public:
             e = cudaEventCreateWithFlags(&consumed_ev_[i], cudaEventDisableTiming);
             if (e != cudaSuccess) { destroy(); return e; }
             in_use_[i] = false;
+            prefetched_[i] = false;
         }
         return cudaSuccess;
     }
 
     /* Queue async H2D copy of `host_pinned_src` into ping-pong slot (step_idx & 1). */
     cudaError_t prefetch(int slot, const void* host_pinned_src, size_t n_bytes) {
-        if (slot < 0 || slot >= kSlots || !host_pinned_src || n_bytes > slot_bytes_)
+        if (!h2d_stream_ || slot < 0 || slot >= kSlots ||
+            !host_pinned_src || n_bytes == 0 || n_bytes > slot_bytes_) {
             return cudaErrorInvalidValue;
+        }
         if (in_use_[slot]) {
             cudaError_t e = cudaStreamWaitEvent(h2d_stream_, consumed_ev_[slot], 0);
             if (e != cudaSuccess) return e;
@@ -73,12 +80,16 @@ public:
         cudaError_t e = cudaMemcpyAsync(dev_slot_[slot], host_pinned_src, n_bytes,
                                         cudaMemcpyHostToDevice, h2d_stream_);
         if (e != cudaSuccess) return e;
-        return cudaEventRecord(ready_ev_[slot], h2d_stream_);
+        e = cudaEventRecord(ready_ev_[slot], h2d_stream_);
+        if (e == cudaSuccess) prefetched_[slot] = true;
+        return e;
     }
 
     /* Make `compute_stream` wait until `slot` finishes H2D and return its device pointer. */
     cudaError_t acquire(int slot, cudaStream_t compute_stream, void** out_dev_ptr) {
-        if (slot < 0 || slot >= kSlots || !out_dev_ptr) return cudaErrorInvalidValue;
+        if (!h2d_stream_ || slot < 0 || slot >= kSlots || !out_dev_ptr || !prefetched_[slot]) {
+            return cudaErrorInvalidValue;
+        }
         cudaError_t e = cudaStreamWaitEvent(compute_stream, ready_ev_[slot], 0);
         if (e != cudaSuccess) return e;
         *out_dev_ptr = dev_slot_[slot];
@@ -87,19 +98,27 @@ public:
 
     /* Signal that `compute_stream` has finished reading `slot` so H2D may reuse it. */
     cudaError_t release(int slot, cudaStream_t compute_stream) {
-        if (slot < 0 || slot >= kSlots) return cudaErrorInvalidValue;
+        if (!h2d_stream_ || slot < 0 || slot >= kSlots || !prefetched_[slot]) {
+            return cudaErrorInvalidValue;
+        }
         in_use_[slot] = true;
+        prefetched_[slot] = false;
         return cudaEventRecord(consumed_ev_[slot], compute_stream);
     }
 
     size_t slot_bytes() const { return slot_bytes_; }
 
     void destroy() {
+        /* Drain any in-flight H2D DMA before freeing device slots (#263 P1-3). */
+        if (h2d_stream_) {
+            (void)cudaStreamSynchronize(h2d_stream_);
+        }
         for (int i = 0; i < kSlots; ++i) {
             if (ready_ev_[i]) { cudaEventDestroy(ready_ev_[i]); ready_ev_[i] = nullptr; }
             if (consumed_ev_[i]) { cudaEventDestroy(consumed_ev_[i]); consumed_ev_[i] = nullptr; }
             if (dev_slot_[i]) { cudaFree(dev_slot_[i]); dev_slot_[i] = nullptr; }
             in_use_[i] = false;
+            prefetched_[i] = false;
         }
         if (h2d_stream_) { cudaStreamDestroy(h2d_stream_); h2d_stream_ = nullptr; }
         slot_bytes_ = 0;
@@ -116,6 +135,7 @@ private:
     cudaEvent_t ready_ev_[kSlots] = {nullptr, nullptr};
     cudaEvent_t consumed_ev_[kSlots] = {nullptr, nullptr};
     bool in_use_[kSlots] = {false, false};
+    bool prefetched_[kSlots] = {false, false};
     size_t slot_bytes_ = 0;
 };
 

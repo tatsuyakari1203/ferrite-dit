@@ -12,7 +12,9 @@
  */
 #include "ferrite_dit_api.h"
 
+#include <atomic>
 #include <cuda_bf16.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -109,7 +111,9 @@ static __device__ __forceinline__ void load_bf16x8(const __nv_bfloat16* ptr, flo
 }
 
 static __device__ __forceinline__ int8_t quant_i8_round(float v, float inv_scale) {
-    float s = rintf(v * inv_scale);
+    float s = v * inv_scale;
+    if (!isfinite(s)) return 0; /* #263 P1-2: never map NaN/Inf silently to -127 */
+    s = rintf(s);
     s = fminf(fmaxf(s, -127.0f), 127.0f);
     return static_cast<int8_t>(static_cast<int>(s));
 }
@@ -145,7 +149,9 @@ static __device__ __forceinline__ float block_reduce_max(float v, int warp, int 
         if (lane == 0) smem[0] = w;
     }
     __syncthreads();
-    return smem[0];
+    float res = smem[0];
+    __syncthreads(); /* #263 P0: close SMEM WAR race before caller may reuse smem */
+    return res;
 }
 
 static __device__ __forceinline__ float block_reduce_sum(float v, int warp, int lane, int n_warps, float* smem) {
@@ -158,11 +164,13 @@ static __device__ __forceinline__ float block_reduce_sum(float v, int warp, int 
         if (lane == 0) smem[0] = w;
     }
     __syncthreads();
-    return smem[0];
+    float res = smem[0];
+    __syncthreads(); /* #263 P0: close SMEM WAR race before caller may reuse smem */
+    return res;
 }
 
-/* 1. Pure F32 FWHT-256: 1 warp per 256-element group */
-__global__ void fwht256_f32_kernel(const float* __restrict__ x_in, float* __restrict__ y_out, int64_t total_groups) {
+/* 1. Pure F32 FWHT-256: 1 warp per 256-element group (in-place safe: no __restrict__ #263 P2-1) */
+__global__ void fwht256_f32_kernel(const float* x_in, float* y_out, int64_t total_groups) {
     int64_t g = (static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
     if (g >= total_groups) return;
     int lane = threadIdx.x & 31;
@@ -354,6 +362,34 @@ static bool aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
+/* Capture-safe per-device dynamic SMEM opt-in cache (#263 P1-1). */
+template <typename KernelFn>
+static cudaError_t ensure_dyn_smem(KernelFn fn, size_t smem, std::atomic<int> (&cache)[16]) {
+    if (smem > static_cast<size_t>(INT_MAX)) return cudaErrorInvalidValue;
+    if (smem <= 49152u) return cudaSuccess;
+    int dev = 0;
+    cudaError_t err = cudaGetDevice(&dev);
+    if (err != cudaSuccess) return err;
+    int req = static_cast<int>(smem);
+    if (dev >= 0 && dev < 16 && cache[dev].load(std::memory_order_relaxed) >= req) {
+        return cudaSuccess;
+    }
+    int max_optin = 0;
+    err = cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    if (err != cudaSuccess) return err;
+    if (req > max_optin) return cudaErrorInvalidValue;
+    err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, req);
+    if (err != cudaSuccess) return err;
+    if (dev >= 0 && dev < 16) {
+        int prev = cache[dev].load(std::memory_order_relaxed);
+        while (prev < req && !cache[dev].compare_exchange_weak(prev, req, std::memory_order_relaxed)) {}
+    }
+    return cudaSuccess;
+}
+
+static std::atomic<int> g_smem_multi[16];
+static std::atomic<int> g_smem_swiglu[16];
+
 } /* namespace */
 
 extern "C" {
@@ -384,11 +420,8 @@ FDIT_API cudaError_t fdit_convrot_quant_i8_bf16(
             static_cast<const __nv_bfloat16*>(x_bf16), q_out, scale_out, K);
     } else {
         size_t smem = (static_cast<size_t>(kMaxWarpsPerBlock) + static_cast<size_t>(K)) * sizeof(float);
-        if (smem > 49152u) {
-            cudaError_t err = cudaFuncSetAttribute(
-                convrot_quant_i8_multi_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-            if (err != cudaSuccess) return err;
-        }
+        cudaError_t err = ensure_dyn_smem(convrot_quant_i8_multi_kernel, smem, g_smem_multi);
+        if (err != cudaSuccess) return err;
         convrot_quant_i8_multi_kernel<<<static_cast<uint32_t>(M), kMaxWarpsPerBlock * 32, smem, stream>>>(
             static_cast<const __nv_bfloat16*>(x_bf16), q_out, scale_out, K);
     }
@@ -401,7 +434,7 @@ FDIT_API cudaError_t fdit_adaln_convrot_quant_i8_bf16(
 {
     if (!x_bf16 || !mod_scale_bf16 || !mod_shift_bf16 || !q_out || !scale_out)
         return cudaErrorInvalidValue;
-    if (M <= 0 || K <= 0 || (K % kGroupSize) != 0 || !(eps >= 0.0f))
+    if (M <= 0 || K <= 0 || (K % kGroupSize) != 0 || !(eps > 0.0f) || !isfinite(eps))
         return cudaErrorInvalidValue;
     if (!aligned16(x_bf16) || !aligned16(mod_scale_bf16) || !aligned16(mod_shift_bf16) ||
         ((reinterpret_cast<uintptr_t>(q_out) & 7u) != 0u))
@@ -424,11 +457,8 @@ FDIT_API cudaError_t fdit_swiglu_convrot_quant_i8_bf16(
     if (!aligned16(x_gate_up_bf16) || ((reinterpret_cast<uintptr_t>(q_out) & 7u) != 0u))
         return cudaErrorMisalignedAddress;
     size_t smem = (static_cast<size_t>(kMaxWarpsPerBlock) + static_cast<size_t>(K)) * sizeof(float);
-    if (smem > 49152u) {
-        cudaError_t err = cudaFuncSetAttribute(
-            swiglu_convrot_quant_i8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-        if (err != cudaSuccess) return err;
-    }
+    cudaError_t err = ensure_dyn_smem(swiglu_convrot_quant_i8_kernel, smem, g_smem_swiglu);
+    if (err != cudaSuccess) return err;
     int n_warps = (K / kGroupSize < kMaxWarpsPerBlock) ? (K / kGroupSize) : kMaxWarpsPerBlock;
     swiglu_convrot_quant_i8_kernel<<<static_cast<uint32_t>(M), n_warps * 32, smem, stream>>>(
         static_cast<const __nv_bfloat16*>(x_gate_up_bf16), q_out, scale_out, K);
