@@ -95,7 +95,8 @@ static int32_t env_int_value(const char* name, int32_t default_val) {
  * and layouts are destroyed on every exit path (no host leak). Best-effort: returns false on any failure. */
 static bool warm_cublaslt_bf16_variant(cublasLtHandle_t lt, uint8_t* ws_base, size_t ws_cap,
                                        int M, int N, int K, bool out_f32, bool pv_mode, bool use_bias,
-                                       cudaStream_t st) {
+                                       cudaStream_t st, bool fp16_c16f = false) {
+    if (fp16_c16f && (out_f32 || use_bias)) return false; /* fp16_c16f requires !out_f32 && !use_bias */
     /* Slice layout (256-byte aligned, zero aliasing):
      *   A    : [0, off_b)            N*K bf16
      *   B    : [off_b, off_c)        K*M bf16
@@ -127,7 +128,9 @@ static bool warm_cublaslt_bf16_variant(cublasLtHandle_t lt, uint8_t* ws_base, si
     bool ok = false;
 
     do {
-        if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) break;
+        const cudaDataType_t ab_type = fp16_c16f ? CUDA_R_16F : CUDA_R_16BF; /* fp16_c16f: pure IEEE-754 binary16 */
+        if (cublasLtMatmulDescCreate(&desc, fp16_c16f ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F,
+                                     fp16_c16f ? CUDA_R_16F : CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) break;
         cublasOperation_t ta = pv_mode ? CUBLAS_OP_N : CUBLAS_OP_T;
         if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) != CUBLAS_STATUS_SUCCESS) break;
         cublasOperation_t tb = CUBLAS_OP_N;
@@ -144,9 +147,9 @@ static bool warm_cublaslt_bf16_variant(cublasLtHandle_t lt, uint8_t* ws_base, si
         uint64_t a_rows = pv_mode ? static_cast<uint64_t>(N) : static_cast<uint64_t>(K);
         uint64_t a_cols = pv_mode ? static_cast<uint64_t>(K) : static_cast<uint64_t>(N);
         uint64_t a_ld   = pv_mode ? static_cast<uint64_t>(N) : static_cast<uint64_t>(K);
-        if (cublasLtMatrixLayoutCreate(&layA, CUDA_R_16BF, a_rows, a_cols, a_ld) != CUBLAS_STATUS_SUCCESS) break;
-        if (cublasLtMatrixLayoutCreate(&layB, CUDA_R_16BF, static_cast<uint64_t>(K), static_cast<uint64_t>(M), static_cast<uint64_t>(K)) != CUBLAS_STATUS_SUCCESS) break;
-        cudaDataType_t out_type = out_f32 ? CUDA_R_32F : CUDA_R_16BF;
+        if (cublasLtMatrixLayoutCreate(&layA, ab_type, a_rows, a_cols, a_ld) != CUBLAS_STATUS_SUCCESS) break;
+        if (cublasLtMatrixLayoutCreate(&layB, ab_type, static_cast<uint64_t>(K), static_cast<uint64_t>(M), static_cast<uint64_t>(K)) != CUBLAS_STATUS_SUCCESS) break;
+        cudaDataType_t out_type = fp16_c16f ? CUDA_R_16F : (out_f32 ? CUDA_R_32F : CUDA_R_16BF);
         if (cublasLtMatrixLayoutCreate(&layC, out_type, static_cast<uint64_t>(N), static_cast<uint64_t>(M), static_cast<uint64_t>(N)) != CUBLAS_STATUS_SUCCESS) break;
 
         if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) break;
@@ -155,11 +158,15 @@ static bool warm_cublaslt_bf16_variant(cublasLtHandle_t lt, uint8_t* ws_base, si
         cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, desc, layA, layB, layC, layC, pref, 1, &hr, &n_ret);
         if (hs != CUBLAS_STATUS_SUCCESS || n_ret <= 0 || hr.state != CUBLAS_STATUS_SUCCESS || hr.workspaceSize > ws_use) break;
 
-        float alpha = 1.0f, beta = 0.0f;
-        cublasStatus_t ms = cublasLtMatmul(lt, desc, &alpha,
+        /* fp16_c16f: raw IEEE-754 binary16 host bits (0x3c00 = 1.0, 0x0000 = 0.0); MSVC 2022 + GCC/Clang portable. */
+        const float alpha_f = 1.0f, beta_f = 0.0f;
+        const uint16_t ha_bits = 0x3c00u, hb_bits = 0x0000u;
+        const void* alpha_p = fp16_c16f ? static_cast<const void*>(&ha_bits) : static_cast<const void*>(&alpha_f);
+        const void* beta_p  = fp16_c16f ? static_cast<const void*>(&hb_bits) : static_cast<const void*>(&beta_f);
+        cublasStatus_t ms = cublasLtMatmul(lt, desc, alpha_p,
                                            ws_base + off_a, layA,
                                            ws_base + off_b, layB,
-                                           &beta,
+                                           beta_p,
                                            ws_base + off_c, layC,
                                            ws_base + off_c, layC,
                                            &hr.algo,
@@ -1295,6 +1302,15 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                                                 (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 128, 128, false, false, true, wst);
                                                 (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 256, 512, true, false, false, wst);
                                                 (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 512, 256, true, true, false, wst);
+                                                /* Phase K-18b: FP16 (CUBLAS_COMPUTE_16F) warmup on GeForce/RTX 2:1 archs only. */
+                                                int cc_maj = 0, cc_min = 0;
+                                                if (cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev_id) == cudaSuccess &&
+                                                    cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev_id) == cudaSuccess &&
+                                                    ((cc_maj == 8 && cc_min >= 6) || cc_maj >= 12)) {
+                                                    (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 128, 128, false, false, false, wst, /*fp16_c16f=*/true);
+                                                    (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 256, 512, false, false, false, wst, /*fp16_c16f=*/true);
+                                                    (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 512, 256, false, true, false, wst, /*fp16_c16f=*/true);
+                                                }
                                                 (void)cudaGetLastError(); /* clear non-fatal heuristic errors */
                                             }
                                         }
