@@ -256,15 +256,11 @@ __global__ void sage_prep_kv_kernel(
 
     __shared__ float s_km[kSG_D];
     s_km[tid] = k_mean[static_cast<int64_t>(head) * kSG_D + tid];
-    __shared__ float s_ksum[kSG_D];
-    __shared__ float s_vsum[kSG_D];
-    __shared__ float s_knorm;
+    /* K-1: per-warp fixed slots replace warp-order atomicAdd races -> bit-exact centroids. */
+    __shared__ float s_ksum[4][kSG_D];
+    __shared__ float s_vsum[4][kSG_D];
+    __shared__ float s_knorm[4];
     __shared__ float s_kmean_sq[4];
-    if (k_summary != nullptr) {
-        s_ksum[tid] = 0.0f;
-        s_vsum[tid] = 0.0f;
-        if (tid == 0) s_knorm = 0.0f;
-    }
     __syncthreads();
 
     uint32_t vm_bits = v_max_u32[head];
@@ -333,30 +329,35 @@ __global__ void sage_prep_kv_kernel(
         }
     }
     if (k_summary != nullptr) {
-        atomicAdd(&s_ksum[lane * 4 + 0], acc_k0);
-        atomicAdd(&s_ksum[lane * 4 + 1], acc_k1);
-        atomicAdd(&s_ksum[lane * 4 + 2], acc_k2);
-        atomicAdd(&s_ksum[lane * 4 + 3], acc_k3);
-        atomicAdd(&s_vsum[lane * 4 + 0], acc_v0);
-        atomicAdd(&s_vsum[lane * 4 + 1], acc_v1);
-        atomicAdd(&s_vsum[lane * 4 + 2], acc_v2);
-        atomicAdd(&s_vsum[lane * 4 + 3], acc_v3);
-        if (k_sim != nullptr && lane == 0) atomicAdd(&s_knorm, acc_knorm);
+        /* K-1: unconditional per-warp stores (no zero-init needed: every slot written before barrier). */
+        s_ksum[warp][lane * 4 + 0] = acc_k0;
+        s_ksum[warp][lane * 4 + 1] = acc_k1;
+        s_ksum[warp][lane * 4 + 2] = acc_k2;
+        s_ksum[warp][lane * 4 + 3] = acc_k3;
+        s_vsum[warp][lane * 4 + 0] = acc_v0;
+        s_vsum[warp][lane * 4 + 1] = acc_v1;
+        s_vsum[warp][lane * 4 + 2] = acc_v2;
+        s_vsum[warp][lane * 4 + 3] = acc_v3;
+        if (k_sim != nullptr && lane == 0) s_knorm[warp] = acc_knorm;
         __syncthreads();
         int32_t live = N - t0;
         if (live > kSG_Bc) live = kSG_Bc;
         float inv_live = (live > 0) ? (1.0f / static_cast<float>(live)) : 0.0f;
         int64_t soff = (static_cast<int64_t>(head) * n_kt + kt) * kSG_D + tid;
-        float km_val = s_ksum[tid] * inv_live;
+        /* K-1: strict ascending warp-order FP32 reduction -> deterministic centroids. */
+        float km_sum = ((s_ksum[0][tid] + s_ksum[1][tid]) + s_ksum[2][tid]) + s_ksum[3][tid];
+        float vm_sum = ((s_vsum[0][tid] + s_vsum[1][tid]) + s_vsum[2][tid]) + s_vsum[3][tid];
+        float km_val = km_sum * inv_live;
         k_summary[soff] = km_val;
-        v_summary[soff] = s_vsum[tid] * inv_live;
+        v_summary[soff] = vm_sum * inv_live;
         if (k_sim != nullptr) {
             float sq = warp_sum_f(km_val * km_val);
             if (lane == 0) s_kmean_sq[warp] = sq;
             __syncthreads();
             if (tid == 0) {
+                float kn_sum = ((s_knorm[0] + s_knorm[1]) + s_knorm[2]) + s_knorm[3];
                 float mean_norm = sqrtf(fmaxf(s_kmean_sq[0] + s_kmean_sq[1] + s_kmean_sq[2] + s_kmean_sq[3], 0.0f));
-                float avg_norm  = s_knorm * inv_live;
+                float avg_norm  = kn_sum * inv_live;
                 float r_sim = (avg_norm > 1e-6f) ? fminf(mean_norm / avg_norm, 1.0f) : 1.0f;
                 k_sim[static_cast<int64_t>(head) * n_kt + kt] = isfinite(r_sim) ? r_sim : 0.0f;
             }
@@ -542,11 +543,6 @@ sage_attn_int8_kernel(
     const int32_t n_kt = N_pad / kSG_Bc;
     const float scale_log2 = 0.08838834764831844f * 1.4426950408889634f;
 
-    if constexpr (kUseSol) {
-        if (tid < kSG_D) s_qmean[tid] = 0.0f;
-        __syncthreads();
-    }
-
     /* 1. Prologue: Quantize Q[128, 128] -> first 16,384 B of smem_raw (unswizzled staging, then XOR-free ldmatrix!) */
     int8_t* sq_bytes = reinterpret_cast<int8_t*>(smem_raw);
     float qm_acc0 = 0.0f, qm_acc1 = 0.0f, qm_acc2 = 0.0f, qm_acc3 = 0.0f;
@@ -581,10 +577,15 @@ sage_attn_int8_kernel(
         }
     }
     if constexpr (kUseSol) {
-        atomicAdd(&s_qmean[lane * 4 + 0], qm_acc0);
-        atomicAdd(&s_qmean[lane * 4 + 1], qm_acc1);
-        atomicAdd(&s_qmean[lane * 4 + 2], qm_acc2);
-        atomicAdd(&s_qmean[lane * 4 + 3], qm_acc3);
+        /* K-1: alias the dead SMEM gap [16384, 24576) for per-warp q-mean slots (8*128*4 = 4096 B). */
+        float* s_qm_w = reinterpret_cast<float*>(smem_raw + 16384u);
+        static_assert(8192u + 16384u >= 16384u + 8u * kSG_D * sizeof(float),
+                      "s_qm_w alias must fit inside the dead SMEM gap before s_ksc");
+        /* K-1: unconditional per-warp stores -> bit-exact q-mean (no atomicAdd race). */
+        s_qm_w[warp * kSG_D + lane * 4 + 0] = qm_acc0;
+        s_qm_w[warp * kSG_D + lane * 4 + 1] = qm_acc1;
+        s_qm_w[warp * kSG_D + lane * 4 + 2] = qm_acc2;
+        s_qm_w[warp * kSG_D + lane * 4 + 3] = qm_acc3;
     }
     __syncthreads();
 
@@ -608,7 +609,14 @@ sage_attn_int8_kernel(
         int32_t qlive = N - q_row0;
         if (qlive > kSG_Br) qlive = kSG_Br;
         float inv_ql = (qlive > 0) ? (1.0f / static_cast<float>(qlive)) : 0.0f;
-        if (tid < kSG_D) s_qmean[tid] *= inv_ql;
+        /* K-1: strict ascending warp-order FP32 reduction of per-warp q-mean slots. */
+        float* s_qm_w = reinterpret_cast<float*>(smem_raw + 16384u);
+        if (tid < kSG_D) {
+            float qs = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) qs += s_qm_w[w * kSG_D + tid];
+            s_qmean[tid] = qs * inv_ql;
+        }
         __syncthreads();
 
         float qm = (tid < kSG_D) ? s_qmean[tid] : 0.0f;
