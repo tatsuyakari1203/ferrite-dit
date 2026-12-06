@@ -794,6 +794,186 @@ __global__ void vae_wino23_output_kernel(
     }
 }
 
+/* ---- K-6: Sparse Winograd F(2x2,3x3) for 2x nearest upsample (9 batches!) ----
+ * In 2x nearest upsample every 2x2 output tile sees a 4x4 input patch with row1==row2 and col1==col2,
+ * so Winograd batches 2 (d2-d1) vanish -> only 9 of 16 batches survive. Absorbing the factor 2 into G's
+ * middle row gives exact {-1,0,+1} integer-only matrices (tiny BF16 dynamic range, 4.0x fewer FLOPs). */
+
+/* Filter transform U = G_u g G_u^T (3x3 -> 3x3, batch=9) from OHWI BF16 [Cout_pad, 9*Cin] into [9, Cout, Cin]. */
+__device__ __forceinline__ void wino23_up_filter_body(
+    const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ U,
+    int32_t Cout, int32_t Cin, int32_t co, int32_t ci2)
+{
+    float2 t[3][3];
+    #pragma unroll
+    for (int kh = 0; kh < 3; ++kh) {
+        const float2 a = ld_bf16x2_f2(w + (static_cast<int64_t>(co) * 9 + kh * 3 + 0) * Cin + ci2 * 2);
+        const float2 b = ld_bf16x2_f2(w + (static_cast<int64_t>(co) * 9 + kh * 3 + 1) * Cin + ci2 * 2);
+        const float2 c = ld_bf16x2_f2(w + (static_cast<int64_t>(co) * 9 + kh * 3 + 2) * Cin + ci2 * 2);
+        t[kh][0] = a;
+        t[kh][1] = make_float2(a.x + b.x + c.x, a.y + b.y + c.y);
+        t[kh][2] = c;
+    }
+    #pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            const float2 v0 = t[0][c], v1 = t[1][c], v2 = t[2][c];
+            float2 res;
+            if (r == 0)      res = v0;
+            else if (r == 1) res = make_float2(v0.x + v1.x + v2.x, v0.y + v1.y + v2.y);
+            else             res = v2;
+            st_f2_bf16x2(U + (static_cast<int64_t>(r * 3 + c) * Cout + co) * Cin + ci2 * 2, res);
+        }
+    }
+}
+
+__global__ void vae_wino23_up_filter_kernel(
+    const __nv_bfloat16* __restrict__ w,   /* [Cout, 9*Cin] row-major OHWI */
+    __nv_bfloat16* __restrict__ U,         /* [9, Cout, Cin] row-major */
+    int32_t Cout, int32_t Cin, int32_t cvsh)
+{
+    const int32_t cvv = Cin >> 1;
+    if (cvsh >= 0) {
+        const int32_t rpb = 256 >> cvsh;                       /* co rows per block */
+        const int32_t co = blockIdx.x * rpb + (threadIdx.x >> cvsh);
+        if (co >= Cout) return;
+        wino23_up_filter_body(w, U, Cout, Cin, co, threadIdx.x & (cvv - 1));
+    } else {
+        const int64_t total = static_cast<int64_t>(Cout) * cvv;
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < total; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            const int32_t co = static_cast<int32_t>(i / cvv);
+            wino23_up_filter_body(w, U, Cout, Cin, co, static_cast<int32_t>(i - static_cast<int64_t>(co) * cvv));
+        }
+    }
+}
+
+/* Input transform V = B_u^T d B_u (3x3 source patch -> 3x3, batch=9) from src [Hin, Win, Cin].
+ * Tile (lty,tx) covers output [2*lty..2*lty+1, 2*tx..2*tx+1]; OOB reads exact 0.0f (zero-pad AFTER upsample). */
+__device__ __forceinline__ void wino23_up_input_body(
+    const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ V,
+    int32_t Hin, int32_t Win, int32_t Cin, int32_t tw, int32_t th_t,
+    int32_t ty_base, int32_t lty, int32_t tx, int32_t ci2)
+{
+    const int32_t p = lty * tw + tx;
+    const int32_t P = th_t * tw;
+    const int32_t gy = ty_base + lty;
+    float2 t[3][3];
+    #pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        const int32_t y = gy + r - 1;
+        const bool yok = (y >= 0 && y < Hin);
+        const int64_t rowoff = yok ? static_cast<int64_t>(y) * Win : 0;
+        float2 d[3];
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            const int32_t x = tx + c - 1;
+            if (yok && x >= 0 && x < Win) {
+                d[c] = ld_bf16x2_f2(src + (rowoff + x) * Cin + ci2 * 2);
+            } else {
+                d[c] = make_float2(0.0f, 0.0f);
+            }
+        }
+        t[r][0] = make_float2(d[0].x - d[1].x, d[0].y - d[1].y);
+        t[r][1] = d[1];
+        t[r][2] = make_float2(d[1].x - d[2].x, d[1].y - d[2].y);
+    }
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const float2 v0 = t[0][c], v1 = t[1][c], v2 = t[2][c];
+        st_f2_bf16x2(V + (static_cast<int64_t>(0 * 3 + c) * P + p) * Cin + ci2 * 2,
+                     make_float2(v0.x - v1.x, v0.y - v1.y));
+        st_f2_bf16x2(V + (static_cast<int64_t>(1 * 3 + c) * P + p) * Cin + ci2 * 2, v1);
+        st_f2_bf16x2(V + (static_cast<int64_t>(2 * 3 + c) * P + p) * Cin + ci2 * 2,
+                     make_float2(v1.x - v2.x, v1.y - v2.y));
+    }
+}
+
+__global__ void vae_wino23_up_input_kernel(
+    const __nv_bfloat16* __restrict__ src,   /* 0-based [Hin, Win, Cin] */
+    __nv_bfloat16* __restrict__ V,            /* [9, P, Cin] row-major, P = th_t*tw */
+    int32_t Hin, int32_t Win, int32_t Cin, int32_t tw, int32_t th_t, int32_t ty_base, int32_t cvsh)
+{
+    const int32_t cvv = Cin >> 1;
+    if (cvsh >= 0) {
+        const int32_t tpb = 256 >> cvsh;                       /* tiles per block */
+        const int32_t tx = blockIdx.x * tpb + (threadIdx.x >> cvsh);
+        if (tx >= tw) return;
+        wino23_up_input_body(src, V, Hin, Win, Cin, tw, th_t, ty_base, blockIdx.y, tx, threadIdx.x & (cvv - 1));
+    } else {
+        const int64_t total = static_cast<int64_t>(th_t) * tw * cvv;
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < total; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            const int32_t p = static_cast<int32_t>(i / cvv);
+            const int32_t lty = p / tw;
+            wino23_up_input_body(src, V, Hin, Win, Cin, tw, th_t, ty_base, lty, p - lty * tw,
+                                 static_cast<int32_t>(i - static_cast<int64_t>(p) * cvv));
+        }
+    }
+}
+
+/* Output inverse transform Y = A_u^T m A_u (3x3 -> 2x2) + F32 bias -> NHWC [Hout, Wout, Cout]. */
+__device__ __forceinline__ void wino23_up_output_body(
+    const __nv_bfloat16* __restrict__ M,      /* [9, P, Cout] row-major */
+    const float* __restrict__ bias,           /* [Cout] F32 */
+    __nv_bfloat16* __restrict__ out,          /* [Hout, Wout, Cout] */
+    int32_t Wout, int32_t Cout, int32_t tw, int32_t th_t, int32_t ty_base,
+    int32_t lty, int32_t tx, int32_t co2)
+{
+    const int32_t p = lty * tw + tx;
+    const int32_t P = th_t * tw;
+    float2 t[3][2];
+    #pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        float2 m[3];
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            m[c] = ld_bf16x2_f2(M + (static_cast<int64_t>(r * 3 + c) * P + p) * Cout + co2 * 2);
+        }
+        t[r][0] = make_float2(m[0].x + m[1].x, m[0].y + m[1].y);
+        t[r][1] = make_float2(m[1].x - m[2].x, m[1].y - m[2].y);
+    }
+    const float b0 = bias[co2 * 2], b1 = bias[co2 * 2 + 1];
+    #pragma unroll
+    for (int dy = 0; dy < 2; ++dy) {
+        #pragma unroll
+        for (int dx = 0; dx < 2; ++dx) {
+            const int32_t oy = 2 * (ty_base + lty) + dy;
+            const int32_t ox = 2 * tx + dx;
+            const int64_t base = (static_cast<int64_t>(oy) * Wout + ox) * Cout + static_cast<int64_t>(co2) * 2;
+            float2 res;
+            if (dy == 0) res = make_float2(t[0][dx].x + t[1][dx].x + b0, t[0][dx].y + t[1][dx].y + b1);
+            else         res = make_float2(t[1][dx].x - t[2][dx].x + b0, t[1][dx].y - t[2][dx].y + b1);
+            st_f2_bf16x2(out + base, res);
+        }
+    }
+}
+
+__global__ void vae_wino23_up_output_kernel(
+    const __nv_bfloat16* __restrict__ M,      /* [9, P, Cout] row-major */
+    const float* __restrict__ bias,           /* [Cout] F32 */
+    __nv_bfloat16* __restrict__ out,          /* [Hout, Wout, Cout] */
+    int32_t Wout, int32_t Cout, int32_t tw, int32_t th_t, int32_t ty_base, int32_t cvsh)
+{
+    const int32_t cvv = Cout >> 1;
+    if (cvsh >= 0) {
+        const int32_t tpb = 256 >> cvsh;                       /* tiles per block */
+        const int32_t tx = blockIdx.x * tpb + (threadIdx.x >> cvsh);
+        if (tx >= tw) return;
+        wino23_up_output_body(M, bias, out, Wout, Cout, tw, th_t, ty_base, blockIdx.y, tx, threadIdx.x & (cvv - 1));
+    } else {
+        const int64_t total = static_cast<int64_t>(th_t) * tw * cvv;
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < total; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            const int32_t p = static_cast<int32_t>(i / cvv);
+            const int32_t lty = p / tw;
+            wino23_up_output_body(M, bias, out, Wout, Cout, tw, th_t, ty_base, lty, p - lty * tw,
+                                  static_cast<int32_t>(i - static_cast<int64_t>(p) * cvv));
+        }
+    }
+}
+
 /* ------------------------------------------------------------------------ */
 /* K-4: BF16 Tensor Core Implicit-GEMM 3x3 conv (zero cuDNN, zero im2col).  */
 /* Reads slab_ptr directly via cp.async.cg.16 into swizzled SMEM double      */
@@ -1369,10 +1549,12 @@ struct FditFlux2Vae {
         bool out_f32, bool pv_mode, bool beta1, const __nv_bfloat16* bias_bf16, cudaStream_t stream,
         bool* bias_applied = nullptr, int32_t batch = 1)
     {
-        if (batch != 1 && batch != 16) return cudaErrorInvalidValue;
+        if (batch != 1 && batch != 9 && batch != 16) return cudaErrorInvalidValue;
         if (bias_applied) *bias_applied = false;
         const bool want_bias = (bias_bf16 != nullptr);
-        int32_t flags = (out_f32 ? 1 : 0) | (pv_mode ? 2 : 0) | (beta1 ? 4 : 0) | (want_bias ? 8 : 0) | (batch > 1 ? 16 : 0);
+        /* Cache-key fix: encode batch distinctly so batch=9 (bit5=32) never collides with batch=16 (bit4=16). */
+        int32_t flags = (out_f32 ? 1 : 0) | (pv_mode ? 2 : 0) | (beta1 ? 4 : 0) | (want_bias ? 8 : 0)
+                      | ((batch == 16) ? 16 : 0) | ((batch == 9) ? 32 : 0);
         VaeGemmKey key{M, N, K, flags};
         auto it = algo_cache.find(key);
         VaeCachedAlgo* slot = nullptr;
@@ -1836,11 +2018,127 @@ struct FditFlux2Vae {
         return cudaSuccess;
     }
 
+    /* K-6: Sparse Winograd F(2x2,3x3) fast path for fused 2x-upsample + 3x3 conv (9 batches, integer-only).
+     * Returns: 0 = fallback before any launch, 1 = handled ok, -1 = CUDA error in *err_out. */
+    int run_upsample_conv3x3_winograd23(
+        const __nv_bfloat16* src, __nv_bfloat16* dst, int32_t Hin, int32_t Win,
+        const ConvW& cv, cudaStream_t stream, cudaError_t* err_out)
+    {
+        const int32_t Cin = cv.c_in, Cout = cv.c_out;
+        const int32_t tw = Win, th_total = Hin;
+        if (tw < 1 || th_total < 1) return 0;
+        const size_t u_bytes = align_up(9ULL * static_cast<size_t>(Cout) * Cin * 2ULL);
+        const size_t slack = 4096u;
+        if (u_bytes + slack >= im2col_bytes) return 0;
+        const size_t avail = im2col_bytes - u_bytes - slack;
+        const size_t per_trow = 9ULL * static_cast<size_t>(Win)
+                              * (static_cast<size_t>(Cin) + static_cast<size_t>(Cout)) * 2ULL;
+        int32_t th_chunk = static_cast<int32_t>(avail / per_trow);
+        if (th_chunk > th_total) th_chunk = th_total;
+        while (th_chunk >= 1) {
+            size_t need = align_up(9ULL * static_cast<size_t>(th_chunk) * static_cast<size_t>(Win) * Cin * 2ULL)
+                        + align_up(9ULL * static_cast<size_t>(th_chunk) * static_cast<size_t>(Win) * static_cast<size_t>(Cout) * 2ULL);
+            if (need <= avail) break;
+            --th_chunk;
+        }
+        if (th_chunk < 1) return 0;
+
+        /* Filter transform once into head of d_im2col. */
+        __nv_bfloat16* U = reinterpret_cast<__nv_bfloat16*>(d_im2col);
+        {
+            const int32_t cvv_f = Cin >> 1;
+            if (((cvv_f & (cvv_f - 1)) == 0) && cvv_f <= 256 && Cout <= 65535) {
+                const int32_t cvsh = ctz_pow2_i32(cvv_f);
+                const int32_t rpb = 256 >> cvsh;
+                const int32_t gx = (Cout + rpb - 1) / rpb;
+                vae_wino23_up_filter_kernel<<<static_cast<uint32_t>(gx), 256, 0, stream>>>(cv.w, U, Cout, Cin, cvsh);
+            } else {
+                int64_t tot = static_cast<int64_t>(Cout) * cvv_f;
+                int64_t blk = (tot + 255LL) / 256LL;
+                if (blk > 65535LL) blk = 65535LL;
+                vae_wino23_up_filter_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(cv.w, U, Cout, Cin, -1);
+            }
+        }
+        cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { *err_out = e; return -1; }
+
+        const int32_t cvv_in = Cin >> 1, cvv_out = Cout >> 1;
+        for (int32_t ty0 = 0; ty0 < th_total; ty0 += th_chunk) {
+            int32_t th_t = th_total - ty0;
+            if (th_t > th_chunk) th_t = th_chunk;
+            const int32_t P = th_t * tw;
+
+            size_t off = u_bytes;
+            __nv_bfloat16* V = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
+            off = align_up(off + 9ULL * P * Cin * 2ULL);
+            __nv_bfloat16* M = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
+            if (off + align_up(9ULL * P * static_cast<size_t>(Cout) * 2ULL) > im2col_bytes) {
+                if (ty0 == 0) return 0;
+                *err_out = cudaErrorMemoryAllocation;
+                return -1;
+            }
+
+            /* Input transform. */
+            {
+                if (((cvv_in & (cvv_in - 1)) == 0) && cvv_in <= 256 && tw <= 65535 && th_t <= 65535) {
+                    const int32_t cvsh = ctz_pow2_i32(cvv_in);
+                    const int32_t tpb = 256 >> cvsh;
+                    dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
+                    vae_wino23_up_input_kernel<<<grid, 256, 0, stream>>>(src, V, Hin, Win, Cin, tw, th_t, ty0, cvsh);
+                } else {
+                    int64_t tot = static_cast<int64_t>(P) * cvv_in;
+                    int64_t blk = (tot + 255LL) / 256LL;
+                    if (blk > 65535LL) blk = 65535LL;
+                    vae_wino23_up_input_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(src, V, Hin, Win, Cin, tw, th_t, ty0, -1);
+                }
+            }
+            e = cudaGetLastError();
+            if (e != cudaSuccess) { *err_out = e; return -1; }
+
+            /* Strided-batched GEMM: M[b,P,Cout] = V[b,P,Cin] @ U[b,Cout,Cin]^T. */
+            e = run_gemm(V, U, M, P, Cout, Cin, false, false, false, nullptr, stream, nullptr, /*batch=*/9);
+            if (e != cudaSuccess) { *err_out = e; return -1; }
+
+            /* Output inverse transform + bias. */
+            {
+                if (((cvv_out & (cvv_out - 1)) == 0) && cvv_out <= 256 && tw <= 65535 && th_t <= 65535) {
+                    const int32_t cvsh = ctz_pow2_i32(cvv_out);
+                    const int32_t tpb = 256 >> cvsh;
+                    dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
+                    vae_wino23_up_output_kernel<<<grid, 256, 0, stream>>>(M, cv.b, dst, Win << 1, Cout, tw, th_t, ty0, cvsh);
+                } else {
+                    int64_t tot = static_cast<int64_t>(P) * cvv_out;
+                    int64_t blk = (tot + 255LL) / 256LL;
+                    if (blk > 65535LL) blk = 65535LL;
+                    vae_wino23_up_output_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(M, cv.b, dst, Win << 1, Cout, tw, th_t, ty0, -1);
+                }
+            }
+            e = cudaGetLastError();
+            if (e != cudaSuccess) { *err_out = e; return -1; }
+        }
+        return 1;
+    }
+
     /* Fused 2x nearest upsample + 3x3 conv from src [Hin, Win, C] -> dst [2*Hin, 2*Win, C]. */
     cudaError_t run_upsample_conv3x3(
         const __nv_bfloat16* src, __nv_bfloat16* dst, int32_t Hin, int32_t Win,
         const ConvW& cv, cudaStream_t stream)
     {
+        /* K-6: 9-batch sparse Winograd fast path (skip when FDIT_VAE_CONV_MODE=im2col golden ref). */
+        {
+            bool use_wino = true;
+            if (const char* s = std::getenv("FDIT_VAE_CONV_MODE")) {
+                if (strcmp(s, "im2col") == 0) use_wino = false;
+            }
+            if (use_wino && cv.ksz == 3 && cv.c_in >= 128 && cv.c_out >= 128
+                && (cv.c_in & 7) == 0 && (cv.c_out & 7) == 0 && cv.c_out == cv.c_out_pad
+                && Hin >= 1 && Win >= 1) {
+                cudaError_t werr = cudaSuccess;
+                int wr = run_upsample_conv3x3_winograd23(src, dst, Hin, Win, cv, stream, &werr);
+                if (wr == 1) return cudaSuccess;
+                if (wr == -1) return werr;
+            }
+        }
         int32_t Hout = Hin << 1;
         int32_t Wout = Win << 1;
         size_t row_col_bytes = static_cast<size_t>(Wout) * static_cast<size_t>(cv.c_in) * 9u * 2u;
