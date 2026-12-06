@@ -77,18 +77,51 @@ def _detect_num_single_blocks(keys: List[str], is_flux2: bool) -> int:
     return 24 if is_flux2 else 28
 
 
+def _is_block_linear_weight(weight_key: str, is_flux2: bool) -> bool:
+    """Return True if `weight_key` is a transformer block 2D Linear weight (eligible for INT8 ConvRot / NVFP4)."""
+    if not weight_key.endswith(".weight"):
+        return False
+    if any(p in weight_key for p in (
+        "txt_in.", "final_layer.", "emb_in.", "img_in.", "time_in.",
+        "guidance_in.", "vector_in.", "modulation.", ".norm.",
+    )):
+        return False
+    if is_flux2:
+        return ("double_blocks." in weight_key) or ("single_blocks." in weight_key)
+    return ("content_mode_blocks." in weight_key) or ("single_blocks." in weight_key)
+
+
+_COMFY_QUANT_CONVROT_256 = (
+    b'{"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}'
+)
+
+
+def _quant_int8_convrot_cuda(
+    lib: ctypes.CDLL, w_f32: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rotate [N, K] raw CUDA F32 weight via Regular FWHT-256 and quantize rowwise symmetric INT8."""
+    assert w_f32.is_cuda and w_f32.dtype == torch.float32 and w_f32.is_contiguous()
+    _unrotate_fwht256_inplace(lib, w_f32)  # H_256 is symmetric orthogonal: H_256 == H_256^-1
+    scale = w_f32.abs().amax(dim=1, keepdim=True).div(127.0).clamp_(min=1e-12).to(torch.float32)
+    q = torch.round(w_f32 / scale).clamp_(-127.0, 127.0).to(torch.int8)
+    cq = torch.frombuffer(bytearray(_COMFY_QUANT_CONVROT_256), dtype=torch.uint8).clone()
+    return q.cpu(), scale.cpu(), cq
+
+
 def _is_sensitive_layer(
     weight_key: str,
     profile: str,
     is_flux2: bool,
     num_single: Optional[int] = None,
 ) -> bool:
-    """Return True if this I8 layer should STAY in full INT8 ConvRot.
+    """Return True if this block linear layer should STAY in full INT8 ConvRot.
 
     Supports arbitrary single_blocks depth (`FLUX.2 [klein] 4B`: 5d/20s,
     `FLUX.2 [klein] 9B` / `9B KV`: 8d/24s, `FLUX.2 [dev] 32B`: 8d/48s,
     `FLUX.3`: 5d/28s) by protecting `single_blocks.0.` and `single_blocks.{ns-1}.`.
     """
+    if profile == "int8_convrot":
+        return True
     if profile == "all_nvfp4":
         return False
     # Never touch embedding / output / guidance heads
@@ -339,25 +372,38 @@ def convert_int8_to_mixed_nvfp4(
         is_flux2 = any("double_blocks." in k for k in keys)
         num_single = _detect_num_single_blocks(keys, is_flux2)
 
-        # Identify which stems will be converted to NVFP4
+        # Identify block linear stems: supports BOTH INT8 ConvRot and direct BF16/F16/F32 checkpoints!
         fp4_stems = set()
+        bf16_to_i8_stems = set()
+        stem_is_i8: Dict[str, bool] = {}
         for k in keys:
             if not k.endswith(".weight"):
                 continue
-            if sf.get_slice(k).get_dtype() != "I8":
-                continue
+            sl = sf.get_slice(k)
+            dt = sl.get_dtype()
+            shape = sl.get_shape()
             stem = k[:-len(".weight")]
-            if (stem + ".weight_scale") not in key_set:
-                continue
-            if not _is_sensitive_layer(k, profile, is_flux2, num_single=num_single):
-                fp4_stems.add(stem)
+            if dt == "I8" and (stem + ".weight_scale") in key_set:
+                stem_is_i8[stem] = True
+                if not _is_sensitive_layer(k, profile, is_flux2, num_single=num_single):
+                    fp4_stems.add(stem)
+            elif dt in ("BF16", "F16", "F32") and len(shape) == 2 and _is_block_linear_weight(k, is_flux2):
+                if (shape[1] % 256) != 0 or (shape[0] % 16) != 0:
+                    continue
+                stem_is_i8[stem] = False
+                if _is_sensitive_layer(k, profile, is_flux2, num_single=num_single):
+                    bf16_to_i8_stems.add(stem)
+                else:
+                    fp4_stems.add(stem)
 
-        # Precompute un-rotated w_max for stems that need SmoothQuant (joint across qkv + mlp_in!)
+        # Load raw (un-rotated) F32 weight: un-rotates I8 ConvRot or reads BF16/F16/F32 directly (0 double-quant!).
         def _load_unrotated_f32(stem: str) -> torch.Tensor:
-            w = sf.get_tensor(stem + ".weight").to(dev, dtype=torch.float32)
-            sw = sf.get_tensor(stem + ".weight_scale").to(dev, dtype=torch.float32).reshape(-1, 1)
-            w.mul_(sw)
-            return _unrotate_fwht256_inplace(lib, w.contiguous())
+            if stem_is_i8.get(stem, True):
+                w = sf.get_tensor(stem + ".weight").to(dev, dtype=torch.float32)
+                sw = sf.get_tensor(stem + ".weight_scale").to(dev, dtype=torch.float32).reshape(-1, 1)
+                w.mul_(sw)
+                return _unrotate_fwht256_inplace(lib, w.contiguous())
+            return sf.get_tensor(stem + ".weight").to(dev, dtype=torch.float32).contiguous()
 
         wmax_cache: Dict[str, torch.Tensor] = {}
         smooth_cache: Dict[str, torch.Tensor] = {}
@@ -397,6 +443,15 @@ def convert_int8_to_mixed_nvfp4(
                 out_tensors[k] = sf.get_tensor(k)
                 continue
             stem = k[:-len(".weight")]
+            if stem in bf16_to_i8_stems:
+                w_f32 = sf.get_tensor(k).to(dev, dtype=torch.float32).contiguous()
+                q_cpu, sc_cpu, cq_cpu = _quant_int8_convrot_cuda(lib, w_f32)
+                del w_f32
+                out_tensors[k] = q_cpu
+                out_tensors[stem + ".weight_scale"] = sc_cpu
+                out_tensors[stem + ".comfy_quant"] = cq_cpu
+                n_i8 += 1
+                continue
             if stem not in fp4_stems:
                 t = sf.get_tensor(k)
                 out_tensors[k] = t
@@ -429,7 +484,9 @@ def convert_int8_to_mixed_nvfp4(
             n_fp4 += 1
 
     torch.cuda.synchronize()
-    meta["ferrite_dit_format"] = "mixed_nvfp4_e2m1_ue4m3_g16"
+    meta["ferrite_dit_format"] = (
+        "int8_convrot_fwht256" if profile == "int8_convrot" else "mixed_nvfp4_e2m1_ue4m3_g16"
+    )
     meta["ferrite_dit_profile"] = profile
     meta["ferrite_dit_smooth_alpha"] = f"{alpha:.3f}"
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
@@ -456,9 +513,12 @@ def convert_int8_to_mixed_nvfp4(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Export SmoothQuant mixed NVFP4 .safetensors for Ferrite-DiT.")
-    ap.add_argument("--src", required=True, help="Source INT8 ConvRot .safetensors (read-only)")
-    ap.add_argument("--out", help="Output mixed NVFP4 .safetensors")
-    ap.add_argument("--profile", default="balanced", choices=["balanced", "mid_hq", "mid_104", "single_only", "all_nvfp4"])
+    ap.add_argument("--src", required=True, help="Source INT8 ConvRot or BF16/F16/F32 .safetensors (read-only)")
+    ap.add_argument("--out", help="Output mixed NVFP4 (or INT8 ConvRot) .safetensors")
+    ap.add_argument(
+        "--profile", default="balanced",
+        choices=["balanced", "mid_hq", "mid_104", "single_only", "all_nvfp4", "int8_convrot"],
+    )
     ap.add_argument("--alpha", type=float, default=0.50, help="SmoothQuant migration strength (0.0 = raw NVFP4)")
     ap.add_argument("--clip", type=float, default=4.0, help="Max SmoothQuant scale clamp [1/clip, clip]")
     ap.add_argument("--smooth-mode", default="g16_rms", choices=["g16_rms", "global_max"])
