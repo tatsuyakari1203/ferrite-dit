@@ -104,13 +104,14 @@ __global__ void dequant_i32_to_bf16_scalar_kernel(
     out[idx] = __float2bfloat16(v);
 }
 
-/* Heuristic algo cache keyed by (kind, M, N, K) so steady-state forward does 0 heuristic searches! */
+/* Heuristic algo cache keyed by (dev, kind, M, N, K, ws_bytes) (#282 P2-1). */
 struct GemmKey {
     int32_t dev;
     int32_t kind; /* 0 = INT8, 1 = BF16 */
     int32_t M, N, K;
+    size_t ws_bytes;
     bool operator==(const GemmKey& o) const {
-        return dev == o.dev && kind == o.kind && M == o.M && N == o.N && K == o.K;
+        return dev == o.dev && kind == o.kind && M == o.M && N == o.N && K == o.K && ws_bytes == o.ws_bytes;
     }
 };
 
@@ -120,12 +121,17 @@ struct GemmKeyHash {
         h = (h * 1315423911ULL) ^ static_cast<uint64_t>(k.M);
         h = (h * 1315423911ULL) ^ static_cast<uint64_t>(k.N);
         h = (h * 1315423911ULL) ^ static_cast<uint64_t>(k.K);
+        h = (h * 1315423911ULL) ^ static_cast<uint64_t>(k.ws_bytes);
         return static_cast<size_t>(h);
     }
 };
 
 static std::mutex g_algo_mu;
 static std::unordered_map<GemmKey, cublasLtMatmulAlgo_t, GemmKeyHash> g_algo_cache;
+
+struct RopeOmegaLut {
+    float om[16];
+};
 
 /* ---- 2. Fused RMSNorm(128, eps) + 4-axis RoPE ([32,32,32,32]) on packed qkv [N, 3*H*128] ---- */
 __global__ void qknorm_rope_4d_qkv_kernel(
@@ -136,7 +142,7 @@ __global__ void qknorm_rope_4d_qkv_kernel(
     int32_t N,
     int32_t num_heads,
     float eps,
-    float log_theta)
+    RopeOmegaLut lut)
 {
     /* 1 warp (32 lanes x 4 floats = 128) handles one (token, head, is_k) vector! */
     int64_t work = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -179,12 +185,12 @@ __global__ void qknorm_rope_4d_qkv_kernel(
     int32_t pair1 = pair0 + 1;         /* 1,3,5,...,15 */
     float p = pos4[static_cast<int64_t>(tok) * 4 + axis];
 
-    /* Match double-precision omega = 1.0 / (theta ** (2*j / 32)) from flux/math.py:27-28 */
-    float om0 = static_cast<float>(exp(-static_cast<double>(log_theta) * (static_cast<double>(pair0) / 16.0)));
-    float om1 = static_cast<float>(exp(-static_cast<double>(log_theta) * (static_cast<double>(pair1) / 16.0)));
+    /* Precomputed host FP64 omega = 1.0 / (theta ** (2*j / 32)) — ZERO slow GeForce FP64 exp()! */
+    float om0 = lut.om[pair0];
+    float om1 = lut.om[pair1];
     float sn0, cs0, sn1, cs1;
-    sincosf(p * om0, &sn0, &cs0);
-    sincosf(p * om1, &sn1, &cs1);
+    __sincosf(p * om0, &sn0, &cs0);
+    __sincosf(p * om1, &sn1, &cs1);
 
     float r0 = v0 * cs0 - v1 * sn0;
     float r1 = v0 * sn0 + v1 * cs0;
@@ -440,6 +446,42 @@ flash_attn_mma_qkv_bf16_kernel(
 }
 
 /* ---- 4. Small glue kernels ---- */
+__global__ void gated_residual_add_vec8_kernel(
+    __nv_bfloat16* x,
+    const __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ gate,
+    int32_t rows,
+    int32_t K)
+{
+    int32_t k8 = K >> 3;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total = static_cast<int64_t>(rows) * k8;
+    if (idx >= total) return;
+    int32_t row = static_cast<int32_t>(idx / k8);
+    int32_t c8  = static_cast<int32_t>(idx - static_cast<int64_t>(row) * k8);
+    int64_t off = (static_cast<int64_t>(row) * k8 + c8) << 3;
+
+    uint4 xr = *reinterpret_cast<const uint4*>(x + off);
+    uint4 or_ = *reinterpret_cast<const uint4*>(out + off);
+    uint4 gr = *reinterpret_cast<const uint4*>(gate + (c8 << 3));
+
+    auto fma_pair = [](uint32_t xu, uint32_t ou, uint32_t gu) -> uint32_t {
+        __nv_bfloat162 xh, oh, gh;
+        memcpy(&xh, &xu, 4); memcpy(&oh, &ou, 4); memcpy(&gh, &gu, 4);
+        float2 xf = __bfloat1622float2(xh);
+        float2 of = __bfloat1622float2(oh);
+        float2 gf = __bfloat1622float2(gh);
+        __nv_bfloat162 yh = __floats2bfloat162_rn(fmaf(of.x, gf.x, xf.x), fmaf(of.y, gf.y, xf.y));
+        uint32_t yu;
+        memcpy(&yu, &yh, 4);
+        return yu;
+    };
+    uint4 yr = make_uint4(
+        fma_pair(xr.x, or_.x, gr.x), fma_pair(xr.y, or_.y, gr.y),
+        fma_pair(xr.z, or_.z, gr.z), fma_pair(xr.w, or_.w, gr.w));
+    *reinterpret_cast<uint4*>(x + off) = yr;
+}
+
 __global__ void gated_residual_add_kernel(
     __nv_bfloat16* x,
     const __nv_bfloat16* __restrict__ out,
@@ -534,6 +576,13 @@ __global__ void transpose_2d_bf16_kernel(const __nv_bfloat16* __restrict__ in, _
 
 } /* namespace */
 
+/* Internal zero-dep fused-epilogue IMMA INT8 GEMM (src/fdit_int8_gemm.cu). */
+cudaError_t fdit_launch_int8_gemm_fused_bf16(
+    const int8_t* q_x, const int8_t* q_w,
+    const float* scale_x, const float* scale_w,
+    const void* residual_bf16, void* out_bf16,
+    int32_t M, int32_t N, int32_t K, cudaStream_t stream);
+
 extern "C" {
 
 FDIT_API cudaError_t fdit_int8_gemm_bf16(
@@ -552,9 +601,24 @@ FDIT_API cudaError_t fdit_int8_gemm_bf16(
     int32_t K,
     cudaStream_t stream)
 {
-    if (!cublaslt_handle || !q_x || !q_w || !scale_x || !scale_w || !out_bf16 || !scratch_i32)
+    if (!q_x || !q_w || !scale_x || !scale_w || !out_bf16)
         return cudaErrorInvalidValue;
     if (M <= 0 || N <= 0 || K <= 0 || (K & 3) != 0)
+        return cudaErrorInvalidValue;
+
+    /* Fast path: pure PTX mma.sync.m16n8k32.s8 with fused (sx*sw) [+ residual] -> BF16 epilogue! */
+    const bool fused_ok = (M >= 256) && ((N & 127) == 0) && ((K & 63) == 0) &&
+        ((reinterpret_cast<uintptr_t>(q_x) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(q_w) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(scale_w) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_bf16) & 3u) == 0u) &&
+        (residual_bf16 == nullptr || ((reinterpret_cast<uintptr_t>(residual_bf16) & 3u) == 0u));
+    if (fused_ok) {
+        return fdit_launch_int8_gemm_fused_bf16(
+            q_x, q_w, scale_x, scale_w, residual_bf16, out_bf16, M, N, K, stream);
+    }
+
+    if (!cublaslt_handle || !scratch_i32)
         return cudaErrorInvalidValue;
 
     cublasLtHandle_t lt = static_cast<cublasLtHandle_t>(cublaslt_handle);
@@ -575,7 +639,7 @@ FDIT_API cudaError_t fdit_int8_gemm_bf16(
     if (st == CUBLAS_STATUS_SUCCESS) {
         int cur_dev = 0;
         (void)cudaGetDevice(&cur_dev);
-        GemmKey key{cur_dev, 0, M, N, K};
+        GemmKey key{cur_dev, 0, M, N, K, lt_ws ? lt_ws_bytes : 0u};
         cublasLtMatmulAlgo_t algo{};
         bool found = false;
         {
@@ -713,11 +777,16 @@ FDIT_API cudaError_t fdit_qknorm_rope_4d_qkv_bf16(
     constexpr int wpb = 8;
     int64_t grid = (total_warps + wpb - 1) / wpb;
     if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
+    RopeOmegaLut lut{};
+    const double lt_d = log(static_cast<double>(theta));
+    for (int j = 0; j < 16; ++j) {
+        lut.om[j] = static_cast<float>(exp(-lt_d * (static_cast<double>(j) / 16.0)));
+    }
     qknorm_rope_4d_qkv_kernel<<<static_cast<uint32_t>(grid), wpb * 32, 0, stream>>>(
         static_cast<__nv_bfloat16*>(qkv_bf16),
         static_cast<const __nv_bfloat16*>(q_scale_bf16),
         static_cast<const __nv_bfloat16*>(k_scale_bf16),
-        pos4_f32, N, num_heads, eps, logf(theta));
+        pos4_f32, N, num_heads, eps, lut);
     return cudaGetLastError();
 }
 
@@ -744,8 +813,24 @@ FDIT_API cudaError_t fdit_gated_residual_add_bf16(
     void* x_bf16, const void* out_bf16, const void* gate_bf16, int32_t rows, int32_t K, cudaStream_t stream)
 {
     if (!x_bf16 || !out_bf16 || !gate_bf16 || rows <= 0 || K <= 0) return cudaErrorInvalidValue;
+    const bool vec8_ok = ((K & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(x_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(gate_bf16) & 15u) == 0u);
+    if (vec8_ok) {
+        int64_t total8 = static_cast<int64_t>(rows) * (K >> 3);
+        int64_t grid = (total8 + 255) / 256;
+        if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
+        gated_residual_add_vec8_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
+            static_cast<__nv_bfloat16*>(x_bf16),
+            static_cast<const __nv_bfloat16*>(out_bf16),
+            static_cast<const __nv_bfloat16*>(gate_bf16),
+            rows, K);
+        return cudaGetLastError();
+    }
     int64_t total = static_cast<int64_t>(rows) * K;
     int64_t grid = (total + 255) / 256;
+    if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
     gated_residual_add_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
         static_cast<__nv_bfloat16*>(x_bf16),
         static_cast<const __nv_bfloat16*>(out_bf16),
@@ -758,7 +843,8 @@ FDIT_API cudaError_t fdit_adaln_bf16(
     const void* x_bf16, const void* mod_scale_bf16, const void* mod_shift_bf16,
     void* out_bf16, int32_t M, int32_t K, float eps, cudaStream_t stream)
 {
-    if (!x_bf16 || !mod_scale_bf16 || !mod_shift_bf16 || !out_bf16 || M <= 0 || K <= 0 || !(eps > 0.0f) || !isfinite(eps))
+    if (!x_bf16 || !mod_scale_bf16 || !mod_shift_bf16 || !out_bf16 || x_bf16 == out_bf16 ||
+        M <= 0 || K <= 0 || !(eps > 0.0f) || !isfinite(eps))
         return cudaErrorInvalidValue;
     adaln_bf16_kernel<<<static_cast<uint32_t>(M), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x_bf16),
@@ -771,14 +857,18 @@ FDIT_API cudaError_t fdit_adaln_bf16(
 
 FDIT_API cudaError_t fdit_silu_bf16(const void* in_bf16, void* out_bf16, int32_t n, cudaStream_t stream) {
     if (!in_bf16 || !out_bf16 || n <= 0) return cudaErrorInvalidValue;
-    silu_bf16_kernel<<<static_cast<uint32_t>((n + 255) / 256), 256, 0, stream>>>(
+    int64_t grid = (static_cast<int64_t>(n) + 255) / 256;
+    if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
+    silu_bf16_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(in_bf16), static_cast<__nv_bfloat16*>(out_bf16), n);
     return cudaGetLastError();
 }
 
 FDIT_API cudaError_t fdit_add_bf16(const void* a_bf16, const void* b_bf16, void* out_bf16, int32_t n, cudaStream_t stream) {
     if (!a_bf16 || !b_bf16 || !out_bf16 || n <= 0) return cudaErrorInvalidValue;
-    add_bf16_kernel<<<static_cast<uint32_t>((n + 255) / 256), 256, 0, stream>>>(
+    int64_t grid = (static_cast<int64_t>(n) + 255) / 256;
+    if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
+    add_bf16_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(a_bf16),
         static_cast<const __nv_bfloat16*>(b_bf16),
         static_cast<__nv_bfloat16*>(out_bf16), n);

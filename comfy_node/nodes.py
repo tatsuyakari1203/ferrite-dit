@@ -90,12 +90,97 @@ class FerriteDiTVAEDecodeHannTiled:
         return (t,)
 
 
+class FerriteDiTFlux3SampleStandalone:
+    """Opt-in zero-Python-overhead FLUX.3 Euler sampler backed directly by libferrite_dit.so/.dll.
+
+    Supports native INT8 ConvRot, mixed W6A8, and mixed W4A8 checkpoints with built-in
+    SageAttention INT8 (or hybrid-boundary Sol-Attn) and explicit RAII GPU teardown (0 VRAM leak).
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "safetensors_path": ("STRING", {"default": ""}),
+                "latent_in": ("LATENT",),
+                "conditioning": ("CONDITIONING",),
+                "steps": ("INT", {"default": 4, "min": 1, "max": 50}),
+                "attn_mode": (["sage_int8", "sage_int8_sol", "bf16_fa2"],),
+                "sol_tau": ("FLOAT", {"default": -0.50, "min": -2.0, "max": 2.0, "step": 0.05}),
+                "keep_boundary": ("BOOLEAN", {"default": True}),
+            }
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    FUNCTION = "sample"
+    CATEGORY = "Ferrite-DiT"
+
+    def sample(
+        self,
+        safetensors_path: str,
+        latent_in: dict,
+        conditioning,
+        steps: int,
+        attn_mode: str,
+        sol_tau: float,
+        keep_boundary: bool,
+    ):
+        from src.fdit_cuda_ext import (
+            FDIT_ATTN_BF16_FA2,
+            FDIT_ATTN_SAGE_INT8,
+            FDIT_ATTN_SAGE_INT8_SOL,
+            FditFlux3Runner,
+        )
+
+        mode_map = {
+            "bf16_fa2": FDIT_ATTN_BF16_FA2,
+            "sage_int8": FDIT_ATTN_SAGE_INT8,
+            "sage_int8_sol": FDIT_ATTN_SAGE_INT8_SOL,
+        }
+        x0 = latent_in["samples"]
+        if x0.ndim != 4 or x0.shape[0] != 1 or x0.shape[1] != 128:
+            raise ValueError(f"Expected latent [1, 128, H, W], got {tuple(x0.shape)}")
+        txt_t = conditioning[0][0] if isinstance(conditioning, (list, tuple)) else conditioning
+        if txt_t.ndim == 2:
+            txt_t = txt_t.unsqueeze(0)
+
+        x_dev = x0.to(device="cuda", dtype=torch.bfloat16).contiguous()
+        txt_dev = txt_t.to(device="cuda", dtype=torch.bfloat16).contiguous()
+        sigmas = torch.linspace(1.0, 0.0, int(steps) + 1, dtype=torch.float32).tolist()
+        out_cpu: torch.Tensor
+        try:
+            with FditFlux3Runner(safetensors_path) as eng:
+                eng.set_attn_mode(mode_map[attn_mode], float(sol_tau), bool(keep_boundary))
+                x_f32 = x_dev.float()
+                for i in range(int(steps)):
+                    sig = float(sigmas[i])
+                    nxt = float(sigmas[i + 1])
+                    vel = eng.forward(
+                        x_f32.to(torch.bfloat16).contiguous(),
+                        sig,
+                        txt_dev if i == 0 else None,
+                        next_sigma=nxt,
+                        reuse_txt=(i > 0),
+                    )
+                    x_f32.add_(vel.float(), alpha=(nxt - sig))
+                    del vel
+                out_cpu = x_f32.to(dtype=x0.dtype, device="cpu").contiguous()
+                del x_f32
+        finally:
+            del x_dev, txt_dev
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+        return ({"samples": out_cpu},)
+
+
 NODE_CLASS_MAPPINGS = {
     "FerriteDiTLoraFoldConvRot": FerriteDiTLoraFoldConvRot,
     "FerriteDiTVAEDecodeHannTiled": FerriteDiTVAEDecodeHannTiled,
+    "FerriteDiTFlux3SampleStandalone": FerriteDiTFlux3SampleStandalone,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "FerriteDiTLoraFoldConvRot": "Ferrite-DiT: Hadamard ConvRot LoRA Fold",
     "FerriteDiTVAEDecodeHannTiled": "Ferrite-DiT: GroupNorm-Synced Hann Tiled VAE Decode",
+    "FerriteDiTFlux3SampleStandalone": "Ferrite-DiT: Standalone C++/CUDA FLUX.3 Sampler",
 }

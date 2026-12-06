@@ -31,7 +31,7 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
         if path is None:
             raise FileNotFoundError(f"Could not locate {fname} in {candidates}")
     lib = ctypes.CDLL(path)
-    c_vp, c_i32, c_f32 = ctypes.c_void_p, ctypes.c_int32, ctypes.c_float
+    c_vp, c_i32, c_f32, c_sz = ctypes.c_void_p, ctypes.c_int32, ctypes.c_float, ctypes.c_size_t
     lib.fdit_fwht256_f32.argtypes = [c_vp, c_vp, c_i32, c_i32, c_vp]
     lib.fdit_fwht256_f32.restype = c_i32
     lib.fdit_convrot_quant_i8_bf16.argtypes = [c_vp, c_vp, c_vp, c_i32, c_i32, c_vp]
@@ -40,8 +40,54 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
     lib.fdit_adaln_convrot_quant_i8_bf16.restype = c_i32
     lib.fdit_swiglu_convrot_quant_i8_bf16.argtypes = [c_vp, c_vp, c_vp, c_i32, c_i32, c_vp]
     lib.fdit_swiglu_convrot_quant_i8_bf16.restype = c_i32
+    lib.fdit_int8_gemm_bf16.argtypes = [c_vp] * 9 + [c_sz, c_i32, c_i32, c_i32, c_vp]
+    lib.fdit_int8_gemm_bf16.restype = c_i32
+    lib.fdit_sage_attn_workspace_bytes.argtypes = [c_i32, c_i32, c_i32]
+    lib.fdit_sage_attn_workspace_bytes.restype = c_sz
+    lib.fdit_sage_attn_qkv_bf16.argtypes = [c_vp, c_vp, c_vp, c_sz, c_i32, c_i32, c_i32, c_f32, c_vp]
+    lib.fdit_sage_attn_qkv_bf16.restype = c_i32
+    lib.fdit_unpack_w4a8_to_i8.argtypes = [c_vp, c_vp, c_vp, c_vp, c_i32, c_i32, c_vp]
+    lib.fdit_unpack_w4a8_to_i8.restype = c_i32
+    lib.fdit_unpack_w6a8_to_i8.argtypes = [c_vp, c_vp, c_vp, c_i32, c_i32, c_vp]
+    lib.fdit_unpack_w6a8_to_i8.restype = c_i32
+    lib.fdit_flux3_create.argtypes = [ctypes.c_char_p, ctypes.POINTER(c_vp)]
+    lib.fdit_flux3_create.restype = c_i32
+    lib.fdit_flux3_set_attn_mode.argtypes = [c_vp, c_i32, c_f32, c_i32]
+    lib.fdit_flux3_set_attn_mode.restype = None
+    lib.fdit_flux3_get_stats.argtypes = [c_vp, ctypes.POINTER(FditFlux3Stats)]
+    lib.fdit_flux3_get_stats.restype = c_i32
+    lib.fdit_flux3_forward.argtypes = [
+        c_vp, c_vp, c_i32, c_i32, c_f32, c_f32, c_vp, c_i32, c_i32, c_vp, c_vp,
+    ]
+    lib.fdit_flux3_forward.restype = c_i32
+    lib.fdit_flux3_destroy.argtypes = [c_vp]
+    lib.fdit_flux3_destroy.restype = None
     _LIB = lib
     return lib
+
+
+FDIT_ATTN_BF16_FA2 = 0
+FDIT_ATTN_SAGE_INT8 = 1
+FDIT_ATTN_SAGE_INT8_SOL = 2
+
+
+class FditFlux3Stats(ctypes.Structure):
+    _fields_ = [
+        ("load_ms", ctypes.c_double),
+        ("forward_ms", ctypes.c_double),
+        ("preprocess_txt_ms", ctypes.c_double),
+        ("weights_vram_bytes", ctypes.c_size_t),
+        ("scratch_vram_bytes", ctypes.c_size_t),
+        ("i8_layers", ctypes.c_int32),
+        ("w4a8_layers", ctypes.c_int32),
+        ("w6a8_layers", ctypes.c_int32),
+        ("bf16_layers", ctypes.c_int32),
+        ("hidden_size", ctypes.c_int32),
+        ("num_heads", ctypes.c_int32),
+        ("depth_early", ctypes.c_int32),
+        ("depth_single", ctypes.c_int32),
+        ("flow_map", ctypes.c_int32),
+    ]
 
 
 def _check(rc: int, name: str) -> None:
@@ -89,3 +135,112 @@ def swiglu_convrot_quant_i8(x_gate_up: torch.Tensor) -> Tuple[torch.Tensor, torc
     )
     _check(rc, "fdit_swiglu_convrot_quant_i8_bf16")
     return q.view(*orig_shape[:-1], k), sc.view(*orig_shape[:-1], 1)
+
+
+def sage_attn_qkv_bf16(
+    qkv: torch.Tensor,
+    num_heads: int,
+    enable_sol: bool = False,
+    sol_tau: float = -0.50,
+    workspace: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Native C++/CUDA INT8 SageAttention FlashAttention-2 (sm_86 + sm_120)."""
+    assert qkv.is_cuda and qkv.dtype == torch.bfloat16 and qkv.is_contiguous() and qkv.ndim == 2
+    n_tok = int(qkv.shape[0])
+    h_dim = int(num_heads) * 128
+    assert qkv.shape[1] == 3 * h_dim
+    lib = load_lib()
+    need = int(lib.fdit_sage_attn_workspace_bytes(n_tok, int(num_heads), int(bool(enable_sol))))
+    if workspace is None or workspace.numel() < need:
+        workspace = torch.empty((need,), device=qkv.device, dtype=torch.uint8)
+    out = torch.empty((n_tok, h_dim), device=qkv.device, dtype=torch.bfloat16)
+    stream = torch.cuda.current_stream(qkv.device).cuda_stream
+    rc = lib.fdit_sage_attn_qkv_bf16(
+        qkv.data_ptr(), out.data_ptr(), workspace.data_ptr(), int(workspace.numel()),
+        n_tok, int(num_heads), int(bool(enable_sol)), float(sol_tau), stream,
+    )
+    _check(rc, "fdit_sage_attn_qkv_bf16")
+    return out
+
+
+class FditFlux3Runner:
+    """RAII wrapper around opaque C++ FditFlux3Engine (INT8 / W6A8 / W4A8, zero VRAM leak)."""
+
+    def __init__(self, safetensors_path: str, lib_path: Optional[str] = None) -> None:
+        self._lib = load_lib(lib_path)
+        self._handle = ctypes.c_void_p()
+        rc = self._lib.fdit_flux3_create(
+            os.fsencode(str(safetensors_path)), ctypes.byref(self._handle)
+        )
+        if rc != 0:
+            self._handle = ctypes.c_void_p()
+            raise RuntimeError(f"fdit_flux3_create({safetensors_path}) failed with rc={rc}")
+        self._cached_txt_len = 0
+
+    def __enter__(self) -> "FditFlux3Runner":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def close(self) -> None:
+        h = getattr(self, "_handle", None)
+        if h and h.value:
+            self._lib.fdit_flux3_destroy(h)
+            self._handle = ctypes.c_void_p()
+
+    def set_attn_mode(
+        self, mode: int = FDIT_ATTN_SAGE_INT8, sol_tau: float = -0.50, keep_boundary: bool = True
+    ) -> None:
+        if not self._handle.value:
+            raise RuntimeError("FditFlux3Runner is closed")
+        self._lib.fdit_flux3_set_attn_mode(
+            self._handle, int(mode), float(sol_tau), 1 if keep_boundary else 0
+        )
+
+    def stats(self) -> FditFlux3Stats:
+        if not self._handle.value:
+            raise RuntimeError("FditFlux3Runner is closed")
+        st = FditFlux3Stats()
+        rc = self._lib.fdit_flux3_get_stats(self._handle, ctypes.byref(st))
+        if rc != 0:
+            raise RuntimeError(f"fdit_flux3_get_stats failed rc={rc}")
+        return st
+
+    def forward(
+        self,
+        x_bf16: torch.Tensor,
+        timestep: float,
+        txt_bf16: Optional[torch.Tensor] = None,
+        next_sigma: float = 0.0,
+        reuse_txt: bool = True,
+    ) -> torch.Tensor:
+        if not self._handle.value:
+            raise RuntimeError("FditFlux3Runner is closed")
+        assert x_bf16.is_cuda and x_bf16.dtype == torch.bfloat16 and x_bf16.is_contiguous()
+        assert x_bf16.ndim == 4 and x_bf16.shape[0] == 1 and x_bf16.shape[1] == 128
+        lat_h, lat_w = int(x_bf16.shape[2]), int(x_bf16.shape[3])
+        if txt_bf16 is not None:
+            assert txt_bf16.is_cuda and txt_bf16.dtype == torch.bfloat16 and txt_bf16.is_contiguous()
+            txt_len = int(txt_bf16.shape[-2])
+            self._cached_txt_len = txt_len
+            txt_ptr = txt_bf16.data_ptr()
+        else:
+            if not reuse_txt or self._cached_txt_len <= 0:
+                raise ValueError("txt_bf16 is required on first call or when reuse_txt=False")
+            txt_len = self._cached_txt_len
+            txt_ptr = None
+        out = torch.empty_like(x_bf16)
+        stream = torch.cuda.current_stream(x_bf16.device).cuda_stream
+        rc = self._lib.fdit_flux3_forward(
+            self._handle, x_bf16.data_ptr(), lat_h, lat_w,
+            float(timestep), float(next_sigma),
+            txt_ptr, txt_len, 1 if reuse_txt else 0,
+            out.data_ptr(), stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"fdit_flux3_forward failed with rc={rc}")
+        return out

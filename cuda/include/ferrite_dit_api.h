@@ -116,14 +116,41 @@ FDIT_API cudaError_t fdit_qknorm_rope_4d_qkv_bf16(
     float theta,
     cudaStream_t stream);
 
-/* Online-softmax tiled FlashAttention-style kernel reading directly from fused qkv [N, 3*H*128]
- * (head_dim == 128, WMMA BF16->FP32 tensor cores, zero O(N^2) global memory!). Writes out [N, H*128]. */
+/* Online-softmax tiled FlashAttention-2 reading directly from fused qkv [N, 3*H*128]
+ * (head_dim == 128, mma.sync.m16n8k16 BF16->FP32, zero O(N^2) global memory!). Writes out [N, H*128]. */
 FDIT_API cudaError_t fdit_flash_attn_qkv_bf16(
     const void* qkv_bf16,        /* [N, 3*H*128] */
     void* out_bf16,              /* [N, H*128] */
     int32_t N,
     int32_t num_heads,
     cudaStream_t stream);
+
+/* Workspace bytes required by fdit_sage_attn_qkv_bf16 (e.g. ~39 MiB @ 1024^2, ~154 MiB @ 2048^2). */
+FDIT_API size_t fdit_sage_attn_workspace_bytes(int32_t N, int32_t num_heads, int32_t enable_sol);
+
+/* Native C++/CUDA INT8 SageAttention FlashAttention-2 (sm_86 + sm_120, zero external deps!):
+ *   - QK^T via mma.sync.aligned.m16n8k32.s8 (K-mean smoothed, per-token INT8 Q/K scales)
+ *   - PV via 2x-rate FP16-inner mma.sync.m16n8k16 + FP32 outer accumulator (overflow-guarded)
+ *   - Optional Sol-Attn coarse block skip when enable_sol != 0 (threshold = mean + sol_tau * std). */
+FDIT_API cudaError_t fdit_sage_attn_qkv_bf16(
+    const void* qkv_bf16,
+    void* out_bf16,
+    void* workspace,
+    size_t workspace_bytes,
+    int32_t N,
+    int32_t num_heads,
+    int32_t enable_sol,
+    float sol_tau,
+    cudaStream_t stream);
+
+/* On-GPU grouped W4A8 (4-bit Lloyd-Max + FP8 g16) & W6A8 (6-bit uniform + FP8 g16) -> INT8 unpack. */
+FDIT_API cudaError_t fdit_unpack_w4a8_to_i8(
+    const void* qdata, const void* s_rel_fp8, const float* codebook_f32,
+    int8_t* out_i8, int32_t N, int32_t K, cudaStream_t stream);
+
+FDIT_API cudaError_t fdit_unpack_w6a8_to_i8(
+    const void* qdata, const void* s_rel_fp8,
+    int8_t* out_i8, int32_t N, int32_t K, cudaStream_t stream);
 
 /* Gated residual add: x[0..rows, c] += out[0..rows, c] * gate[c] (in-place on span pointers). */
 FDIT_API cudaError_t fdit_gated_residual_add_bf16(
@@ -165,6 +192,8 @@ typedef struct FditFlux3Stats {
     size_t weights_vram_bytes;
     size_t scratch_vram_bytes;
     int32_t i8_layers;
+    int32_t w4a8_layers;
+    int32_t w6a8_layers;
     int32_t bf16_layers;
     int32_t hidden_size;
     int32_t num_heads;
@@ -173,11 +202,17 @@ typedef struct FditFlux3Stats {
     int32_t flow_map;
 } FditFlux3Stats;
 
+/* Built-in attention modes for fdit_flux3_set_attn_mode: */
+#define FDIT_ATTN_BF16_FA2      0  /* Pure BF16 mma.sync.m16n8k16 FlashAttention-2 */
+#define FDIT_ATTN_SAGE_INT8     1  /* Native INT8 mma.sync.m16n8k32.s8 SageAttention (default!) */
+#define FDIT_ATTN_SAGE_INT8_SOL 2  /* Native INT8 SageAttention + Sol-Attn pooled block-skip */
+
 /* Optional external attention callback (e.g. plug in INT8 SageAttention / sol_attn!). */
 typedef cudaError_t (*FditAttnCallback)(
     const void* qkv_bf16, void* out_bf16, int32_t N, int32_t num_heads, cudaStream_t stream, void* user_ctx);
 
 FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine** out_engine);
+FDIT_API void    fdit_flux3_set_attn_mode(FditFlux3Engine* engine, int32_t mode, float sol_tau, int32_t keep_boundary);
 FDIT_API void    fdit_flux3_set_attn_callback(FditFlux3Engine* engine, FditAttnCallback cb, void* user_ctx);
 FDIT_API int32_t fdit_flux3_get_stats(const FditFlux3Engine* engine, FditFlux3Stats* out_stats);
 

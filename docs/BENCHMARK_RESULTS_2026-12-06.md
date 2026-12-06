@@ -144,7 +144,67 @@ Previews (`1024px`) saved under `/home/kari/.cache/ferrite-dit/previews/`.
 ---
 
 ## 8. Windows Build Readiness Audit (`scripts/build_windows.ps1`)
-- `FDIT_API` exports all `18` C ABI symbols via `__declspec(dllexport)` / `__declspec(dllimport)` under `#ifdef _WIN32`.
+- `FDIT_API` exports all `23` C ABI symbols via `__declspec(dllexport)` / `__declspec(dllimport)` under `#ifdef _WIN32`.
 - Zero unguarded POSIX headers (`<fcntl.h>`, `<sys/mman.h>`, `<unistd.h>` strictly inside `#else` of `#ifdef _WIN32` matching Win32 `CreateFileW` + `CreateFileMappingW` + `MapViewOfFile`).
 - Zero GNU-only extensions; `CMAKE_RUNTIME_OUTPUT_DIRECTORY = ${CMAKE_BINARY_DIR}/bin` co-locates `ferrite_dit.dll` next to `ferrite_dit_cli.exe` & `test_fwht256.exe`; `_CRT_SECURE_NO_WARNINGS` guarded for MSVC.
-- Also shipped: `cuda/include/fdit_pinned_ring.hpp`, `src/fdit_cuda_ext.py`, `comfy_node/`, `scripts/run_3stage_zeroswap.py`, `benchmarks/dump_flux3_step_oracle.py`.
+- Also shipped: `cuda/include/fdit_pinned_ring.hpp`, `src/fdit_cuda_ext.py`, `src/quantize_qwen3_te_w4a8.py`, `comfy_node/`, `scripts/run_3stage_zeroswap.py`, `benchmarks/dump_flux3_step_oracle.py`.
+
+---
+
+## 9. Phase C — Pure C++/CUDA `SageAttention INT8`, Fused `IMMA INT8 GEMM`, `W6A8`/`W4A8` Standalone, & Full `RTX 3060 8GB` `FLUX.2 Klein 9B` E2E (`#280` + `#283`)
+
+**Build:** Dual-arch **`8` cubins (`4× sm_86 + 4× sm_120`)**, **`0` compiler warnings**, `libferrite_dit.so` `1.1 MiB`, `ferrite_dit_cli` `31 KiB`, `test_fwht256` `39 KiB`. Zero external deps (no CUTLASS, no PyTorch, no Python).
+
+### 9.1 `#282` Cold-Eyes Fixes & Negative Safety Regressions (`PASS`)
+- **`P1-1`:** 3 distinct `d_temb[3]` device buffers + `cudaHostAllocPortable` `h_temb_pinned[3]` with `cudaMemcpyAsync` (eliminates NonBlocking stream race).
+- **`P1-2`:** Safetensors JSON `skip_value(depth <= 64)`, wrap-free `info.end > file_size - data_base_off`, `d <= INT32_MAX`, `uint64_t` expected-byte checks, strict per-block/mod shape validation (`H % 256 == 0`, `mlp_h % 256 == 0`, `H <= 65536`).
+- **`P2-1..4`:** `ws_bytes` added to `GemmKey`; `int64_t` grid bounds in `silu`/`add`/`gated_residual_add`; `x_bf16 == out_bf16` & `isfinite(eps)` guard in `fdit_adaln_bf16`; `try/catch (...)` + `new (std::nothrow)` in `extern "C"` entry points (`fdit_flux3_create`, `fdit_flux3_forward`).
+- **Verified negative tests:** `fdit_adaln_bf16` alias (`x == out`) & `eps=+Inf` rejected; `depth=100` nested `__metadata__` (`rc=-3`); `data_offsets` `1<<63 + 16` wrap (`rc=-3`); `sol_tau=NaN` rejected.
+
+### 9.2 Native Phase C CUDA Microbenchmarks (`RTX 5060 Ti 16GB`, `sm_120`)
+- **`fdit_unpack_w4a8_to_i8` / `fdit_unpack_w6a8_to_i8` (`cuda/src/fdit_sage_attn.cu`, bit-exact vs `comfy_kitchen` eager):**
+  - `W4A8` (`3072×3072`): **`max_qdiff = 0`, `0 / 9,437,184` mismatch, `0.020 ms`** · (`18432×3072`): **`0 / 56,623,104`, `0.235 ms`**.
+  - `W6A8` (`3072×9216`): **`max_qdiff = 0`, `0 / 28,311,552` mismatch, `0.133 ms`** · (`18432×3072`): **`0 / 56,623,104`, `0.268 ms`**.
+- **Fused-Epilogue IMMA INT8 GEMM (`cuda/src/fdit_int8_gemm.cu`, `BM=BN=128, BK=64`, 3-stage `cp.async.cg`, XOR-swizzled `48 KiB` SMEM, `ldmatrix.x4`, L2 `group_m=8`, `STACK:0 LOCAL:0` on `sm_86` & `sm_120`, ZERO `INT32` global buffer!):**
+  - `×33` active `FLUX.3` blocks @ `M=4176`: **`255.9 ms` (`cublasLt` + `dequant`) -> `210.3 ms` (`160–167 TOPS`, `-45.6 ms` + saves `288–558 MiB` `d_i32_acc` VRAM!)** *(vs `comfy_kitchen` `cutlass_int8_dequant` `182.2 ms`)*.
+- **RoPE LUT (`fdit_flux3_ops.cu`):** Host-precomputed `16`-float `omega` LUT (removes `422M` GeForce FP64 `exp()` calls/step!) + `uint4` (`vec8`) `gated_residual_add_bf16`. Combined w/ fused GEMM, `BF16-FA2` standalone dropped **`533.5 -> 452.02 ms/st` (`-81.5 ms`)**.
+- **Native `INT8` `SageAttention` FA2 (`cuda/src/fdit_sage_attn.cu`, `Br=128, Bc=64, 8 warps`, `K`-mean smoothing, 2-stage `cp.async.cg`, `ldmatrix.x4` / `x4.trans`, `ex2.approx.ftz`, direct FP16 `o_reg` w/ invariant `m`-shift overflow guard + optional `Sol-Attn` pooled block-skip):**
+
+| Seq `N` (`H=24, D=128`) | `cos` vs PyTorch SDPA *(w/ `2.5` K-bias!)* | Old `fdit` BF16 FA2 | **`fdit` Sage INT8 (dense)** | **`fdit` Sol `tau=0.00`** | **`fdit` Sol `tau=0.50`** | `ck.int8_attention` *(ref)* |
+|---:|---:|---:|---:|---:|---:|---:|
+| `31 / 64 / 77 / 130` | **`0.999986–0.999987`** | `0.02–0.03 ms` | **`0.01–0.03 ms`** | — | — | `0.05–0.11 ms` |
+| `4,096` | **`0.999983`** | — | **`2.64 ms`** | `1.93 ms` | **`1.66 ms`** | `1.66 ms` |
+| `4,176` (`1024²`) | **`0.999983`** | `6.05 ms` | **`2.74 ms` (`2.21×`!)** | `2.04 ms` | **`1.74 ms`** | `1.76 ms` |
+| `16,640` (`2048²`) | **`0.999975`** | `92.22 ms` | **`37.47 ms` (`2.46×`!)** | **`25.05 ms`** | **`20.26 ms` (`1.25×` < `ck`!)** | `25.37 ms` |
+
+### 9.3 Standalone Zero-Python `ferrite_dit_cli` Matrix (`INT8`, `W6A8`, `W4A8`)
+
+| Res (`lat`, `N`) | Format | Layers (`I8/W6/W4/BF16`) | Attn Mode | `steady ms/st` | vs `a3ad496` `BF16-FA2` | 1-step `cos` vs PyTorch SDPA | VRAM `used` (`delta`) |
+|---|---|---|---:|---:|---:|---:|---|
+| `1024²` (`64×64, 4176`) | `INT8` (`4,844M`) | `152/0/0/10` | `bf16` | `452.02 ms` | `1.18×` (`-81.5 ms`) | `0.986735` | `5,557.6 MiB` (`5,420`) |
+| **`1024²`** | **`INT8`** | `152/0/0/10` | **`sage` dense** | **`350.33 ms`** | **`1.52×` (`-183.2 ms`!)** | **`0.9856–0.9882`** *(`0.9724` vs `ck`)* | **`5,557.6 MiB`** *(**-916M** vs ComfyUI!)* |
+| `1024²` | `INT8` | `152/0/0/10` | `sol -1.00 / -0.50` | `348.54 /` **`340.48 ms`** | `1.53× / 1.57×` | `0.9849 /` **`0.9677`** | `5,557.6 MiB` |
+| `1024²` | `INT8` | `152/0/0/10` | `sol 0.00 / +0.50` | **`328.66 / 323.19 ms`** | `1.62× / 1.65×` | `0.8832 / 0.7581` | `5,557.6 MiB` |
+| **`1024²`** | **`W6A8`** (`4,076M`) | `12/140/0/10` | **`sage` dense** | **`365.09 ms`** | `1.46×` | **`0.977903`** | **`5,125.6 MiB`** (`4,864`) |
+| **`1024²`** | **`W4A8`** (`3,052M`) | `12/0/140/10` | **`sage` dense** | **`364.01 ms`** *(`476 ms` load!)* | `1.47×` | **`0.933726`** | **`3,881.6 MiB`** (`3,744`, **3.79 GiB!**) |
+| **`1536²`** (`96×96, 9296`) | **`INT8`** | `152/0/0/10` | **`sage` dense** | **`974.87 ms`** *(sub-1s!)* | **`1.76×`** *(was `1,713 ms`)* | — | **`6,171.6 MiB`** (`6,034`) |
+| **`2048²`** (`128×128, 16464`) | **`INT8`** | `152/0/0/10` | **`sage` dense** | **`2,228.98 ms`** *(< old `ck` cb!)* | **`1.94×`** *(was `4,329 ms`)* | — | **`6,755.2 MiB`** (`6,618`, **-1,309M** vs Comfy!) |
+| `2048²` | `INT8` | `152/0/0/10` | `sol -0.50 / 0.00 / 0.50` | **`2,053 / 1,936 / 1,815 ms`** | **`2.11× / 2.24× / 2.39×`** | — | `6,849.6 MiB` |
+| **`2048²`** | **`W6A8`** | `12/140/0/10` | **`sage` dense** | **`2,274.56 ms`** | `1.90×` | — | **`6,287.6 MiB`** (**6.14 GiB**, fits 8GB!) |
+| **`2048²`** | **`W4A8`** | `12/0/140/10` | **`sage` dense** | **`2,255.97 ms`** | `1.92×` | — | **`5,171.6 MiB`** (`5,034`, **5.05 GiB!**) |
+| **`2048²`** | **`W4A8`** | `12/0/140/10` | **`sol 0.00` hb** | **`1,950.20 ms`** | **`2.22×`** | — | **`5,047.6 MiB`** (`4,910`, **4.93 GiB!**) |
+
+### 9.4 `qwen_3_8b` TE `W4A8` Compression & Full 3-Stage `RTX 3060 8GB` `FLUX.2 Klein 9B` E2E (`src/quantize_qwen3_te_w4a8.py`)
+- Source `qwen_3_8b_fp8mixed.safetensors` (`8.070 GiB`, `141 FP8 + 85 NVFP4 + 26 BF16` linears + `BF16 embed_tokens [151936, 4096]`) → **`qwen_3_8b_w4a8_int8.safetensors` (`4.225 GiB`, `-3.845 GiB = 1.91×`, `6.56s`, `mean_rel_frob_err = 0.07314`)**: all `252` linears converted to `asym_w4a8_int8` (`g16`, Lloyd-Max) + `embed_tokens` to `int8_tensorwise convrot=256`.
+- **Full 3-stage `FLUX.2 Klein 9B` `1024²` E2E under `--mem-frac 0.45` (`7.13 GiB` cap, `0` OOM, `0` swap!):**
+  - **Stage-1 TE (`W4A8`):** **`5,620 MiB` `smi`** (down from `9,118 MiB` = **`-3,498 MiB`!**), `7.69s`, **`pos cos = 0.996047`**, **`neg cos = 0.997330`**.
+  - **Stage-2 DiT (`W4A8`):** **`6,992 MiB` `smi`**, `824.9 ms/st` (`8.65s`).
+  - **Stage-3 Hann Tiled VAE (`BF16`):** **`802 MiB` `smi`**, `3.45s`.
+  - Preview: `/home/kari/.cache/ferrite-dit/previews/flux2_1024_full8g_w4a8_te.png`.
+
+### 9.5 Opt-In `comfy_node/` 6× Consecutive Zero-Leak Verification
+- Added `FditFlux3Runner` (RAII `fdit_flux3_destroy`) + `sage_attn_qkv_bf16` in `src/fdit_cuda_ext.py` and `FerriteDiTFlux3SampleStandalone` in `comfy_node/nodes.py`.
+- Executed **6 consecutive `1024²` generations** (`INT8+VAE` → `W6A8+VAE` → `W4A8+VAE` → `3× INT8 4-step` @ **`2.22s / 2.22s / 2.23s`** including cold load + 4 steps + teardown):
+  - Post-run PyTorch `memory_allocated` = **`0 B`**, `memory_reserved` = **`0 B`** across all `6/6` runs.
+  - Post-run `cudaMemGetInfo` used = **`173.6 MiB`** exact (`0.0 MiB` drift across all `6/6` runs!), `nvidia-smi` = **`174 MiB`** exact, and **`2 / 16,311 MiB`** after process exit.
+  - Preview: `/home/kari/.cache/ferrite-dit/previews/flux3_1024_comfynode_cpp_sage.png`.

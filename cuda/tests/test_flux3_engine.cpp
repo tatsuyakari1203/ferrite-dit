@@ -29,21 +29,32 @@ static bool read_bin(const std::string& path, std::vector<uint8_t>& buf) {
 int main(int argc, char** argv) {
     std::string ckpt;
     std::string dump_dir;
+    std::string attn_str = "sage";
+    float sol_tau = 0.50f;
+    int32_t sol_keep_boundary = 1;
     int32_t lat_h = 64, lat_w = 64, txt_len = 77, steps = 4;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--safetensors" && i + 1 < argc) ckpt = argv[++i];
         else if (a == "--verify-dump" && i + 1 < argc) dump_dir = argv[++i];
+        else if (a == "--attn" && i + 1 < argc) attn_str = argv[++i];
+        else if (a == "--sol-tau" && i + 1 < argc) sol_tau = static_cast<float>(atof(argv[++i]));
+        else if (a == "--sol-keep-boundary" && i + 1 < argc) sol_keep_boundary = atoi(argv[++i]);
         else if (a == "--lat-h" && i + 1 < argc) lat_h = atoi(argv[++i]);
         else if (a == "--lat-w" && i + 1 < argc) lat_w = atoi(argv[++i]);
         else if (a == "--txt-len" && i + 1 < argc) txt_len = atoi(argv[++i]);
         else if (a == "--steps" && i + 1 < argc) steps = atoi(argv[++i]);
     }
     if (ckpt.empty()) {
-        fprintf(stderr, "Usage: %s --safetensors <flux3_int8.safetensors> [--verify-dump <dir>] [--lat-h 64 --lat-w 64 --txt-len 77 --steps 4]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --safetensors <flux3.safetensors> [--attn bf16|sage|sol] [--sol-tau 0.50] [--sol-keep-boundary 1] [--verify-dump <dir>] [--lat-h 64 --lat-w 64 --txt-len 77 --steps 4]\n", argv[0]);
         return 2;
     }
+    int32_t attn_mode = FDIT_ATTN_SAGE_INT8;
+    if (attn_str == "bf16") attn_mode = FDIT_ATTN_BF16_FA2;
+    else if (attn_str == "sage") attn_mode = FDIT_ATTN_SAGE_INT8;
+    else if (attn_str == "sol") attn_mode = FDIT_ATTN_SAGE_INT8_SOL;
+    else { fprintf(stderr, "Unknown --attn '%s' (expected bf16|sage|sol)\n", attn_str.c_str()); return 2; }
 
     size_t free0 = 0, total0 = 0;
     cudaMemGetInfo(&free0, &total0);
@@ -54,11 +65,13 @@ int main(int argc, char** argv) {
         fprintf(stderr, "fdit_flux3_create failed: rc=%d\n", rc);
         return 1;
     }
+    fdit_flux3_set_attn_mode(eng, attn_mode, sol_tau, sol_keep_boundary);
     FditFlux3Stats st{};
     fdit_flux3_get_stats(eng, &st);
-    printf("[LOAD] %.1f ms | I8=%d BF16=%d | H=%d heads=%d depth=%d+%d flow_map=%d | weights=%.1f MiB\n",
-           st.load_ms, st.i8_layers, st.bf16_layers, st.hidden_size, st.num_heads,
-           st.depth_early, st.depth_single, st.flow_map,
+    printf("[LOAD] %.1f ms | I8=%d W6A8=%d W4A8=%d BF16=%d | H=%d heads=%d depth=%d+%d flow_map=%d | attn=%s (tau=%.2f bnd=%d) | weights=%.1f MiB\n",
+           st.load_ms, st.i8_layers, st.w6a8_layers, st.w4a8_layers, st.bf16_layers,
+           st.hidden_size, st.num_heads, st.depth_early, st.depth_single, st.flow_map,
+           attn_str.c_str(), sol_tau, sol_keep_boundary,
            static_cast<double>(st.weights_vram_bytes) / (1024.0 * 1024.0));
 
     float timestep = 1.0f, next_sigma = 0.0f;

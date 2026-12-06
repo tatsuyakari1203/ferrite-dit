@@ -21,6 +21,8 @@ find_package(CUDAToolkit REQUIRED)
 add_library(ferrite_dit SHARED
   src/fdit_convrot_fwht256.cu
   src/fdit_flux3_ops.cu
+  src/fdit_int8_gemm.cu
+  src/fdit_sage_attn.cu
   src/fdit_flux3_engine.cpp
 )
 target_include_directories(ferrite_dit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
