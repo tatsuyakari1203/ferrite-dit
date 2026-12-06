@@ -439,6 +439,11 @@ static void fill_gaussian_bf16(std::vector<uint8_t>& buf, size_t n_elems, uint64
     }
 }
 
+static inline bool cli_no_preload_vae() {
+    const char* e = std::getenv("FDIT_NO_PRELOAD_VAE");
+    return (e != nullptr && e[0] == '1' && e[1] == '\0');
+}
+
 int main(int argc, char** argv) {
     std::string ckpt, dump_dir, vae_path, noise_bin, txt_bin, latent_bin, save_lat, out_ppm, out_png;
     std::string attn_str = "sage";
@@ -518,6 +523,20 @@ int main(int argc, char** argv) {
     auto t_wall0 = std::chrono::steady_clock::now();
     double dit_free_ms = 0.0, vae_free_ms = 0.0, png_ms = 0.0;
     std::vector<uint8_t> final_lat_host;
+
+    /* K-17d: RAII-guarded overlapped VAE preload. Declared AFTER vae_path so its
+     * destructor (join + destroy) runs BEFORE ~vae_path(); captured vae_path stays alive. */
+    struct VaePreloadState {
+        std::thread thr;
+        FditFlux2Vae* vae = nullptr;
+        int32_t rc = 0;
+        bool started = false;
+        void join() { if (thr.joinable()) thr.join(); }
+        ~VaePreloadState() {
+            join();
+            if (vae) { fdit_flux2_vae_destroy(vae); vae = nullptr; }
+        }
+    } vae_pre;
 
     if (!vae_only) {
         int32_t attn_mode = FDIT_ATTN_SAGE_INT8;
@@ -659,6 +678,26 @@ int main(int argc, char** argv) {
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
         cudaMemcpyAsync(dx, hx.data(), x_bytes, cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(dtxt, htxt.data(), txt_bytes, cudaMemcpyHostToDevice, stream);
+
+        /* K-17d: overlap VAE weight load (~95 MiB, zero scratch) behind the Euler loop.
+         * Only when >= 2 GiB free so low-VRAM zero-swap behavior is preserved. */
+        if (!vae_path.empty() && euler_mode && dump_dir.empty() && !cli_no_preload_vae()) {
+            size_t fv_pre = 0, tv_pre = 0;
+            int cur_dev = 0;
+            cudaGetDevice(&cur_dev);
+            cudaMemGetInfo(&fv_pre, &tv_pre);
+            if (fv_pre >= (2ULL << 30)) {
+                try {
+                    vae_pre.thr = std::thread([cur_dev, &vae_path, &vae_pre]() {
+                        cudaSetDevice(cur_dev);
+                        vae_pre.rc = fdit_flux2_vae_create(vae_path.c_str(), &vae_pre.vae);
+                    });
+                    vae_pre.started = true;
+                } catch (...) {
+                    vae_pre.started = false;
+                }
+            }
+        }
 
         if (euler_mode && dump_dir.empty()) {
 
@@ -808,7 +847,13 @@ int main(int argc, char** argv) {
 
     if (!vae_path.empty()) {
         FditFlux2Vae* vae = nullptr;
-        int32_t vrc = fdit_flux2_vae_create(vae_path.c_str(), &vae);
+        int32_t vrc = 0;
+        if (vae_pre.started) {
+            vae_pre.join();
+            vae = vae_pre.vae; vae_pre.vae = nullptr; vrc = vae_pre.rc;
+        } else {
+            vrc = fdit_flux2_vae_create(vae_path.c_str(), &vae);
+        }
         if (vrc != 0) {
             fprintf(stderr, "fdit_flux2_vae_create failed: rc=%d\n", vrc);
             return 1;
@@ -836,9 +881,28 @@ int main(int argc, char** argv) {
                static_cast<double>(vst.weights_vram_bytes) / (1024.0 * 1024.0),
                static_cast<double>(vst.scratch_vram_bytes) / (1024.0 * 1024.0),
                static_cast<double>(tv - fv) / (1024.0 * 1024.0));
-        auto t_vae_free = std::chrono::steady_clock::now();
-        fdit_flux2_vae_destroy(vae);
-        vae_free_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vae_free).count();
+        /* K-17d: overlap VAE destroy (~2.6-5.4 ms) behind PNG/PPM host writes. */
+        std::thread vfree_thr;
+        struct JoinGuard { std::thread* t; ~JoinGuard() { if (t && t->joinable()) t->join(); } } vfree_guard{&vfree_thr};
+        bool vfree_async = false;
+        if ((!out_png.empty() || !out_ppm.empty()) && !cli_no_preload_vae()) {
+            int cur_dev = 0;
+            cudaGetDevice(&cur_dev);
+            try {
+                vfree_thr = std::thread([cur_dev, vae, &vae_free_ms]() {
+                    cudaSetDevice(cur_dev);
+                    auto t0 = std::chrono::steady_clock::now();
+                    fdit_flux2_vae_destroy(vae);
+                    vae_free_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                });
+                vfree_async = true;
+            } catch (...) { vfree_async = false; }
+        }
+        if (!vfree_async) {
+            auto t_vae_free = std::chrono::steady_clock::now();
+            fdit_flux2_vae_destroy(vae);
+            vae_free_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vae_free).count();
+        }
 
         if (!out_ppm.empty()) {
             if (!write_ppm_rgb8(out_ppm, rgb.get(), out_w, out_h)) {
@@ -857,6 +921,7 @@ int main(int argc, char** argv) {
             }
             printf("[OUT] PNG %s (%dx%d, zero-dep RFC-2083)\n", out_png.c_str(), out_w, out_h);
         }
+        if (vfree_thr.joinable()) vfree_thr.join(); /* join before reading vae_free_ms (no data race) */
         printf("[TIMING] dit_free=%.1f ms vae_free=%.1f ms png=%.1f ms\n", dit_free_ms, vae_free_ms, png_ms);
         double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wall0).count();
         printf("[E2E WALL] %.1f ms (ZERO Python / ZERO PyTorch / ZERO cuDNN!)\n", wall_ms);
