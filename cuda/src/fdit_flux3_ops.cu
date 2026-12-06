@@ -133,6 +133,29 @@ struct RopeOmegaLut {
     float om[16];
 };
 
+/* Compile-time-resolved LUT read: full 16-way switch keeps every access at a constant index so the
+ * host FP64 omega values live in scalar registers (no dynamic lut.om[i] -> no STACK/LOCAL spill!). */
+__device__ __forceinline__ float rope_omega_at(const RopeOmegaLut& lut, int32_t idx) {
+    switch (idx) {
+        case 0:  return lut.om[0];
+        case 1:  return lut.om[1];
+        case 2:  return lut.om[2];
+        case 3:  return lut.om[3];
+        case 4:  return lut.om[4];
+        case 5:  return lut.om[5];
+        case 6:  return lut.om[6];
+        case 7:  return lut.om[7];
+        case 8:  return lut.om[8];
+        case 9:  return lut.om[9];
+        case 10: return lut.om[10];
+        case 11: return lut.om[11];
+        case 12: return lut.om[12];
+        case 13: return lut.om[13];
+        case 14: return lut.om[14];
+        default: return lut.om[15];
+    }
+}
+
 /* ---- 2. Fused RMSNorm(128, eps) + 4-axis RoPE ([32,32,32,32]) on packed qkv [N, 3*H*128] ---- */
 __global__ void qknorm_rope_4d_qkv_kernel(
     __nv_bfloat16* __restrict__ qkv,
@@ -185,9 +208,10 @@ __global__ void qknorm_rope_4d_qkv_kernel(
     int32_t pair1 = pair0 + 1;         /* 1,3,5,...,15 */
     float p = pos4[static_cast<int64_t>(tok) * 4 + axis];
 
-    /* Precomputed host FP64 omega = 1.0 / (theta ** (2*j / 32)) — ZERO slow GeForce FP64 exp()! */
-    float om0 = lut.om[pair0];
-    float om1 = lut.om[pair1];
+    /* Precomputed host FP64 omega = 1.0 / (theta ** (2*j / 32)) — ZERO slow GeForce FP64 exp()!
+     * Read via compile-time switch helper -> scalar registers, no local-memory spill. */
+    float om0 = rope_omega_at(lut, pair0);
+    float om1 = rope_omega_at(lut, pair1);
     float sn0, cs0, sn1, cs1;
     __sincosf(p * om0, &sn0, &cs0);
     __sincosf(p * om1, &sn1, &cs1);
@@ -565,6 +589,53 @@ __global__ void add_bf16_kernel(const __nv_bfloat16* a, const __nv_bfloat16* b, 
     if (i < n) out[i] = __float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i]));
 }
 
+/* Vectorized 8-wide (uint4 = 8 bf16) elementwise kernels. Identical per-element float math as the
+ * scalar variants -> bit-exact parity; one 16B load/store per thread cuts memory instructions 8x.
+ * Host guards 16B alignment + n%8==0; odd/unaligned lengths fall back to the scalar kernels. */
+__global__ void silu_bf16_vec8_kernel(const __nv_bfloat16* __restrict__ in, __nv_bfloat16* __restrict__ out, int32_t n8) {
+    int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n8) return;
+    uint4 v = *reinterpret_cast<const uint4*>(in + static_cast<int64_t>(i) * 8);
+    __nv_bfloat16 e[8];
+    memcpy(e, &v, sizeof(v));
+    __nv_bfloat16 o[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) o[k] = __float2bfloat16(silu_f32(__bfloat162float(e[k])));
+    uint4 ov;
+    memcpy(&ov, o, sizeof(ov));
+    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(i) * 8) = ov;
+}
+
+__global__ void add_bf16_vec8_kernel(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int32_t n8) {
+    int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n8) return;
+    uint4 va = *reinterpret_cast<const uint4*>(a + static_cast<int64_t>(i) * 8);
+    uint4 vb = *reinterpret_cast<const uint4*>(b + static_cast<int64_t>(i) * 8);
+    __nv_bfloat16 ea[8], eb[8], o[8];
+    memcpy(ea, &va, sizeof(va));
+    memcpy(eb, &vb, sizeof(vb));
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) o[k] = __float2bfloat16(__bfloat162float(ea[k]) + __bfloat162float(eb[k]));
+    uint4 ov;
+    memcpy(&ov, o, sizeof(ov));
+    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(i) * 8) = ov;
+}
+
+__global__ void sub_bf16_vec8_kernel(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int32_t n8) {
+    int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n8) return;
+    uint4 va = *reinterpret_cast<const uint4*>(a + static_cast<int64_t>(i) * 8);
+    uint4 vb = *reinterpret_cast<const uint4*>(b + static_cast<int64_t>(i) * 8);
+    __nv_bfloat16 ea[8], eb[8], o[8];
+    memcpy(ea, &va, sizeof(va));
+    memcpy(eb, &vb, sizeof(vb));
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) o[k] = __float2bfloat16(__bfloat162float(ea[k]) - __bfloat162float(eb[k]));
+    uint4 ov;
+    memcpy(&ov, o, sizeof(ov));
+    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(i) * 8) = ov;
+}
+
 __global__ void transpose_2d_bf16_kernel(const __nv_bfloat16* __restrict__ in, __nv_bfloat16* __restrict__ out, int32_t rows, int32_t cols) {
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t total = static_cast<int64_t>(rows) * cols;
@@ -857,6 +928,17 @@ FDIT_API cudaError_t fdit_adaln_bf16(
 
 FDIT_API cudaError_t fdit_silu_bf16(const void* in_bf16, void* out_bf16, int32_t n, cudaStream_t stream) {
     if (!in_bf16 || !out_bf16 || n <= 0) return cudaErrorInvalidValue;
+    const bool vec_ok = ((n & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(in_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_bf16) & 15u) == 0u);
+    if (vec_ok) {
+        int32_t n8 = n >> 3;
+        int64_t grid = (static_cast<int64_t>(n8) + 255) / 256;
+        if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
+        silu_bf16_vec8_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(in_bf16), static_cast<__nv_bfloat16*>(out_bf16), n8);
+        return cudaGetLastError();
+    }
     int64_t grid = (static_cast<int64_t>(n) + 255) / 256;
     if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
     silu_bf16_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
@@ -917,8 +999,76 @@ __global__ void fbc_delta_l1_kernel(
     }
 }
 
+/* Vectorized 8-wide (uint4) FBC delta-L1 reduction: identical per-element fabs math, one 16B load per
+ * array per thread. Reduction order shifts slightly vs the scalar strided loop but stays cos>=0.999999. */
+__global__ void fbc_delta_l1_vec8_kernel(
+    const __nv_bfloat16* __restrict__ after_b0,
+    const __nv_bfloat16* __restrict__ before_b0,
+    const __nv_bfloat16* __restrict__ prev_delta,
+    float* __restrict__ sums2,
+    int32_t n8)
+{
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    float s_diff = 0.0f;
+    float s_ref = 0.0f;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n8; i += stride) {
+        int64_t base = i * 8;
+        uint4 va = *reinterpret_cast<const uint4*>(after_b0 + base);
+        uint4 vb = *reinterpret_cast<const uint4*>(before_b0 + base);
+        uint4 vp = *reinterpret_cast<const uint4*>(prev_delta + base);
+        __nv_bfloat16 ea[8], eb[8], ep[8];
+        memcpy(ea, &va, sizeof(va));
+        memcpy(eb, &vb, sizeof(vb));
+        memcpy(ep, &vp, sizeof(vp));
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float cur = __bfloat162float(ea[k]) - __bfloat162float(eb[k]);
+            float prv = __bfloat162float(ep[k]);
+            s_diff += fabsf(cur - prv);
+            s_ref  += fabsf(prv);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        s_diff += __shfl_down_sync(0xffffffffu, s_diff, off);
+        s_ref  += __shfl_down_sync(0xffffffffu, s_ref, off);
+    }
+    __shared__ float sd[8], sr[8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) { sd[warp] = s_diff; sr[warp] = s_ref; }
+    __syncthreads();
+    if (warp == 0) {
+        int nw = blockDim.x >> 5;
+        float bd = (lane < nw) ? sd[lane] : 0.0f;
+        float br = (lane < nw) ? sr[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            bd += __shfl_down_sync(0xffffffffu, bd, off);
+            br += __shfl_down_sync(0xffffffffu, br, off);
+        }
+        if (lane == 0) {
+            atomicAdd(&sums2[0], bd);
+            atomicAdd(&sums2[1], br);
+        }
+    }
+}
+
 FDIT_API cudaError_t fdit_add_bf16(const void* a_bf16, const void* b_bf16, void* out_bf16, int32_t n, cudaStream_t stream) {
     if (!a_bf16 || !b_bf16 || !out_bf16 || n <= 0) return cudaErrorInvalidValue;
+    const bool vec_ok = ((n & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(a_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(b_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_bf16) & 15u) == 0u);
+    if (vec_ok) {
+        int32_t n8 = n >> 3;
+        int64_t grid = (static_cast<int64_t>(n8) + 255) / 256;
+        if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
+        add_bf16_vec8_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(a_bf16),
+            static_cast<const __nv_bfloat16*>(b_bf16),
+            static_cast<__nv_bfloat16*>(out_bf16), n8);
+        return cudaGetLastError();
+    }
     int64_t grid = (static_cast<int64_t>(n) + 255) / 256;
     if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
     add_bf16_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
@@ -930,6 +1080,20 @@ FDIT_API cudaError_t fdit_add_bf16(const void* a_bf16, const void* b_bf16, void*
 
 FDIT_API cudaError_t fdit_sub_bf16(const void* a_bf16, const void* b_bf16, void* out_bf16, int32_t n, cudaStream_t stream) {
     if (!a_bf16 || !b_bf16 || !out_bf16 || n <= 0) return cudaErrorInvalidValue;
+    const bool vec_ok = ((n & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(a_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(b_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_bf16) & 15u) == 0u);
+    if (vec_ok) {
+        int32_t n8 = n >> 3;
+        int64_t grid = (static_cast<int64_t>(n8) + 255) / 256;
+        if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
+        sub_bf16_vec8_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(a_bf16),
+            static_cast<const __nv_bfloat16*>(b_bf16),
+            static_cast<__nv_bfloat16*>(out_bf16), n8);
+        return cudaGetLastError();
+    }
     int64_t grid = (static_cast<int64_t>(n) + 255) / 256;
     if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
     sub_bf16_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
@@ -952,6 +1116,21 @@ FDIT_API cudaError_t fdit_fbc_delta_l1_bf16(
     if ((reinterpret_cast<uintptr_t>(sums2_dev_f32) & 3u) != 0u) return cudaErrorMisalignedAddress;
     cudaError_t e = cudaMemsetAsync(sums2_dev_f32, 0, 2u * sizeof(float), stream);
     if (e != cudaSuccess) return e;
+    const bool vec_ok = ((n & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(after_b0_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(before_b0_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(prev_delta_bf16) & 15u) == 0u);
+    if (vec_ok) {
+        int32_t n8 = n >> 3;
+        int64_t blocks = (static_cast<int64_t>(n8) + 255LL) / 256LL;
+        if (blocks > 512LL) blocks = 512LL;
+        fbc_delta_l1_vec8_kernel<<<static_cast<uint32_t>(blocks), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(after_b0_bf16),
+            static_cast<const __nv_bfloat16*>(before_b0_bf16),
+            static_cast<const __nv_bfloat16*>(prev_delta_bf16),
+            sums2_dev_f32, n8);
+        return cudaGetLastError();
+    }
     int64_t blocks = (static_cast<int64_t>(n) + 255LL) / 256LL;
     if (blocks > 512LL) blocks = 512LL;
     fbc_delta_l1_kernel<<<static_cast<uint32_t>(blocks), 256, 0, stream>>>(

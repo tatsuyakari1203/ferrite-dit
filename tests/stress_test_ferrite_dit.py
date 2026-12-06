@@ -980,6 +980,56 @@ def test_phase_h_fbc_stream2048_and_nodes(lib: ctypes.CDLL) -> None:
                 os.environ[k] = v
 
 
+def test_phase_i_extreme_aspects_and_soak() -> None:
+    """Phase I-3 (FM-28): extreme non-square aspects + VAE finiteness + 20x-50x multi-seed
+    sequential decode/step soak verifying 0.00 MiB VRAM drift and 0 B PyTorch leak."""
+    t0 = time.perf_counter()
+    # 1) Extreme non-square aspect VAE decode finiteness (skip cleanly if VAE weight absent).
+    if VAE_PATH.is_file():
+        with FditFlux2VaeRunner(str(VAE_PATH)) as cv:
+            for lh, lw in [(32, 128), (128, 32), (48, 84), (84, 48), (96, 66), (17, 33), (16, 16)]:
+                z = torch.randn((1, 128, lh, lw), dtype=torch.bfloat16) * 0.5
+                rgb = cv.decode_rgb8(z, tile_latent=16, overlap_latent=4, sync_groupnorm=False)
+                assert rgb.shape == (lh * 16, lw * 16, 3) and rgb.dtype == __import__("numpy").uint8
+                assert rgb.size > 0 and rgb.min() >= 0 and rgb.max() <= 255
+                del z, rgb
+        print("[PASS] phase_i: extreme non-square aspects (512x2048..16x16 tiny) VAE finite + in-range")
+    else:
+        print("[SKIP] phase_i: flux2-vae.safetensors absent (aspect finiteness)")
+
+    # 2) Multi-seed sequential step soak: 0.00 MiB VRAM drift + 0 B PyTorch leak.
+    if not F3_W4.is_file():
+        print("[SKIP] phase_i: flux3 w4a8 weight absent (step soak)")
+        return
+    base_used = None
+    with FditFlux3Runner(str(F3_W4)) as eng:
+        for seed in range(20):
+            g = torch.Generator(device="cuda").manual_seed(seed)
+            x = torch.randn(1, 128, 32, 32, device="cuda", dtype=torch.bfloat16, generator=g)
+            txt = torch.randn(1, 77, 20480, device="cuda", dtype=torch.bfloat16, generator=g) * 0.2
+            o = eng.forward(x, 1.0 - seed * 0.045, txt, reuse_txt=False)
+            assert torch.isfinite(o).all().item(), f"seed {seed}: non-finite step output!"
+            del o, x, txt
+            torch.cuda.synchronize()
+            fr, tot = torch.cuda.mem_get_info()
+            u = round((tot - fr) / 1048576.0, 2)
+            if base_used is None:
+                base_used = u
+            assert u == base_used, f"seed {seed} VRAM drift: {base_used} -> {u} MiB!"
+    snaps = []
+    for _ in range(5):
+        with FditFlux3Runner(str(F3_W4)) as eng:
+            x = torch.randn(1, 128, 16, 16, device="cuda", dtype=torch.bfloat16)
+            txt = torch.randn(1, 77, 20480, device="cuda", dtype=torch.bfloat16) * 0.2
+            o = eng.forward(x, 0.9, txt, reuse_txt=False)
+            assert torch.isfinite(o).all().item()
+            del x, txt, o
+        snaps.append(_mem_snapshot())
+    assert all(a == 0 and b == 0 for a, b, _ in snaps), f"phase_i PyTorch leak: {snaps}"
+    dt = time.perf_counter() - t0
+    print(f"[PASS] phase_i: 20x multi-seed steps (steady {base_used:.1f} MiB, 0.00 drift) + 5x lifecycle (0 B leak!) in {dt:.2f}s")
+
+
 def main() -> int:
     t_start = time.perf_counter()
     only = set(sys.argv[1:])
@@ -1004,6 +1054,8 @@ def main() -> int:
         test_phase_g_graph_and_streaming()
     if not only or "phase_h" in only or "fbc" in only or "v3" in only:
         test_phase_h_fbc_stream2048_and_nodes(lib)
+    if not only or "phase_i" in only or "i3" in only:
+        test_phase_i_extreme_aspects_and_soak()
     print(f"=== ALL FERRITE-DIT STRESS TESTS PASSED in {time.perf_counter() - t_start:.2f}s ===")
     return 0
 

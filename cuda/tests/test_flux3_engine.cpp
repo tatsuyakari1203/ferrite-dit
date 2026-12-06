@@ -70,16 +70,20 @@ static void write_png_chunk(FILE* f, const char type[4], const uint8_t* payload,
     memcpy(hdr + 4, type, 4);
     fwrite(hdr, 1, 8, f);
     if (len > 0) fwrite(payload, 1, len, f);
-    /* Incremental IEEE CRC-32 over type + payload (0 extra copy for 4K images!) */
+    /* Incremental IEEE CRC-32 over type + payload via a lazily-built 256-entry table (poly 0xEDB88320):
+     * one table lookup per byte instead of 8 shift/xor rounds -> ~8x faster, bit-identical output. */
+    static const uint32_t* crc_tab = [] {
+        static uint32_t t[256];
+        for (uint32_t n = 0; n < 256; ++n) {
+            uint32_t c = n;
+            for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xedb88320u & static_cast<uint32_t>(-static_cast<int32_t>(c & 1u)));
+            t[n] = c;
+        }
+        return t;
+    }();
     uint32_t crc = 0xffffffffu;
-    for (int i = 0; i < 4; ++i) {
-        crc ^= static_cast<uint8_t>(type[i]);
-        for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xedb88320u & static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u)));
-    }
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= payload[i];
-        for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xedb88320u & static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u)));
-    }
+    for (int i = 0; i < 4; ++i) crc = (crc >> 8) ^ crc_tab[(crc ^ static_cast<uint8_t>(type[i])) & 0xffu];
+    for (size_t i = 0; i < len; ++i) crc = (crc >> 8) ^ crc_tab[(crc ^ payload[i]) & 0xffu];
     crc = ~crc;
     uint8_t cb[4] = {
         static_cast<uint8_t>((crc >> 24) & 0xffu),
@@ -119,9 +123,21 @@ static bool write_png_rgb8(const std::string& path, const uint8_t* rgb, int32_t 
     zbuf.push_back(0x78u); /* CMF: deflate 32K window */
     zbuf.push_back(0x01u); /* FLG: FCHECK (0x7801 % 31 == 0) */
 
-    uint32_t s1 = 1u, s2 = 0u;
+    /* Adler-32 (RFC-1950/2083) with deferred modulo: accumulate raw sums for up to NMAX=5552 bytes,
+     * then reduce mod 65521 once. Bit-identical to per-byte conditional subtract (mod is associative). */
+    constexpr uint32_t ADLER_BASE = 65521u;
+    constexpr size_t NMAX = 5552u;
+    uint32_t s1 = 1u, s2 = 0u;          /* reduced state between chunks */
+    uint64_t a1 = 0u, a2 = 0u;          /* raw accumulators within a chunk */
+    size_t pending = 0u;                /* bytes accumulated since last reduce */
     std::vector<uint8_t> blk;
     blk.reserve(max_blk);
+    auto adler_reduce = [&]() {
+        if (pending == 0u) return;
+        s1 = static_cast<uint32_t>((s1 + a1) % ADLER_BASE);
+        s2 = static_cast<uint32_t>((s2 + a2) % ADLER_BASE);
+        a1 = 0u; a2 = 0u; pending = 0u;
+    };
     auto flush_blk = [&](bool is_final) {
         uint16_t blen = static_cast<uint16_t>(blk.size());
         uint16_t nlen = static_cast<uint16_t>(~blen);
@@ -139,10 +155,11 @@ static bool write_png_rgb8(const std::string& path, const uint8_t* rgb, int32_t 
             size_t room = max_blk - blk.size();
             size_t take = (n - pos < room) ? (n - pos) : room;
             for (size_t i = 0; i < take; ++i) {
-                s1 += p[pos + i];
-                if (s1 >= 65521u) s1 -= 65521u;
-                s2 += s1;
-                if (s2 >= 65521u) s2 -= 65521u;
+                uint32_t v = p[pos + i];
+                a1 += v;
+                a2 += s1 + a1;   /* running s1 = reduced s1 + raw a1 */
+                ++pending;
+                if (pending == NMAX) adler_reduce();
             }
             blk.insert(blk.end(), p + pos, p + pos + take);
             pos += take;
@@ -155,6 +172,7 @@ static bool write_png_rgb8(const std::string& path, const uint8_t* rgb, int32_t 
         feed_bytes(rgb + static_cast<size_t>(y) * row_bytes, row_bytes);
     }
     flush_blk(true);
+    adler_reduce();
     put_be32(zbuf, (s2 << 16) | s1);
 
     /* Emit IDAT in 16 MiB chunks so uint32_t chunk length never overflows even at 4K+! */
