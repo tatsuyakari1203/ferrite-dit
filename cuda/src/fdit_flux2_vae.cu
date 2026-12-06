@@ -21,9 +21,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <cstdlib>
+#include <deque>
+#include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1654,10 +1662,60 @@ struct FditFlux2Vae {
 
     FditFlux2VaeStats stats{};
 
+    /* K-10a: per-instance compute-capability major (8 = Ampere/A100 sm_80, >=12 = Blackwell sm_120).
+     * Initialized once in fdit_flux2_vae_create via cudaGetDevice + cudaDeviceGetAttribute; per-instance
+     * so multi-GPU is safe. Drives the per-arch auto 128->128 conv routing in run_conv3x3. */
+    int32_t cc_major = 8;
+
+    /* K-10a: lazily-allocated host/stream helpers for overlapped multi-tile pinned D2H + async Hann blend.
+     * Cleanly destroyed in free_scratch() / ~FditFlux2Vae() (0 B GPU/host leak!). */
+    cudaStream_t d2h_stream = nullptr;                  /* cudaStreamNonBlocking */
+    cudaEvent_t ev_tile_ready = nullptr;                /* cudaEventDisableTiming */
+    cudaEvent_t ev_d2h_done[2] = {nullptr, nullptr};    /* cudaEventDisableTiming */
+    float* h_pin_rgb[2] = {nullptr, nullptr};           /* cudaHostAlloc pinned (pageable malloc fallback) */
+    bool h_pin_is_pinned[2] = {false, false};
+    size_t h_pin_cap_floats = 0;                        /* max_tile_pix * 3 per slot */
+
+    void free_host_helpers() {
+        if (d2h_stream) { (void)cudaStreamSynchronize(d2h_stream); cudaStreamDestroy(d2h_stream);   d2h_stream = nullptr; }
+        if (ev_tile_ready){ cudaEventDestroy(ev_tile_ready); ev_tile_ready = nullptr; }
+        for (int i = 0; i < 2; ++i) {
+            if (ev_d2h_done[i]) { cudaEventDestroy(ev_d2h_done[i]); ev_d2h_done[i] = nullptr; }
+            if (h_pin_rgb[i]) {
+                if (h_pin_is_pinned[i]) cudaFreeHost(h_pin_rgb[i]);
+                else std::free(h_pin_rgb[i]);
+                h_pin_rgb[i] = nullptr; h_pin_is_pinned[i] = false;
+            }
+        }
+        h_pin_cap_floats = 0;
+    }
+
+    bool ensure_host_helpers(size_t max_tile_pix) {
+        size_t need = max_tile_pix * 3u;
+        if (d2h_stream != nullptr && need <= h_pin_cap_floats) return true;
+        free_host_helpers();
+        if (cudaStreamCreateWithFlags(&d2h_stream, cudaStreamNonBlocking) != cudaSuccess) { free_host_helpers(); return false; }
+        if (cudaEventCreateWithFlags(&ev_tile_ready, cudaEventDisableTiming) != cudaSuccess) { free_host_helpers(); return false; }
+        for (int i = 0; i < 2; ++i) {
+            if (cudaEventCreateWithFlags(&ev_d2h_done[i], cudaEventDisableTiming) != cudaSuccess) { free_host_helpers(); return false; }
+            void* p = nullptr;
+            if (cudaHostAlloc(&p, need * sizeof(float), cudaHostAllocDefault) == cudaSuccess) {
+                h_pin_rgb[i] = static_cast<float*>(p); h_pin_is_pinned[i] = true;
+            } else {
+                p = std::malloc(need * sizeof(float));
+                if (!p) { free_host_helpers(); return false; }
+                h_pin_rgb[i] = static_cast<float*>(p); h_pin_is_pinned[i] = false;
+            }
+        }
+        h_pin_cap_floats = need;
+        return true;
+    }
+
     void free_scratch() {
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         cf(d_buf_a); cf(d_buf_b); cf(d_im2col); cf(d_z_tile); cf(d_rgb_tile);
         cap_pix = 0; cap_z_elems = 0; im2col_bytes = 0; scratch_bytes = 0;
+        free_host_helpers();   /* K-10a: 0 B GPU/host leak on scratch teardown */
     }
 
     bool ensure_scratch(int32_t max_th, int32_t max_tw) {
@@ -2092,7 +2150,8 @@ struct FditFlux2Vae {
             else if (strcmp(s, "wino") == 0)   cm = kCmWino;
             else if (strcmp(s, "im2col") == 0) cm = kCmIm2col;
         }
-        const bool try_igemm = (cm == kCmIgemm) || (cm == kCmAuto && cv.c_in == 128 && cv.c_out == 128);
+        const bool prefer_igemm_128 = (cc_major < 12);
+        const bool try_igemm = (cm == kCmIgemm) || (cm == kCmAuto && prefer_igemm_128 && cv.c_in == 128 && cv.c_out == 128);
         const bool try_wino  = (cm == kCmWino)  || (cm == kCmAuto && !try_igemm);
         if (opt_gn) {
             e = prepare_gn(x, H, W, *opt_gn, gn_idx, gn_mode, gn_alpha, stream);
@@ -2466,7 +2525,20 @@ struct FditFlux2Vae {
             if (chunk_pix < 1) chunk_pix = 1;
             if (chunk_pix > npix) chunk_pix = npix;
             __nv_bfloat16* stg = reinterpret_cast<__nv_bfloat16*>(d_im2col);
-            for (int32_t p0 = 0; p0 < npix; p0 += chunk_pix) {
+            /* K-10a: when c_in >= 2*c_out and p0 > 0, direct writes to d_buf_a are strictly disjoint
+             * from unread input -> zero-copy (no stg staging, no D2D memcpy). */
+            const bool zero_copy_ok = (rb.shortcut.c_in >= 2 * rb.shortcut.c_out);
+            for (int32_t p0 = 0; p0 < npix; ) {
+                if (zero_copy_ok && p0 > 0) {
+                    int32_t cp = npix - p0;
+                    if (cp > p0) cp = p0;   /* disjointness: (p0+cp)*c_out <= 2*p0*c_out <= p0*c_in */
+                    e = run_conv1x1(d_buf_a + static_cast<int64_t>(p0) * rb.shortcut.c_in,
+                                    d_buf_a + static_cast<int64_t>(p0) * rb.shortcut.c_out,
+                                    cp, rb.shortcut, false, stream);
+                    if (e != cudaSuccess) return e;
+                    p0 += cp;
+                    continue;
+                }
                 int32_t cp = npix - p0;
                 if (cp > chunk_pix) cp = chunk_pix;
                 const __nv_bfloat16* xp = d_buf_a + static_cast<int64_t>(p0) * rb.shortcut.c_in;
@@ -2476,6 +2548,7 @@ struct FditFlux2Vae {
                 e = cudaMemcpyAsync(dp, stg, static_cast<size_t>(cp) * static_cast<size_t>(rb.shortcut.c_out) * 2u,
                                     cudaMemcpyDeviceToDevice, stream);
                 if (e != cudaSuccess) return e;
+                p0 += cp;
             }
         }
 
@@ -2562,7 +2635,7 @@ struct FditFlux2Vae {
 
     /* Decode contiguous device tile d_z_tile [128, th, tw] -> d_rgb_tile [th*16, tw*16, 3] F32 in [0,1].
      * When need_rgb == false (GN record pass), runs through norm_out stats and skips conv_out! */
-    cudaError_t decode_tile(int32_t th, int32_t tw, int32_t gn_mode, float gn_alpha, bool need_rgb, cudaStream_t stream, uint8_t* opt_rgb8_out = nullptr) {
+    cudaError_t decode_tile(int32_t th, int32_t tw, int32_t gn_mode, float gn_alpha, bool need_rgb, cudaStream_t stream, uint8_t* opt_rgb8_out = nullptr, cudaEvent_t wait_rgb_free_ev = nullptr) {
         int32_t H = th * 2;
         int32_t W = tw * 2;
         int64_t zn = static_cast<int64_t>(th) * tw * 128LL;
@@ -2603,6 +2676,11 @@ struct FditFlux2Vae {
         if (!need_rgb) {
             return prepare_gn(d_buf_a, H, W, norm_out, gn_last, gn_mode, gn_alpha, stream);
         }
+        /* K-10a: wait for prior tile's d_rgb_tile D2H to finish before conv_out overwrites it. */
+        if (wait_rgb_free_ev) {
+            e = cudaStreamWaitEvent(stream, wait_rgb_free_ev, 0);
+            if (e != cudaSuccess) return e;
+        }
         return run_conv3x3(d_buf_a, nullptr, H, W, conv_out, &norm_out, gn_last, gn_mode, gn_alpha,
                            nullptr, /*out_rgb_f32=*/true, d_rgb_tile, stream, opt_rgb8_out);
     }
@@ -2640,6 +2718,17 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
         if (!vae) return -4;
         if (cublasLtCreate(&vae->lt) != CUBLAS_STATUS_SUCCESS) { delete vae; return -4; }
         if (cudaMalloc(&vae->lt_ws, vae->lt_ws_bytes) != cudaSuccess) { delete vae; return -5; }
+        /* K-10a: per-instance compute-capability major (safe fallback 8 on any CUDA error). */
+        {
+            int dev = 0, cc = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&cc, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                cc > 0) {
+                vae->cc_major = cc;
+            } else {
+                vae->cc_major = 8;
+            }
+        }
 
         const uint8_t* raw = mf.data + data_base;
         auto upload = [&](const void* src, size_t nb, void** dst) -> bool {
@@ -2922,10 +3011,77 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
             e = cudaStreamSynchronize(stream);
             if (e != cudaSuccess) return -14;
         } else {
+            /* K-10a: overlapped double-buffered pinned D2H + async sequential CPU Hann blend. */
             size_t full_pix = static_cast<size_t>(out_h) * out_w;
-            std::vector<float> acc(full_pix * 3u, 0.0f);
-            std::vector<float> wsum(full_pix, 0.0f);
+            /* calloc-backed RAII acc/wsum (OS demand-zero pages; exact same FP accumulation order). */
+            std::unique_ptr<float, decltype(&std::free)> acc(
+                static_cast<float*>(std::calloc(full_pix * 3u, sizeof(float))), &std::free);
+            std::unique_ptr<float, decltype(&std::free)> wsum(
+                static_cast<float*>(std::calloc(full_pix, sizeof(float))), &std::free);
+            if (!acc || !wsum) return -23;
 
+            /* Max tile pixel count for pinned host buffers. */
+            size_t max_tile_pix = 0;
+            for (size_t yi = 0; yi < ys.size(); ++yi) {
+                int32_t y0 = ys[yi];
+                int32_t y1 = (y0 + tile_latent < lat_h) ? (y0 + tile_latent) : lat_h;
+                for (size_t xi = 0; xi < xs.size(); ++xi) {
+                    int32_t x0 = xs[xi];
+                    int32_t x1 = (x0 + tile_latent < lat_w) ? (x0 + tile_latent) : lat_w;
+                    size_t tp = static_cast<size_t>(y1 - y0) * kScale * static_cast<size_t>(x1 - x0) * kScale;
+                    if (tp > max_tile_pix) max_tile_pix = tp;
+                }
+            }
+            if (!vae->ensure_host_helpers(max_tile_pix)) return -23;
+
+            struct BlendJob { int32_t slot; int32_t py0, px0, pth, ptw;
+                              std::vector<float> wy, wx; cudaEvent_t d2h_ev; };
+            std::deque<BlendJob> jobs;
+            std::mutex mtx; std::condition_variable cv;
+            bool slot_busy[2] = {false, false};
+            bool stop = false; std::atomic<bool> blend_err{false};
+
+            std::thread blender([&]() {
+                for (;;) {
+                    BlendJob j;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv.wait(lk, [&]{ return stop || !jobs.empty(); });
+                        if (stop && jobs.empty()) break;
+                        j = std::move(jobs.front()); jobs.pop_front();
+                    }
+                    cudaError_t se = cudaEventSynchronize(j.d2h_ev);
+                    if (se != cudaSuccess) { blend_err.store(true); }
+                    else {
+                        const float* src = vae->h_pin_rgb[j.slot];
+                        for (int32_t dy = 0; dy < j.pth; ++dy) {
+                            float rwy = j.wy[static_cast<size_t>(dy)];
+                            const float* sr = src + static_cast<size_t>(dy) * j.ptw * 3u;
+                            size_t dst_row = static_cast<size_t>(j.py0 + dy) * out_w + j.px0;
+                            float* ar = acc.get() + dst_row * 3u;
+                            float* wr = wsum.get() + dst_row;
+                            for (int32_t dx = 0; dx < j.ptw; ++dx) {
+                                float w = rwy * j.wx[static_cast<size_t>(dx)];
+                                ar[dx*3+0] += sr[dx*3+0] * w;
+                                ar[dx*3+1] += sr[dx*3+1] * w;
+                                ar[dx*3+2] += sr[dx*3+2] * w;
+                                wr[dx] += w;
+                            }
+                        }
+                    }
+                    { std::lock_guard<std::mutex> lk(mtx); slot_busy[j.slot] = false; }
+                    cv.notify_all();
+                }
+            });
+
+            /* RAII teardown: always join blender + drain d2h_stream. */
+            struct Guard { bool* s; std::condition_variable* c; std::thread* t; cudaStream_t* ds; std::mutex* m;
+                           void finish() { if (t && t->joinable()) { { std::lock_guard<std::mutex> lk(*m); *s = true; } c->notify_all(); t->join(); } if (ds && *ds) (void)cudaStreamSynchronize(*ds); }
+                           ~Guard() { finish(); } }
+                guard{&stop, &cv, &blender, &vae->d2h_stream, &mtx};
+
+            cudaEvent_t prev_d2h_ev = nullptr; bool has_prev_d2h = false;
+            size_t tile_idx = 0;
             for (size_t yi = 0; yi < ys.size(); ++yi) {
                 int32_t y0 = ys[yi];
                 int32_t y1 = (y0 + tile_latent < lat_h) ? (y0 + tile_latent) : lat_h;
@@ -2944,40 +3100,68 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
                     int32_t fade_r = (xi + 1u < xs.size()) ? (overlap_latent * kScale) : 0;
                     std::vector<float> wx = make_1d_hann_ramp(ptw, fade_l, fade_r);
 
+                    int32_t slot = static_cast<int32_t>(tile_idx & 1u);
+                    /* Wait for blender to finish previous use of this slot. */
+                    { std::unique_lock<std::mutex> lk(mtx);
+                      cv.wait(lk, [&]{ return !slot_busy[slot] || stop || blend_err.load(); }); }
+                    if (blend_err.load()) return -22;
+
                     cudaError_t e = upload_sub(y0, x0, 1, 1, th, tw);
                     if (e != cudaSuccess) return -20;
-                    e = vae->decode_tile(th, tw, gn_mode, gn_blend_alpha, true, stream);
+                    e = vae->decode_tile(th, tw, gn_mode, gn_blend_alpha, true, stream, nullptr,
+                                         has_prev_d2h ? prev_d2h_ev : nullptr);
                     if (e != cudaSuccess) return -21;
 
                     size_t tnp = static_cast<size_t>(pth) * ptw;
-                    h_rgb_tile.resize(tnp * 3u);
-                    e = cudaMemcpyAsync(h_rgb_tile.data(), vae->d_rgb_tile, tnp * 3u * sizeof(float),
-                                        cudaMemcpyDeviceToHost, stream);
+                    e = cudaEventRecord(vae->ev_tile_ready, stream);
                     if (e != cudaSuccess) return -22;
-                    e = cudaStreamSynchronize(stream);
+                    e = cudaStreamWaitEvent(vae->d2h_stream, vae->ev_tile_ready, 0);
+                    if (e != cudaSuccess) return -22;
+                    e = cudaMemcpyAsync(vae->h_pin_rgb[slot], vae->d_rgb_tile, tnp * 3u * sizeof(float),
+                                        cudaMemcpyDeviceToHost, vae->d2h_stream);
+                    if (e != cudaSuccess) return -22;
+                    e = cudaEventRecord(vae->ev_d2h_done[slot], vae->d2h_stream);
                     if (e != cudaSuccess) return -22;
 
-                    for (int32_t dy = 0; dy < pth; ++dy) {
-                        float rwy = wy[static_cast<size_t>(dy)];
-                        const float* sr = h_rgb_tile.data() + static_cast<size_t>(dy) * ptw * 3u;
-                        size_t dst_row = static_cast<size_t>(py0 + dy) * out_w + px0;
-                        float* ar = acc.data() + dst_row * 3u;
-                        float* wr = wsum.data() + dst_row;
-                        for (int32_t dx = 0; dx < ptw; ++dx) {
-                            float w = rwy * wx[static_cast<size_t>(dx)];
-                            ar[dx * 3 + 0] += sr[dx * 3 + 0] * w;
-                            ar[dx * 3 + 1] += sr[dx * 3 + 1] * w;
-                            ar[dx * 3 + 2] += sr[dx * 3 + 2] * w;
-                            wr[dx] += w;
-                        }
-                    }
+                    { std::lock_guard<std::mutex> lk(mtx);
+                      slot_busy[slot] = true;
+                      jobs.push_back({slot, py0, px0, pth, ptw, wy, wx, vae->ev_d2h_done[slot]}); }
+                    cv.notify_all();
+
+                    prev_d2h_ev = vae->ev_d2h_done[slot]; has_prev_d2h = true;
+                    ++tile_idx;
                 }
             }
-            for (size_t p = 0; p < full_pix; ++p) {
-                float iw = 1.0f / ((wsum[p] > 1e-6f) ? wsum[p] : 1e-6f);
-                out_rgb8_host[p * 3 + 0] = f_to_u8(acc[p * 3 + 0] * iw);
-                out_rgb8_host[p * 3 + 1] = f_to_u8(acc[p * 3 + 1] * iw);
-                out_rgb8_host[p * 3 + 2] = f_to_u8(acc[p * 3 + 2] * iw);
+            /* Explicit join before f_to_u8 reads acc/wsum; idempotent (dtor re-runs finish()). */
+            guard.finish();
+            if (blend_err.load()) return -22;
+
+            /* Parallel f_to_u8 for large images. */
+            if (full_pix >= (1u << 20)) {
+                unsigned n_threads = std::min(4u, std::max(1u, std::thread::hardware_concurrency()));
+                std::vector<std::thread> ths;
+                size_t chunk = (full_pix + n_threads - 1) / n_threads;
+                for (unsigned t = 0; t < n_threads; ++t) {
+                    size_t ps = static_cast<size_t>(t) * chunk;
+                    if (ps >= full_pix) break;
+                    size_t pe = ps + chunk; if (pe > full_pix) pe = full_pix;
+                    ths.emplace_back([&, ps, pe]() {
+                        for (size_t p = ps; p < pe; ++p) {
+                            float iw = 1.0f / ((wsum.get()[p] > 1e-6f) ? wsum.get()[p] : 1e-6f);
+                            out_rgb8_host[p*3+0] = f_to_u8(acc.get()[p*3+0] * iw);
+                            out_rgb8_host[p*3+1] = f_to_u8(acc.get()[p*3+1] * iw);
+                            out_rgb8_host[p*3+2] = f_to_u8(acc.get()[p*3+2] * iw);
+                        }
+                    });
+                }
+                for (auto& th : ths) th.join();
+            } else {
+                for (size_t p = 0; p < full_pix; ++p) {
+                    float iw = 1.0f / ((wsum.get()[p] > 1e-6f) ? wsum.get()[p] : 1e-6f);
+                    out_rgb8_host[p*3+0] = f_to_u8(acc.get()[p*3+0] * iw);
+                    out_rgb8_host[p*3+1] = f_to_u8(acc.get()[p*3+1] * iw);
+                    out_rgb8_host[p*3+2] = f_to_u8(acc.get()[p*3+2] * iw);
+                }
             }
         }
 
