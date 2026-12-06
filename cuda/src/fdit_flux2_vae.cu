@@ -122,11 +122,81 @@ __global__ void vae_extract_latent_kernel(
     dst[idx] = src[(static_cast<int64_t>(ch) * lh + py) * lw + px];
 }
 
-/* Single-pass deterministic GroupNorm-32 stats: accumulate sum & sumsq in DOUBLE.
- * Grid = (nslices, 32 groups). Each block reduces one (group, slice) over its pixels with a
- * FIXED-ORDER warp+shared tree reduction (ZERO atomicAdd -> bit-exact across runs). Vectorized
- * uint4 (8xBF16) loads when cpg is a multiple of 8; scalar fallback for cpg==4 (C==128).
- * Writes per-(slice,group) partials to psum/psq [nslices][32]. */
+/* Coalesced NHWC GroupNorm-32 stats: grid=(nslices,1), 256 threads read contiguous uint4 across rows.
+ * Covers C in {128,256} only (C%8==0, base ptr 16B aligned): TPR=C/8 <= 32 threads per pixel, each
+ * thread loads one uint4 (8xBF16). C=128: g0=2*lane (two adjacent groups); C=256: g0=lane.
+ * Float accumulators flush to double every 32 px.
+ * Fixed-order shared-memory reduction -> psum/psq [nslices][32]. ZERO atomicAdd. */
+__global__ void vae_gn32_stats_coalesced_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    double* __restrict__ psum, double* __restrict__ psq,
+    int32_t npix, int32_t C)
+{
+    const int32_t slice = blockIdx.x, nslices = gridDim.x;
+    const int32_t tpr = C >> 3;                 /* threads per pixel: 16 (C=128) or 32 (C=256) */
+    const int32_t ppb = blockDim.x / tpr;       /* pixels per block iteration */
+    const int32_t lane = threadIdx.x & (tpr - 1);
+    const int32_t pidx = threadIdx.x / tpr;
+    /* group(s) owned by this thread's uint4 (unique owner: tpr <= 32) */
+    const int32_t g0 = (C == 128) ? (lane << 1) : lane;
+
+    float ps[2] = {0.f, 0.f}, pq[2] = {0.f, 0.f};
+    double ds[2] = {0.0, 0.0}, dq[2] = {0.0, 0.0};
+    int32_t fcnt = 0;
+    for (int64_t p = static_cast<int64_t>(slice) * ppb + pidx; p < npix; p += static_cast<int64_t>(nslices) * ppb) {
+        const uint4 u = reinterpret_cast<const uint4*>(x + p * C)[lane];
+        const __nv_bfloat16* b = reinterpret_cast<const __nv_bfloat16*>(&u);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) { float vd = __bfloat162float(b[j]); if (j < 4) { ps[0] += vd; pq[0] += vd * vd; } else { ps[1] += vd; pq[1] += vd * vd; } }
+        if (C != 128) { /* single-group cases: fold half-1 into half-0 */
+            ps[0] += ps[1]; pq[0] += pq[1]; ps[1] = pq[1] = 0.f;
+        }
+        if (++fcnt == 32) {
+            ds[0] += (double)ps[0]; dq[0] += (double)pq[0];
+            if (C == 128) { ds[1] += (double)ps[1]; dq[1] += (double)pq[1]; }
+            ps[0] = ps[1] = pq[0] = pq[1] = 0.f; fcnt = 0;
+        }
+    }
+    ds[0] += (double)ps[0]; dq[0] += (double)pq[0];
+    if (C == 128) { ds[1] += (double)ps[1]; dq[1] += (double)pq[1]; }
+
+    /* Deterministic block reduction per owned group: warp tree -> shared[warp] -> warp0 tree. */
+    __shared__ double sh_s[8][32], sh_q[8][32];   /* per-group SMEM, blockDim.x == 256 -> nwarp == 8 */
+    const int32_t wl   = threadIdx.x & 31;
+    const int32_t warp = threadIdx.x >> 5;
+    if (C == 128) {
+        /* Lanes 0..15 and 16..31 hold matching groups for two distinct pixels in this warp. */
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            ds[k] += __shfl_down_sync(0xffffffffu, ds[k], 16);
+            dq[k] += __shfl_down_sync(0xffffffffu, dq[k], 16);
+        }
+        if (wl < 16) {
+            sh_s[warp][g0]     = ds[0];
+            sh_q[warp][g0]     = dq[0];
+            sh_s[warp][g0 + 1] = ds[1];
+            sh_q[warp][g0 + 1] = dq[1];
+        }
+    } else {
+        /* C == 256: tpr == 32, wl == lane == g0 (0..31), 1 pixel per warp -> no intra-warp shuffle! */
+        sh_s[warp][g0] = ds[0];
+        sh_q[warp][g0] = dq[0];
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        const int32_t g = threadIdx.x;
+        double ts = 0.0, tq = 0.0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            ts += sh_s[w][g];
+            tq += sh_q[w][g];
+        }
+        psum[static_cast<int64_t>(slice) * kNumGroups + g] = ts;
+        psq[static_cast<int64_t>(slice) * kNumGroups + g]  = tq;
+    }
+}
+
+/* Fallback: strided per-(group,slice) kernel for any C / unaligned pointers. */
 __global__ void vae_gn32_stats_kernel(
     const __nv_bfloat16* __restrict__ x,
     double* __restrict__ psum, /* [nslices][32] */
@@ -722,7 +792,7 @@ struct FditFlux2Vae {
         size_t w_full = static_cast<size_t>(max_tw) * 16u;
         size_t min_col_up0 = align_up(3u * w_full * 256u * 2u) + align_up(w_full * 9u * 256u * 2u);
         size_t min_col_up1 = align_up(3u * (w_full / 2u) * 512u * 2u) + align_up((w_full / 2u) * 9u * 512u * 2u);
-        size_t need_im2col = 48ULL << 20;
+        size_t need_im2col = 24ULL << 20;
         if (min_col_up0 > need_im2col) need_im2col = align_up(min_col_up0, 1ULL << 20);
         if (min_col_up1 > need_im2col) need_im2col = align_up(min_col_up1, 1ULL << 20);
 
@@ -894,8 +964,15 @@ struct FditFlux2Vae {
         int64_t per_grp = static_cast<int64_t>(npix) * (gn.C >> 5);
         int64_t gx = (per_grp + 255LL) / 256LL;
         if (gx > 128LL) gx = 128LL;
-        dim3 grid(static_cast<uint32_t>(gx), static_cast<uint32_t>(kNumGroups));
-        vae_gn32_stats_kernel<<<grid, 256, 0, stream>>>(x, d_gn_psum, d_gn_psq, npix, gn.C);
+        /* Coalesced path covers C in {128,256} only: tpr<=32 so one uint4 == one (or two adjacent)
+         * group(s) with a unique owner thread in the final warp0 store. C==512 (tpr=64) would make
+         * two threads share g0=lane>>1 and half the groups go unwritten -> fall back to strided kernel. */
+        if ((gn.C == 128 || gn.C == 256) && (gn.C % 8 == 0) && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
+            vae_gn32_stats_coalesced_kernel<<<dim3(static_cast<uint32_t>(gx), 1u), 256, 0, stream>>>(x, d_gn_psum, d_gn_psq, npix, gn.C);
+        } else {
+            dim3 grid(static_cast<uint32_t>(gx), static_cast<uint32_t>(kNumGroups));
+            vae_gn32_stats_kernel<<<grid, 256, 0, stream>>>(x, d_gn_psum, d_gn_psq, npix, gn.C);
+        }
         /* Stage-2: fixed-order reduce over slices -> sum & SSD (zero atomicAdd). */
         vae_gn32_reduce_kernel<<<static_cast<uint32_t>(kNumGroups), 32, 0, stream>>>(d_gn_psum, d_gn_psq, d_gn_sum, d_gn_var,
                                                               static_cast<int32_t>(gx), npix, gn.C);
