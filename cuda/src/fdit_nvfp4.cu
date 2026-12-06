@@ -226,8 +226,9 @@ __global__ void nvfp4_quant_bf16_kernel(
 {
     int32_t ng = K >> 4;
     int32_t n_col_blocks = (ng + 3) >> 2;
-    int32_t g = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int32_t r = static_cast<int32_t>(blockIdx.y);
+    /* #395 P1: map row to blockIdx.x (max 2^31-1) so 4096x4096 (M_pad128=65664 > 65535) never fails! */
+    int32_t r = static_cast<int32_t>(blockIdx.x);
+    int32_t g = static_cast<int32_t>(blockIdx.y) * blockDim.x + threadIdx.x;
     if (g >= ng || r >= M_pad128) return;
 
     size_t bs_idx = swizzle_bscale_idx(r, g, n_col_blocks);
@@ -309,8 +310,9 @@ __global__ void nvfp4_swiglu_quant_kernel(
 {
     int32_t ng = K >> 4;
     int32_t n_col_blocks = (ng + 3) >> 2;
-    int32_t g = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int32_t r = static_cast<int32_t>(blockIdx.y);
+    /* #395 P1: map row to blockIdx.x (max 2^31-1) so 4096x4096 (M_pad128=65664 > 65535) never fails! */
+    int32_t r = static_cast<int32_t>(blockIdx.x);
+    int32_t g = static_cast<int32_t>(blockIdx.y) * blockDim.x + threadIdx.x;
     if (g >= ng || r >= M_pad128) return;
 
     size_t bs_idx = swizzle_bscale_idx(r, g, n_col_blocks);
@@ -405,8 +407,9 @@ __global__ void nvfp4_concat_swiglu_quant_kernel(
     int32_t K = H + mlp_h;
     int32_t ng = K >> 4;
     int32_t n_col_blocks = (ng + 3) >> 2;
-    int32_t g = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int32_t r = static_cast<int32_t>(blockIdx.y);
+    /* #395 P1: map row to blockIdx.x (max 2^31-1) so 4096x4096 (M_pad128=65664 > 65535) never fails! */
+    int32_t r = static_cast<int32_t>(blockIdx.x);
+    int32_t g = static_cast<int32_t>(blockIdx.y) * blockDim.x + threadIdx.x;
     if (g >= ng || r >= M_pad128) return;
 
     size_t bs_idx = swizzle_bscale_idx(r, g, n_col_blocks);
@@ -454,6 +457,13 @@ __global__ void nvfp4_prep_alpha_beta_kernel(
     ab_out[1] = beta_val;
 }
 
+__global__ void nvfp4_scale_copy_kernel(
+    const float* __restrict__ src, float* __restrict__ dst, float mult)
+{
+    float v = (*src) * mult;
+    *dst = (isfinite(v) && v > 0.0f) ? v : 1.0f;
+}
+
 /* Cached per-device compute capability (major*10 + minor). */
 static std::atomic<int> g_dev_cc[16];
 
@@ -478,6 +488,10 @@ struct Nvfp4AlgoKey {
         return dev == o.dev && M == o.M && N == o.N && K == o.K && has_res == o.has_res;
     }
 };
+struct Nvfp4CachedAlgo {
+    cublasLtMatmulAlgo_t algo{};
+    size_t ws_size = 0; /* #395 P2-1: record required workspace so smaller-ws callers re-query safely */
+};
 struct Nvfp4AlgoKeyHash {
     size_t operator()(const Nvfp4AlgoKey& k) const {
         uint64_t h = static_cast<uint64_t>(k.dev) * 0x9e3779b97f4a7c15ULL;
@@ -488,11 +502,15 @@ struct Nvfp4AlgoKeyHash {
     }
 };
 static std::mutex g_algo_mu;
-static std::unordered_map<Nvfp4AlgoKey, cublasLtMatmulAlgo_t, Nvfp4AlgoKeyHash> g_algo_cache;
+static std::unordered_map<Nvfp4AlgoKey, Nvfp4CachedAlgo, Nvfp4AlgoKeyHash> g_algo_cache;
 #endif
 
+static constexpr int32_t kNvfp4MaxM = 16777216;
+static constexpr int32_t kNvfp4MaxK = 1048576;
+
 static int32_t round_up_i32(int32_t x, int32_t a) {
-    return ((x + a - 1) / a) * a;
+    int64_t r = ((static_cast<int64_t>(x) + static_cast<int64_t>(a) - 1LL) / static_cast<int64_t>(a)) * static_cast<int64_t>(a);
+    return static_cast<int32_t>(r);
 }
 
 } /* namespace */
@@ -527,8 +545,10 @@ FDIT_API cudaError_t fdit_nvfp4_quant_bf16(
     cudaStream_t stream)
 {
     if (!x_bf16 || !q_out_u8 || !bscale_out_u8 || !tscale_dev_f32) return cudaErrorInvalidValue;
-    if (x_bf16 == q_out_u8 || x_bf16 == bscale_out_u8 || q_out_u8 == bscale_out_u8) return cudaErrorInvalidValue;
-    if (M <= 0 || K <= 0 || (K & 63) != 0) return cudaErrorInvalidValue;
+    if (x_bf16 == q_out_u8 || x_bf16 == bscale_out_u8 || q_out_u8 == bscale_out_u8 ||
+        (inv_smooth_bf16 != nullptr && (inv_smooth_bf16 == q_out_u8 || inv_smooth_bf16 == bscale_out_u8)))
+        return cudaErrorInvalidValue;
+    if (M <= 0 || K <= 0 || (K & 63) != 0 || M > kNvfp4MaxM || K > kNvfp4MaxK) return cudaErrorInvalidValue;
     if (((reinterpret_cast<uintptr_t>(x_bf16) & 15u) != 0u) ||
         (inv_smooth_bf16 != nullptr && (reinterpret_cast<uintptr_t>(inv_smooth_bf16) & 15u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(q_out_u8) & 15u) != 0u) ||
@@ -551,7 +571,7 @@ FDIT_API cudaError_t fdit_nvfp4_quant_bf16(
     int32_t m_pad128 = round_up_i32(M, 128);
     int32_t ng = K >> 4;
     int32_t gx = (ng + 255) / 256;
-    dim3 grid(static_cast<uint32_t>(gx), static_cast<uint32_t>(m_pad128));
+    dim3 grid(static_cast<uint32_t>(m_pad128), static_cast<uint32_t>(gx));
     nvfp4_quant_bf16_kernel<<<grid, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x_bf16),
         static_cast<const __nv_bfloat16*>(inv_smooth_bf16),
@@ -573,8 +593,10 @@ FDIT_API cudaError_t fdit_swiglu_nvfp4_quant_bf16(
     cudaStream_t stream)
 {
     if (!x_gate_up_bf16 || !q_out_u8 || !bscale_out_u8 || !tscale_dev_f32) return cudaErrorInvalidValue;
-    if (x_gate_up_bf16 == q_out_u8 || x_gate_up_bf16 == bscale_out_u8 || q_out_u8 == bscale_out_u8) return cudaErrorInvalidValue;
-    if (M <= 0 || K <= 0 || (K & 63) != 0) return cudaErrorInvalidValue;
+    if (x_gate_up_bf16 == q_out_u8 || x_gate_up_bf16 == bscale_out_u8 || q_out_u8 == bscale_out_u8 ||
+        (inv_smooth_bf16 != nullptr && (inv_smooth_bf16 == q_out_u8 || inv_smooth_bf16 == bscale_out_u8)))
+        return cudaErrorInvalidValue;
+    if (M <= 0 || K <= 0 || (K & 63) != 0 || M > kNvfp4MaxM || K > kNvfp4MaxK) return cudaErrorInvalidValue;
     if (((reinterpret_cast<uintptr_t>(x_gate_up_bf16) & 15u) != 0u) ||
         (inv_smooth_bf16 != nullptr && (reinterpret_cast<uintptr_t>(inv_smooth_bf16) & 15u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(q_out_u8) & 15u) != 0u) ||
@@ -596,7 +618,7 @@ FDIT_API cudaError_t fdit_swiglu_nvfp4_quant_bf16(
     int32_t m_pad16  = round_up_i32(M, 16);
     int32_t m_pad128 = round_up_i32(M, 128);
     int32_t ng = K >> 4;
-    dim3 grid(static_cast<uint32_t>((ng + 255) / 256), static_cast<uint32_t>(m_pad128));
+    dim3 grid(static_cast<uint32_t>(m_pad128), static_cast<uint32_t>((ng + 255) / 256));
     nvfp4_swiglu_quant_kernel<<<grid, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x_gate_up_bf16),
         static_cast<const __nv_bfloat16*>(inv_smooth_bf16),
@@ -620,8 +642,15 @@ FDIT_API cudaError_t fdit_concat_swiglu_nvfp4_quant_bf16(
     cudaStream_t stream)
 {
     if (!attn_bf16 || !mlp_gu_bf16 || !q_out_u8 || !bscale_out_u8 || !tscale_dev_f32) return cudaErrorInvalidValue;
-    if (attn_bf16 == q_out_u8 || mlp_gu_bf16 == q_out_u8 || q_out_u8 == bscale_out_u8) return cudaErrorInvalidValue;
-    if (M <= 0 || H <= 0 || mlp_h <= 0 || (H & 63) != 0 || (mlp_h & 63) != 0) return cudaErrorInvalidValue;
+    if (attn_bf16 == q_out_u8 || attn_bf16 == bscale_out_u8 ||
+        mlp_gu_bf16 == q_out_u8 || mlp_gu_bf16 == bscale_out_u8 ||
+        q_out_u8 == bscale_out_u8 ||
+        (inv_smooth_bf16 != nullptr && (inv_smooth_bf16 == q_out_u8 || inv_smooth_bf16 == bscale_out_u8)))
+        return cudaErrorInvalidValue;
+    if (M <= 0 || H <= 0 || mlp_h <= 0 || (H & 63) != 0 || (mlp_h & 63) != 0 || M > kNvfp4MaxM)
+        return cudaErrorInvalidValue;
+    int64_t K64 = static_cast<int64_t>(H) + static_cast<int64_t>(mlp_h);
+    if (K64 > kNvfp4MaxK) return cudaErrorInvalidValue;
     if (((reinterpret_cast<uintptr_t>(attn_bf16) & 15u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(mlp_gu_bf16) & 15u) != 0u) ||
         (inv_smooth_bf16 != nullptr && (reinterpret_cast<uintptr_t>(inv_smooth_bf16) & 15u) != 0u) ||
@@ -630,7 +659,7 @@ FDIT_API cudaError_t fdit_concat_swiglu_nvfp4_quant_bf16(
         ((reinterpret_cast<uintptr_t>(tscale_dev_f32) & 3u) != 0u))
         return cudaErrorMisalignedAddress;
 
-    int32_t K = H + mlp_h;
+    int32_t K = static_cast<int32_t>(K64);
     cudaError_t e = cudaMemsetAsync(tscale_dev_f32, 0, sizeof(float), stream);
     if (e != cudaSuccess) return e;
     int64_t total_vec = static_cast<int64_t>(M) * (K >> 3);
@@ -646,7 +675,7 @@ FDIT_API cudaError_t fdit_concat_swiglu_nvfp4_quant_bf16(
     int32_t m_pad16  = round_up_i32(M, 16);
     int32_t m_pad128 = round_up_i32(M, 128);
     int32_t ng = K >> 4;
-    dim3 grid(static_cast<uint32_t>((ng + 255) / 256), static_cast<uint32_t>(m_pad128));
+    dim3 grid(static_cast<uint32_t>(m_pad128), static_cast<uint32_t>((ng + 255) / 256));
     nvfp4_concat_swiglu_quant_kernel<<<grid, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(attn_bf16),
         static_cast<const __nv_bfloat16*>(mlp_gu_bf16),
@@ -655,6 +684,133 @@ FDIT_API cudaError_t fdit_concat_swiglu_nvfp4_quant_bf16(
         static_cast<uint8_t*>(q_out_u8),
         static_cast<uint8_t*>(bscale_out_u8),
         M, m_pad16, m_pad128, H, mlp_h);
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_nvfp4_quant_1pass_bf16(
+    const void* x_bf16,
+    const void* inv_smooth_bf16,
+    void* q_out_u8,
+    void* bscale_out_u8,
+    const float* cached_tscale_dev_f32,
+    int32_t M,
+    int32_t K,
+    cudaStream_t stream)
+{
+    if (!x_bf16 || !q_out_u8 || !bscale_out_u8 || !cached_tscale_dev_f32) return cudaErrorInvalidValue;
+    if (x_bf16 == q_out_u8 || x_bf16 == bscale_out_u8 || q_out_u8 == bscale_out_u8 ||
+        (inv_smooth_bf16 != nullptr && (inv_smooth_bf16 == q_out_u8 || inv_smooth_bf16 == bscale_out_u8)))
+        return cudaErrorInvalidValue;
+    if (M <= 0 || K <= 0 || (K & 63) != 0 || M > kNvfp4MaxM || K > kNvfp4MaxK) return cudaErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(x_bf16) & 15u) != 0u) ||
+        (inv_smooth_bf16 != nullptr && (reinterpret_cast<uintptr_t>(inv_smooth_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(q_out_u8) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(bscale_out_u8) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(cached_tscale_dev_f32) & 3u) != 0u))
+        return cudaErrorMisalignedAddress;
+    int32_t m_pad16  = round_up_i32(M, 16);
+    int32_t m_pad128 = round_up_i32(M, 128);
+    int32_t ng = K >> 4;
+    dim3 grid(static_cast<uint32_t>(m_pad128), static_cast<uint32_t>((ng + 255) / 256));
+    nvfp4_quant_bf16_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x_bf16),
+        static_cast<const __nv_bfloat16*>(inv_smooth_bf16),
+        cached_tscale_dev_f32,
+        static_cast<uint8_t*>(q_out_u8),
+        static_cast<uint8_t*>(bscale_out_u8),
+        M, m_pad16, m_pad128, K);
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_swiglu_nvfp4_quant_1pass_bf16(
+    const void* x_gate_up_bf16,
+    const void* inv_smooth_bf16,
+    void* q_out_u8,
+    void* bscale_out_u8,
+    const float* cached_tscale_dev_f32,
+    int32_t M,
+    int32_t K,
+    cudaStream_t stream)
+{
+    if (!x_gate_up_bf16 || !q_out_u8 || !bscale_out_u8 || !cached_tscale_dev_f32) return cudaErrorInvalidValue;
+    if (x_gate_up_bf16 == q_out_u8 || x_gate_up_bf16 == bscale_out_u8 || q_out_u8 == bscale_out_u8 ||
+        (inv_smooth_bf16 != nullptr && (inv_smooth_bf16 == q_out_u8 || inv_smooth_bf16 == bscale_out_u8)))
+        return cudaErrorInvalidValue;
+    if (M <= 0 || K <= 0 || (K & 63) != 0 || M > kNvfp4MaxM || K > kNvfp4MaxK) return cudaErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(x_gate_up_bf16) & 15u) != 0u) ||
+        (inv_smooth_bf16 != nullptr && (reinterpret_cast<uintptr_t>(inv_smooth_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(q_out_u8) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(bscale_out_u8) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(cached_tscale_dev_f32) & 3u) != 0u))
+        return cudaErrorMisalignedAddress;
+    int32_t m_pad16  = round_up_i32(M, 16);
+    int32_t m_pad128 = round_up_i32(M, 128);
+    int32_t ng = K >> 4;
+    dim3 grid(static_cast<uint32_t>(m_pad128), static_cast<uint32_t>((ng + 255) / 256));
+    nvfp4_swiglu_quant_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x_gate_up_bf16),
+        static_cast<const __nv_bfloat16*>(inv_smooth_bf16),
+        cached_tscale_dev_f32,
+        static_cast<uint8_t*>(q_out_u8),
+        static_cast<uint8_t*>(bscale_out_u8),
+        M, m_pad16, m_pad128, K);
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_concat_swiglu_nvfp4_quant_1pass_bf16(
+    const void* attn_bf16,
+    const void* mlp_gu_bf16,
+    const void* inv_smooth_bf16,
+    void* q_out_u8,
+    void* bscale_out_u8,
+    const float* cached_tscale_dev_f32,
+    int32_t M,
+    int32_t H,
+    int32_t mlp_h,
+    cudaStream_t stream)
+{
+    if (!attn_bf16 || !mlp_gu_bf16 || !q_out_u8 || !bscale_out_u8 || !cached_tscale_dev_f32) return cudaErrorInvalidValue;
+    if (attn_bf16 == q_out_u8 || attn_bf16 == bscale_out_u8 ||
+        mlp_gu_bf16 == q_out_u8 || mlp_gu_bf16 == bscale_out_u8 ||
+        q_out_u8 == bscale_out_u8 ||
+        (inv_smooth_bf16 != nullptr && (inv_smooth_bf16 == q_out_u8 || inv_smooth_bf16 == bscale_out_u8)))
+        return cudaErrorInvalidValue;
+    if (M <= 0 || H <= 0 || mlp_h <= 0 || (H & 63) != 0 || (mlp_h & 63) != 0 || M > kNvfp4MaxM)
+        return cudaErrorInvalidValue;
+    int64_t K64 = static_cast<int64_t>(H) + static_cast<int64_t>(mlp_h);
+    if (K64 > kNvfp4MaxK) return cudaErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(attn_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(mlp_gu_bf16) & 15u) != 0u) ||
+        (inv_smooth_bf16 != nullptr && (reinterpret_cast<uintptr_t>(inv_smooth_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(q_out_u8) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(bscale_out_u8) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(cached_tscale_dev_f32) & 3u) != 0u))
+        return cudaErrorMisalignedAddress;
+    int32_t K = static_cast<int32_t>(K64);
+    int32_t m_pad16  = round_up_i32(M, 16);
+    int32_t m_pad128 = round_up_i32(M, 128);
+    int32_t ng = K >> 4;
+    dim3 grid(static_cast<uint32_t>(m_pad128), static_cast<uint32_t>((ng + 255) / 256));
+    nvfp4_concat_swiglu_quant_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(attn_bf16),
+        static_cast<const __nv_bfloat16*>(mlp_gu_bf16),
+        static_cast<const __nv_bfloat16*>(inv_smooth_bf16),
+        cached_tscale_dev_f32,
+        static_cast<uint8_t*>(q_out_u8),
+        static_cast<uint8_t*>(bscale_out_u8),
+        M, m_pad16, m_pad128, H, mlp_h);
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_nvfp4_scale_copy_dev(
+    const float* src_tscale_dev_f32, float* dst_tscale_dev_f32, float mult, cudaStream_t stream)
+{
+    if (!src_tscale_dev_f32 || !dst_tscale_dev_f32 || !isfinite(mult) || !(mult > 0.0f))
+        return cudaErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(src_tscale_dev_f32) & 3u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(dst_tscale_dev_f32) & 3u) != 0u))
+        return cudaErrorMisalignedAddress;
+    nvfp4_scale_copy_kernel<<<1, 1, 0, stream>>>(src_tscale_dev_f32, dst_tscale_dev_f32, mult);
     return cudaGetLastError();
 }
 
@@ -686,7 +842,8 @@ FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
     if (!cublaslt_handle || !q_x_u8 || !q_w_u8 || !bs_x_u8 || !bs_w_u8 ||
         !tscale_x_dev_f32 || !alpha_beta_dev_2f32 || !out_bf16)
         return cudaErrorInvalidValue;
-    if (M <= 0 || N <= 0 || K <= 0 || (N & 15) != 0 || (K & 63) != 0)
+    if (M <= 0 || N <= 0 || K <= 0 || (N & 15) != 0 || (K & 63) != 0 ||
+        M > kNvfp4MaxM || N > kNvfp4MaxM || K > kNvfp4MaxK)
         return cudaErrorInvalidValue;
     if (!isfinite(tscale_w_host_f32) || tscale_w_host_f32 < 0.0f)
         return cudaErrorInvalidValue;
@@ -751,14 +908,17 @@ FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
         return cudaErrorInvalidValue;
     }
 
+    const size_t ws_cap = lt_ws ? lt_ws_bytes : 0u;
     Nvfp4AlgoKey key{dev, M, N, K, residual_bf16 ? 1 : 0};
     cublasLtMatmulAlgo_t algo{};
+    size_t algo_ws = 0u;
     bool found = false;
     {
         std::lock_guard<std::mutex> lk(g_algo_mu);
         auto it = g_algo_cache.find(key);
-        if (it != g_algo_cache.end()) {
-            algo = it->second;
+        if (it != g_algo_cache.end() && it->second.ws_size <= ws_cap) {
+            algo = it->second.algo;
+            algo_ws = it->second.ws_size;
             found = true;
         }
     }
@@ -770,7 +930,6 @@ FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
             cleanup();
             return cudaErrorUnknown;
         }
-        size_t ws_cap = lt_ws ? lt_ws_bytes : 0u;
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_cap, sizeof(ws_cap));
         cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, desc, layA, layB, layC, layD, pref, 8, res, &n_ret);
         cublasLtMatmulPreferenceDestroy(pref);
@@ -779,6 +938,7 @@ FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
             return cudaErrorNotSupported;
         }
         algo = res[0].algo;
+        algo_ws = res[0].workspaceSize;
         /* One-time capture-safe mini-autotune for large-K GEMMs (e.g. FLUX.2 linear2 K=16384 where
          * cuBLASLt heuristic[0] gives 201 TOPS vs heuristic[2] 373 TOPS = 1.86x faster, 0 MiB ws!). */
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusActive;
@@ -795,6 +955,7 @@ FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
                     if (cublasLtMatmul(lt, desc, alpha_beta_dev_2f32, q_w_u8, layA, q_x_u8, layB,
                                        alpha_beta_dev_2f32 + 1, c_probe, layC, out_bf16, layD,
                                        &res[ai].algo, lt_ws, ws_cap, stream) != CUBLAS_STATUS_SUCCESS) {
+                        (void)cudaGetLastError(); /* #395 P2-1: clear any sticky error from failed probe */
                         continue;
                     }
                     cudaEventRecord(ev_s, stream);
@@ -811,7 +972,10 @@ FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
                         if (cudaEventElapsedTime(&ms, ev_s, ev_e) == cudaSuccess && ms < best_ms) {
                             best_ms = ms;
                             algo = res[ai].algo;
+                            algo_ws = res[ai].workspaceSize;
                         }
+                    } else {
+                        (void)cudaGetLastError();
                     }
                 }
             }
@@ -819,8 +983,14 @@ FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
             if (ev_s) cudaEventDestroy(ev_s);
         }
         std::lock_guard<std::mutex> lk(g_algo_mu);
-        if (g_algo_cache.size() < 2048u) g_algo_cache.emplace(key, algo);
+        if (g_algo_cache.size() < 2048u) {
+            auto it = g_algo_cache.find(key);
+            if (it == g_algo_cache.end()) {
+                g_algo_cache.emplace(key, Nvfp4CachedAlgo{algo, algo_ws});
+            }
+        }
     }
+    (void)algo_ws;
 
     const void* c_ptr = residual_bf16 ? residual_bf16 : out_bf16;
     st = cublasLtMatmul(

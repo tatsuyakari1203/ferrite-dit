@@ -65,6 +65,14 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
     lib.fdit_swiglu_nvfp4_quant_bf16.restype = c_i32
     lib.fdit_concat_swiglu_nvfp4_quant_bf16.argtypes = [c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_i32, c_i32, c_i32, c_vp]
     lib.fdit_concat_swiglu_nvfp4_quant_bf16.restype = c_i32
+    lib.fdit_nvfp4_quant_1pass_bf16.argtypes = [c_vp, c_vp, c_vp, c_vp, c_vp, c_i32, c_i32, c_vp]
+    lib.fdit_nvfp4_quant_1pass_bf16.restype = c_i32
+    lib.fdit_swiglu_nvfp4_quant_1pass_bf16.argtypes = [c_vp, c_vp, c_vp, c_vp, c_vp, c_i32, c_i32, c_vp]
+    lib.fdit_swiglu_nvfp4_quant_1pass_bf16.restype = c_i32
+    lib.fdit_concat_swiglu_nvfp4_quant_1pass_bf16.argtypes = [c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_i32, c_i32, c_i32, c_vp]
+    lib.fdit_concat_swiglu_nvfp4_quant_1pass_bf16.restype = c_i32
+    lib.fdit_nvfp4_scale_copy_dev.argtypes = [c_vp, c_vp, c_f32, c_vp]
+    lib.fdit_nvfp4_scale_copy_dev.restype = c_i32
     lib.fdit_nvfp4_gemm_bf16.argtypes = [c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_f32, c_vp, c_vp, c_vp, c_vp, c_sz, c_i32, c_i32, c_i32, c_vp]
     lib.fdit_nvfp4_gemm_bf16.restype = c_i32
     lib.fdit_unpack_w4a8_to_i8.argtypes = [c_vp, c_vp, c_vp, c_vp, c_i32, c_i32, c_vp]
@@ -85,6 +93,16 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
     lib.fdit_flux3_forward.restype = c_i32
     lib.fdit_flux3_destroy.argtypes = [c_vp]
     lib.fdit_flux3_destroy.restype = None
+    lib.fdit_flux2_vae_create.argtypes = [ctypes.c_char_p, ctypes.POINTER(c_vp)]
+    lib.fdit_flux2_vae_create.restype = c_i32
+    lib.fdit_flux2_vae_decode_hann_rgb8.argtypes = [
+        c_vp, c_vp, c_i32, c_i32, c_i32, c_i32, c_i32, c_i32, c_f32, c_vp, c_vp,
+    ]
+    lib.fdit_flux2_vae_decode_hann_rgb8.restype = c_i32
+    lib.fdit_flux2_vae_get_stats.argtypes = [c_vp, ctypes.POINTER(FditFlux2VaeStats)]
+    lib.fdit_flux2_vae_get_stats.restype = c_i32
+    lib.fdit_flux2_vae_destroy.argtypes = [c_vp]
+    lib.fdit_flux2_vae_destroy.restype = None
     _LIB = lib
     return lib
 
@@ -114,6 +132,20 @@ class FditFlux3Stats(ctypes.Structure):
         ("txt_in_dim", ctypes.c_int32),
         ("arch", ctypes.c_int32),
         ("nvfp4_layers", ctypes.c_int32),
+    ]
+
+
+class FditFlux2VaeStats(ctypes.Structure):
+    _fields_ = [
+        ("load_ms", ctypes.c_double),
+        ("decode_ms", ctypes.c_double),
+        ("weights_vram_bytes", ctypes.c_size_t),
+        ("scratch_vram_bytes", ctypes.c_size_t),
+        ("tiles_x", ctypes.c_int32),
+        ("tiles_y", ctypes.c_int32),
+        ("tile_latent", ctypes.c_int32),
+        ("overlap_latent", ctypes.c_int32),
+        ("sync_groupnorm", ctypes.c_int32),
     ]
 
 
@@ -275,4 +307,71 @@ class FditFlux3Runner:
         )
         if rc != 0:
             raise RuntimeError(f"fdit_flux3_forward failed with rc={rc}")
+        return out
+
+
+class FditFlux2VaeRunner:
+    """RAII wrapper around standalone zero-cuDNN C++/CUDA Hann Tiled BF16 FLUX.2/FLUX.3 VAE decoder."""
+
+    def __init__(self, safetensors_path: str, lib_path: Optional[str] = None) -> None:
+        self._lib = load_lib(lib_path)
+        self._handle = ctypes.c_void_p()
+        rc = self._lib.fdit_flux2_vae_create(
+            os.fsencode(str(safetensors_path)), ctypes.byref(self._handle)
+        )
+        if rc != 0:
+            self._handle = ctypes.c_void_p()
+            raise RuntimeError(f"fdit_flux2_vae_create({safetensors_path}) failed with rc={rc}")
+
+    def __enter__(self) -> "FditFlux2VaeRunner":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def close(self) -> None:
+        h = getattr(self, "_handle", None)
+        if h and h.value:
+            self._lib.fdit_flux2_vae_destroy(h)
+            self._handle = ctypes.c_void_p()
+
+    def stats(self) -> FditFlux2VaeStats:
+        if not self._handle.value:
+            raise RuntimeError("FditFlux2VaeRunner is closed")
+        st = FditFlux2VaeStats()
+        rc = self._lib.fdit_flux2_vae_get_stats(self._handle, ctypes.byref(st))
+        if rc != 0:
+            raise RuntimeError(f"fdit_flux2_vae_get_stats failed rc={rc}")
+        return st
+
+    def decode_rgb8(
+        self,
+        latent: torch.Tensor,
+        tile_latent: int = 64,
+        overlap_latent: int = 12,
+        sync_groupnorm: bool = True,
+        gn_blend_alpha: float = 1.0,
+    ):
+        """Decode [1, 128, H, W] (CPU or CUDA) latent -> uint8 numpy [H*16, W*16, 3]."""
+        import numpy as np
+
+        if not self._handle.value:
+            raise RuntimeError("FditFlux2VaeRunner is closed")
+        assert latent.ndim == 4 and latent.shape[0] == 1 and latent.shape[1] == 128
+        z = latent.to(dtype=torch.bfloat16).contiguous()
+        lat_h, lat_w = int(z.shape[2]), int(z.shape[3])
+        is_dev = 1 if z.is_cuda else 0
+        out = np.empty((lat_h * 16, lat_w * 16, 3), dtype=np.uint8)
+        stream = torch.cuda.current_stream(z.device).cuda_stream if z.is_cuda else 0
+        rc = self._lib.fdit_flux2_vae_decode_hann_rgb8(
+            self._handle, z.data_ptr(), is_dev, lat_h, lat_w,
+            int(tile_latent), int(overlap_latent),
+            1 if sync_groupnorm else 0, float(gn_blend_alpha),
+            out.ctypes.data, stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"fdit_flux2_vae_decode_hann_rgb8 failed with rc={rc}")
         return out

@@ -108,6 +108,17 @@ public:
 
     size_t slot_bytes() const { return slot_bytes_; }
 
+    /* Drain any in-flight H2D copies and clear slot flags (caller must have drained compute_stream). */
+    void reset_idle() {
+        if (h2d_stream_) {
+            (void)cudaStreamSynchronize(h2d_stream_);
+        }
+        for (int i = 0; i < kSlots; ++i) {
+            in_use_[i] = false;
+            prefetched_[i] = false;
+        }
+    }
+
     void destroy() {
         /* Drain any in-flight H2D DMA before freeing device slots (#263 P1-3). */
         if (h2d_stream_) {

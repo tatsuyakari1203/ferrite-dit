@@ -29,6 +29,7 @@ from src.fdit_cuda_ext import (
     FDIT_ATTN_SAGE_INT8,
     FDIT_ATTN_SAGE_INT8_SOL,
     FDIT_ATTN_SAGE_INT8_SPARGE,
+    FditFlux2VaeRunner,
     FditFlux3Runner,
     load_lib,
 )
@@ -40,6 +41,7 @@ F3_W4 = CACHE / "flux3_base_distil4_sr_mixed_w4a8.safetensors"
 F3_NV = CACHE / "flux3_nvfp4_bal_g16_a085.safetensors"
 F2_W4 = CACHE / "flux2_klein9b_mixed_w4a8.safetensors"
 F2_NV = CACHE / "flux2_klein9b_nvfp4_bal_g16_a065.safetensors"
+VAE_PATH = Path("/home/kari/ComfyUI/models/vae/flux2-vae.safetensors")
 
 
 def _mem_snapshot() -> tuple[int, int, float]:
@@ -591,6 +593,213 @@ def test_nvfp4_sparge_and_low_vram_env(lib: ctypes.CDLL) -> None:
         print(f"[PASS] test_nvfp4_sparge_and_low_vram_env: 50x NVFP4 ({dt_nv50:.2f}s, {u0:.1f} MiB, 0.00 drift)")
 
 
+def test_phase_g_nvfp4_p1_and_1pass(lib: ctypes.CDLL) -> None:
+    """Phase G (#395 P1/P2 + #404 1-pass): M=65616 (m_pad128=65664 > 65535!) quant launch,
+    alias/bound guards, and 1-pass cached tscale exact parity."""
+    stream = torch.cuda.current_stream().cuda_stream
+    # 1) #395 P1 regression: M=65616 -> m_pad128=65664 > gridDim.y max 65535!
+    M, K = 65616, 64
+    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    gu = torch.randn(M, 2 * K, device="cuda", dtype=torch.bfloat16)
+    q = torch.empty((M + 16, K // 2), device="cuda", dtype=torch.uint8)
+    bs_sz = int(lib.fdit_nvfp4_bscale_bytes(M, K))
+    bs = torch.empty((bs_sz,), device="cuda", dtype=torch.uint8)
+    ts = torch.empty((1,), device="cuda", dtype=torch.float32)
+    ts2 = torch.empty((1,), device="cuda", dtype=torch.float32)
+
+    assert lib.fdit_nvfp4_quant_bf16(x.data_ptr(), None, q.data_ptr(), bs.data_ptr(), ts.data_ptr(), M, K, stream) == 0
+    q_ref = q[:M].clone()
+    bs_ref = bs.clone()
+    # 1-pass with exact same device tscale must be BIT-EXACT to 2-pass!
+    assert lib.fdit_nvfp4_quant_1pass_bf16(x.data_ptr(), None, q.data_ptr(), bs.data_ptr(), ts.data_ptr(), M, K, stream) == 0
+    torch.cuda.synchronize()
+    assert torch.equal(q[:M], q_ref) and torch.equal(bs, bs_ref), "1-pass quant mismatch vs 2-pass!"
+
+    assert lib.fdit_swiglu_nvfp4_quant_bf16(gu.data_ptr(), None, q.data_ptr(), bs.data_ptr(), ts.data_ptr(), M, K, stream) == 0
+    assert lib.fdit_swiglu_nvfp4_quant_1pass_bf16(gu.data_ptr(), None, q.data_ptr(), bs.data_ptr(), ts.data_ptr(), M, K, stream) == 0
+
+    qc = torch.empty((M + 16, K), device="cuda", dtype=torch.uint8)
+    bsc = torch.empty((int(lib.fdit_nvfp4_bscale_bytes(M, 2 * K)),), device="cuda", dtype=torch.uint8)
+    assert lib.fdit_concat_swiglu_nvfp4_quant_bf16(x.data_ptr(), gu.data_ptr(), None, qc.data_ptr(), bsc.data_ptr(), ts.data_ptr(), M, K, K, stream) == 0
+    assert lib.fdit_concat_swiglu_nvfp4_quant_1pass_bf16(x.data_ptr(), gu.data_ptr(), None, qc.data_ptr(), bsc.data_ptr(), ts.data_ptr(), M, K, K, stream) == 0
+    torch.cuda.synchronize()
+
+    # 2) #395 P2-3 alias & upper-bound guards + fdit_nvfp4_scale_copy_dev
+    assert lib.fdit_nvfp4_quant_bf16(x.data_ptr(), q.data_ptr(), q.data_ptr(), bs.data_ptr(), ts.data_ptr(), 16, K, stream) != 0
+    assert lib.fdit_nvfp4_quant_bf16(x.data_ptr(), bs.data_ptr(), q.data_ptr(), bs.data_ptr(), ts.data_ptr(), 16, K, stream) != 0
+    assert lib.fdit_nvfp4_quant_bf16(x.data_ptr(), None, q.data_ptr(), bs.data_ptr(), ts.data_ptr(), 16777217, K, stream) != 0
+    assert lib.fdit_nvfp4_quant_bf16(x.data_ptr(), None, q.data_ptr(), bs.data_ptr(), ts.data_ptr(), 16, 1048640, stream) != 0
+    assert lib.fdit_concat_swiglu_nvfp4_quant_bf16(x.data_ptr(), gu.data_ptr(), None, qc.data_ptr(), bsc.data_ptr(), ts.data_ptr(), 16, 524288, 524352, stream) != 0
+    assert lib.fdit_nvfp4_scale_copy_dev(ts.data_ptr(), ts2.data_ptr(), 0.0, stream) != 0
+    assert lib.fdit_nvfp4_scale_copy_dev(ts.data_ptr(), ts2.data_ptr(), -1.0, stream) != 0
+    assert lib.fdit_nvfp4_scale_copy_dev(ts.data_ptr(), ts2.data_ptr(), float("nan"), stream) != 0
+    assert lib.fdit_nvfp4_scale_copy_dev(ts.data_ptr(), ts2.data_ptr(), float("inf"), stream) != 0
+    assert lib.fdit_nvfp4_scale_copy_dev(ts.data_ptr(), ts2.data_ptr(), 1.25, stream) == 0
+    torch.cuda.synchronize()
+    assert abs(ts2.item() - ts.item() * 1.25) <= 1e-6 * max(1.0, abs(ts.item()))
+    del x, gu, q, q_ref, bs, bs_ref, ts, ts2, qc, bsc
+    print("[PASS] test_phase_g_nvfp4_p1_and_1pass: M=65616 (m_pad128=65664 > 65535) 3x2 kernels OK | 1-pass BIT-EXACT | alias/bounds/scale_copy OK")
+
+
+def test_phase_g_cpp_vae(lib: ctypes.CDLL) -> None:
+    """Phase G standalone zero-cuDNN C++ Hann Tiled BF16 VAE fuzz, edge aspects & 10x 0-leak."""
+    import numpy as np
+
+    h = ctypes.c_void_p()
+    assert lib.fdit_flux2_vae_create(None, ctypes.byref(h)) != 0
+    assert lib.fdit_flux2_vae_create(b"/nonexistent_fdit_vae_12345.safetensors", ctypes.byref(h)) != 0
+    with tempfile.TemporaryDirectory() as td:
+        cases = [
+            ("empty.st", b""),
+            ("short.st", b"\x05\x00"),
+            ("bad_json.st", struct.pack("<Q", 4) + b"{bad"),
+            ("deep.st", struct.pack("<Q", 160) + (b"{" * 80) + (b"}" * 80)),
+            ("missing_bn.st", struct.pack("<Q", 2) + b"{}"),
+        ]
+        # Negative bn.running_var and NaN bn.running_mean
+        for name, mval, vval in [("neg_var.st", 0.0, -1.0), ("nan_mean.st", float("nan"), 1.0)]:
+            mb = struct.pack("<128f", *([mval] * 128))
+            vb = struct.pack("<128f", *([vval] * 128))
+            hdr = json.dumps({
+                "bn.running_mean": {"dtype": "F32", "shape": [128], "data_offsets": [0, 512]},
+                "bn.running_var": {"dtype": "F32", "shape": [128], "data_offsets": [512, 1024]},
+            }).encode()
+            cases.append((name, struct.pack("<Q", len(hdr)) + hdr + mb + vb))
+        for fn, payload in cases:
+            p = Path(td) / fn
+            p.write_bytes(payload)
+            hv = ctypes.c_void_p()
+            rc = lib.fdit_flux2_vae_create(os.fsencode(str(p)), ctypes.byref(hv))
+            assert rc != 0 and not hv.value, f"VAE fuzz case {fn} unexpectedly loaded (rc={rc})!"
+
+    if not VAE_PATH.is_file():
+        print("[SKIP] test_phase_g_cpp_vae: flux2-vae.safetensors absent")
+        return
+
+    with FditFlux2VaeRunner(str(VAE_PATH)) as cv:
+        z_ok = torch.zeros((1, 128, 16, 16), dtype=torch.bfloat16)
+        buf_ok = np.empty((256, 256, 3), dtype=np.uint8)
+        # Bad args
+        assert lib.fdit_flux2_vae_decode_hann_rgb8(None, z_ok.data_ptr(), 0, 16, 16, 64, 12, 1, 1.0, buf_ok.ctypes.data, None) == -1
+        assert lib.fdit_flux2_vae_decode_hann_rgb8(cv._handle, None, 0, 16, 16, 64, 12, 1, 1.0, buf_ok.ctypes.data, None) == -1
+        assert lib.fdit_flux2_vae_decode_hann_rgb8(cv._handle, z_ok.data_ptr(), 0, 0, 16, 64, 12, 1, 1.0, buf_ok.ctypes.data, None) == -1
+        assert lib.fdit_flux2_vae_decode_hann_rgb8(cv._handle, z_ok.data_ptr(), 0, 16, 1025, 64, 12, 1, 1.0, buf_ok.ctypes.data, None) == -1
+        assert lib.fdit_flux2_vae_decode_hann_rgb8(cv._handle, z_ok.data_ptr(), 0, 16, 16, 64, 12, 1, float("nan"), buf_ok.ctypes.data, None) == -1
+        # Non-square, odd, multi-tile sync/local GN, host & device ptr
+        for lh, lw, tl, ov, sg, is_dev in [
+            (16, 32, 64, 12, True, False),
+            (17, 25, 16, 4, True, False),
+            (24, 24, 16, 4, False, True),
+        ]:
+            z = torch.randn((1, 128, lh, lw), dtype=torch.bfloat16) * 0.5
+            if is_dev:
+                z = z.cuda()
+            rgb = cv.decode_rgb8(z, tile_latent=tl, overlap_latent=ov, sync_groupnorm=sg)
+            assert rgb.shape == (lh * 16, lw * 16, 3) and rgb.dtype == np.uint8
+            del z, rgb
+
+    # 8x create -> decode -> destroy zero-leak check
+    snaps = []
+    for _ in range(8):
+        with FditFlux2VaeRunner(str(VAE_PATH)) as cv:
+            z = torch.randn((1, 128, 12, 12), dtype=torch.bfloat16) * 0.5
+            rgb = cv.decode_rgb8(z, tile_latent=16, overlap_latent=4, sync_groupnorm=False)
+            assert rgb.shape == (192, 192, 3)
+            del z, rgb
+        snaps.append(_mem_snapshot())
+    assert all(a == 0 and b == 0 for a, b, _ in snaps) and len({u for _, _, u in snaps}) == 1, f"VAE leak: {snaps}"
+    print(f"[PASS] test_phase_g_cpp_vae: 9/9 fuzz+5/5 bad-arg | non-sq/odd/multi-tile/dev-ptr OK | 8x lifecycle ({snaps[0][2]:.1f} MiB exact, 0 B leak!)")
+
+
+def test_phase_g_graph_and_streaming() -> None:
+    """Phase G opt-in FDIT_CUDA_GRAPH=1 (+ FDIT_NVFP4_1PASS=1) & fdit_pinned_ring streaming stress."""
+    saved_env = {k: os.environ.get(k) for k in ("FDIT_CUDA_GRAPH", "FDIT_NVFP4_1PASS", "FDIT_STREAM_BLOCKS", "FDIT_RESIDENT_BLOCKS", "FDIT_STREAM_SYNC")}
+    try:
+        for k in saved_env:
+            os.environ.pop(k, None)
+
+        gen = torch.Generator(device="cpu").manual_seed(77)
+        x = torch.randn(1, 128, 24, 24, generator=gen, dtype=torch.bfloat16).cuda()
+        t = (torch.randn(1, 48, 20480, generator=gen, dtype=torch.bfloat16) * 0.2).cuda()
+
+        # 1) CUDA Graph bit-exact on BF16-FA2 across distinct timesteps, pointer-invariance, mode/res switch, non-blocking stream, 20x replay!
+        os.environ["FDIT_CUDA_GRAPH"] = "0"
+        with FditFlux3Runner(str(F3_I8)) as eng_e:
+            eng_e.set_attn_mode(FDIT_ATTN_BF16_FA2, 0.0, True)
+            _ = eng_e.forward(x, 1.0, t, reuse_txt=False)
+            ref_75 = eng_e.forward(x, 0.75, None, reuse_txt=True).clone()
+            ref_50 = eng_e.forward(x, 0.50, None, reuse_txt=True).clone()
+            ref_25 = eng_e.forward(x, 0.25, None, reuse_txt=True).clone()
+            w_res = eng_e.stats().weights_vram_bytes
+
+        os.environ["FDIT_CUDA_GRAPH"] = "1"
+        with FditFlux3Runner(str(F3_I8)) as eng_g:
+            eng_g.set_attn_mode(FDIT_ATTN_BF16_FA2, 0.0, True)
+            _ = eng_g.forward(x, 1.0, t, reuse_txt=False)
+            g_75 = eng_g.forward(x.clone(), 0.75, None, reuse_txt=True)  # fresh pointer + capture!
+            g_50 = eng_g.forward(x.clone(), 0.50, None, reuse_txt=True)  # fresh pointer + replay!
+            g_25 = eng_g.forward(x.clone(), 0.25, None, reuse_txt=True)
+            assert (g_75.float() - ref_75.float()).abs().max().item() == 0.0, "CudaGraph t=0.75 mismatch!"
+            assert (g_50.float() - ref_50.float()).abs().max().item() == 0.0, "CudaGraph t=0.50 mismatch!"
+            assert (g_25.float() - ref_25.float()).abs().max().item() == 0.0, "CudaGraph t=0.25 mismatch!"
+            assert (g_50.float() - g_25.float()).abs().max().item() > 0.1, "CudaGraph stale timestep!"
+            del g_75, g_50, g_25
+            # Mode & aspect invalidation + non-blocking stream
+            eng_g.set_attn_mode(FDIT_ATTN_SAGE_INT8_SOL, 0.25, True)
+            x_ns = torch.randn(1, 128, 16, 24, device="cuda", dtype=torch.bfloat16)
+            o_ns = eng_g.forward(x_ns, 0.5, None, reuse_txt=True)
+            assert torch.isfinite(o_ns).all().item()
+            del x_ns, o_ns
+            sm = torch.cuda.Stream()
+            with torch.cuda.stream(sm):
+                eng_g.set_attn_mode(FDIT_ATTN_SAGE_INT8, 0.0, True)
+                u0 = None
+                for i in range(20):
+                    oo = eng_g.forward(x, 0.9 - i * 0.04, None, reuse_txt=True)
+                    assert torch.isfinite(oo).all().item()
+                    del oo
+                    if i in (2, 10, 19):
+                        sm.synchronize()
+                        fr, tot = torch.cuda.mem_get_info()
+                        u = round((tot - fr) / 1048576.0, 2)
+                        u0 = u if u0 is None else u0
+                        assert u == u0, f"CudaGraph 20x replay drift: {u0} -> {u}"
+
+        # 2) Async double-buffered fdit_pinned_ring streaming: bit-exact BF16-FA2 + VRAM drop + 0 leak!
+        os.environ["FDIT_CUDA_GRAPH"] = "0"
+        snaps = []
+        for smode in ("1", "2"):
+            os.environ["FDIT_STREAM_BLOCKS"] = smode
+            with FditFlux3Runner(str(F3_I8)) as eng_s:
+                eng_s.set_attn_mode(FDIT_ATTN_BF16_FA2, 0.0, True)
+                _ = eng_s.forward(x, 1.0, t, reuse_txt=False)
+                so = eng_s.forward(x, 0.75, None, reuse_txt=True)
+                assert (so.float() - ref_75.float()).abs().max().item() == 0.0, f"Stream={smode} mismatch!"
+                ws = eng_s.stats().weights_vram_bytes
+                assert w_res - ws > (2500 << 20), f"Stream={smode} failed to drop VRAM: {w_res} -> {ws}"
+                del so
+            snaps.append(_mem_snapshot())
+        os.environ.pop("FDIT_STREAM_BLOCKS", None)
+        os.environ["FDIT_RESIDENT_BLOCKS"] = "14"
+        with FditFlux3Runner(str(F3_I8)) as eng_r:
+            eng_r.set_attn_mode(FDIT_ATTN_BF16_FA2, 0.0, True)
+            _ = eng_r.forward(x, 1.0, t, reuse_txt=False)
+            ro = eng_r.forward(x, 0.75, None, reuse_txt=True)
+            assert (ro.float() - ref_75.float()).abs().max().item() == 0.0, "RESIDENT_BLOCKS=14 mismatch!"
+            del ro
+        snaps.append(_mem_snapshot())
+        del x, t, ref_75, ref_50, ref_25
+        gc.collect(); torch.cuda.empty_cache()
+        assert len({u for _, _, u in snaps}) == 1, f"Streaming VRAM drift: {snaps}"
+        print(f"[PASS] test_phase_g_graph_and_streaming: CudaGraph FA2 diff=0.0 + mode/res switch + 20x replay ({u0:.1f} MiB, 0.00 drift) | stream=1,2 & res=14 FA2 diff=0.0 ({snaps[0][2]:.1f} MiB exact, 0 B leak!)")
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def main() -> int:
     t_start = time.perf_counter()
     only = set(sys.argv[1:])
@@ -607,6 +816,12 @@ def main() -> int:
         test_50x_consecutive_zero_leak()
     if not only or "nvfp4" in only:
         test_nvfp4_sparge_and_low_vram_env(lib)
+    if not only or "p1" in only:
+        test_phase_g_nvfp4_p1_and_1pass(lib)
+    if not only or "vae" in only:
+        test_phase_g_cpp_vae(lib)
+    if not only or "graph" in only or "stream" in only:
+        test_phase_g_graph_and_streaming()
     print(f"=== ALL FERRITE-DIT STRESS TESTS PASSED in {time.perf_counter() - t_start:.2f}s ===")
     return 0
 

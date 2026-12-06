@@ -303,6 +303,7 @@ __global__ void sage_prep_kv_kernel(
                 acc_k0 += k0; acc_k1 += k1; acc_k2 += k2; acc_k3 += k3;
                 acc_v0 += vs0; acc_v1 += vs1; acc_v2 += vs2; acc_v3 += vs3;
                 if (k_sim != nullptr) {
+                    /* #395 P2-4: k_sim measures dispersion on K-mean-subtracted keys (relative to head mean). */
                     float kn2 = warp_sum_f(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
                     if (lane == 0) acc_knorm += sqrtf(fmaxf(kn2, 0.0f));
                 }

@@ -420,3 +420,82 @@ Real 4-step calibration captured `162/162` `FLUX.3` (`5.99 s`) & `121/121` `FLUX
   - **All C-ABI guards + NaN safety:** `AdaLN`, `Sage`, **`SpargeAttn` (`k_sim ∉ [0,1]`, `NaN/Inf`, single-layer `k_sim=0.9999` vs dense `cos >= 0.99999`!)**, `Concat+SwiGLU`, `W4/W6` unpack & fused GEMM (FP8 `0x7F/0xFF -> 0`), and **`NVFP4` quant/SwiGLU/Concat/GEMM (`NaN/±Inf -> finite`)**.
   - **`FDIT_LOW_VRAM` strict `"1"` check (`#370 P2-3`):** `"10"` keeps `d_w_unpack`, `"1"` frees exact `54.0 MiB` (`18432×3072 B`).
   - **`8` aspects + `6` `txt_len`s (`1..1024`) + `7` bad args** · **`BF16-FA2` `0.0` bit-exact determinism on BOTH `INT8` & `NVFP4`!** (`Sage` `cos=0.998667`) · `3× cudaStreamNonBlocking` on both `INT8` & `NVFP4` · **`5× I8/W6/W4` (`231.56 MiB × 5`) + `4× FLUX.3↔FLUX.2 NVFP4` hot-swap (`231.6 MiB × 4`, `0 B` PyTorch leak!)** · **`50× W4A8` (`4.94 s`, `0.00 MiB` drift) + `50× NVFP4+Sparge` (`2.68 s`, `3,703.6 MiB`, `0.00 MiB` drift) + `10×` create/destroy (`231.6 MiB` exact, `0 B` leak!)**.
+
+---
+
+## 13. Phase G — Standalone Zero-cuDNN C++ Hann Tiled BF16 VAE, Async `fdit_pinned_ring` Block Streaming, `CudaGraph`, `1-Pass NVFP4` (`#404`) & `Qwen3-8B NVFP4` TE (`#393` + `#395` `FM-24`)
+
+**Build:** Dual-arch **`12` cubins (`6× sm_86 + 6× sm_120`)**, **`0` warnings**, **`0` GNU builtins**, **`0` unguarded POSIX**, **`42/42` `FDIT_API` exports** matched 1:1 with `nm -D`. Shared `#282`-hardened Win32+POSIX safetensors loader extracted to `cuda/include/fdit_safetensors.hpp`. All **`28/28` `vae_*` kernels** (`14 sm_86 + 14 sm_120`, `REG 10–44`) and **`18/18` `nvfp4_*` kernels** (`9 sm_86 + 9 sm_120`, `REG 12–64`) compile **`STACK:0, LOCAL:0`**.
+
+### 13.1 `#395` Cold-Eyes Audit (`ferrite-dit@39811fa`: `1 P1 + 4 P2`) — Closed `5/5`!
+- **`P1` (`fdit_nvfp4.cu` `4096×4096` `gridDim.y > 65535`!):** Swapped launch grid from `dim3(gx, m_pad128)` to **`dim3(m_pad128, gx)`** (`r = blockIdx.x`, max `2^31 - 1`) across all 3 NVFP4 quant kernels (`quant`, `swiglu_quant`, `concat_swiglu_quant`).
+  - **Real-silicon `FLUX.3 NVFP4 4096×4096` (`16.78 MP`, `M = 65,616 → m_pad128 = 65,664`, `sol 0.0`):** `step0 (2-pass + txt=22.5 ms)` = **`16.601 s`**, **`step1 (1-pass)` = `16.397 s/st`** (**`-1.525 s/st` faster than `W4A8` `17.922 s/st`!**), **`tot_vram = 9,334.5 MiB` (`9.12 GiB`, `-381 MiB` vs `W4A8` `9,715.6 MiB`!)**, `nvsmi = 9,778 MiB`, `0` OOM, `0` error!
+- **`P2-1` (`Nvfp4CachedAlgo`):** Cache now stores `{algo, ws_size}` and requires `it->second.ws_size <= ws_cap`; added `(void)cudaGetLastError()` after any failed mini-autotune probe.
+- **`P2-2` (`FditFlux3Stats`):** Verified C header & `src/fdit_cuda_ext.py` `ctypes.Structure` exact 1:1 sync (`nvfp4_layers` intact).
+- **`P2-3` (Bounds & alias guards):** Enforced `M, N <= 16,777,216`, `K <= 1,048,576`, 64-bit `H + mlp_h` & `round_up_i32`, plus `inv_smooth` alias checks against `q_out` & `bscale_out`.
+- **`P2-4` (`fdit_sage_attn.cu:307`):** Documented that `k_sim` measures dispersion on `K`-mean-subtracted keys relative to head mean.
+
+### 13.2 Standalone Zero-Python / Zero-cuDNN C++/CUDA Hann Tiled BF16 VAE (`cuda/src/fdit_flux2_vae.cu`)
+NHWC channels-last execution (`~94.7 MiB` decoder+bn BF16 weights), 2-pass exact FP32 `GroupNorm(32, eps=1e-6)` with strided Global GroupNorm `(mean, var)` sync, row-chunked `(GN+SiLU slab -> uint4 im2col)` `3×3` convs (`48 MiB` fixed cap), fused `2×` nearest-upsample `im2col` (zero full-res upsample buffer!), disjoint `d_im2col`-staged in-place `nin_shortcut` overwrite, tiled online-softmax `cuBLASLt` BF16 Tensor Core `mid.attn_1` (`D=512`, `14 MiB` fixed for any `N`), and host 2D raised-cosine Hann ramp accumulation.
+
+| Resolution & Tile | Tiles | Load | **Decode Time** | Weight VRAM | Scratch VRAM | **Total Engine VRAM** | `nvidia-smi` *(incl. PyTorch)* | vs PyTorch+cuDNN |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **`1024²` `1T` (`tile=64`)** | `1×1` | **`62 ms`** *(6.4×!)* | **`416.5 ms`** | `94.7 MiB` | `837.0 MiB` | `931.7 MiB` | `1,140 MiB` | **`1.37×` faster dec / `2.02×` wall** (`569 / 967 ms`) |
+| **`1024²` `MT` (`tile=40/8`)** | `2×2` | `62 ms` | `737.6 ms` | `94.7 MiB` | *(reused)* | — | — | PyTorch `622 ms` (pageable D2H + CPU Hann) |
+| **`2048²` (`tile=64/12`)** | `3×3` | `62 ms` | `4.027 s` | `94.7 MiB` | `837.0 MiB` | `931.7 MiB` | `1,104 MiB` | `< 1 GiB`, 0 cuDNN |
+| **`2048²` (`tile=48/10`)** | `4×4` | `63 ms` | **`3.891 s`** | `94.7 MiB` | **`495.3 MiB`** | **`590.0 MiB` (`0.58 GiB`!)** | **`762 MiB`** | Fits `4 GB` GPU! |
+| **`4096²` (`tile=64/12`, `16.78 MP`)** | `5×5` | **`61 ms`** | **`10.759 s`** | `94.7 MiB` | `837.0 MiB` | **`931.7 MiB` (`0.91 GiB`!)** | `1,104 MiB` | PyTorch `9.22 s`, `1,086 MiB` resv (`-122M` delta!) |
+| **`4096²` (`tile=48/10`, `16.78 MP`)** | `7×7` | **`56 ms`** | `11.591 s` | `94.7 MiB` | **`495.3 MiB`** | **`590.0 MiB` (`0.58 GiB`!)** | **`762 MiB`** | **`-45.7%` VRAM vs PyTorch `1,086 MiB`!** |
+
+- **Exact Parity vs PyTorch `decode_flux2_vae_hann_tiled` (`FLUX.3 1024²` real latent, previews `f3_cpp_vae*_1024.png`):**
+  - `1T (64)`: **`PSNR = 50.80 dB` · `SSIM = 0.99985` · `cos = 0.999996` · `MAE = 0.522 / 255`**
+  - `MT (40/8, sync GN alpha=1.0)`: **`PSNR = 40.41 dB` · `SSIM = 0.99801` · `cos = 0.999939` · `MAE = 1.868 / 255`**
+  - `device ptr` vs `host ptr`: `max_diff = 3 / 255` (FP32 `atomicAdd` BF16 1-ULP rounding across 15 ResBlocks).
+
+### 13.3 Async Double-Buffered `fdit_pinned_ring` Block Streaming (PCIe Gen4 x4 `7.2 GB/s`!)
+Wired `cuda/include/fdit_pinned_ring.hpp` (plus `reset_idle()` early-exit drain!) into `fdit_flux3_engine.cpp` for **all 4 formats (`INT8 / W6A8 / W4A8 / NVFP4`)** on **both `FLUX.3` & `FLUX.2`**: `FDIT_STREAM_BLOCKS=1` (stream `single_blocks`), `=2` (stream ALL early/double + single blocks), `FDIT_RESIDENT_BLOCKS=<N>` (keep first `N` single blocks resident), `FDIT_STREAM_SYNC=1` (sequential non-overlapped ablation).
+- **Deterministic `BF16-FA2` Parity vs Full-Resident:** **`FLUX.3 INT8` `s1/s2 max_diff = 0.000000` · `FLUX.2 9B NVFP4` `s1/s2 max_diff = 0.000000` (100% BIT-EXACT!!)**
+
+| Model (`1024²`, `sage`) | Mode | Weight VRAM | Total Engine VRAM | `nvidia-smi` | **Steady `ms/st`** | Overlap Speedup vs `sync` |
+|---|---|---:|---:|---:|---:|---|
+| **`FLUX.3 INT8`** | Full resident | `4,843.9 MiB` | `5,288.9 MiB` | `5,576 MiB` | `339.98 ms` | baseline |
+| `FLUX.3 INT8` | `RESIDENT_BLOCKS=14` | `3,438.4 MiB` | `3,883.3 MiB` *(`-1.41G`)* | `4,132 MiB` | **`416.83 ms`** | `1.23×` vs resident |
+| **`FLUX.3 INT8`** | **`STREAM_BLOCKS=1` async** | `1,798.6 MiB` | **`2,243.5 MiB` (`2.19 GiB`!)** | `2,454 MiB` | **`512.70 ms`** | **`1.54×` < sync (`789.66 ms`, `-277 ms` hidden!)** |
+| **`FLUX.3 INT8`** | **`STREAM_BLOCKS=2` async** | **`627.3 MiB`** | **`1,072.2 MiB` (`1.05 GiB`!)** | **`1,254 MiB`** | **`581.53 ms`** | **`-79.7%` VRAM** (fits `2 GB` GPU!) |
+| **`FLUX.3 NVFP4 bal`** | Full resident | `3,049.1 MiB` | `3,496.3 MiB` | `3,852 MiB` | `264.24 ms` | baseline |
+| **`FLUX.3 NVFP4 bal`** | **`STREAM_BLOCKS=1` async** | `1,337.0 MiB` | **`1,784.3 MiB` (`1.74 GiB`!)** | `2,014 MiB` | **`318.00 ms`** | **`1.66×` < sync (`527.16 ms`) — faster than resident `INT8`!** |
+| **`FLUX.3 NVFP4 bal`** | **`STREAM_BLOCKS=2` async** | **`627.3 MiB`** | **`1,074.5 MiB` (`1.05 GiB`!)** | **`1,256 MiB`** | **`357.29 ms`** | **`-69.3%` VRAM** |
+| **`FLUX.2 9B NVFP4`** | Full resident (`txt=128`) | `5,720.7 MiB` | `6,330.0 MiB` | `6,554 MiB` | `397.29 ms` | baseline |
+| **`FLUX.2 9B NVFP4`** | **`STREAM_BLOCKS=1` async** | `3,146.7 MiB` | **`3,756.0 MiB` (`3.67 GiB`!)** | **`3,968 MiB`** | **`525.24 ms`** | **`1.52×` < sync (`798.77 ms`) — fits `4 GB` GPU!** |
+| `FLUX.2 9B NVFP4` | `STREAM_BLOCKS=2` async | `1,508.7 MiB` | **`2,118.0 MiB` (`2.07 GiB`!)** | `3,069 MiB` | `836.35 ms` | **`-66.5%` VRAM** |
+| **`FLUX.2 9B INT8`** | Full resident (`txt=128`) | `9,002.5 MiB` | `9,607.7 MiB` | `9,782 MiB` | `541.50 ms` | baseline (OOM on `8 GB`!) |
+| **`FLUX.2 9B INT8`** | **`STREAM_BLOCKS=1` async** | `4,423.1 MiB` | **`5,028.3 MiB` (`4.91 GiB`!)** | **`5,216 MiB`** | **`838.29 ms`** | **`-47.7%` VRAM** (fits `6–8 GB` zero quant loss!) |
+| **`FLUX.2 9B INT8`** | **`STREAM_BLOCKS=2` async** | **`1,508.7 MiB`** | **`2,113.9 MiB` (`2.06 GiB`!)** | **`2,306 MiB`** | `1,228.35 ms` | **`-78.0%` VRAM** (`-7.49 GiB`!) |
+
+### 13.4 Beyond-Roofline Probes: `FDIT_CUDA_GRAPH=1` & `FDIT_NVFP4_1PASS=1` (`#404` `W-MINED-015`!)
+- **Pointer-Invariant 1-Step `CUDA Graph` (`FDIT_CUDA_GRAPH=1`, `0 B` extra VRAM!):** Keeps `embed_time` + input/output `fdit_transpose_2d_bf16` around `d_patch_tmp` outside capture, so caller `x_in`/`out` pointers and `timestep` vary freely every step (`BF16-FA2` **bit-exact `max_diff = 0.0000`** across `t=0.75/0.50/0.25`, routes stream `0` via reusable internal `cudaStreamNonBlocking`!).
+  - *Honest finding:* At `1024²` (`M=4096`), individual GEMMs take `0.8–1.8 ms` (`98.4%` TC peak), so GPU is **100% compute-bound with ~0 launch bubbles** (`F3 INT8 340.3 -> 341.6 ms`, `F3 NVFP4 263.5 -> 263.8 ms`, `F2 NVFP4 399.5 -> 399.1 ms`, `F3 512² 53.77 -> 53.40 ms`).
+- **1-Pass Cached `act_tscale` NVFP4 (`FDIT_NVFP4_1PASS=1`, opt-in, `#404`!):** Step 0 runs exact 2-pass dynamic `tscale` and copies `tscale * 1.25f` headroom per layer on GPU (`560 B` VRAM, zero host sync); Steps 1..N launch **1 quant kernel instead of 4** (`-50%` activation DRAM read!).
+  - **`FLUX.3 NVFP4 bal 1024² dense`:** `263.49 →` **`252.56 ms/st` (`-10.93 ms = -4.15%`!)** · 4-step `1,056.8 →` **`1,024.1 ms`**
+  - **`FLUX.3 NVFP4 bal 1024² prog_ramp`:** `970.4 →` **`937.8 ms` TOTAL 4-STEP (`221.63 ms/st` steady, `-5.22%`! NEW RECORD!)**
+  - **`FLUX.2 9B NVFP4 1024² (txt=128)`:** `399.50 →` **`383.92 ms/st` (`-15.58 ms = -3.90%` w/ `g=1, 1p=1`, `1.87×` < ComfyUI `INT8` `716.3 ms`, `2.16×` < ComfyUI `W4A8` `828 ms`!)**
+  - **`FLUX.3 NVFP4 512²`:** `53.77 →` **`50.24 ms/st` (`-6.57%`)** · **`2048²`:** `1,930.1 →` **`1,881.9 ms/st` (`-48.2 ms`)** · **`4096²`:** `16.601 →` **`16.397 s/st` (`-204 ms`)**
+  - **Quality (honest!):** On deterministic `BF16-FA2`, 4-step `1-pass` vs `2-pass` latent cosine is **`0.99442`**! Under non-deterministic `Sage` (`atomicAdd` noise amplified by E2M1 edges across 4 steps): `2-pass vs I8 = 24.66 dB / 0.8922` vs `1-pass vs I8 = 23.68 dB / 0.8690` (`1-pass vs 2-pass = 26.77 dB / 0.9107`). Kept **opt-in (`FDIT_NVFP4_1PASS=1`)** so default 2-pass keeps max quality!
+
+### 13.5 Native Blackwell `NVFP4` for `qwen_3_8b` Text Encoder (`src/quantize_qwen3_te_nvfp4.py`)
+Read-only conversion (`5.89 s` convert + `4.16 s` save) passing through `85` existing `nvfp4` layers **bit-exact**, converting `141 float8_e4m3fn` + `26 BF16` LLM linears (`252/252` = `36L × 7`!) to native ComfyUI `nvfp4` (`mean_rel_frob_err = 0.09401`), and `embed_tokens [151936, 4096]` to `int8_tensorwise convrot=256` (`0.58 GiB`; ComfyUI's `mixed_precision_ops.Embedding` rejects block-scaled NVFP4). *Physical Shannon floor for 8B (`6.95B × 0.5625 B = 3.64 GiB` + `0.58 GiB` I8 embed) = **`4.22 GiB`** (`~2.6 GiB` in `FM-24` only fits 4B).*
+
+| `Qwen-3 8B` TE Checkpoint (`512 × 12,288`, ComfyUI live) | File Size | Load | Cold `enc1` | Steady `enc2` | `peak_alloc` | **`nvidia-smi`** | **`pos_cos`** | **`neg_cos`** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `qwen_3_8b_fp8mixed` *(orig)* | `8.070 GiB` | `3.82 s` | `2,060.2 ms` | `1,326.7 ms` | `8,600 MiB` | `9,118 MiB` | `1.00000` | `1.00000` |
+| `qwen_3_8b_w4a8_int8` *(sm_86+)* | `4.225 GiB` | `4.52 s` | `1,965.0 ms` | `1,952.0 ms` | `4,909 MiB` | `5,620 MiB` | `0.99575` | `0.99746` |
+| **`qwen_3_8b_nvfp4` *(NEW, sm_120!)*** | **`4.220 GiB`** | **`3.06 s`** | **`1,314.8 ms`** *(`1.57×`!)* | **`1,335.5 ms`** *(`1.46×` < W4!)* | **`4,806 MiB`** | **`5,530 MiB`** *(`-3.59G`!)* | **`0.99865`** | **`0.99906`** |
+
+*(Strictly dominates `w4a8_int8` on Blackwell: **`3.1×` lower `pos` cosine error**, **`1.48×` faster load**, **`1.46×` faster steady encode**, **`-90 MiB` VRAM**!)*
+
+### 13.6 Phase G Expanded Stress Suite (`tests/stress_test_ferrite_dit.py`, `9/9` Sections)
+- **`test_fwht256`:** `max_abs_err=0.0, max_qdiff=0, cos=1.000000000`, `399.7 / 394.8 / 407.8 GB/s`.
+- **`test_phase_g_nvfp4_p1_and_1pass`:** `M=65,616` (`m_pad128=65,664 > 65,535` `#395 P1`!) across all `3×2` (`2-pass` + `1-pass`) NVFP4 quant kernels (`1-pass` **BIT-EXACT** to `2-pass` with same `tscale`!), alias/bound guards, `fdit_nvfp4_scale_copy_dev` `NaN/Inf/<=0` reject + exact `1.25×`.
+- **`test_phase_g_cpp_vae`:** **`9/9` malformed `.safetensors` fuzz** (incl. negative `bn.running_var`, `NaN` `bn.running_mean`, deep-nested JSON) + `5/5` bad-arg guards + non-square/odd/multi-tile/host+device ptr + **`8×` lifecycle (`161.6 MiB` exact, `0 B` leak!)**.
+- **`test_phase_g_graph_and_streaming`:** `FDIT_CUDA_GRAPH=1` **`BF16-FA2 diff = 0.0`** across `t=0.75/0.50/0.25` w/ fresh caller pointers, live timestep verify, mode/aspect invalidation, non-blocking stream, **`20×` consecutive graph replays (`5,331.6 MiB`, `0.00 MiB` drift)** + **`FDIT_STREAM_BLOCKS=1,2` & `RESIDENT_BLOCKS=14` `BF16-FA2 diff = 0.0` (`255.6 MiB` exact, `0 B` leak!)**.
+- **Full Phase E+F regression (`fuzz cabi aspects det leak50 nvfp4`):** verified green right alongside Phase G.

@@ -1,0 +1,1391 @@
+/*
+ * Ferrite-DiT Phase G — Standalone Zero-Python / Zero-cuDNN Hann Tiled BF16 FLUX.2/FLUX.3 VAE Decoder.
+ *
+ * Portable across Windows (MSVC / clang-cl) and Linux (GCC / Clang), sm_86 (RTX 3060 8/12GB) + sm_120 (RTX 5060 Ti).
+ * Architecture (flux2-vae.safetensors decoder-only, ~94.6 MiB BF16 weights):
+ *   1. Exact FP32 BatchNorm de-normalization (eps=1e-4) + 2x2 unpatchify [128,H,W] -> NHWC [2H,2W,32].
+ *   2. NHWC channels-last execution: zero-copy 1x1 convs via cuBLASLt BF16 Tensor Core GEMMs,
+ *      row-chunked (GN+SiLU slab -> uint4 im2col) 3x3 convs (zero redundant expf, bounded 48 MiB scratch!),
+ *      and fused 2x nearest-upsample im2col (eliminates full-res upsample intermediate buffer!).
+ *   3. Exact FP32 GroupNorm(32, eps=1e-6) with strided Global GroupNorm (mean, var) sync across tiles.
+ *   4. Tiled online-softmax cuBLASLt BF16 Tensor Core mid.attn_1 (D=512, 14 MiB fixed scratch for ANY N!).
+ *   5. Border-aware 2D raised-cosine Hann ramp accumulated on host CPU (< 1 GiB GPU VRAM at 4096x4096!).
+ */
+#include "ferrite_dit_api.h"
+#include "fdit_safetensors.hpp"
+
+#include <cublasLt.h>
+#include <cuda_bf16.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <chrono>
+#include <new>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+constexpr int32_t kNumGroups = 32;
+constexpr int32_t kNumGnLayers = 30; /* 2(mb1)+1(attn)+2(mb2)+4*3*2(up3..0)+1(norm_out) */
+constexpr float   kBnEps = 1e-4f;
+constexpr float   kGnEps = 1e-6f;
+constexpr float   kPiF   = 3.14159265358979323846f;
+constexpr size_t  kAlign = 256u;
+
+static inline size_t align_up(size_t x, size_t a = kAlign) {
+    return (x + a - 1u) & ~(a - 1u);
+}
+
+/* ---- CUDA Kernels (all STACK:0 LOCAL:0, sm_86 + sm_120) ---- */
+
+__device__ __forceinline__ float warp_sum_f32(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max_f32(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float silu_f32(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+/* [128, th, tw] NCHW BF16 -> (z * bn_std + bn_mean) -> unpatchify 2x2 -> [2*th, 2*tw, 32] NHWC BF16.
+ * Matches ComfyUI: rearrange("... (c pi pj) i j -> ... c (i pi) (j pj)", pi=2, pj=2). */
+__global__ void vae_bn_unpatchify_kernel(
+    const __nv_bfloat16* __restrict__ z_nchw,
+    const float* __restrict__ bn_mean,
+    const float* __restrict__ bn_std,
+    __nv_bfloat16* __restrict__ out_nhwc,
+    int32_t th, int32_t tw)
+{
+    int64_t total = static_cast<int64_t>(th) * tw * 128LL;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int32_t c128 = static_cast<int32_t>(idx & 127LL);
+    int64_t pix = idx >> 7;
+    int32_t y = static_cast<int32_t>(pix / tw);
+    int32_t x = static_cast<int32_t>(pix - static_cast<int64_t>(y) * tw);
+
+    int32_t c  = c128 >> 2;
+    int32_t pi = (c128 >> 1) & 1;
+    int32_t pj = c128 & 1;
+    int32_t oy = (y << 1) + pi;
+    int32_t ox = (x << 1) + pj;
+    int32_t ow = tw << 1;
+
+    float zv = __bfloat162float(z_nchw[(static_cast<int64_t>(c128) * th + y) * tw + x]);
+    float val = zv * bn_std[c128] + bn_mean[c128];
+    out_nhwc[(static_cast<int64_t>(oy) * ow + ox) * 32LL + c] = __float2bfloat16(val);
+}
+
+/* Extract strided proxy or contiguous tile from device NCHW [128, lh, lw] -> [128, th, tw]. */
+__global__ void vae_extract_latent_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int32_t lh, int32_t lw,
+    int32_t y0, int32_t x0,
+    int32_t sy, int32_t sx,
+    int32_t th, int32_t tw)
+{
+    int64_t total = static_cast<int64_t>(128) * th * tw;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int32_t tx = static_cast<int32_t>(idx % tw);
+    int64_t t1 = idx / tw;
+    int32_t ty = static_cast<int32_t>(t1 % th);
+    int32_t ch = static_cast<int32_t>(t1 / th);
+    int32_t py = y0 + ty * sy;
+    int32_t px = x0 + tx * sx;
+    dst[idx] = src[(static_cast<int64_t>(ch) * lh + py) * lw + px];
+}
+
+/* Pass 1 of exact 2-pass FP32 GroupNorm(32) on NHWC [npix, C] (C divisible by 128 -> cpg in {4,8,16}). */
+__global__ void vae_gn32_sum_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ sum_out, /* [32] zeroed */
+    int32_t npix, int32_t C)
+{
+    int32_t g = static_cast<int32_t>(blockIdx.y);
+    int32_t cpg = C >> 5;
+    int32_t c0 = g * cpg;
+    int64_t total = static_cast<int64_t>(npix) * cpg;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    float acc = 0.0f;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += stride) {
+        int32_t p = static_cast<int32_t>(i / cpg);
+        int32_t lc = static_cast<int32_t>(i - static_cast<int64_t>(p) * cpg);
+        acc += __bfloat162float(x[static_cast<int64_t>(p) * C + c0 + lc]);
+    }
+    acc = warp_sum_f32(acc);
+    __shared__ float sw[8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) sw[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        float b = (lane < (blockDim.x >> 5)) ? sw[lane] : 0.0f;
+        b = warp_sum_f32(b);
+        if (lane == 0) atomicAdd(&sum_out[g], b);
+    }
+}
+
+/* Pass 2 of exact 2-pass FP32 GroupNorm(32): sum((x - mean[g])^2). */
+__global__ void vae_gn32_var_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ sum_in, /* [32] */
+    float* __restrict__ var_out,      /* [32] zeroed */
+    int32_t npix, int32_t C)
+{
+    int32_t g = static_cast<int32_t>(blockIdx.y);
+    int32_t cpg = C >> 5;
+    int32_t c0 = g * cpg;
+    int64_t total = static_cast<int64_t>(npix) * cpg;
+    float mean = sum_in[g] / static_cast<float>(total);
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    float acc = 0.0f;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += stride) {
+        int32_t p = static_cast<int32_t>(i / cpg);
+        int32_t lc = static_cast<int32_t>(i - static_cast<int64_t>(p) * cpg);
+        float d = __bfloat162float(x[static_cast<int64_t>(p) * C + c0 + lc]) - mean;
+        acc += d * d;
+    }
+    acc = warp_sum_f32(acc);
+    __shared__ float sw[8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) sw[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        float b = (lane < (blockDim.x >> 5)) ? sw[lane] : 0.0f;
+        b = warp_sum_f32(b);
+        if (lane == 0) atomicAdd(&var_out[g], b);
+    }
+}
+
+/* Finalize per-group stats (supports mode: 0=off, 1=record, 2=apply blend) & build per-channel affine. */
+__global__ void vae_gn32_affine_kernel(
+    const float* __restrict__ sum_in,
+    const float* __restrict__ var_in,
+    float* __restrict__ global_mean, /* [32] or nullptr */
+    float* __restrict__ global_var,  /* [32] or nullptr */
+    const float* __restrict__ gn_w,  /* [C] */
+    const float* __restrict__ gn_b,  /* [C] */
+    float* __restrict__ eff_scale,   /* [C] */
+    float* __restrict__ eff_bias,    /* [C] */
+    int32_t npix, int32_t C,
+    int32_t mode, float alpha)
+{
+    int32_t c = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    int32_t cpg = C >> 5;
+    int32_t g = c / cpg;
+    float inv_n = 1.0f / static_cast<float>(static_cast<int64_t>(npix) * cpg);
+    float lm = sum_in[g] * inv_n;
+    float lv = var_in[g] * inv_n;
+    float m = lm, v = lv;
+    if (mode == 1 && global_mean && global_var) {
+        if (c == g * cpg) {
+            global_mean[g] = lm;
+            global_var[g] = lv;
+        }
+    } else if (mode == 2 && global_mean && global_var) {
+        m = alpha * global_mean[g] + (1.0f - alpha) * lm;
+        v = alpha * global_var[g] + (1.0f - alpha) * lv;
+    }
+    float rstd = rsqrtf(fmaxf(v, 0.0f) + kGnEps);
+    float s = rstd * gn_w[c];
+    eff_scale[c] = s;
+    eff_bias[c] = gn_b[c] - m * s;
+}
+
+/* Apply precomputed GroupNorm affine (+ optional SiLU) on rows [row_start .. row_start+nrows) of NHWC [H,W,C].
+ * Rounds GroupNorm output through BF16 before SiLU to match PyTorch tiled_vae_flux2 1:1. */
+__global__ void vae_apply_gn_rows_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ eff_scale,
+    const float* __restrict__ eff_bias,
+    __nv_bfloat16* __restrict__ dst,
+    int32_t W, int32_t C, int32_t row_start, int32_t nrows, int32_t do_silu)
+{
+    int64_t total = static_cast<int64_t>(nrows) * W * C;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const __nv_bfloat16* x_base = x + static_cast<int64_t>(row_start) * W * C;
+    for (int64_t i = idx; i < total; i += stride) {
+        int32_t c = static_cast<int32_t>(i % C);
+        float v = __bfloat162float(x_base[i]) * eff_scale[c] + eff_bias[c];
+        __nv_bfloat16 vb = __float2bfloat16(v);
+        if (do_silu) {
+            float vf = __bfloat162float(vb);
+            dst[i] = __float2bfloat16(silu_f32(vf));
+        } else {
+            dst[i] = vb;
+        }
+    }
+}
+
+/* Vectorized uint4 (8 BF16) im2col 3x3 (pad=1, stride=1) from NHWC slab [slab_h, W, C]
+ * covering source rows [slab_y0 .. slab_y0 + slab_h) into col [out_h, W, 9*C].
+ * Requires C divisible by 8 and 16-B aligned pointers (always true: C in {32,128,256,512}). */
+__global__ void vae_im2col_3x3_slab_kernel(
+    const __nv_bfloat16* __restrict__ slab,
+    __nv_bfloat16* __restrict__ col,
+    int32_t H_full, int32_t W, int32_t C,
+    int32_t y0, int32_t out_h, int32_t slab_y0)
+{
+    int32_t cv = C >> 3; /* number of uint4 (8 BF16) vectors per pixel */
+    int64_t row_vecs = static_cast<int64_t>(9) * cv;
+    int64_t total = static_cast<int64_t>(out_h) * W * row_vecs;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const uint4* s4 = reinterpret_cast<const uint4*>(slab);
+    uint4* d4 = reinterpret_cast<uint4*>(col);
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+
+    for (int64_t i = idx; i < total; i += stride) {
+        int32_t vc = static_cast<int32_t>(i % row_vecs);
+        int64_t pix = i / row_vecs;
+        int32_t ox = static_cast<int32_t>(pix % W);
+        int32_t dy = static_cast<int32_t>(pix / W);
+        int32_t k = vc / cv;
+        int32_t c_idx = vc - k * cv;
+        int32_t kh = k / 3;
+        int32_t kw = k - kh * 3;
+        int32_t sy = (y0 + dy) + kh - 1;
+        int32_t sx = ox + kw - 1;
+        if (sy < 0 || sy >= H_full || sx < 0 || sx >= W) {
+            d4[i] = zero4;
+        } else {
+            int32_t ls = sy - slab_y0;
+            d4[i] = s4[(static_cast<int64_t>(ls) * W + sx) * cv + c_idx];
+        }
+    }
+}
+
+/* Fused 2x nearest-neighbor upsample + 3x3 pad=1 im2col directly from NHWC [Hin, Win, C]
+ * into col [out_h, 2*Win, 9*C] (eliminates 512 MiB full-res upsample intermediate buffer!). */
+__global__ void vae_im2col_3x3_upsample2x_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ col,
+    int32_t Hin, int32_t Win, int32_t C,
+    int32_t y0, int32_t out_h)
+{
+    int32_t Hout = Hin << 1;
+    int32_t Wout = Win << 1;
+    int32_t cv = C >> 3;
+    int64_t row_vecs = static_cast<int64_t>(9) * cv;
+    int64_t total = static_cast<int64_t>(out_h) * Wout * row_vecs;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    uint4* d4 = reinterpret_cast<uint4*>(col);
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+
+    for (int64_t i = idx; i < total; i += stride) {
+        int32_t vc = static_cast<int32_t>(i % row_vecs);
+        int64_t pix = i / row_vecs;
+        int32_t ox = static_cast<int32_t>(pix % Wout);
+        int32_t dy = static_cast<int32_t>(pix / Wout);
+        int32_t k = vc / cv;
+        int32_t c_idx = vc - k * cv;
+        int32_t kh = k / 3;
+        int32_t kw = k - kh * 3;
+        int32_t uy = (y0 + dy) + kh - 1;
+        int32_t ux = ox + kw - 1;
+        if (uy < 0 || uy >= Hout || ux < 0 || ux >= Wout) {
+            d4[i] = zero4;
+        } else {
+            d4[i] = s4[(static_cast<int64_t>(uy >> 1) * Win + (ux >> 1)) * cv + c_idx];
+        }
+    }
+}
+
+/* Add per-channel F32 bias (+ optional BF16 residual) in-place on NHWC [npix, C]. */
+__global__ void vae_add_bias_bf16_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const float* __restrict__ bias,
+    const __nv_bfloat16* __restrict__ residual,
+    int32_t npix, int32_t C)
+{
+    int64_t total = static_cast<int64_t>(npix) * C;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = idx; i < total; i += stride) {
+        int32_t c = static_cast<int32_t>(i % C);
+        float v = __bfloat162float(out[i]) + bias[c];
+        if (residual) v += __bfloat162float(residual[i]);
+        out[i] = __float2bfloat16(v);
+    }
+}
+
+/* Extract padded [npix, 8] BF16 conv_out -> add bias[0..2] -> clamp((v+1)*0.5, 0, 1) -> F32 [npix, 3]. */
+__global__ void vae_conv_out_rgb_kernel(
+    const __nv_bfloat16* __restrict__ pad8,
+    const float* __restrict__ bias3,
+    float* __restrict__ rgb_f32,
+    int32_t npix)
+{
+    int64_t p = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (p >= npix) return;
+    const __nv_bfloat16* sp = pad8 + p * 8LL;
+    float* dp = rgb_f32 + p * 3LL;
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        float v = __bfloat162float(sp[c]) + bias3[c];
+        v = (v + 1.0f) * 0.5f;
+        dp[c] = fminf(fmaxf(v, 0.0f), 1.0f);
+    }
+}
+
+/* Online softmax step for mid.attn_1: S_f32 [qb, kb] -> P_bf16 [qb, kb] + update row_m/row_l/row_alpha. */
+__global__ void vae_online_softmax_kernel(
+    const float* __restrict__ S,
+    __nv_bfloat16* __restrict__ P,
+    float* __restrict__ row_m,
+    float* __restrict__ row_l,
+    float* __restrict__ row_alpha,
+    int32_t qb, int32_t kb, float scale)
+{
+    int32_t r = static_cast<int32_t>(blockIdx.x);
+    if (r >= qb) return;
+    const float* sr = S + static_cast<int64_t>(r) * kb;
+    __nv_bfloat16* pr = P + static_cast<int64_t>(r) * kb;
+
+    float lm = -INFINITY;
+    for (int32_t j = threadIdx.x; j < kb; j += blockDim.x) {
+        float v = sr[j] * scale;
+        lm = fmaxf(lm, v);
+    }
+    lm = warp_max_f32(lm);
+    __shared__ float sw[8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) sw[warp] = lm;
+    __syncthreads();
+    __shared__ float s_new_m;
+    if (warp == 0) {
+        float bm = (lane < (blockDim.x >> 5)) ? sw[lane] : -INFINITY;
+        bm = warp_max_f32(bm);
+        if (lane == 0) {
+            float old_m = row_m[r];
+            float old_l = row_l[r];
+            float nm = fmaxf(old_m, bm);
+            s_new_m = nm;
+            row_alpha[r] = (old_l > 0.0f && isfinite(nm)) ? expf(old_m - nm) : 0.0f;
+            row_m[r] = nm;
+        }
+    }
+    __syncthreads();
+    float nm = s_new_m;
+
+    float ls = 0.0f;
+    for (int32_t j = threadIdx.x; j < kb; j += blockDim.x) {
+        float e = isfinite(nm) ? expf(sr[j] * scale - nm) : 0.0f;
+        ls += e;
+        pr[j] = __float2bfloat16(e);
+    }
+    ls = warp_sum_f32(ls);
+    if (lane == 0) sw[warp] = ls;
+    __syncthreads();
+    if (warp == 0) {
+        float bs = (lane < (blockDim.x >> 5)) ? sw[lane] : 0.0f;
+        bs = warp_sum_f32(bs);
+        if (lane == 0) {
+            row_l[r] = row_l[r] * row_alpha[r] + bs;
+        }
+    }
+}
+
+__global__ void vae_attn_init_rows_kernel(float* row_m, float* row_l, int32_t qb) {
+    int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < qb) { row_m[i] = -INFINITY; row_l[i] = 0.0f; }
+}
+
+__global__ void vae_attn_accum_kernel(
+    float* __restrict__ o_acc,
+    const float* __restrict__ o_tmp,
+    const float* __restrict__ row_alpha,
+    int32_t qb, int32_t D)
+{
+    int64_t total = static_cast<int64_t>(qb) * D;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int32_t r = static_cast<int32_t>(idx / D);
+    o_acc[idx] = o_acc[idx] * row_alpha[r] + o_tmp[idx];
+}
+
+__global__ void vae_attn_finalize_kernel(
+    const float* __restrict__ o_acc,
+    const float* __restrict__ row_l,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int32_t qb, int32_t D)
+{
+    int64_t total = static_cast<int64_t>(qb) * D;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int32_t r = static_cast<int32_t>(idx / D);
+    float inv_l = 1.0f / fmaxf(row_l[r], 1e-30f);
+    out_bf16[idx] = __float2bfloat16(o_acc[idx] * inv_l);
+}
+
+/* ---- Weight Structs ---- */
+struct GnW {
+    float* w = nullptr;
+    float* b = nullptr;
+    int32_t C = 0;
+};
+
+struct ConvW {
+    __nv_bfloat16* w = nullptr; /* [Cout_pad, K] row-major (K=Cin for 1x1, 9*Cin OHWI for 3x3) */
+    float* b = nullptr;         /* [Cout] F32 */
+    int32_t c_out = 0;
+    int32_t c_out_pad = 0;
+    int32_t c_in = 0;
+    int32_t ksz = 3;
+};
+
+struct ResBlockW {
+    GnW norm1, norm2;
+    ConvW conv1, conv2;
+    bool has_shortcut = false;
+    ConvW shortcut;
+};
+
+struct AttnBlockW {
+    GnW norm;
+    ConvW q, k, v, proj_out;
+};
+
+struct UpLevelW {
+    ResBlockW block[3];
+    bool has_upsample = false;
+    ConvW upsample;
+};
+
+/* Cached cuBLASLt BF16 GEMM (C/D either BF16 or F32, optional opA/opB). */
+struct VaeGemmKey {
+    int32_t M, N, K, flags; /* bit0: out_f32, bit1: trans_b_is_row_n (for P@V), bit2: beta1 */
+    bool operator==(const VaeGemmKey& o) const {
+        return M == o.M && N == o.N && K == o.K && flags == o.flags;
+    }
+};
+struct VaeGemmHash {
+    size_t operator()(const VaeGemmKey& k) const {
+        uint64_t h = static_cast<uint64_t>(k.M) * 0x9e3779b97f4a7c15ULL;
+        h ^= static_cast<uint64_t>(k.N) * 0xbf58476d1ce4e5b9ULL;
+        h ^= static_cast<uint64_t>(k.K) * 0x94d049bb133111ebULL;
+        h ^= static_cast<uint64_t>(k.flags);
+        return static_cast<size_t>(h ^ (h >> 30));
+    }
+};
+struct VaeCachedAlgo {
+    cublasLtMatmulAlgo_t algo{};
+    size_t ws_size = 0;
+};
+
+static std::vector<int32_t> make_tile_starts(int32_t total, int32_t tile, int32_t overlap) {
+    if (total <= tile) return {0};
+    int32_t stride = tile - overlap;
+    if (stride < 1) stride = 1;
+    std::vector<int32_t> starts;
+    for (int32_t s = 0; s < total - tile; s += stride) starts.push_back(s);
+    if (starts.empty() || starts.back() + tile < total) starts.push_back(total - tile);
+    return starts;
+}
+
+static std::vector<float> make_1d_hann_ramp(int32_t len, int32_t fade_l, int32_t fade_r) {
+    std::vector<float> w(static_cast<size_t>(len), 1.0f);
+    if (fade_l > 0) {
+        int32_t fl = (fade_l < len) ? fade_l : len;
+        for (int32_t i = 0; i < fl; ++i) {
+            float t = (static_cast<float>(i) + 0.5f) / static_cast<float>(fade_l);
+            float s = sinf(0.5f * kPiF * t);
+            w[static_cast<size_t>(i)] = s * s;
+        }
+    }
+    if (fade_r > 0) {
+        int32_t fr = (fade_r < len) ? fade_r : len;
+        for (int32_t i = 0; i < fr; ++i) {
+            float t = (static_cast<float>(i) + 0.5f) / static_cast<float>(fade_r);
+            float c = cosf(0.5f * kPiF * t);
+            w[static_cast<size_t>(len - fade_r + i)] *= (c * c);
+        }
+    }
+    return w;
+}
+
+static bool read_as_f32(const uint8_t* raw, const fdit::StTensorInfo& info, size_t n_elems, std::vector<float>& out) {
+    uint64_t nb = info.end - info.begin;
+    out.resize(n_elems);
+    if (info.dtype == "F32") {
+        if (nb != static_cast<uint64_t>(n_elems) * 4ULL) return false;
+        memcpy(out.data(), raw + info.begin, n_elems * 4u);
+        return true;
+    }
+    if (info.dtype == "BF16") {
+        if (nb != static_cast<uint64_t>(n_elems) * 2ULL) return false;
+        const uint8_t* p = raw + info.begin;
+        for (size_t i = 0; i < n_elems; ++i) {
+            uint16_t b = 0;
+            memcpy(&b, p + i * 2u, 2u);
+            uint32_t u = static_cast<uint32_t>(b) << 16;
+            float f = 0.0f;
+            memcpy(&f, &u, 4u);
+            out[i] = f;
+        }
+        return true;
+    }
+    return false;
+}
+
+static inline uint16_t f32_to_bf16_rn(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, 4u);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u); /* NaN */
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+} /* namespace */
+
+struct FditFlux2Vae {
+    cublasLtHandle_t lt = nullptr;
+    void* lt_ws = nullptr;
+    size_t lt_ws_bytes = 8ULL << 20; /* 8 MiB cuBLASLt workspace */
+    std::unordered_map<VaeGemmKey, VaeCachedAlgo, VaeGemmHash> algo_cache;
+
+    std::vector<void*> weight_allocs;
+    size_t weights_bytes = 0;
+
+    float* d_bn_mean = nullptr; /* [128] */
+    float* d_bn_std  = nullptr; /* [128] */
+    ConvW post_quant_conv;      /* 32 -> 32, 1x1 */
+    ConvW conv_in;              /* 32 -> 512, 3x3 */
+    ResBlockW mid_b1;           /* 512 -> 512 */
+    AttnBlockW mid_attn;        /* 512 */
+    ResBlockW mid_b2;           /* 512 -> 512 */
+    UpLevelW up[4];             /* up[3], up[2], up[1], up[0] */
+    GnW norm_out;               /* 128 */
+    ConvW conv_out;             /* 128 -> 3 (padded to 8), 3x3 */
+
+    /* Fixed tiny GroupNorm stats buffers (~16 KiB) */
+    float* d_gn_sum = nullptr;      /* [32] */
+    float* d_gn_var = nullptr;      /* [32] */
+    float* d_gn_eff_s = nullptr;    /* [512] */
+    float* d_gn_eff_b = nullptr;    /* [512] */
+    float* d_gn_gmean = nullptr;    /* [30 * 32] */
+    float* d_gn_gvar  = nullptr;    /* [30 * 32] */
+
+    /* Reusable tile activation scratch */
+    size_t cap_pix = 0;     /* max (th*16) * (tw*16) */
+    size_t cap_z_elems = 0; /* max 128 * th * tw */
+    size_t im2col_bytes = 0;
+    size_t scratch_bytes = 0;
+    __nv_bfloat16* d_buf_a = nullptr;  /* cap_pix * 256 * 2 (512M @ tile=64, 288M @ tile=48) */
+    __nv_bfloat16* d_buf_b = nullptr;  /* cap_pix * 128 * 2 (256M @ tile=64, 144M @ tile=48) */
+    uint8_t*       d_im2col = nullptr; /* ~48 MiB chunked norm-slab + im2col / online-softmax */
+    __nv_bfloat16* d_z_tile = nullptr; /* [128, th, tw] */
+    float*         d_rgb_tile = nullptr; /* [cap_pix, 3] F32 (12M @ tile=64, 6.75M @ tile=48) */
+
+    FditFlux2VaeStats stats{};
+
+    void free_scratch() {
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_buf_a); cf(d_buf_b); cf(d_im2col); cf(d_z_tile); cf(d_rgb_tile);
+        cap_pix = 0; cap_z_elems = 0; im2col_bytes = 0; scratch_bytes = 0;
+    }
+
+    bool ensure_scratch(int32_t max_th, int32_t max_tw) {
+        size_t need_pix = static_cast<size_t>(max_th) * 16u * static_cast<size_t>(max_tw) * 16u;
+        size_t need_z = static_cast<size_t>(128) * static_cast<size_t>(max_th) * static_cast<size_t>(max_tw);
+        /* Need enough im2col for at least 1 row of up.0 (W=16*tw, Cin=256) or up.1 (W=8*tw, Cin=512), plus 3 halo rows,
+         * and >= 16 MiB for online-softmax mid.attn_1 (512x4096 F32/BF16 tiles). */
+        size_t w_full = static_cast<size_t>(max_tw) * 16u;
+        size_t min_col_up0 = align_up(3u * w_full * 256u * 2u) + align_up(w_full * 9u * 256u * 2u);
+        size_t min_col_up1 = align_up(3u * (w_full / 2u) * 512u * 2u) + align_up((w_full / 2u) * 9u * 512u * 2u);
+        size_t need_im2col = 48ULL << 20;
+        if (min_col_up0 > need_im2col) need_im2col = align_up(min_col_up0, 1ULL << 20);
+        if (min_col_up1 > need_im2col) need_im2col = align_up(min_col_up1, 1ULL << 20);
+
+        if (need_pix <= cap_pix && need_z <= cap_z_elems && need_im2col <= im2col_bytes) return true;
+        free_scratch();
+        size_t ba = align_up(need_pix * 256u * 2u);
+        size_t bb = align_up(need_pix * 128u * 2u);
+        size_t zb = align_up(need_z * 2u);
+        size_t rb = align_up(need_pix * 3u * sizeof(float));
+        bool ok =
+            (cudaMalloc(&d_buf_a, ba) == cudaSuccess) &&
+            (cudaMalloc(&d_buf_b, bb) == cudaSuccess) &&
+            (cudaMalloc(&d_im2col, need_im2col) == cudaSuccess) &&
+            (cudaMalloc(&d_z_tile, zb) == cudaSuccess) &&
+            (cudaMalloc(&d_rgb_tile, rb) == cudaSuccess);
+        if (!ok) { free_scratch(); return false; }
+        cap_pix = need_pix;
+        cap_z_elems = need_z;
+        im2col_bytes = need_im2col;
+        scratch_bytes = ba + bb + need_im2col + zb + rb + lt_ws_bytes;
+        return true;
+    }
+
+    /* Row-major D[M, N] = X[M, K] @ W[N, K]^T (when pv_mode==false)
+     * or        D[M, N] = X[M, K] @ V[K, N]   (when pv_mode==true, for mid.attn_1 P @ V!). */
+    cudaError_t run_gemm(
+        const __nv_bfloat16* X, const __nv_bfloat16* W_or_V,
+        void* D, int32_t M, int32_t N, int32_t K,
+        bool out_f32, bool pv_mode, bool beta1, cudaStream_t stream)
+    {
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr, layD = nullptr;
+        auto cleanup = [&]() {
+            if (layD) cublasLtMatrixLayoutDestroy(layD);
+            if (layC) cublasLtMatrixLayoutDestroy(layC);
+            if (layB) cublasLtMatrixLayoutDestroy(layB);
+            if (layA) cublasLtMatrixLayoutDestroy(layA);
+            if (desc) cublasLtMatmulDescDestroy(desc);
+        };
+        if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
+            cleanup(); return cudaErrorUnknown;
+        }
+        cublasOperation_t opA = pv_mode ? CUBLAS_OP_N : CUBLAS_OP_T;
+        cublasOperation_t opB = CUBLAS_OP_N;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)) != CUBLAS_STATUS_SUCCESS) {
+            cleanup(); return cudaErrorUnknown;
+        }
+        cudaDataType_t dt_out = out_f32 ? CUDA_R_32F : CUDA_R_16BF;
+        cublasStatus_t ls = pv_mode
+            ? cublasLtMatrixLayoutCreate(&layA, CUDA_R_16BF, N, K, N)
+            : cublasLtMatrixLayoutCreate(&layA, CUDA_R_16BF, K, N, K);
+        if (ls != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&layB, CUDA_R_16BF, K, M, K) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&layC, dt_out, N, M, N) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&layD, dt_out, N, M, N) != CUBLAS_STATUS_SUCCESS) {
+            cleanup(); return cudaErrorInvalidValue;
+        }
+        int32_t flags = (out_f32 ? 1 : 0) | (pv_mode ? 2 : 0) | (beta1 ? 4 : 0);
+        VaeGemmKey key{M, N, K, flags};
+        cublasLtMatmulAlgo_t algo{};
+        bool found = false;
+        auto it = algo_cache.find(key);
+        if (it != algo_cache.end() && it->second.ws_size <= lt_ws_bytes) {
+            algo = it->second.algo;
+            found = true;
+        }
+        if (!found) {
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulHeuristicResult_t res{};
+            int n_ret = 0;
+            if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) { cleanup(); return cudaErrorUnknown; }
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes, sizeof(lt_ws_bytes));
+            cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, desc, layA, layB, layC, layD, pref, 1, &res, &n_ret);
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (hs != CUBLAS_STATUS_SUCCESS || n_ret <= 0) { cleanup(); return cudaErrorNotSupported; }
+            algo = res.algo;
+            if (algo_cache.size() < 2048u) algo_cache.emplace(key, VaeCachedAlgo{algo, res.workspaceSize});
+        }
+        float alpha = 1.0f;
+        float beta = beta1 ? 1.0f : 0.0f;
+        cublasStatus_t st = cublasLtMatmul(
+            lt, desc, &alpha, W_or_V, layA, X, layB, &beta, D, layC, D, layD,
+            &algo, lt_ws, lt_ws_bytes, stream);
+        cleanup();
+        return (st == CUBLAS_STATUS_SUCCESS) ? cudaSuccess : cudaErrorUnknown;
+    }
+
+    cudaError_t prepare_gn(const __nv_bfloat16* x, int32_t H, int32_t W, const GnW& gn,
+                           int32_t gn_idx, int32_t gn_mode, float gn_alpha, cudaStream_t stream)
+    {
+        int32_t npix = H * W;
+        cudaError_t e = cudaMemsetAsync(d_gn_sum, 0, kNumGroups * sizeof(float), stream);
+        if (e != cudaSuccess) return e;
+        e = cudaMemsetAsync(d_gn_var, 0, kNumGroups * sizeof(float), stream);
+        if (e != cudaSuccess) return e;
+        int64_t per_grp = static_cast<int64_t>(npix) * (gn.C >> 5);
+        int64_t gx = (per_grp + 255LL) / 256LL;
+        if (gx > 128LL) gx = 128LL;
+        dim3 grid(static_cast<uint32_t>(gx), static_cast<uint32_t>(kNumGroups));
+        vae_gn32_sum_kernel<<<grid, 256, 0, stream>>>(x, d_gn_sum, npix, gn.C);
+        vae_gn32_var_kernel<<<grid, 256, 0, stream>>>(x, d_gn_sum, d_gn_var, npix, gn.C);
+        float* gm = (gn_idx >= 0 && gn_idx < kNumGnLayers) ? (d_gn_gmean + gn_idx * kNumGroups) : nullptr;
+        float* gv = (gn_idx >= 0 && gn_idx < kNumGnLayers) ? (d_gn_gvar + gn_idx * kNumGroups) : nullptr;
+        vae_gn32_affine_kernel<<<(gn.C + 63) / 64, 64, 0, stream>>>(
+            d_gn_sum, d_gn_var, gm, gv, gn.w, gn.b, d_gn_eff_s, d_gn_eff_b, npix, gn.C, gn_mode, gn_alpha);
+        return cudaGetLastError();
+    }
+
+    /* Row-chunked Conv3x3 with optional fused GroupNorm+SiLU slab (NO extra full-tensor norm buffer!). */
+    cudaError_t run_conv3x3(
+        const __nv_bfloat16* x, __nv_bfloat16* out, int32_t H, int32_t W,
+        const ConvW& cv, const GnW* opt_gn, int32_t gn_idx, int32_t gn_mode, float gn_alpha,
+        const __nv_bfloat16* residual, bool out_rgb_f32, float* rgb_out, cudaStream_t stream)
+    {
+        cudaError_t e = cudaSuccess;
+        if (opt_gn) {
+            e = prepare_gn(x, H, W, *opt_gn, gn_idx, gn_mode, gn_alpha, stream);
+            if (e != cudaSuccess) return e;
+        }
+        const size_t row_in_bytes  = static_cast<size_t>(W) * static_cast<size_t>(cv.c_in) * 2u;
+        const size_t row_col_bytes = static_cast<size_t>(W) * static_cast<size_t>(cv.c_in) * 9u * 2u;
+        const size_t row_pad_bytes = out_rgb_f32 ? (static_cast<size_t>(W) * 8u * 2u) : 0u;
+        const size_t halo_bytes    = opt_gn ? align_up(2u * row_in_bytes) : 0u;
+        const size_t per_row_bytes = (opt_gn ? row_in_bytes : 0u) + row_col_bytes + row_pad_bytes;
+        const size_t avail = (im2col_bytes > halo_bytes + 1024u) ? (im2col_bytes - halo_bytes - 1024u) : 0u;
+        int32_t h_chunk = static_cast<int32_t>(avail / per_row_bytes);
+        if (h_chunk < 1) h_chunk = 1;
+        if (h_chunk > H) h_chunk = H;
+
+        for (int32_t y0 = 0; y0 < H; y0 += h_chunk) {
+            int32_t ch = H - y0;
+            if (ch > h_chunk) ch = h_chunk;
+            int32_t slab_y0 = (y0 > 0) ? (y0 - 1) : 0;
+            int32_t slab_y1 = (y0 + ch < H) ? (y0 + ch + 1) : H;
+            int32_t slab_h  = slab_y1 - slab_y0;
+
+            size_t off = 0;
+            const __nv_bfloat16* slab_ptr = x + static_cast<int64_t>(slab_y0) * W * cv.c_in;
+            if (opt_gn) {
+                __nv_bfloat16* norm_slab = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
+                off = align_up(off + static_cast<size_t>(slab_h) * row_in_bytes);
+                int64_t ne = static_cast<int64_t>(slab_h) * W * cv.c_in;
+                int64_t blk = (ne + 255LL) / 256LL;
+                if (blk > 4096LL) blk = 4096LL;
+                vae_apply_gn_rows_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(
+                    x, d_gn_eff_s, d_gn_eff_b, norm_slab, W, cv.c_in, slab_y0, slab_h, /*do_silu=*/1);
+                slab_ptr = norm_slab;
+            }
+            __nv_bfloat16* col_ptr = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
+            off = align_up(off + static_cast<size_t>(ch) * row_col_bytes);
+            int64_t col_vecs = static_cast<int64_t>(ch) * W * 9LL * (cv.c_in >> 3);
+            int64_t cblk = (col_vecs + 255LL) / 256LL;
+            if (cblk > 8192LL) cblk = 8192LL;
+            vae_im2col_3x3_slab_kernel<<<static_cast<uint32_t>(cblk), 256, 0, stream>>>(
+                slab_ptr, col_ptr, H, W, cv.c_in, y0, ch, slab_y0);
+
+            int32_t m_pix = ch * W;
+            if (out_rgb_f32) {
+                __nv_bfloat16* pad8 = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
+                e = run_gemm(col_ptr, cv.w, pad8, m_pix, cv.c_out_pad, 9 * cv.c_in, false, false, false, stream);
+                if (e != cudaSuccess) return e;
+                vae_conv_out_rgb_kernel<<<(m_pix + 255) / 256, 256, 0, stream>>>(
+                    pad8, cv.b, rgb_out + static_cast<int64_t>(y0) * W * 3LL, m_pix);
+            } else {
+                __nv_bfloat16* dst_p = out + static_cast<int64_t>(y0) * W * cv.c_out;
+                const __nv_bfloat16* res_p = residual ? (residual + static_cast<int64_t>(y0) * W * cv.c_out) : nullptr;
+                const bool use_beta1 = (res_p != nullptr && res_p == dst_p);
+                e = run_gemm(col_ptr, cv.w, dst_p, m_pix, cv.c_out, 9 * cv.c_in, false, false, use_beta1, stream);
+                if (e != cudaSuccess) return e;
+                int64_t oe = static_cast<int64_t>(m_pix) * cv.c_out;
+                int64_t oblk = (oe + 255LL) / 256LL;
+                if (oblk > 4096LL) oblk = 4096LL;
+                vae_add_bias_bf16_kernel<<<static_cast<uint32_t>(oblk), 256, 0, stream>>>(
+                    dst_p, cv.b, use_beta1 ? nullptr : res_p, m_pix, cv.c_out);
+            }
+            e = cudaGetLastError();
+            if (e != cudaSuccess) return e;
+        }
+        return cudaSuccess;
+    }
+
+    /* Fused 2x nearest upsample + 3x3 conv from src [Hin, Win, C] -> dst [2*Hin, 2*Win, C]. */
+    cudaError_t run_upsample_conv3x3(
+        const __nv_bfloat16* src, __nv_bfloat16* dst, int32_t Hin, int32_t Win,
+        const ConvW& cv, cudaStream_t stream)
+    {
+        int32_t Hout = Hin << 1;
+        int32_t Wout = Win << 1;
+        size_t row_col_bytes = static_cast<size_t>(Wout) * static_cast<size_t>(cv.c_in) * 9u * 2u;
+        int32_t h_chunk = static_cast<int32_t>(im2col_bytes / row_col_bytes);
+        if (h_chunk < 1) h_chunk = 1;
+        if (h_chunk > Hout) h_chunk = Hout;
+        __nv_bfloat16* col_ptr = reinterpret_cast<__nv_bfloat16*>(d_im2col);
+        for (int32_t y0 = 0; y0 < Hout; y0 += h_chunk) {
+            int32_t ch = Hout - y0;
+            if (ch > h_chunk) ch = h_chunk;
+            int64_t vecs = static_cast<int64_t>(ch) * Wout * 9LL * (cv.c_in >> 3);
+            int64_t blk = (vecs + 255LL) / 256LL;
+            if (blk > 8192LL) blk = 8192LL;
+            vae_im2col_3x3_upsample2x_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(
+                src, col_ptr, Hin, Win, cv.c_in, y0, ch);
+            int32_t m_pix = ch * Wout;
+            __nv_bfloat16* dp = dst + static_cast<int64_t>(y0) * Wout * cv.c_out;
+            cudaError_t e = run_gemm(col_ptr, cv.w, dp, m_pix, cv.c_out, 9 * cv.c_in, false, false, false, stream);
+            if (e != cudaSuccess) return e;
+            int64_t oe = static_cast<int64_t>(m_pix) * cv.c_out;
+            int64_t oblk = (oe + 255LL) / 256LL;
+            if (oblk > 4096LL) oblk = 4096LL;
+            vae_add_bias_bf16_kernel<<<static_cast<uint32_t>(oblk), 256, 0, stream>>>(dp, cv.b, nullptr, m_pix, cv.c_out);
+            e = cudaGetLastError();
+            if (e != cudaSuccess) return e;
+        }
+        return cudaSuccess;
+    }
+
+    cudaError_t run_conv1x1(
+        const __nv_bfloat16* x, __nv_bfloat16* out, int32_t npix,
+        const ConvW& cv, bool add_to_out, cudaStream_t stream)
+    {
+        cudaError_t e = run_gemm(x, cv.w, out, npix, cv.c_out, cv.c_in, false, false, add_to_out, stream);
+        if (e != cudaSuccess) return e;
+        int64_t oe = static_cast<int64_t>(npix) * cv.c_out;
+        int64_t oblk = (oe + 255LL) / 256LL;
+        if (oblk > 4096LL) oblk = 4096LL;
+        vae_add_bias_bf16_kernel<<<static_cast<uint32_t>(oblk), 256, 0, stream>>>(out, cv.b, nullptr, npix, cv.c_out);
+        return cudaGetLastError();
+    }
+
+    /* ResBlock: input in d_buf_a [H, W, Cin] -> output in d_buf_a [H, W, Cout] using d_buf_b as h! */
+    cudaError_t run_resblock(
+        const ResBlockW& rb, int32_t H, int32_t W,
+        int32_t& gn_cursor, int32_t gn_mode, float gn_alpha, cudaStream_t stream)
+    {
+        int32_t g1 = gn_cursor++;
+        int32_t g2 = gn_cursor++;
+        /* 1. h (d_buf_b) = conv1(silu(norm1(x in d_buf_a))) */
+        cudaError_t e = run_conv3x3(d_buf_a, d_buf_b, H, W, rb.conv1, &rb.norm1, g1, gn_mode, gn_alpha,
+                                    nullptr, false, nullptr, stream);
+        if (e != cudaSuccess) return e;
+
+        /* 2. If Cin == 2*Cout (512->256 or 256->128), overwrite first half of d_buf_a with nin_shortcut(x)
+         *    chunk-by-chunk via d_im2col staging (mathematically 100% disjoint, ZERO extra VRAM!). */
+        if (rb.has_shortcut) {
+            int32_t npix = H * W;
+            int32_t chunk_pix = static_cast<int32_t>(im2col_bytes / (static_cast<size_t>(rb.shortcut.c_out) * 2u));
+            if (chunk_pix < 1) chunk_pix = 1;
+            if (chunk_pix > npix) chunk_pix = npix;
+            __nv_bfloat16* stg = reinterpret_cast<__nv_bfloat16*>(d_im2col);
+            for (int32_t p0 = 0; p0 < npix; p0 += chunk_pix) {
+                int32_t cp = npix - p0;
+                if (cp > chunk_pix) cp = chunk_pix;
+                const __nv_bfloat16* xp = d_buf_a + static_cast<int64_t>(p0) * rb.shortcut.c_in;
+                e = run_conv1x1(xp, stg, cp, rb.shortcut, false, stream);
+                if (e != cudaSuccess) return e;
+                __nv_bfloat16* dp = d_buf_a + static_cast<int64_t>(p0) * rb.shortcut.c_out;
+                e = cudaMemcpyAsync(dp, stg, static_cast<size_t>(cp) * static_cast<size_t>(rb.shortcut.c_out) * 2u,
+                                    cudaMemcpyDeviceToDevice, stream);
+                if (e != cudaSuccess) return e;
+            }
+        }
+
+        /* 3. d_buf_a = conv2(silu(norm2(h in d_buf_b))) + d_buf_a (in-place residual!) */
+        return run_conv3x3(d_buf_b, d_buf_a, H, W, rb.conv2, &rb.norm2, g2, gn_mode, gn_alpha,
+                           d_buf_a, false, nullptr, stream);
+    }
+
+    /* Mid self-attention (D=512, single head, exact FP32 online softmax via cuBLASLt BF16 Tensor Cores!).
+     * Input/output in d_buf_a [H, W, 512]; Q, K, V, norm packed in d_buf_b (4*16=64 MiB <= 256 MiB!). */
+    cudaError_t run_mid_attn(int32_t H, int32_t W, int32_t& gn_cursor, int32_t gn_mode, float gn_alpha, cudaStream_t stream) {
+        const int32_t N = H * W;
+        const int32_t D = 512;
+        int32_t gi = gn_cursor++;
+        cudaError_t e = prepare_gn(d_buf_a, H, W, mid_attn.norm, gi, gn_mode, gn_alpha, stream);
+        if (e != cudaSuccess) return e;
+
+        size_t stride_e = align_up(static_cast<size_t>(N) * D * 2u) / 2u;
+        __nv_bfloat16* d_q    = d_buf_b;
+        __nv_bfloat16* d_k    = d_buf_b + stride_e;
+        __nv_bfloat16* d_v    = d_buf_b + 2u * stride_e;
+        __nv_bfloat16* d_norm = d_buf_b + 3u * stride_e;
+
+        int64_t ne = static_cast<int64_t>(N) * D;
+        int64_t blk = (ne + 255LL) / 256LL;
+        if (blk > 4096LL) blk = 4096LL;
+        vae_apply_gn_rows_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(
+            d_buf_a, d_gn_eff_s, d_gn_eff_b, d_norm, W, D, 0, H, /*do_silu=*/0);
+
+        e = run_conv1x1(d_norm, d_q, N, mid_attn.q, false, stream); if (e != cudaSuccess) return e;
+        e = run_conv1x1(d_norm, d_k, N, mid_attn.k, false, stream); if (e != cudaSuccess) return e;
+        e = run_conv1x1(d_norm, d_v, N, mid_attn.v, false, stream); if (e != cudaSuccess) return e;
+
+        /* Partition d_im2col (~14.01 MiB total <= 48 MiB) for tiled online-softmax attention! */
+        constexpr int32_t kQBlk = 512;
+        constexpr int32_t kKBlk = 4096;
+        size_t off = 0;
+        float* d_s         = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + size_t(kQBlk) * kKBlk * 4u);
+        __nv_bfloat16* d_p = reinterpret_cast<__nv_bfloat16*>(d_im2col + off); off = align_up(off + size_t(kQBlk) * kKBlk * 2u);
+        float* d_o_acc     = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + size_t(kQBlk) * D * 4u);
+        float* d_o_tmp     = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + size_t(kQBlk) * D * 4u);
+        float* d_rm        = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + size_t(kQBlk) * 4u);
+        float* d_rl        = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + size_t(kQBlk) * 4u);
+        float* d_ra        = reinterpret_cast<float*>(d_im2col + off);
+
+        const float scale = rsqrtf(static_cast<float>(D));
+        __nv_bfloat16* d_aout = d_norm; /* reuse dead d_norm */
+        for (int32_t q0 = 0; q0 < N; q0 += kQBlk) {
+            int32_t qb = (N - q0 < kQBlk) ? (N - q0) : kQBlk;
+            vae_attn_init_rows_kernel<<<(qb + 63) / 64, 64, 0, stream>>>(d_rm, d_rl, qb);
+            e = cudaMemsetAsync(d_o_acc, 0, static_cast<size_t>(qb) * D * sizeof(float), stream);
+            if (e != cudaSuccess) return e;
+            const __nv_bfloat16* qp = d_q + static_cast<int64_t>(q0) * D;
+            for (int32_t k0 = 0; k0 < N; k0 += kKBlk) {
+                int32_t kb = (N - k0 < kKBlk) ? (N - k0) : kKBlk;
+                const __nv_bfloat16* kp = d_k + static_cast<int64_t>(k0) * D;
+                const __nv_bfloat16* vp = d_v + static_cast<int64_t>(k0) * D;
+                e = run_gemm(qp, kp, d_s, qb, kb, D, /*out_f32=*/true, /*pv_mode=*/false, /*beta1=*/false, stream);
+                if (e != cudaSuccess) return e;
+                vae_online_softmax_kernel<<<static_cast<uint32_t>(qb), 256, 0, stream>>>(
+                    d_s, d_p, d_rm, d_rl, d_ra, qb, kb, scale);
+                e = run_gemm(d_p, vp, d_o_tmp, qb, D, kb, /*out_f32=*/true, /*pv_mode=*/true, /*beta1=*/false, stream);
+                if (e != cudaSuccess) return e;
+                int32_t qd = qb * D;
+                vae_attn_accum_kernel<<<(qd + 255) / 256, 256, 0, stream>>>(d_o_acc, d_o_tmp, d_ra, qb, D);
+            }
+            int32_t qd = qb * D;
+            vae_attn_finalize_kernel<<<(qd + 255) / 256, 256, 0, stream>>>(
+                d_o_acc, d_rl, d_aout + static_cast<int64_t>(q0) * D, qb, D);
+            e = cudaGetLastError();
+            if (e != cudaSuccess) return e;
+        }
+        /* proj_out + residual into d_buf_a */
+        return run_conv1x1(d_aout, d_buf_a, N, mid_attn.proj_out, /*add_to_out=*/true, stream);
+    }
+
+    /* Decode contiguous device tile d_z_tile [128, th, tw] -> d_rgb_tile [th*16, tw*16, 3] F32 in [0,1].
+     * When need_rgb == false (GN record pass), runs through norm_out stats and skips conv_out! */
+    cudaError_t decode_tile(int32_t th, int32_t tw, int32_t gn_mode, float gn_alpha, bool need_rgb, cudaStream_t stream) {
+        int32_t H = th * 2;
+        int32_t W = tw * 2;
+        int64_t zn = static_cast<int64_t>(th) * tw * 128LL;
+        vae_bn_unpatchify_kernel<<<static_cast<uint32_t>((zn + 255LL) / 256LL), 256, 0, stream>>>(
+            d_z_tile, d_bn_mean, d_bn_std, d_buf_a, th, tw);
+        cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
+
+        /* post_quant_conv (32->32 1x1): buf_a -> buf_b */
+        e = run_conv1x1(d_buf_a, d_buf_b, H * W, post_quant_conv, false, stream);
+        if (e != cudaSuccess) return e;
+        /* conv_in (32->512 3x3): buf_b -> buf_a */
+        e = run_conv3x3(d_buf_b, d_buf_a, H, W, conv_in, nullptr, -1, 0, 0.0f, nullptr, false, nullptr, stream);
+        if (e != cudaSuccess) return e;
+
+        int32_t gn_cur = 0;
+        e = run_resblock(mid_b1, H, W, gn_cur, gn_mode, gn_alpha, stream); if (e != cudaSuccess) return e;
+        e = run_mid_attn(H, W, gn_cur, gn_mode, gn_alpha, stream);         if (e != cudaSuccess) return e;
+        e = run_resblock(mid_b2, H, W, gn_cur, gn_mode, gn_alpha, stream); if (e != cudaSuccess) return e;
+
+        for (int lvl = 3; lvl >= 0; --lvl) {
+            for (int bi = 0; bi < 3; ++bi) {
+                e = run_resblock(up[lvl].block[bi], H, W, gn_cur, gn_mode, gn_alpha, stream);
+                if (e != cudaSuccess) return e;
+            }
+            if (up[lvl].has_upsample) {
+                /* Save compact source [H, W, C] into d_buf_b (<= 128 MiB @ up.1!), then fused upsample+conv -> d_buf_a! */
+                size_t src_b = static_cast<size_t>(H) * static_cast<size_t>(W) * static_cast<size_t>(up[lvl].upsample.c_in) * 2u;
+                e = cudaMemcpyAsync(d_buf_b, d_buf_a, src_b, cudaMemcpyDeviceToDevice, stream);
+                if (e != cudaSuccess) return e;
+                e = run_upsample_conv3x3(d_buf_b, d_buf_a, H, W, up[lvl].upsample, stream);
+                if (e != cudaSuccess) return e;
+                H <<= 1;
+                W <<= 1;
+            }
+        }
+        int32_t gn_last = gn_cur++;
+        if (!need_rgb) {
+            return prepare_gn(d_buf_a, H, W, norm_out, gn_last, gn_mode, gn_alpha, stream);
+        }
+        return run_conv3x3(d_buf_a, nullptr, H, W, conv_out, &norm_out, gn_last, gn_mode, gn_alpha,
+                           nullptr, /*out_rgb_f32=*/true, d_rgb_tile, stream);
+    }
+
+    ~FditFlux2Vae() {
+        free_scratch();
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_gn_sum); cf(d_gn_var); cf(d_gn_eff_s); cf(d_gn_eff_b); cf(d_gn_gmean); cf(d_gn_gvar);
+        cf(lt_ws);
+        for (void* p : weight_allocs) cudaFree(p);
+        weight_allocs.clear();
+        if (lt) { cublasLtDestroy(lt); lt = nullptr; }
+    }
+};
+
+extern "C" {
+
+FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Vae** out_vae) {
+    if (!safetensors_path || !out_vae) return -1;
+    *out_vae = nullptr;
+
+    FditFlux2Vae* vae = nullptr;
+    try {
+        auto t0 = std::chrono::steady_clock::now();
+        fdit::MappedFile mf;
+        if (!mf.open_ro(safetensors_path)) return -2;
+
+        uint64_t data_base = 0;
+        std::unordered_map<std::string, fdit::StTensorInfo> hdr;
+        if (!fdit::parse_safetensors_header(mf.data, mf.size, data_base, hdr)) return -3;
+
+        vae = new (std::nothrow) FditFlux2Vae();
+        if (!vae) return -4;
+        if (cublasLtCreate(&vae->lt) != CUBLAS_STATUS_SUCCESS) { delete vae; return -4; }
+        if (cudaMalloc(&vae->lt_ws, vae->lt_ws_bytes) != cudaSuccess) { delete vae; return -5; }
+
+        const uint8_t* raw = mf.data + data_base;
+        auto upload = [&](const void* src, size_t nb, void** dst) -> bool {
+            void* p = nullptr;
+            if (cudaMalloc(&p, nb) != cudaSuccess) return false;
+            if (cudaMemcpy(p, src, nb, cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(p); return false; }
+            vae->weight_allocs.push_back(p);
+            vae->weights_bytes += nb;
+            *dst = p;
+            return true;
+        };
+
+        auto load_vec_f32 = [&](const std::string& key, int32_t len, std::vector<float>& out) -> bool {
+            auto it = hdr.find(key);
+            if (it == hdr.end() || it->second.shape.size() != 1 || it->second.shape[0] != len) return false;
+            return read_as_f32(raw, it->second, static_cast<size_t>(len), out);
+        };
+
+        auto load_gn = [&](const std::string& prefix, int32_t C, GnW& dst) -> bool {
+            std::vector<float> hw, hb;
+            if (!load_vec_f32(prefix + ".weight", C, hw) || !load_vec_f32(prefix + ".bias", C, hb)) return false;
+            void *dw = nullptr, *db = nullptr;
+            if (!upload(hw.data(), hw.size() * 4u, &dw) || !upload(hb.data(), hb.size() * 4u, &db)) return false;
+            dst.w = static_cast<float*>(dw);
+            dst.b = static_cast<float*>(db);
+            dst.C = C;
+            return true;
+        };
+
+        auto load_conv = [&](const std::string& prefix, int32_t co, int32_t ci, int32_t ksz,
+                             int32_t co_pad, ConvW& dst) -> bool {
+            auto iw = hdr.find(prefix + ".weight");
+            if (iw == hdr.end() || iw->second.shape.size() != 4) return false;
+            if (iw->second.shape[0] != co || iw->second.shape[1] != ci ||
+                iw->second.shape[2] != ksz || iw->second.shape[3] != ksz) return false;
+            std::vector<float> hw, hb;
+            size_t nw = static_cast<size_t>(co) * ci * ksz * ksz;
+            if (!read_as_f32(raw, iw->second, nw, hw)) return false;
+            if (!load_vec_f32(prefix + ".bias", co, hb)) return false;
+
+            /* Convert OIHW -> OHWI BF16 [co_pad, ksz*ksz*ci] so im2col matches contiguous Cin slices! */
+            int32_t K = ksz * ksz * ci;
+            std::vector<uint16_t> w_bf16(static_cast<size_t>(co_pad) * K, 0u);
+            for (int32_t o = 0; o < co; ++o) {
+                for (int32_t kh = 0; kh < ksz; ++kh) {
+                    for (int32_t kw = 0; kw < ksz; ++kw) {
+                        int32_t kbase = (kh * ksz + kw) * ci;
+                        for (int32_t i = 0; i < ci; ++i) {
+                            size_t src_i = ((static_cast<size_t>(o) * ci + i) * ksz + kh) * ksz + kw;
+                            w_bf16[static_cast<size_t>(o) * K + kbase + i] = f32_to_bf16_rn(hw[src_i]);
+                        }
+                    }
+                }
+            }
+            void *dw = nullptr, *db = nullptr;
+            if (!upload(w_bf16.data(), w_bf16.size() * 2u, &dw) ||
+                !upload(hb.data(), hb.size() * 4u, &db)) return false;
+            dst.w = static_cast<__nv_bfloat16*>(dw);
+            dst.b = static_cast<float*>(db);
+            dst.c_out = co;
+            dst.c_out_pad = co_pad;
+            dst.c_in = ci;
+            dst.ksz = ksz;
+            return true;
+        };
+
+        auto load_res = [&](const std::string& p, int32_t ci, int32_t co, ResBlockW& rb) -> bool {
+            bool ok = load_gn(p + ".norm1", ci, rb.norm1) &&
+                      load_conv(p + ".conv1", co, ci, 3, co, rb.conv1) &&
+                      load_gn(p + ".norm2", co, rb.norm2) &&
+                      load_conv(p + ".conv2", co, co, 3, co, rb.conv2);
+            if (!ok) return false;
+            rb.has_shortcut = (ci != co);
+            if (rb.has_shortcut) {
+                if (ci != 2 * co) return false;
+                if (!load_conv(p + ".nin_shortcut", co, ci, 1, co, rb.shortcut)) return false;
+            }
+            return true;
+        };
+
+        /* 1. BatchNorm stats (128 channels) */
+        std::vector<float> bn_m, bn_v;
+        if (!load_vec_f32("bn.running_mean", 128, bn_m) || !load_vec_f32("bn.running_var", 128, bn_v)) {
+            delete vae; return -6;
+        }
+        std::vector<float> bn_s(128);
+        for (int i = 0; i < 128; ++i) {
+            if (!isfinite(bn_m[i]) || !isfinite(bn_v[i]) || bn_v[i] < 0.0f) { delete vae; return -6; }
+            bn_s[i] = sqrtf(bn_v[i] + kBnEps);
+        }
+        void *dm = nullptr, *ds = nullptr;
+        if (!upload(bn_m.data(), 128 * 4u, &dm) || !upload(bn_s.data(), 128 * 4u, &ds)) { delete vae; return -5; }
+        vae->d_bn_mean = static_cast<float*>(dm);
+        vae->d_bn_std  = static_cast<float*>(ds);
+
+        /* 2. post_quant_conv (supports both decoder.post_quant_conv and post_quant_conv) + conv_in */
+        bool has_dec_pqc = (hdr.find("decoder.post_quant_conv.weight") != hdr.end());
+        std::string pqc_key = has_dec_pqc ? "decoder.post_quant_conv" : "post_quant_conv";
+        if (!load_conv(pqc_key, 32, 32, 1, 32, vae->post_quant_conv) ||
+            !load_conv("decoder.conv_in", 512, 32, 3, 512, vae->conv_in)) {
+            delete vae; return -6;
+        }
+
+        /* 3. mid */
+        if (!load_res("decoder.mid.block_1", 512, 512, vae->mid_b1) ||
+            !load_gn("decoder.mid.attn_1.norm", 512, vae->mid_attn.norm) ||
+            !load_conv("decoder.mid.attn_1.q", 512, 512, 1, 512, vae->mid_attn.q) ||
+            !load_conv("decoder.mid.attn_1.k", 512, 512, 1, 512, vae->mid_attn.k) ||
+            !load_conv("decoder.mid.attn_1.v", 512, 512, 1, 512, vae->mid_attn.v) ||
+            !load_conv("decoder.mid.attn_1.proj_out", 512, 512, 1, 512, vae->mid_attn.proj_out) ||
+            !load_res("decoder.mid.block_2", 512, 512, vae->mid_b2)) {
+            delete vae; return -7;
+        }
+
+        /* 4. up.3..0 */
+        const int32_t ch_in_lvl[4]  = {256, 512, 512, 512};
+        const int32_t ch_out_lvl[4] = {128, 256, 512, 512};
+        for (int lvl = 3; lvl >= 0; --lvl) {
+            std::string lp = "decoder.up." + std::to_string(lvl);
+            int32_t ci = ch_in_lvl[lvl], co = ch_out_lvl[lvl];
+            if (!load_res(lp + ".block.0", ci, co, vae->up[lvl].block[0]) ||
+                !load_res(lp + ".block.1", co, co, vae->up[lvl].block[1]) ||
+                !load_res(lp + ".block.2", co, co, vae->up[lvl].block[2])) {
+                delete vae; return -8;
+            }
+            vae->up[lvl].has_upsample = (lvl > 0);
+            if (lvl > 0) {
+                if (!load_conv(lp + ".upsample.conv", co, co, 3, co, vae->up[lvl].upsample)) {
+                    delete vae; return -8;
+                }
+            }
+        }
+
+        /* 5. norm_out + conv_out (pad 3 -> 8 for 16-B aligned BF16 Tensor Core GEMM!) */
+        if (!load_gn("decoder.norm_out", 128, vae->norm_out) ||
+            !load_conv("decoder.conv_out", 3, 128, 3, 8, vae->conv_out)) {
+            delete vae; return -9;
+        }
+
+        /* 6. Fixed GN reduction scratch */
+        bool gok =
+            (cudaMalloc(&vae->d_gn_sum, kNumGroups * sizeof(float)) == cudaSuccess) &&
+            (cudaMalloc(&vae->d_gn_var, kNumGroups * sizeof(float)) == cudaSuccess) &&
+            (cudaMalloc(&vae->d_gn_eff_s, 512 * sizeof(float)) == cudaSuccess) &&
+            (cudaMalloc(&vae->d_gn_eff_b, 512 * sizeof(float)) == cudaSuccess) &&
+            (cudaMalloc(&vae->d_gn_gmean, kNumGnLayers * kNumGroups * sizeof(float)) == cudaSuccess) &&
+            (cudaMalloc(&vae->d_gn_gvar,  kNumGnLayers * kNumGroups * sizeof(float)) == cudaSuccess);
+        if (!gok) { delete vae; return -5; }
+
+        /* Drain default-stream H2D weight copies before caller uses non-blocking stream! */
+        if (cudaStreamSynchronize(nullptr) != cudaSuccess) { delete vae; return -10; }
+
+        vae->stats.load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        vae->stats.weights_vram_bytes = vae->weights_bytes;
+        *out_vae = vae;
+        return 0;
+    } catch (...) {
+        delete vae;
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
+    FditFlux2Vae* vae,
+    const void* latent_bf16,
+    int32_t is_device_ptr,
+    int32_t lat_h,
+    int32_t lat_w,
+    int32_t tile_latent,
+    int32_t overlap_latent,
+    int32_t sync_groupnorm,
+    float gn_blend_alpha,
+    uint8_t* out_rgb8_host,
+    cudaStream_t stream)
+{
+    if (!vae || !latent_bf16 || !out_rgb8_host) return -1;
+    if (lat_h <= 0 || lat_w <= 0 || lat_h > 1024 || lat_w > 1024) return -1;
+    if (!isfinite(gn_blend_alpha)) return -1;
+    if (gn_blend_alpha < 0.0f) gn_blend_alpha = 0.0f;
+    if (gn_blend_alpha > 1.0f) gn_blend_alpha = 1.0f;
+
+    if (tile_latent <= 0) tile_latent = 64;
+    if (tile_latent < 8) tile_latent = 8;
+    if (tile_latent > 128) tile_latent = 128;
+    if (overlap_latent < 0) overlap_latent = 12;
+    if (overlap_latent >= tile_latent) overlap_latent = tile_latent - 1;
+
+    try {
+        auto t0 = std::chrono::steady_clock::now();
+        constexpr int32_t kScale = 16;
+        const int32_t out_h = lat_h * kScale;
+        const int32_t out_w = lat_w * kScale;
+
+        std::vector<int32_t> ys = make_tile_starts(lat_h, tile_latent, overlap_latent);
+        std::vector<int32_t> xs = make_tile_starts(lat_w, tile_latent, overlap_latent);
+        const bool multi_tile = (ys.size() * xs.size()) > 1u;
+        const bool do_sync_gn = multi_tile && (sync_groupnorm != 0);
+
+        int32_t max_th = (lat_h < tile_latent) ? lat_h : tile_latent;
+        int32_t max_tw = (lat_w < tile_latent) ? lat_w : tile_latent;
+        int32_t sh = 1, sw = 1, ph = 0, pw = 0;
+        if (do_sync_gn) {
+            sh = (lat_h + 47) / 48; if (sh < 1) sh = 1;
+            sw = (lat_w + 47) / 48; if (sw < 1) sw = 1;
+            ph = (lat_h + sh - 1) / sh;
+            pw = (lat_w + sw - 1) / sw;
+            if (ph > max_th) max_th = ph;
+            if (pw > max_tw) max_tw = pw;
+        }
+        if (!vae->ensure_scratch(max_th, max_tw)) return -3;
+
+        std::vector<uint16_t> h_tile_stage;
+        auto upload_sub = [&](int32_t y0, int32_t x0, int32_t sy, int32_t sx, int32_t th, int32_t tw) -> cudaError_t {
+            if (is_device_ptr != 0) {
+                int64_t tot = static_cast<int64_t>(128) * th * tw;
+                vae_extract_latent_kernel<<<static_cast<uint32_t>((tot + 255LL) / 256LL), 256, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(latent_bf16), vae->d_z_tile,
+                    lat_h, lat_w, y0, x0, sy, sx, th, tw);
+                return cudaGetLastError();
+            }
+            const uint16_t* hs = static_cast<const uint16_t*>(latent_bf16);
+            h_tile_stage.resize(static_cast<size_t>(128) * th * tw);
+            for (int32_t c = 0; c < 128; ++c) {
+                const uint16_t* sc = hs + static_cast<size_t>(c) * lat_h * lat_w;
+                uint16_t* dc = h_tile_stage.data() + static_cast<size_t>(c) * th * tw;
+                for (int32_t ty = 0; ty < th; ++ty) {
+                    const uint16_t* sr = sc + static_cast<size_t>(y0 + ty * sy) * lat_w + x0;
+                    uint16_t* dr = dc + static_cast<size_t>(ty) * tw;
+                    if (sx == 1) {
+                        memcpy(dr, sr, static_cast<size_t>(tw) * 2u);
+                    } else {
+                        for (int32_t tx = 0; tx < tw; ++tx) dr[tx] = sr[tx * sx];
+                    }
+                }
+            }
+            cudaError_t ce = cudaMemcpyAsync(vae->d_z_tile, h_tile_stage.data(),
+                                             h_tile_stage.size() * 2u, cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) return ce;
+            return cudaStreamSynchronize(stream);
+        };
+
+        /* 1. Optional variance-preserving strided proxy pass for global GroupNorm stats */
+        int32_t gn_mode = 0;
+        if (do_sync_gn) {
+            cudaError_t e = upload_sub(0, 0, sh, sw, ph, pw);
+            if (e != cudaSuccess) return -10;
+            e = vae->decode_tile(ph, pw, /*gn_mode=*/1, gn_blend_alpha, /*need_rgb=*/false, stream);
+            if (e != cudaSuccess) return -11;
+            gn_mode = 2;
+        }
+
+        auto f_to_u8 = [](float v) -> uint8_t {
+            if (v <= 0.0f) return 0u;
+            if (v >= 1.0f) return 255u;
+            int iv = static_cast<int>(nearbyintf(v * 255.0f));
+            if (iv < 0) iv = 0;
+            if (iv > 255) iv = 255;
+            return static_cast<uint8_t>(iv);
+        };
+
+        std::vector<float> h_rgb_tile;
+        if (!multi_tile) {
+            cudaError_t e = upload_sub(0, 0, 1, 1, lat_h, lat_w);
+            if (e != cudaSuccess) return -12;
+            e = vae->decode_tile(lat_h, lat_w, 0, 0.0f, true, stream);
+            if (e != cudaSuccess) return -13;
+            size_t np = static_cast<size_t>(out_h) * out_w;
+            h_rgb_tile.resize(np * 3u);
+            e = cudaMemcpyAsync(h_rgb_tile.data(), vae->d_rgb_tile, np * 3u * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream);
+            if (e != cudaSuccess) return -14;
+            e = cudaStreamSynchronize(stream);
+            if (e != cudaSuccess) return -14;
+            for (size_t i = 0; i < np * 3u; ++i) out_rgb8_host[i] = f_to_u8(h_rgb_tile[i]);
+        } else {
+            size_t full_pix = static_cast<size_t>(out_h) * out_w;
+            std::vector<float> acc(full_pix * 3u, 0.0f);
+            std::vector<float> wsum(full_pix, 0.0f);
+
+            for (size_t yi = 0; yi < ys.size(); ++yi) {
+                int32_t y0 = ys[yi];
+                int32_t y1 = (y0 + tile_latent < lat_h) ? (y0 + tile_latent) : lat_h;
+                int32_t th = y1 - y0;
+                int32_t py0 = y0 * kScale, pth = th * kScale;
+                int32_t fade_t = (yi > 0) ? (overlap_latent * kScale) : 0;
+                int32_t fade_b = (yi + 1u < ys.size()) ? (overlap_latent * kScale) : 0;
+                std::vector<float> wy = make_1d_hann_ramp(pth, fade_t, fade_b);
+
+                for (size_t xi = 0; xi < xs.size(); ++xi) {
+                    int32_t x0 = xs[xi];
+                    int32_t x1 = (x0 + tile_latent < lat_w) ? (x0 + tile_latent) : lat_w;
+                    int32_t tw = x1 - x0;
+                    int32_t px0 = x0 * kScale, ptw = tw * kScale;
+                    int32_t fade_l = (xi > 0) ? (overlap_latent * kScale) : 0;
+                    int32_t fade_r = (xi + 1u < xs.size()) ? (overlap_latent * kScale) : 0;
+                    std::vector<float> wx = make_1d_hann_ramp(ptw, fade_l, fade_r);
+
+                    cudaError_t e = upload_sub(y0, x0, 1, 1, th, tw);
+                    if (e != cudaSuccess) return -20;
+                    e = vae->decode_tile(th, tw, gn_mode, gn_blend_alpha, true, stream);
+                    if (e != cudaSuccess) return -21;
+
+                    size_t tnp = static_cast<size_t>(pth) * ptw;
+                    h_rgb_tile.resize(tnp * 3u);
+                    e = cudaMemcpyAsync(h_rgb_tile.data(), vae->d_rgb_tile, tnp * 3u * sizeof(float),
+                                        cudaMemcpyDeviceToHost, stream);
+                    if (e != cudaSuccess) return -22;
+                    e = cudaStreamSynchronize(stream);
+                    if (e != cudaSuccess) return -22;
+
+                    for (int32_t dy = 0; dy < pth; ++dy) {
+                        float rwy = wy[static_cast<size_t>(dy)];
+                        const float* sr = h_rgb_tile.data() + static_cast<size_t>(dy) * ptw * 3u;
+                        size_t dst_row = static_cast<size_t>(py0 + dy) * out_w + px0;
+                        float* ar = acc.data() + dst_row * 3u;
+                        float* wr = wsum.data() + dst_row;
+                        for (int32_t dx = 0; dx < ptw; ++dx) {
+                            float w = rwy * wx[static_cast<size_t>(dx)];
+                            ar[dx * 3 + 0] += sr[dx * 3 + 0] * w;
+                            ar[dx * 3 + 1] += sr[dx * 3 + 1] * w;
+                            ar[dx * 3 + 2] += sr[dx * 3 + 2] * w;
+                            wr[dx] += w;
+                        }
+                    }
+                }
+            }
+            for (size_t p = 0; p < full_pix; ++p) {
+                float iw = 1.0f / ((wsum[p] > 1e-6f) ? wsum[p] : 1e-6f);
+                out_rgb8_host[p * 3 + 0] = f_to_u8(acc[p * 3 + 0] * iw);
+                out_rgb8_host[p * 3 + 1] = f_to_u8(acc[p * 3 + 1] * iw);
+                out_rgb8_host[p * 3 + 2] = f_to_u8(acc[p * 3 + 2] * iw);
+            }
+        }
+
+        vae->stats.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        vae->stats.weights_vram_bytes = vae->weights_bytes;
+        vae->stats.scratch_vram_bytes = vae->scratch_bytes;
+        vae->stats.tiles_x = static_cast<int32_t>(xs.size());
+        vae->stats.tiles_y = static_cast<int32_t>(ys.size());
+        vae->stats.tile_latent = tile_latent;
+        vae->stats.overlap_latent = overlap_latent;
+        vae->stats.sync_groupnorm = do_sync_gn ? 1 : 0;
+        return 0;
+    } catch (...) {
+        (void)cudaStreamSynchronize(stream);
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_flux2_vae_get_stats(const FditFlux2Vae* vae, FditFlux2VaeStats* out_stats) {
+    if (!vae || !out_stats) return -1;
+    *out_stats = vae->stats;
+    return 0;
+}
+
+FDIT_API void fdit_flux2_vae_destroy(FditFlux2Vae* vae) {
+    delete vae;
+}
+
+} /* extern "C" */

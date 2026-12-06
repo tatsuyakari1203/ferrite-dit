@@ -215,6 +215,25 @@ FDIT_API cudaError_t fdit_concat_swiglu_nvfp4_quant_bf16(
     void* q_out_u8, void* bscale_out_u8, float* tscale_dev_f32,
     int32_t M, int32_t H, int32_t mlp_h, cudaStream_t stream);
 
+/* 1-pass NVFP4 quantizers (#404 W-MINED-015): reuse pre-populated device tscale (1 launch, 1x DRAM read!). */
+FDIT_API cudaError_t fdit_nvfp4_quant_1pass_bf16(
+    const void* x_bf16, const void* inv_smooth_bf16,
+    void* q_out_u8, void* bscale_out_u8, const float* cached_tscale_dev_f32,
+    int32_t M, int32_t K, cudaStream_t stream);
+
+FDIT_API cudaError_t fdit_swiglu_nvfp4_quant_1pass_bf16(
+    const void* x_gate_up_bf16, const void* inv_smooth_bf16,
+    void* q_out_u8, void* bscale_out_u8, const float* cached_tscale_dev_f32,
+    int32_t M, int32_t K, cudaStream_t stream);
+
+FDIT_API cudaError_t fdit_concat_swiglu_nvfp4_quant_1pass_bf16(
+    const void* attn_bf16, const void* mlp_gu_bf16, const void* inv_smooth_bf16,
+    void* q_out_u8, void* bscale_out_u8, const float* cached_tscale_dev_f32,
+    int32_t M, int32_t H, int32_t mlp_h, cudaStream_t stream);
+
+FDIT_API cudaError_t fdit_nvfp4_scale_copy_dev(
+    const float* src_tscale_dev_f32, float* dst_tscale_dev_f32, float mult, cudaStream_t stream);
+
 /* Native sm_120 cuBLASLt NVFP4 GEMM: out_bf16[M,N] = (q_x @ q_w^T) * (*ts_x * ts_w) [+ residual].
  * Cleanly returns cudaErrorNotSupported on sm_86. Zero host synchronization! */
 FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
@@ -317,6 +336,47 @@ FDIT_API int32_t fdit_flux3_forward(
     cudaStream_t stream);
 
 FDIT_API void fdit_flux3_destroy(FditFlux3Engine* engine);
+
+/* ---- Phase G Standalone Zero-Python Hann Tiled BF16 FLUX.2/FLUX.3 VAE Decoder ---- */
+
+typedef struct FditFlux2Vae FditFlux2Vae;
+
+typedef struct FditFlux2VaeStats {
+    double load_ms;
+    double decode_ms;
+    size_t weights_vram_bytes;
+    size_t scratch_vram_bytes;
+    int32_t tiles_x;
+    int32_t tiles_y;
+    int32_t tile_latent;
+    int32_t overlap_latent;
+    int32_t sync_groupnorm;
+} FditFlux2VaeStats;
+
+/* Load decoder + bn weights ONLY (~95 MiB BF16) from flux2-vae.safetensors (zero cuDNN / Python!). */
+FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Vae** out_vae);
+
+/* Decode [1, 128, lat_h, lat_w] NCHW BF16 latent -> [lat_h*16, lat_w*16, 3] HWC RGB uint8 on host.
+ * Uses border-aware 2D raised-cosine Hann tiling + optional strided FP32 Global GroupNorm sync
+ * (0 seam drift, < 1 GiB VRAM even at 4096x4096!).
+ *   - is_device_ptr: 0 if latent_bf16 is host pointer, != 0 if CUDA device pointer.
+ *   - tile_latent <= 0 defaults to 64 (48 uses ~580 MiB VRAM for 4-8 GB GPUs).
+ *   - overlap_latent < 0 defaults to 12. */
+FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
+    FditFlux2Vae* vae,
+    const void* latent_bf16,
+    int32_t is_device_ptr,
+    int32_t lat_h,
+    int32_t lat_w,
+    int32_t tile_latent,
+    int32_t overlap_latent,
+    int32_t sync_groupnorm,
+    float gn_blend_alpha,
+    uint8_t* out_rgb8_host,
+    cudaStream_t stream);
+
+FDIT_API int32_t fdit_flux2_vae_get_stats(const FditFlux2Vae* vae, FditFlux2VaeStats* out_stats);
+FDIT_API void    fdit_flux2_vae_destroy(FditFlux2Vae* vae);
 
 #ifdef __cplusplus
 }
