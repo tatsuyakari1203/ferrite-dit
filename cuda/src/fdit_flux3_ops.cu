@@ -656,6 +656,9 @@ __global__ void transpose_2d_bf16_kernel(const __nv_bfloat16* __restrict__ in, _
 } /* namespace */
 
 /* Internal zero-dep fused-epilogue IMMA INT8 GEMM (src/fdit_int8_gemm.cu). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
 cudaError_t fdit_launch_int8_gemm_fused_bf16(
     const int8_t* q_x, const int8_t* q_w,
     const float* scale_x, const float* scale_w,

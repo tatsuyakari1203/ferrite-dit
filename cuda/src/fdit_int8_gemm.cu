@@ -615,6 +615,9 @@ static void ensure_gemm_carveout() {
 } /* namespace */
 
 /* Internal launcher called by fdit_int8_gemm_bf16 when M>=256, N%128==0, K%64==0, 16-B aligned. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
 cudaError_t fdit_launch_int8_gemm_fused_bf16(
     const int8_t* q_x,
     const int8_t* q_w,

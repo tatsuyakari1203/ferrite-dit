@@ -5229,6 +5229,7 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
             if (!ok.load()) { delete vae; return -6; }
             /* K-18c: upload 94.8 MiB weight blob on a non-blocking stream so overlapped preload
              * (K-17d) never synchronizes with or stalls the caller's default DiT compute stream. */
+            bool used_default_stream = false;
             cudaStream_t up_st = nullptr;
             cudaError_t ue = cudaSuccess;
             if (cudaStreamCreateWithFlags(&up_st, cudaStreamNonBlocking) == cudaSuccess) {
@@ -5237,12 +5238,14 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
                 cudaStreamDestroy(up_st);
             } else {
                 (void)cudaGetLastError();
+                used_default_stream = true;
                 ue = cudaMemcpy(d_blob, h_blob.get(), total_bytes, cudaMemcpyHostToDevice);
             }
             if (ue != cudaSuccess) { delete vae; return -5; }
             for (const Patch& pt : patches) {
                 *pt.target = static_cast<uint8_t*>(d_blob) + pt.offset;
             }
+            if (used_default_stream && cudaStreamSynchronize(nullptr) != cudaSuccess) { delete vae; return -10; }
         }
 
         /* 6. Fixed GN reduction scratch */
@@ -5256,9 +5259,6 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
             (cudaMalloc(&vae->d_gn_psum, 128u * kNumGroups * sizeof(double)) == cudaSuccess) &&
             (cudaMalloc(&vae->d_gn_psq,  128u * kNumGroups * sizeof(double)) == cudaSuccess);
         if (!gok) { delete vae; return -5; }
-
-        /* Drain default-stream H2D weight copies before caller uses non-blocking stream! */
-        if (cudaStreamSynchronize(nullptr) != cudaSuccess) { delete vae; return -10; }
 
         /* K-14c: join the warmup thread on the happy path before recording load_ms. */
         if (vae->lt_warmup_thread.joinable()) vae->lt_warmup_thread.join();
