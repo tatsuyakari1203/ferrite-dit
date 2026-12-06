@@ -32,8 +32,29 @@
 #include <string.h>
 
 #include <atomic>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
+#ifdef _WIN32
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <windows.h> /* MoveFileExA / MOVEFILE_REPLACE_EXISTING for atomic cache rename. */
+#endif
+#include <string>
 #include <unordered_map>
+#include <vector>
+#ifdef _WIN32
+  #include <direct.h>
+  #include <process.h>
+#else
+  #include <sys/stat.h>
+  #include <unistd.h>
+#endif
 
 namespace {
 
@@ -502,7 +523,129 @@ struct Nvfp4AlgoKeyHash {
     }
 };
 static std::mutex g_algo_mu;
+static std::mutex g_disk_mu; /* guards the shared .tmp.<pid> disk cache file across threads. */
 static std::unordered_map<Nvfp4AlgoKey, Nvfp4CachedAlgo, Nvfp4AlgoKeyHash> g_algo_cache;
+
+/* ---- J-6: persistent cuBLASLt NVFP4 autotune winner disk cache ----
+ * Stores the heuristic INDEX (not raw algo bytes) keyed by a strict hardware/driver/CUDA
+ * tuple so upgrades never load a stale algo. Atomic write; silently skips I/O on failure. */
+static uint64_t nvfp4_algo_sig(const cublasLtMatmulAlgo_t& a) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (int i = 0; i < 8; ++i) { h ^= static_cast<uint64_t>(a.data[i]); h *= 0x100000001b3ULL; }
+    return h;
+}
+
+static std::string nvfp4_cache_path() {
+    const char* env = std::getenv("FDIT_NVFP4_ALGO_CACHE");
+    if (env) {
+        std::string s(env);
+        if (s.empty() || s == "0" || s == "off") return std::string(); /* explicit disable */
+        return s;
+    }
+#ifdef _WIN32
+    const char* la = std::getenv("LOCALAPPDATA");
+    if (!la || !*la) return std::string();
+    return std::string(la) + "\\ferrite-dit\\nvfp4_lt_v1.txt";
+#else
+    const char* xdg = std::getenv("XDG_CACHE_HOME");
+    const char* home = std::getenv("HOME");
+    std::string base = (xdg && *xdg) ? std::string(xdg)
+                   : ((home && *home) ? std::string(home) + "/.cache" : std::string());
+    if (base.empty()) return std::string();
+    return base + "/ferrite-dit/nvfp4_lt_v1.txt";
+#endif
+}
+
+static void nvfp4_mkdir_parents(const std::string& p) {
+    for (size_t i = 1; i < p.size(); ++i) {
+        if (p[i] == '/' || p[i] == '\\') {
+            std::string d = p.substr(0, i);
+#ifdef _WIN32
+            _mkdir(d.c_str());
+#else
+            mkdir(d.c_str(), 0755);
+#endif
+        }
+    }
+}
+
+static std::string nvfp4_disk_key(int cc_maj, int cc_min, int smc, int M, int N, int K, int flags, int n_ret) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "FDIT_NVFP4_LT_V1_%d_%d_%d_%d_%d_%d_%d_%d_%d_%d",
+             cc_maj, cc_min, smc, (int)cublasLtGetVersion(), (int)CUDART_VERSION, M, N, K, flags, n_ret);
+    return std::string(buf);
+}
+
+static bool nvfp4_disk_load(const std::string& key, int& out_idx, uint64_t& out_sig) {
+    const std::string path = nvfp4_cache_path();
+    if (path.empty()) return false;
+    std::lock_guard<std::mutex> lk(g_disk_mu);
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char line[512], k[256];
+    long idx = 0; unsigned long long sig = 0;
+    int count = 0; bool found = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (++count > 4096) break; /* cap parsed entries; reject malformed cleanly */
+        if (sscanf(line, "%255s %ld %llx", k, &idx, &sig) == 3 && key == k && idx >= 0 && idx <= INT_MAX) {
+            out_idx = static_cast<int>(idx); out_sig = static_cast<uint64_t>(sig); found = true; break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static bool nvfp4_atomic_rename(const std::string& tmp, const std::string& dst) {
+#ifdef _WIN32
+    return MoveFileExA(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return rename(tmp.c_str(), dst.c_str()) == 0;
+#endif
+}
+
+static void nvfp4_disk_save(const std::string& key, int idx, uint64_t sig) {
+    const std::string path = nvfp4_cache_path();
+    if (path.empty()) return;
+    std::lock_guard<std::mutex> lk(g_disk_mu);
+    nvfp4_mkdir_parents(path);
+
+    /* Load existing valid entries (cap 4096), drop any stale line for this key. */
+    std::vector<std::string> lines;
+    {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (f) {
+            char line[512]; int count = 0;
+            while (fgets(line, sizeof(line), f) && ++count <= 4096) {
+                char k[256]; long li = 0; unsigned long long ls = 0;
+                if (sscanf(line, "%255s %ld %llx", k, &li, &ls) == 3 && li >= 0 && li <= INT_MAX && key != k && lines.size() < 4095) {
+                    std::string s(line);
+                    if (!s.empty() && s.back() != '\n') s.push_back('\n');
+                    lines.push_back(s);
+                }
+            }
+            fclose(f);
+        }
+    }
+
+    char nl[512];
+    snprintf(nl, sizeof(nl), "%s %d %llx\n", key.c_str(), idx, static_cast<unsigned long long>(sig));
+    lines.push_back(std::string(nl));
+
+    int pid = 0;
+#ifdef _WIN32
+    pid = _getpid();
+#else
+    pid = static_cast<int>(getpid());
+#endif
+    const std::string tmp = path + ".tmp." + std::to_string(pid);
+    FILE* out = fopen(tmp.c_str(), "wb");
+    if (!out) return;
+    bool ok = true;
+    for (const std::string& s : lines) { if (fprintf(out, "%s", s.c_str()) < 0) { ok = false; break; } }
+    int ff = fflush(out); int fc = fclose(out); if (ff != 0 || fc != 0) ok = false;
+    if (ok && nvfp4_atomic_rename(tmp, path)) return;
+    remove(tmp.c_str()); /* clean up temp file on failure */
+}
 #endif
 
 static constexpr int32_t kNvfp4MaxM = 16777216;
@@ -939,13 +1082,39 @@ FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
         }
         algo = res[0].algo;
         algo_ws = res[0].workspaceSize;
+        int chosen_idx = 0;
+
+        /* Capture-safe: never do disk I/O or timing inside a CUDA Graph capture. */
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusActive;
+        const bool can_io = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                             cap_st == cudaStreamCaptureStatusNone);
+
+        /* Strict cache key: hardware/driver/CUDA upgrades must never load a stale algo. */
+        int cc_maj = 0, cc_min = 0, smc = 0;
+        (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev);
+        (void)cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev);
+        (void)cudaDeviceGetAttribute(&smc, cudaDevAttrMultiProcessorCount, dev);
+        const std::string dkey = nvfp4_disk_key(cc_maj, cc_min, smc, M, N, K,
+                                                residual_bf16 ? 1 : 0, n_ret);
+
+        bool disk_hit = false;
+        const bool want_tune = (n_ret > 1 && M >= 512 && K >= 8192);
+        if (can_io && want_tune) {
+            int bi = -1; uint64_t sig = 0;
+            if (nvfp4_disk_load(dkey, bi, sig) &&
+                bi >= 0 && bi < n_ret && res[bi].state == CUBLAS_STATUS_SUCCESS &&
+                res[bi].workspaceSize <= ws_cap && nvfp4_algo_sig(res[bi].algo) == sig) {
+                algo = res[bi].algo;
+                algo_ws = res[bi].workspaceSize;
+                chosen_idx = bi;
+                disk_hit = true;
+            }
+        }
+
         /* One-time capture-safe mini-autotune for large-K GEMMs (e.g. FLUX.2 linear2 K=16384 where
          * cuBLASLt heuristic[0] gives 201 TOPS vs heuristic[2] 373 TOPS = 1.86x faster, 0 MiB ws!). */
-        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusActive;
-        if (n_ret > 1 && M >= 512 && K >= 8192 && residual_bf16 != out_bf16 &&
-            cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
-            cap_st == cudaStreamCaptureStatusNone)
-        {
+        bool did_tune = false;
+        if (!disk_hit && want_tune && residual_bf16 != out_bf16 && can_io) {
             cudaEvent_t ev_s = nullptr, ev_e = nullptr;
             if (cudaEventCreate(&ev_s) == cudaSuccess && cudaEventCreate(&ev_e) == cudaSuccess) {
                 const void* c_probe = residual_bf16 ? residual_bf16 : out_bf16;
@@ -969,10 +1138,16 @@ FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
                     if (s1 == CUBLAS_STATUS_SUCCESS && s2 == CUBLAS_STATUS_SUCCESS &&
                         cudaEventSynchronize(ev_e) == cudaSuccess) {
                         float ms = 1e30f;
-                        if (cudaEventElapsedTime(&ms, ev_s, ev_e) == cudaSuccess && ms < best_ms) {
-                            best_ms = ms;
-                            algo = res[ai].algo;
-                            algo_ws = res[ai].workspaceSize;
+                        /* Strict deterministic tie-break: require >0.5% improvement so tiny timing
+                         * jitter between close algos cannot flip the winner across processes. */
+                        if (cudaEventElapsedTime(&ms, ev_s, ev_e) == cudaSuccess) {
+                            did_tune = true;
+                            if (ms < best_ms * 0.995f) {
+                                best_ms = ms;
+                                algo = res[ai].algo;
+                                algo_ws = res[ai].workspaceSize;
+                                chosen_idx = ai;
+                            }
                         }
                     } else {
                         (void)cudaGetLastError();
@@ -982,6 +1157,11 @@ FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
             if (ev_e) cudaEventDestroy(ev_e);
             if (ev_s) cudaEventDestroy(ev_s);
         }
+
+        if (did_tune) {
+            nvfp4_disk_save(dkey, chosen_idx, nvfp4_algo_sig(algo));
+        }
+
         std::lock_guard<std::mutex> lk(g_algo_mu);
         if (g_algo_cache.size() < 2048u) {
             auto it = g_algo_cache.find(key);
