@@ -61,18 +61,6 @@ static void put_be32(std::vector<uint8_t>& out, uint32_t v) {
     out.push_back(static_cast<uint8_t>(v & 0xffu));
 }
 
-static uint32_t crc32_ieee(const uint8_t* data, size_t len) {
-    uint32_t crc = 0xffffffffu;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; ++b) {
-            uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
-            crc = (crc >> 1) ^ (0xedb88320u & mask);
-        }
-    }
-    return ~crc;
-}
-
 static void write_png_chunk(FILE* f, const char type[4], const uint8_t* payload, uint32_t len) {
     uint8_t hdr[8];
     hdr[0] = static_cast<uint8_t>((len >> 24) & 0xffu);
@@ -100,7 +88,6 @@ static void write_png_chunk(FILE* f, const char type[4], const uint8_t* payload,
         static_cast<uint8_t>(crc & 0xffu),
     };
     fwrite(cb, 1, 4, f);
-    (void)crc32_ieee;
 }
 
 static bool write_png_rgb8(const std::string& path, const uint8_t* rgb, int32_t w, int32_t h) {
@@ -128,7 +115,7 @@ static bool write_png_rgb8(const std::string& path, const uint8_t* rgb, int32_t 
     const size_t n_blks = (raw_total + max_blk - 1u) / max_blk;
 
     std::vector<uint8_t> zbuf;
-    zbuf.reserve(2u + raw_total + n_blks * 5u + 4u);
+    zbuf.reserve(2u + raw_total + (n_blks + 1u) * 5u + 4u);
     zbuf.push_back(0x78u); /* CMF: deflate 32K window */
     zbuf.push_back(0x01u); /* FLG: FCHECK (0x7801 % 31 == 0) */
 
@@ -264,6 +251,19 @@ int main(int argc, char** argv) {
                 "  VAE only:      %s --vae-only --vae <flux2-vae.safetensors> --latent-bin <lat.bin>\n"
                 "    --lat-h 64 --lat-w 64 [--out-png <out.png>] [--out-ppm <out.ppm>]\n",
                 argv[0], argv[0]);
+        return 2;
+    }
+
+    if (lat_h <= 0 || lat_w <= 0 || lat_h > 1024 || lat_w > 1024) {
+        fprintf(stderr, "Invalid latent size %dx%d (expected 1..1024)\n", lat_h, lat_w);
+        return 2;
+    }
+    if (!vae_only && (steps <= 0 || txt_len <= 0)) {
+        fprintf(stderr, "Invalid --steps (%d) or --txt-len (%d) (expected > 0)\n", steps, txt_len);
+        return 2;
+    }
+    if (!vae_path.empty() && !dump_dir.empty()) {
+        fprintf(stderr, "--vae cannot be combined with --verify-dump\n");
         return 2;
     }
 
@@ -407,7 +407,8 @@ int main(int argc, char** argv) {
                     fdit_flux3_destroy(eng);
                     return 1;
                 }
-                cudaMemcpy(hv.data(), dout, x_bytes, cudaMemcpyDeviceToHost);
+                cudaMemcpyAsync(hv.data(), dout, x_bytes, cudaMemcpyDeviceToHost, stream);
+                cudaStreamSynchronize(stream);
                 float dt = nxt - sig;
                 for (size_t i = 0; i < x_elems; ++i) x_f32[i] += dt * __bfloat162float(hv[i]);
                 fdit_flux3_get_stats(eng, &st);
@@ -466,7 +467,13 @@ int main(int argc, char** argv) {
             double sum_ms = 0.0;
             for (int s = 1; s < steps; ++s) {
                 rc = fdit_flux3_forward(eng, dx, lat_h, lat_w, timestep, next_sigma, nullptr, txt_len, 1, dout, stream);
-                if (rc != 0) { fprintf(stderr, "step %d failed rc=%d\n", s, rc); return 1; }
+                if (rc != 0) {
+                    fprintf(stderr, "step %d failed rc=%d\n", s, rc);
+                    cudaStreamDestroy(stream);
+                    cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                    fdit_flux3_destroy(eng);
+                    return 1;
+                }
                 fdit_flux3_get_stats(eng, &st);
                 printf("[STEP %d] %.2f ms\n", s, st.forward_ms);
                 sum_ms += st.forward_ms;

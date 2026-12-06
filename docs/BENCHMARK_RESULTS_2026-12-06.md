@@ -499,3 +499,55 @@ Read-only conversion (`5.89 s` convert + `4.16 s` save) passing through `85` exi
 - **`test_phase_g_cpp_vae`:** **`9/9` malformed `.safetensors` fuzz** (incl. negative `bn.running_var`, `NaN` `bn.running_mean`, deep-nested JSON) + `5/5` bad-arg guards + non-square/odd/multi-tile/host+device ptr + **`8×` lifecycle (`161.6 MiB` exact, `0 B` leak!)**.
 - **`test_phase_g_graph_and_streaming`:** `FDIT_CUDA_GRAPH=1` **`BF16-FA2 diff = 0.0`** across `t=0.75/0.50/0.25` w/ fresh caller pointers, live timestep verify, mode/aspect invalidation, non-blocking stream, **`20×` consecutive graph replays (`5,331.6 MiB`, `0.00 MiB` drift)** + **`FDIT_STREAM_BLOCKS=1,2` & `RESIDENT_BLOCKS=14` `BF16-FA2 diff = 0.0` (`255.6 MiB` exact, `0 B` leak!)**.
 - **Full Phase E+F regression (`fuzz cabi aspects det leak50 nvfp4`):** verified green right alongside Phase G.
+
+---
+
+## 14. Phase H (`FM-26`): First-Block Cache (`FBC`), `TaylorSeer-1`, Zero-Python E2E `PNG` CLI, ComfyUI Phase G/H Nodes & Audit Fixes (`4d130c2`+)
+
+### 14.1 Dual-Arch Build, C-ABI & `#460` / `4d130c2` Cold-Eyes Audit Fixes
+- **Build (`sm_86 + sm_120`, CUDA `13.2.86`):** `0` warnings, `12` cubins (`6× sm_86 + 6× sm_120`), `libferrite_dit.so` `2.5 MiB`, **`48/48` `FDIT_API` exports** (matches `ferrite_dit_api.h` + `scripts/build_windows.ps1` `dumpbin` guard).
+- **New FBC kernels (`cuobjdump -res-usage`, `ALL LOCAL:0`):**
+  - `sm_86`: `fbc_delta_l1_kernel` `REG:19 STACK:0 SHARED:64 LOCAL:0` · `sub_bf16_kernel` `REG:10 STACK:0 SHARED:0 LOCAL:0`
+  - `sm_120`: `fbc_delta_l1_kernel` `REG:48 STACK:0 SHARED:1088 LOCAL:0` · `sub_bf16_kernel` `REG:12 STACK:0 SHARED:0 LOCAL:0`
+- **`#460` P2 fixes (`4/4` closed in `4d130c2`):** removed dangling caller `graph_last_stream` sync, rejected duplicate `.safetensors` keys + non-regular files (`!S_ISREG`), locked `rb.shortcut.c_in >= rb.shortcut.c_out` disjoint overwrite invariant, documented VAE multi-tile host RAM cap (`lat_h/lat_w <= 1024`).
+- **Post-`4d130c2` audit fixes (`1` P1 + `3` P2):**
+  1. **P1 (`fdit_flux3_engine.cpp`):** guarded `fbc_eval_after_b0` with `!eng->nv_1pass_record` so toggling `FDIT_NVFP4_1PASS=1` mid-run cannot skip `single_blocks[1..N-1]` before all `d_nv_layer_ts` slots are recorded.
+  2. **P2 (`fdit_flux3_engine.cpp`):** `fdit_flux3_set_fbc(eng, <=0)` now invalidates `fbc_valid`/`fbc_consec` (preventing stale cache reuse if re-enabled mid-run) while preserving `fbc_total_skips`/`fbc_last_l1` for post-loop queries.
+  3. **P2 (`fdit_flux3_engine.cpp`):** `ensure_fbc()` clears CUDA's sticky error (`(void)cudaGetLastError()`) on `cudaMalloc` fallback.
+  4. **P2 (`test_flux3_engine.cpp`):** validated `lat_h/lat_w in 1..1024`, `steps/txt_len > 0`, rejected `--vae` + `--verify-dump` combo (`rc=2`), switched Euler D2H copy to `cudaMemcpyAsync(..., stream)` + sync, added teardown on non-Euler step error, removed dead `crc32_ieee`, reserved `(n_blks + 1) * 5` for exact `65535`-byte DEFLATE multiples.
+
+### 14.2 `FBC` & `TaylorSeer-1` Step-Caching Benchmarks (`FLUX.3 1024²`, `4d130c2` Full-Clock Run)
+- **Distil-4step:** `b0 rel_l1 = [1.364, 0.645]` — velocity changes too sharply on 4-step distilled schedules; keep all 4 steps dense (`fbc_threshold = 0`, `taylor_interval = 1`).
+- **BASE multi-step (`FLUX.3 1024²`, `rc=0`, previews: `f3_base20_{ref,fbc010,taylor2}_1024.png`):**
+
+| Schedule / Mode | Baseline | Skipped Steps | Speedup | **PSNR (`dB`)** | **SSIM** | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| BASE 8-step `TaylorSeer-1 (i=2)` | 8 dense | `2/8` | **`1.32×`** | **`45.54`** | **`0.9954`** | 1st-order velocity extrap, never first 2 / last |
+| BASE 20-step `FBC 0.15` | `6,876 ms` | `5/20` | **`1.25×`** | **`45.10`** | **`0.9980`** | Pure C++ `fbc_delta_l1_bf16` + `0 B` when off |
+| BASE 20-step `TeaCache-0` *(ref)* | `6,876 ms` | `8/20` | `~1.66×` | `32.96` | — | 0th-order baseline |
+| BASE 20-step **`TaylorSeer-1 (i=2)`** | `6,876 ms` | `8/20` | **`1.66×`** | **`37.41`** | **`0.9874`** | **`+4.45 dB` vs `TeaCache-0`!** |
+| BASE 20-step **`TaylorSeer-1 (i=3)`** | `6,876 ms` | `11/20` | **`2.21×`** | **`32.05`** | **`0.9607`** | Max speed draft mode |
+
+### 14.3 Standalone Zero-Python E2E `ferrite_dit_cli --vae --out-png` Verification (`FLUX.3 NVFP4 bal 1024²`)
+Strict 2-stage zero-swap (`fdit_flux3_destroy` before `fdit_flux2_vae_create`), real prompt conditioning (`oracle_step/txt.bin`, `txt_len=80`, `--seed 42`, `--prog-ramp`, `--steps 4`, `--vae-tile 64 --vae-overlap 12`). Saved under `/home/kari/.cache/ferrite-dit/previews/` (`0` repo pollution):
+
+| CLI Run (`1024×1024`, zero-dep RFC-2083 PNG) | Load | DiT 4-Step | VAE Load / Dec | E2E Wall | Peak DiT / VAE VRAM | PNG SHA-256 (16 hex) | Pixel Stats (`min/max/mean/std`) |
+|---|---:|---:|---:|---:|---:|---|---|
+| 2-pass `prog_ramp` (`f3_cli_e2e_1024.png`) | `3,015.5 ms` *(cold)* | `2,215.7 ms` | `230.9 / 899.2 ms` | `6,571.8 ms` | `3,973.2 / 1,245.2 MiB` | `94781a1c2306d3c6` | `13 / 255 / 210.74 / 22.03` |
+| `FDIT_NVFP4_1PASS=1` (`f3_cli_e2e_1pass_1024.png`) | `689.9 ms` *(warm)* | `2,112.0 ms` | `232.3 / 888.1 ms` | `4,139.2 ms` | `3,973.2 / 1,245.2 MiB` | `c3a6e9284b86f4f6` | `15 / 255 / 209.51 / 22.36` |
+| `--vae-only` (`f3_cli_vaeonly_1024.png`) | — | — | `363.9 / 962.5 ms` | `1,356.9 ms` | `— / 1,243.2 MiB` | `fca9bbc17d99b0f4` | `13 / 255 / 210.74 / 22.03` |
+
+- **RFC-2083 integrity:** signature `\x89PNG\r\n\x1a\n`, `IHDR(13)` (`1024×1024`, 8-bit RGB) + `IDAT(3,147,003)` + `IEND(0)` (`3,147,060 B` total), valid IEEE CRC-32 & zlib Adler-32, `PIL.Image.verify()` PASS, **`PNG == P6 PPM` bit-exact (`0` diff across `3,145,728` bytes)**, `E2E` vs `--vae-only` `PSNR = 59.51 dB` (`max_diff = 3`, FP32 `atomicAdd` in VAE GroupNorm), `1-pass` vs `2-pass` `PSNR = 28.60 dB`. Bad-arg CLI guards (`--steps 0`, `--lat-h 0`, `--vae` + `--verify-dump`) all exit `rc=2`.
+- *Clock note:* Verification run executed with host GPU in `~0.48×` effective memory bandwidth state (`test_fwht256` measured `183.5 / 191.5 / 195.7 GB/s` vs `399.7 / 394.8 / 407.8 GB/s` at full `P0` in Sec. 13.6; idle compositor baseline `144 / 16,311 MiB`). Full-clock DiT/VAE timings are unchanged from Sec. 13 (`937.8 ms` 4-step + `416.5 ms` VAE).
+
+### 14.4 Stress Suite v3 (`tests/stress_test_ferrite_dit.py phase_h` + Regression)
+- **`test_phase_h_fbc_stream2048_and_nodes` (`17.16 s`, `rc=0`):**
+  - `#460` P2-2: duplicate `.safetensors` key, directory path, and `/dev/null` cleanly rejected (`rc != 0`).
+  - FBC C-ABI & engine: `fdit_sub_bf16` / `fdit_fbc_delta_l1_bf16` null/zero/misaligned guards + exact FP32 parity; identical-step skip (`fbc_skips=1`, `0 <= rel_l1 < 0.01`, `cos > 0.9999`), `max_consec=1` reset (`fbc_last_l1=-2.0`), **`nv_1pass_record` guard prevents FBC skip when toggling `FDIT_NVFP4_1PASS=1` mid-run**, `set_fbc(0.0)` invalidates `fbc_valid` while preserving `fbc_skips`, `reset_fbc()` zeroes state.
+  - **`2048²` (`128×128` latent, `4.19 MP`) `FLUX.3 NVFP4` async pinned-ring streaming + `FBC`:**
+    - `s=1` (single blocks streamed): **`3,551 MiB` total VRAM** (vs `5,132 MiB` resident), `full = 3,997 ms`, **`fbc = 755 ms` (`5.29×` skip speedup!)**.
+    - `s=2` (all blocks streamed): **`2,795 MiB` total VRAM (`2.73 GiB`!)**, `full = 4,067 ms`, **`fbc = 786 ms` (`5.17×` skip speedup!)**.
+    - Zero-leak proof: `pre = 303.25 MiB -> post = [303.25, 303.25] MiB` (**`0.00 MiB` exact drift, `0 B` PyTorch leak**).
+  - **ComfyUI `comfy_node/nodes.py` mock (`4/4` nodes):** `FerriteDiTLoraFoldConvRot`, `FerriteDiTVAEDecodeHannTiled` (`backend="cpp_zero_cudnn"`), `FerriteDiTVAEDecodeCpp`, and `FerriteDiTFlux3SampleStandalone` (`nvfp4_1pass`, `low_vram`, `stream_mode="single_blocks (s=1)"`, `fbc_threshold=0.15`, `taylor_interval=2`, `steps=8`, `cuda_graph=True`, `_scoped_env` sentinel restored, VAE `cos > 0.9995`, `0 B` PyTorch leak, `post = 307.2 MiB`).
+- **Regression (`test_fwht256` + `fuzz p1 vae graph`, `19.36 s`, `rc=0`):** `test_fwht256` `max_abs_err=0.0, max_qdiff=0, cos=1.000000000`; `fuzz` `22/22`; `p1` `M=65616` `3×2` BIT-EXACT; `vae` `9/9` fuzz + `5/5` bad-arg + `8×` lifecycle (`301.2 MiB` exact, `0 B` leak); `graph`/`stream` FA2 `diff=0.0` + `20×` replay (`5,471.2 MiB`, `0.00 MiB` drift) + `s=1,2 & res=14` (`395.2 MiB` exact, `0 B` leak).
+- **Post-exit VRAM:** `144 / 16,311 MiB` (`< 200 MiB`, `41–48°C`).

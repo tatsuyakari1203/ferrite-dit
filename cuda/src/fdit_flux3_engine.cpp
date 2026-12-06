@@ -457,6 +457,7 @@ struct FditFlux3Engine {
         if (cudaMalloc(&d_fbc_prev_b0, nb) != cudaSuccess ||
             cudaMalloc(&d_fbc_residual, nb) != cudaSuccess ||
             cudaMalloc(&d_fbc_sums2, 2u * sizeof(float)) != cudaSuccess) {
+            (void)cudaGetLastError();
             free_fbc();
             return false;
         }
@@ -1556,6 +1557,8 @@ FDIT_API void fdit_flux3_set_fbc(FditFlux3Engine* engine, float rel_l1_thr, int3
     if (!engine) return;
     if (!isfinite(rel_l1_thr) || rel_l1_thr <= 0.0f) {
         engine->fbc_thr = 0.0f;
+        engine->fbc_valid = false;
+        engine->fbc_consec = 0;
         return;
     }
     engine->fbc_thr = rel_l1_thr;
@@ -1666,7 +1669,7 @@ FDIT_API int32_t fdit_flux3_forward(
             const int64_t ne64 = static_cast<int64_t>(n_img) * static_cast<int64_t>(eng->H);
             if (ne64 > static_cast<int64_t>(INT32_MAX)) return cudaSuccess;
             const int32_t ne = static_cast<int32_t>(ne64);
-            if (eng->fbc_valid && !is_new_txt && eng->fbc_consec < eng->fbc_max_consec) {
+            if (eng->fbc_valid && !is_new_txt && !eng->nv_1pass_record && eng->fbc_consec < eng->fbc_max_consec) {
                 cudaError_t fe = fdit_fbc_delta_l1_bf16(
                     img_joint_ptr, eng->d_img_tok, eng->d_fbc_prev_b0, eng->d_fbc_sums2, ne, st);
                 if (fe != cudaSuccess) return fe;

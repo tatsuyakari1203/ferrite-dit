@@ -800,6 +800,186 @@ def test_phase_g_graph_and_streaming() -> None:
                 os.environ[k] = v
 
 
+def test_phase_h_fbc_stream2048_and_nodes(lib: ctypes.CDLL) -> None:
+    """Phase H stress v3: #460 dup-key/S_ISREG, FBC C-ABI + engine + nv_1pass_record guard,
+    2048^2 async pinned-ring block streaming (s=1/s=2) + FBC, ComfyUI nodes.py mock & 0-leak."""
+    import types
+
+    # 1) #460 P2-2: duplicate tensor key & non-regular file (S_ISREG) must fail cleanly
+    with tempfile.TemporaryDirectory() as td:
+        dup_hdr = b'{"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]},"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}'
+        dp = Path(td) / "dup.safetensors"
+        dp.write_bytes(struct.pack("<Q", len(dup_hdr)) + dup_hdr + b"\x00" * 16)
+        h = ctypes.c_void_p()
+        assert lib.fdit_flux3_create(os.fsencode(str(dp)), ctypes.byref(h)) != 0 and not h.value
+        assert lib.fdit_flux3_create(os.fsencode(td), ctypes.byref(h)) != 0 and not h.value
+        assert lib.fdit_flux3_create(b"/dev/null", ctypes.byref(h)) != 0 and not h.value
+
+    # 2) FBC C-ABI primitives: guards + exact values + NaN propagation
+    stream = torch.cuda.current_stream().cuda_stream
+    a = torch.tensor([1.5, -2.0, 4.0, 0.5], device="cuda", dtype=torch.bfloat16)
+    b = torch.tensor([0.5, -1.0, 2.0, 0.5], device="cuda", dtype=torch.bfloat16)
+    p = torch.tensor([0.5, -1.0, 1.5, 0.25], device="cuda", dtype=torch.bfloat16)
+    out = torch.empty_like(a)
+    sums = torch.empty(2, device="cuda", dtype=torch.float32)
+    assert lib.fdit_sub_bf16(None, b.data_ptr(), out.data_ptr(), 4, stream) != 0
+    assert lib.fdit_sub_bf16(a.data_ptr(), b.data_ptr(), out.data_ptr(), 0, stream) != 0
+    assert lib.fdit_fbc_delta_l1_bf16(a.data_ptr(), b.data_ptr(), p.data_ptr(), sums.data_ptr() + 1, 4, stream) != 0
+    assert lib.fdit_sub_bf16(a.data_ptr(), b.data_ptr(), out.data_ptr(), 4, stream) == 0
+    assert lib.fdit_fbc_delta_l1_bf16(a.data_ptr(), b.data_ptr(), p.data_ptr(), sums.data_ptr(), 4, stream) == 0
+    torch.cuda.synchronize()
+    assert torch.allclose(out.float(), a.float() - b.float(), atol=0.0)
+    exp_d = ((a.float() - b.float()) - p.float()).abs().sum().item()
+    exp_r = p.float().abs().sum().item()
+    assert abs(sums[0].item() - exp_d) < 1e-5 and abs(sums[1].item() - exp_r) < 1e-5
+    del a, b, p, out, sums
+
+    # 3) FBC engine invariants + nv_1pass_record guard + set_fbc(0) invalidation + streaming combo
+    saved_env = {k: os.environ.get(k) for k in ("FDIT_NVFP4_1PASS", "FDIT_CUDA_GRAPH", "FDIT_STREAM_BLOCKS", "FDIT_RESIDENT_BLOCKS", "FDIT_LOW_VRAM")}
+    try:
+        for k in saved_env:
+            os.environ.pop(k, None)
+        ck = F3_NV if (lib.fdit_nvfp4_is_supported() == 1 and F3_NV.is_file()) else F3_I8
+        gen = torch.Generator(device="cpu").manual_seed(2026)
+        x = torch.randn(1, 128, 24, 24, generator=gen, dtype=torch.bfloat16).cuda()
+        txt = (torch.randn(1, 64, 20480, generator=gen, dtype=torch.bfloat16) * 0.2).cuda()
+        with FditFlux3Runner(str(ck)) as eng:
+            eng.set_attn_mode(FDIT_ATTN_BF16_FA2, 0.0, True)
+            eng.set_fbc(0.15, 1)
+            o0 = eng.forward(x, 0.75, txt, reuse_txt=False).clone()
+            assert eng.fbc_skips == 0 and eng.fbc_last_l1 == -1.0
+            o1 = eng.forward(x, 0.75, None, reuse_txt=True).clone()  # identical -> BF16 rounding rel_l1 (~0.002) -> skip!
+            assert eng.fbc_skips == 1 and 0.0 <= eng.fbc_last_l1 < 0.01, f"got skips={eng.fbc_skips} l1={eng.fbc_last_l1}"
+            fbc_cos = F.cosine_similarity(o0.float().flatten(), o1.float().flatten(), dim=0).item()
+            assert fbc_cos > 0.9999, f"identical-step FBC cosine too low: {fbc_cos}"
+            eng.forward(x, 0.75, None, reuse_txt=True)  # max_consec=1 forces full step
+            assert eng.fbc_skips == 1 and eng.fbc_last_l1 == -2.0
+            # Toggle FDIT_NVFP4_1PASS=1 mid-run: nv_1pass_record MUST prevent FBC skip so all layer tscales record!
+            if ck == F3_NV:
+                os.environ["FDIT_NVFP4_1PASS"] = "1"
+                eng.forward(x, 0.75, None, reuse_txt=True)
+                assert eng.fbc_skips == 1, "FBC skipped during nv_1pass_record!"
+                o_1p = eng.forward(x, 0.50, None, reuse_txt=True)
+                assert torch.isfinite(o_1p).all().item()
+                del o_1p
+                os.environ.pop("FDIT_NVFP4_1PASS", None)
+            # Disabling FBC clears fbc_valid while preserving fbc_skips counter
+            prev_skips = eng.fbc_skips
+            eng.set_fbc(0.0, 1)
+            assert eng.fbc_skips == prev_skips
+            eng.forward(x, 0.50, None, reuse_txt=True)
+            eng.set_fbc(0.15, 1)
+            eng.forward(x, 0.75, None, reuse_txt=True)  # must NOT skip against stale cache
+            assert eng.fbc_skips == prev_skips and eng.fbc_last_l1 == -1.0
+            eng.reset_fbc()
+            assert eng.fbc_skips == 0 and eng.fbc_last_l1 == -1.0
+            del o0, o1
+        del x, txt
+
+        # 4) 2048^2 (128x128 latent) async block streaming (s=1 & s=2) + FBC + 0-leak!
+        snap_pre = _mem_snapshot()
+        s2048_info = []
+        s2048_snaps = []
+        for smode in ("1", "2"):
+            os.environ["FDIT_STREAM_BLOCKS"] = smode
+            with FditFlux3Runner(str(ck)) as eng:
+                eng.set_attn_mode(FDIT_ATTN_SAGE_INT8, 0.0, True)
+                eng.set_fbc(0.15, 1)
+                x2 = torch.randn(1, 128, 128, 128, device="cuda", dtype=torch.bfloat16)
+                t2 = torch.randn(1, 64, 20480, device="cuda", dtype=torch.bfloat16) * 0.2
+                o0 = eng.forward(x2, 0.75, t2, reuse_txt=False)
+                ms0 = eng.stats().forward_ms
+                assert torch.isfinite(o0).all().item()
+                del o0
+                o1 = eng.forward(x2, 0.75, None, reuse_txt=True)  # FBC skip on 2048^2 streamed!
+                ms1 = eng.stats().forward_ms
+                assert torch.isfinite(o1).all().item() and eng.fbc_skips == 1
+                fr, tot = torch.cuda.mem_get_info()
+                used_mib = (tot - fr) / 1048576.0
+                s2048_info.append(f"s={smode}:{used_mib:.0f}MiB full={ms0:.0f}ms fbc={ms1:.0f}ms")
+                del o1, x2, t2
+            s2048_snaps.append(_mem_snapshot())
+        os.environ.pop("FDIT_STREAM_BLOCKS", None)
+        assert all(a == 0 and b == 0 for a, b, _ in s2048_snaps), f"2048^2 PyTorch leak: {s2048_snaps}"
+        # Allow transient decrease (e.g. driver pool reclaim) or external desktop jitter <= 4 MiB; zero upward drift!
+        assert s2048_snaps[-1][2] - snap_pre[2] <= 4.0, f"2048^2 stream VRAM leak: pre={snap_pre} snaps={s2048_snaps}"
+
+        # 5) ComfyUI comfy_node/nodes.py mock test (all 4 nodes + env restore + 0-leak!)
+        fake_fp = types.ModuleType("folder_paths")
+        fake_fp.get_filename_list = lambda kind: ["flux2-vae.safetensors"]
+        fake_fp.get_full_path_or_raise = lambda kind, name: str(VAE_PATH)
+        prev_fp = sys.modules.get("folder_paths")
+        sys.modules["folder_paths"] = fake_fp
+        try:
+            from comfy_node.nodes import NODE_CLASS_MAPPINGS
+            exp_nodes = {
+                "FerriteDiTLoraFoldConvRot",
+                "FerriteDiTVAEDecodeHannTiled",
+                "FerriteDiTVAEDecodeCpp",
+                "FerriteDiTFlux3SampleStandalone",
+            }
+            assert exp_nodes.issubset(NODE_CLASS_MAPPINGS.keys())
+            for nm in exp_nodes:
+                it = NODE_CLASS_MAPPINGS[nm].INPUT_TYPES()
+                assert "required" in it
+
+            sampler = NODE_CLASS_MAPPINGS["FerriteDiTFlux3SampleStandalone"]()
+            os.environ["FDIT_NVFP4_1PASS"] = "sentinel_keep"
+            lat_in = {"samples": torch.randn(1, 128, 16, 16, dtype=torch.bfloat16)}
+            cond = [[torch.randn(1, 48, 20480, dtype=torch.bfloat16) * 0.2, {}]]
+            (out_lat,) = sampler.sample(
+                str(ck), lat_in, cond, steps=8, attn_mode="progressive_sparge",
+                sol_tau=0.0, keep_boundary=True, sparge_k_sim=0.55,
+                nvfp4_1pass=(ck == F3_NV), cuda_graph=False, low_vram=True,
+                stream_mode="single_blocks (s=1)", resident_blocks=-1,
+                fbc_threshold=0.15, fbc_max_skips=1, taylor_interval=2,
+            )
+            assert os.environ.get("FDIT_NVFP4_1PASS") == "sentinel_keep", "_scoped_env failed to restore!"
+            assert out_lat["samples"].shape == (1, 128, 16, 16) and torch.isfinite(out_lat["samples"]).all().item()
+
+            # Also verify CudaGraph node path
+            (out_g,) = sampler.sample(
+                str(ck), lat_in, cond, steps=3, attn_mode="sage_int8",
+                sol_tau=0.0, keep_boundary=True, cuda_graph=True,
+            )
+            assert out_g["samples"].shape == (1, 128, 16, 16) and torch.isfinite(out_g["samples"]).all().item()
+            del out_g
+
+            if VAE_PATH.is_file():
+                (img_cpp,) = NODE_CLASS_MAPPINGS["FerriteDiTVAEDecodeCpp"]().decode(
+                    out_lat, str(VAE_PATH), tile_latent=16, overlap_latent=4, sync_groupnorm=True, gn_blend_alpha=1.0
+                )
+                (img_ht,) = NODE_CLASS_MAPPINGS["FerriteDiTVAEDecodeHannTiled"]().decode(
+                    out_lat, "flux2-vae.safetensors", tile_latent=16, overlap_latent=4,
+                    sync_groupnorm=True, backend="cpp_zero_cudnn", gn_blend_alpha=1.0,
+                )
+                assert img_cpp.shape == (1, 256, 256, 3) and img_cpp.dtype == torch.float32
+                vdiff = (img_cpp - img_ht).abs()
+                vcos = F.cosine_similarity(img_cpp.flatten(), img_ht.flatten(), dim=0).item()
+                assert vcos > 0.9995 and vdiff.mean().item() < 1.0 / 255.0, f"VAE mismatch: cos={vcos} mean={vdiff.mean().item()*255:.3f} max={vdiff.max().item()*255:.1f}"
+                assert 0.0 <= img_cpp.min().item() and img_cpp.max().item() <= 1.0 and img_cpp.std().item() > 0.005
+                del img_cpp, img_ht
+            del out_lat, lat_in, cond
+        finally:
+            if prev_fp is None:
+                sys.modules.pop("folder_paths", None)
+            else:
+                sys.modules["folder_paths"] = prev_fp
+        snap_end = _mem_snapshot()
+        assert snap_end[0] == 0 and snap_end[1] == 0, f"nodes.py PyTorch leak: {snap_end}"
+        print(
+            f"[PASS] test_phase_h_fbc_stream2048_and_nodes: dup-key/S_ISREG OK | FBC ABI+engine+1pass_guard OK | "
+            f"2048^2 [{', '.join(s2048_info)}] (pre={snap_pre[2]:.2f} post={[u for _, _, u in s2048_snaps]} MiB, 0 B PyTorch leak) | "
+            f"4/4 ComfyUI nodes OK (post={snap_end[2]:.1f} MiB, 0 B leak!)"
+        )
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def main() -> int:
     t_start = time.perf_counter()
     only = set(sys.argv[1:])
@@ -822,6 +1002,8 @@ def main() -> int:
         test_phase_g_cpp_vae(lib)
     if not only or "graph" in only or "stream" in only:
         test_phase_g_graph_and_streaming()
+    if not only or "phase_h" in only or "fbc" in only or "v3" in only:
+        test_phase_h_fbc_stream2048_and_nodes(lib)
     print(f"=== ALL FERRITE-DIT STRESS TESTS PASSED in {time.perf_counter() - t_start:.2f}s ===")
     return 0
 
