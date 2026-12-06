@@ -306,18 +306,71 @@ static void build_timestep_emb_bf16(float t, __nv_bfloat16 out[256]) {
     }
 }
 
-static bool upload_bytes(const void* src, size_t nbytes, void** dst_out, std::vector<void*>& pool, size_t& total_bytes) {
-    void* d = nullptr;
-    if (cudaMalloc(&d, nbytes) != cudaSuccess) return false;
-    if (cudaMemcpy(d, src, nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-        cudaFree(d);
-        return false;
+/* Phase K-10b fix1: first-fit multi-slab WeightArena. 256 MiB slabs (~12 cudaMalloc/cudaFree for
+ * FLUX.3's ~3 GiB vs ~600 per-tensor round-trips). Tiny bias/norm/scale tensors pack into leftover
+ * slab tails via first-fit scan, killing the +540 MiB internal fragmentation of abandoned 64 MiB
+ * tails. Slab bases are pushed into eng->weight_allocs so the destructor frees everything (0 B leak).
+ * `total_hint` caps the final slab (remaining = hint - allocated); `stream_active` forces 64 MiB
+ * slabs so streamed/partially-resident models never over-allocate a huge slab. */
+struct WeightArena {
+    static constexpr size_t kSlabBytes = 256ULL << 20; /* 256 MiB default slabs */
+    static constexpr size_t kStreamSlabBytes = 64ULL << 20; /* 64 MiB when streaming */
+    static constexpr size_t kAlignGran = 16ULL << 20; /* 16 MiB align-up granularity for hint cap */
+
+    struct Slab { uint8_t* base; size_t used; size_t cap; };
+
+    std::vector<void*>& slabs; /* ref to eng->weight_allocs (destructor frees every base) */
+    std::vector<Slab> open_slabs; /* slabs still accepting first-fit allocations */
+    size_t allocated_total = 0; /* sum of every cudaMalloc'd slab byte */
+    size_t total_hint = 0; /* upper bound on weight bytes; 0 = unknown -> use full slab cap */
+    bool stream_active = false; /* force small slabs when blocks stream over PCIe */
+
+    explicit WeightArena(std::vector<void*>& s) : slabs(s) {}
+
+    void* alloc(size_t nbytes) {
+        /* 256-byte alignment for cuBLASLt NVFP4/INT8/BF16 TMA / 16B vector loads! */
+        if (nbytes > SIZE_MAX - 255u) return nullptr; /* overflow guard on align-up */
+        size_t aligned = (nbytes == 0) ? 256u : ((nbytes + 255u) & ~size_t(255u));
+
+        /* First-fit scan: pack into any open slab's leftover tail. */
+        for (size_t i = 0; i < open_slabs.size(); ++i) {
+            Slab& s = open_slabs[i];
+            if (s.used + aligned <= s.cap) {
+                void* p = s.base + s.used;
+                s.used += aligned;
+                return p;
+            }
+        }
+
+        /* No open slab fits -> allocate a new one, capped by remaining hint. */
+        const size_t slab_cap = stream_active ? kStreamSlabBytes : kSlabBytes;
+        size_t slab_sz = (aligned < slab_cap) ? slab_cap : aligned; /* >= aligned ALWAYS */
+        if (total_hint > 0 && aligned < slab_cap) {
+            const size_t remaining = (total_hint > allocated_total) ? (total_hint - allocated_total) : 0;
+            const size_t align_rem = (remaining + kAlignGran - 1u) & ~(kAlignGran - 1u);
+            const size_t capped = (align_rem > aligned) ? align_rem : aligned;
+            if (capped < slab_sz) slab_sz = capped;
+        }
+
+        void* d = nullptr;
+        if (cudaMalloc(&d, slab_sz) == cudaSuccess) {
+            slabs.push_back(d);
+            allocated_total += slab_sz;
+            open_slabs.push_back(Slab{static_cast<uint8_t*>(d), aligned, slab_sz});
+            return d;
+        }
+        /* Tight-VRAM OOM edge case: graceful exact-size fallback, no wasted tail space. */
+        if (slab_sz > aligned) {
+            void* e = nullptr;
+            if (cudaMalloc(&e, aligned) == cudaSuccess) {
+                slabs.push_back(e);
+                allocated_total += aligned;
+                return e;
+            }
+        }
+        return nullptr;
     }
-    pool.push_back(d);
-    total_bytes += nbytes;
-    *dst_out = d;
-    return true;
-}
+};
 
 } /* namespace */
 
@@ -337,6 +390,7 @@ struct FditFlux3Engine {
     bool flow_map = false;
 
     std::vector<void*> weight_allocs;
+    cudaStream_t upload_stream = nullptr; /* async H2D weight upload stream; drained in ~FditFlux3Engine */
     size_t weights_bytes = 0;
     int32_t i8_count = 0;
     int32_t w4a8_count = 0;
@@ -992,6 +1046,10 @@ struct FditFlux3Engine {
     }
 
     ~FditFlux3Engine() {
+        /* P1 teardown order: drain & destroy the async upload stream BEFORE freeing weight_allocs,
+         * so any in-flight H2D copy completes while mf.data is still mapped (delete eng runs inside
+         * the try-block before MappedFile unmaps). */
+        if (upload_stream) { (void)cudaStreamSynchronize(upload_stream); (void)cudaStreamDestroy(upload_stream); upload_stream = nullptr; }
         invalidate_graph();
         if (graph_internal_stream) {
             (void)cudaStreamSynchronize(graph_internal_stream);
@@ -1031,9 +1089,9 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
     *out_engine = nullptr;
 
     FditFlux3Engine* eng = nullptr;
+    MappedFile mf; /* K-10b fix2: declared OUTSIDE try so mf outlives `delete eng` in catch(...) */
     try {
         auto t0 = std::chrono::steady_clock::now();
-        MappedFile mf;
         if (!mf.open_ro(safetensors_path)) return -2;
 
         uint64_t data_base = 0;
@@ -1044,6 +1102,55 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
         if (!eng) return -4;
         if (cublasLtCreate(&eng->lt) != CUBLAS_STATUS_SUCCESS) { delete eng; return -4; }
         if (cudaMalloc(&eng->lt_ws, eng->lt_ws_bytes) != cudaSuccess) { delete eng; return -5; }
+
+        /* Phase K-10b fix1: async H2D upload stream lives on the engine so ~FditFlux3Engine always
+         * drains it BEFORE cudaFree(weight_allocs) on ANY error path (delete eng runs while mf is alive). */
+        if (cudaStreamCreateWithFlags(&eng->upload_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            eng->upload_stream = nullptr; /* fall back to synchronous copies */
+        }
+
+        const bool no_weight_arena = env_flag_enabled("FDIT_NO_WEIGHT_ARENA");
+        WeightArena arena(eng->weight_allocs);
+        /* K-10b fix2: init stream_active/total_hint NOW so early tensors (emb_in_img/txt, time_in)
+         * respect FDIT_STREAM_BLOCKS before the header-derived hint is known. */
+        {
+            const int32_t stream_mode_early = env_int_value("FDIT_STREAM_BLOCKS", 0);
+            arena.stream_active = (stream_mode_early != 0);
+            arena.total_hint = (stream_mode_early != 0) ? 0u : 0u; /* 0 = unknown -> full slab cap */
+        }
+        const uintptr_t mf_lo = reinterpret_cast<uintptr_t>(mf.data);
+        const uintptr_t mf_hi = mf_lo + static_cast<uintptr_t>(mf.size);
+
+        auto arena_upload = [&](const void* src, size_t nbytes, void** dst_out) -> bool {
+            void* d = nullptr;
+            if (no_weight_arena) {
+                /* Escape hatch for clean A/B benchmarking: direct per-tensor malloc + sync copy. */
+                if (cudaMalloc(&d, nbytes == 0 ? 256u : nbytes) != cudaSuccess) return false;
+                if (nbytes > 0 && cudaMemcpy(d, src, nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cudaFree(d);
+                    return false;
+                }
+                eng->weight_allocs.push_back(d); /* P0 leak fix: track for destructor cudaFree! */
+            } else {
+                d = arena.alloc(nbytes);
+                if (!d) return false;
+                const uintptr_t lo = reinterpret_cast<uintptr_t>(src);
+                const uintptr_t hi = lo + static_cast<uintptr_t>(nbytes); /* overflow-safe: hi>=lo */
+                const bool in_mf = (lo >= mf_lo) && (hi >= lo) && (hi <= mf_hi); /* mmap alive until create returns! */
+                if (nbytes == 0) {
+                    /* Zero-byte tensor: skip both memcpy paths entirely. */
+                } else if (in_mf && eng->upload_stream) {
+                    if (cudaMemcpyAsync(d, src, nbytes, cudaMemcpyHostToDevice, eng->upload_stream) != cudaSuccess) return false;
+                } else {
+                    /* Temp host buffer (stack / std::vector): synchronous copy so it is never read
+                     * after going out of scope. */
+                    if (cudaMemcpy(d, src, nbytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+                }
+            }
+            eng->weights_bytes += nbytes; /* preserve exact tensor-byte reporting */
+            *dst_out = d;
+            return true;
+        };
 
         auto valid_dim = [](int64_t d, int64_t max_d = 1LL << 20) -> bool {
             return d > 0 && d <= max_d;
@@ -1061,8 +1168,7 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             uint64_t nb = it->second.end - it->second.begin;
             uint64_t exp_nb = static_cast<uint64_t>(s0) * static_cast<uint64_t>(s1) * 2ULL;
             if (nb != exp_nb) return false;
-            if (!upload_bytes(mf.data + data_base + it->second.begin, static_cast<size_t>(nb),
-                              &dst.w, eng->weight_allocs, eng->weights_bytes))
+            if (!arena_upload(mf.data + data_base + it->second.begin, static_cast<size_t>(nb), &dst.w))
                 return false;
             eng->bf16_count++;
             return true;
@@ -1076,7 +1182,7 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                 *dst_out = reinterpret_cast<void*>(static_cast<uintptr_t>(off));
                 return true;
             }
-            return upload_bytes(src, nbytes, dst_out, eng->weight_allocs, eng->weights_bytes);
+            return arena_upload(src, nbytes, dst_out);
         };
 
         auto load_vec_bf16 = [&](const std::string& key, int32_t expected_len, void** dst) -> bool {
@@ -1243,6 +1349,9 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
         const int32_t stream_mode = env_int_value("FDIT_STREAM_BLOCKS", 0);
         const int32_t env_res_single = env_int_value("FDIT_RESIDENT_BLOCKS", -1);
         eng->stream_sync_mode = env_flag_enabled("FDIT_STREAM_SYNC");
+        /* K-10b fix1: cap final slab by remaining hint; force 64 MiB slabs when streaming. */
+        arena.stream_active = (stream_mode != 0);
+        arena.total_hint = (stream_mode != 0) ? 0 : (mf.size > data_base ? static_cast<size_t>(mf.size - data_base) : 0);
         size_t max_stream_blk_bytes = 0u;
         BlockPacker packer;
 
@@ -1544,6 +1653,15 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
         /* #322 P1: ensure all <=64KB synchronous default-stream H2D weight copies complete before
          * caller launches on a cudaStreamNonBlocking stream! */
         if (cudaStreamSynchronize(nullptr) != cudaSuccess) { delete eng; return -11; }
+
+        /* Phase K-10b fix1: drain the async upload stream before reporting load_ms / returning.
+         * Idle engines hold zero extra stream after this point. */
+        if (eng->upload_stream) {
+            cudaError_t se = cudaStreamSynchronize(eng->upload_stream);
+            (void)cudaStreamDestroy(eng->upload_stream);
+            eng->upload_stream = nullptr;
+            if (se != cudaSuccess) { delete eng; return -11; }
+        }
 
         auto t1 = std::chrono::steady_clock::now();
         eng->load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
