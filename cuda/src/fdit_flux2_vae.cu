@@ -136,6 +136,12 @@ static inline bool vae_no_inplace_up() {
     return (e != nullptr && e[0] == '1' && e[1] == '\0');
 }
 
+/* K-20a: strict env toggle (exact "1" match); disables producer-fused GroupNorm-32 epilogue. */
+static inline bool vae_no_fused_gn() {
+    const char* e = std::getenv("FDIT_VAE_NO_FUSED_GN");
+    return (e != nullptr && e[0] == '1' && e[1] == '\0');
+}
+
 /* ---- CUDA Kernels (all STACK:0 LOCAL:0, sm_86 + sm_120) ---- */
 
 __device__ __forceinline__ float warp_sum_f32(float v) {
@@ -309,6 +315,41 @@ __global__ void vae_gn32_stats_coalesced_kernel(
         }
         psum[static_cast<int64_t>(slice) * kNumGroups + g] = ts;
         psq[static_cast<int64_t>(slice) * kNumGroups + g]  = tq;
+    }
+}
+
+/* K-20a: coalesced stage-1 CTA reduction over producer-fused per-CTA (sum[32], sq[32]) partials.
+ * grid=(nslices,1), block=256 (8 warps). Warp w owns stride cta = blockIdx.x*8 + w; lane g accumulates
+ * double over cta_sum[cta*32+g] / cta_sq[cta*32+g]. Fixed-order shared reduction -> psum/psq [nslices][32].
+ * ZERO atomicAdd -> 100% deterministic. Layout matches vae_gn32_reduce_kernel (psum[slice*32+g]). */
+__global__ void vae_gn32_reduce_cta_stage1_kernel(
+    const float* __restrict__ cta_sum,   /* [nctas, 32] */
+    const float* __restrict__ cta_sq,    /* [nctas, 32] */
+    double* __restrict__ psum,           /* [nslices][32] */
+    double* __restrict__ psq,            /* [nslices][32] */
+    int32_t nctas)
+{
+    const int32_t g    = static_cast<int32_t>(threadIdx.x & 31);
+    const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * 8;
+    double ds = 0.0, dq = 0.0;
+    for (int64_t cta = static_cast<int64_t>(blockIdx.x) * 8 + warp; cta < nctas; cta += stride) {
+        ds += static_cast<double>(cta_sum[cta * 32 + g]);
+        dq += static_cast<double>(cta_sq[cta * 32 + g]);
+    }
+    __shared__ double sh_s[8][32], sh_q[8][32];
+    sh_s[warp][g] = ds;
+    sh_q[warp][g] = dq;
+    __syncthreads();
+    if (warp == 0) {
+        double ts = 0.0, tq = 0.0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {   /* fixed ascending order -> deterministic */
+            ts += sh_s[w][g];
+            tq += sh_q[w][g];
+        }
+        psum[static_cast<int64_t>(blockIdx.x) * kNumGroups + g] = ts;
+        psq[static_cast<int64_t>(blockIdx.x) * kNumGroups + g]  = tq;
     }
 }
 
@@ -1553,18 +1594,23 @@ __global__ void vae_wino23_input_u2_f16_kernel(
     }
 }
 
-template <bool HasRes>
+/* K-20a: EmitGn fuses a deterministic zero-atomic GroupNorm-32 epilogue. When EmitGn==true the kernel
+ * accumulates the ROUNDED BF16 values it just stored (matching vae_gn32_stats_coalesced reading DRAM),
+ * reduces per-CTA via 2 KiB SMEM, and writes coalesced gn_sum_cta/gn_sq_cta [cta_id*32+g]. Odd tiles
+ * (tx >= tw) must NOT early-return before __syncthreads() (deadlock-free guard). REG <= 64, STACK:0. */
+template <bool HasRes, bool EmitGn = false>
 __global__ void vae_wino23_output_u2_f16_kernel(
     const __half* __restrict__ M,            /* [16, P, Cout] row-major, x0.0625 */
     const float* __restrict__ bias,          /* [Cout] F32, 16-byte aligned */
     const __nv_bfloat16* __restrict__ residual, /* [H, W, Cout] or nullptr */
     __nv_bfloat16* __restrict__ out,         /* [H, W, Cout] */
-    int32_t H, int32_t W, int32_t Cout, int32_t tw, int32_t th_t, int32_t ty0, int32_t cvsh4)
+    int32_t H, int32_t W, int32_t Cout, int32_t tw, int32_t th_t, int32_t ty0, int32_t cvsh4,
+    float* __restrict__ gn_sum_cta = nullptr, float* __restrict__ gn_sq_cta = nullptr)
 {
     const int32_t cvv4 = Cout >> 2;
     const int32_t tpb = 256 >> cvsh4;
     const int32_t tx = blockIdx.x * tpb + (threadIdx.x >> cvsh4);
-    if (tx >= tw) return;
+    if (!EmitGn && tx >= tw) return;   /* zero-overhead early exit when GN epilogue off */
     const int32_t co4 = threadIdx.x & (cvv4 - 1);
     const int32_t lty = blockIdx.y;
     const int32_t p = lty * tw + tx;
@@ -1572,47 +1618,85 @@ __global__ void vae_wino23_output_u2_f16_kernel(
     const int64_t p_stride = static_cast<int64_t>(P) * Cout;
     const __half* m_base = M + static_cast<int64_t>(p) * Cout + co4 * 4;
 
-    float4 t[4][2];
-    #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        float4 m[4];
+    float ts = 0.0f, tq = 0.0f;
+    if ((!EmitGn) || (tx < tw)) {
+        float4 t[4][2];
         #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            m[c] = ld_f16x4_f4(m_base + (r * 4 + c) * p_stride);
-        }
-        /* Unscale M by kWinoUnscale=16 before the inverse transform. */
-        t[r][0] = make_float4(((m[0].x + m[1].x) + m[2].x) * kWinoUnscale,
-                              ((m[0].y + m[1].y) + m[2].y) * kWinoUnscale,
-                              ((m[0].z + m[1].z) + m[2].z) * kWinoUnscale,
-                              ((m[0].w + m[1].w) + m[2].w) * kWinoUnscale);
-        t[r][1] = make_float4(((m[1].x - m[2].x) - m[3].x) * kWinoUnscale,
-                              ((m[1].y - m[2].y) - m[3].y) * kWinoUnscale,
-                              ((m[1].z - m[2].z) - m[3].z) * kWinoUnscale,
-                              ((m[1].w - m[2].w) - m[3].w) * kWinoUnscale);
-    }
-    const float4 b = *reinterpret_cast<const float4*>(bias + co4 * 4);
-    #pragma unroll
-    for (int dy = 0; dy < 2; ++dy) {
-        #pragma unroll
-        for (int dx = 0; dx < 2; ++dx) {
-            const int32_t oy = 2 * (ty0 + lty) + dy;
-            const int32_t ox = 2 * tx + dx;
-            const int64_t base = (static_cast<int64_t>(oy) * W + ox) * Cout + static_cast<int64_t>(co4) * 4;
-            float4 res;
-            if (dy == 0) res = make_float4((t[0][dx].x + t[1][dx].x) + t[2][dx].x,
-                                           (t[0][dx].y + t[1][dx].y) + t[2][dx].y,
-                                           (t[0][dx].z + t[1][dx].z) + t[2][dx].z,
-                                           (t[0][dx].w + t[1][dx].w) + t[2][dx].w);
-            else         res = make_float4((t[1][dx].x - t[2][dx].x) - t[3][dx].x,
-                                           (t[1][dx].y - t[2][dx].y) - t[3][dx].y,
-                                           (t[1][dx].z - t[2][dx].z) - t[3][dx].z,
-                                           (t[1][dx].w - t[2][dx].w) - t[3][dx].w);
-            res.x += b.x; res.y += b.y; res.z += b.z; res.w += b.w;
-            if (HasRes) {
-                const float4 rv = ld_bf16x4_f4(residual + base);
-                res.x += rv.x; res.y += rv.y; res.z += rv.z; res.w += rv.w;
+        for (int r = 0; r < 4; ++r) {
+            float4 m[4];
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                m[c] = ld_f16x4_f4(m_base + (r * 4 + c) * p_stride);
             }
-            st_f4_bf16x4(out + base, res);
+            /* Unscale M by kWinoUnscale=16 before the inverse transform. */
+            t[r][0] = make_float4(((m[0].x + m[1].x) + m[2].x) * kWinoUnscale,
+                                  ((m[0].y + m[1].y) + m[2].y) * kWinoUnscale,
+                                  ((m[0].z + m[1].z) + m[2].z) * kWinoUnscale,
+                                  ((m[0].w + m[1].w) + m[2].w) * kWinoUnscale);
+            t[r][1] = make_float4(((m[1].x - m[2].x) - m[3].x) * kWinoUnscale,
+                                  ((m[1].y - m[2].y) - m[3].y) * kWinoUnscale,
+                                  ((m[1].z - m[2].z) - m[3].z) * kWinoUnscale,
+                                  ((m[1].w - m[2].w) - m[3].w) * kWinoUnscale);
+        }
+        const float4 b = *reinterpret_cast<const float4*>(bias + co4 * 4);
+        #pragma unroll
+        for (int dy = 0; dy < 2; ++dy) {
+            #pragma unroll
+            for (int dx = 0; dx < 2; ++dx) {
+                const int32_t oy = 2 * (ty0 + lty) + dy;
+                const int32_t ox = 2 * tx + dx;
+                const int64_t base = (static_cast<int64_t>(oy) * W + ox) * Cout + static_cast<int64_t>(co4) * 4;
+                float4 res;
+                if (dy == 0) res = make_float4((t[0][dx].x + t[1][dx].x) + t[2][dx].x,
+                                               (t[0][dx].y + t[1][dx].y) + t[2][dx].y,
+                                               (t[0][dx].z + t[1][dx].z) + t[2][dx].z,
+                                               (t[0][dx].w + t[1][dx].w) + t[2][dx].w);
+                else         res = make_float4((t[1][dx].x - t[2][dx].x) - t[3][dx].x,
+                                               (t[1][dx].y - t[2][dx].y) - t[3][dx].y,
+                                               (t[1][dx].z - t[2][dx].z) - t[3][dx].z,
+                                               (t[1][dx].w - t[2][dx].w) - t[3][dx].w);
+                res.x += b.x; res.y += b.y; res.z += b.z; res.w += b.w;
+                if (HasRes) {
+                    const float4 rv = ld_bf16x4_f4(residual + base);
+                    res.x += rv.x; res.y += rv.y; res.z += rv.z; res.w += rv.w;
+                }
+                st_f4_bf16x4(out + base, res);
+                if constexpr (EmitGn) {
+                    /* Accumulate the EXACT rounded BF16 values written to out (== DRAM re-read). */
+                    const __nv_bfloat162 qo0 = __floats2bfloat162_rn(res.x, res.y);
+                    const __nv_bfloat162 qo1 = __floats2bfloat162_rn(res.z, res.w);
+                    const float2 rf0 = __bfloat1622float2(qo0);
+                    const float2 rf1 = __bfloat1622float2(qo1);
+                    ts += (rf0.x + rf0.y) + (rf1.x + rf1.y);
+                    tq += (rf0.x * rf0.x + rf0.y * rf0.y) + (rf1.x * rf1.x + rf1.y * rf1.y);
+                }
+            }
+        }
+    }
+
+    if constexpr (EmitGn) {
+        /* Per-CTA SMEM reduction (2 KiB, zero occupancy hit). tpb == 8/4/2 rows for Cout 128/256/512. */
+        __shared__ float s_s[8][32], s_q[8][32];
+        const int32_t lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+        if (Cout == 128) {
+            s_s[warp][lane] = ts; s_q[warp][lane] = tq;          /* tpb = 8 rows */
+        } else if (Cout == 256) {
+            ts += __shfl_xor_sync(0xffffffffu, ts, 1); tq += __shfl_xor_sync(0xffffffffu, tq, 1);
+            if ((lane & 1) == 0) { const int32_t g = ((warp & 1) << 4) | (lane >> 1); s_s[warp >> 1][g] = ts; s_q[warp >> 1][g] = tq; }
+        } else {                                                  /* Cout == 512 */
+            ts += __shfl_xor_sync(0xffffffffu, ts, 1); tq += __shfl_xor_sync(0xffffffffu, tq, 1);
+            ts += __shfl_xor_sync(0xffffffffu, ts, 2); tq += __shfl_xor_sync(0xffffffffu, tq, 2);
+            if ((lane & 3) == 0) { const int32_t g = ((warp & 3) << 3) | (lane >> 2); s_s[warp >> 2][g] = ts; s_q[warp >> 2][g] = tq; }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int32_t g = lane;
+            float gs = 0.0f, gq = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) { if (k < tpb) { gs += s_s[k][g]; gq += s_q[k][g]; } }
+            const int64_t cta_id = static_cast<int64_t>(ty0 + lty) * gridDim.x + blockIdx.x;
+            gn_sum_cta[cta_id * 32 + g] = gs;
+            gn_sq_cta[cta_id * 32 + g]  = gq;
         }
     }
 }
@@ -1737,16 +1821,20 @@ __global__ void vae_wino23_up_input_u2_f16_kernel(
     }
 }
 
+/* K-20a: EmitGn fused GroupNorm-32 epilogue for the sparse-9-batch upsample output kernel.
+ * Same deadlock-free odd-tile guard + rounded-BF16 accumulation as vae_wino23_output_u2_f16_kernel. */
+template <bool EmitGn = false>
 __global__ void vae_wino23_up_output_u2_f16_kernel(
     const __half* __restrict__ M,            /* [9, P, Cout] row-major, x0.0625 */
     const float* __restrict__ bias,          /* [Cout] F32, 16-byte aligned */
     __nv_bfloat16* __restrict__ out,         /* [Hout, Wout, Cout] */
-    int32_t Wout, int32_t Cout, int32_t tw, int32_t th_t, int32_t ty_base, int32_t cvsh4)
+    int32_t Wout, int32_t Cout, int32_t tw, int32_t th_t, int32_t ty_base, int32_t cvsh4,
+    float* __restrict__ gn_sum_cta = nullptr, float* __restrict__ gn_sq_cta = nullptr)
 {
     const int32_t cvv4 = Cout >> 2;
     const int32_t tpb = 256 >> cvsh4;
     const int32_t tx = blockIdx.x * tpb + (threadIdx.x >> cvsh4);
-    if (tx >= tw) return;
+    if (!EmitGn && tx >= tw) return;
     const int32_t co4 = threadIdx.x & (cvv4 - 1);
     const int32_t lty = blockIdx.y;
     const int32_t p = lty * tw + tx;
@@ -1754,33 +1842,69 @@ __global__ void vae_wino23_up_output_u2_f16_kernel(
     const int64_t p_stride = static_cast<int64_t>(P) * Cout;
     const __half* m_base = M + static_cast<int64_t>(p) * Cout + co4 * 4;
 
-    float4 t[3][2];
-    #pragma unroll
-    for (int r = 0; r < 3; ++r) {
-        float4 m[3];
+    float ts = 0.0f, tq = 0.0f;
+    if ((!EmitGn) || (tx < tw)) {
+        float4 t[3][2];
         #pragma unroll
-        for (int c = 0; c < 3; ++c) {
-            m[c] = ld_f16x4_f4(m_base + (r * 3 + c) * p_stride);
+        for (int r = 0; r < 3; ++r) {
+            float4 m[3];
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                m[c] = ld_f16x4_f4(m_base + (r * 3 + c) * p_stride);
+            }
+            t[r][0] = make_float4((m[0].x + m[1].x) * kWinoUnscale, (m[0].y + m[1].y) * kWinoUnscale,
+                                  (m[0].z + m[1].z) * kWinoUnscale, (m[0].w + m[1].w) * kWinoUnscale);
+            t[r][1] = make_float4((m[1].x - m[2].x) * kWinoUnscale, (m[1].y - m[2].y) * kWinoUnscale,
+                                  (m[1].z - m[2].z) * kWinoUnscale, (m[1].w - m[2].w) * kWinoUnscale);
         }
-        t[r][0] = make_float4((m[0].x + m[1].x) * kWinoUnscale, (m[0].y + m[1].y) * kWinoUnscale,
-                              (m[0].z + m[1].z) * kWinoUnscale, (m[0].w + m[1].w) * kWinoUnscale);
-        t[r][1] = make_float4((m[1].x - m[2].x) * kWinoUnscale, (m[1].y - m[2].y) * kWinoUnscale,
-                              (m[1].z - m[2].z) * kWinoUnscale, (m[1].w - m[2].w) * kWinoUnscale);
-    }
-    const float4 b = *reinterpret_cast<const float4*>(bias + co4 * 4);
-    #pragma unroll
-    for (int dy = 0; dy < 2; ++dy) {
+        const float4 b = *reinterpret_cast<const float4*>(bias + co4 * 4);
         #pragma unroll
-        for (int dx = 0; dx < 2; ++dx) {
-            const int32_t oy = 2 * (ty_base + lty) + dy;
-            const int32_t ox = 2 * tx + dx;
-            const int64_t base = (static_cast<int64_t>(oy) * Wout + ox) * Cout + static_cast<int64_t>(co4) * 4;
-            float4 res;
-            if (dy == 0) res = make_float4(t[0][dx].x + t[1][dx].x + b.x, t[0][dx].y + t[1][dx].y + b.y,
-                                           t[0][dx].z + t[1][dx].z + b.z, t[0][dx].w + t[1][dx].w + b.w);
-            else         res = make_float4(t[1][dx].x - t[2][dx].x + b.x, t[1][dx].y - t[2][dx].y + b.y,
-                                           t[1][dx].z - t[2][dx].z + b.z, t[1][dx].w - t[2][dx].w + b.w);
-            st_f4_bf16x4(out + base, res);
+        for (int dy = 0; dy < 2; ++dy) {
+            #pragma unroll
+            for (int dx = 0; dx < 2; ++dx) {
+                const int32_t oy = 2 * (ty_base + lty) + dy;
+                const int32_t ox = 2 * tx + dx;
+                const int64_t base = (static_cast<int64_t>(oy) * Wout + ox) * Cout + static_cast<int64_t>(co4) * 4;
+                float4 res;
+                if (dy == 0) res = make_float4(t[0][dx].x + t[1][dx].x + b.x, t[0][dx].y + t[1][dx].y + b.y,
+                                               t[0][dx].z + t[1][dx].z + b.z, t[0][dx].w + t[1][dx].w + b.w);
+                else         res = make_float4(t[1][dx].x - t[2][dx].x + b.x, t[1][dx].y - t[2][dx].y + b.y,
+                                               t[1][dx].z - t[2][dx].z + b.z, t[1][dx].w - t[2][dx].w + b.w);
+                st_f4_bf16x4(out + base, res);
+                if constexpr (EmitGn) {
+                    const __nv_bfloat162 qo0 = __floats2bfloat162_rn(res.x, res.y);
+                    const __nv_bfloat162 qo1 = __floats2bfloat162_rn(res.z, res.w);
+                    const float2 rf0 = __bfloat1622float2(qo0);
+                    const float2 rf1 = __bfloat1622float2(qo1);
+                    ts += (rf0.x + rf0.y) + (rf1.x + rf1.y);
+                    tq += (rf0.x * rf0.x + rf0.y * rf0.y) + (rf1.x * rf1.x + rf1.y * rf1.y);
+                }
+            }
+        }
+    }
+
+    if constexpr (EmitGn) {
+        __shared__ float s_s[8][32], s_q[8][32];
+        const int32_t lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+        if (Cout == 128) {
+            s_s[warp][lane] = ts; s_q[warp][lane] = tq;
+        } else if (Cout == 256) {
+            ts += __shfl_xor_sync(0xffffffffu, ts, 1); tq += __shfl_xor_sync(0xffffffffu, tq, 1);
+            if ((lane & 1) == 0) { const int32_t g = ((warp & 1) << 4) | (lane >> 1); s_s[warp >> 1][g] = ts; s_q[warp >> 1][g] = tq; }
+        } else {
+            ts += __shfl_xor_sync(0xffffffffu, ts, 1); tq += __shfl_xor_sync(0xffffffffu, tq, 1);
+            ts += __shfl_xor_sync(0xffffffffu, ts, 2); tq += __shfl_xor_sync(0xffffffffu, tq, 2);
+            if ((lane & 3) == 0) { const int32_t g = ((warp & 3) << 3) | (lane >> 2); s_s[warp >> 2][g] = ts; s_q[warp >> 2][g] = tq; }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int32_t g = lane;
+            float gs = 0.0f, gq = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) { if (k < tpb) { gs += s_s[k][g]; gq += s_q[k][g]; } }
+            const int64_t cta_id = static_cast<int64_t>(ty_base + lty) * gridDim.x + blockIdx.x;
+            gn_sum_cta[cta_id * 32 + g] = gs;
+            gn_sq_cta[cta_id * 32 + g]  = gq;
         }
     }
 }
@@ -3039,6 +3163,16 @@ struct FditFlux2Vae {
     /* K-18a: byte sizes of d_buf_a / d_buf_b (tail-slab borrowing, +0.0 MiB VRAM). */
     size_t buf_a_bytes = 0;
     size_t buf_b_bytes = 0;
+    /* K-20a: byte size of d_rgb_tile (GN stats buffer candidate, +0.0 MiB VRAM). */
+    size_t rgb_tile_bytes = 0;
+    /* K-20a: cached producer-fused GroupNorm-32 stats descriptor (zero-atomic, deterministic). */
+    const void* gn_stat_ptr = nullptr;   /* tensor whose per-CTA sums are cached */
+    int32_t gn_stat_H = 0, gn_stat_W = 0, gn_stat_C = 0, gn_stat_nctas = 0;
+    const float* gn_stat_sum = nullptr;  /* [nctas, 32] */
+    const float* gn_stat_sq  = nullptr;  /* [nctas, 32] */
+    void clear_gn_stat() { gn_stat_ptr = nullptr; gn_stat_nctas = 0; gn_stat_sum = nullptr; gn_stat_sq = nullptr; }
+    /* K-20a: prior tile's async d_rgb_tile D2H event (waited before reusing d_rgb_tile as GN buffer). */
+    cudaEvent_t pending_rgb_ev = nullptr;
     __nv_bfloat16* d_buf_a = nullptr;  /* cap_pix * 256 * 2 (512M @ tile=64, 288M @ tile=48) */
     __nv_bfloat16* d_buf_b = nullptr;  /* cap_pix * 128 * 2 (256M @ tile=64, 144M @ tile=48) */
     uint8_t*       d_im2col = nullptr; /* L2-adaptive 24 MiB (<40 MiB L2) / 48 MiB (>=40 MiB L2) chunked norm-slab + im2col / online-softmax */
@@ -3103,6 +3237,7 @@ struct FditFlux2Vae {
         cf(d_buf_a); cf(d_buf_b); cf(d_im2col); cf(d_z_tile); cf(d_rgb_tile);
         cap_pix = 0; cap_z_elems = 0; im2col_bytes = 0; scratch_bytes = 0;
         buf_a_bytes = 0; buf_b_bytes = 0;   /* K-18a */
+        rgb_tile_bytes = 0; clear_gn_stat(); pending_rgb_ev = nullptr; /* K-20a */
         free_host_helpers();   /* K-10a: 0 B GPU/host leak on scratch teardown */
     }
 
@@ -3143,6 +3278,7 @@ struct FditFlux2Vae {
         im2col_bytes = need_im2col;
         buf_a_bytes = ba;   /* K-18a: tail-slab bookkeeping (+0.0 MiB VRAM) */
         buf_b_bytes = bb;
+        rgb_tile_bytes = rb;   /* K-20a: GN stats buffer candidate size */
         scratch_bytes = ba + bb + need_im2col + zb + rb + lt_ws_bytes;
         return true;
     }
@@ -3151,9 +3287,10 @@ struct FditFlux2Vae {
      * on unrelated pointer comparisons). Borrows dead tail bytes of d_buf_a/d_buf_b (+0 MiB VRAM). */
     struct TailSlab { uint8_t* base; size_t cap; };
     TailSlab pick_disjoint_tail_slab(const void* p0, size_t n0, const void* p1, size_t n1,
-                                     const void* p2, size_t n2, size_t want_bytes) {
-        const void* ops[3] = { p0, p1, p2 };
-        const size_t osz[3] = { n0, n1, n2 };
+                                     const void* p2, size_t n2, size_t want_bytes,
+                                     const void* p3 = nullptr, size_t n3 = 0) {
+        const void* ops[4] = { p0, p1, p2, p3 };
+        const size_t osz[4] = { n0, n1, n2, n3 };
         struct Cand { void* base; size_t bytes; };
         const Cand cands[2] = { { d_buf_a, buf_a_bytes }, { d_buf_b, buf_b_bytes } };
         for (const Cand& c : cands) {
@@ -3163,7 +3300,7 @@ struct FditFlux2Vae {
             const uintptr_t bhi = blo + c.bytes;
             uintptr_t used_end = blo;
             bool bad_op = false;
-            for (int i = 0; i < 3; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 if (ops[i] == nullptr || osz[i] == 0) continue;
                 const uintptr_t plo = reinterpret_cast<uintptr_t>(ops[i]);
                 if (osz[i] > UINTPTR_MAX - plo) { bad_op = true; break; }
@@ -3179,7 +3316,7 @@ struct FditFlux2Vae {
             const uintptr_t tail_lo = blo + used_aligned;
             const uintptr_t tail_hi = tail_lo + want_bytes;
             bool clash = false;
-            for (int i = 0; i < 3; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 if (ops[i] == nullptr || osz[i] == 0) continue;
                 const uintptr_t plo = reinterpret_cast<uintptr_t>(ops[i]);
                 const uintptr_t phi = plo + osz[i];
@@ -3188,6 +3325,26 @@ struct FditFlux2Vae {
             if (!clash) return TailSlab{ static_cast<uint8_t*>(c.base) + used_aligned, want_bytes };
         }
         return TailSlab{ d_im2col, im2col_bytes };
+    }
+
+    /* K-20a: allocate a disjoint slab for producer-fused GN per-CTA partials (+0.0 MiB VRAM).
+     * Prefers dead tails of d_buf_a/d_buf_b (protecting the given live ranges); falls back to the
+     * unused d_rgb_tile only when no tail fits and need_bytes <= rgb_tile_bytes, consuming
+     * pending_rgb_ev first so the prior tile's async d_rgb_tile D2H finishes with 0 stall overlap.
+     * Returns nullptr when no buffer fits -> caller skips GN emission (falls back to coalesced stats). */
+    uint8_t* try_alloc_gn_slab(size_t need_bytes, const void* p0, size_t n0, const void* p1, size_t n1,
+                               const void* p2, size_t n2, cudaStream_t stream) {
+        if (need_bytes == 0 || d_buf_a == nullptr) return nullptr;
+        TailSlab ts = pick_disjoint_tail_slab(p0, n0, p1, n1, p2, n2, need_bytes);
+        if (ts.base != nullptr && ts.base != d_im2col && ts.cap >= need_bytes) return ts.base;
+        if (d_rgb_tile != nullptr && need_bytes <= rgb_tile_bytes) {
+            if (pending_rgb_ev != nullptr) {
+                if (cudaStreamWaitEvent(stream, pending_rgb_ev, 0) != cudaSuccess) return nullptr;
+                pending_rgb_ev = nullptr;
+            }
+            return reinterpret_cast<uint8_t*>(d_rgb_tile);
+        }
+        return nullptr;
     }
 
     /* Row-major D[M, N] = X[M, K] @ W[N, K]^T (when pv_mode==false)
@@ -3434,9 +3591,22 @@ struct FditFlux2Vae {
         int64_t per_grp = static_cast<int64_t>(npix) * (gn.C >> 5);
         int64_t gx = (per_grp + 255LL) / 256LL;
         if (gx > 128LL) gx = 128LL;
+        /* K-20a: producer-fused path — when the previous wino f16 output kernel already emitted this
+         * exact tensor's per-CTA (sum[32], sq[32]) partials, reduce them with the zero-atomic stage-1
+         * kernel instead of re-reading DRAM. Cache hit requires identical ptr/H/W/C and nctas > 0. */
+        const bool fused_hit = (!vae_no_fused_gn()) &&
+                               (x == gn_stat_ptr) && (H == gn_stat_H) && (W == gn_stat_W) &&
+                               (gn.C == gn_stat_C) && (gn_stat_nctas > 0);
+        if (fused_hit) {
+            int32_t nslices = static_cast<int32_t>(std::min<int64_t>(128LL, (static_cast<int64_t>(gn_stat_nctas) + 7LL) / 8LL));
+            if (nslices < 1) nslices = 1;
+            vae_gn32_reduce_cta_stage1_kernel<<<static_cast<uint32_t>(nslices), 256, 0, stream>>>(
+                gn_stat_sum, gn_stat_sq, d_gn_psum, d_gn_psq, gn_stat_nctas);
+            clear_gn_stat();
+            gx = nslices;
         /* Coalesced path covers C in {128,256,512}: tpr<=64 so each uint4 belongs to exactly one group
          * (C==512: adjacent lane pair folds via shfl_down(1), even lanes own the group slot). */
-        if ((gn.C == 128 || gn.C == 256 || gn.C == 512) && (gn.C % 8 == 0) && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
+        } else if ((gn.C == 128 || gn.C == 256 || gn.C == 512) && (gn.C % 8 == 0) && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
             vae_gn32_stats_coalesced_kernel<<<dim3(static_cast<uint32_t>(gx), 1u), 256, 0, stream>>>(x, d_gn_psum, d_gn_psq, npix, gn.C);
         } else {
             dim3 grid(static_cast<uint32_t>(gx), static_cast<uint32_t>(kNumGroups));
@@ -3457,9 +3627,12 @@ struct FditFlux2Vae {
     int run_conv3x3_winograd23(
         const __nv_bfloat16* x, __nv_bfloat16* out, int32_t H, int32_t W,
         const ConvW& cv, const GnW* opt_gn, int32_t gn_idx, int32_t gn_mode, float gn_alpha,
-        const __nv_bfloat16* residual, cudaStream_t stream, cudaError_t* err_out)
+        const __nv_bfloat16* residual, cudaStream_t stream, cudaError_t* err_out,
+        bool want_gn = false, float* gn_sum_cta = nullptr, float* gn_sq_cta = nullptr,
+        bool* emitted_gn = nullptr)
     {
         (void)gn_idx; (void)gn_mode; (void)gn_alpha;   /* GN affine prepared by caller via prepare_gn */
+        if (emitted_gn) *emitted_gn = false;
         const int32_t Cin = cv.c_in, Cout = cv.c_out;
         const int32_t tw = W >> 1, th_total = H >> 1;
         if (tw < 1 || th_total < 1) return 0;
@@ -3510,7 +3683,16 @@ struct FditFlux2Vae {
                         const size_t x_bytes   = size_t(H) * W * Cin * 2u;
                         const size_t out_bytes = size_t(H) * W * Cout * 2u;
                         const size_t res_bytes = (residual != nullptr) ? out_bytes : 0u;
-                        TailSlab ts = pick_disjoint_tail_slab(x, x_bytes, out, out_bytes, residual, res_bytes, want_bytes);
+                        /* K-20a fix: exclude caller's [gn_sum_cta, gn_sum_cta + gn_need) so 512->512 Winograd
+                         * tail slab (U/V/M) never aliases the producer-fused GN per-CTA partials! */
+                        size_t gn_bytes = 0u;
+                        if (want_gn && gn_sum_cta != nullptr && gn_sq_cta != nullptr) {
+                            const int32_t tpb_g = 256 >> ctz_pow2_i32(cvv4_out);
+                            const int64_t nctas_g = static_cast<int64_t>(th_total) * ((tw + tpb_g - 1) / tpb_g);
+                            gn_bytes = static_cast<size_t>(nctas_g) * 32u * sizeof(float) * 2u;
+                        }
+                        TailSlab ts = pick_disjoint_tail_slab(x, x_bytes, out, out_bytes, residual, res_bytes,
+                                                              want_bytes, gn_bytes ? gn_sum_cta : nullptr, gn_bytes);
                         if (ts.cap >= want_bytes && ts.cap > u_bytes + slack) {
                             const size_t avail_f16 = ts.cap - u_bytes - slack;
                             int32_t tc = static_cast<int32_t>(avail_f16 / per_trow);
@@ -3599,16 +3781,38 @@ struct FditFlux2Vae {
                         const int32_t cvsh4 = ctz_pow2_i32(cvv4_out);
                         const int32_t tpb = 256 >> cvsh4;
                         dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
-                        if (residual != nullptr) {
-                            vae_wino23_output_u2_f16_kernel<true><<<grid, 256, 0, stream>>>(
+                        /* K-20a: fuse GN-32 epilogue only for supported Cout and when buffers provided. */
+                        const bool emit_gn = want_gn && !vae_no_fused_gn() && gn_sum_cta != nullptr && gn_sq_cta != nullptr &&
+                                             (Cout == 128 || Cout == 256 || Cout == 512);
+                        if (emit_gn) {
+                            if (residual != nullptr) {
+                                vae_wino23_output_u2_f16_kernel<true, true><<<grid, 256, 0, stream>>>(
+                                    M, cv.b, residual, out, H, W, Cout, tw, th_t, ty0, cvsh4, gn_sum_cta, gn_sq_cta);
+                            } else {
+                                vae_wino23_output_u2_f16_kernel<false, true><<<grid, 256, 0, stream>>>(
+                                    M, cv.b, residual, out, H, W, Cout, tw, th_t, ty0, cvsh4, gn_sum_cta, gn_sq_cta);
+                            }
+                        } else if (residual != nullptr) {
+                            vae_wino23_output_u2_f16_kernel<true, false><<<grid, 256, 0, stream>>>(
                                 M, cv.b, residual, out, H, W, Cout, tw, th_t, ty0, cvsh4);
                         } else {
-                            vae_wino23_output_u2_f16_kernel<false><<<grid, 256, 0, stream>>>(
+                            vae_wino23_output_u2_f16_kernel<false, false><<<grid, 256, 0, stream>>>(
                                 M, cv.b, residual, out, H, W, Cout, tw, th_t, ty0, cvsh4);
                         }
                     }
                     fe = cudaGetLastError();
                     if (fe != cudaSuccess) { *err_out = fe; return -1; }
+                }
+                /* K-20a: publish the producer-fused GN cache descriptor for `out` iff we emitted. */
+                if (want_gn && !vae_no_fused_gn() && gn_sum_cta != nullptr && gn_sq_cta != nullptr &&
+                    (Cout == 128 || Cout == 256 || Cout == 512)) {
+                    const int32_t tpb_o = 256 >> ctz_pow2_i32(Cout >> 2);
+                    const int32_t gdx = (tw + tpb_o - 1) / tpb_o;
+                    gn_stat_ptr = out;
+                    gn_stat_H = H; gn_stat_W = W; gn_stat_C = Cout;
+                    gn_stat_nctas = static_cast<int32_t>(static_cast<int64_t>(th_total) * gdx);
+                    gn_stat_sum = gn_sum_cta; gn_stat_sq = gn_sq_cta;
+                    if (emitted_gn) *emitted_gn = true;
                 }
                 return 1;
             }
@@ -3753,7 +3957,7 @@ struct FditFlux2Vae {
         const __nv_bfloat16* x, __nv_bfloat16* out, int32_t H, int32_t W,
         const ConvW& cv, const GnW* opt_gn, int32_t gn_idx, int32_t gn_mode, float gn_alpha,
         const __nv_bfloat16* residual, bool out_rgb_f32, float* rgb_out, cudaStream_t stream,
-        uint8_t* opt_rgb8_out = nullptr)
+        uint8_t* opt_rgb8_out = nullptr, bool want_gn = false)
     {
         cudaError_t e = cudaSuccess;
         /* Dynamic conv-mode switch: FDIT_VAE_CONV_MODE = auto (default) | igemm | wino | im2col.
@@ -3777,11 +3981,32 @@ struct FditFlux2Vae {
         if (try_wino && !out_rgb_f32 && cv.ksz == 3 && cv.c_in >= 128 && cv.c_out >= 128 &&
             (cv.c_in & 7) == 0 && (cv.c_out & 7) == 0 && cv.c_out == cv.c_out_pad &&
             H >= 2 && W >= 2 && (H & 1) == 0 && (W & 1) == 0) {
+            /* K-20a: allocate a disjoint GN stats slab when the caller wants fused GN emission. */
+            float* gn_sum = nullptr; float* gn_sq = nullptr;
+            if (want_gn && !vae_no_fused_gn() && vae_use_wino_fp16(cc_major, cc_minor) &&
+                (cv.c_out == 128 || cv.c_out == 256 || cv.c_out == 512)) {
+                const size_t x_bytes   = size_t(H) * W * cv.c_in * 2u;
+                const size_t out_bytes = size_t(H) * W * cv.c_out * 2u;
+                const size_t res_bytes = (residual != nullptr) ? out_bytes : 0u;
+                const int32_t tw_o = W >> 1, th_o = H >> 1;
+                const int32_t tpb_o = 256 >> ctz_pow2_i32(cv.c_out >> 2);
+                const int64_t nctas = static_cast<int64_t>(th_o) * ((tw_o + tpb_o - 1) / tpb_o);
+                const size_t need = static_cast<size_t>(nctas) * 32u * sizeof(float) * 2u;
+                uint8_t* base = try_alloc_gn_slab(need, x, x_bytes, out, out_bytes, residual, res_bytes, stream);
+                if (base != nullptr) {
+                    gn_sum = reinterpret_cast<float*>(base);
+                    gn_sq  = reinterpret_cast<float*>(base + static_cast<size_t>(nctas) * 32u * sizeof(float));
+                }
+            }
             cudaError_t werr = cudaSuccess;
-            int wres = run_conv3x3_winograd23(x, out, H, W, cv, opt_gn, gn_idx, gn_mode, gn_alpha, residual, stream, &werr);
-            if (wres == 1) return cudaSuccess;
-            if (wres == -1) return werr;
+            bool emitted = false;
+            int wres = run_conv3x3_winograd23(x, out, H, W, cv, opt_gn, gn_idx, gn_mode, gn_alpha, residual, stream, &werr,
+                                              want_gn && gn_sum != nullptr, gn_sum, gn_sq, &emitted);
+            if (wres == 1) { if (!emitted) clear_gn_stat(); return cudaSuccess; }
+            if (wres == -1) { clear_gn_stat(); return werr; }
         }
+        /* K-20a: any non-emitting conv path invalidates a stale GN cache descriptor for `out`. */
+        clear_gn_stat();
         /* K-4: BF16 Tensor Core Implicit-GEMM fast path (zero cuDNN, zero im2col scratch). */
         if (try_igemm && !out_rgb_f32 && cv.ksz == 3 && cv.c_in >= 128 && cv.c_out >= 128 &&
             (cv.c_in & 31) == 0 && (cv.c_out & 127) == 0 && cv.c_out == cv.c_out_pad) {
@@ -3945,9 +4170,12 @@ struct FditFlux2Vae {
     int run_upsample_conv3x3_winograd23(
         const __nv_bfloat16* src, __nv_bfloat16* dst, int32_t Hin, int32_t Win,
         const ConvW& cv, cudaStream_t stream, cudaError_t* err_out,
-        const __nv_bfloat16* prefix_buf = nullptr, int32_t prefix_rows = 0)
+        const __nv_bfloat16* prefix_buf = nullptr, int32_t prefix_rows = 0,
+        bool want_gn = false, float* gn_sum_cta = nullptr, float* gn_sq_cta = nullptr,
+        bool* emitted_gn = nullptr)
     {
         (void)prefix_rows;
+        if (emitted_gn) *emitted_gn = false;
         const int32_t Cin = cv.c_in, Cout = cv.c_out;
         const int32_t tw = Win, th_total = Hin;
         if (tw < 1 || th_total < 1) return 0;
@@ -4023,10 +4251,30 @@ struct FditFlux2Vae {
                         const int32_t cvsh4 = ctz_pow2_i32(cvv4_out);
                         const int32_t tpb = 256 >> cvsh4;
                         dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
-                        vae_wino23_up_output_u2_f16_kernel<<<grid, 256, 0, stream>>>(M, cv.b, dst, Win << 1, Cout, tw, th_t, ty0, cvsh4);
+                        /* K-20a: fuse GN-32 epilogue for supported Cout when buffers provided. */
+                        const bool emit_gn = want_gn && !vae_no_fused_gn() && gn_sum_cta != nullptr && gn_sq_cta != nullptr &&
+                                             (Cout == 128 || Cout == 256 || Cout == 512);
+                        if (emit_gn) {
+                            vae_wino23_up_output_u2_f16_kernel<true><<<grid, 256, 0, stream>>>(
+                                M, cv.b, dst, Win << 1, Cout, tw, th_t, ty0, cvsh4, gn_sum_cta, gn_sq_cta);
+                        } else {
+                            vae_wino23_up_output_u2_f16_kernel<false><<<grid, 256, 0, stream>>>(
+                                M, cv.b, dst, Win << 1, Cout, tw, th_t, ty0, cvsh4);
+                        }
                     }
                     fe = cudaGetLastError();
                     if (fe != cudaSuccess) { *err_out = fe; return -1; }
+                }
+                /* K-20a: publish the producer-fused GN cache descriptor for `dst` iff we emitted. */
+                if (want_gn && !vae_no_fused_gn() && gn_sum_cta != nullptr && gn_sq_cta != nullptr &&
+                    (Cout == 128 || Cout == 256 || Cout == 512)) {
+                    const int32_t tpb_o = 256 >> ctz_pow2_i32(Cout >> 2);
+                    const int32_t gdx = (tw + tpb_o - 1) / tpb_o;
+                    gn_stat_ptr = dst;
+                    gn_stat_H = Hin << 1; gn_stat_W = Win << 1; gn_stat_C = Cout;   /* output dims match next prepare_gn */
+                    gn_stat_nctas = static_cast<int32_t>(static_cast<int64_t>(th_total) * gdx);
+                    gn_stat_sum = gn_sum_cta; gn_stat_sq = gn_sq_cta;
+                    if (emitted_gn) *emitted_gn = true;
                 }
                 return 1;
             }
@@ -4135,7 +4383,7 @@ struct FditFlux2Vae {
     /* Fused 2x nearest upsample + 3x3 conv from src [Hin, Win, C] -> dst [2*Hin, 2*Win, C]. */
     cudaError_t run_upsample_conv3x3(
         const __nv_bfloat16* src, __nv_bfloat16* dst, int32_t Hin, int32_t Win,
-        const ConvW& cv, cudaStream_t stream)
+        const ConvW& cv, cudaStream_t stream, bool want_gn = false)
     {
         /* K-6: 9-batch sparse Winograd fast path (skip when FDIT_VAE_CONV_MODE=im2col golden ref). */
         {
@@ -4146,12 +4394,31 @@ struct FditFlux2Vae {
             if (use_wino && cv.ksz == 3 && cv.c_in >= 128 && cv.c_out >= 128
                 && (cv.c_in & 7) == 0 && (cv.c_out & 7) == 0 && cv.c_out == cv.c_out_pad
                 && Hin >= 1 && Win >= 1) {
+                /* K-20a: allocate disjoint GN stats slab for fused emission on dst. */
+                float* gn_sum = nullptr; float* gn_sq = nullptr;
+                if (want_gn && !vae_no_fused_gn() && vae_use_wino_fp16(cc_major, cc_minor) &&
+                    (cv.c_out == 128 || cv.c_out == 256 || cv.c_out == 512)) {
+                    const size_t src_bytes = size_t(Hin) * Win * cv.c_in * 2u;
+                    const size_t dst_bytes = size_t(Hin << 1) * (Win << 1) * cv.c_out * 2u;
+                    const int32_t tpb_o = 256 >> ctz_pow2_i32(cv.c_out >> 2);
+                    const int64_t nctas = static_cast<int64_t>(Hin) * ((Win + tpb_o - 1) / tpb_o);
+                    const size_t need = static_cast<size_t>(nctas) * 32u * sizeof(float) * 2u;
+                    uint8_t* base = try_alloc_gn_slab(need, src, src_bytes, dst, dst_bytes, nullptr, 0, stream);
+                    if (base != nullptr) {
+                        gn_sum = reinterpret_cast<float*>(base);
+                        gn_sq  = reinterpret_cast<float*>(base + static_cast<size_t>(nctas) * 32u * sizeof(float));
+                    }
+                }
                 cudaError_t werr = cudaSuccess;
-                int wr = run_upsample_conv3x3_winograd23(src, dst, Hin, Win, cv, stream, &werr);
-                if (wr == 1) return cudaSuccess;
-                if (wr == -1) return werr;
+                bool emitted = false;
+                int wr = run_upsample_conv3x3_winograd23(src, dst, Hin, Win, cv, stream, &werr,
+                                                         nullptr, 0, want_gn && gn_sum != nullptr, gn_sum, gn_sq, &emitted);
+                if (wr == 1) { if (!emitted) clear_gn_stat(); return cudaSuccess; }
+                if (wr == -1) { clear_gn_stat(); return werr; }
             }
         }
+        /* K-20a: im2col fallback writes dst without GN emission — invalidate stale descriptor. */
+        clear_gn_stat();
         int32_t Hout = Hin << 1;
         int32_t Wout = Win << 1;
         size_t row_col_bytes = static_cast<size_t>(Wout) * static_cast<size_t>(cv.c_in) * 9u * 2u;
@@ -4197,7 +4464,8 @@ struct FditFlux2Vae {
     /* K-19a: In-place bottom-to-top upsample helper. Returns 1=handled in-place,
      * 0=fallback before touching buf_a, -1=CUDA error in *err_out. */
     int run_upsample_conv3x3_inplace(__nv_bfloat16* buf_a, __nv_bfloat16* buf_b, int32_t H, int32_t W,
-                                      const ConvW& cv, cudaStream_t stream, cudaError_t* err_out) {
+                                      const ConvW& cv, cudaStream_t stream, cudaError_t* err_out,
+                                      bool want_gn = false) {
         if (vae_no_inplace_up()) return 0;
         if (cv.ksz != 3 || cv.c_in != cv.c_out || cv.c_in < 128 || cv.c_out < 128) return 0;
         if ((cv.c_in & 7) != 0 || (cv.c_out & 7) != 0 || cv.c_out != cv.c_out_pad) return 0;
@@ -4249,7 +4517,24 @@ struct FditFlux2Vae {
         cudaError_t e = cudaMemcpyAsync(buf_b, buf_a, prefix_b, cudaMemcpyDeviceToDevice, stream);
         if (e != cudaSuccess) { *err_out = e; return -1; }
 
-        int wr = run_upsample_conv3x3_winograd23(buf_a, buf_a, H, W, cv, stream, err_out, buf_b, prefix_rows);
+        /* K-20a: allocate disjoint GN stats slab for fused emission on buf_a (in-place output). */
+        float* gn_sum = nullptr; float* gn_sq = nullptr;
+        if (want_gn && !vae_no_fused_gn() && vae_use_wino_fp16(cc_major, cc_minor) &&
+            (cv.c_out == 128 || cv.c_out == 256 || cv.c_out == 512)) {
+            const size_t out_bytes = size_t(H << 1) * (W << 1) * cv.c_out * 2u;
+            const int32_t tpb_o = 256 >> ctz_pow2_i32(cv.c_out >> 2);
+            const int64_t nctas = static_cast<int64_t>(H) * ((W + tpb_o - 1) / tpb_o);
+            const size_t need = static_cast<size_t>(nctas) * 32u * sizeof(float) * 2u;
+            uint8_t* base = try_alloc_gn_slab(need, buf_a, out_bytes, buf_b, prefix_b, nullptr, 0, stream);
+            if (base != nullptr) {
+                gn_sum = reinterpret_cast<float*>(base);
+                gn_sq  = reinterpret_cast<float*>(base + static_cast<size_t>(nctas) * 32u * sizeof(float));
+            }
+        }
+        bool emitted = false;
+        int wr = run_upsample_conv3x3_winograd23(buf_a, buf_a, H, W, cv, stream, err_out, buf_b, prefix_rows,
+                                                 want_gn && gn_sum != nullptr, gn_sum, gn_sq, &emitted);
+        if (wr != 1 || !emitted) clear_gn_stat();
         return wr; /* winograd23 returns 0 only BEFORE any write to buf_a. */
     }
 
@@ -4257,6 +4542,8 @@ struct FditFlux2Vae {
         const __nv_bfloat16* x, __nv_bfloat16* out, int32_t npix,
         const ConvW& cv, bool add_to_out, cudaStream_t stream)
     {
+        /* K-20a: overwriting the cached GN stats tensor invalidates the descriptor. */
+        if (out == gn_stat_ptr) clear_gn_stat();
         bool bias_applied = false;
         cudaError_t e = run_gemm(x, cv.w, out, npix, cv.c_out, cv.c_in, false, false, add_to_out,
                                  cv.b_bf16, stream, &bias_applied);
@@ -4273,13 +4560,14 @@ struct FditFlux2Vae {
     /* ResBlock: input in d_buf_a [H, W, Cin] -> output in d_buf_a [H, W, Cout] using d_buf_b as h! */
     cudaError_t run_resblock(
         const ResBlockW& rb, int32_t H, int32_t W,
-        int32_t& gn_cursor, int32_t gn_mode, float gn_alpha, cudaStream_t stream)
+        int32_t& gn_cursor, int32_t gn_mode, float gn_alpha, cudaStream_t stream,
+        bool conv2_want_gn = true)
     {
         int32_t g1 = gn_cursor++;
         int32_t g2 = gn_cursor++;
-        /* 1. h (d_buf_b) = conv1(silu(norm1(x in d_buf_a))) */
+        /* 1. h (d_buf_b) = conv1(silu(norm1(x in d_buf_a))) — K-20a: emit fused GN stats for norm2. */
         cudaError_t e = run_conv3x3(d_buf_a, d_buf_b, H, W, rb.conv1, &rb.norm1, g1, gn_mode, gn_alpha,
-                                    nullptr, false, nullptr, stream);
+                                    nullptr, false, nullptr, stream, /*opt_rgb8_out=*/nullptr, /*want_gn=*/true);
         if (e != cudaSuccess) return e;
 
         /* 2. If Cin == 2*Cout (512->256 or 256->128), overwrite first half of d_buf_a with nin_shortcut(x)
@@ -4319,9 +4607,9 @@ struct FditFlux2Vae {
             }
         }
 
-        /* 3. d_buf_a = conv2(silu(norm2(h in d_buf_b))) + d_buf_a (in-place residual!) */
+        /* 3. d_buf_a = conv2(silu(norm2(h in d_buf_b))) + d_buf_a (in-place residual!) — K-20a: emit fused GN stats for next norm. */
         return run_conv3x3(d_buf_b, d_buf_a, H, W, rb.conv2, &rb.norm2, g2, gn_mode, gn_alpha,
-                           d_buf_a, false, nullptr, stream);
+                           d_buf_a, false, nullptr, stream, /*opt_rgb8_out=*/nullptr, conv2_want_gn);
     }
 
     /* Mid self-attention (D=512, single head, exact FP32 online softmax via cuBLASLt BF16 Tensor Cores!).
@@ -4332,6 +4620,8 @@ struct FditFlux2Vae {
         int32_t gi = gn_cursor++;
         cudaError_t e = prepare_gn(d_buf_a, H, W, mid_attn.norm, gi, gn_mode, gn_alpha, stream);
         if (e != cudaSuccess) return e;
+        /* K-20a: proj_out later overwrites d_buf_a via run_conv1x1 — invalidate any cached descriptor. */
+        clear_gn_stat();
 
         size_t stride_e = align_up(static_cast<size_t>(N) * D * 2u) / 2u;
         __nv_bfloat16* d_q    = d_buf_b;
@@ -4497,6 +4787,9 @@ struct FditFlux2Vae {
     /* Decode contiguous device tile d_z_tile [128, th, tw] -> d_rgb_tile [th*16, tw*16, 3] F32 in [0,1].
      * When need_rgb == false (GN record pass), runs through norm_out stats and skips conv_out! */
     cudaError_t decode_tile(int32_t th, int32_t tw, int32_t gn_mode, float gn_alpha, bool need_rgb, cudaStream_t stream, uint8_t* opt_rgb8_out = nullptr, cudaEvent_t wait_rgb_free_ev = nullptr) {
+        /* K-20a: track prior tile's async d_rgb_tile D2H; invalidate any stale GN cache descriptor. */
+        pending_rgb_ev = wait_rgb_free_ev;
+        clear_gn_stat();
         int32_t H = th * 2;
         int32_t W = tw * 2;
         int64_t zn = static_cast<int64_t>(th) * tw * 128LL;
@@ -4519,20 +4812,23 @@ struct FditFlux2Vae {
 
         for (int lvl = 3; lvl >= 0; --lvl) {
             for (int bi = 0; bi < 3; ++bi) {
-                e = run_resblock(up[lvl].block[bi], H, W, gn_cur, gn_mode, gn_alpha, stream);
+                /* K-20a: skip collecting conv2 GN stats when the very next op is an upsample that
+                 * overwrites d_buf_a before any norm consumes them (bi==2 && has_upsample). */
+                const bool conv2_want_gn = !(bi == 2 && up[lvl].has_upsample);
+                e = run_resblock(up[lvl].block[bi], H, W, gn_cur, gn_mode, gn_alpha, stream, conv2_want_gn);
                 if (e != cudaSuccess) return e;
             }
             if (up[lvl].has_upsample) {
                 /* K-19a: Try in-place bottom-to-top upsample first; fall back to full copy if not eligible. */
                 cudaError_t ierr = cudaSuccess;
-                int iwr = run_upsample_conv3x3_inplace(d_buf_a, d_buf_b, H, W, up[lvl].upsample, stream, &ierr);
+                int iwr = run_upsample_conv3x3_inplace(d_buf_a, d_buf_b, H, W, up[lvl].upsample, stream, &ierr, /*want_gn=*/true);
                 if (iwr == -1) return ierr;
                 if (iwr == 0) {
                     /* Original path: save compact source [H, W, C] into d_buf_b, then fused upsample+conv -> d_buf_a. */
                     size_t src_b = static_cast<size_t>(H) * static_cast<size_t>(W) * static_cast<size_t>(up[lvl].upsample.c_in) * 2u;
                     e = cudaMemcpyAsync(d_buf_b, d_buf_a, src_b, cudaMemcpyDeviceToDevice, stream);
                     if (e != cudaSuccess) return e;
-                    e = run_upsample_conv3x3(d_buf_b, d_buf_a, H, W, up[lvl].upsample, stream);
+                    e = run_upsample_conv3x3(d_buf_b, d_buf_a, H, W, up[lvl].upsample, stream, /*want_gn=*/true);
                     if (e != cudaSuccess) return e;
                 }
                 H <<= 1;
@@ -4543,9 +4839,11 @@ struct FditFlux2Vae {
         if (!need_rgb) {
             return prepare_gn(d_buf_a, H, W, norm_out, gn_last, gn_mode, gn_alpha, stream);
         }
-        /* K-10a: wait for prior tile's d_rgb_tile D2H to finish before conv_out overwrites it. */
-        if (wait_rgb_free_ev) {
-            e = cudaStreamWaitEvent(stream, wait_rgb_free_ev, 0);
+        /* K-10a/K-20a: wait for prior tile's d_rgb_tile D2H to finish before conv_out overwrites it.
+         * If a GN buffer already consumed pending_rgb_ev earlier, this is a no-op. */
+        if (pending_rgb_ev != nullptr) {
+            e = cudaStreamWaitEvent(stream, pending_rgb_ev, 0);
+            pending_rgb_ev = nullptr;
             if (e != cudaSuccess) return e;
         }
         return run_conv3x3(d_buf_a, nullptr, H, W, conv_out, &norm_out, gn_last, gn_mode, gn_alpha,
