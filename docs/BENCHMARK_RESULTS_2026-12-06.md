@@ -586,7 +586,7 @@ Clean uncontested `RTX 5060 Ti` `P0` baseline verified (`test_fwht256`: `399.7 /
 
 ---
 
-## 16. Phase J: Zero-cuDNN VAE Roofline Summary (`a4faaf2 .. a38276b`)
+## 16. Phase J: Zero-cuDNN VAE Roofline & DiT/CLI Summary (`a4faaf2 .. 347b892`)
 
 All kernels verified **`STACK:0 LOCAL:0`** across triple-arch **`sm_80 + sm_86 + sm_120`**, `0` warnings, `48/48` `FDIT_API` exports, `12` cubins (`6× sm_86 + 6× sm_120`), `0 B` leak (`stress_test_ferrite_dit.py vae` `8×` lifecycle `139.6 MiB` exact).
 
@@ -607,4 +607,8 @@ All kernels verified **`STACK:0 LOCAL:0`** across triple-arch **`sm_80 + sm_86 +
 | **`J-3` / `J-3b`** | `J-3`: vec4 fallback `vae_add_bias_bf16` (`+28/-0`); `J-3b`: 36-tile non-overlap Pass-1 (`+18/-14`) | `J-3`: `304.4 vs 304.4 ms` (`0.0 ms`, `EPILOGUE_BIAS` hits 100%); `J-3b`: `36×` Pass-1 + `mode==1` overwrite | **Rejected statically:** `a38276b` already uses **`1` strided proxy tile** (`~140 ms` = `1.6%` of 4K); `L356-360` overwrites `global_mean/var`. |
 | **`J-4`** | One-shot `cuBLASLt` top-8 timed autotune (`+70/-6`, `beta==0`, alias/capture guarded) | `1024²` warm **`304.3 vs 304.3 ms` (`0.0 ms` tie)**, cold **`+91.5..129 ms`**; `4K` `8.541 → 8.716 s` (`+0.175 s`) | **Rejected:** CUDA `13.2` heuristic `#0` already hits optimal BF16 `cuBLASLt` tile. |
 
-- **Conclusion:** BF16 `im2col + cuBLASLt` zero-cuDNN VAE has reached its hardware roofline at **`304.3 ms` (`1024²`) / `8.541 s` (`4096²`, `566.1 MiB`)**; breaking substantially below `300 ms` requires an algorithmic shift (implicit-GEMM or Winograd `F(2×2, 3×3)` eliminating `9×` `im2col` DRAM writes). Next Phase J focus shifts to DiT/CLI (GPU-side Euler step + persistent NVFP4 `cuBLASLt` autotune cache).
+- **Conclusion:** BF16 `im2col + cuBLASLt` zero-cuDNN VAE has reached its hardware roofline at **`304.3 ms` (`1024²`) / `8.541 s` (`4096²`, `566.1 MiB`)**; breaking substantially below `300 ms` requires an algorithmic shift (implicit-GEMM or Winograd `F(2×2, 3×3)` eliminating `9×` `im2col` DRAM writes).
+
+### 16.3 Phase J DiT/CLI Completions (`735533e .. 347b892`)
+- **`J-5` (`735533e`, `+131/-12`, `49/49` `FDIT_API` exports):** Fused GPU-resident Euler step `fdit_euler_step_f32_bf16` (`9/9` kernels `STACK:0 LOCAL:0` across `sm_80/86/120`, raw-byte misalignment guard `rc=716`, `memcpy` strict-aliasing safe, `ExpectedExports=49` in `scripts/build_windows.ps1`). Inter-step Euler overhead dropped **`7.50 → 0.82 ms` (`9.1×`)**, setting a new cold-start-to-PNG E2E record for **`FLUX.3 NVFP4` 1-pass `1024²`: `2.067 s`** (`F3-INT8` PNG `PSNR = ∞ dB`). Cross-arch **`A100-SXM4-40GB` (`1410 MHz` locked):** VAE **`132.62 ms`**, Euler **`79.52 us` (`1,265.8 GB/s`)**, `compute-sanitizer --tool memcheck = 0` errors.
+- **`J-6` (`347b892`, `+189/-9` in `cuda/src/fdit_nvfp4.cu`):** Persistent validated `cuBLASLt` NVFP4 algo-index disk cache (`FDIT_NVFP4_LT_V1`, keyed by `(cc, sm_count, cublasLtGetVersion, CUDART_VERSION, M, N, K, flags, n_ret)` + FNV-1a algo signature, `g_disk_mu`-serialized atomic rename w/ Win32 `MoveFileExA`, `want_tune`/`did_tune` guard preventing cache poisoning on small `K < 8192` or aliased `residual == out`, `idx <= INT_MAX`, non-short-circuit `fflush`+`fclose`, `27/27` kernels `STACK:0 LOCAL:0` across `sm_80/86/120`). **`FLUX.2 Klein 9B NVFP4 1024²` (1-pass):** **`STEP 0: 529.6 → 465.2 ms` (`-64.4 ms`)**, steady **`368.5–370.5 ms/step`**; **`FLUX.3 NVFP4` dense `--euler --attn sage`:** `0` unnecessary disk writes and fresh-process **SHA-256 bit-exact** PNG (`2 / 16,311 MiB` idle VRAM).
