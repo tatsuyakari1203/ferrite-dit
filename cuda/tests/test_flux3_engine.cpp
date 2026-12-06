@@ -460,6 +460,9 @@ int main(int argc, char** argv) {
     bool euler_mode = false, prog_ramp = false, prog_sparge = false, vae_only = false, flux2_shift = false;
     bool has_seed = false;
     uint64_t seed = 42ULL;
+    struct RefSpec { std::string path; int32_t h = 0, w = 0; };
+    std::vector<RefSpec> ref_specs;
+    float ref_scale = 10.0f;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -470,6 +473,15 @@ int main(int argc, char** argv) {
         else if (a == "--latent-bin" && i + 1 < argc) latent_bin = argv[++i];
         else if (a == "--noise-bin" && i + 1 < argc) noise_bin = argv[++i];
         else if (a == "--init-latent" && i + 1 < argc) { init_lat_bin = argv[++i]; euler_mode = true; }
+        else if (a == "--ref-latent" && i + 3 < argc) {
+            RefSpec rs;
+            rs.path = argv[++i];
+            rs.h = atoi(argv[++i]);
+            rs.w = atoi(argv[++i]);
+            ref_specs.push_back(rs);
+            euler_mode = true;
+        }
+        else if (a == "--ref-scale" && i + 1 < argc) ref_scale = static_cast<float>(atof(argv[++i]));
         else if (a == "--denoise" && i + 1 < argc) denoise = static_cast<float>(atof(argv[++i]));
         else if (a == "--guidance" && i + 1 < argc) guidance = static_cast<float>(atof(argv[++i]));
         else if (a == "--txt-bin" && i + 1 < argc) txt_bin = argv[++i];
@@ -505,6 +517,7 @@ int main(int argc, char** argv) {
                 "    [--sol-tau 0.50] [--sparge-sim 0.55] [--sol-keep-boundary 1] [--verify-dump <dir>]\n"
                 "    [--euler] [--flux2-shift] [--prog-ramp|--prog-sparge] [--fbc-thr 0.0 --fbc-max 1]\n"
                 "    [--noise-bin <x.bin>|--seed 42] [--init-latent <x0.bin> --denoise 0.55] [--guidance 4.0]\n"
+                "    [--ref-latent <ref.bin> <lat_h> <lat_w> ...] [--ref-scale 10.0]\n"
                 "    [--txt-bin <txt.bin>] [--save-latent <lat.bin>]\n"
                 "    [--vae <flux2-vae.safetensors> --vae-tile 64 --vae-overlap 12 --vae-sync-gn 1]\n"
                 "    [--out-png <out.png>] [--out-ppm <out.ppm>] [--lat-h 64 --lat-w 64 --txt-len 77 --steps 4]\n"
@@ -725,6 +738,49 @@ int main(int argc, char** argv) {
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
         cudaMemcpyAsync(dx, hx.data(), x_bytes, cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(dtxt, htxt.data(), txt_bytes, cudaMemcpyHostToDevice, stream);
+
+        /* Phase L-1a: Optional FLUX.2 multi-reference causal KV-cache prefill (before VAE preload check!). */
+        if (!ref_specs.empty()) {
+            std::vector<std::vector<uint8_t>> ref_bufs(ref_specs.size());
+            std::vector<const void*> ref_ptrs(ref_specs.size(), nullptr);
+            std::vector<int32_t> ref_hs(ref_specs.size(), 0), ref_ws(ref_specs.size(), 0);
+            int32_t total_ref_tok = 0;
+            for (size_t ri = 0; ri < ref_specs.size(); ++ri) {
+                if (ref_specs[ri].h <= 0 || ref_specs[ri].w <= 0 ||
+                    ref_specs[ri].h > 1024 || ref_specs[ri].w > 1024) {
+                    fprintf(stderr, "Invalid --ref-latent dimensions %dx%d\n", ref_specs[ri].h, ref_specs[ri].w);
+                    cudaStreamDestroy(stream); cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                    fdit_flux3_destroy(eng); return 1;
+                }
+                size_t exp_b = static_cast<size_t>(128) * static_cast<size_t>(ref_specs[ri].h) *
+                               static_cast<size_t>(ref_specs[ri].w) * 2u;
+                if (!read_bin(ref_specs[ri].path, ref_bufs[ri]) || ref_bufs[ri].size() != exp_b) {
+                    fprintf(stderr, "Failed to read --ref-latent '%s' (expected %zu bytes)\n",
+                            ref_specs[ri].path.c_str(), exp_b);
+                    cudaStreamDestroy(stream); cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                    fdit_flux3_destroy(eng); return 1;
+                }
+                ref_ptrs[ri] = ref_bufs[ri].data();
+                ref_hs[ri] = ref_specs[ri].h;
+                ref_ws[ri] = ref_specs[ri].w;
+                total_ref_tok += ref_specs[ri].h * ref_specs[ri].w;
+            }
+            auto t_kv0 = std::chrono::steady_clock::now();
+            int32_t krc = fdit_flux2_set_ref_latents(
+                eng, ref_ptrs.data(), ref_hs.data(), ref_ws.data(),
+                static_cast<int32_t>(ref_specs.size()), /*is_device_ptr=*/0, ref_scale, stream);
+            double kv_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_kv0).count();
+            if (krc != 0) {
+                fprintf(stderr, "fdit_flux2_set_ref_latents failed: rc=%d\n", krc);
+                cudaStreamDestroy(stream); cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                fdit_flux3_destroy(eng); return 1;
+            }
+            size_t fv_kv = 0, tv_kv = 0;
+            cudaMemGetInfo(&fv_kv, &tv_kv);
+            printf("[REF KV] refs=%zu tokens=%d scale=%.2f prefill=%.1f ms | vram_used=%.1f MiB\n",
+                   ref_specs.size(), total_ref_tok, ref_scale, kv_ms,
+                   static_cast<double>(tv_kv - fv_kv) / (1024.0 * 1024.0));
+        }
 
         /* K-17d: overlap VAE weight load (~95 MiB, zero scratch) behind the Euler loop.
          * Only when >= 2 GiB free so low-VRAM zero-swap behavior is preserved. */

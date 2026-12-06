@@ -284,12 +284,15 @@ static __device__ __forceinline__ uint32_t pack_two_bf16(__nv_bfloat16 a, __nv_b
     return static_cast<uint32_t>(ua) | (static_cast<uint32_t>(ub) << 16);
 }
 
+template <bool kHasRef = false>
 __global__ void __launch_bounds__(128, 2)
 flash_attn_mma_qkv_bf16_kernel(
     const __nv_bfloat16* __restrict__ qkv,
     __nv_bfloat16* __restrict__ out,
     int32_t N,
-    int32_t num_heads)
+    int32_t num_heads,
+    const __nv_bfloat16* __restrict__ kv_ref = nullptr,
+    int32_t N_ref = 0)
 {
     const int32_t q_blk = blockIdx.x;
     const int32_t head  = blockIdx.y;
@@ -342,7 +345,8 @@ flash_attn_mma_qkv_bf16_kernel(
     float m0 = -1e30f, m1 = -1e30f;
     float l0 = 0.0f,   l1 = 0.0f;
 
-    const int32_t num_ktiles = (N + kFA_Bc - 1) / kFA_Bc;
+    const int32_t N_kv = kHasRef ? (N + N_ref) : N;
+    const int32_t num_ktiles = (N_kv + kFA_Bc - 1) / kFA_Bc;
     for (int32_t kt = 0; kt < num_ktiles; ++kt) {
         const int32_t k_row0 = kt * kFA_Bc;
         /* Coalesced 16-byte loads of K[64,128] and V[64,128] */
@@ -356,6 +360,12 @@ flash_attn_mma_qkv_bf16_kernel(
                 int64_t off = static_cast<int64_t>(gr) * stride_qkv + head * kFA_D + c;
                 kv = *reinterpret_cast<const uint4*>(qkv + off + Hdim);
                 vv = *reinterpret_cast<const uint4*>(qkv + off + 2 * Hdim);
+            } else if constexpr (kHasRef) {
+                if (gr < N_kv) {
+                    int64_t roff = static_cast<int64_t>(gr - N) * (2 * Hdim) + head * kFA_D + c;
+                    kv = *reinterpret_cast<const uint4*>(kv_ref + roff);
+                    vv = *reinterpret_cast<const uint4*>(kv_ref + roff + Hdim);
+                }
             }
             *reinterpret_cast<uint4*>(&s_k[r][c]) = kv;
             *reinterpret_cast<uint4*>(&s_v[r][c]) = vv;
@@ -384,10 +394,10 @@ flash_attn_mma_qkv_bf16_kernel(
         for (int jb = 0; jb < 8; ++jb) {
             int c_a = k_row0 + jb * 8 + t;
             int c_b = c_a + 1;
-            float v0a = (c_a < N) ? (s_reg[jb][0] * scale_log2) : -INFINITY;
-            float v0b = (c_b < N) ? (s_reg[jb][1] * scale_log2) : -INFINITY;
-            float v1a = (c_a < N) ? (s_reg[jb][2] * scale_log2) : -INFINITY;
-            float v1b = (c_b < N) ? (s_reg[jb][3] * scale_log2) : -INFINITY;
+            float v0a = (c_a < N_kv) ? (s_reg[jb][0] * scale_log2) : -INFINITY;
+            float v0b = (c_b < N_kv) ? (s_reg[jb][1] * scale_log2) : -INFINITY;
+            float v1a = (c_a < N_kv) ? (s_reg[jb][2] * scale_log2) : -INFINITY;
+            float v1b = (c_b < N_kv) ? (s_reg[jb][3] * scale_log2) : -INFINITY;
             s_reg[jb][0] = v0a; s_reg[jb][1] = v0b; s_reg[jb][2] = v1a; s_reg[jb][3] = v1b;
             rm0 = fmaxf(rm0, fmaxf(v0a, v0b));
             rm1 = fmaxf(rm1, fmaxf(v1a, v1b));
@@ -474,6 +484,27 @@ flash_attn_mma_qkv_bf16_kernel(
             uint32_t u1 = pack_bf16x2_u32(o_reg[od][2] * inv_l1, o_reg[od][3] * inv_l1);
             memcpy(out + static_cast<int64_t>(gr1) * Hdim + col, &u1, sizeof(u1));
         }
+    }
+}
+
+/* Phase L-1a: vectorized slice copy qkv[t, Hdim..3*Hdim) -> kv_out[t, 0..2*Hdim) in BF16. */
+__global__ void extract_kv_from_qkv_bf16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ qkv,
+    __nv_bfloat16* __restrict__ kv_out,
+    int32_t N,
+    int32_t Hdim)
+{
+    const int32_t kv_u4 = (2 * Hdim) >> 3;
+    const int32_t qkv_u4 = (3 * Hdim) >> 3;
+    const int32_t h_u4 = Hdim >> 3;
+    const int64_t total = static_cast<int64_t>(N) * kv_u4;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const uint4* src = reinterpret_cast<const uint4*>(qkv);
+    uint4* dst = reinterpret_cast<uint4*>(kv_out);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        int32_t row = static_cast<int32_t>(idx / kv_u4);
+        int32_t col = static_cast<int32_t>(idx - static_cast<int64_t>(row) * kv_u4);
+        dst[idx] = src[static_cast<int64_t>(row) * qkv_u4 + h_u4 + col];
     }
 }
 
@@ -939,6 +970,67 @@ cudaError_t gated_res_adaln_bf16(
         span0_len, K, eps);
     return cudaGetLastError();
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+cudaError_t flash_attn_qkv_kvcache_bf16(
+    const void* qkv_bf16,
+    const void* kv_ref_bf16,
+    void* out_bf16,
+    int32_t N_q,
+    int32_t N_ref,
+    int32_t num_heads,
+    cudaStream_t stream)
+{
+    if (!qkv_bf16 || !out_bf16 || N_q <= 0 || N_ref < 0 || num_heads <= 0 || num_heads > 65535)
+        return cudaErrorInvalidValue;
+    if ((reinterpret_cast<uintptr_t>(qkv_bf16) & 15u) != 0u)
+        return cudaErrorMisalignedAddress;
+    if (N_ref == 0 || kv_ref_bf16 == nullptr) {
+        dim3 grid(static_cast<uint32_t>((N_q + kFA_Br - 1) / kFA_Br), static_cast<uint32_t>(num_heads));
+        flash_attn_mma_qkv_bf16_kernel<false><<<grid, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(qkv_bf16),
+            static_cast<__nv_bfloat16*>(out_bf16),
+            N_q, num_heads);
+        return cudaGetLastError();
+    }
+    if ((reinterpret_cast<uintptr_t>(kv_ref_bf16) & 15u) != 0u)
+        return cudaErrorMisalignedAddress;
+    dim3 grid(static_cast<uint32_t>((N_q + kFA_Br - 1) / kFA_Br), static_cast<uint32_t>(num_heads));
+    flash_attn_mma_qkv_bf16_kernel<true><<<grid, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(qkv_bf16),
+        static_cast<__nv_bfloat16*>(out_bf16),
+        N_q, num_heads,
+        static_cast<const __nv_bfloat16*>(kv_ref_bf16),
+        N_ref);
+    return cudaGetLastError();
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+cudaError_t extract_kv_from_qkv_bf16(
+    const void* qkv_bf16,
+    void* kv_out_bf16,
+    int32_t N,
+    int32_t Hdim,
+    cudaStream_t stream)
+{
+    if (!qkv_bf16 || !kv_out_bf16 || N <= 0 || Hdim <= 0 || (Hdim & 7) != 0)
+        return cudaErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(qkv_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(kv_out_bf16) & 15u) != 0u))
+        return cudaErrorMisalignedAddress;
+    int64_t total_u4 = static_cast<int64_t>(N) * ((2 * Hdim) >> 3);
+    int64_t grid = (total_u4 + 255) / 256;
+    if (grid > 65535) grid = 65535;
+    extract_kv_from_qkv_bf16_vec8_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(qkv_bf16),
+        static_cast<__nv_bfloat16*>(kv_out_bf16),
+        N, Hdim);
+    return cudaGetLastError();
+}
 } /* namespace fdit_detail */
 
 /* Internal zero-dep fused-epilogue IMMA INT8 GEMM (src/fdit_int8_gemm.cu). */
@@ -1170,7 +1262,7 @@ FDIT_API cudaError_t fdit_flash_attn_qkv_bf16(
     if (((reinterpret_cast<uintptr_t>(qkv_bf16) & 15u) != 0u))
         return cudaErrorMisalignedAddress;
     dim3 grid(static_cast<uint32_t>((N + kFA_Br - 1) / kFA_Br), static_cast<uint32_t>(num_heads));
-    flash_attn_mma_qkv_bf16_kernel<<<grid, 128, 0, stream>>>(
+    flash_attn_mma_qkv_bf16_kernel<false><<<grid, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(qkv_bf16),
         static_cast<__nv_bfloat16*>(out_bf16),
         N, num_heads);

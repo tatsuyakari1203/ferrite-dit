@@ -103,6 +103,13 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
         c_vp, c_vp, c_i32, c_i32, c_f32, c_f32, c_vp, c_i32, c_i32, c_vp, c_vp,
     ]
     lib.fdit_flux3_forward.restype = c_i32
+    lib.fdit_flux2_set_ref_latents.argtypes = [
+        c_vp, ctypes.POINTER(c_vp), ctypes.POINTER(c_i32), ctypes.POINTER(c_i32),
+        c_i32, c_i32, c_f32, c_vp,
+    ]
+    lib.fdit_flux2_set_ref_latents.restype = c_i32
+    lib.fdit_flux2_clear_ref_kv.argtypes = [c_vp]
+    lib.fdit_flux2_clear_ref_kv.restype = None
     lib.fdit_flux3_destroy.argtypes = [c_vp]
     lib.fdit_flux3_destroy.restype = None
     lib.fdit_flux2_vae_create.argtypes = [ctypes.c_char_p, ctypes.POINTER(c_vp)]
@@ -342,6 +349,43 @@ class FditFlux3Runner:
         if rc != 0:
             raise RuntimeError(f"fdit_flux3_forward failed with rc={rc}")
         return out
+
+    def set_ref_latents(
+        self,
+        refs_bf16: list,
+        ref_index_scale: float = 10.0,
+    ) -> None:
+        """Prefill & cache FLUX.2 causal multi-reference [K, V] states (matches BFL flux2)."""
+        if not self._handle.value:
+            raise RuntimeError("FditFlux3Runner is closed")
+        n = len(refs_bf16)
+        if n == 0:
+            self._lib.fdit_flux2_clear_ref_kv(self._handle)
+            return
+        ptrs = (ctypes.c_void_p * n)()
+        hs = (ctypes.c_int32 * n)()
+        ws = (ctypes.c_int32 * n)()
+        is_dev = bool(refs_bf16[0].is_cuda)
+        kept = []
+        for i, r in enumerate(refs_bf16):
+            assert r.ndim == 4 and r.shape[0] == 1 and r.shape[1] == 128
+            assert bool(r.is_cuda) == is_dev, "All ref latents must share host/cuda residency"
+            rc_t = r.to(torch.bfloat16).contiguous()
+            kept.append(rc_t)
+            ptrs[i] = rc_t.data_ptr()
+            hs[i] = int(rc_t.shape[2])
+            ws[i] = int(rc_t.shape[3])
+        stream = torch.cuda.current_stream(kept[0].device).cuda_stream if is_dev else 0
+        rc = self._lib.fdit_flux2_set_ref_latents(
+            self._handle, ptrs, hs, ws, n, 1 if is_dev else 0, float(ref_index_scale), stream
+        )
+        if rc != 0:
+            raise RuntimeError(f"fdit_flux2_set_ref_latents failed with rc={rc}")
+
+    def clear_ref_kv(self) -> None:
+        """Release cached FLUX.2 reference KV buffers."""
+        if self._handle.value:
+            self._lib.fdit_flux2_clear_ref_kv(self._handle)
 
 
 class FditFlux2VaeRunner:

@@ -376,6 +376,27 @@ FDIT_API int32_t fdit_flux3_forward(
     void* out_bf16,
     cudaStream_t stream);
 
+/* Phase L-1a: Prefill & cache post-RoPE [K, V] states for one or more FLUX.2 reference latents
+ * (exact BFL flux2 causal_attn_fn semantics: reference tokens attend ONLY to reference tokens at t=0;
+ * subsequent fdit_flux3_forward calls attend [txt, img] -> [txt, img, ref_0, ..., ref_{K-1}]).
+ *   - ref_latents_bf16[i]: [1, 128, ref_h[i], ref_w[i]] NCHW BF16 (host if is_device_ptr==0, else device).
+ *   - ref_index_scale: RoPE axis-0 spacing between refs (pass <= 0.0f for official FLUX.2 default 10.0f).
+ *   - Auto-selects GPU-resident KV cache or double-buffered pinned-host offload (override via
+ *     FDIT_KV_HOST_OFFLOAD=1 or =0). Calling with num_refs==0 clears the KV cache.
+ *   - Supported on FDIT_ARCH_FLUX2 only. Returns 0 on success, negative on error. */
+FDIT_API int32_t fdit_flux2_set_ref_latents(
+    FditFlux3Engine* engine,
+    const void* const* ref_latents_bf16,
+    const int32_t* ref_h,
+    const int32_t* ref_w,
+    int32_t num_refs,
+    int32_t is_device_ptr,
+    float ref_index_scale,
+    cudaStream_t stream);
+
+/* Release all cached reference KV buffers (device + pinned host) and return to normal T2I/I2I. */
+FDIT_API void fdit_flux2_clear_ref_kv(FditFlux3Engine* engine);
+
 FDIT_API void fdit_flux3_destroy(FditFlux3Engine* engine);
 
 /* ---- Phase G Standalone Zero-Python Hann Tiled BF16 FLUX.2/FLUX.3 VAE Decoder ---- */
