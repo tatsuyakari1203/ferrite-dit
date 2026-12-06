@@ -404,10 +404,10 @@ static_assert((1u * (8192u + 16384u) + 1u * 256u + 512u) % 16u == 0u,
 /* ---- Shared inline tile compute: QK^T (m16n8k32.s8, kd-outer 8-way ILP!)
  *      -> online softmax (exact m-shift overflow guard!)
  *      -> PV (2x-rate FP16 MMA accumulating DIRECTLY into packed FP16 o_reg[16][2], kp-outer 16-way ILP!) ---- */
+/* K-14a: QK^T + online softmax half (touches ONLY sk_stage/s_ksc — NEVER sv_stage!). */
 template <bool kCheckMask>
-static __device__ __forceinline__ void sage_compute_tile(
+static __device__ __forceinline__ void sage_compute_qk_softmax(
     const uint4* __restrict__ sk_stage,
-    const uint4* __restrict__ sv_stage,
     const float* __restrict__ s_ksc,
     const uint32_t q_reg[4][4],
     float qsc0, float qsc1,
@@ -415,7 +415,8 @@ static __device__ __forceinline__ void sage_compute_tile(
     int lane, int t2,
     float& m0, float& m1,
     float& l0, float& l1,
-    uint32_t o_reg[16][2])
+    uint32_t o_reg[16][2],
+    uint32_t p_reg[4][4])
 {
     const int ldm_r = lane & 15;
     const int ldm_c = lane >> 4;
@@ -487,7 +488,6 @@ static __device__ __forceinline__ void sage_compute_tile(
 
     /* Convert s_reg[8][4] (32 regs) -> p_reg[4][4] (16 regs) BEFORE PV so s_reg dies immediately! */
     float ps0 = 0.0f, ps1 = 0.0f;
-    uint32_t p_reg[4][4];
     #pragma unroll
     for (int kp = 0; kp < 4; ++kp) {
         int j0 = kp * 2, j1 = j0 + 1;
@@ -512,7 +512,17 @@ static __device__ __forceinline__ void sage_compute_tile(
     ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
     l0 = l0 * a0 + ps0;
     l1 = l1 * a1 + ps1;
+}
 
+/* K-14a: PV half (touches ONLY sv_stage/p_reg — NEVER sk_stage/s_ksc!). */
+static __device__ __forceinline__ void sage_compute_pv(
+    const uint4* __restrict__ sv_stage,
+    const uint32_t p_reg[4][4],
+    int lane,
+    uint32_t o_reg[16][2])
+{
+    const int ldm_r = lane & 15;
+    const int ldm_c = lane >> 4;
     #pragma unroll
     for (int kp = 0; kp < 4; ++kp) {
         int vr = kp * 16 + ldm_r;
@@ -525,6 +535,25 @@ static __device__ __forceinline__ void sage_compute_tile(
             mma_m16n8k16_f16(o_reg[od2 * 2 + 1], p_reg[kp], vf[2], vf[3], o_reg[od2 * 2 + 1]);
         }
     }
+}
+
+template <bool kCheckMask>
+static __device__ __forceinline__ void sage_compute_tile(
+    const uint4* __restrict__ sk_stage,
+    const uint4* __restrict__ sv_stage,
+    const float* __restrict__ s_ksc,
+    const uint32_t q_reg[4][4],
+    float qsc0, float qsc1,
+    int32_t k_row0, int32_t N,
+    int lane, int t2,
+    float& m0, float& m1,
+    float& l0, float& l1,
+    uint32_t o_reg[16][2])
+{
+    uint32_t p_reg[4][4];
+    sage_compute_qk_softmax<kCheckMask>(sk_stage, s_ksc, q_reg, qsc0, qsc1,
+                                        k_row0, N, lane, t2, m0, m1, l0, l1, o_reg, p_reg);
+    sage_compute_pv(sv_stage, p_reg, lane, o_reg);
 }
 
 /* ---- Pass 3: Br=128, Bc=64, 8-warp (256-thr) Native INT8 SageAttention Kernel ---- */
@@ -758,30 +787,56 @@ sage_attn_int8_kernel(
         /* Sol-Attn block-skipping path (force exact on diagonal pair & sink/tail text blocks!) */
         const int32_t q_kt0 = q_blk * 2;
         const int32_t q_kt1 = q_kt0 + 1;
-        for (int32_t kt = 0; kt < n_kt; ++kt) {
+
+        /* K-14a: staggered zero-SMEM K/V cp.async pipelining (SOL path only).
+         * s_k/s_ksc are DEAD during PV; s_v is DEAD during QK^T+softmax -> overlap both. */
+        auto issue_k = [&](int32_t kt) {
             const int32_t k_row0 = kt * kSG_Bc;
-            bool force_exact = (kt == q_kt0) || (kt == q_kt1) || (kt < 2) || (kt >= n_kt - 2);
-            if (!force_exact && k_sim != nullptr) {
-                /* SpargeAttn self-similarity guard: diverse edge/text tiles (low r_sim) cancel in mean-pool -> force exact! */
-                force_exact = (k_sim[static_cast<int64_t>(head) * n_kt + kt] < k_sim_thr);
+            #pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                int i = tid + it * 256;
+                int r = i >> 3;
+                int c16 = i & 7;
+                cp_async_cg_16(&s_k[r * 8 + swz8(r, c16)],
+                               k_i8 + (h_base + k_row0 + r) * kSG_D + (c16 << 4));
             }
-            if (!force_exact) {
-                /* K-13b: read cached score from SMEM (zero global read, zero barriers) for kt < cap. */
-                float pscore;
-                const int64_t soff = (static_cast<int64_t>(head) * n_kt + kt) * kSG_D;
-                if (kt < kSolScoreCap) {
-                    pscore = s_pscore[kt];
-                } else {
-                    /* Fallback for huge N > 32768: recompute with warp reduction. */
-                    float d = (tid < kSG_D) ? (s_qmean[tid] * k_summary[soff + tid]) : 0.0f;
-                    d = warp_sum_f(d);
-                    if (lane == 0 && warp < 4) s_ps[warp] = d;
-                    __syncthreads();
-                    pscore = (s_ps[0] + s_ps[1] + s_ps[2] + s_ps[3]) * scale_log2;
-                    __syncthreads();
-                }
-                if (pscore < sol_thr) {
-                    int32_t live = N - k_row0;
+            cp_async_commit();
+            if (tid < kSG_Bc) s_ksc[tid] = k_scale[h_base + k_row0 + tid];
+        };
+        auto issue_v = [&](int32_t kt) {
+            const int32_t k_row0 = kt * kSG_Bc;
+            #pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                int i = tid + it * 256;
+                int r = i >> 4;
+                int c16 = i & 15;
+                cp_async_cg_16(&s_v[r * 16 + swz8(r, c16)],
+                               v_f16 + (h_base + k_row0 + r) * kSG_D + (c16 << 3));
+            }
+            cp_async_commit();
+        };
+
+        /* Uniform tile-exactness predicate: every thread in the CTA sees the identical decision. */
+        auto tile_is_exact_cached = [&](int32_t t) -> bool {
+            if (t == q_kt0 || t == q_kt1 || t < 2 || t >= n_kt - 2) return true;
+            if (k_sim != nullptr && k_sim[static_cast<int64_t>(head) * n_kt + t] < k_sim_thr) return true;
+            if (t < kSolScoreCap && !(s_pscore[t] < sol_thr)) return true;
+            return false;
+        };
+
+        if (n_kt <= kSolScoreCap) {
+            /* Fast path (N <= 32,768): all scores already published in SMEM s_pscore. */
+            int32_t pref_kt = -1;
+            for (int32_t t = 0; t < n_kt; ++t) {
+                if (tile_is_exact_cached(t)) { pref_kt = t; break; }
+            }
+            if (pref_kt >= 0) issue_k(pref_kt); /* stream K(pref) while prologue/skipped tiles run */
+            for (int32_t kt = 0; kt < n_kt; ++kt) {
+                if (kt != pref_kt) {
+                    /* Skipped tile: v_summary update only — touches NO s_k/s_ksc/s_v, so the
+                     * in-flight issue_k(pref_kt) keeps streaming with ZERO barriers. */
+                    float pscore = s_pscore[kt];
+                    int32_t live = N - kt * kSG_Bc;
                     if (live > kSG_Bc) live = kSG_Bc;
                     float m0_new = fmaxf(m0, pscore) + ((l0 > 512.0f) ? 4.0f : 0.0f);
                     float m1_new = fmaxf(m1, pscore) + ((l1 > 512.0f) ? 4.0f : 0.0f);
@@ -792,6 +847,7 @@ sage_attn_int8_kernel(
                     m0 = m0_new; m1 = m1_new;
                     l0 = l0 * a0 + w0;
                     l1 = l1 * a1 + w1;
+                    const int64_t soff = (static_cast<int64_t>(head) * n_kt + kt) * kSG_D;
                     #pragma unroll
                     for (int od = 0; od < 16; ++od) {
                         int c = od * 8 + t2;
@@ -806,19 +862,97 @@ sage_attn_int8_kernel(
                     }
                     continue;
                 }
+                /* EXACT tile kt == pref_kt. */
+                const int32_t k_row0 = kt * kSG_Bc;
+                /* Step 1: wait prefetched K(kt) AND all warps finished reading s_v of prev exact tile. */
+                cp_async_wait<0>();
+                __syncthreads();
+                /* Step 2: stream V(kt) (16 KiB) into dead s_v while we compute QK^T + softmax. */
+                issue_v(kt);
+                /* Step 3: QK^T + online softmax -> p_reg (touches ONLY s_k/s_ksc, never s_v). */
+                uint32_t p_reg[4][4];
+                if (k_row0 + kSG_Bc <= N) {
+                    sage_compute_qk_softmax<false>(s_k, s_ksc, q_reg, qsc0, qsc1,
+                                                   k_row0, N, lane, t2, m0, m1, l0, l1, o_reg, p_reg);
+                } else {
+                    sage_compute_qk_softmax<true>(s_k, s_ksc, q_reg, qsc0, qsc1,
+                                                  k_row0, N, lane, t2, m0, m1, l0, l1, o_reg, p_reg);
+                }
+                /* Step 4: wait V(kt) landed AND all warps finished reading s_k/s_ksc of kt. */
+                cp_async_wait<0>();
+                __syncthreads();
+                /* Step 5: prefetch next exact tile's K into dead s_k/s_ksc during PV + skipped tiles. */
+                int32_t nxt = kt + 1;
+                while (nxt < n_kt && !tile_is_exact_cached(nxt)) ++nxt;
+                pref_kt = (nxt < n_kt) ? nxt : -1;
+                if (pref_kt >= 0) issue_k(pref_kt);
+                /* Step 6: PV (touches ONLY s_v/p_reg, never s_k/s_ksc). */
+                sage_compute_pv(s_v, p_reg, lane, o_reg);
             }
+        } else {
+            /* Fallback (N > 32,768): keep the original single-buffered loop unchanged. */
+            for (int32_t kt = 0; kt < n_kt; ++kt) {
+                const int32_t k_row0 = kt * kSG_Bc;
+                bool force_exact = (kt == q_kt0) || (kt == q_kt1) || (kt < 2) || (kt >= n_kt - 2);
+                if (!force_exact && k_sim != nullptr) {
+                    /* SpargeAttn self-similarity guard: diverse edge/text tiles (low r_sim) cancel in mean-pool -> force exact! */
+                    force_exact = (k_sim[static_cast<int64_t>(head) * n_kt + kt] < k_sim_thr);
+                }
+                if (!force_exact) {
+                    /* K-13b: read cached score from SMEM (zero global read, zero barriers) for kt < cap. */
+                    float pscore;
+                    const int64_t soff = (static_cast<int64_t>(head) * n_kt + kt) * kSG_D;
+                    if (kt < kSolScoreCap) {
+                        pscore = s_pscore[kt];
+                    } else {
+                        /* Fallback for huge N > 32768: recompute with warp reduction. */
+                        float d = (tid < kSG_D) ? (s_qmean[tid] * k_summary[soff + tid]) : 0.0f;
+                        d = warp_sum_f(d);
+                        if (lane == 0 && warp < 4) s_ps[warp] = d;
+                        __syncthreads();
+                        pscore = (s_ps[0] + s_ps[1] + s_ps[2] + s_ps[3]) * scale_log2;
+                        __syncthreads();
+                    }
+                    if (pscore < sol_thr) {
+                        int32_t live = N - k_row0;
+                        if (live > kSG_Bc) live = kSG_Bc;
+                        float m0_new = fmaxf(m0, pscore) + ((l0 > 512.0f) ? 4.0f : 0.0f);
+                        float m1_new = fmaxf(m1, pscore) + ((l1 > 512.0f) ? 4.0f : 0.0f);
+                        float a0 = (l0 > 0.0f) ? fast_exp2f(m0 - m0_new) : 0.0f;
+                        float a1 = (l1 > 0.0f) ? fast_exp2f(m1 - m1_new) : 0.0f;
+                        float w0 = static_cast<float>(live) * fast_exp2f(pscore - m0_new);
+                        float w1 = static_cast<float>(live) * fast_exp2f(pscore - m1_new);
+                        m0 = m0_new; m1 = m1_new;
+                        l0 = l0 * a0 + w0;
+                        l1 = l1 * a1 + w1;
+                        #pragma unroll
+                        for (int od = 0; od < 16; ++od) {
+                            int c = od * 8 + t2;
+                            float2 vv = *reinterpret_cast<const float2*>(&v_summary[soff + c]);
+                            __half2 h0, h1;
+                            memcpy(&h0, &o_reg[od][0], 4);
+                            memcpy(&h1, &o_reg[od][1], 4);
+                            float2 f0 = __half22float2(h0);
+                            float2 f1 = __half22float2(h1);
+                            o_reg[od][0] = pack_f16x2_u32(fmaf(w0, vv.x, f0.x * a0), fmaf(w0, vv.y, f0.y * a0));
+                            o_reg[od][1] = pack_f16x2_u32(fmaf(w1, vv.x, f1.x * a1), fmaf(w1, vv.y, f1.y * a1));
+                        }
+                        continue;
+                    }
+                }
 
-            issue_kv(0, kt);
-            cp_async_wait<0>();
-            __syncthreads();
-            if (k_row0 + kSG_Bc <= N) {
-                sage_compute_tile<false>(s_k, s_v, s_ksc, q_reg, qsc0, qsc1,
-                                         k_row0, N, lane, t2, m0, m1, l0, l1, o_reg);
-            } else {
-                sage_compute_tile<true>(s_k, s_v, s_ksc, q_reg, qsc0, qsc1,
-                                        k_row0, N, lane, t2, m0, m1, l0, l1, o_reg);
+                issue_kv(0, kt);
+                cp_async_wait<0>();
+                __syncthreads();
+                if (k_row0 + kSG_Bc <= N) {
+                    sage_compute_tile<false>(s_k, s_v, s_ksc, q_reg, qsc0, qsc1,
+                                             k_row0, N, lane, t2, m0, m1, l0, l1, o_reg);
+                } else {
+                    sage_compute_tile<true>(s_k, s_v, s_ksc, q_reg, qsc0, qsc1,
+                                            k_row0, N, lane, t2, m0, m1, l0, l1, o_reg);
+                }
+                __syncthreads();
             }
-            __syncthreads();
         }
     }
 
