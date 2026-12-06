@@ -16,7 +16,6 @@
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
-#include <atomic>
 
 namespace {
 
@@ -386,14 +385,14 @@ __global__ void sage_prep_kv_kernel(
     }
 }
 
-/* Dynamic SMEM byte sizes:
- *   Dense (2-stage double-buffered): s_k[2][64][128](16384) + s_v[2][64][128](32768)
- *                                    + s_ksc[2][64](512) + s_qsc[128](512) = 50,176 B
+/* Dynamic SMEM byte sizes (K-15a: both paths are 1-stage zero-SMEM staggered cp.async):
+ *   Dense (1-stage staggered):       s_k[1][64][128](8192)  + s_v[1][64][128](16384)
+ *                                    + s_ksc[64](256) + s_qsc[128](512) = 25,344 B (24.75 KiB)
  *   Sol   (1-stage + centroids):     s_k[1][64][128](8192)  + s_v[1][64][128](16384)
  *                                    + s_ksc[64](256) + s_qsc[128](512) + s_qmean[128](512)
  *                                    + s_ps[16](64) + s_pscore[512](2048) = 27,968 B
  */
-constexpr size_t kSmemDenseBytes = 2u * 8192u + 2u * 16384u + 2u * 256u + 512u;
+constexpr size_t kSmemDenseBytes = 1u * 8192u + 1u * 16384u + 1u * 256u + 512u;
 constexpr size_t kSmemSolBytes   = 1u * 8192u + 1u * 16384u + 1u * 256u + 512u + 512u + 64u + 2048u;
 
 /* K-13b: SMEM score cache for SOL prologue (covers up to N=32768 tokens). */
@@ -576,7 +575,7 @@ sage_attn_int8_kernel(
     float k_sim_thr)
 {
     extern __shared__ uint8_t smem_raw[];
-    constexpr int kBufs = kUseSol ? 1 : 2;
+    constexpr int kBufs = 1; /* K-15a: both dense & SOL use 1-stage zero-SMEM staggered pipeline. */
     uint4* s_k = reinterpret_cast<uint4*>(smem_raw);                              /* [kBufs][64][8] uint4 */
     uint4* s_v = reinterpret_cast<uint4*>(smem_raw + kBufs * 8192u);              /* [kBufs][64][16] uint4 */
     float* s_ksc = reinterpret_cast<float*>(smem_raw + kBufs * (8192u + 16384u)); /* [kBufs][64] */
@@ -732,56 +731,58 @@ sage_attn_int8_kernel(
 
     const int64_t h_base = static_cast<int64_t>(head) * N_pad;
 
-    /* Helper: async load K[64,128] (512 uint4 = 2/thr) + V[64,128] (1024 uint4 = 4/thr) + k_scale[64] */
-    auto issue_kv = [&](int buf, int32_t kt) {
+    /* K-15a: shared 1-stage staggered cp.async helpers (dense & SOL). */
+    auto issue_k = [&](int32_t kt) {
         const int32_t k_row0 = kt * kSG_Bc;
-        uint4* sk_b = s_k + buf * (kSG_Bc * 8);
-        uint4* sv_b = s_v + buf * (kSG_Bc * 16);
         #pragma unroll
         for (int it = 0; it < 2; ++it) {
             int i = tid + it * 256;
             int r = i >> 3;
             int c16 = i & 7;
-            cp_async_cg_16(&sk_b[r * 8 + swz8(r, c16)],
+            cp_async_cg_16(&s_k[r * 8 + swz8(r, c16)],
                            k_i8 + (h_base + k_row0 + r) * kSG_D + (c16 << 4));
         }
+        cp_async_commit();
+        if (tid < kSG_Bc) s_ksc[tid] = k_scale[h_base + k_row0 + tid];
+    };
+    auto issue_v = [&](int32_t kt) {
+        const int32_t k_row0 = kt * kSG_Bc;
         #pragma unroll
         for (int it = 0; it < 4; ++it) {
             int i = tid + it * 256;
             int r = i >> 4;
             int c16 = i & 15;
-            cp_async_cg_16(&sv_b[r * 16 + swz8(r, c16)],
+            cp_async_cg_16(&s_v[r * 16 + swz8(r, c16)],
                            v_f16 + (h_base + k_row0 + r) * kSG_D + (c16 << 3));
         }
         cp_async_commit();
-        if (tid < kSG_Bc) s_ksc[buf * kSG_Bc + tid] = k_scale[h_base + k_row0 + tid];
     };
 
     if constexpr (!kUseSol) {
-        /* 2-stage double-buffered cp.async pipeline (single unmasked loop + conditional tail mask
-         * keeps I-cache compact & eliminates 64-bit pointer register pressure!). */
-        issue_kv(0, 0);
-        int cur = 0;
+        /* K-15a: 1-stage zero-SMEM staggered K/V cp.async pipeline (dense).
+         * s_k/s_ksc are DEAD during PV; s_v is DEAD during QK^T+softmax -> overlap both. */
+        issue_k(0);
         for (int32_t kt = 0; kt < n_kt; ++kt) {
-            int nxt = cur ^ 1;
-            if (kt + 1 < n_kt) {
-                issue_kv(nxt, kt + 1);
-                cp_async_wait<1>();
-            } else {
-                cp_async_wait<0>();
-            }
-            __syncthreads();
             const int32_t k_row0 = kt * kSG_Bc;
-            const uint4* sk_c = s_k + cur * (kSG_Bc * 8);
-            const uint4* sv_c = s_v + cur * (kSG_Bc * 16);
-            const float* sc_c = s_ksc + cur * kSG_Bc;
-            if (k_row0 + kSG_Bc <= N) {
-                sage_compute_tile<false>(sk_c, sv_c, sc_c, q_reg, qsc0, qsc1, k_row0, N, lane, t2, m0, m1, l0, l1, o_reg);
-            } else {
-                sage_compute_tile<true>(sk_c, sv_c, sc_c, q_reg, qsc0, qsc1, k_row0, N, lane, t2, m0, m1, l0, l1, o_reg);
-            }
+            /* Wait K(kt) landed AND all warps done reading s_v(kt-1). */
+            cp_async_wait<0>();
             __syncthreads();
-            cur = nxt;
+            /* Stream V(kt) (16 KiB) into dead s_v while computing QK^T + softmax(kt). */
+            issue_v(kt);
+            uint32_t p_reg[4][4];
+            if (k_row0 + kSG_Bc <= N) {
+                sage_compute_qk_softmax<false>(s_k, s_ksc, q_reg, qsc0, qsc1,
+                                               k_row0, N, lane, t2, m0, m1, l0, l1, o_reg, p_reg);
+            } else {
+                sage_compute_qk_softmax<true>(s_k, s_ksc, q_reg, qsc0, qsc1,
+                                              k_row0, N, lane, t2, m0, m1, l0, l1, o_reg, p_reg);
+            }
+            /* Wait V(kt) landed AND all warps done reading s_k/s_ksc(kt). */
+            cp_async_wait<0>();
+            __syncthreads();
+            /* Stream K(kt+1) (8 KiB) + s_ksc into dead s_k/s_ksc while computing PV(kt). */
+            if (kt + 1 < n_kt) issue_k(kt + 1);
+            sage_compute_pv(s_v, p_reg, lane, o_reg);
         }
     } else {
         /* Sol-Attn block-skipping path (force exact on diagonal pair & sink/tail text blocks!) */
@@ -790,32 +791,6 @@ sage_attn_int8_kernel(
 
         /* K-14a: staggered zero-SMEM K/V cp.async pipelining (SOL path only).
          * s_k/s_ksc are DEAD during PV; s_v is DEAD during QK^T+softmax -> overlap both. */
-        auto issue_k = [&](int32_t kt) {
-            const int32_t k_row0 = kt * kSG_Bc;
-            #pragma unroll
-            for (int it = 0; it < 2; ++it) {
-                int i = tid + it * 256;
-                int r = i >> 3;
-                int c16 = i & 7;
-                cp_async_cg_16(&s_k[r * 8 + swz8(r, c16)],
-                               k_i8 + (h_base + k_row0 + r) * kSG_D + (c16 << 4));
-            }
-            cp_async_commit();
-            if (tid < kSG_Bc) s_ksc[tid] = k_scale[h_base + k_row0 + tid];
-        };
-        auto issue_v = [&](int32_t kt) {
-            const int32_t k_row0 = kt * kSG_Bc;
-            #pragma unroll
-            for (int it = 0; it < 4; ++it) {
-                int i = tid + it * 256;
-                int r = i >> 4;
-                int c16 = i & 15;
-                cp_async_cg_16(&s_v[r * 16 + swz8(r, c16)],
-                               v_f16 + (h_base + k_row0 + r) * kSG_D + (c16 << 3));
-            }
-            cp_async_commit();
-        };
-
         /* Uniform tile-exactness predicate: every thread in the CTA sees the identical decision. */
         auto tile_is_exact_cached = [&](int32_t t) -> bool {
             if (t == q_kt0 || t == q_kt1 || t < 2 || t >= n_kt - 2) return true;
@@ -941,7 +916,8 @@ sage_attn_int8_kernel(
                     }
                 }
 
-                issue_kv(0, kt);
+                issue_k(kt);
+                issue_v(kt);
                 cp_async_wait<0>();
                 __syncthreads();
                 if (k_row0 + kSG_Bc <= N) {
@@ -1089,33 +1065,6 @@ __global__ void unpack_w6a8_g16_kernel(
 
 static size_t align256(size_t x) { return (x + 255u) & ~size_t(255u); }
 
-static std::atomic<int> g_dense_smem_set[16];
-
-static cudaError_t ensure_dense_optin_smem() {
-    int dev = 0;
-    cudaError_t e = cudaGetDevice(&dev);
-    if (e != cudaSuccess) return e;
-    if (dev >= 0 && dev < 16 && g_dense_smem_set[dev].load(std::memory_order_acquire) == 1) {
-        return cudaSuccess;
-    }
-    int max_optin = 0;
-    e = cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-    if (e != cudaSuccess || static_cast<size_t>(max_optin) < kSmemDenseBytes) {
-        return cudaErrorInvalidValue;
-    }
-    e = cudaFuncSetAttribute(
-        sage_attn_int8_kernel<false>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(kSmemDenseBytes));
-    if (e != cudaSuccess) return e;
-    (void)cudaFuncSetAttribute(
-        sage_attn_int8_kernel<false>,
-        cudaFuncAttributePreferredSharedMemoryCarveout,
-        cudaSharedmemCarveoutMaxShared);
-    if (dev >= 0 && dev < 16) g_dense_smem_set[dev].store(1, std::memory_order_release);
-    return cudaSuccess;
-}
-
 } /* namespace */
 
 extern "C" {
@@ -1171,12 +1120,6 @@ static cudaError_t launch_sage_attn_impl(
 
     size_t need = fdit_sage_attn_workspace_bytes(N, num_heads, do_sol ? 1 : 0);
     if (need == 0 || workspace_bytes < need) return cudaErrorInvalidValue;
-
-    /* Opt-in SMEM BEFORE any async memset/kernel launch (zero partial launch on failure, #322 P2-3)! */
-    if (!do_sol) {
-        cudaError_t es = ensure_dense_optin_smem();
-        if (es != cudaSuccess) return es;
-    }
 
     size_t H = static_cast<size_t>(num_heads);
     uint8_t* p = static_cast<uint8_t*>(workspace);
