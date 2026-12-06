@@ -60,6 +60,13 @@ FDIT_DETAIL_HIDDEN cudaError_t gated_res_adaln_nvfp4_quant_1pass_bf16(
     const __nv_bfloat16* scale1, const __nv_bfloat16* shift1,
     int32_t span0_len, const __nv_bfloat16* inv_s, const float* d_tscale,
     uint8_t* q_out, uint8_t* bs_out, int32_t M, int32_t K, float eps, cudaStream_t stream);
+/* K-21c-4: fused gated_residual_add + AdaLN for the BF16 path (defined in fdit_flux3_ops.cu). */
+FDIT_DETAIL_HIDDEN cudaError_t gated_res_adaln_bf16(
+    void* x_bf16, void* out_bf16,
+    const void* gate0_bf16, const void* gate1_bf16,
+    const void* scale0_bf16, const void* shift0_bf16,
+    const void* scale1_bf16, const void* shift1_bf16,
+    int32_t span0_len, int32_t M, int32_t K, float eps, cudaStream_t stream);
 } /* namespace fdit_detail */
 
 namespace {
@@ -936,7 +943,7 @@ struct FditFlux3Engine {
     /* K-21c-1: block-level eligibility for fused gated_residual_add + AdaLN NVFP4 1-pass quant.
      * Must match the exact entry predicate in run_block / run_f2_single_block so a deferred
      * residual is NEVER dropped on Step 0 (nv_1pass_active == false) or invalid slot/dim! */
-    bool f3_can_fuse_in(const Flux3BlockW& blk) const {
+    bool f3_can_fuse_1pass_in(const Flux3BlockW& blk) const {
         return nv_1pass_active && d_nv_layer_ts != nullptr &&
                blk.qkv.kind == QuantKind::kNvfp4 && blk.mlp_in.kind == QuantKind::kNvfp4 &&
                blk.shared_in_nvfp4_smooth &&
@@ -944,11 +951,39 @@ struct FditFlux3Engine {
                (H >> 4) <= 256 && (H & 63) == 0 && !no_fuse_res_adaln();
     }
 
-    bool f2_can_fuse_in(const Flux2SingleBlockW& blk) const {
+    /* K-21c-4: BF16 fused gated_residual_add + AdaLN eligibility — matches the EXACT `else`
+     * branch in run_block that takes consume_prev_res (NEVER defer for pure INT8 blocks!). */
+    bool f3_can_fuse_bf16_in(const Flux3BlockW& blk) const {
+        const bool qkv_fp4 = (blk.qkv.kind == QuantKind::kNvfp4);
+        const bool mlp_fp4 = (blk.mlp_in.kind == QuantKind::kNvfp4);
+        const bool takes_1pass = qkv_fp4 && mlp_fp4 && blk.shared_in_nvfp4_smooth &&
+            nv_1pass_active && d_nv_layer_ts != nullptr &&
+            blk.qkv.nv_slot >= 0 && blk.qkv.nv_slot < nvfp4_count;
+        return !no_fuse_res_adaln() && (qkv_fp4 || mlp_fp4) && !takes_1pass &&
+               H > 0 && H <= 4096 && (H & 15) == 0;
+    }
+
+    bool f3_can_fuse_in(const Flux3BlockW& blk) const {
+        return f3_can_fuse_1pass_in(blk) || f3_can_fuse_bf16_in(blk);
+    }
+
+    bool f2_can_fuse_1pass_in(const Flux2SingleBlockW& blk) const {
         return nv_1pass_active && d_nv_layer_ts != nullptr &&
                blk.lin1_qkv.kind == QuantKind::kNvfp4 &&
                blk.lin1_qkv.nv_slot >= 0 && blk.lin1_qkv.nv_slot < nvfp4_count &&
                (H >> 4) <= 256 && (H & 63) == 0 && !no_fuse_res_adaln();
+    }
+
+    /* K-21c-4: BF16 fused path for the 2-pass NVFP4 branch of run_f2_single_block. */
+    bool f2_can_fuse_bf16_in(const Flux2SingleBlockW& blk) const {
+        const bool takes_1pass = nv_1pass_active && d_nv_layer_ts != nullptr &&
+            blk.lin1_qkv.nv_slot >= 0 && blk.lin1_qkv.nv_slot < nvfp4_count;
+        return !no_fuse_res_adaln() && blk.lin1_qkv.kind == QuantKind::kNvfp4 && !takes_1pass &&
+               H > 0 && H <= 4096 && (H & 15) == 0;
+    }
+
+    bool f2_can_fuse_in(const Flux2SingleBlockW& blk) const {
+        return f2_can_fuse_1pass_in(blk) || f2_can_fuse_bf16_in(blk);
     }
 
     cudaError_t run_attn(const void* qkv_bf16, void* out_bf16, int32_t M, bool is_boundary_block, cudaStream_t stream, bool prestats = false) {
@@ -1098,7 +1133,14 @@ struct FditFlux3Engine {
                 if (e != cudaSuccess) return e;
             } else {
                 const float* ts_p = d_nv_ts;
-                e = fdit_adaln_bf16(d_x_joint, sm + hb, sm, d_out, n_tot, H, 1e-6f, stream);
+                if (consume_prev_res) {
+                    /* K-21c-4: fused gated_residual_add + AdaLN (replaces fdit_adaln_bf16). */
+                    e = fdit_detail::gated_res_adaln_bf16(
+                        d_x_joint, d_out, sm + 2u * hb, nullptr, sm + hb, sm, nullptr, nullptr,
+                        n_tot, n_tot, H, 1e-6f, stream);
+                } else {
+                    e = fdit_adaln_bf16(d_x_joint, sm + hb, sm, d_out, n_tot, H, 1e-6f, stream);
+                }
                 if (e != cudaSuccess) return e;
                 e = quant_nvfp4_slot(d_out, blk.lin1_qkv.smooth_inv, blk.lin1_qkv.nv_slot, n_tot, H, stream, ts_p);
                 if (e != cudaSuccess) return e;
@@ -1217,9 +1259,21 @@ struct FditFlux3Engine {
             if (e != cudaSuccess) return e;
         } else {
             /* d_out [M, H] is 100% dead at start of block -> zero extra VRAM for AdaLN output! */
-            e = fdit_adaln_bf16(x_bf16, scale0, shift0, d_out, span0_len, H, 1e-6f, stream);
+            if (consume_prev_res) {
+                /* K-21c-4: fused dual-span gated_residual_add + AdaLN (replaces 4 launches!). */
+                const bool has_s1 = (mod1_bf16 != nullptr && span0_len < M);
+                const uint8_t* m1 = static_cast<const uint8_t*>(mod1_bf16);
+                const void* gate1  = has_s1 ? (m1 + 2 * h_bytes) : nullptr;
+                const void* scale1 = has_s1 ? (m1 + h_bytes) : nullptr;
+                const void* shift1 = has_s1 ? m1 : nullptr;
+                e = fdit_detail::gated_res_adaln_bf16(
+                    x_bf16, d_out, gate0, gate1, scale0, shift0, scale1, shift1,
+                    span0_len, M, H, 1e-6f, stream);
+            } else {
+                e = fdit_adaln_bf16(x_bf16, scale0, shift0, d_out, span0_len, H, 1e-6f, stream);
+            }
             if (e != cudaSuccess) return e;
-            if (mod1_bf16 && span0_len < M) {
+            if (!consume_prev_res && mod1_bf16 && span0_len < M) {
                 const uint8_t* m1 = static_cast<const uint8_t*>(mod1_bf16);
                 e = fdit_adaln_bf16(
                     static_cast<const uint8_t*>(x_bf16) + static_cast<int64_t>(span0_len) * h_bytes,

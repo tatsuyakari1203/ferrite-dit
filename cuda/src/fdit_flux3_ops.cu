@@ -587,6 +587,251 @@ __global__ void adaln_bf16_kernel(
     }
 }
 
+/* ---- K-21c-4: bit-exact vectorized AdaLN (blockDim=256, gridDim=M, K<=4096, K%16==0).
+ * Same stride-256 two-pass LayerNorm reduction order as adaln_bf16_kernel -> 0-ULP parity.
+ * x and out MUST NOT alias (host checks x != out). ---- */
+__global__ void adaln_bf16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ scale,
+    const __nv_bfloat16* __restrict__ shift,
+    __nv_bfloat16* __restrict__ out,
+    int32_t K,
+    float eps)
+{
+    const int32_t ng = K >> 4;
+    const int32_t g = static_cast<int32_t>(threadIdx.x);
+    const int32_t k0 = g << 4;
+    const int64_t row_off = static_cast<int64_t>(blockIdx.x) * K;
+    __shared__ __nv_bfloat16 s_x[4096];
+    if (g < ng) {
+        const __nv_bfloat16* xp = x + row_off + k0;
+        uint4 xr0 = *reinterpret_cast<const uint4*>(xp);
+        uint4 xr1 = *reinterpret_cast<const uint4*>(xp + 8);
+        *reinterpret_cast<uint4*>(s_x + k0)     = xr0;
+        *reinterpret_cast<uint4*>(s_x + k0 + 8) = xr1;
+    }
+    __syncthreads();
+
+    /* Bit-exact adaln_bf16_kernel reduction: element-wise stride-256 sum + xor-butterfly warp_sum. */
+    const int32_t tid = g;
+    const int32_t warp = tid >> 5;
+    const int32_t lane = tid & 31;
+    const int32_t n_warps = blockDim.x >> 5;
+    __shared__ float s_sum[8];
+    float ls = 0.0f;
+    for (int c = tid; c < K; c += 256) ls += __bfloat162float(s_x[c]);
+    ls = warp_sum(ls);
+    if (lane == 0) s_sum[warp] = ls;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < n_warps) ? s_sum[lane] : 0.0f;
+        w = warp_sum(w);
+        if (lane == 0) s_sum[0] = w;
+    }
+    __syncthreads();
+    float mean = s_sum[0] / static_cast<float>(K);
+    __syncthreads();
+
+    /* Pass 2: exact two-pass variance, same order as adaln_bf16_kernel. */
+    float lv = 0.0f;
+    for (int c = tid; c < K; c += 256) {
+        float d = __bfloat162float(s_x[c]) - mean;
+        lv = fmaf(d, d, lv);
+    }
+    lv = warp_sum(lv);
+    if (lane == 0) s_sum[warp] = lv;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < n_warps) ? s_sum[lane] : 0.0f;
+        w = warp_sum(w);
+        if (lane == 0) s_sum[0] = w;
+    }
+    __syncthreads();
+    float istd = rsqrtf(s_sum[0] / static_cast<float>(K) + eps);
+    __syncthreads();
+
+    if (g >= ng) return;
+
+    /* Pass 3: exact AdaLN epilogue, 2x uint4 loads/stores per thread. */
+    const __nv_bfloat16* sxp = s_x + k0;
+    const __nv_bfloat16* scp = scale + k0;
+    const __nv_bfloat16* shp = shift + k0;
+    uint4 sc0 = *reinterpret_cast<const uint4*>(scp);
+    uint4 sc1 = *reinterpret_cast<const uint4*>(scp + 8);
+    uint4 sh0 = *reinterpret_cast<const uint4*>(shp);
+    uint4 sh1 = *reinterpret_cast<const uint4*>(shp + 8);
+    uint4 xv0 = *reinterpret_cast<const uint4*>(sxp);
+    uint4 xv1 = *reinterpret_cast<const uint4*>(sxp + 8);
+    auto norm_pair = [](uint32_t xu, uint32_t scu, uint32_t shu, float mean, float istd) -> uint32_t {
+        __nv_bfloat162 xh, sh_, sc_;
+        memcpy(&xh, &xu, 4); memcpy(&sc_, &scu, 4); memcpy(&sh_, &shu, 4);
+        float2 xf = __bfloat1622float2(xh);
+        float2 scf = __bfloat1622float2(sc_);
+        float2 shf = __bfloat1622float2(sh_);
+        float nvx = (xf.x - mean) * istd;
+        float nvy = (xf.y - mean) * istd;
+        __nv_bfloat162 yh = make_bfloat162(
+            __float2bfloat16(fmaf(nvx, 1.0f + scf.x, shf.x)),
+            __float2bfloat16(fmaf(nvy, 1.0f + scf.y, shf.y)));
+        uint32_t yu;
+        memcpy(&yu, &yh, 4);
+        return yu;
+    };
+    uint4 yr0 = make_uint4(norm_pair(xv0.x, sc0.x, sh0.x, mean, istd),
+                           norm_pair(xv0.y, sc0.y, sh0.y, mean, istd),
+                           norm_pair(xv0.z, sc0.z, sh0.z, mean, istd),
+                           norm_pair(xv0.w, sc0.w, sh0.w, mean, istd));
+    uint4 yr1 = make_uint4(norm_pair(xv1.x, sc1.x, sh1.x, mean, istd),
+                           norm_pair(xv1.y, sc1.y, sh1.y, mean, istd),
+                           norm_pair(xv1.z, sc1.z, sh1.z, mean, istd),
+                           norm_pair(xv1.w, sc1.w, sh1.w, mean, istd));
+    __nv_bfloat16* yp = out + row_off + k0;
+    *reinterpret_cast<uint4*>(yp)     = yr0;
+    *reinterpret_cast<uint4*>(yp + 8) = yr1;
+}
+
+/* ---- K-21c-4: fused gated_residual_add + AdaLN (blockDim=256, gridDim=M).
+ * IN-PLACE safe on `out` (each CTA owns exclusive row r = blockIdx.x: reads out[r,:] into
+ * registers BEFORE the first __syncthreads(), writes normalized out[r,:] AFTER the variance
+ * __syncthreads()). x and out MUST NOT alias (host checks x != out); `out` is read AND written,
+ * so it deliberately carries NO __restrict__. Bit-exact vs gated_residual_add_vec8_kernel +
+ * adaln_bf16_vec8_kernel (same fmaf rounding + same stride-256 two-pass LayerNorm). ---- */
+__global__ void gated_res_adaln_bf16_vec8_kernel(
+    __nv_bfloat16* x,              /* IN/OUT [M, K] */
+    __nv_bfloat16* out,            /* IN residual delta / OUT normalized [M, K] */
+    const __nv_bfloat16* gate0,
+    const __nv_bfloat16* gate1,    /* nullable (paired with scale1/shift1) */
+    const __nv_bfloat16* scale0,
+    const __nv_bfloat16* shift0,
+    const __nv_bfloat16* scale1,   /* nullable */
+    const __nv_bfloat16* shift1,   /* nullable */
+    int32_t span0_len,
+    int32_t K,
+    float eps)
+{
+    const int32_t r = static_cast<int32_t>(blockIdx.x);
+    const int32_t ng = K >> 4;
+    const int32_t g = static_cast<int32_t>(threadIdx.x);
+    const bool is_s1 = (scale1 != nullptr && r >= span0_len);
+    const __nv_bfloat16* gp   = is_s1 ? gate1 : gate0;
+    const __nv_bfloat16* sc_p = is_s1 ? scale1 : scale0;
+    const __nv_bfloat16* sh_p = is_s1 ? shift1 : shift0;
+    const int32_t k0 = g << 4;
+    const int64_t row_off = static_cast<int64_t>(r) * K;
+    __shared__ __nv_bfloat16 s_x[4096];
+
+    if (g < ng) {
+        __nv_bfloat16* xp  = x + row_off + k0;
+        const __nv_bfloat16* op  = out + row_off + k0;
+        const __nv_bfloat16* gpp = gp + k0;
+        uint4 xr0 = *reinterpret_cast<const uint4*>(xp);
+        uint4 xr1 = *reinterpret_cast<const uint4*>(xp + 8);
+        uint4 or0 = *reinterpret_cast<const uint4*>(op);
+        uint4 or1 = *reinterpret_cast<const uint4*>(op + 8);
+        uint4 gr0 = *reinterpret_cast<const uint4*>(gpp);
+        uint4 gr1 = *reinterpret_cast<const uint4*>(gpp + 8);
+
+        /* Exact gated_residual_add_vec8_kernel rounding: fmaf(out, gate, x) -> rn bf16. */
+        auto fma_pair = [](uint32_t xu, uint32_t ou, uint32_t gu) -> uint32_t {
+            __nv_bfloat162 xh, oh, gh;
+            memcpy(&xh, &xu, 4); memcpy(&oh, &ou, 4); memcpy(&gh, &gu, 4);
+            float2 xf = __bfloat1622float2(xh);
+            float2 of = __bfloat1622float2(oh);
+            float2 gf = __bfloat1622float2(gh);
+            __nv_bfloat162 yh = __floats2bfloat162_rn(fmaf(of.x, gf.x, xf.x), fmaf(of.y, gf.y, xf.y));
+            uint32_t yu;
+            memcpy(&yu, &yh, 4);
+            return yu;
+        };
+        uint4 yr0 = make_uint4(fma_pair(xr0.x, or0.x, gr0.x), fma_pair(xr0.y, or0.y, gr0.y),
+                               fma_pair(xr0.z, or0.z, gr0.z), fma_pair(xr0.w, or0.w, gr0.w));
+        uint4 yr1 = make_uint4(fma_pair(xr1.x, or1.x, gr1.x), fma_pair(xr1.y, or1.y, gr1.y),
+                               fma_pair(xr1.z, or1.z, gr1.z), fma_pair(xr1.w, or1.w, gr1.w));
+        *reinterpret_cast<uint4*>(xp)      = yr0;
+        *reinterpret_cast<uint4*>(xp + 8)  = yr1;
+        *reinterpret_cast<uint4*>(s_x + k0)     = yr0;
+        *reinterpret_cast<uint4*>(s_x + k0 + 8) = yr1;
+    }
+    __syncthreads();
+
+    /* Bit-exact adaln_bf16_kernel reduction: element-wise stride-256 sum + xor-butterfly warp_sum. */
+    const int32_t tid = g;
+    const int32_t warp = tid >> 5;
+    const int32_t lane = tid & 31;
+    const int32_t n_warps = blockDim.x >> 5;
+    __shared__ float s_sum[8];
+    float ls = 0.0f;
+    for (int c = tid; c < K; c += 256) ls += __bfloat162float(s_x[c]);
+    ls = warp_sum(ls);
+    if (lane == 0) s_sum[warp] = ls;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < n_warps) ? s_sum[lane] : 0.0f;
+        w = warp_sum(w);
+        if (lane == 0) s_sum[0] = w;
+    }
+    __syncthreads();
+    float mean = s_sum[0] / static_cast<float>(K);
+    __syncthreads();
+
+    /* Pass 2: exact two-pass variance, same order as adaln_bf16_kernel. */
+    float lv = 0.0f;
+    for (int c = tid; c < K; c += 256) {
+        float d = __bfloat162float(s_x[c]) - mean;
+        lv = fmaf(d, d, lv);
+    }
+    lv = warp_sum(lv);
+    if (lane == 0) s_sum[warp] = lv;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < n_warps) ? s_sum[lane] : 0.0f;
+        w = warp_sum(w);
+        if (lane == 0) s_sum[0] = w;
+    }
+    __syncthreads();
+    float istd = rsqrtf(s_sum[0] / static_cast<float>(K) + eps);
+    __syncthreads();
+
+    if (g >= ng) return;
+
+    /* Pass 3: exact AdaLN epilogue on the gated-residual row, 2x uint4 loads/stores. */
+    const __nv_bfloat16* sxp = s_x + k0;
+    const __nv_bfloat16* scp = sc_p + k0;
+    const __nv_bfloat16* shp = sh_p + k0;
+    uint4 sc0 = *reinterpret_cast<const uint4*>(scp);
+    uint4 sc1 = *reinterpret_cast<const uint4*>(scp + 8);
+    uint4 sh0 = *reinterpret_cast<const uint4*>(shp);
+    uint4 sh1 = *reinterpret_cast<const uint4*>(shp + 8);
+    uint4 xv0 = *reinterpret_cast<const uint4*>(sxp);
+    uint4 xv1 = *reinterpret_cast<const uint4*>(sxp + 8);
+    auto norm_pair = [](uint32_t xu, uint32_t scu, uint32_t shu, float mean, float istd) -> uint32_t {
+        __nv_bfloat162 xh, sh_, sc_;
+        memcpy(&xh, &xu, 4); memcpy(&sc_, &scu, 4); memcpy(&sh_, &shu, 4);
+        float2 xf = __bfloat1622float2(xh);
+        float2 scf = __bfloat1622float2(sc_);
+        float2 shf = __bfloat1622float2(sh_);
+        float nvx = (xf.x - mean) * istd;
+        float nvy = (xf.y - mean) * istd;
+        __nv_bfloat162 yh = make_bfloat162(
+            __float2bfloat16(fmaf(nvx, 1.0f + scf.x, shf.x)),
+            __float2bfloat16(fmaf(nvy, 1.0f + scf.y, shf.y)));
+        uint32_t yu;
+        memcpy(&yu, &yh, 4);
+        return yu;
+    };
+    uint4 yr0 = make_uint4(norm_pair(xv0.x, sc0.x, sh0.x, mean, istd),
+                           norm_pair(xv0.y, sc0.y, sh0.y, mean, istd),
+                           norm_pair(xv0.z, sc0.z, sh0.z, mean, istd),
+                           norm_pair(xv0.w, sc0.w, sh0.w, mean, istd));
+    uint4 yr1 = make_uint4(norm_pair(xv1.x, sc1.x, sh1.x, mean, istd),
+                           norm_pair(xv1.y, sc1.y, sh1.y, mean, istd),
+                           norm_pair(xv1.z, sc1.z, sh1.z, mean, istd),
+                           norm_pair(xv1.w, sc1.w, sh1.w, mean, istd));
+    __nv_bfloat16* yp = out + row_off + k0;
+    *reinterpret_cast<uint4*>(yp)     = yr0;
+    *reinterpret_cast<uint4*>(yp + 8) = yr1;
+}
+
 __global__ void silu_bf16_kernel(const __nv_bfloat16* in, __nv_bfloat16* out, int32_t n) {
     int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __float2bfloat16(silu_f32(__bfloat162float(in[i])));
@@ -654,6 +899,47 @@ __global__ void transpose_2d_bf16_kernel(const __nv_bfloat16* __restrict__ in, _
 }
 
 } /* namespace */
+
+/* K-21c-4: hidden C++ helper (NOT part of the 50 FDIT_API fdit_* exports): fused
+ * gated_residual_add + AdaLN for the BF16 path (Step 0 / FDIT_NVFP4_1PASS=0 / FLUX.2). */
+namespace fdit_detail {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+cudaError_t gated_res_adaln_bf16(
+    void* x_bf16, void* out_bf16,
+    const void* gate0_bf16, const void* gate1_bf16,
+    const void* scale0_bf16, const void* shift0_bf16,
+    const void* scale1_bf16, const void* shift1_bf16,
+    int32_t span0_len, int32_t M, int32_t K, float eps, cudaStream_t stream)
+{
+    if (!x_bf16 || !out_bf16 || !gate0_bf16 || !scale0_bf16 || !shift0_bf16 ||
+        x_bf16 == out_bf16 || M <= 0 || K <= 0 || K > 4096 || (K & 15) != 0 ||
+        !isfinite(eps) || !(eps > 0.0f) || span0_len < 0 || span0_len > M)
+        return cudaErrorInvalidValue;
+    const bool has_s1 = (scale1_bf16 != nullptr);
+    if ((has_s1 != (shift1_bf16 != nullptr)) || (has_s1 != (gate1_bf16 != nullptr)))
+        return cudaErrorInvalidValue;
+    uintptr_t al = reinterpret_cast<uintptr_t>(x_bf16) | reinterpret_cast<uintptr_t>(out_bf16) |
+                   reinterpret_cast<uintptr_t>(gate0_bf16) | reinterpret_cast<uintptr_t>(scale0_bf16) |
+                   reinterpret_cast<uintptr_t>(shift0_bf16);
+    if (has_s1)
+        al |= reinterpret_cast<uintptr_t>(gate1_bf16) | reinterpret_cast<uintptr_t>(scale1_bf16) |
+              reinterpret_cast<uintptr_t>(shift1_bf16);
+    if ((al & 15u) != 0u) return cudaErrorMisalignedAddress;
+    gated_res_adaln_bf16_vec8_kernel<<<static_cast<uint32_t>(M), 256, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(x_bf16),
+        static_cast<__nv_bfloat16*>(out_bf16),
+        static_cast<const __nv_bfloat16*>(gate0_bf16),
+        static_cast<const __nv_bfloat16*>(gate1_bf16),
+        static_cast<const __nv_bfloat16*>(scale0_bf16),
+        static_cast<const __nv_bfloat16*>(shift0_bf16),
+        static_cast<const __nv_bfloat16*>(scale1_bf16),
+        static_cast<const __nv_bfloat16*>(shift1_bf16),
+        span0_len, K, eps);
+    return cudaGetLastError();
+}
+} /* namespace fdit_detail */
 
 /* Internal zero-dep fused-epilogue IMMA INT8 GEMM (src/fdit_int8_gemm.cu). */
 #if defined(__GNUC__) || defined(__clang__)
@@ -928,6 +1214,21 @@ FDIT_API cudaError_t fdit_adaln_bf16(
     if (!x_bf16 || !mod_scale_bf16 || !mod_shift_bf16 || !out_bf16 || x_bf16 == out_bf16 ||
         M <= 0 || K <= 0 || !(eps > 0.0f) || !isfinite(eps))
         return cudaErrorInvalidValue;
+    /* K-21c-4: vectorized bit-exact path (K<=4096, K%16==0, all pointers 16B aligned). */
+    const bool vec8_ok = (K <= 4096) && ((K & 15) == 0) &&
+        ((reinterpret_cast<uintptr_t>(x_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(mod_scale_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(mod_shift_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_bf16) & 15u) == 0u);
+    if (vec8_ok) {
+        adaln_bf16_vec8_kernel<<<static_cast<uint32_t>(M), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x_bf16),
+            static_cast<const __nv_bfloat16*>(mod_scale_bf16),
+            static_cast<const __nv_bfloat16*>(mod_shift_bf16),
+            static_cast<__nv_bfloat16*>(out_bf16),
+            K, eps);
+        return cudaGetLastError();
+    }
     adaln_bf16_kernel<<<static_cast<uint32_t>(M), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x_bf16),
         static_cast<const __nv_bfloat16*>(mod_scale_bf16),
