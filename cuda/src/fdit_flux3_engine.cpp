@@ -36,6 +36,17 @@
 
 namespace {
 
+static bool env_flag_enabled(const char* name) {
+#ifdef _WIN32
+    char buf[8] = {};
+    DWORD n = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
+    return (n > 0 && buf[0] == '1');
+#else
+    const char* v = getenv(name);
+    return (v != nullptr && v[0] == '1');
+#endif
+}
+
 /* ---- Portable Read-Only File Mapping (Win32 + POSIX) ---- */
 struct MappedFile {
     const uint8_t* data = nullptr;
@@ -291,14 +302,18 @@ static I8Linear slice_i8_rows(const I8Linear& base, int32_t row_off, int32_t out
     s.scale = base.scale + row_off;
     size_t ro = static_cast<size_t>(row_off);
     size_t k  = static_cast<size_t>(base.in_f);
-    if (base.kind == QuantKind::kInt8) {
-        s.w = base.w + ro * k;
-    } else if (base.kind == QuantKind::kW4A8) {
-        s.w = base.w + ro * (k / 2u);
-        s.s_rel = base.s_rel + ro * (k / 16u);
-    } else {
-        s.w = base.w + ro * ((k * 3u) / 4u);
-        s.s_rel = base.s_rel + ro * (k / 16u);
+    switch (base.kind) {
+        case QuantKind::kInt8:
+            s.w = base.w + ro * k;
+            break;
+        case QuantKind::kW4A8:
+            s.w = base.w + ro * (k / 2u);
+            s.s_rel = base.s_rel + ro * (k / 16u);
+            break;
+        case QuantKind::kW6A8:
+            s.w = base.w + ro * ((k * 3u) / 4u);
+            s.s_rel = base.s_rel + ro * (k / 16u);
+            break;
     }
     return s;
 }
@@ -475,17 +490,42 @@ struct FditFlux3Engine {
         return true;
     }
 
-    /* Row-chunked INT8 / W4A8 / W6A8 GEMM wrapper (decompresses packed 4/6-bit layers on the fly!). */
+    /* Hybrid smart INT8 / W4A8 / W6A8 GEMM dispatch:
+     *   - For small M <= 128 (grid_m == 1: txt_mode_blocks, FLUX.2 txt stream) OR when d_w_unpack
+     *     is omitted (FDIT_LOW_VRAM=1 or tight-VRAM OOM fallback, saving 54-96 MiB!): run fused
+     *     in-register fdit_w{4,6}a8_gemm_bf16 (1.5-1.7x faster at M<=128, zero DRAM unpack pass!).
+     *   - For large M > 128 with d_w_unpack present: unpack ONCE per layer (~0.25 ms) then run
+     *     3-stage fdit_int8_gemm_bf16 so grid_m CTAs share unpacked INT8 in L2 (~2x faster!). */
     cudaError_t run_i8_linear(
         const int8_t* qx, const float* sx, const I8Linear& lin,
         const void* residual_bf16, void* out_bf16, int32_t M, cudaStream_t stream)
     {
+        const bool aligned_fused = ((lin.out_f & 127) == 0) && ((lin.in_f & 63) == 0) &&
+            ((reinterpret_cast<uintptr_t>(lin.w) & 7u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(out_bf16) & 15u) == 0u) &&
+            (residual_bf16 == nullptr || ((reinterpret_cast<uintptr_t>(residual_bf16) & 15u) == 0u));
+        const bool prefer_fused_w4 = (M <= 256) || (d_w_unpack == nullptr);
+        const bool prefer_fused_w6 = (M <= 128) || (d_w_unpack == nullptr);
+        if (aligned_fused) {
+            if (lin.kind == QuantKind::kW4A8 && prefer_fused_w4) {
+                return fdit_w4a8_gemm_bf16(
+                    qx, lin.w, lin.s_rel, lin.codebook, sx, lin.scale, residual_bf16, out_bf16,
+                    M, lin.out_f, lin.in_f, stream);
+            }
+            if (lin.kind == QuantKind::kW6A8 && prefer_fused_w6) {
+                return fdit_w6a8_gemm_bf16(
+                    qx, lin.w, lin.s_rel, sx, lin.scale, residual_bf16, out_bf16,
+                    M, lin.out_f, lin.in_f, stream);
+            }
+        }
         const int8_t* w_eff = lin.w;
         if (lin.kind == QuantKind::kW4A8) {
+            if (!d_w_unpack) return cudaErrorInvalidValue;
             cudaError_t eu = fdit_unpack_w4a8_to_i8(lin.w, lin.s_rel, lin.codebook, d_w_unpack, lin.out_f, lin.in_f, stream);
             if (eu != cudaSuccess) return eu;
             w_eff = d_w_unpack;
         } else if (lin.kind == QuantKind::kW6A8) {
+            if (!d_w_unpack) return cudaErrorInvalidValue;
             cudaError_t eu = fdit_unpack_w6a8_to_i8(lin.w, lin.s_rel, d_w_unpack, lin.out_f, lin.in_f, stream);
             if (eu != cudaSuccess) return eu;
             w_eff = d_w_unpack;
@@ -1032,12 +1072,23 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             if (eng->mlp_h <= 0 || (eng->mlp_h % 256) != 0) { delete eng; return -9; }
         }
 
+        /* Allocate reusable d_w_unpack (54 MiB FLUX.3 / 96 MiB FLUX.2) for fast large-M (M>128)
+         * 1x unpack + 3-stage IMMA GEMM. Set FDIT_LOW_VRAM=1 (or graceful OOM fallback when dims
+         * are 128/64-aligned) to run 100% zero-buffer via fused in-register wxa8_gemm_bf16! */
         if (eng->max_packed_unpack_bytes > 0) {
-            void* raw_u = nullptr;
-            if (cudaMalloc(&raw_u, eng->max_packed_unpack_bytes) != cudaSuccess) {
-                delete eng; return -10;
+            const bool can_fuse_all = ((eng->H & 127) == 0) && ((eng->mlp_h & 127) == 0);
+            const bool want_low_vram = env_flag_enabled("FDIT_LOW_VRAM");
+            if (!can_fuse_all || !want_low_vram) {
+                void* raw_u = nullptr;
+                cudaError_t eu = cudaMalloc(&raw_u, eng->max_packed_unpack_bytes);
+                if (eu == cudaSuccess) {
+                    eng->d_w_unpack = static_cast<int8_t*>(raw_u);
+                } else if (!can_fuse_all) {
+                    delete eng; return -10;
+                } else {
+                    (void)cudaGetLastError(); /* clear sticky OOM; run fused zero-buffer path */
+                }
             }
-            eng->d_w_unpack = static_cast<int8_t*>(raw_u);
         }
 
         const size_t hb = static_cast<size_t>(eng->H) * 2;

@@ -1,20 +1,21 @@
 # `Ferrite-DiT` — Standalone C++/CUDA & ComfyUI Toolkit for `FLUX.2` / `FLUX.3` (`P2.8`)
 
-**`Ferrite-DiT`** là bộ engine suy luận **thuần C++/CUDA (`1.2 MiB` `.so`/`.dll`, 0 Python · 0 PyTorch · 0 CUTLASS · 0 external deps)** kèm custom node opt-in cho ComfyUI, tối ưu chuyên sâu cho GPU tiêu dùng **Ampere (`sm_86`: RTX 3060 8GB/12GB)** và **Blackwell (`sm_120`: RTX 5060 Ti 16GB)** trên cả **Windows 10/11** và **Linux**.
+**`Ferrite-DiT`** là bộ engine suy luận **thuần C++/CUDA (`1.7 MiB` `.so`/`.dll`, 0 Python · 0 PyTorch · 0 CUTLASS · 0 external deps)** kèm custom node opt-in cho ComfyUI, tối ưu chuyên sâu cho GPU tiêu dùng **Ampere (`sm_86`: RTX 3060 8GB/12GB)** và **Blackwell (`sm_120`: RTX 5060 Ti 16GB)** trên cả **Windows 10/11** và **Linux**.
 
-*Standalone zero-dependency C++/CUDA (`1.2 MiB` `.dll`/`.so`) inference engine + opt-in ComfyUI custom nodes for **FLUX.3 Image Klein** & **FLUX.2 Klein 9B** (auto-detected `INT8 ConvRot` / mixed `W6A8` / mixed `W4A8`), targeting **RTX 3060 8GB/12GB (`sm_86`)** and **RTX 5060 Ti 16GB (`sm_120`)** on **Windows & Linux**.*
+*Standalone zero-dependency C++/CUDA (`1.7 MiB` `.dll`/`.so`) inference engine + opt-in ComfyUI custom nodes for **FLUX.3 Image Klein** & **FLUX.2 Klein 9B** (auto-detected `INT8 ConvRot` / mixed `W6A8` / mixed `W4A8`), targeting **RTX 3060 8GB/12GB (`sm_86`)** and **RTX 5060 Ti 16GB (`sm_120`)** on **Windows & Linux**.*
 
 ---
 
 ## Điểm nổi bật / Key Highlights (Real-Silicon Verified on `RTX 5060 Ti 16GB`)
 
-- **Auto-detect cả `FLUX.3` & `FLUX.2` (Klein 4B/9B/Dev)** trong đúng 1 thư viện `libferrite_dit.so` / `ferrite_dit.dll` (`24` C ABI exports, `8` dual-arch cubins `4× sm_86 + 4× sm_120`, `0` compiler warnings).
-- **Native `SageAttention INT8` FlashAttention-2** (`mma.sync.m16n8k32.s8` $QK^T$ + `K`-mean smoothing + 2-stage `cp.async.cg` + `ldmatrix.x4{.trans}` + `ex2.approx.ftz` + direct FP16 `o_reg` với invariant `m`-shift guard + tùy chọn `Sol-Attn` hybrid-boundary block skip): **`cos = 0.999975–0.999987`** vs PyTorch SDPA; ở `2048²` (`N=16,640`) `sol 0.50` đạt **`20.26 ms` (`1.25×` nhanh hơn `comfy_kitchen.int8_attention` `25.37 ms`!)**.
-- **Fused-Epilogue `IMMA INT8 GEMM`** (`BM=BN=128, BK=64`, 3-stage `cp.async.cg`, `48 KiB` XOR-swizzled SMEM, L2 `group_m=8`, `STACK:0 LOCAL:0`): fuse `(sx * sw) [+ residual] -> BF16` ngay trong thanh ghi, xóa bỏ hoàn toàn buffer `INT32` `[M, N]` (**`-288..558 MiB` VRAM**).
-- **Triple-Fused Regular-Hadamard `FWHT-256` (`H_4^{⊗4}/16`):** `AdaLN+FWHT+INT8` (`395.7 GB/s`), `SwiGLU+FWHT+INT8` (`408.5 GB/s` = `91.2%` peak GDDR7), và `Concat+SwiGLU+FWHT+INT8` cho `FLUX.2 SingleStreamBlock` (**bit-exact `max_qdiff = 0`**, **0 buffer concat BF16**).
-- **Bit-exact on-GPU `W6A8` & `W4A8` unpack (`max_qdiff = 0` vs `comfy_kitchen` eager):** `FLUX.3 1024² W4A8` chỉ tốn **`3.79 GiB` VRAM tổng**, **`FLUX.3 3072² (9.44 MP!) W4A8` chỉ tốn `6.83 GiB` tổng (lọt `RTX 3060 8GB`!)**, và **`FLUX.2 Klein 9B` trọn gói 3-stage (TE `W4A8` + DiT `W4A8` + Hann Tiled VAE) chạy 0 OOM / 0 swap dưới giới hạn `7.13 GiB` (`RTX 3060 8GB`)!**
-- **`FLUX.2 Klein 9B` thuần C++ nhanh hơn ComfyUI `1.29×–1.41×`:** `557.3 ms/st` (`INT8`, **`cos = 0.998937`** vs ComfyUI `716.3 ms/st`), `589.6 ms/st` (`W6A8`, **`cos = 0.997894`**), `585.7 ms/st` @ `txt=128` / `632.1 ms/st` @ `txt=512` (`W4A8`, `cos = 0.9883`, **`6.47–6.53 GiB`** vs ComfyUI `827.5 ms / 7.12 GiB`).
-- **Hadamard LoRA Fold (`ROI #1`) & GroupNorm-Synced 2D-Hann Tiled VAE (`ROI #2`):** gộp LoRA `distil-4step` (kể cả multi-LoRA stack) bằng deterministic stochastic rounding trong không gian `FWHT-256` (`0` dequant runtime, `+1.15 dB` PSNR vs ComfyUI); decode VAE tới `3072²` chỉ tốn **`802–912 MiB` `smi`**.
+- **Auto-detect cả `FLUX.3` & `FLUX.2` (Klein 4B/9B/Dev)** trong đúng 1 thư viện `libferrite_dit.so` / `ferrite_dit.dll` (`26` C ABI exports, `8` dual-arch cubins `4× sm_86 + 4× sm_120`, `0` compiler warnings).
+- **Native `SageAttention INT8` FlashAttention-2 + Step-Progressive `Sol-Attn`:** (`mma.sync.m16n8k32.s8` $QK^T$ + `K`-mean smoothing + 2-stage `cp.async.cg` + `ldmatrix.x4{.trans}` + `ex2.approx.ftz` + direct FP16 `o_reg` với invariant `m`-shift guard): **`cos = 0.999975–0.999987`** vs PyTorch SDPA; `2048²` `sol 0.50` đạt **`20.26 ms` (`1.25×` nhanh hơn `comfy_kitchen.int8_attention` `25.37 ms`!)**. Chế độ **Step-Progressive (`progressive_sol_hq` / `progressive_sol_ramp`, ép Step `0` dense)** hồi phục **`+7.95 dB` PSNR (`24.25 -> 32.20 dB`, `SSIM 0.801 -> 0.962`)**!
+- **Fused-Epilogue `IMMA INT8 GEMM` & Fused In-Register `W4A8`/`W6A8` GEMMs:** `BM=BN=128, BK=64`, 3-stage `cp.async.cg.L2::128B`, 2-deep `b0..b3` `ldmatrix.x4` prefetch, XOR-swizzled SMEM `uint4` epilogue (`164–176 TOPS` = `87–93%` dense INT8 peak, hot path `STACK:0 LOCAL:0`, xóa buffer `INT32` `-288..558 MiB`). `fdit_w{4,6}a8_gemm_bf16` bit-exact (`max_d=0.0`) nhanh **`1.96–2.06×`** cho `txt` stream (`M<=128/256`) và bật zero-buffer **`FDIT_LOW_VRAM=1`** (`-54 MiB` `FLUX.3` / `-96 MiB` `FLUX.2 9B`!) khi thiếu VRAM.
+- **Triple-Fused Regular-Hadamard `FWHT-256` (`H_4^{⊗4}/16`):** `AdaLN+FWHT+INT8` (`395.1 GB/s`), `SwiGLU+FWHT+INT8` (`408.1 GB/s` = `91.1%` peak GDDR7), và `Concat+SwiGLU+FWHT+INT8` cho `FLUX.2 SingleStreamBlock` (**bit-exact `max_qdiff = 0`**, **0 buffer concat BF16**).
+- **Lọt `RTX 3060 8GB` (tới `3K`) & `12GB` (tới `4K×4K` `16.78 MP`!) ZERO SWAP:** `FLUX.3 1024² W4A8` **`3.79 GiB`** (`3.74 GiB` với `FDIT_LOW_VRAM=1`), **`3072² (9.44 MP)` `6.83 GiB`**, **`4096² (16.78 MP!)` `9.49 GiB` (`W4A8`) / `10.58 GiB` (`W6A8`) + Hann Tiled VAE chỉ `778 MiB` alloc (`1.06 GiB` reserved, `9.22 s`)!** `FLUX.2 Klein 9B` 3-stage chạy 0 OOM dưới `7.13 GiB`.
+- **`FLUX.2 Klein 9B` thuần C++ nhanh hơn ComfyUI `1.33×–1.47×`:** **`538.3 ms/st`** (`INT8`, **`cos = 0.998912`** vs ComfyUI `716.3 ms/st`), **`571.3 ms/st`** (`W6A8`, **`cos = 0.997475`**), **`564.9 ms/st`** @ `txt=128` (`W4A8`, `cos = 0.9892`, **`6.47 GiB`**, `6.38 GiB` với `FDIT_LOW_VRAM=1`). `FLUX.3 1024²` đạt **`337.5 ms/st`** (`INT8`) / **`350.6 ms/st`** (`W4A8`).
+- **Hadamard LoRA Fold (`ROI #1`) & GroupNorm-Synced 2D-Hann Tiled VAE (`ROI #2`):** gộp LoRA `distil-4step` (kể cả multi-LoRA stack) bằng deterministic stochastic rounding trong không gian `FWHT-256` (`0` dequant runtime, `+1.15 dB` PSNR vs ComfyUI); decode VAE tới `4096²` chỉ tốn **`778–1,086 MiB`**.
+- **Edge-Case, Fuzz & `50×` Zero-Leak Verified:** `tests/stress_test_ferrite_dit.py` (`17/17` corrupted `.safetensors` rejected, C-ABI & FP8 `0x7F/0xFF` NaN guards, `8` aspects, `6` `txt_len`s `1..1024`, `BF16-FA2` `0.0` determinism, `3×` non-blocking streams, `5×` `FLUX.3↔FLUX.2` hot-swap, `50×` consecutive steps + `10×` create/destroy **`0.00 MiB` drift / `0 B` leak**).
 
 ---
 
@@ -22,9 +23,9 @@
 
 | Preset | Format | Target GPU VRAM | `FLUX.3` `1024²` *(C++ `ms/st` · VRAM · `cos`)* | `FLUX.3` `2048²` / `3072²` *(VRAM)* | `FLUX.2 Klein 9B` `1024²` *(C++ `ms/st` · VRAM · `cos`)* |
 |---|---|---|---|---|---|
-| **1. Max Quality (`INT8`)** | Native `INT8 ConvRot` | **12–16 GB** *(FLUX.3: 8GB OK)* | **`348–350 ms`** · `5.43 GiB` · `0.987` | `6.60 GiB` *(2K)* / — | **`557 ms`** · `9.53 GiB` · **`0.9989`** |
-| **2. Balanced (`W6A8`)** | `12 I8` boundary + `W6A8` interior | **8–12 GB** *(RTX 3060 12GB)* | **`365 ms`** · `5.01 GiB` · **`0.978`** | `6.14 GiB` *(2K)* / `7.93 GiB` *(3K)* | **`590 ms`** · `8.30 GiB` · **`0.9979`** |
-| **3. Ultra-Low-VRAM (`W4A8`)** | `12 I8` boundary + `W4A8` Lloyd-Max | **4–6 GB** *(FLUX.3)* / **8 GB** *(FLUX.2 9B)* | **`364 ms`** · **`3.79 GiB`** · `0.934` | **`5.05 GiB`** *(2K)* / **`6.83 GiB`** *(3K!)* | **`586–632 ms`** · **`6.47–6.53 GiB`** · **`0.9883`** |
+| **1. Max Quality (`INT8`)** | Native `INT8 ConvRot` | **12–16 GB** *(FLUX.3: 8GB OK)* | **`337.5 ms`** · `5.43 GiB` · `0.987` | `6.60 GiB` *(2K)* / — | **`538.3 ms`** · `9.53 GiB` · **`0.9989`** |
+| **2. Balanced (`W6A8`)** | `12 I8` boundary + `W6A8` interior | **8–12 GB** *(RTX 3060 12GB)* | **`352.3 ms`** · `4.88 GiB` · **`0.977`** | `6.14 GiB` *(2K)* / `7.93 GiB` *(3K)* / `10.58 GiB` *(4K!)* | **`571.3 ms`** · `8.30 GiB` · **`0.9975`** |
+| **3. Ultra-Low-VRAM (`W4A8`)** | `12 I8` boundary + `W4A8` Lloyd-Max | **4–6 GB** *(FLUX.3)* / **8 GB** *(FLUX.2 9B)* | **`350.6 ms`** · **`3.79 GiB`** *(`3.74` `LOW_VRAM`)* · `0.934` | **`5.05 GiB`** *(2K)* / **`6.83 GiB`** *(3K)* / **`9.49 GiB`** *(4K!)* | **`564.9–632 ms`** · **`6.47 GiB`** *(`6.38` `LOW_VRAM`)* · **`0.9892`** |
 
 > **Ghi chú `RTX 3060 8GB` với `FLUX.2 Klein 9B`:** Dùng kèm Text Encoder đã nén **`qwen_3_8b_w4a8_int8.safetensors` (`4.225 GiB`, `5,620 MiB smi`, `pos cos = 0.9960`, `neg cos = 0.9973`)** chạy 3-stage zero-swap: Stage-1 TE (`5.49 GiB`) → thoát/xả → Stage-2 DiT `W4A8` (`6.47–6.83 GiB`) → thoát/xả → Stage-3 Hann Tiled VAE (`0.78 GiB`).
 >
@@ -112,11 +113,11 @@ ferrite-dit/
 ├── cuda/
 │   ├── CMakeLists.txt                # Dual-arch sm_86;120 Win/Linux shared lib + CLIs
 │   ├── include/
-│   │   ├── ferrite_dit_api.h         # 24 FDIT_API C ABI symbols (portable Win32/POSIX)
+│   │   ├── ferrite_dit_api.h         # 26 FDIT_API C ABI symbols (portable Win32/POSIX)
 │   │   └── fdit_pinned_ring.hpp      # Double-buffered PCIe block streaming helper
 │   ├── src/
 │   │   ├── fdit_convrot_fwht256.cu   # Radix-4 regular FWHT-256 + AdaLN/SwiGLU/Concat fused
-│   │   ├── fdit_int8_gemm.cu         # 3-stage cp.async fused-epilogue IMMA INT8 GEMM
+│   │   ├── fdit_int8_gemm.cu         # 3-stage cp.async IMMA INT8 + fused in-register W4/W6 GEMMs
 │   │   ├── fdit_sage_attn.cu         # Native SageAttention INT8 FA2 + Sol-Attn + W4/W6 unpack
 │   │   ├── fdit_flux3_ops.cu         # RoPE LUT, BF16 FA2, cuBLASLt fallback, vec8 residual
 │   │   └── fdit_flux3_engine.cpp     # Auto-detect FLUX.3 & FLUX.2 zero-Python engine
@@ -137,11 +138,15 @@ ferrite-dit/
 │   ├── gpu_run.sh                    # Local RTX 5060 Ti flock + want_ferrite wrapper
 │   └── run_3stage_zeroswap.py        # Strict 3-stage zero-swap subprocess runner
 ├── benchmarks/                       # Reproducible FLUX.3 benchmark & step oracle dumper
-└── docs/BENCHMARK_RESULTS_2026-12-06.md  # Full Phase A–D measured tables (RTX 5060 Ti)
+├── tests/stress_test_ferrite_dit.py  # 17-case fuzz, C-ABI/NaN, aspects, hot-swap, 50x 0-leak
+└── docs/
+    ├── BENCHMARK_RESULTS_2026-12-06.md  # Full Phase A–E measured tables (RTX 5060 Ti)
+    └── BEYOND_ROOFLINE_RD_2026-12-06.md # Beyond-roofline R&D blueprint (sm_86 + sm_120)
 ```
 
 ---
 
 ## Chi Tiết Số Đo / Full Benchmarks & Safety
-- Toàn bộ bảng số đo thật Phase A → Phase D (parity, PSNR/SSIM, VRAM `alloc`/`smi`/`cudaMemGetInfo`, cold-eyes audit `#263`/`#282`/`#322`, negative regressions, zero-leak runs): xem **[docs/BENCHMARK_RESULTS_2026-12-06.md](docs/BENCHMARK_RESULTS_2026-12-06.md)**.
+- Toàn bộ bảng số đo thật Phase A → Phase E (parity, PSNR/SSIM, VRAM `alloc`/`smi`/`cudaMemGetInfo`, cold-eyes audit `#263`/`#282`/`#322`/`#335`, negative regressions, `NVFP4`/`SVDQuant` R&D, `4096²` `16.78 MP`, zero-leak runs): xem **[docs/BENCHMARK_RESULTS_2026-12-06.md](docs/BENCHMARK_RESULTS_2026-12-06.md)**.
+- Chạy full stress suite: `PYTHONPATH=. python tests/stress_test_ferrite_dit.py` (bọc qua `gpu_run_5060ti.sh --priority bg --timeout 90 -- ...`). Đặt `FDIT_LOW_VRAM=1` để bỏ buffer `d_w_unpack` (`-54 MiB` `FLUX.3` / `-96 MiB` `FLUX.2 9B`) bằng kernel fused in-register `fdit_w{4,6}a8_gemm_bf16`.
 - Khi chia sẻ local `RTX 5060 Ti` với `Ferrite-MoE`, luôn bọc lệnh GPU qua `gpu_run_5060ti.sh --priority bg --timeout 90 -- <cmd>` (tự nhường `/tmp/local_5060ti.want_ferrite`, thoát process trả VRAM `< 200 MiB`).

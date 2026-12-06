@@ -250,3 +250,102 @@ Previews (`1024px`) saved under `/home/kari/.cache/ferrite-dit/previews/`.
 | **`W6A8`** | `sol 0.00` hybrid-bnd | **`6,708.68 ms`** | **`8,115.6 MiB`** (`7,978`, **7.93 GiB!**) | **`-1,646 MiB`!** |
 
 *(3-stage `FLUX.3 3072² W4A8` stays `< 7.0 GiB` DiT + `912 MiB` Hann Tiled VAE — zero tiling artifact, zero swap on 8 GB GPUs!)*
+
+---
+
+## 11. Phase E — Beyond-Roofline Optimization, `4096²` (`16.78 MP`) Zero-Swap & Full Edge-Case/Fuzz Stress Suite (`#331` + `#335` + `#337`)
+
+**Build:** Dual-arch **`8` cubins (`4× sm_86 + 4× sm_120`)**, **`0` warnings**, **`0` GNU builtins**, **`0` unguarded POSIX**, `libferrite_dit.so` `1.7 MiB` (`26` `FDIT_API` exports incl. `fdit_w4a8_gemm_bf16` & `fdit_w6a8_gemm_bf16`), `ferrite_dit_cli` `31 KiB`.
+
+### 11.1 `#335` Cold-Eyes P2 Nits Closed (`2/2`)
+- **`P2-1` (`sage_attn` `sm_86` resource accounting):** Verified via `cuobjdump --dump-resource-usage`:
+  - `sm_86`: `sage_attn_int8_kernel<true>` (Sol) = `REG:128, STACK:8, LOCAL:0`; `<false>` (dense) = `REG:128, STACK:40, LOCAL:0`.
+  - `sm_120`: `<true>` = `REG:128, STACK:0, LOCAL:0`; `<false>` = `REG:128, STACK:64, LOCAL:0`.
+  - Deliberate `__launch_bounds__(256, 2)` (`2` CTAs/SM) trade-off verified **`+14%` faster dense / `+32%` faster Sol** vs `__launch_bounds__(256, 1)` (`REG:183, STACK:0`).
+- **`P2-2` (`slice_i8_rows` dispatch):** Replaced `if/else if` with explicit `switch (base.kind)` handling `kInt8` / `kW4A8` / `kW6A8` in `cuda/src/fdit_flux3_engine.cpp`.
+
+### 11.2 Tuned `fdit_int8_gemm.cu` + Fused In-Register `W4A8`/`W6A8` IMMA GEMMs (`sm_86 + sm_120`)
+- **`int8_gemm_bf16_fused_kernel` upgrades:** Added `.L2::128B` cache hint on `cp.async.cg`, explicit 2-deep **`b0..b3` register-pipelined `ldmatrix.x4`** B-fragment prefetch (zero `bf_cur=bf_nxt` `MOV`s), and XOR-swizzled SMEM-staged coalesced `uint4` (`16-B / 8-BF16`) epilogue aliasing dead `s_a+s_b` (`0` extra SMEM, `kAlign16Out=false` 4-B fallback).
+  - **`cuobjdump`:** `sm_86` ALL `8/8` kernels `REG <= 128, STACK: 0, LOCAL: 0`. `sm_120` ALL `4/4` `wxa8` + BOTH hot `int8_gemm<*, true>` `REG: 128, STACK: 0, LOCAL: 0` (rare unaligned `<*, false>` fallback: `REG: 128, STACK: 16, LOCAL: 0`).
+  - **Tile sweep A/B (`sm_120`, `M=4176`, 4-lin × 33, constant `memset(1)` input):** `128×128×64 3-stage (2 CTAs/SM)` **`192.9 ms`** vs `256×128×64 2/3/4-stage (1 CTA/SM)` `227.1 / 232.8 / 225.7 ms` vs `128×128×128 2-stage (1 CTA/SM)` `231.8 ms` -> kept `128×128×64` `2 CTAs/SM` (`-32.8 ms` faster!).
+  - **Honest random-input `torch.randint(-127, 128)` microbench (`M=4176`, 4-lin × 33):** **`210.3 ms` (`c56532b`) → `204.0 ms` (`bf_cur`) → `202.7 ms` (`b0..b3`, `164.0–175.6 TOPS = 86.5–92.6%` dense INT8 peak!)**.
+- **Fused in-register `fdit_w4a8_gemm_bf16` & `fdit_w6a8_gemm_bf16` (`max_d == 0.0` BIT-EXACT!):**
+  - 2-stage `32 KiB` SMEM (`MaxShared` carveout -> `2 CTAs/SM`), aligned `uint2`/`uint32_t` `__ldg` loads overlapped with `32` `IMMA` ops, FP8 E4M3 `0x7F/0xFF` NaN-safe (`-> 0`).
+  - Verified bit-exact (`max_d = 0.0`) vs `unpack + fdit_int8_gemm_bf16` across odd `M = 17, 77, 257, 513, 4176`, `nores / res / inplace` alias, and FP8 NaN scales.
+  - **Measured silicon crossover (`18432×3072`, `sm_120` — `IMMA : FP32 = 8 : 1`!):**
+
+| `M` | `w4_unp` (`ms`) | **`w4_fused` (`ms`)** | `W4` Speedup | `w6_unp` (`ms`) | **`w6_fused` (`ms`)** | `W6` Speedup | Engine Default Dispatch |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| **`64`** | `0.351` | **`0.179`** | **`1.96×`** | `0.383` | **`0.339`** | **`1.13×`** | **Fused** (`W4` & `W6`) |
+| **`77`** *(FLUX.3 txt)* | `0.360` | **`0.174`** | **`2.06×`** | `0.393` | **`0.341`** | **`1.15×`** | **Fused** (`W4` & `W6`) |
+| **`128`** *(FLUX.2 txt)* | `0.387` | **`0.197`** | **`1.96×`** | `0.419` | **`0.347`** | **`1.21×`** | **Fused** (`W4` & `W6`) |
+| **`256`** | `0.399` | **`0.346`** | **`1.15×`** | **`0.432`** | `0.449` | `0.96×` | **Fused `W4`** / `unp W6` |
+| **`4176`** *(1024² img)* | **`3.122`** | `6.469` *(pre-`__ldg`)* | `unp` wins | **`3.203`** | `7.319` | `unp` wins | **`1× unpack + IMMA`** *(or fused if `FDIT_LOW_VRAM=1`!)* |
+
+  - **Smart Hybrid Engine Dispatch + `FDIT_LOW_VRAM=1` Zero-Buffer Mode:**
+    - Default uses fused in-register `wxa8` for small `M` (`W4 <= 256`, `W6 <= 128` -> `FLUX.3` `txt_early` drops **`18.68 -> 4.54 ms` (`4.1×` faster!)**) and `1× unpack + 3-stage IMMA` for large `M`.
+    - Setting **`FDIT_LOW_VRAM=1`** (or automatic OOM fallback on `cudaMalloc(&d_w_unpack)`) eliminates `d_w_unpack` completely (**`-54.0 MiB` `FLUX.3` / `-96.0 MiB` `FLUX.2 9B`**).
+
+- **Updated Standalone Zero-Python CLI Speeds (`1024²`, `sage` dense, vs `c56532b`):**
+
+| Model & Format | `c56532b` `ms/st` | **Phase E `ms/st`** | Gain | vs ComfyUI | 1-step `cos` | VRAM `used` (`scratch`) |
+|---|---:|---:|---:|---:|---:|---|
+| **`FLUX.3` `INT8`** | `349.50` | **`337.53 ms`** | **`-12.0 ms`** | — | `0.986949` | `5,557.6 MiB` (`444.9M`) |
+| **`FLUX.3` `W6A8`** | `365.09` | **`352.29 ms`** | **`-12.8 ms`** | — | `0.977133` | `5,001.6 MiB` (`498.9M`, `txt=5.60ms`) |
+| **`FLUX.3` `W4A8`** | `364.01` | **`350.59 ms`** | **`-13.4 ms`** | — | `0.933659` | **`3,881.6 MiB`** (`498.9M`, `txt=4.54ms`) |
+| `FLUX.3` `W4A8` (`FDIT_LOW_VRAM=1`) | — | `503.84 ms` | **`-54.0 MiB` VRAM** | — | `0.933990` | **`3,827.6 MiB`** (`444.9M` = **3.74 GiB!**) |
+| **`FLUX.2 9B` `INT8`** (`txt=128`) | `557.34` | **`538.26 ms`** | **`-19.1 ms`** | **`1.33×` faster** *(vs `716.3`)* | **`0.998912`** | `9,759.6 MiB` (`605.2M`) |
+| **`FLUX.2 9B` `W6A8`** (`txt=128`) | `589.59` | **`571.31 ms`** | **`-18.3 ms`** | **`1.45×` faster** *(vs `831`)* | **`0.997475`** | `8,501.6 MiB` (`701.2M`) |
+| **`FLUX.2 9B` `W4A8`** (`txt=128`) | `585.68` | **`564.87 ms`** | **`-20.8 ms`** | **`1.47×` faster** | **`0.989157`** | **`6,629.6 MiB`** (`701.2M` = **6.47 GiB!**) |
+| `FLUX.2 9B` `W4A8` (`FDIT_LOW_VRAM=1`) | — | `801.51 ms` | **`-96.0 MiB` VRAM** | — | `0.989269` | **`6,533.6 MiB`** (`605.2M` = **6.38 GiB!**) |
+
+### 11.3 Step-Progressive `Sol-Attn` Schedule (`+7.95 dB` PSNR / `+0.1606` SSIM!!)
+Forcing **Step `0` (`t = 1.0`, pure noise) dense** preserves global layout before enabling sparse pooled block-skip on Steps `1..3` (standalone `libferrite_dit.so`, `FLUX.3 1024²`, 4 steps; wired into `comfy_node/nodes.py` as `progressive_sol_hq` & `progressive_sol_ramp`!):
+
+| Schedule (`[step0, step1, step2, step3]`) | 4-Step Total `ms` | `lat_cos` vs Dense | **PSNR (`dB`)** | **SSIM** | `img_cos` |
+|---|---:|---:|---:|---:|---:|
+| `ALL_DENSE` `[D, D, D, D]` | `1,461.3 ms` | `1.00000` | `∞` | `1.0000` | `1.00000` |
+| `ALL_SOL_0.00` `[S0, S0, S0, S0]` *(static)* | `1,304.8 ms` | `0.88770` | `24.25 dB` | `0.8011` | — |
+| `ALL_SOL_-0.50` `[S-0.5 × 4]` *(static)* | `1,358.4 ms` | `0.97294` | `30.00 dB` | `0.9319` | — |
+| **`PROG_RAMP` `[D, S-0.5, S0.0, S+0.5]`** | **`1,337.4 ms`** | **`0.98741`** | **`32.20 dB (+7.95 dB!)`** | **`0.9617 (+0.1606!)`** | **`0.99958`** |
+| **`PROG_D1_S0.00` `[D, S0, S0, S0]`** | `1,383.9 ms` | **`0.98606`** | **`32.18 dB (+7.93 dB!)`** | **`0.9564 (+0.1553!)`** | **`0.99960`** |
+| **`PROG_D2_S0.00` `[D, D, S0, S0]`** | `1,355.2 ms` | **`0.98961`** | **`33.44 dB`** | **`0.9664`** | **`0.99968`** |
+| **`PROG_D1_S-0.50` `[D, S-0.5, S-0.5, S-0.5]`** | `1,407.2 ms` | **`0.99012`** | **`34.15 dB`** | **`0.9697`** | **`0.99972`** |
+
+### 11.4 Native `sm_120` `NVFP4 (W4A4)` & `SVDQuant` R&D (`CUDA 13.2` `E2M1 + UE4M3 g16`)
+- **`FLUX.3` `single_blocks.10` real weights + `8×` outlier activations (`M=4176`, ×33 blocks):**
+  - `BF16`: `675.7 ms` | `fdit_i8`: `211.5 ms` (`cos=0.99995`) | `ck_cutlass_i8`: `182.8 ms`
+  - **`NVFP4` raw (`ck.scaled_mm_nvfp4` / `cuBLASLt VEC16_UE4M3`):** **`105.2 ms` raw MM (`302–347 TOPS`, `2.01×` < `fdit_i8`, `1.74×` < CUTLASS `INT8`, `6.42×` < `BF16`!)** · `121.7 ms` E2E · **`cos = 0.99114–0.99125`**.
+  - **Negative findings (honest!):** `convrot_w4a4_linear` (`INT4 g64`) = **`258.9 ms` (SLOWER than `INT8`!)** & lower `cos = 0.9864–0.9882`. Rotating `NVFP4` with `FWHT-256` **hurt** both quality & speed (`g16` `UE4M3` scales already isolate per-channel outliers natively — `FWHT-256` smears 1 outlier across `16` micro-blocks!).
+- **`FLUX.3 1024²` REAL 4-step E2E `NVFP4` & weight-only `SVDQuant` sweep** (`/home/kari/.cache/ferrite-dit/previews/flux3_1024_nvfp4_*.png`):
+
+| Config | Python `ms/st` | Peak `alloc` | `lat_cos` vs `INT8` | PSNR (`dB`) | SSIM | `img_cos` |
+|---|---:|---:|---:|---:|---:|---:|
+| `INT8 REF` | `314.0 ms` | `6,017.3 MiB` | `1.00000` | `∞` | `1.0000` | `1.00000` |
+| `NVFP4_all172_raw` (`172 FP4 / 0 I8`) | **`283.4 ms`** | **`3,920.5 MiB`** | `0.85630` | `22.55` | `0.7743` | `0.99614` |
+| **`NVFP4_140_raw` (`160 FP4 / 12 I8`)** | **`286.4 ms`** | **`4,079.3 MiB`** | **`0.86650`** *(> `W4A8` `0.8615`!)* | `22.81` | `0.7897` | `0.99628` |
+| **`NVFP4_96_mid_raw` (`96 FP4 / 76 I8`)** | **`290.9 ms`** | `4,915.7 MiB` | **`0.89529`** *(matches `W6A8` `0.8957`!)* | **`24.01`** | **`0.8110`** | **`0.99720`** |
+| `NVFP4_140_rot` (`FWHT-256`, rejected) | `405.0 ms` | `4,079.3 MiB` | `0.86549` | `22.65` | `0.7778` | — |
+| `NVFP4_140_svd32` *(weight-only rSVD, unfused)* | `386.6 ms` | `4,427.4 MiB` | `0.87064` | `23.28` *(`+0.47 dB`)* | `0.7731` | `0.99666` |
+| `NVFP4_140_svd64` *(weight-only rSVD, unfused)* | `386.1 ms` | `4,598.1 MiB` | `0.86239` | `22.77` | `0.7742` | — |
+
+  *(Insight: weight-only rSVD adds only `+0.47 dB` because dynamic activation `E2M1` quantization dominates — Phase F `NVFP4` needs SmoothQuant activation migration + fused epilogue via CUDA 13.2 `cuBLASLt` `CUDA_R_4F_E2M1 = 33` + `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 = 1`.)*
+- **`FLUX.2 Klein 9B` (`H=4096, M=4224`, all `80` image GEMMs = `8×4 double + 24×2 single`, `8×` outlier activations):**
+  - `BF16`: `1,178.6 ms` | **`fdit_int8_gemm_bf16`: `363.3 ms` (`3.24×` < BF16)** | **`NVFP4` raw MM: `216.5 ms` (`300–341 TOPS` on `K=4096/12288`, `200 TOPS` on `sgl_lin2 K=16384`; `1.68×` < `fdit_i8`, `5.44×` < `BF16`!)** · E2E w/ `quantize_nvfp4`: **`242.0 ms`** (`-121.3 ms/st` savings, `cos = 0.99119`).
+
+### 11.5 `4096×4096` (`16.78 MP`!! `256×256` latent, `N = 65,616`) Zero-Swap Ceiling
+- **Stage-2 Standalone C++ `FLUX.3` DiT (`sol tau=0.00, keep_boundary=1`):**
+  - **`W4A8`:** load `2,750.6 ms` | `step0 18,022.78 ms` | **`steady 17,922.04 ms/st`** (`scratch=6,303.2 MiB`) | **`VRAM = 9,715.6 MiB` (`9.49 GiB` — fits `RTX 3060 12GB`!!)**
+  - **`W6A8`:** load `3,599.8 ms` | **`step0 18,021.87 ms`** | **`VRAM = 10,835.6 MiB` (`10.58 GiB` — fits `RTX 3060 12GB`!!)**
+- **Stage-3 `Hann Tiled BF16 VAE` Decode (`5×5 = 25` tiles, `tile=64, overlap=12`, FP32 global GroupNorm sync):**
+  - **`vae_decode_s = 9.217 s`** (`vae_wall_s = 9.902 s` incl. `0.685 s` load) | **`peak_alloc = 778.4 MiB`** (`peak_reserved = 1,086.0 MiB` = **`1.06 GiB` for `16.78 MP`!!**) | `0` swap, `0` OOM, `0` seams!
+
+### 11.6 Comprehensive Edge-Case, Fuzz & `50×` Zero-Leak Stress Suite (`tests/stress_test_ferrite_dit.py`)
+Executed live on `RTX 5060 Ti 16GB` (`36.13 s` total, **`100% PASS`**, post-exit GPU **`2 / 16,311 MiB`**; note `compute-sanitizer` is not installed in the host CUDA toolkit):
+- **`test_safetensors_fuzz`:** **`17/17` malformed/truncated/overflow/NaN-header `.safetensors` inputs cleanly rejected** (`0` crash, `0` leak).
+- **`test_cabi_guards_and_fp8_nan`:** **PASS** — `fdit_adaln_bf16` alias & bad `eps` (`0, -1e-6, ±inf, nan`), `fdit_sage_attn_qkv_bf16` dense `need-1` & sol `need-1` (`N=512`), `nan/inf tau`, misalignment, `fdit_concat_swiglu_convrot_quant_i8_bf16` alias & mod-256, `fdit_unpack_w{4,6}a8_to_i8` AND `fdit_w{4,6}a8_gemm_bf16` null/align/dim + **FP8 E4M3 `0x7F/0xFF` NaN scales → exact `0` output**.
+- **`test_aspect_ratios_txt_lens_and_bad_args`:** **PASS** — `8` non-square/ultrawide/odd aspects + `6` `txt_len`s (`1..1024`) + `7` bad-arg guards.
+- **`test_determinism_multistream_and_hotswap`:** **PASS** — `BF16-FA2` **`max_diff = 0.0e+00` (bit-exact!)**; `Sage INT8` **`cos = 0.998636`**; `3×` `cudaStreamNonBlocking` multi-stream + **`5×` `FLUX.3 <-> FLUX.2` hot-swap** (`post-snaps = [(0, 0, 231.56 MiB)] × 5`, `0.00 MiB` drift!).
+- **`test_50x_consecutive_zero_leak`:** **PASS** — **`50×` consecutive steps** (`4.93 s`, steady `3,697.6 MiB`, **`0.00 MiB` drift**) + **`10×` full create/destroy** (**`231.6 MiB` exact, `0 B` PyTorch leak**).
+- **`test_fwht256`:** **PASS** — `0.000e+00, max_qdiff=0, cos=1.000000000`, `399.3 / 395.1 / 408.1 GB/s`.
+- See also Phase E R&D blueprint: [BEYOND_ROOFLINE_RD_2026-12-06.md](BEYOND_ROOFLINE_RD_2026-12-06.md) (remaining Phase F candidates: native C++ `sm_120a` `NVFP4` `cuBLASLt` / SmoothQuant+Nunchaku rank-32 epilogue, `SpargeAttn` `k_sim` self-similarity guard, `SpeCa` block-0 TaylorSeer for `>= 8` steps).

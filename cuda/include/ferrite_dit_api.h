@@ -164,6 +164,17 @@ FDIT_API cudaError_t fdit_unpack_w6a8_to_i8(
     const void* qdata, const void* s_rel_fp8,
     int8_t* out_i8, int32_t N, int32_t K, cudaStream_t stream);
 
+/* Fused in-register W4A8 / W6A8 dequant + IMMA INT8 GEMM (zero d_w_unpack global buffer!). */
+FDIT_API cudaError_t fdit_w4a8_gemm_bf16(
+    const int8_t* q_x, const void* q_w4, const void* s_rel_fp8, const float* codebook_f32,
+    const float* scale_x, const float* scale_w, const void* residual_bf16, void* out_bf16,
+    int32_t M, int32_t N, int32_t K, cudaStream_t stream);
+
+FDIT_API cudaError_t fdit_w6a8_gemm_bf16(
+    const int8_t* q_x, const void* q_w6, const void* s_rel_fp8,
+    const float* scale_x, const float* scale_w, const void* residual_bf16, void* out_bf16,
+    int32_t M, int32_t N, int32_t K, cudaStream_t stream);
+
 /* Gated residual add: x[0..rows, c] += out[0..rows, c] * gate[c] (in-place on span pointers). */
 FDIT_API cudaError_t fdit_gated_residual_add_bf16(
     void* x_bf16,

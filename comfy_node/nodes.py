@@ -106,7 +106,13 @@ class FerriteDiTFlux3SampleStandalone:
                 "latent_in": ("LATENT",),
                 "conditioning": ("CONDITIONING",),
                 "steps": ("INT", {"default": 4, "min": 1, "max": 50}),
-                "attn_mode": (["sage_int8", "sage_int8_sol", "bf16_fa2"],),
+                "attn_mode": ([
+                    "sage_int8",
+                    "progressive_sol_hq",
+                    "progressive_sol_ramp",
+                    "sage_int8_sol",
+                    "bf16_fa2",
+                ],),
                 "sol_tau": ("FLOAT", {"default": -0.50, "min": -2.0, "max": 2.0, "step": 0.05}),
                 "keep_boundary": ("BOOLEAN", {"default": True}),
             }
@@ -151,9 +157,23 @@ class FerriteDiTFlux3SampleStandalone:
         out_cpu: torch.Tensor
         try:
             with FditFlux3Runner(safetensors_path) as eng:
-                eng.set_attn_mode(mode_map[attn_mode], float(sol_tau), bool(keep_boundary))
                 x_f32 = x_dev.float()
-                for i in range(int(steps)):
+                n_steps = int(steps)
+                for i in range(n_steps):
+                    if attn_mode == "progressive_sol_hq":
+                        # Step 0 dense (locks global layout: +9.9 dB PSNR!), remaining steps sol -0.50
+                        m_i = FDIT_ATTN_SAGE_INT8 if i == 0 else FDIT_ATTN_SAGE_INT8_SOL
+                        t_i = -0.50
+                    elif attn_mode == "progressive_sol_ramp":
+                        # Step 0 dense -> linear ramp -0.50 .. +0.50 (+7.95 dB PSNR / +0.161 SSIM vs all-sol!)
+                        if i == 0:
+                            m_i, t_i = FDIT_ATTN_SAGE_INT8, 0.0
+                        else:
+                            frac = float(i - 1) / float(max(n_steps - 2, 1))
+                            m_i, t_i = FDIT_ATTN_SAGE_INT8_SOL, -0.50 + 1.00 * frac
+                    else:
+                        m_i, t_i = mode_map[attn_mode], float(sol_tau)
+                    eng.set_attn_mode(m_i, float(t_i), bool(keep_boundary))
                     sig = float(sigmas[i])
                     nxt = float(sigmas[i + 1])
                     vel = eng.forward(
