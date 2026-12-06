@@ -234,9 +234,11 @@ static __device__ __forceinline__ void store_epilogue_smem_u4(
     }
 }
 
-/* Fallback 4-byte epilogue when out/residual is only 4-byte aligned (not 16-byte aligned). */
+/* Fallback 4-byte epilogue when out/residual is only 4-byte aligned (not 16-byte aligned).
+ * SMEM-staged uint32 sweep reusing dead s_a/s_b (0 extra SMEM) -> zero register spill. */
 template <bool kHasResidual>
 static __device__ __forceinline__ void store_epilogue_u32(
+    uint32_t* s_epi_u32, /* [128][64] uint32_t = 32,768 B */
     const int32_t acc[2][8][4],
     const float* __restrict__ scale_x,
     const float* __restrict__ scale_w,
@@ -244,40 +246,57 @@ static __device__ __forceinline__ void store_epilogue_u32(
     __nv_bfloat16* out,
     int32_t m_base, int32_t n_base,
     int32_t M, int32_t N,
-    int wm, int wn, int g, int t2)
+    int tid, int wm, int wn, int g, int t2)
 {
-    const int64_t N64 = static_cast<int64_t>(N);
+    __syncthreads(); /* Ensure all warps finished reading s_a / s_b before aliasing s_epi! */
+
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
-        int32_t r0 = m_base + wm * 32 + mi * 16 + g;
-        int32_t r1 = r0 + 8;
-        bool v0 = (r0 < M);
-        bool v1 = (r1 < M);
-        float sx0 = v0 ? scale_x[r0] : 0.0f;
-        float sx1 = v1 ? scale_x[r1] : 0.0f;
-        int64_t off0_base = static_cast<int64_t>(r0) * N64 + n_base + wn * 64 + t2;
-        int64_t off1_base = static_cast<int64_t>(r1) * N64 + n_base + wn * 64 + t2;
+        int lr0 = wm * 32 + mi * 16 + g;
+        int lr1 = lr0 + 8;
+        int32_t gr0 = m_base + lr0;
+        int32_t gr1 = m_base + lr1;
+        float sx0 = (gr0 < M) ? scale_x[gr0] : 0.0f;
+        float sx1 = (gr1 < M) ? scale_x[gr1] : 0.0f;
+        const int b0 = lr0 * 64, x0 = (lr0 & 7); /* precomputed row base + swizzle key */
+        const int b1 = lr1 * 64, x1 = (lr1 & 7);
+
         #pragma unroll
         for (int ni = 0; ni < 8; ++ni) {
-            float2 sw2 = *reinterpret_cast<const float2*>(scale_w + n_base + wn * 64 + ni * 8 + t2);
-            if (v0) {
-                __nv_bfloat162 oh = __floats2bfloat162_rn(
-                    static_cast<float>(acc[mi][ni][0]) * (sx0 * sw2.x),
-                    static_cast<float>(acc[mi][ni][1]) * (sx0 * sw2.y));
-                uint32_t u; memcpy(&u, &oh, 4);
-                int64_t o0 = off0_base + ni * 8;
-                if constexpr (kHasResidual) u = add_bf16x2_u32(u, *reinterpret_cast<const uint32_t*>(residual + o0));
-                *reinterpret_cast<uint32_t*>(out + o0) = u;
-            }
-            if (v1) {
-                __nv_bfloat162 oh = __floats2bfloat162_rn(
-                    static_cast<float>(acc[mi][ni][2]) * (sx1 * sw2.x),
-                    static_cast<float>(acc[mi][ni][3]) * (sx1 * sw2.y));
-                uint32_t u; memcpy(&u, &oh, 4);
-                int64_t o1 = off1_base + ni * 8;
-                if constexpr (kHasResidual) u = add_bf16x2_u32(u, *reinterpret_cast<const uint32_t*>(residual + o1));
-                *reinterpret_cast<uint32_t*>(out + o1) = u;
-            }
+            int lc = wn * 64 + ni * 8 + t2; /* even, 0..126 */
+            float2 sw2 = *reinterpret_cast<const float2*>(scale_w + n_base + lc);
+            __nv_bfloat162 h0 = __floats2bfloat162_rn(
+                static_cast<float>(acc[mi][ni][0]) * (sx0 * sw2.x),
+                static_cast<float>(acc[mi][ni][1]) * (sx0 * sw2.y));
+            __nv_bfloat162 h1 = __floats2bfloat162_rn(
+                static_cast<float>(acc[mi][ni][2]) * (sx1 * sw2.x),
+                static_cast<float>(acc[mi][ni][3]) * (sx1 * sw2.y));
+            uint32_t u0, u1;
+            memcpy(&u0, &h0, 4); memcpy(&u1, &h1, 4);
+            /* XOR-swizzle on 16-B chunk avoids bank conflicts on both STS.32 and LDS.32! */
+            int c16 = lc >> 3; /* 0..15 */
+            int sub = (lc >> 1) & 3;
+            s_epi_u32[b0 + ((c16 ^ x0) << 2) + sub] = u0;
+            s_epi_u32[b1 + ((c16 ^ x1) << 2) + sub] = u1;
+        }
+    }
+    __syncthreads();
+
+    /* Coalesced 4-byte STG.E.32 sweep: 128*128 BF16 = 8192 uint32 = 32 uint32/thread! */
+    const uint32_t* s_u32 = s_epi_u32;
+    const int64_t N64 = static_cast<int64_t>(N);
+    #pragma unroll 4
+    for (int it = 0; it < 32; ++it) {
+        int idx = tid + it * 256; /* 0..8191 */
+        int lr  = idx >> 6;       /* 0..127 */
+        int c   = idx & 63;       /* 0..63 (x2 BF16) */
+        int32_t gr = m_base + lr;
+        int c16 = c >> 2, sub = c & 3;
+        uint32_t v = s_u32[lr * 64 + ((c16 ^ (lr & 7)) << 2) + sub];
+        int64_t goff = static_cast<int64_t>(gr) * N64 + n_base + (c << 1);
+        if (gr < M) {
+            if constexpr (kHasResidual) v = add_bf16x2_u32(v, *reinterpret_cast<const uint32_t*>(residual + goff));
+            *reinterpret_cast<uint32_t*>(out + goff) = v;
         }
     }
 }
@@ -378,8 +397,8 @@ int8_gemm_bf16_fused_kernel(
         store_epilogue_smem_u4<kHasResidual>(smem.epi, acc, scale_x, scale_w, residual, out,
                                              m_base, n_base, M, N, tid, wm, wn, g, t2);
     } else {
-        store_epilogue_u32<kHasResidual>(acc, scale_x, scale_w, residual, out,
-                                         m_base, n_base, M, N, wm, wn, g, t2);
+        store_epilogue_u32<kHasResidual>(smem.epi, acc, scale_x, scale_w, residual, out,
+                                         m_base, n_base, M, N, tid, wm, wn, g, t2);
     }
 }
 
