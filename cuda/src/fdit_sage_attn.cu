@@ -16,6 +16,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+#include <cstdlib>
 
 /* K-16a: internal C++ helpers shared with fdit_flux3_engine.cpp via namespace fdit_detail.
  * Hidden visibility keeps them out of the FDIT_API export table (exactly 50 fdit_* exports). */
@@ -454,6 +455,186 @@ __global__ void qknorm_rope_4d_qkv_sage_stats_kernel(
     }
 }
 
+static __host__ __device__ __forceinline__ size_t align256(size_t x) { return (x + 255u) & ~size_t(255u); }
+
+/* ---- K-21c-3: fused QKNorm+RoPE+stats WITH in-place INT8 Q pre-quantization. ZERO SMEM, 64 thr/blk.
+ * Keeps the EXACT same t0..t1 chunk split as qknorm_rope_4d_qkv_sage_stats_kernel so partial_k_mean
+ * and partial_v_max are 0-ULP bit-exact for ALL N. Quantizes post-RoPE BF16 Q to INT8 in-place
+ * (first 128 B of each token-head's 256 B Q slot). Zero-atomic left/right q_summary slots handle
+ * Q-tile boundary splits cleanly (since t1-t0 >= 128 whenever n_chunks > 1, at most 2 chunks touch
+ * any 128-token Q-tile). ---- */
+__global__ void __launch_bounds__(64, 14)
+qknorm_rope_4d_qkv_sage_stats_q_kernel(
+    __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ txt_q_scale, const __nv_bfloat16* __restrict__ txt_k_scale,
+    const __nv_bfloat16* __restrict__ img_q_scale, const __nv_bfloat16* __restrict__ img_k_scale,
+    const float* __restrict__ pos4,
+    float* __restrict__ partial_k_mean, uint32_t* __restrict__ partial_v_max,
+    uint8_t* __restrict__ q_meta, int32_t write_qsum,
+    int32_t n_txt, int32_t N, int32_t num_heads, float eps, float inv_N, int32_t n_chunks,
+    SageRopeOmegaLut lut)
+{
+    int32_t head = blockIdx.y;
+    int32_t w = threadIdx.x >> 5;
+    int32_t lane = threadIdx.x & 31;
+    int32_t chunk = blockIdx.x * 2 + w;
+    if (chunk >= n_chunks) return;
+
+    int32_t t_per = (N + n_chunks - 1) / n_chunks;
+    int32_t t0_ch = chunk * t_per;
+    int32_t t1_ch = t0_ch + t_per;
+    if (t1_ch > N) t1_ch = N;
+    if (t0_ch >= t1_ch) {
+        *reinterpret_cast<float4*>(partial_k_mean + (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4)
+            = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (lane == 0) partial_v_max[static_cast<int64_t>(chunk) * num_heads + head] = 0u;
+        return;
+    }
+    int32_t n_qt = (N + kSG_Br - 1) / kSG_Br;
+    int32_t qt0 = t0_ch / kSG_Br;
+    int32_t qt1 = (t1_ch - 1) / kSG_Br + 1;
+
+    int32_t axis = lane >> 3;
+    int32_t pair0 = (lane & 7) * 2;
+    int32_t Hdim = num_heads * kSG_D;
+    int64_t stride = static_cast<int64_t>(3) * Hdim;
+    int32_t q_col = head * kSG_D + lane * 4;
+    int32_t N_pad = ((N + kSG_Bc - 1) / kSG_Bc) * kSG_Bc;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f, vm = 0.0f;
+    float qm0 = 0.0f, qm1 = 0.0f, qm2 = 0.0f, qm3 = 0.0f;
+
+    auto run_span = [&](int32_t ta, int32_t tb, uint2 sqraw, uint2 skraw) {
+        const float om0 = sage_rope_omega_at(lut, pair0);
+        const float om1 = sage_rope_omega_at(lut, pair0 + 1);
+        const float scale_log2 = 0.08838834764831844f * 1.4426950408889634f;
+        const int64_t h_base = static_cast<int64_t>(head) * N_pad;
+        for (int32_t t = ta; t < tb; ++t) {
+            __nv_bfloat16* row_q = qkv + static_cast<int64_t>(t) * stride + q_col;
+            uint2 qraw = *reinterpret_cast<const uint2*>(row_q);
+            uint2 kraw = *reinterpret_cast<const uint2*>(row_q + Hdim);
+            uint2 vraw = *reinterpret_cast<const uint2*>(row_q + Hdim * 2);
+            float p = pos4[static_cast<int64_t>(t) * 4 + axis];
+
+            float sn0, cs0, sn1, cs1;
+            __sincosf(p * om0, &sn0, &cs0);
+            __sincosf(p * om1, &sn1, &cs1);
+
+            /* Q: exact same arithmetic as qknorm_rope_4d_qkv_kernel. */
+            __nv_bfloat162 qh0, qh1, sq0, sq1;
+            memcpy(&qh0, &qraw.x, 4); memcpy(&qh1, &qraw.y, 4);
+            memcpy(&sq0, &sqraw.x, 4); memcpy(&sq1, &sqraw.y, 4);
+            float2 qx0 = __bfloat1622float2(qh0), qx1 = __bfloat1622float2(qh1);
+            float2 qfs0 = __bfloat1622float2(sq0), qfs1 = __bfloat1622float2(sq1);
+            float ss_q = qx0.x * qx0.x + qx0.y * qx0.y + qx1.x * qx1.x + qx1.y * qx1.y;
+            float inv_q = rsqrtf(warp_sum_f(ss_q) * (1.0f / 128.0f) + eps);
+            float qv0 = qx0.x * inv_q * qfs0.x;
+            float qv1 = qx0.y * inv_q * qfs0.y;
+            float qv2 = qx1.x * inv_q * qfs1.x;
+            float qv3 = qx1.y * inv_q * qfs1.y;
+            float qr0 = qv0 * cs0 - qv1 * sn0;
+            float qr1 = qv0 * sn0 + qv1 * cs0;
+            float qr2 = qv2 * cs1 - qv3 * sn1;
+            float qr3 = qv2 * sn1 + qv3 * cs1;
+            __nv_bfloat162 qo0 = __floats2bfloat162_rn(qr0, qr1);
+            __nv_bfloat162 qo1 = __floats2bfloat162_rn(qr2, qr3);
+            /* In-place INT8 Q pre-quantization (0-ULP identical to re-reading post-RoPE BF16 Q). */
+            float2 qf0 = __bfloat1622float2(qo0), qf1 = __bfloat1622float2(qo1);
+            float amax = warp_max_f(fmaxf(fmaxf(fabsf(qf0.x), fabsf(qf0.y)), fmaxf(fabsf(qf1.x), fabsf(qf1.y))));
+            float sc = fmaxf(amax * (1.0f / 127.0f), 1e-30f);
+            float inv_sc = 1.0f / sc;
+            if (lane == 0) reinterpret_cast<float*>(q_meta)[h_base + t] = sc * scale_log2;
+            uint32_t pq =
+                static_cast<uint32_t>(static_cast<uint8_t>(q_i8(qf0.x, inv_sc))) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q_i8(qf0.y, inv_sc))) << 8) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q_i8(qf1.x, inv_sc))) << 16) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(q_i8(qf1.y, inv_sc))) << 24);
+            int8_t* q_i8_row = reinterpret_cast<int8_t*>(row_q - lane * 4);
+            __syncwarp();
+            *reinterpret_cast<uint32_t*>(q_i8_row + lane * 4) = pq;
+            if (write_qsum) { qm0 += qf0.x; qm1 += qf0.y; qm2 += qf1.x; qm3 += qf1.y; }
+
+            /* K: exact same arithmetic; accumulate the ROUNDED BF16 back to float. */
+            __nv_bfloat162 kh0, kh1, sk0, sk1;
+            memcpy(&kh0, &kraw.x, 4); memcpy(&kh1, &kraw.y, 4);
+            memcpy(&sk0, &skraw.x, 4); memcpy(&sk1, &skraw.y, 4);
+            float2 kx0 = __bfloat1622float2(kh0), kx1 = __bfloat1622float2(kh1);
+            float2 kfs0 = __bfloat1622float2(sk0), kfs1 = __bfloat1622float2(sk1);
+            float ss_k = kx0.x * kx0.x + kx0.y * kx0.y + kx1.x * kx1.x + kx1.y * kx1.y;
+            float inv_k = rsqrtf(warp_sum_f(ss_k) * (1.0f / 128.0f) + eps);
+            float kv0 = kx0.x * inv_k * kfs0.x;
+            float kv1 = kx0.y * inv_k * kfs0.y;
+            float kv2 = kx1.x * inv_k * kfs1.x;
+            float kv3 = kx1.y * inv_k * kfs1.y;
+            float kr0 = kv0 * cs0 - kv1 * sn0;
+            float kr1 = kv0 * sn0 + kv1 * cs0;
+            float kr2 = kv2 * cs1 - kv3 * sn1;
+            float kr3 = kv2 * sn1 + kv3 * cs1;
+            __nv_bfloat162 ko0 = __floats2bfloat162_rn(kr0, kr1);
+            __nv_bfloat162 ko1 = __floats2bfloat162_rn(kr2, kr3);
+            uint2 kout;
+            memcpy(&kout.x, &ko0, 4); memcpy(&kout.y, &ko1, 4);
+            *reinterpret_cast<uint2*>(row_q + Hdim) = kout;
+            float2 kf0 = __bfloat1622float2(ko0), kf1 = __bfloat1622float2(ko1);
+            sum0 += kf0.x; sum1 += kf0.y; sum2 += kf1.x; sum3 += kf1.y;
+
+            /* V: per-element isfinite guard (issued in parallel with Q/K for DRAM MLP). */
+            __nv_bfloat162 vh0, vh1;
+            memcpy(&vh0, &vraw.x, 4); memcpy(&vh1, &vraw.y, 4);
+            float2 vf0 = __bfloat1622float2(vh0), vf1 = __bfloat1622float2(vh1);
+            float a0 = fabsf(vf0.x); if (isfinite(a0)) vm = fmaxf(vm, a0);
+            float a1 = fabsf(vf0.y); if (isfinite(a1)) vm = fmaxf(vm, a1);
+            float a2 = fabsf(vf1.x); if (isfinite(a2)) vm = fmaxf(vm, a2);
+            float a3 = fabsf(vf1.y); if (isfinite(a3)) vm = fmaxf(vm, a3);
+        }
+    };
+
+    for (int32_t qt = qt0; qt < qt1; ++qt) {
+        int32_t tile_lo = qt * kSG_Br;
+        int32_t tile_hi = (tile_lo + kSG_Br < N) ? (tile_lo + kSG_Br) : N;
+        int32_t t0 = (t0_ch > tile_lo) ? t0_ch : tile_lo;
+        int32_t t1 = (t1_ch < tile_hi) ? t1_ch : tile_hi;
+        qm0 = 0.0f; qm1 = 0.0f; qm2 = 0.0f; qm3 = 0.0f;
+        int32_t sp = (n_txt <= t0) ? t0 : ((n_txt < t1) ? n_txt : t1);
+        if (t0 < sp) {
+            run_span(t0, sp,
+                     *reinterpret_cast<const uint2*>(txt_q_scale + lane * 4),
+                     *reinterpret_cast<const uint2*>(txt_k_scale + lane * 4));
+        }
+        if (sp < t1) {
+            run_span(sp, t1,
+                     *reinterpret_cast<const uint2*>(img_q_scale + lane * 4),
+                     *reinterpret_cast<const uint2*>(img_k_scale + lane * 4));
+        }
+        if (write_qsum) {
+            size_t Hsz = static_cast<size_t>(num_heads);
+            size_t qsc_b = align256(Hsz * static_cast<size_t>(N_pad) * sizeof(float));
+            size_t qsm_b = align256(Hsz * static_cast<size_t>(n_qt) * kSG_D * sizeof(float));
+            float* qs_l = reinterpret_cast<float*>(q_meta + qsc_b);
+            float* qs_r = reinterpret_cast<float*>(q_meta + qsc_b + qsm_b);
+            int64_t qoff = (static_cast<int64_t>(head) * n_qt + qt) * kSG_D + lane * 4;
+            float4 qv = make_float4(qm0, qm1, qm2, qm3);
+            if (t0 == tile_lo) {
+                *reinterpret_cast<float4*>(qs_l + qoff) = qv;
+                if (t1 == tile_hi) {
+                    *reinterpret_cast<float4*>(qs_r + qoff) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+            } else {
+                *reinterpret_cast<float4*>(qs_r + qoff) = qv;
+            }
+        }
+    }
+
+    float4 outv = make_float4(sum0 * inv_N, sum1 * inv_N, sum2 * inv_N, sum3 * inv_N);
+    *reinterpret_cast<float4*>(partial_k_mean + (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4) = outv;
+
+    vm = warp_max_f(vm);
+    if (lane == 0) {
+        uint32_t bits;
+        memcpy(&bits, &vm, 4);
+        partial_v_max[static_cast<int64_t>(chunk) * num_heads + head] = bits;
+    }
+}
+
 /* ---- Pass 2: Pre-quantize K -> INT8 [H, N_pad, 128] (smoothed by -k_mean, per-token scale)
  *              + normalize & convert V -> FP16 [H, N_pad, 128] (|V_f16| <= 4.0) + optional Sol summaries. ---- */
 __global__ void sage_prep_kv_kernel(
@@ -763,7 +944,7 @@ static __device__ __forceinline__ void sage_compute_tile(
 }
 
 /* ---- Pass 3: Br=128, Bc=64, 8-warp (256-thr) Native INT8 SageAttention Kernel ---- */
-template <bool kUseSol>
+template <bool kUseSol, bool kPreQuantQ = false>
 __global__ void __launch_bounds__(256, 2)
 sage_attn_int8_kernel(
     const __nv_bfloat16* __restrict__ qkv,
@@ -779,7 +960,8 @@ sage_attn_int8_kernel(
     int32_t N_pad,
     int32_t num_heads,
     float sol_tau,
-    float k_sim_thr)
+    float k_sim_thr,
+    const uint8_t* __restrict__ q_meta = nullptr)
 {
     extern __shared__ uint8_t smem_raw[];
     constexpr int kBufs = 1; /* K-15a: both dense & SOL use 1-stage zero-SMEM staggered pipeline. */
@@ -805,49 +987,74 @@ sage_attn_int8_kernel(
     const int32_t n_kt = N_pad / kSG_Bc;
     const float scale_log2 = 0.08838834764831844f * 1.4426950408889634f;
 
-    /* 1. Prologue: Quantize Q[128, 128] -> first 16,384 B of smem_raw (unswizzled staging, then XOR-free ldmatrix!) */
-    int8_t* sq_bytes = reinterpret_cast<int8_t*>(smem_raw);
-    float qm_acc0 = 0.0f, qm_acc1 = 0.0f, qm_acc2 = 0.0f, qm_acc3 = 0.0f;
-    for (int r = warp; r < kSG_Br; r += 8) {
-        int32_t gr = q_row0 + r;
-        int c16 = lane >> 2; /* 0..7 */
-        int sub = lane & 3;  /* 0..3 (x4 bytes inside 16-B chunk) */
-        int swz_off = (r * 8 + swz8(r, c16)) * 16 + sub * 4;
-        if (gr < N) {
-            int64_t qoff = static_cast<int64_t>(gr) * stride_qkv + static_cast<int64_t>(head) * kSG_D + lane * 4;
-            uint2 qraw = *reinterpret_cast<const uint2*>(qkv + qoff);
-            __nv_bfloat162 h0, h1;
-            memcpy(&h0, &qraw.x, 4); memcpy(&h1, &qraw.y, 4);
-            float2 f0 = __bfloat1622float2(h0), f1 = __bfloat1622float2(h1);
-            float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
-            amax = warp_max_f(amax);
-            float sc = fmaxf(amax * (1.0f / 127.0f), 1e-30f);
-            float inv_sc = 1.0f / sc;
-            if (lane == 0) s_qsc[r] = sc * scale_log2;
-            uint32_t pq =
-                static_cast<uint32_t>(static_cast<uint8_t>(q_i8(f0.x, inv_sc))) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(q_i8(f0.y, inv_sc))) << 8) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(q_i8(f1.x, inv_sc))) << 16) |
-                (static_cast<uint32_t>(static_cast<uint8_t>(q_i8(f1.y, inv_sc))) << 24);
-            *reinterpret_cast<uint32_t*>(sq_bytes + swz_off) = pq;
-            if constexpr (kUseSol) {
-                qm_acc0 += f0.x; qm_acc1 += f0.y; qm_acc2 += f1.x; qm_acc3 += f1.y;
+    /* 1. Prologue: stage INT8 Q[128, 128] -> first 16,384 B of smem_raw (swizzled for XOR-free ldmatrix!) */
+    if constexpr (kPreQuantQ) {
+        /* K-21c-3: load pre-quantized INT8 Q (128 B/row via 4x LDG.E.128 per thread), q_scale, & q_summary. */
+        const uint8_t* qkv_b = reinterpret_cast<const uint8_t*>(qkv);
+        const int64_t row_bytes = stride_qkv * 2;
+        const int64_t head_bytes = static_cast<int64_t>(head) * (kSG_D * 2);
+        const int r_in_w = lane >> 3; /* 0..3 (4 rows per warp) */
+        const int c16    = lane & 7;  /* 0..7 (8 x 16B = 128B per row) */
+        uint4* sq_u4_w = reinterpret_cast<uint4*>(smem_raw);
+        #pragma unroll
+        for (int r0 = 0; r0 < kSG_Br; r0 += 32) {
+            int r = r0 + warp * 4 + r_in_w;
+            int32_t gr = q_row0 + r;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (gr < N) {
+                v = *reinterpret_cast<const uint4*>(
+                    qkv_b + static_cast<int64_t>(gr) * row_bytes + head_bytes + c16 * 16);
             }
-        } else {
-            if (lane == 0) s_qsc[r] = 0.0f;
-            *reinterpret_cast<uint32_t*>(sq_bytes + swz_off) = 0u;
+            sq_u4_w[r * 8 + swz8(r, c16)] = v;
         }
-    }
-    if constexpr (kUseSol) {
-        /* K-1: alias the dead SMEM gap [16384, 24576) for per-warp q-mean slots (8*128*4 = 4096 B). */
-        float* s_qm_w = reinterpret_cast<float*>(smem_raw + 16384u);
-        static_assert(8192u + 16384u >= 16384u + 8u * kSG_D * sizeof(float),
-                      "s_qm_w alias must fit inside the dead SMEM gap before s_ksc");
-        /* K-1: unconditional per-warp stores -> bit-exact q-mean (no atomicAdd race). */
-        s_qm_w[warp * kSG_D + lane * 4 + 0] = qm_acc0;
-        s_qm_w[warp * kSG_D + lane * 4 + 1] = qm_acc1;
-        s_qm_w[warp * kSG_D + lane * 4 + 2] = qm_acc2;
-        s_qm_w[warp * kSG_D + lane * 4 + 3] = qm_acc3;
+        if (tid < kSG_Br) {
+            int32_t gr = q_row0 + tid;
+            s_qsc[tid] = (gr < N) ? reinterpret_cast<const float*>(q_meta)[static_cast<int64_t>(head) * N_pad + gr] : 0.0f;
+        }
+    } else {
+        int8_t* sq_bytes = reinterpret_cast<int8_t*>(smem_raw);
+        float qm_acc0 = 0.0f, qm_acc1 = 0.0f, qm_acc2 = 0.0f, qm_acc3 = 0.0f;
+        for (int r = warp; r < kSG_Br; r += 8) {
+            int32_t gr = q_row0 + r;
+            int c16 = lane >> 2; /* 0..7 */
+            int sub = lane & 3;  /* 0..3 (x4 bytes inside 16-B chunk) */
+            int swz_off = (r * 8 + swz8(r, c16)) * 16 + sub * 4;
+            if (gr < N) {
+                int64_t qoff = static_cast<int64_t>(gr) * stride_qkv + static_cast<int64_t>(head) * kSG_D + lane * 4;
+                uint2 qraw = *reinterpret_cast<const uint2*>(qkv + qoff);
+                __nv_bfloat162 h0, h1;
+                memcpy(&h0, &qraw.x, 4); memcpy(&h1, &qraw.y, 4);
+                float2 f0 = __bfloat1622float2(h0), f1 = __bfloat1622float2(h1);
+                float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+                amax = warp_max_f(amax);
+                float sc = fmaxf(amax * (1.0f / 127.0f), 1e-30f);
+                float inv_sc = 1.0f / sc;
+                if (lane == 0) s_qsc[r] = sc * scale_log2;
+                uint32_t pq =
+                    static_cast<uint32_t>(static_cast<uint8_t>(q_i8(f0.x, inv_sc))) |
+                    (static_cast<uint32_t>(static_cast<uint8_t>(q_i8(f0.y, inv_sc))) << 8) |
+                    (static_cast<uint32_t>(static_cast<uint8_t>(q_i8(f1.x, inv_sc))) << 16) |
+                    (static_cast<uint32_t>(static_cast<uint8_t>(q_i8(f1.y, inv_sc))) << 24);
+                *reinterpret_cast<uint32_t*>(sq_bytes + swz_off) = pq;
+                if constexpr (kUseSol) {
+                    qm_acc0 += f0.x; qm_acc1 += f0.y; qm_acc2 += f1.x; qm_acc3 += f1.y;
+                }
+            } else {
+                if (lane == 0) s_qsc[r] = 0.0f;
+                *reinterpret_cast<uint32_t*>(sq_bytes + swz_off) = 0u;
+            }
+        }
+        if constexpr (kUseSol) {
+            /* K-1: alias the dead SMEM gap [16384, 24576) for per-warp q-mean slots (8*128*4 = 4096 B). */
+            float* s_qm_w = reinterpret_cast<float*>(smem_raw + 16384u);
+            static_assert(8192u + 16384u >= 16384u + 8u * kSG_D * sizeof(float),
+                          "s_qm_w alias must fit inside the dead SMEM gap before s_ksc");
+            /* K-1: unconditional per-warp stores -> bit-exact q-mean (no atomicAdd race). */
+            s_qm_w[warp * kSG_D + lane * 4 + 0] = qm_acc0;
+            s_qm_w[warp * kSG_D + lane * 4 + 1] = qm_acc1;
+            s_qm_w[warp * kSG_D + lane * 4 + 2] = qm_acc2;
+            s_qm_w[warp * kSG_D + lane * 4 + 3] = qm_acc3;
+        }
     }
     __syncthreads();
 
@@ -863,21 +1070,32 @@ sage_attn_int8_kernel(
     }
     const int wr0 = warp * 16 + g;
     const int wr1 = wr0 + 8;
-    const float qsc0 = s_qsc[wr0];
-    const float qsc1 = s_qsc[wr1];
 
     float sol_thr = -1e30f;
     if constexpr (kUseSol) {
         int32_t qlive = N - q_row0;
         if (qlive > kSG_Br) qlive = kSG_Br;
         float inv_ql = (qlive > 0) ? (1.0f / static_cast<float>(qlive)) : 0.0f;
-        /* K-1: strict ascending warp-order FP32 reduction of per-warp q-mean slots. */
-        float* s_qm_w = reinterpret_cast<float*>(smem_raw + 16384u);
-        if (tid < kSG_D) {
-            float qs = 0.0f;
-            #pragma unroll
-            for (int w = 0; w < 8; ++w) qs += s_qm_w[w * kSG_D + tid];
-            s_qmean[tid] = qs * inv_ql;
+        if constexpr (kPreQuantQ) {
+            if (tid < kSG_D) {
+                size_t Hsz = static_cast<size_t>(num_heads);
+                int32_t n_qt = (N + kSG_Br - 1) / kSG_Br;
+                size_t qsc_bytes = align256(Hsz * static_cast<size_t>(N_pad) * sizeof(float));
+                size_t qsm_bytes = align256(Hsz * static_cast<size_t>(n_qt) * kSG_D * sizeof(float));
+                const float* q_sum_l = reinterpret_cast<const float*>(q_meta + qsc_bytes);
+                const float* q_sum_r = reinterpret_cast<const float*>(q_meta + qsc_bytes + qsm_bytes);
+                int64_t qoff = (static_cast<int64_t>(head) * n_qt + q_blk) * kSG_D + tid;
+                s_qmean[tid] = (q_sum_l[qoff] + q_sum_r[qoff]) * inv_ql;
+            }
+        } else {
+            /* K-1: strict ascending warp-order FP32 reduction of per-warp q-mean slots. */
+            float* s_qm_w = reinterpret_cast<float*>(smem_raw + 16384u);
+            if (tid < kSG_D) {
+                float qs = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) qs += s_qm_w[w * kSG_D + tid];
+                s_qmean[tid] = qs * inv_ql;
+            }
         }
         __syncthreads();
 
@@ -927,6 +1145,9 @@ sage_attn_int8_kernel(
         sol_thr = mean_p + sol_tau * sqrtf(var_p);
     }
     __syncthreads(); /* All warps done reading Q from smem_raw before K/V cp.async overwrites it! */
+
+    const float qsc0 = s_qsc[wr0];
+    const float qsc1 = s_qsc[wr1];
 
     uint32_t o_reg[16][2];
     #pragma unroll
@@ -1266,7 +1487,13 @@ __global__ void unpack_w6a8_g16_kernel(
         make_uint4(dst_w[0], dst_w[1], dst_w[2], dst_w[3]);
 }
 
-static size_t align256(size_t x) { return (x + 255u) & ~size_t(255u); }
+/* align256 defined as __host__ __device__ above for single-pointer q_meta addressing. */
+
+/* K-21c-3: strict env toggle (NOT cached as static so in-process A/B works). Exact "1" only. */
+static inline bool sage_no_fuse_q() {
+    const char* v = std::getenv("FDIT_NO_FUSE_SAGE_Q");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
 
 /* K-16a: deterministic chunk count for the K-mean/v-max stats pass (shared by fused kernel,
  * parallel kernel and reduce kernel so all agree on n_chunks). */
@@ -1307,8 +1534,12 @@ FDIT_API size_t fdit_sage_attn_workspace_bytes(int32_t N, int32_t num_heads, int
     tot += align256(H * sizeof(float));                     /* v_head_scale */
     tot += align256(H * n_pad * kSG_D * sizeof(int8_t));    /* k_i8 */
     tot += align256(H * n_pad * sizeof(float));             /* k_scale */
-    tot += align256(H * n_pad * kSG_D * sizeof(__half));    /* v_f16 */
+    tot += align256(H * n_pad * kSG_D * sizeof(__half));   /* v_f16 */
+    size_t n_qt = (static_cast<size_t>(N) + kSG_Br - 1u) / kSG_Br;
+    tot += align256(H * n_pad * sizeof(float));            /* K-21c-3: q_scale (q_meta base) */
     if (enable_sol) {
+        tot += align256(H * n_qt * kSG_D * sizeof(float));  /* K-21c-3: q_summary (left partial) */
+        tot += align256(H * n_qt * kSG_D * sizeof(float));  /* K-21c-3: q_summary_r (right partial) */
         tot += align256(H * n_kt * kSG_D * sizeof(float));  /* k_summary */
         tot += align256(H * n_kt * kSG_D * sizeof(float));  /* v_summary */
         tot += align256(H * n_kt * sizeof(float));          /* k_sim (SpargeAttn self-similarity) */
@@ -1356,16 +1587,21 @@ static cudaError_t launch_sage_attn_impl(
     int8_t*   k_i8         = reinterpret_cast<int8_t*>(p);   p += align256(H * n_pad_sz * kSG_D * sizeof(int8_t));
     float*    k_scale      = reinterpret_cast<float*>(p);    p += align256(H * n_pad_sz * sizeof(float));
     __half*   v_f16        = reinterpret_cast<__half*>(p);   p += align256(H * n_pad_sz * kSG_D * sizeof(__half));
+    size_t n_qt_sz         = (static_cast<size_t>(N) + kSG_Br - 1u) / kSG_Br;
+    const uint8_t* q_meta  = p;                               p += align256(H * n_pad_sz * sizeof(float)); /* K-21c-3: q_scale */
     float*    k_summary    = nullptr;
     float*    v_summary    = nullptr;
     float*    k_sim        = nullptr;
     if (do_sol) {
+        p += align256(H * n_qt_sz * kSG_D * sizeof(float)); /* K-21c-3: q_summary (left) */
+        p += align256(H * n_qt_sz * kSG_D * sizeof(float)); /* K-21c-3: q_summary_r (right) */
         k_summary = reinterpret_cast<float*>(p); p += align256(H * static_cast<size_t>(n_kt) * kSG_D * sizeof(float));
         v_summary = reinterpret_cast<float*>(p); p += align256(H * static_cast<size_t>(n_kt) * kSG_D * sizeof(float));
         if (do_sparge) k_sim = reinterpret_cast<float*>(p);
     }
 
     const __nv_bfloat16* qkv = static_cast<const __nv_bfloat16*>(qkv_bf16);
+    const bool use_pq = skip_k_mean && !sage_no_fuse_q() && ((reinterpret_cast<uintptr_t>(qkv_bf16) & 15u) == 0u);
     int32_t km_chunks = sage_km_chunks(N);
     /* K-16a: no cudaMemsetAsync — partial_v_max/v_max_u32 are fully written by the kernels below. */
     if (!skip_k_mean) {
@@ -1388,13 +1624,27 @@ static cudaError_t launch_sage_attn_impl(
     dim3 g_attn(static_cast<uint32_t>((static_cast<size_t>(N) + kSG_Br - 1u) / kSG_Br),
                 static_cast<uint32_t>(num_heads));
     if (do_sol) {
-        sage_attn_int8_kernel<true><<<g_attn, 256, kSmemSolBytes, stream>>>(
-            qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
-            static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr);
+        if (use_pq) {
+            sage_attn_int8_kernel<true, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
+                qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
+                static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
+                q_meta);
+        } else {
+            sage_attn_int8_kernel<true, false><<<g_attn, 256, kSmemSolBytes, stream>>>(
+                qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
+                static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr);
+        }
     } else {
-        sage_attn_int8_kernel<false><<<g_attn, 256, kSmemDenseBytes, stream>>>(
-            qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
-            static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f);
+        if (use_pq) {
+            sage_attn_int8_kernel<false, true><<<g_attn, 256, kSmemDenseBytes, stream>>>(
+                qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
+                static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f,
+                q_meta);
+        } else {
+            sage_attn_int8_kernel<false, false><<<g_attn, 256, kSmemDenseBytes, stream>>>(
+                qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
+                static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f);
+        }
     }
     return cudaGetLastError();
 }
@@ -1504,6 +1754,14 @@ FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_sage_stats_bf16(
     uint8_t* p = static_cast<uint8_t*>(sage_ws);
     float* k_mean_unused; float* partial_k_mean; uint32_t* partial_v_max; uint32_t* v_max_unused;
     sage_ws_stats_ptrs(p, num_heads, k_mean_unused, partial_k_mean, partial_v_max, v_max_unused);
+    size_t H = static_cast<size_t>(num_heads);
+    size_t n_pad = ((static_cast<size_t>(N) + kSG_Bc - 1u) / kSG_Bc) * kSG_Bc;
+    p += align256(H * sizeof(float));                       /* v_head_scale */
+    p += align256(H * n_pad * kSG_D * sizeof(int8_t));      /* k_i8 */
+    p += align256(H * n_pad * sizeof(float));               /* k_scale */
+    p += align256(H * n_pad * kSG_D * sizeof(__half));      /* v_f16 */
+    uint8_t* q_meta = p;                                    /* K-21c-3: q_scale [+ q_summary + q_summary_r] */
+    int32_t write_qsum = (sage_ws_bytes >= fdit_sage_attn_workspace_bytes(N, num_heads, 1)) ? 1 : 0;
 
     SageRopeOmegaLut lut{};
     const double lt_d = log(static_cast<double>(theta));
@@ -1514,14 +1772,26 @@ FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_sage_stats_bf16(
     int32_t n_chunks = sage_km_chunks(N);
     float inv_N = 1.0f / static_cast<float>(N);
     dim3 grid(static_cast<uint32_t>((n_chunks + 1) / 2), static_cast<uint32_t>(num_heads));
-    qknorm_rope_4d_qkv_sage_stats_kernel<<<grid, 64, 0, stream>>>(
-        static_cast<__nv_bfloat16*>(qkv_bf16),
-        static_cast<const __nv_bfloat16*>(txt_q_scale),
-        static_cast<const __nv_bfloat16*>(txt_k_scale),
-        static_cast<const __nv_bfloat16*>(img_q_scale),
-        static_cast<const __nv_bfloat16*>(img_k_scale),
-        pos4_f32, partial_k_mean, partial_v_max,
-        n_txt, N, num_heads, eps, inv_N, n_chunks, lut);
+    if (!sage_no_fuse_q() && ((reinterpret_cast<uintptr_t>(qkv_bf16) & 15u) == 0u)) {
+        qknorm_rope_4d_qkv_sage_stats_q_kernel<<<grid, 64, 0, stream>>>(
+            static_cast<__nv_bfloat16*>(qkv_bf16),
+            static_cast<const __nv_bfloat16*>(txt_q_scale),
+            static_cast<const __nv_bfloat16*>(txt_k_scale),
+            static_cast<const __nv_bfloat16*>(img_q_scale),
+            static_cast<const __nv_bfloat16*>(img_k_scale),
+            pos4_f32, partial_k_mean, partial_v_max,
+            q_meta, write_qsum,
+            n_txt, N, num_heads, eps, inv_N, n_chunks, lut);
+    } else {
+        qknorm_rope_4d_qkv_sage_stats_kernel<<<grid, 64, 0, stream>>>(
+            static_cast<__nv_bfloat16*>(qkv_bf16),
+            static_cast<const __nv_bfloat16*>(txt_q_scale),
+            static_cast<const __nv_bfloat16*>(txt_k_scale),
+            static_cast<const __nv_bfloat16*>(img_q_scale),
+            static_cast<const __nv_bfloat16*>(img_k_scale),
+            pos4_f32, partial_k_mean, partial_v_max,
+            n_txt, N, num_heads, eps, inv_N, n_chunks, lut);
+    }
     return cudaGetLastError();
 }
 
