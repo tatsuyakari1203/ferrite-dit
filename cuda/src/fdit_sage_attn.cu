@@ -99,12 +99,13 @@ static __device__ __forceinline__ int8_t q_i8(float v, float inv_s) {
     return static_cast<int8_t>(static_cast<int>(x));
 }
 
-static __device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_src) {
+template <int kOff>
+static __device__ __forceinline__ void cp_async_cg_16_off(uint32_t smem_addr, const void* gmem_base) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
-    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(s_addr), "l"(gmem_src) : "memory");
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0 + %2], [%1 + %2], 16;\n"
+                 :: "r"(smem_addr), "l"(gmem_base), "n"(kOff) : "memory");
 #else
-    *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
+    (void)smem_addr; (void)gmem_base;
 #endif
 }
 
@@ -940,27 +941,23 @@ sage_attn_int8_kernel(
     /* K-15a: shared 1-stage staggered cp.async helpers (dense & SOL). */
     auto issue_k = [&](int32_t kt) {
         const int32_t k_row0 = kt * kSG_Bc;
-        #pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            int i = tid + it * 256;
-            int r = i >> 3;
-            int c16 = i & 7;
-            cp_async_cg_16(&s_k[r * 8 + swz8(r, c16)],
-                           k_i8 + (h_base + k_row0 + r) * kSG_D + (c16 << 4));
-        }
+        const int r0 = tid >> 3, c0 = tid & 7;
+        const uint32_t sk_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&s_k[r0 * 8 + swz8(r0, c0)]));
+        const int8_t* kp = k_i8 + (h_base + k_row0 + r0) * kSG_D + (c0 << 4);
+        cp_async_cg_16_off<0>(sk_addr, kp);
+        cp_async_cg_16_off<4096>(sk_addr, kp);
         cp_async_commit();
         if (tid < kSG_Bc) s_ksc[tid] = k_scale[h_base + k_row0 + tid];
     };
     auto issue_v = [&](int32_t kt) {
         const int32_t k_row0 = kt * kSG_Bc;
-        #pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            int i = tid + it * 256;
-            int r = i >> 4;
-            int c16 = i & 15;
-            cp_async_cg_16(&s_v[r * 16 + swz8(r, c16)],
-                           v_f16 + (h_base + k_row0 + r) * kSG_D + (c16 << 3));
-        }
+        const int r0 = tid >> 4, c0 = tid & 15;
+        const uint32_t sv_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&s_v[r0 * 16 + swz8(r0, c0)]));
+        const __half* vp = v_f16 + (h_base + k_row0 + r0) * kSG_D + (c0 << 3);
+        cp_async_cg_16_off<0>(sv_addr, vp);
+        cp_async_cg_16_off<4096>(sv_addr, vp);
+        cp_async_cg_16_off<8192>(sv_addr, vp);
+        cp_async_cg_16_off<12288>(sv_addr, vp);
         cp_async_commit();
     };
 
