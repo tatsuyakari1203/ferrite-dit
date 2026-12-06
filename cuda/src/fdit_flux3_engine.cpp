@@ -86,6 +86,10 @@ FDIT_DETAIL_HIDDEN cudaError_t concat_swiglu_nvfp4_quant_spec_bf16(
     const void* attn, const void* mlp_gu, const void* inv_s, void* q_out, void* bs_out,
     float* tscale_dev_f32, float* layer_ts_out, float ts0, int32_t M, int32_t H, int32_t mlp_h,
     cudaStream_t stream);
+/* K-22b2: 1-pass SwiGLU NVFP4 quant for [H..H+mlp_h) after fused sage_attn wrote [0..H). */
+FDIT_DETAIL_HIDDEN cudaError_t swiglu_nvfp4_quant_1pass_coloff_bf16(
+    const void* mlp_gu, const void* inv_s_full, const float* d_tscale,
+    void* q_out, void* bs_out, int32_t M, int32_t H, int32_t mlp_h, cudaStream_t stream);
 } /* namespace fdit_detail */
 
 namespace {
@@ -1207,44 +1211,81 @@ struct FditFlux3Engine {
             e = run_i8_linear(d_xq, d_xsc, blk.lin1_mlp, nullptr, d_mlp, n_tot, stream);
             if (e != cudaSuccess) return e;
         }
-        if (can_fuse_rope_kmean()) {
-            e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
-                d_qkv, nullptr, nullptr, blk.q_norm, blk.k_norm,
-                d_pos_joint, d_sage_ws, sage_ws_bytes, 0, n_tot, num_heads, kQkEps, kTheta, stream);
-            if (e != cudaSuccess) return e;
-            e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream, /*prestats=*/true);
-        } else {
-            e = fdit_qknorm_rope_4d_qkv_bf16(d_qkv, blk.q_norm, blk.k_norm, d_pos_joint, n_tot, num_heads, kQkEps, kTheta, stream);
-            if (e != cudaSuccess) return e;
-            e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream);
-        }
-        if (e != cudaSuccess) return e;
-        if (blk.lin2.kind == QuantKind::kNvfp4) {
-            const float* ts_p = d_nv_ts;
-            if (nv_1pass_active && d_nv_layer_ts && blk.lin2.nv_slot >= 0 && blk.lin2.nv_slot < nvfp4_count) {
-                ts_p = d_nv_layer_ts + blk.lin2.nv_slot;
-                e = fdit_concat_swiglu_nvfp4_quant_1pass_bf16(d_attn, d_mlp, blk.lin2.smooth_inv, d_xq, d_nv_bs, ts_p, n_tot, H, mlp_h, stream);
-            } else if (nv_1pass_record && !no_spec_swiglu()) {
-                /* K-22a: 1-pass speculative ts0 record for FLUX.2 Concat+SwiGLU (saves ~11.4 ms on S0). */
-                float* layer_ts_ptr = (d_nv_layer_ts && blk.lin2.nv_slot >= 0 && blk.lin2.nv_slot < nvfp4_count)
-                    ? (d_nv_layer_ts + blk.lin2.nv_slot) : nullptr;
-                e = fdit_detail::concat_swiglu_nvfp4_quant_spec_bf16(
-                    d_attn, d_mlp, blk.lin2.smooth_inv, d_xq, d_nv_bs, d_nv_ts, layer_ts_ptr,
-                    spec_swiglu_ts0(), n_tot, H, mlp_h, stream);
+        /* K-22b2: fuse [0..H) NVFP4 1-pass quant directly into sage_attn_int8_kernel for FLUX.2 single
+         * blocks, then quantize only [H..H+mlp_h) SwiGLU (skips 4.15 GB of d_attn BF16 write+read!). */
+        const bool fuse_f2_attn_fp4 =
+            !no_fuse_attn_nvfp4() && !attn_cb && attn_mode != FDIT_ATTN_BF16_FA2 &&
+            d_sage_ws != nullptr && nv_1pass_active && d_nv_layer_ts != nullptr &&
+            blk.lin2.kind == QuantKind::kNvfp4 &&
+            blk.lin2.nv_slot >= 0 && blk.lin2.nv_slot < nvfp4_count &&
+            (H & 63) == 0 && (mlp_h & 63) == 0 && ((H >> 4) == num_heads * 8);
+        if (fuse_f2_attn_fp4) {
+            const bool prestats = can_fuse_rope_kmean();
+            if (prestats) {
+                e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
+                    d_qkv, nullptr, nullptr, blk.q_norm, blk.k_norm,
+                    d_pos_joint, d_sage_ws, sage_ws_bytes, 0, n_tot, num_heads, kQkEps, kTheta, stream);
             } else {
-                e = fdit_concat_swiglu_nvfp4_quant_bf16(d_attn, d_mlp, blk.lin2.smooth_inv, d_xq, d_nv_bs, d_nv_ts, n_tot, H, mlp_h, stream);
-                if (e == cudaSuccess && nv_1pass_record && d_nv_layer_ts && blk.lin2.nv_slot >= 0 && blk.lin2.nv_slot < nvfp4_count) {
-                    e = fdit_nvfp4_scale_copy_dev(d_nv_ts, d_nv_layer_ts + blk.lin2.nv_slot, 1.25f, stream);
-                }
+                e = fdit_qknorm_rope_4d_qkv_bf16(d_qkv, blk.q_norm, blk.k_norm, d_pos_joint, n_tot, num_heads, kQkEps, kTheta, stream);
             }
+            if (e != cudaSuccess) return e;
+            int32_t use_sol = 0; float k_sim_thr = 0.0f;
+            if (attn_mode == FDIT_ATTN_SAGE_INT8_SPARGE && !(sol_keep_boundary && is_boundary_block)) {
+                use_sol = 1; k_sim_thr = sparge_k_sim;
+            } else {
+                use_sol = (attn_mode == FDIT_ATTN_SAGE_INT8_SOL && !(sol_keep_boundary && is_boundary_block)) ? 1 : 0;
+            }
+            const float* ts_p = d_nv_layer_ts + blk.lin2.nv_slot;
+            const int32_t out_ng = (H + mlp_h) >> 4;
+            e = fdit_detail::sage_attn_qkv_nvfp4_bf16(
+                d_qkv, d_xq, d_nv_bs, blk.lin2.smooth_inv, ts_p, out_ng,
+                d_sage_ws, sage_ws_bytes, n_tot, num_heads, use_sol, sol_tau, k_sim_thr, prestats, stream);
+            if (e != cudaSuccess) return e;
+            e = fdit_detail::swiglu_nvfp4_quant_1pass_coloff_bf16(
+                d_mlp, blk.lin2.smooth_inv, ts_p, d_xq, d_nv_bs, n_tot, H, mlp_h, stream);
             if (e != cudaSuccess) return e;
             e = run_nvfp4_gemm(blk.lin2, nullptr, d_out, n_tot, stream, ts_p);
             if (e != cudaSuccess) return e;
         } else {
-            e = fdit_concat_swiglu_convrot_quant_i8_bf16(d_attn, d_mlp, d_xq, d_xsc, n_tot, H, mlp_h, stream);
+            if (can_fuse_rope_kmean()) {
+                e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
+                    d_qkv, nullptr, nullptr, blk.q_norm, blk.k_norm,
+                    d_pos_joint, d_sage_ws, sage_ws_bytes, 0, n_tot, num_heads, kQkEps, kTheta, stream);
+                if (e != cudaSuccess) return e;
+                e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream, /*prestats=*/true);
+            } else {
+                e = fdit_qknorm_rope_4d_qkv_bf16(d_qkv, blk.q_norm, blk.k_norm, d_pos_joint, n_tot, num_heads, kQkEps, kTheta, stream);
+                if (e != cudaSuccess) return e;
+                e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream);
+            }
             if (e != cudaSuccess) return e;
-            e = run_i8_linear(d_xq, d_xsc, blk.lin2, nullptr, d_out, n_tot, stream);
-            if (e != cudaSuccess) return e;
+            if (blk.lin2.kind == QuantKind::kNvfp4) {
+                const float* ts_p = d_nv_ts;
+                if (nv_1pass_active && d_nv_layer_ts && blk.lin2.nv_slot >= 0 && blk.lin2.nv_slot < nvfp4_count) {
+                    ts_p = d_nv_layer_ts + blk.lin2.nv_slot;
+                    e = fdit_concat_swiglu_nvfp4_quant_1pass_bf16(d_attn, d_mlp, blk.lin2.smooth_inv, d_xq, d_nv_bs, ts_p, n_tot, H, mlp_h, stream);
+                } else if (nv_1pass_record && !no_spec_swiglu()) {
+                    /* K-22a: 1-pass speculative ts0 record for FLUX.2 Concat+SwiGLU (saves ~11.4 ms on S0). */
+                    float* layer_ts_ptr = (d_nv_layer_ts && blk.lin2.nv_slot >= 0 && blk.lin2.nv_slot < nvfp4_count)
+                        ? (d_nv_layer_ts + blk.lin2.nv_slot) : nullptr;
+                    e = fdit_detail::concat_swiglu_nvfp4_quant_spec_bf16(
+                        d_attn, d_mlp, blk.lin2.smooth_inv, d_xq, d_nv_bs, d_nv_ts, layer_ts_ptr,
+                        spec_swiglu_ts0(), n_tot, H, mlp_h, stream);
+                } else {
+                    e = fdit_concat_swiglu_nvfp4_quant_bf16(d_attn, d_mlp, blk.lin2.smooth_inv, d_xq, d_nv_bs, d_nv_ts, n_tot, H, mlp_h, stream);
+                    if (e == cudaSuccess && nv_1pass_record && d_nv_layer_ts && blk.lin2.nv_slot >= 0 && blk.lin2.nv_slot < nvfp4_count) {
+                        e = fdit_nvfp4_scale_copy_dev(d_nv_ts, d_nv_layer_ts + blk.lin2.nv_slot, 1.25f, stream);
+                    }
+                }
+                if (e != cudaSuccess) return e;
+                e = run_nvfp4_gemm(blk.lin2, nullptr, d_out, n_tot, stream, ts_p);
+                if (e != cudaSuccess) return e;
+            } else {
+                e = fdit_concat_swiglu_convrot_quant_i8_bf16(d_attn, d_mlp, d_xq, d_xsc, n_tot, H, mlp_h, stream);
+                if (e != cudaSuccess) return e;
+                e = run_i8_linear(d_xq, d_xsc, blk.lin2, nullptr, d_out, n_tot, stream);
+                if (e != cudaSuccess) return e;
+            }
         }
         if (defer_res) return cudaSuccess;
         return fdit_gated_residual_add_bf16(d_x_joint, d_out, sm + 2u * hb, n_tot, H, stream);

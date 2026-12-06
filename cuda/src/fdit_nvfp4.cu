@@ -683,6 +683,54 @@ __global__ void nvfp4_concat_swiglu_quant_spec_kernel(
     }
 }
 
+/* K-22b2: 1-pass SwiGLU NVFP4 quant writing columns [col_ng0 .. col_ng0 + mlp_h/16) into a wider
+ * [M_pad, out_ng] concat buffer whose [0 .. col_ng0) attn columns were already emitted in-kernel
+ * by sage_attn_qkv_nvfp4_bf16 (skips 4.15 GB of d_attn BF16 write+read on FLUX.2 Klein 9B!). */
+__global__ void nvfp4_swiglu_quant_coloff_kernel(
+    const __nv_bfloat16* __restrict__ mlp_gu,
+    const __nv_bfloat16* __restrict__ inv_s_mlp, /* nullable: points to inv_s + H */
+    const float* __restrict__ d_tscale,
+    uint8_t* __restrict__ q_out,
+    uint8_t* __restrict__ bs_out,
+    int32_t M, int32_t M_pad16, int32_t M_pad128,
+    int32_t mlp_h, int32_t col_ng0, int32_t out_ng)
+{
+    int32_t mlp_ng = mlp_h >> 4;
+    int32_t g_m = static_cast<int32_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+    int32_t r = static_cast<int32_t>(blockIdx.x);
+    if (g_m >= mlp_ng || r >= M_pad128) return;
+    int32_t g_out = col_ng0 + g_m;
+    int32_t n_col_blocks = (out_ng + 3) >> 2;
+    size_t bs_idx = swizzle_bscale_idx(r, g_out, n_col_blocks);
+    if (r >= M) {
+        bs_out[bs_idx] = 0u;
+        if (r < M_pad16)
+            *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * out_ng + g_out) * 8LL) = make_uint2(0u, 0u);
+        return;
+    }
+    float ts = *d_tscale;
+    if (!isfinite(ts) || !(ts > 0.0f)) ts = 1.0f;
+    int32_t m0 = g_m << 4;
+    const __nv_bfloat16* row = mlp_gu + static_cast<int64_t>(r) * (2LL * mlp_h);
+    float ga[16], up[16], v[16];
+    load_bf16x8(row + m0, ga);         load_bf16x8(row + m0 + 8, ga + 8);
+    load_bf16x8(row + mlp_h + m0, up); load_bf16x8(row + mlp_h + m0 + 8, up + 8);
+    if (inv_s_mlp) {
+        float s[16];
+        load_bf16x8(inv_s_mlp + m0, s); load_bf16x8(inv_s_mlp + m0 + 8, s + 8);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] = silu_f32(ga[i]) * up[i] * s[i];
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] = silu_f32(ga[i]) * up[i];
+    }
+    uint2 q_u2;
+    uint8_t bs_u8;
+    pack_16_to_nvfp4(v, ts, &q_u2, &bs_u8);
+    *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * out_ng + g_out) * 8LL) = q_u2;
+    bs_out[bs_idx] = bs_u8;
+}
+
 /* Concat+SwiGLU zero-host-sync overflow fallback re-quant. */
 __global__ void nvfp4_concat_swiglu_quant_if_overflow_kernel(
     const __nv_bfloat16* __restrict__ attn,
@@ -2062,6 +2110,39 @@ FDIT_DETAIL_HIDDEN cudaError_t concat_swiglu_nvfp4_quant_spec_bf16(
         static_cast<uint8_t*>(q_out),
         static_cast<uint8_t*>(bs_out),
         M, m_pad16, m_pad128, H, mlp_h, ts0);
+    return cudaGetLastError();
+}
+
+FDIT_DETAIL_HIDDEN cudaError_t swiglu_nvfp4_quant_1pass_coloff_bf16(
+    const void* mlp_gu, const void* inv_s_full, const float* d_tscale,
+    void* q_out, void* bs_out, int32_t M, int32_t H, int32_t mlp_h, cudaStream_t stream)
+{
+    if (!mlp_gu || !d_tscale || !q_out || !bs_out) return cudaErrorInvalidValue;
+    if (mlp_gu == q_out || mlp_gu == bs_out || q_out == bs_out ||
+        (inv_s_full != nullptr && (inv_s_full == q_out || inv_s_full == bs_out)))
+        return cudaErrorInvalidValue;
+    if (M <= 0 || H <= 0 || mlp_h <= 0 || (H & 63) != 0 || (mlp_h & 63) != 0 || M > kNvfp4MaxM)
+        return cudaErrorInvalidValue;
+    int64_t K64 = static_cast<int64_t>(H) + static_cast<int64_t>(mlp_h);
+    if (K64 > kNvfp4MaxK) return cudaErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(mlp_gu) & 15u) != 0u) ||
+        (inv_s_full != nullptr && (reinterpret_cast<uintptr_t>(inv_s_full) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(q_out) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(bs_out) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(d_tscale) & 3u) != 0u))
+        return cudaErrorMisalignedAddress;
+    const __nv_bfloat16* inv_mlp = inv_s_full
+        ? (static_cast<const __nv_bfloat16*>(inv_s_full) + H) : nullptr;
+    int32_t m_pad16  = round_up_i32(M, 16);
+    int32_t m_pad128 = round_up_i32(M, 128);
+    int32_t mlp_ng   = mlp_h >> 4;
+    int32_t col_ng0  = H >> 4;
+    int32_t out_ng   = static_cast<int32_t>(K64) >> 4;
+    dim3 grid(static_cast<uint32_t>(m_pad128), static_cast<uint32_t>((mlp_ng + 255) / 256));
+    nvfp4_swiglu_quant_coloff_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(mlp_gu), inv_mlp, d_tscale,
+        static_cast<uint8_t*>(q_out), static_cast<uint8_t*>(bs_out),
+        M, m_pad16, m_pad128, mlp_h, col_ng0, out_ng);
     return cudaGetLastError();
 }
 
