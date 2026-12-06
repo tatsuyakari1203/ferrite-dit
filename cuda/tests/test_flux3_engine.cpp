@@ -65,6 +65,73 @@ static void put_be32_u8(uint8_t* out, uint32_t v) {
     out[3] = static_cast<uint8_t>(v & 0xffu);
 }
 
+/* RFC-1950/2083 adler32_combine: merge two adler32 checksums separated by len2 bytes. */
+static uint32_t adler32_combine_u32(uint32_t adler1, uint32_t adler2, size_t len2) {
+    if (len2 == 0u) return adler1;
+    constexpr uint64_t BASE = 65521u;
+    uint64_t rem = len2 % BASE;
+    uint64_t sum1 = adler1 & 0xffffu;
+    uint64_t sum2 = (rem * sum1) % BASE;
+    sum1 += (adler2 & 0xffffu) + BASE - 1u;
+    sum2 += ((adler1 >> 16) & 0xffffu) + ((adler2 >> 16) & 0xffffu) + BASE - rem;
+    return static_cast<uint32_t>(((sum2 % BASE) << 16) | (sum1 % BASE));
+}
+/* zlib crc32_combine (GF(2) matrix square-and-multiply), poly 0xEDB88320. */
+static uint32_t gf2_matrix_times(const uint32_t* mat, uint32_t vec) {
+    uint32_t sum = 0u;
+    while (vec) {
+        if (vec & 1u) sum ^= *mat;
+        vec >>= 1;
+        ++mat;
+    }
+    return sum;
+}
+static void gf2_matrix_square(uint32_t* sq, const uint32_t* mat) {
+    for (int n = 0; n < 32; ++n) sq[n] = gf2_matrix_times(mat, mat[n]);
+}
+static uint32_t crc32_combine_u32(uint32_t crc1, uint32_t crc2, size_t len2) {
+    if (len2 == 0u) return crc1;
+    uint32_t even[32], odd[32];
+    odd[0] = 0xedb88320u;
+    uint32_t row = 1u;
+    for (int n = 1; n < 32; ++n) { odd[n] = row; row <<= 1; }
+    gf2_matrix_square(even, odd);
+    gf2_matrix_square(odd, even);
+    size_t l = len2;
+    for (;;) {
+        gf2_matrix_square(even, odd);
+        if (l & 1u) crc1 = gf2_matrix_times(even, crc1);
+        l >>= 1;
+        if (l == 0u) break;
+        gf2_matrix_square(odd, even);
+        if (l & 1u) crc1 = gf2_matrix_times(odd, crc1);
+        l >>= 1;
+        if (l == 0u) break;
+    }
+    return crc1 ^ crc2;
+}
+/* Slice-by-8 IEEE CRC-32 update over n bytes starting from crc (Sarwate, poly 0xEDB88320). */
+static uint32_t crc32_slice8_update(const uint32_t (*crc_tab)[256], uint32_t crc, const uint8_t* p, size_t n) {
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    size_t i = 0;
+    while (i + 8u <= n) {
+        uint32_t lo, hi;
+        memcpy(&lo, p + i, 4);
+        memcpy(&hi, p + i + 4, 4);
+        crc ^= lo;
+        crc = crc_tab[7][crc & 0xffu] ^ crc_tab[6][(crc >> 8) & 0xffu] ^
+              crc_tab[5][(crc >> 16) & 0xffu] ^ crc_tab[4][(crc >> 24) & 0xffu] ^
+              crc_tab[3][hi & 0xffu] ^ crc_tab[2][(hi >> 8) & 0xffu] ^
+              crc_tab[1][(hi >> 16) & 0xffu] ^ crc_tab[0][(hi >> 24) & 0xffu];
+        i += 8u;
+    }
+    for (; i < n; ++i) crc = (crc >> 8) ^ crc_tab[0][(crc ^ p[i]) & 0xffu];
+#else
+    for (size_t i = 0; i < n; ++i) crc = (crc >> 8) ^ crc_tab[0][(crc ^ p[i]) & 0xffu];
+#endif
+    return crc;
+}
+
 static void write_png_chunk(FILE* f, const char type[4], const uint8_t* payload, uint32_t len) {
     uint8_t hdr[8];
     hdr[0] = static_cast<uint8_t>((len >> 24) & 0xffu);
@@ -73,7 +140,6 @@ static void write_png_chunk(FILE* f, const char type[4], const uint8_t* payload,
     hdr[3] = static_cast<uint8_t>(len & 0xffu);
     memcpy(hdr + 4, type, 4);
     fwrite(hdr, 1, 8, f);
-    if (len > 0) fwrite(payload, 1, len, f);
     /* Slice-by-8 IEEE CRC-32 (Sarwate, poly 0xEDB88320): breaks the 1-byte loop-carried
      * dependency into 8 independent table lookups per 8 bytes -> ~5x faster, RFC-2083 identical. */
     static const uint32_t (*crc_tab)[256] = [] {
@@ -88,28 +154,45 @@ static void write_png_chunk(FILE* f, const char type[4], const uint8_t* payload,
                 t[s][n] = (t[s - 1][n] >> 8) ^ t[0][t[s - 1][n] & 0xffu];
         return t;
     }();
-    uint32_t crc = 0xffffffffu;
-    for (int i = 0; i < 4; ++i) crc = (crc >> 8) ^ crc_tab[0][(crc ^ static_cast<uint8_t>(type[i])) & 0xffu];
-#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-    {
-        size_t i = 0;
-        while (i + 8u <= len) {
-            uint32_t lo, hi;
-            memcpy(&lo, payload + i, 4);
-            memcpy(&hi, payload + i + 4, 4);
-            crc ^= lo;
-            crc = crc_tab[7][crc & 0xffu] ^ crc_tab[6][(crc >> 8) & 0xffu] ^
-                  crc_tab[5][(crc >> 16) & 0xffu] ^ crc_tab[4][(crc >> 24) & 0xffu] ^
-                  crc_tab[3][hi & 0xffu] ^ crc_tab[2][(hi >> 8) & 0xffu] ^
-                  crc_tab[1][(hi >> 16) & 0xffu] ^ crc_tab[0][(hi >> 24) & 0xffu];
-            i += 8u;
+    uint32_t crc_type = 0xffffffffu;
+    for (int i = 0; i < 4; ++i) crc_type = (crc_type >> 8) ^ crc_tab[0][(crc_type ^ static_cast<uint8_t>(type[i])) & 0xffu];
+    uint32_t crc;
+    const size_t nt = std::min<size_t>(8u, std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency())));
+    if (len >= (4u << 20) && nt > 1u) {
+        std::vector<uint32_t> slice_crc(nt, 0u);
+        std::vector<std::thread> threads;
+        struct JoinAllGuard {
+            std::vector<std::thread>* ts;
+            ~JoinAllGuard() { for (std::thread& t : *ts) if (t.joinable()) t.join(); }
+        } join_guard{&threads};
+        bool wrote = false;
+        try {
+            for (size_t t = 0; t < nt; ++t) {
+                threads.emplace_back([&, t]() {
+                    size_t lo = (static_cast<size_t>(len) * t) / nt;
+                    size_t hi = (static_cast<size_t>(len) * (t + 1u)) / nt;
+                    slice_crc[t] = ~crc32_slice8_update(crc_tab, 0xffffffffu, payload + lo, hi - lo);
+                });
+            }
+            fwrite(payload, 1, len, f);   /* overlap: main-thread write while CRC threads run */
+            wrote = true;
+            for (std::thread& t : threads) if (t.joinable()) t.join();
+            uint32_t acc = ~crc_type;
+            for (size_t t = 0; t < nt; ++t) {
+                size_t lo = (static_cast<size_t>(len) * t) / nt;
+                size_t hi = (static_cast<size_t>(len) * (t + 1u)) / nt;
+                acc = crc32_combine_u32(acc, slice_crc[t], hi - lo);
+            }
+            crc = acc;
+        } catch (...) {
+            for (std::thread& t : threads) if (t.joinable()) t.join();
+            if (!wrote) fwrite(payload, 1, len, f);
+            crc = ~crc32_slice8_update(crc_tab, crc_type, payload, len);
         }
-        for (; i < len; ++i) crc = (crc >> 8) ^ crc_tab[0][(crc ^ payload[i]) & 0xffu];
+    } else {
+        if (len > 0u) fwrite(payload, 1, len, f);
+        crc = ~crc32_slice8_update(crc_tab, crc_type, payload, len);
     }
-#else
-    for (size_t i = 0; i < len; ++i) crc = (crc >> 8) ^ crc_tab[0][(crc ^ payload[i]) & 0xffu];
-#endif
-    crc = ~crc;
     uint8_t cb[4] = {
         static_cast<uint8_t>((crc >> 24) & 0xffu),
         static_cast<uint8_t>((crc >> 16) & 0xffu),
@@ -118,6 +201,52 @@ static void write_png_chunk(FILE* f, const char type[4], const uint8_t* payload,
     };
     fwrite(cb, 1, 4, f);
 }
+
+/* Branch-free NMAX-chunked Adler-32 (RFC-1950/2083): accumulate raw sums for up to
+ * NMAX=5552 bytes, then reduce mod 65521 once per chunk. Bit-identical to the previous
+ * per-byte deferred-modulo loop (mod is associative); the 8-byte unroll keeps the inner
+ * loop tight while pending keeps every chunk <= NMAX so s2 never overflows uint32_t. */
+struct Adler32Acc {
+    uint32_t s1 = 1u, s2 = 0u;   /* reduced state between chunks */
+    uint64_t a1 = 0u, a2 = 0u;   /* raw accumulators within a chunk */
+    size_t pending = 0u;         /* bytes accumulated since last reduce */
+    static constexpr uint32_t BASE = 65521u;
+    static constexpr size_t NMAX = 5552u;
+    void reduce() {
+        if (pending == 0u) return;
+        s1 = static_cast<uint32_t>((s1 + a1) % BASE);
+        s2 = static_cast<uint32_t>((s2 + a2) % BASE);
+        a1 = 0u; a2 = 0u; pending = 0u;
+    }
+    void update(const uint8_t* p, size_t n) {
+        size_t pos = 0;
+        while (pos < n) {
+            size_t room_adler = NMAX - pending;
+            size_t chunk = std::min(n - pos, room_adler);
+            size_t i = 0;
+            for (; i + 8u <= chunk; i += 8u) {
+                const uint8_t* q = p + pos + i;
+                uint64_t v0 = q[0], v1 = q[1], v2 = q[2], v3 = q[3];
+                uint64_t v4 = q[4], v5 = q[5], v6 = q[6], v7 = q[7];
+                uint64_t A = a1;
+                uint64_t sum8 = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7;
+                uint64_t wsum = 8u * v0 + 7u * v1 + 6u * v2 + 5u * v3 +
+                              4u * v4 + 3u * v5 + 2u * v6 + 1u * v7;
+                a1 += sum8;
+                a2 += 8u * s1 + 8u * A + wsum;
+            }
+            for (; i < chunk; ++i) {
+                uint64_t v = p[pos + i];
+                a1 += v;
+                a2 += s1 + a1;   /* running s1 = reduced s1 + raw a1 */
+            }
+            pending += chunk;
+            if (pending == NMAX) reduce();
+            pos += chunk;
+        }
+    }
+    uint32_t finish() { reduce(); return (s2 << 16) | s1; }
+};
 
 static bool write_png_rgb8(const std::string& path, const uint8_t* rgb, int32_t w, int32_t h) {
     if (w <= 0 || h <= 0) return false;
@@ -153,89 +282,128 @@ static bool write_png_rgb8(const std::string& path, const uint8_t* rgb, int32_t 
     size_t zpos = 0;
     zbuf[zpos++] = 0x78u; /* CMF: deflate 32K window */
     zbuf[zpos++] = 0x01u; /* FLG: FCHECK (0x7801 % 31 == 0) */
-    size_t blk_hdr = 2u;   /* start of current stored-block header slot */
-    size_t blk_len = 0u;  /* bytes accumulated in the current stored block */
-    zpos = 2u + 5u;        /* reserve the first block's 5-byte header slot */
+    /* Stored DEFLATE block layout: n_full full 65535-B blocks (BFINAL=0) + 1 final block
+     * (BFINAL=1) covering the tail (even when empty). total_blks = n_full + 1. */
+    const size_t n_full = raw_total / max_blk;
+    const size_t total_blks = n_full + 1u;
 
-    /* Branch-free NMAX-chunked Adler-32 (RFC-1950/2083): accumulate raw sums for up to
-     * NMAX=5552 bytes, then reduce mod 65521 once per chunk. Bit-identical to the previous
-     * per-byte deferred-modulo loop (mod is associative); the 8-byte unroll keeps the inner
-     * loop tight while room_adler keeps every chunk <= NMAX so s2 never overflows uint32_t. */
-    constexpr uint32_t ADLER_BASE = 65521u;
-    constexpr size_t NMAX = 5552u;
-    uint32_t s1 = 1u, s2 = 0u;          /* reduced state between chunks */
-    uint64_t a1 = 0u, a2 = 0u;          /* raw accumulators within a chunk */
-    size_t adler_pending = 0u;          /* bytes accumulated since last reduce */
-    auto adler_reduce = [&]() {
-        if (adler_pending == 0u) return;
-        s1 = static_cast<uint32_t>((s1 + a1) % ADLER_BASE);
-        s2 = static_cast<uint32_t>((s2 + a2) % ADLER_BASE);
-        a1 = 0u; a2 = 0u; adler_pending = 0u;
-    };
-    auto adler_update = [&](const uint8_t* p, size_t n) {
-        size_t pos = 0;
-        while (pos < n) {
-            size_t room_adler = NMAX - adler_pending;
-            size_t chunk = std::min(n - pos, room_adler);
-            size_t i = 0;
-            for (; i + 8u <= chunk; i += 8u) {
-                const uint8_t* q = p + pos + i;
-                uint64_t v0 = q[0], v1 = q[1], v2 = q[2], v3 = q[3];
-                uint64_t v4 = q[4], v5 = q[5], v6 = q[6], v7 = q[7];
-                uint64_t A = a1;
-                uint64_t sum8 = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7;
-                uint64_t wsum = 8u * v0 + 7u * v1 + 6u * v2 + 5u * v3 +
-                              4u * v4 + 3u * v5 + 2u * v6 + 1u * v7;
-                a1 += sum8;
-                a2 += 8u * s1 + 8u * A + wsum;
+    bool parallel_done = false;
+    if (raw_total >= (8ULL << 20)) {
+        const size_t nt = std::min<size_t>(8u, std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency())));
+        if (nt > 1u) {
+            std::vector<uint32_t> slice_adler(nt, 0u);
+            std::vector<size_t> slice_len(nt, 0u);
+            std::vector<std::thread> threads;
+            struct JoinAllGuard {
+                std::vector<std::thread>* ts;
+                ~JoinAllGuard() { for (std::thread& t : *ts) if (t.joinable()) t.join(); }
+            } join_guard{&threads};
+            try {
+                for (size_t t = 0; t < nt; ++t) {
+                    threads.emplace_back([&, t]() {
+                        Adler32Acc acc;
+                        size_t raw_bytes = 0u;
+                        size_t b_lo = (total_blks * t) / nt;
+                        size_t b_hi = (total_blks * (t + 1u)) / nt;
+                        for (size_t b = b_lo; b < b_hi; ++b) {
+                            size_t blk_raw_lo = b * max_blk;
+                            size_t blk_raw_hi = std::min(blk_raw_lo + max_blk, raw_total);
+                            size_t blk_len = blk_raw_hi - blk_raw_lo;
+                            uint8_t* hp = zbuf.get() + 2u + b * (5u + max_blk);
+                            hp[0] = (b == n_full) ? 0x01u : 0x00u;
+                            uint16_t blen = static_cast<uint16_t>(blk_len);
+                            uint16_t nlen = static_cast<uint16_t>(~blen);
+                            hp[1] = static_cast<uint8_t>(blen & 0xffu);
+                            hp[2] = static_cast<uint8_t>((blen >> 8) & 0xffu);
+                            hp[3] = static_cast<uint8_t>(nlen & 0xffu);
+                            hp[4] = static_cast<uint8_t>((nlen >> 8) & 0xffu);
+                            uint8_t* dst = hp + 5u;
+                            size_t off = blk_raw_lo;
+                            size_t rem = blk_len;
+                            size_t y = off / stride;
+                            size_t x = off - y * stride;
+                            const uint8_t fz = 0u;
+                            while (rem > 0u) {
+                                if (x == 0u) {
+                                    *dst++ = 0u;
+                                    acc.update(&fz, 1u);
+                                    x = 1u;
+                                    --rem;
+                                } else {
+                                    size_t take = std::min(rem, stride - x);
+                                    const uint8_t* src = rgb + y * row_bytes + (x - 1u);
+                                    memcpy(dst, src, take);
+                                    acc.update(src, take);
+                                    dst += take;
+                                    x += take;
+                                    rem -= take;
+                                    if (x == stride) { x = 0u; ++y; }
+                                }
+                            }
+                            raw_bytes += blk_len;
+                        }
+                        slice_adler[t] = acc.finish();
+                        slice_len[t] = raw_bytes;
+                    });
+                }
+                for (std::thread& t : threads) if (t.joinable()) t.join();
+                uint32_t adler = slice_adler[0];
+                for (size_t t = 1; t < nt; ++t) adler = adler32_combine_u32(adler, slice_adler[t], slice_len[t]);
+                const size_t tail_len = raw_total - n_full * max_blk;
+                const size_t adler_off = 2u + n_full * (5u + max_blk) + 5u + tail_len;
+                put_be32_u8(zbuf.get() + adler_off, adler);
+                zpos = adler_off + 4u;
+                parallel_done = true;
+            } catch (...) {
+                for (std::thread& t : threads) if (t.joinable()) t.join();
+                parallel_done = false;
             }
-            for (; i < chunk; ++i) {
-                uint64_t v = p[pos + i];
-                a1 += v;
-                a2 += s1 + a1;   /* running s1 = reduced s1 + raw a1 */
-            }
-            adler_pending += chunk;
-            if (adler_pending == NMAX) adler_reduce();
-            pos += chunk;
         }
-    };
-    auto patch_blk_hdr = [&](bool is_final) {
-        uint16_t blen = static_cast<uint16_t>(blk_len);
-        uint16_t nlen = static_cast<uint16_t>(~blen);
-        uint8_t* hp = zbuf.get() + blk_hdr;
-        hp[0] = is_final ? 0x01u : 0x00u;
-        hp[1] = static_cast<uint8_t>(blen & 0xffu);
-        hp[2] = static_cast<uint8_t>((blen >> 8) & 0xffu);
-        hp[3] = static_cast<uint8_t>(nlen & 0xffu);
-        hp[4] = static_cast<uint8_t>((nlen >> 8) & 0xffu);
-    };
-    auto feed_bytes = [&](const uint8_t* p, size_t n) {
-        size_t pos = 0;
-        while (pos < n) {
-            size_t room = max_blk - blk_len;
-            size_t take = std::min(n - pos, room);
-            adler_update(p + pos, take);
-            memcpy(zbuf.get() + zpos, p + pos, take);
-            zpos += take;
-            blk_len += take;
-            pos += take;
-            if (blk_len == max_blk) {
-                patch_blk_hdr(false);
-                blk_hdr = zpos;   /* next block's header slot starts here */
-                zpos += 5u;       /* reserve it */
-                blk_len = 0u;
-            }
-        }
-    };
-    uint8_t fzero = 0u;
-    for (int32_t y = 0; y < h; ++y) {
-        feed_bytes(&fzero, 1u);
-        feed_bytes(rgb + static_cast<size_t>(y) * row_bytes, row_bytes);
     }
-    patch_blk_hdr(true);          /* always emit the final block, even when blk_len == 0 */
-    adler_reduce();
-    put_be32_u8(zbuf.get() + zpos, (s2 << 16) | s1);
-    zpos += 4u;
+
+    if (!parallel_done) {
+        /* Sequential path: NMAX-chunked Adler-32 + stored DEFLATE blocks via feed_bytes. */
+        size_t blk_hdr = 2u;   /* start of current stored-block header slot */
+        size_t blk_len = 0u;   /* bytes accumulated in the current stored block */
+        zpos = 2u + 5u;        /* reserve the first block's 5-byte header slot */
+        Adler32Acc acc;
+        auto patch_blk_hdr = [&](bool is_final) {
+            uint16_t blen = static_cast<uint16_t>(blk_len);
+            uint16_t nlen = static_cast<uint16_t>(~blen);
+            uint8_t* hp = zbuf.get() + blk_hdr;
+            hp[0] = is_final ? 0x01u : 0x00u;
+            hp[1] = static_cast<uint8_t>(blen & 0xffu);
+            hp[2] = static_cast<uint8_t>((blen >> 8) & 0xffu);
+            hp[3] = static_cast<uint8_t>(nlen & 0xffu);
+            hp[4] = static_cast<uint8_t>((nlen >> 8) & 0xffu);
+        };
+        auto feed_bytes = [&](const uint8_t* p, size_t n) {
+            size_t pos = 0;
+            while (pos < n) {
+                size_t room = max_blk - blk_len;
+                size_t take = std::min(n - pos, room);
+                acc.update(p + pos, take);
+                memcpy(zbuf.get() + zpos, p + pos, take);
+                zpos += take;
+                blk_len += take;
+                pos += take;
+                if (blk_len == max_blk) {
+                    patch_blk_hdr(false);
+                    blk_hdr = zpos;   /* next block's header slot starts here */
+                    zpos += 5u;       /* reserve it */
+                    blk_len = 0u;
+                }
+            }
+        };
+        uint8_t fzero = 0u;
+        for (int32_t y = 0; y < h; ++y) {
+            feed_bytes(&fzero, 1u);
+            feed_bytes(rgb + static_cast<size_t>(y) * row_bytes, row_bytes);
+        }
+        patch_blk_hdr(true);          /* always emit the final block, even when blk_len == 0 */
+        put_be32_u8(zbuf.get() + zpos, acc.finish());
+        zpos += 4u;
+    }
 
     /* Emit IDAT in 16 MiB chunks so uint32_t chunk length never overflows even at 4K+! */
     const size_t max_idat = 16ULL << 20;
@@ -487,11 +655,10 @@ int main(int argc, char** argv) {
             fdit_flux3_destroy(eng);
             return 1;
         }
-        cudaMemcpy(dx, hx.data(), x_bytes, cudaMemcpyHostToDevice);
-        cudaMemcpy(dtxt, htxt.data(), txt_bytes, cudaMemcpyHostToDevice);
-
         cudaStream_t stream = nullptr;
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+        cudaMemcpyAsync(dx, hx.data(), x_bytes, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(dtxt, htxt.data(), txt_bytes, cudaMemcpyHostToDevice, stream);
 
         if (euler_mode && dump_dir.empty()) {
 
