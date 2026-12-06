@@ -583,3 +583,28 @@ Clean uncontested `RTX 5060 Ti` `P0` baseline verified (`test_fwht256`: `399.7 /
 - **`A100-SXM4-40GB` (`sm_80`) cross-arch certification:** **`140.31 ms`** @ `1024²` warm (142-tensor synthetic), `diff = 0` bit-exact, **`compute-sanitizer --tool memcheck = 0 errors`**.
 - **Empirically rejected / closed waves (disciplined gating, not merged):** `I-2b` (`160/96 MiB` `im2col` + `32 MiB` `lt_ws` dropped after live A/B showed `+6.2..+9.5%` L2-eviction regression & `+72..136 MiB` VRAM); `I-5` (`sage_attn_int8_kernel` `REG:128`, `STACK:8/40` `sm_86` / `8/64` `sm_120` is at hardware 128-reg saturation under `__launch_bounds__(256, 2)` — only remaining non-zero `STACK` kernel across the entire `.so`); `FM_VAE_IM2COL_CAP_MIB` env hook dropped in `I-2d` after sweep caught `cap < 15 MiB` under-allocating `run_mid_attn`'s `14.01 MiB` partition (`rc = -11/-13`).
 - **E2E `1024²` cold-start-to-PNG (`I1+I2+I3` baseline):** `2,154.4 ms` (`1-pass`) / `2,201.4 ms` (`2-pass`) before `I-2c/d` (`-47 ms` further VAE reduction in `c190369` → `~2.10 s` effective). Idle post-exit VRAM: **`2 / 16,311 MiB`**.
+
+---
+
+## 16. Phase J: Zero-cuDNN VAE Roofline Summary (`a4faaf2 .. a38276b`)
+
+All kernels verified **`STACK:0 LOCAL:0`** across triple-arch **`sm_80 + sm_86 + sm_120`**, `0` warnings, `48/48` `FDIT_API` exports, `12` cubins (`6× sm_86 + 6× sm_120`), `0 B` leak (`stress_test_ferrite_dit.py vae` `8×` lifecycle `139.6 MiB` exact).
+
+### 16.1 Merged Phase J Commits (`master`)
+- **`J-1` (`a4faaf2`, `+14/-2`):** L2-adaptive `im2col` slab cap (`cudaGetDevice` + `cudaDevAttrL2CacheSize`, safe fallback to `24 MiB` on error / `l2 <= 0`, zero env vars, always `>= 24 MiB > 14.01 MiB` `run_mid_attn` floor): selects **`24 MiB`** for `< 40 MiB` L2 (`RTX 5060 Ti 32 MiB` → `315.4 ms`, `scr=813.0 MiB`, bit-exact `aca6f8b8bf1dff5f..`) and **`48 MiB`** for `>= 40 MiB` L2 (auto-recovers `140.31 ms` on `A100-40GB` / `RTX PRO 5000` / `H100`).
+- **`J-2b` (`a38276b`, `+112/-11`):** Zero-div structured-grid `vae_im2col_3x3_{slab,upsample2x}_struct_kernel` (`blockIdx.z = dy`, `blockIdx.y*256+tid = (ox<<cvsh)|c_idx`, unrolled `k=0..8`, eliminating 6× 64-bit integer divisions per `uint4`, `sm_120 REG:32 STACK:0`) + Windows MSVC-portable `ctz_pow2_i32` (`cvv > 0`, `yblk64 <= 65535` guards) + fast MUFU `__expf` in `silu_f32`:
+  - **`1024²` `1×1` warm (`3×`):** `316.5 →` **`304.3 ms`** (`[304.4, 304.2, 304.3]`, **`1.37×` vs Phase G `416.5 ms`**, **`1.87×` vs PyTorch+cuDNN `570 ms`**, ZERO cuDNN!)
+  - **`1024²` `1×1` cold (runner) / CLI `--vae-only`:** `407.9 → 305.7 ms` · CLI `dec 401.4 → 391.0 ms` (`wall 656.3 → 596.9 ms`)
+  - **`1024²` `2×2` tiled (`48/10 sync`):** `776.5 →` **`750.3–752.8 ms`** (`566.1 MiB` w+scr)
+  - **`4096²` `7×7` tiled (`48/10 sync`, `16.78 MP`):** `8.814 →` **`8.541 s`** (**`1.36×` / `-3.05 s` vs Phase G `11.59 s`**, **`566.1 MiB = 0.55 GiB`**, `-24 MiB`!)
+  - **Accuracy / determinism:** **`PSNR = ∞ dB` (`max_diff = 0, 0` differing pixels out of `3,145,728`)** vs `a4faaf2` on **BOTH `1×1` AND `2×2` tiled** (identical SHA-256 `c0b23705ca0b6fe2..` / raw `aca6f8b8bf1dff5f..`!).
+
+### 16.2 Rejected Phase J A/B Experiments (`im2col + cuBLASLt` Roofline Proof)
+
+| Probe | Change Tested | Measured Result vs `master` | Verdict / Lesson |
+|---|---|---|---|
+| **`J-2`** | Dest-driven fused `GN+SiLU+im2col_3x3` (`+72/-5`, `PSNR 60.39 dB`, bit-exact) | `1024²` `315.4 → 352.7 ms` (**`+11.8%` slower**); `4K` `8.802 → 9.987 s` (`+13.5%`) | **Rejected:** `9×` redundant `expf(SiLU)` per pixel outweighs already L2-hot `~2 MiB` `norm_slab`. |
+| **`J-3` / `J-3b`** | `J-3`: vec4 fallback `vae_add_bias_bf16` (`+28/-0`); `J-3b`: 36-tile non-overlap Pass-1 (`+18/-14`) | `J-3`: `304.4 vs 304.4 ms` (`0.0 ms`, `EPILOGUE_BIAS` hits 100%); `J-3b`: `36×` Pass-1 + `mode==1` overwrite | **Rejected statically:** `a38276b` already uses **`1` strided proxy tile** (`~140 ms` = `1.6%` of 4K); `L356-360` overwrites `global_mean/var`. |
+| **`J-4`** | One-shot `cuBLASLt` top-8 timed autotune (`+70/-6`, `beta==0`, alias/capture guarded) | `1024²` warm **`304.3 vs 304.3 ms` (`0.0 ms` tie)**, cold **`+91.5..129 ms`**; `4K` `8.541 → 8.716 s` (`+0.175 s`) | **Rejected:** CUDA `13.2` heuristic `#0` already hits optimal BF16 `cuBLASLt` tile. |
+
+- **Conclusion:** BF16 `im2col + cuBLASLt` zero-cuDNN VAE has reached its hardware roofline at **`304.3 ms` (`1024²`) / `8.541 s` (`4096²`, `566.1 MiB`)**; breaking substantially below `300 ms` requires an algorithmic shift (implicit-GEMM or Winograd `F(2×2, 3×3)` eliminating `9×` `im2col` DRAM writes). Next Phase J focus shifts to DiT/CLI (GPU-side Euler step + persistent NVFP4 `cuBLASLt` autotune cache).
