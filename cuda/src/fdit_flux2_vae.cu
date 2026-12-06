@@ -583,218 +583,213 @@ __global__ void vae_im2col_3x3_upsample2x_struct_kernel(
     }
 }
 
-/* ---- Winograd F(2x2, 3x3) kernels (Lavin & Gray 2016), all STACK:0 LOCAL:0, uint4-vectorized ---- */
+/* ---- Winograd F(2x2, 3x3) kernels (Lavin & Gray 2016), K-2b low-register rewrite ----
+ * Each thread owns 2 BF16 lanes (__nv_bfloat162 = uint32_t) -> REG <= 64, STACK:0 LOCAL:0 on sm_80/86/120.
+ * Structured zero-div grid when cvv = C>>1 is a power-of-two <= 256 (all FLUX.2 VAE layers);
+ * clean grid-stride fallback (cvsh < 0) keeps arbitrary valid (C >= 128, C % 8 == 0) correct. */
+
+static __device__ __forceinline__ float2 ld_bf16x2_f2(const __nv_bfloat16* p) {
+    uint32_t u = *reinterpret_cast<const uint32_t*>(p);
+    __nv_bfloat162 h; memcpy(&h, &u, 4);
+    return __bfloat1622float2(h);
+}
+static __device__ __forceinline__ void st_f2_bf16x2(__nv_bfloat16* p, float2 f) {
+    __nv_bfloat162 h = __float22bfloat162_rn(f);
+    uint32_t u; memcpy(&u, &h, 4);
+    *reinterpret_cast<uint32_t*>(p) = u;
+}
 
 /* Filter transform U = G g G^T (3x3 -> 4x4) from OHWI BF16 [Cout_pad, 9*Cin] into [16, Cout, Cin] BF16.
- * Each thread owns 8 Cin lanes (uint4) for one output channel. FP32 math, BF16 store. */
+ * Body: one (co, ci2-pair) lane; holds only float2 t[3][4] (24 floats). FP32 math, BF16 store. */
+__device__ __forceinline__ void wino23_filter_body(
+    const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ U,
+    int32_t Cout, int32_t Cin, int32_t co, int32_t ci2)
+{
+    float2 t[3][4];
+    #pragma unroll
+    for (int kh = 0; kh < 3; ++kh) {
+        const float2 a = ld_bf16x2_f2(w + (static_cast<int64_t>(co) * 9 + kh * 3 + 0) * Cin + ci2 * 2);
+        const float2 b = ld_bf16x2_f2(w + (static_cast<int64_t>(co) * 9 + kh * 3 + 1) * Cin + ci2 * 2);
+        const float2 c = ld_bf16x2_f2(w + (static_cast<int64_t>(co) * 9 + kh * 3 + 2) * Cin + ci2 * 2);
+        t[kh][0] = a;
+        t[kh][1] = make_float2(0.5f * (a.x + b.x + c.x), 0.5f * (a.y + b.y + c.y));
+        t[kh][2] = make_float2(0.5f * (a.x - b.x + c.x), 0.5f * (a.y - b.y + c.y));
+        t[kh][3] = c;
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float2 v0 = t[0][c], v1 = t[1][c], v2 = t[2][c];
+            float2 res;
+            if (r == 0)      res = v0;
+            else if (r == 1) res = make_float2(0.5f * (v0.x + v1.x + v2.x), 0.5f * (v0.y + v1.y + v2.y));
+            else if (r == 2) res = make_float2(0.5f * (v0.x - v1.x + v2.x), 0.5f * (v0.y - v1.y + v2.y));
+            else             res = v2;
+            st_f2_bf16x2(U + (static_cast<int64_t>(r * 4 + c) * Cout + co) * Cin + ci2 * 2, res);
+        }
+    }
+}
+
 __global__ void vae_wino23_filter_kernel(
     const __nv_bfloat16* __restrict__ w,   /* [Cout, 9*Cin] row-major OHWI */
     __nv_bfloat16* __restrict__ U,         /* [16, Cout, Cin] row-major */
-    int32_t Cout, int32_t Cin)
+    int32_t Cout, int32_t Cin, int32_t cvsh)
 {
-    const int32_t cvv = Cin >> 3;                 /* uint4 vectors per channel row */
-    int64_t total = static_cast<int64_t>(Cout) * cvv;
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    const uint4* w4 = reinterpret_cast<const uint4*>(w);
-    uint4* u4 = reinterpret_cast<uint4*>(U);
-    for (int64_t i = idx; i < total; i += stride) {
-        int32_t co = static_cast<int32_t>(i / cvv);
-        int32_t civ = static_cast<int32_t>(i - static_cast<int64_t>(co) * cvv);
-        /* Load 9 filter taps (each 8 BF16) for this (co, ci-block): g[kh][kw] at k=kh*3+kw. */
-        float g[3][3][8];
-        #pragma unroll
-        for (int k = 0; k < 9; ++k) {
-            uint4 v = w4[static_cast<int64_t>(co) * (9 * cvv) + static_cast<int64_t>(k) * cvv + civ];
-            __nv_bfloat16 b[8]; memcpy(b, &v, sizeof(v));
-            int kh = k / 3, kw = k - kh * 3;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) g[kh][kw][j] = __bfloat162float(b[j]);
-        }
-        /* Stage 1: row transform over kw -> t[kh][0..3]. */
-        float t[3][4][8];
-        #pragma unroll
-        for (int kh = 0; kh < 3; ++kh) {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                float a = g[kh][0][j], b = g[kh][1][j], c = g[kh][2][j];
-                t[kh][0][j] = a;
-                t[kh][1][j] = 0.5f * (a + b + c);
-                t[kh][2][j] = 0.5f * (a - b + c);
-                t[kh][3][j] = c;
-            }
-        }
-        /* Stage 2: col transform over kh -> u[r][c]. Write U[b=r*4+c][co][ci-block]. */
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                uint4 o; __nv_bfloat16 ob[8];
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    float v0 = t[0][c][j], v1 = t[1][c][j], v2 = t[2][c][j];
-                    float res;
-                    if (r == 0)      res = v0;
-                    else if (r == 1) res = 0.5f * (v0 + v1 + v2);
-                    else if (r == 2) res = 0.5f * (v0 - v1 + v2);
-                    else             res = v2;
-                    ob[j] = __float2bfloat16(res);
-                }
-                memcpy(&o, ob, sizeof(o));
-                int32_t b = r * 4 + c;
-                u4[(static_cast<int64_t>(b) * Cout + co) * cvv + civ] = o;
-            }
+    const int32_t cvv = Cin >> 1;
+    if (cvsh >= 0) {
+        const int32_t rpb = 256 >> cvsh;                       /* co rows per block */
+        const int32_t co = blockIdx.x * rpb + (threadIdx.x >> cvsh);
+        if (co >= Cout) return;
+        wino23_filter_body(w, U, Cout, Cin, co, threadIdx.x & (cvv - 1));
+    } else {
+        const int64_t total = static_cast<int64_t>(Cout) * cvv;
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < total; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            const int32_t co = static_cast<int32_t>(i / cvv);
+            wino23_filter_body(w, U, Cout, Cin, co, static_cast<int32_t>(i - static_cast<int64_t>(co) * cvv));
         }
     }
 }
 
 /* Input transform V = B^T d B (4x4 -> 4x4) from GN+SiLU slab [slab_h, W, Cin] into [16, P, Cin] BF16.
  * Tile (lty,tx) covers output [2*lty..2*lty+1, 2*tx..2*tx+1]; OOB reads exact 0.0f (zero-pad AFTER GN+SiLU).
- * Each thread owns 8 Cin lanes (uint4). FP32 math, BF16 store. */
+ * Body: one (tile, ci2-pair) lane; row-streamed float2 t[4][4] (32 floats), no d[4][4] array. */
+__device__ __forceinline__ void wino23_input_body(
+    const __nv_bfloat16* __restrict__ slab, __nv_bfloat16* __restrict__ V,
+    int32_t H, int32_t W, int32_t Cin, int32_t tw, int32_t th_t,
+    int32_t lty, int32_t tx, int32_t ci2, int32_t ty0, int32_t slab_y0)
+{
+    const int32_t p = lty * tw + tx;
+    const int32_t P = th_t * tw;
+    float2 t[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int32_t y = 2 * (ty0 + lty) - 1 + r;
+        const bool yok = (y >= 0 && y < H);
+        const int64_t rowoff = yok ? static_cast<int64_t>(y - slab_y0) * W : 0;
+        float2 d[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int32_t x = 2 * tx - 1 + c;
+            if (yok && x >= 0 && x < W) {
+                d[c] = ld_bf16x2_f2(slab + (rowoff + x) * Cin + ci2 * 2);
+            } else {
+                d[c] = make_float2(0.0f, 0.0f);
+            }
+        }
+        const float2 d0 = d[0], d1 = d[1], d2 = d[2], d3 = d[3];
+        t[r][0] = make_float2(d0.x - d2.x, d0.y - d2.y);
+        t[r][1] = make_float2(d1.x + d2.x, d1.y + d2.y);
+        t[r][2] = make_float2(d2.x - d1.x, d2.y - d1.y);
+        t[r][3] = make_float2(d1.x - d3.x, d1.y - d3.y);
+    }
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const float2 v0 = t[0][c], v1 = t[1][c], v2 = t[2][c], v3 = t[3][c];
+        st_f2_bf16x2(V + (static_cast<int64_t>(0 * 4 + c) * P + p) * Cin + ci2 * 2,
+                     make_float2(v0.x - v2.x, v0.y - v2.y));
+        st_f2_bf16x2(V + (static_cast<int64_t>(1 * 4 + c) * P + p) * Cin + ci2 * 2,
+                     make_float2(v1.x + v2.x, v1.y + v2.y));
+        st_f2_bf16x2(V + (static_cast<int64_t>(2 * 4 + c) * P + p) * Cin + ci2 * 2,
+                     make_float2(v2.x - v1.x, v2.y - v1.y));
+        st_f2_bf16x2(V + (static_cast<int64_t>(3 * 4 + c) * P + p) * Cin + ci2 * 2,
+                     make_float2(v1.x - v3.x, v1.y - v3.y));
+    }
+}
+
 __global__ void vae_wino23_input_kernel(
     const __nv_bfloat16* __restrict__ slab,   /* 0-based [slab_h, W, Cin], starts at row slab_y0 */
     __nv_bfloat16* __restrict__ V,            /* [16, P, Cin] row-major, P = th_t*tw */
-    int32_t H, int32_t W, int32_t Cin, int32_t tw, int32_t th_t, int32_t ty0, int32_t slab_y0)
+    int32_t H, int32_t W, int32_t Cin, int32_t tw, int32_t th_t, int32_t ty0, int32_t slab_y0, int32_t cvsh)
 {
-    const int32_t cvv = Cin >> 3;
-    const int32_t P = th_t * tw;
-    int64_t total = static_cast<int64_t>(P) * cvv;
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    const uint4* s4 = reinterpret_cast<const uint4*>(slab);
-    uint4* v4 = reinterpret_cast<uint4*>(V);
-    for (int64_t i = idx; i < total; i += stride) {
-        int32_t p = static_cast<int32_t>(i / cvv);
-        int32_t civ = static_cast<int32_t>(i - static_cast<int64_t>(p) * cvv);
-        int32_t lty = p / tw, tx = p - lty * tw;
-        /* Load 4x4 patch d[r][c] at global (y=2*(ty0+lty)-1+r, x=2*tx-1+c). */
-        float d[4][4][8];
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            int32_t y = 2 * (ty0 + lty) - 1 + r;
-            #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                int32_t x = 2 * tx - 1 + c;
-                if (y < 0 || y >= H || x < 0 || x >= W) {
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) d[r][c][j] = 0.0f;
-                } else {
-                    uint4 v = s4[(static_cast<int64_t>(y - slab_y0) * W + x) * cvv + civ];
-                    __nv_bfloat16 b[8]; memcpy(b, &v, sizeof(v));
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) d[r][c][j] = __bfloat162float(b[j]);
-                }
-            }
-        }
-        /* Row transform over c: t0=d0-d2, t1=d1+d2, t2=d2-d1, t3=d1-d3. */
-        float t[4][4][8];
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                float d0 = d[r][0][j], d1 = d[r][1][j], d2 = d[r][2][j], d3 = d[r][3][j];
-                t[r][0][j] = d0 - d2;
-                t[r][1][j] = d1 + d2;
-                t[r][2][j] = d2 - d1;
-                t[r][3][j] = d1 - d3;
-            }
-        }
-        /* Col transform over r: v0=t0-t2, v1=t1+t2, v2=t2-t1, v3=t1-t3. Write V[b=r*4+c][p][ci-block]. */
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                uint4 o; __nv_bfloat16 ob[8];
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    float v0 = t[0][c][j], v1 = t[1][c][j], v2 = t[2][c][j], v3 = t[3][c][j];
-                    float res;
-                    if (r == 0)      res = v0 - v2;
-                    else if (r == 1) res = v1 + v2;
-                    else if (r == 2) res = v2 - v1;
-                    else             res = v1 - v3;
-                    ob[j] = __float2bfloat16(res);
-                }
-                memcpy(&o, ob, sizeof(o));
-                int32_t b = r * 4 + c;
-                v4[(static_cast<int64_t>(b) * P + p) * cvv + civ] = o;
-            }
+    const int32_t cvv = Cin >> 1;
+    if (cvsh >= 0) {
+        const int32_t tpb = 256 >> cvsh;                       /* tiles per block */
+        const int32_t tx = blockIdx.x * tpb + (threadIdx.x >> cvsh);
+        if (tx >= tw) return;
+        wino23_input_body(slab, V, H, W, Cin, tw, th_t, blockIdx.y, tx,
+                          threadIdx.x & (cvv - 1), ty0, slab_y0);
+    } else {
+        const int64_t total = static_cast<int64_t>(th_t) * tw * cvv;
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < total; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            const int32_t p = static_cast<int32_t>(i / cvv);
+            const int32_t lty = p / tw;
+            wino23_input_body(slab, V, H, W, Cin, tw, th_t, lty, p - lty * tw,
+                              static_cast<int32_t>(i - static_cast<int64_t>(p) * cvv), ty0, slab_y0);
         }
     }
 }
 
 /* Output inverse transform Y = A^T m A (4x4 -> 2x2) + F32 bias + optional BF16 residual -> NHWC [H, W, Cout].
- * Each thread owns 8 Cout lanes (uint4). FP32 math, BF16 store. M is [16, P, Cout] row-major. */
+ * Body: one (tile, co2-pair) lane; row-streamed float2 t[4][2] (16 floats), no m[4][4] array. */
+__device__ __forceinline__ void wino23_output_body(
+    const __nv_bfloat16* __restrict__ M,      /* [16, P, Cout] row-major */
+    const float* __restrict__ bias,           /* [Cout] F32 */
+    const __nv_bfloat16* __restrict__ residual, /* [H, W, Cout] or nullptr */
+    __nv_bfloat16* __restrict__ out,          /* [H, W, Cout] */
+    int32_t H, int32_t W, int32_t Cout, int32_t tw, int32_t th_t,
+    int32_t lty, int32_t tx, int32_t co2, int32_t ty0)
+{
+    const int32_t p = lty * tw + tx;
+    const int32_t P = th_t * tw;
+    float2 t[4][2];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        float2 m[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            m[c] = ld_bf16x2_f2(M + (static_cast<int64_t>(r * 4 + c) * P + p) * Cout + co2 * 2);
+        }
+        t[r][0] = make_float2(m[0].x + m[1].x + m[2].x, m[0].y + m[1].y + m[2].y);
+        t[r][1] = make_float2(m[1].x - m[2].x - m[3].x, m[1].y - m[2].y - m[3].y);
+    }
+    const float b0 = bias[co2 * 2], b1 = bias[co2 * 2 + 1];
+    #pragma unroll
+    for (int dy = 0; dy < 2; ++dy) {
+        #pragma unroll
+        for (int dx = 0; dx < 2; ++dx) {
+            const int32_t oy = 2 * (ty0 + lty) + dy;
+            const int32_t ox = 2 * tx + dx;
+            const int64_t base = (static_cast<int64_t>(oy) * W + ox) * Cout + static_cast<int64_t>(co2) * 2;
+            float2 res;
+            if (dy == 0) res = make_float2(t[0][dx].x + t[1][dx].x + t[2][dx].x,
+                                           t[0][dx].y + t[1][dx].y + t[2][dx].y);
+            else         res = make_float2(t[1][dx].x - t[2][dx].x - t[3][dx].x,
+                                           t[1][dx].y - t[2][dx].y - t[3][dx].y);
+            res.x += b0; res.y += b1;
+            if (residual) {
+                const float2 rv = ld_bf16x2_f2(residual + base);
+                res.x += rv.x; res.y += rv.y;
+            }
+            st_f2_bf16x2(out + base, res);
+        }
+    }
+}
+
 __global__ void vae_wino23_output_kernel(
     const __nv_bfloat16* __restrict__ M,      /* [16, P, Cout] row-major */
     const float* __restrict__ bias,           /* [Cout] F32 */
     const __nv_bfloat16* __restrict__ residual, /* [H, W, Cout] or nullptr */
     __nv_bfloat16* __restrict__ out,          /* [H, W, Cout] */
-    int32_t H, int32_t W, int32_t Cout, int32_t tw, int32_t th_t, int32_t ty0)
+    int32_t H, int32_t W, int32_t Cout, int32_t tw, int32_t th_t, int32_t ty0, int32_t cvsh)
 {
-    const int32_t cvv = Cout >> 3;
-    const int32_t P = th_t * tw;
-    int64_t total = static_cast<int64_t>(P) * cvv;
-    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    const uint4* m4 = reinterpret_cast<const uint4*>(M);
-    for (int64_t i = idx; i < total; i += stride) {
-        int32_t p = static_cast<int32_t>(i / cvv);
-        int32_t cov = static_cast<int32_t>(i - static_cast<int64_t>(p) * cvv);
-        int32_t lty = p / tw, tx = p - lty * tw;
-        /* Load m[r][c] for r,c in 0..3 (b = r*4+c). */
-        float m[4][4][8];
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                int32_t b = r * 4 + c;
-                uint4 v = m4[(static_cast<int64_t>(b) * P + p) * cvv + cov];
-                __nv_bfloat16 bb[8]; memcpy(bb, &v, sizeof(v));
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) m[r][c][j] = __bfloat162float(bb[j]);
-            }
-        }
-        /* Row transform over c: t0=m0+m1+m2, t1=m1-m2-m3. */
-        float t[4][2][8];
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                t[r][0][j] = m[r][0][j] + m[r][1][j] + m[r][2][j];
-                t[r][1][j] = m[r][1][j] - m[r][2][j] - m[r][3][j];
-            }
-        }
-        /* Col transform over r: y0=t0+t1+t2, y1=t1-t2-t3. Write out + bias + residual. */
-        float bvals[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) bvals[j] = bias[cov * 8 + j];
-        #pragma unroll
-        for (int dy = 0; dy < 2; ++dy) {
-            #pragma unroll
-            for (int dx = 0; dx < 2; ++dx) {
-                int32_t oy = 2 * (ty0 + lty) + dy;
-                int32_t ox = 2 * tx + dx;
-                int64_t base = (static_cast<int64_t>(oy) * W + ox) * Cout + static_cast<int64_t>(cov) * 8;
-                uint4 o; __nv_bfloat16 ob[8];
-                __nv_bfloat16 rb[8];
-                if (residual) {
-                    uint4 rv = *reinterpret_cast<const uint4*>(residual + base);
-                    memcpy(rb, &rv, sizeof(rv));
-                }
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    float y0 = t[0][dx][j], y1 = t[1][dx][j], y2 = t[2][dx][j], y3 = t[3][dx][j];
-                    float res;
-                    if (dy == 0) res = y0 + y1 + y2;
-                    else         res = y1 - y2 - y3;
-                    res += bvals[j];
-                    if (residual) res += __bfloat162float(rb[j]);
-                    ob[j] = __float2bfloat16(res);
-                }
-                memcpy(&o, ob, sizeof(o));
-                *reinterpret_cast<uint4*>(out + base) = o;
-            }
+    const int32_t cvv = Cout >> 1;
+    if (cvsh >= 0) {
+        const int32_t tpb = 256 >> cvsh;                       /* tiles per block */
+        const int32_t tx = blockIdx.x * tpb + (threadIdx.x >> cvsh);
+        if (tx >= tw) return;
+        wino23_output_body(M, bias, residual, out, H, W, Cout, tw, th_t,
+                           blockIdx.y, tx, threadIdx.x & (cvv - 1), ty0);
+    } else {
+        const int64_t total = static_cast<int64_t>(th_t) * tw * cvv;
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < total; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            const int32_t p = static_cast<int32_t>(i / cvv);
+            const int32_t lty = p / tw;
+            wino23_output_body(M, bias, residual, out, H, W, Cout, tw, th_t,
+                               lty, p - lty * tw, static_cast<int32_t>(i - static_cast<int64_t>(p) * cvv), ty0);
         }
     }
 }
@@ -1360,15 +1355,23 @@ struct FditFlux2Vae {
         /* Filter transform once into head of d_im2col. */
         __nv_bfloat16* U = reinterpret_cast<__nv_bfloat16*>(d_im2col);
         {
-            int64_t tot = static_cast<int64_t>(Cout) * (Cin >> 3);
-            int64_t blk = (tot + 255LL) / 256LL;
-            if (blk > 65535LL) blk = 65535LL;
-            vae_wino23_filter_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(cv.w, U, Cout, Cin);
+            const int32_t cvv_f = Cin >> 1;
+            if (((cvv_f & (cvv_f - 1)) == 0) && cvv_f <= 256 && Cout <= 65535) {
+                const int32_t cvsh = ctz_pow2_i32(cvv_f);
+                const int32_t rpb = 256 >> cvsh;
+                const int32_t gx = (Cout + rpb - 1) / rpb;
+                vae_wino23_filter_kernel<<<static_cast<uint32_t>(gx), 256, 0, stream>>>(cv.w, U, Cout, Cin, cvsh);
+            } else {
+                int64_t tot = static_cast<int64_t>(Cout) * cvv_f;
+                int64_t blk = (tot + 255LL) / 256LL;
+                if (blk > 65535LL) blk = 65535LL;
+                vae_wino23_filter_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(cv.w, U, Cout, Cin, -1);
+            }
         }
         cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { *err_out = e; return -1; }
 
-        const int32_t cvv_in = Cin >> 3, cvv_out = Cout >> 3;
+        const int32_t cvv_in = Cin >> 1, cvv_out = Cout >> 1;
         for (int32_t ty0 = 0; ty0 < th_total; ty0 += th_chunk) {
             int32_t th_t = th_total - ty0;
             if (th_t > th_chunk) th_t = th_chunk;
@@ -1409,11 +1412,19 @@ struct FditFlux2Vae {
 
             /* Input transform. */
             {
-                int64_t tot = static_cast<int64_t>(P) * cvv_in;
-                int64_t blk = (tot + 255LL) / 256LL;
-                if (blk > 65535LL) blk = 65535LL;
-                vae_wino23_input_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(
-                    slab_ptr, V, H, W, Cin, tw, th_t, ty0, slab_y0);
+                if (((cvv_in & (cvv_in - 1)) == 0) && cvv_in <= 256 && tw <= 65535 && th_t <= 65535) {
+                    const int32_t cvsh = ctz_pow2_i32(cvv_in);
+                    const int32_t tpb = 256 >> cvsh;
+                    dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
+                    vae_wino23_input_kernel<<<grid, 256, 0, stream>>>(
+                        slab_ptr, V, H, W, Cin, tw, th_t, ty0, slab_y0, cvsh);
+                } else {
+                    int64_t tot = static_cast<int64_t>(P) * cvv_in;
+                    int64_t blk = (tot + 255LL) / 256LL;
+                    if (blk > 65535LL) blk = 65535LL;
+                    vae_wino23_input_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(
+                        slab_ptr, V, H, W, Cin, tw, th_t, ty0, slab_y0, -1);
+                }
             }
             e = cudaGetLastError();
             if (e != cudaSuccess) { *err_out = e; return -1; }
@@ -1424,11 +1435,19 @@ struct FditFlux2Vae {
 
             /* Output inverse transform + bias + residual. */
             {
-                int64_t tot = static_cast<int64_t>(P) * cvv_out;
-                int64_t blk = (tot + 255LL) / 256LL;
-                if (blk > 65535LL) blk = 65535LL;
-                vae_wino23_output_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(
-                    M, cv.b, residual, out, H, W, Cout, tw, th_t, ty0);
+                if (((cvv_out & (cvv_out - 1)) == 0) && cvv_out <= 256 && tw <= 65535 && th_t <= 65535) {
+                    const int32_t cvsh = ctz_pow2_i32(cvv_out);
+                    const int32_t tpb = 256 >> cvsh;
+                    dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
+                    vae_wino23_output_kernel<<<grid, 256, 0, stream>>>(
+                        M, cv.b, residual, out, H, W, Cout, tw, th_t, ty0, cvsh);
+                } else {
+                    int64_t tot = static_cast<int64_t>(P) * cvv_out;
+                    int64_t blk = (tot + 255LL) / 256LL;
+                    if (blk > 65535LL) blk = 65535LL;
+                    vae_wino23_output_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(
+                        M, cv.b, residual, out, H, W, Cout, tw, th_t, ty0, -1);
+                }
             }
             e = cudaGetLastError();
             if (e != cudaSuccess) { *err_out = e; return -1; }
