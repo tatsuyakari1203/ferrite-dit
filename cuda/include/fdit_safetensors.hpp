@@ -75,6 +75,12 @@ struct MappedFile {
         size = static_cast<size_t>(st.st_size);
         void* p = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) { close_file(); return false; }
+#if defined(POSIX_FADV_SEQUENTIAL)
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL); // best-effort readahead hint
+#endif
+#if defined(MADV_SEQUENTIAL)
+        (void)::madvise(p, size, MADV_SEQUENTIAL); // best-effort sequential fault hint
+#endif
         data = static_cast<const uint8_t*>(p);
         return true;
 #endif
@@ -190,6 +196,12 @@ inline bool parse_safetensors_header(
     memcpy(&hdr_len, data, 8);
     if (hdr_len == 0 || hdr_len > (128ULL << 20) || hdr_len > file_size - 8) return false;
     data_base_off = 8 + hdr_len;
+
+    // Pre-size the map to avoid incremental rehash churn on untrusted headers.
+    size_t est = static_cast<size_t>(hdr_len / 96u);
+    if (est < 64u) est = 64u;
+    if (est > 16384u) est = 16384u;
+    out_map.reserve(est);
 
     JsonCursor cur{reinterpret_cast<const char*>(data + 8), static_cast<size_t>(hdr_len), 0};
     if (!cur.consume('{')) return false;
