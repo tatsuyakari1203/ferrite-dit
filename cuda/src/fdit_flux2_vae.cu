@@ -114,6 +114,22 @@ static inline bool vae_use_mid_fp16(int32_t cc_major, int32_t cc_minor) {
     return is_fp16_fast_arch(cc_major, cc_minor);
 }
 
+/* K-18a: strict env toggle (exact "1" match); read dynamically per call for clean runtime A/B. */
+static inline bool vae_no_tail_slab() {
+    const char* e = std::getenv("FDIT_VAE_NO_TAIL_SLAB");
+    return (e != nullptr && e[0] == '1' && e[1] == '\0');
+}
+
+/* K-18a: Winograd 512->512 tail slab size in MiB (FDIT_VAE_WINO_SLAB_512_MB), default 32 (exact 32 MiB L2 fit). */
+static inline int32_t vae_wino_slab_512_mb() {
+    const char* e = std::getenv("FDIT_VAE_WINO_SLAB_512_MB");
+    if (e != nullptr && e[0] >= '0' && e[0] <= '9') {
+        long v = strtol(e, nullptr, 10);
+        if (v >= 16 && v <= 160) return static_cast<int32_t>(v);
+    }
+    return 32;
+}
+
 /* ---- CUDA Kernels (all STACK:0 LOCAL:0, sm_86 + sm_120) ---- */
 
 __device__ __forceinline__ float warp_sum_f32(float v) {
@@ -2305,9 +2321,27 @@ __global__ void vae_bf16_amax_stage1_kernel(
 {
     const int32_t tid = threadIdx.x;
     float m = 0.0f;
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + tid; i < ne;
-         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        float a = fabsf(__bfloat162float(x[i])); if (isfinite(a)) m = fmaxf(m, a);
+    /* K-18a: uint4 fast path (8 bf16/thread, LDG.E.128). */
+    if ((ne & 7) == 0 && (((uintptr_t)x & 15u) == 0u)) {
+        const int64_t nv = ne >> 3;
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + tid; i < nv;
+             i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            const uint4 u = reinterpret_cast<const uint4*>(x)[i];
+            const __nv_bfloat16_raw b[8] = {
+                {static_cast<unsigned short>(u.x & 0xFFFFu)}, {static_cast<unsigned short>(u.x >> 16)},
+                {static_cast<unsigned short>(u.y & 0xFFFFu)}, {static_cast<unsigned short>(u.y >> 16)},
+                {static_cast<unsigned short>(u.z & 0xFFFFu)}, {static_cast<unsigned short>(u.z >> 16)},
+                {static_cast<unsigned short>(u.w & 0xFFFFu)}, {static_cast<unsigned short>(u.w >> 16)} };
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float a = fabsf(__bfloat162float(__nv_bfloat16(b[k]))); if (isfinite(a)) m = fmaxf(m, a);
+            }
+        }
+    } else {
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + tid; i < ne;
+             i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            float a = fabsf(__bfloat162float(x[i])); if (isfinite(a)) m = fmaxf(m, a);
+        }
     }
     m = warp_max_f32(m);
     __shared__ float sw[8];
@@ -2347,6 +2381,37 @@ __global__ void vae_bf16_to_scaled_f16_inplace_kernel(
     int64_t ne)
 {
     const float s = sc[0];
+    /* K-18a: uint4 fast path (8 bf16->8 f16 in-place, LDG/STG.E.128). */
+    if ((ne & 7) == 0 && (((uintptr_t)buf & 15u) == 0u)) {
+        const int64_t nv = ne >> 3;
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < nv;
+             i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            const uint4 u = reinterpret_cast<const uint4*>(buf)[i];
+            const unsigned short b[8] = {
+                static_cast<unsigned short>(u.x & 0xFFFFu), static_cast<unsigned short>(u.x >> 16),
+                static_cast<unsigned short>(u.y & 0xFFFFu), static_cast<unsigned short>(u.y >> 16),
+                static_cast<unsigned short>(u.z & 0xFFFFu), static_cast<unsigned short>(u.z >> 16),
+                static_cast<unsigned short>(u.w & 0xFFFFu), static_cast<unsigned short>(u.w >> 16) };
+            unsigned short hb[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                uint32_t uu = static_cast<uint32_t>(b[k]) << 16;   /* BF16 -> F32 bits */
+                float f = 0.0f; memcpy(&f, &uu, 4);
+                f *= s;
+                if (isnan(f)) f = 0.0f;
+                else if (!isfinite(f)) f = (f > 0.0f) ? 65504.0f : -65504.0f;
+                else if (f > 65504.0f) f = 65504.0f; else if (f < -65504.0f) f = -65504.0f;
+                hb[k] = __half_as_ushort(__float2half_rn(f));
+            }
+            uint4 ou;
+            ou.x = static_cast<unsigned int>(hb[0]) | (static_cast<unsigned int>(hb[1]) << 16);
+            ou.y = static_cast<unsigned int>(hb[2]) | (static_cast<unsigned int>(hb[3]) << 16);
+            ou.z = static_cast<unsigned int>(hb[4]) | (static_cast<unsigned int>(hb[5]) << 16);
+            ou.w = static_cast<unsigned int>(hb[6]) | (static_cast<unsigned int>(hb[7]) << 16);
+            reinterpret_cast<uint4*>(buf)[i] = ou;
+        }
+        return;
+    }
     /* K-17a bugfix: grid-stride loop (cblk capped at 4096; N*D up to 8,388,608) + finite clamp. */
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < ne;
          idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -2381,10 +2446,30 @@ __global__ void vae_online_softmax_f16_kernel(
     const __half* sr = S + static_cast<int64_t>(r) * kb;
     __half* pr = P + static_cast<int64_t>(r) * kb;
 
+    /* K-18a: uint4 fast path (8 elems/thread, LDG.E.128) when kb%8==0 and S/P 16B-aligned. */
+    const bool vecF = ((kb & 7) == 0) && ((((uintptr_t)S | (uintptr_t)P) & 15u) == 0u);
     float lm = -INFINITY;
-    for (int32_t j = threadIdx.x; j < kb; j += blockDim.x) {
-        float v = __half2float(sr[j]) * eff_scale;
-        lm = fmaxf(lm, v);
+    if (vecF) {
+        const int32_t nv = kb >> 3;
+        for (int32_t j = threadIdx.x; j < nv; j += blockDim.x) {
+            const uint4 u = reinterpret_cast<const uint4*>(sr)[j];
+            const __half2_raw hr[4] = {
+                {static_cast<unsigned short>(u.x & 0xFFFFu), static_cast<unsigned short>(u.x >> 16)},
+                {static_cast<unsigned short>(u.y & 0xFFFFu), static_cast<unsigned short>(u.y >> 16)},
+                {static_cast<unsigned short>(u.z & 0xFFFFu), static_cast<unsigned short>(u.z >> 16)},
+                {static_cast<unsigned short>(u.w & 0xFFFFu), static_cast<unsigned short>(u.w >> 16)} };
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 f = __half22float2(__half2(hr[k]));
+                lm = fmaxf(lm, fmaxf(f.x, f.y));
+            }
+        }
+        if (lm > -INFINITY && isfinite(lm)) lm *= eff_scale;   /* eff_scale > 0: scale once after max */
+    } else {
+        for (int32_t j = threadIdx.x; j < kb; j += blockDim.x) {
+            float v = __half2float(sr[j]) * eff_scale;
+            lm = fmaxf(lm, v);
+        }
     }
     lm = warp_max_f32(lm);
     __shared__ float sw[8];
@@ -2408,10 +2493,48 @@ __global__ void vae_online_softmax_f16_kernel(
     float nm = s_new_m;
 
     float ls = 0.0f;
-    for (int32_t j = threadIdx.x; j < kb; j += blockDim.x) {
-        float e = isfinite(nm) ? expf(__half2float(sr[j]) * eff_scale - nm) : 0.0f;
-        ls += e;
-        pr[j] = __float2half_rn(e);
+    if (vecF) {
+        const float kLog2E = 1.4426950408889634f;
+        const float sc2 = eff_scale * kLog2E;
+        const float nm2 = nm * kLog2E;
+        const int32_t nv = kb >> 3;
+        for (int32_t j = threadIdx.x; j < nv; j += blockDim.x) {
+            const uint4 u = reinterpret_cast<const uint4*>(sr)[j];
+            const __half2_raw hr[4] = {
+                {static_cast<unsigned short>(u.x & 0xFFFFu), static_cast<unsigned short>(u.x >> 16)},
+                {static_cast<unsigned short>(u.y & 0xFFFFu), static_cast<unsigned short>(u.y >> 16)},
+                {static_cast<unsigned short>(u.z & 0xFFFFu), static_cast<unsigned short>(u.z >> 16)},
+                {static_cast<unsigned short>(u.w & 0xFFFFu), static_cast<unsigned short>(u.w >> 16)} };
+            const float v[8] = {
+                __low2float(__half2(hr[0])), __high2float(__half2(hr[0])),
+                __low2float(__half2(hr[1])), __high2float(__half2(hr[1])),
+                __low2float(__half2(hr[2])), __high2float(__half2(hr[2])),
+                __low2float(__half2(hr[3])), __high2float(__half2(hr[3])) };
+            const float e[8] = {
+                isfinite(nm) ? exp2f(fmaf(v[0], sc2, -nm2)) : 0.0f, isfinite(nm) ? exp2f(fmaf(v[1], sc2, -nm2)) : 0.0f,
+                isfinite(nm) ? exp2f(fmaf(v[2], sc2, -nm2)) : 0.0f, isfinite(nm) ? exp2f(fmaf(v[3], sc2, -nm2)) : 0.0f,
+                isfinite(nm) ? exp2f(fmaf(v[4], sc2, -nm2)) : 0.0f, isfinite(nm) ? exp2f(fmaf(v[5], sc2, -nm2)) : 0.0f,
+                isfinite(nm) ? exp2f(fmaf(v[6], sc2, -nm2)) : 0.0f, isfinite(nm) ? exp2f(fmaf(v[7], sc2, -nm2)) : 0.0f };
+            ls += e[0] + e[1] + e[2] + e[3] + e[4] + e[5] + e[6] + e[7];
+            uint4 ou;
+            __half2_raw o[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const __half2 h = __float22half2_rn(make_float2(e[2 * k], e[2 * k + 1]));
+                o[k] = __half2_raw(h);
+            }
+            ou.x = static_cast<unsigned int>(o[0].x) | (static_cast<unsigned int>(o[0].y) << 16);
+            ou.y = static_cast<unsigned int>(o[1].x) | (static_cast<unsigned int>(o[1].y) << 16);
+            ou.z = static_cast<unsigned int>(o[2].x) | (static_cast<unsigned int>(o[2].y) << 16);
+            ou.w = static_cast<unsigned int>(o[3].x) | (static_cast<unsigned int>(o[3].y) << 16);
+            reinterpret_cast<uint4*>(pr)[j] = ou;
+        }
+    } else {
+        for (int32_t j = threadIdx.x; j < kb; j += blockDim.x) {
+            float e = isfinite(nm) ? expf(__half2float(sr[j]) * eff_scale - nm) : 0.0f;
+            ls += e;
+            pr[j] = __float2half_rn(e);
+        }
     }
     ls = warp_sum_f32(ls);
     if (lane == 0) sw[warp] = ls;
@@ -2747,6 +2870,18 @@ static void vae_disk_save(const std::string& key, int idx, uint64_t sig) {
 /* K-14c: per-device one-time claim mask for the overlapped cuBLASLt warmup thread. */
 static std::atomic<uint64_t> g_vae_lt_warmed_mask{0};
 
+/* K-18a: hidden C++ helper (NOT FDIT_API!) for marking a device's LT warmup claimed. */
+namespace fdit_detail {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+void vae_mark_lt_warmed(int dev_id) {
+    if (dev_id >= 0 && dev_id < 64) {
+        g_vae_lt_warmed_mask.fetch_or(1ULL << dev_id, std::memory_order_release);
+    }
+}
+} /* namespace fdit_detail */
+
 /* K-14c: one-time cuBLASLt warmup body (runs on a background thread overlapped with the
  * Phase-2 weight transpose/H2D). Loads the BF16->BF16 (+bias) and BF16->F32 cubins lazily
  * so the first fdit_flux2_vae_decode_hann_rgb8 no longer pays ~88 ms of cold cubin loading.
@@ -2873,6 +3008,9 @@ struct FditFlux2Vae {
     size_t cap_z_elems = 0; /* max 128 * th * tw */
     size_t im2col_bytes = 0;
     size_t scratch_bytes = 0;
+    /* K-18a: byte sizes of d_buf_a / d_buf_b (tail-slab borrowing, +0.0 MiB VRAM). */
+    size_t buf_a_bytes = 0;
+    size_t buf_b_bytes = 0;
     __nv_bfloat16* d_buf_a = nullptr;  /* cap_pix * 256 * 2 (512M @ tile=64, 288M @ tile=48) */
     __nv_bfloat16* d_buf_b = nullptr;  /* cap_pix * 128 * 2 (256M @ tile=64, 144M @ tile=48) */
     uint8_t*       d_im2col = nullptr; /* L2-adaptive 24 MiB (<40 MiB L2) / 48 MiB (>=40 MiB L2) chunked norm-slab + im2col / online-softmax */
@@ -2936,6 +3074,7 @@ struct FditFlux2Vae {
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         cf(d_buf_a); cf(d_buf_b); cf(d_im2col); cf(d_z_tile); cf(d_rgb_tile);
         cap_pix = 0; cap_z_elems = 0; im2col_bytes = 0; scratch_bytes = 0;
+        buf_a_bytes = 0; buf_b_bytes = 0;   /* K-18a */
         free_host_helpers();   /* K-10a: 0 B GPU/host leak on scratch teardown */
     }
 
@@ -2974,8 +3113,53 @@ struct FditFlux2Vae {
         cap_pix = need_pix;
         cap_z_elems = need_z;
         im2col_bytes = need_im2col;
+        buf_a_bytes = ba;   /* K-18a: tail-slab bookkeeping (+0.0 MiB VRAM) */
+        buf_b_bytes = bb;
         scratch_bytes = ba + bb + need_im2col + zb + rb + lt_ws_bytes;
         return true;
+    }
+
+    /* K-18a: mathematically airtight tail-slab picker using uintptr_t total ordering (no UB
+     * on unrelated pointer comparisons). Borrows dead tail bytes of d_buf_a/d_buf_b (+0 MiB VRAM). */
+    struct TailSlab { uint8_t* base; size_t cap; };
+    TailSlab pick_disjoint_tail_slab(const void* p0, size_t n0, const void* p1, size_t n1,
+                                     const void* p2, size_t n2, size_t want_bytes) {
+        const void* ops[3] = { p0, p1, p2 };
+        const size_t osz[3] = { n0, n1, n2 };
+        struct Cand { void* base; size_t bytes; };
+        const Cand cands[2] = { { d_buf_a, buf_a_bytes }, { d_buf_b, buf_b_bytes } };
+        for (const Cand& c : cands) {
+            if (c.base == nullptr || c.bytes == 0 || want_bytes > c.bytes) continue;
+            const uintptr_t blo = reinterpret_cast<uintptr_t>(c.base);
+            if (c.bytes > UINTPTR_MAX - blo) continue;
+            const uintptr_t bhi = blo + c.bytes;
+            uintptr_t used_end = blo;
+            bool bad_op = false;
+            for (int i = 0; i < 3; ++i) {
+                if (ops[i] == nullptr || osz[i] == 0) continue;
+                const uintptr_t plo = reinterpret_cast<uintptr_t>(ops[i]);
+                if (osz[i] > UINTPTR_MAX - plo) { bad_op = true; break; }
+                const uintptr_t phi = plo + osz[i];
+                if (plo < bhi && phi > blo) {
+                    const uintptr_t e = (phi < bhi) ? phi : bhi;
+                    if (e > used_end) used_end = e;
+                }
+            }
+            if (bad_op) continue;
+            const size_t used_aligned = align_up(static_cast<size_t>(used_end - blo));
+            if (used_aligned >= c.bytes || (c.bytes - used_aligned) < want_bytes) continue;
+            const uintptr_t tail_lo = blo + used_aligned;
+            const uintptr_t tail_hi = tail_lo + want_bytes;
+            bool clash = false;
+            for (int i = 0; i < 3; ++i) {
+                if (ops[i] == nullptr || osz[i] == 0) continue;
+                const uintptr_t plo = reinterpret_cast<uintptr_t>(ops[i]);
+                const uintptr_t phi = plo + osz[i];
+                if (plo < tail_hi && phi > tail_lo) { clash = true; break; }
+            }
+            if (!clash) return TailSlab{ static_cast<uint8_t*>(c.base) + used_aligned, want_bytes };
+        }
+        return TailSlab{ d_im2col, im2col_bytes };
     }
 
     /* Row-major D[M, N] = X[M, K] @ W[N, K]^T (when pv_mode==false)
@@ -3286,7 +3470,40 @@ struct FditFlux2Vae {
                                 ((residual == nullptr) || ((reinterpret_cast<uintptr_t>(residual) & 7u) == 0u)) &&
                                 ((reinterpret_cast<uintptr_t>(cv.b) & 15u) == 0u);
             if (f16_ok) {
-                __half* U = reinterpret_cast<__half*>(d_im2col);
+                /* K-18a: borrow dead tail bytes of d_buf_a/d_buf_b for L2-optimal 512->512 Winograd
+                 * slab (+0.0 MiB VRAM). Fixes the 4 KiB slack P=384->768 wave-tail cliff on small-L2
+                 * archs (im2col < 40 MiB); sm_80 A100 (48 MiB) & BF16 fallback stay untouched. */
+                uint8_t* slab_base = d_im2col;
+                size_t slab_cap = im2col_bytes;
+                int32_t th_chunk_f16 = th_chunk;
+                if (!vae_no_tail_slab() && im2col_bytes < (40ULL << 20) && Cin == 512 && Cout == 512) {
+                    const size_t want_bytes = (size_t(vae_wino_slab_512_mb()) << 20) + 16384u;
+                    if (want_bytes > im2col_bytes) {
+                        const size_t x_bytes   = size_t(H) * W * Cin * 2u;
+                        const size_t out_bytes = size_t(H) * W * Cout * 2u;
+                        const size_t res_bytes = (residual != nullptr) ? out_bytes : 0u;
+                        TailSlab ts = pick_disjoint_tail_slab(x, x_bytes, out, out_bytes, residual, res_bytes, want_bytes);
+                        if (ts.cap >= want_bytes && ts.cap > u_bytes + slack) {
+                            const size_t avail_f16 = ts.cap - u_bytes - slack;
+                            int32_t tc = static_cast<int32_t>(avail_f16 / per_trow);
+                            if (tc > th_total) tc = th_total;
+                            while (tc >= 1) {
+                                int32_t sh = (2 * tc + 2 < H) ? (2 * tc + 2) : H;
+                                size_t v_b = align_up(16ULL * static_cast<size_t>(tc) * tw * Cin * 2ULL);
+                                size_t m_b = align_up(16ULL * static_cast<size_t>(tc) * tw * static_cast<size_t>(Cout) * 2ULL);
+                                size_t n_b = opt_gn ? align_up(static_cast<size_t>(sh) * static_cast<size_t>(W) * Cin * 2ULL) : 0ULL;
+                                if (u_bytes + v_b + ((m_b > n_b) ? m_b : n_b) <= ts.cap) break;
+                                --tc;
+                            }
+                            if (tc > th_chunk) {
+                                slab_base = ts.base;
+                                slab_cap = ts.cap;
+                                th_chunk_f16 = tc;
+                            }
+                        }
+                    }
+                }
+                __half* U = reinterpret_cast<__half*>(slab_base);
                 {
                     /* K-17a bugfix: f16 filter kernels index ci2 pairs (Cin>>1), not Cin>>2! */
                     const int32_t cvv = Cin >> 1;
@@ -3299,9 +3516,9 @@ struct FditFlux2Vae {
                 }
                 cudaError_t fe = cudaGetLastError();
                 if (fe != cudaSuccess) { *err_out = fe; return -1; }
-                for (int32_t ty0 = 0; ty0 < th_total; ty0 += th_chunk) {
+                for (int32_t ty0 = 0; ty0 < th_total; ty0 += th_chunk_f16) {
                     int32_t th_t = th_total - ty0;
-                    if (th_t > th_chunk) th_t = th_chunk;
+                    if (th_t > th_chunk_f16) th_t = th_chunk_f16;
                     const int32_t P = th_t * tw;
                     int32_t slab_y0 = (ty0 > 0) ? (2 * ty0 - 1) : 0;
                     int32_t slab_y1 = (2 * (ty0 + th_t) + 1 < H) ? (2 * (ty0 + th_t) + 1) : H;
@@ -3310,13 +3527,13 @@ struct FditFlux2Vae {
                     const size_t m_b = align_up(16ULL * static_cast<size_t>(P) * static_cast<size_t>(Cout) * 2ULL);
                     const size_t n_b = opt_gn ? align_up(static_cast<size_t>(slab_h) * static_cast<size_t>(W) * Cin * 2ULL) : 0ULL;
                     const size_t shared_b = (m_b > n_b) ? m_b : n_b;
-                    if (u_bytes + v_b + shared_b > im2col_bytes) {
+                    if (u_bytes + v_b + shared_b > slab_cap) {
                         if (ty0 == 0) return 0;
                         *err_out = cudaErrorMemoryAllocation;
                         return -1;
                     }
-                    __half* V = reinterpret_cast<__half*>(d_im2col + u_bytes);
-                    __nv_bfloat16* shared_ptr = reinterpret_cast<__nv_bfloat16*>(d_im2col + u_bytes + v_b);
+                    __half* V = reinterpret_cast<__half*>(slab_base + u_bytes);
+                    __nv_bfloat16* shared_ptr = reinterpret_cast<__nv_bfloat16*>(slab_base + u_bytes + v_b);
                     const __nv_bfloat16* slab_ptr = x + static_cast<int64_t>(slab_y0) * W * Cin;
                     if (opt_gn) {
                         __nv_bfloat16* norm_slab = shared_ptr;
@@ -4045,27 +4262,38 @@ struct FditFlux2Vae {
          * then FP16 C16F QKT/PV GEMMs + FP16 online softmax + FP32 accumulate + BF16 finalize.
          * All scratch lives inside d_im2col (>=24 MiB guaranteed): kQBlk=1024 needs ~19.1 MiB. */
         /* K-17a bugfix: verify the FP16 slab actually fits in d_im2col before committing; else BF16 path. */
-        const int32_t kQBlkF_chk = (im2col_bytes >= (20ULL << 20)) ? 1024 : 512;
         const int32_t kKBlkF_chk = 4096;
-        size_t end_off_chk = align_up(128u * 4u) + 3u * align_up(4u)
-            + 2u * align_up(size_t(kQBlkF_chk) * kKBlkF_chk * 2u)
-            + align_up(size_t(kQBlkF_chk) * D * 2u) + align_up(size_t(kQBlkF_chk) * D * 4u)
-            + 3u * align_up(size_t(kQBlkF_chk) * 4u);
-        if (vae_use_mid_fp16(cc_major, cc_minor) && end_off_chk <= im2col_bytes) {
+        auto end_off_for = [&](int32_t qb, int32_t kb) -> size_t {
+            return align_up(128u * 4u) + 3u * align_up(4u)
+                + 2u * align_up(size_t(qb) * kb * 2u)
+                + align_up(size_t(qb) * D * 2u) + align_up(size_t(qb) * D * 4u)
+                + 3u * align_up(size_t(qb) * 4u);
+        };
+        int32_t kQBlkF_chk = (im2col_bytes >= (20ULL << 20)) ? 1024 : 512;
+        uint8_t* mid_base = d_im2col;
+        size_t mid_cap = im2col_bytes;
+        /* K-18a: borrow dead tail of d_buf_a/d_buf_b for kQBlkF=2048 on exact 2048-mult tiles (+0 MiB VRAM). */
+        if (!vae_no_tail_slab() && N >= 8192 && (N & 2047) == 0) {
+            const size_t want = end_off_for(2048, kKBlkF_chk);
+            TailSlab ts = pick_disjoint_tail_slab(d_buf_a, size_t(N) * D * 2u, d_buf_b, 4u * stride_e * 2u, nullptr, 0, want);
+            if (ts.cap >= want) { mid_base = ts.base; mid_cap = ts.cap; kQBlkF_chk = 2048; }
+        }
+        const size_t end_off_chk = end_off_for(kQBlkF_chk, kKBlkF_chk);
+        if (vae_use_mid_fp16(cc_major, cc_minor) && end_off_chk <= mid_cap) {
             const int32_t kQBlkF = kQBlkF_chk;
             const int32_t kKBlkF = kKBlkF_chk;
             size_t off = 0;
-            float* d_amax_part = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + 128u * 4u);
-            float* d_qsc = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + 4u);
-            float* d_ksc = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + 4u);
-            float* d_vsc = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + 4u);
-            __half* d_s_h    = reinterpret_cast<__half*>(d_im2col + off); off = align_up(off + size_t(kQBlkF) * kKBlkF * 2u);
-            __half* d_p_h    = reinterpret_cast<__half*>(d_im2col + off); off = align_up(off + size_t(kQBlkF) * kKBlkF * 2u);
-            __half* d_otmp_h = reinterpret_cast<__half*>(d_im2col + off); off = align_up(off + size_t(kQBlkF) * D * 2u);
-            float* d_o_acc   = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + size_t(kQBlkF) * D * 4u);
-            float* d_rm = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + size_t(kQBlkF) * 4u);
-            float* d_rl = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + size_t(kQBlkF) * 4u);
-            float* d_ra = reinterpret_cast<float*>(d_im2col + off);
+            float* d_amax_part = reinterpret_cast<float*>(mid_base + off); off = align_up(off + 128u * 4u);
+            float* d_qsc = reinterpret_cast<float*>(mid_base + off); off = align_up(off + 4u);
+            float* d_ksc = reinterpret_cast<float*>(mid_base + off); off = align_up(off + 4u);
+            float* d_vsc = reinterpret_cast<float*>(mid_base + off); off = align_up(off + 4u);
+            __half* d_s_h    = reinterpret_cast<__half*>(mid_base + off); off = align_up(off + size_t(kQBlkF) * kKBlkF * 2u);
+            __half* d_p_h    = reinterpret_cast<__half*>(mid_base + off); off = align_up(off + size_t(kQBlkF) * kKBlkF * 2u);
+            __half* d_otmp_h = reinterpret_cast<__half*>(mid_base + off); off = align_up(off + size_t(kQBlkF) * D * 2u);
+            float* d_o_acc   = reinterpret_cast<float*>(mid_base + off); off = align_up(off + size_t(kQBlkF) * D * 4u);
+            float* d_rm = reinterpret_cast<float*>(mid_base + off); off = align_up(off + size_t(kQBlkF) * 4u);
+            float* d_rl = reinterpret_cast<float*>(mid_base + off); off = align_up(off + size_t(kQBlkF) * 4u);
+            float* d_ra = reinterpret_cast<float*>(mid_base + off);
 
             int64_t cblk = (ne + 255LL) / 256LL; if (cblk > 4096LL) cblk = 4096LL;
             struct { __nv_bfloat16* p; float* sc; float tmax; } conv[3] = {
@@ -4123,13 +4351,13 @@ struct FditFlux2Vae {
         constexpr int32_t kQBlk = 512;
         constexpr int32_t kKBlk = 4096;
         size_t off = 0;
-        float* d_s         = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + size_t(kQBlk) * kKBlk * 4u);
-        __nv_bfloat16* d_p = reinterpret_cast<__nv_bfloat16*>(d_im2col + off); off = align_up(off + size_t(kQBlk) * kKBlk * 2u);
-        float* d_o_acc     = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + size_t(kQBlk) * D * 4u);
-        float* d_o_tmp     = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + size_t(kQBlk) * D * 4u);
-        float* d_rm        = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + size_t(kQBlk) * 4u);
-        float* d_rl        = reinterpret_cast<float*>(d_im2col + off); off = align_up(off + size_t(kQBlk) * 4u);
-        float* d_ra        = reinterpret_cast<float*>(d_im2col + off);
+        float* d_s         = reinterpret_cast<float*>(mid_base + off); off = align_up(off + size_t(kQBlk) * kKBlk * 4u);
+        __nv_bfloat16* d_p = reinterpret_cast<__nv_bfloat16*>(mid_base + off); off = align_up(off + size_t(kQBlk) * kKBlk * 2u);
+        float* d_o_acc     = reinterpret_cast<float*>(mid_base + off); off = align_up(off + size_t(kQBlk) * D * 4u);
+        float* d_o_tmp     = reinterpret_cast<float*>(mid_base + off); off = align_up(off + size_t(kQBlk) * D * 4u);
+        float* d_rm        = reinterpret_cast<float*>(mid_base + off); off = align_up(off + size_t(kQBlk) * 4u);
+        float* d_rl        = reinterpret_cast<float*>(mid_base + off); off = align_up(off + size_t(kQBlk) * 4u);
+        float* d_ra        = reinterpret_cast<float*>(mid_base + off);
 
         const float scale = rsqrtf(static_cast<float>(D));
         __nv_bfloat16* d_aout = d_norm; /* reuse dead d_norm */
@@ -4555,7 +4783,19 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
             for (std::thread& w : workers) w.join();
 
             if (!ok.load()) { delete vae; return -6; }
-            if (cudaMemcpy(d_blob, h_blob.get(), total_bytes, cudaMemcpyHostToDevice) != cudaSuccess) { delete vae; return -5; }
+            /* K-18c: upload 94.8 MiB weight blob on a non-blocking stream so overlapped preload
+             * (K-17d) never synchronizes with or stalls the caller's default DiT compute stream. */
+            cudaStream_t up_st = nullptr;
+            cudaError_t ue = cudaSuccess;
+            if (cudaStreamCreateWithFlags(&up_st, cudaStreamNonBlocking) == cudaSuccess) {
+                ue = cudaMemcpyAsync(d_blob, h_blob.get(), total_bytes, cudaMemcpyHostToDevice, up_st);
+                if (ue == cudaSuccess) ue = cudaStreamSynchronize(up_st);
+                cudaStreamDestroy(up_st);
+            } else {
+                (void)cudaGetLastError();
+                ue = cudaMemcpy(d_blob, h_blob.get(), total_bytes, cudaMemcpyHostToDevice);
+            }
+            if (ue != cudaSuccess) { delete vae; return -5; }
             for (const Patch& pt : patches) {
                 *pt.target = static_cast<uint8_t*>(d_blob) + pt.offset;
             }

@@ -52,6 +52,7 @@ FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_prestats_bf16(
     const void* qkv_bf16, void* out_bf16, void* workspace, size_t workspace_bytes,
     int32_t N, int32_t num_heads, int32_t enable_sol, float sol_tau, float k_sim_thr,
     cudaStream_t stream);
+FDIT_DETAIL_HIDDEN void vae_mark_lt_warmed(int dev_id);
 } /* namespace fdit_detail */
 
 namespace {
@@ -1296,26 +1297,34 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                                         cudaError_t em = cudaMemsetAsync(ws_base, 0, (ws_cap >= (10ULL << 20)) ? (1280u << 10) : 4096u, wst);
                                         cudaError_t eg = fdit_bf16_gemm_bf16(lt_h, ws_base, ws_base + 1024u, ws_base + 2048u,
                                                                              ws_base + 4096u, (1ULL << 20), 1, 16, 16, wst);
+                                        bool warmed_vae = false;
                                         if (em == cudaSuccess && eg == cudaSuccess) {
                                             /* Phase K-14b: extra BF16->F32 / EPILOGUE_BIAS / PV variants when we have >=10 MiB. */
                                             if (ws_cap >= (10ULL << 20)) {
-                                                (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 128, 128, false, false, true, wst);
-                                                (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 256, 512, true, false, false, wst);
-                                                (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 512, 256, true, true, false, wst);
-                                                /* Phase K-18b: FP16 (CUBLAS_COMPUTE_16F) warmup on GeForce/RTX 2:1 archs only. */
+                                                /* Phase K-14b / K-18b: warm only the active arch's VAE variants so
+                                                 * lt_warmup_thread finishes well inside the ~455 ms PCIe upload (+0 ms LOAD!). */
+                                                bool w0 = warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 128, 128, false, false, true, wst);
                                                 int cc_maj = 0, cc_min = 0;
-                                                if (cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev_id) == cudaSuccess &&
+                                                const bool fp16_arch =
+                                                    cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev_id) == cudaSuccess &&
                                                     cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev_id) == cudaSuccess &&
-                                                    ((cc_maj == 8 && cc_min >= 6) || cc_maj >= 12)) {
-                                                    (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 128, 128, false, false, false, wst, /*fp16_c16f=*/true);
-                                                    (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 256, 512, false, false, false, wst, /*fp16_c16f=*/true);
-                                                    (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 512, 256, false, true, false, wst, /*fp16_c16f=*/true);
+                                                    ((cc_maj == 8 && cc_min >= 6) || cc_maj >= 12);
+                                                if (fp16_arch) {
+                                                    bool f0 = warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 128, 128, false, false, false, wst, /*fp16_c16f=*/true);
+                                                    warmed_vae = w0 && f0;
+                                                } else {
+                                                    bool w1 = warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 256, 512, true, false, false, wst);
+                                                    bool w2 = warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 512, 256, true, true, false, wst);
+                                                    warmed_vae = w0 && w1 && w2;
                                                 }
                                                 (void)cudaGetLastError(); /* clear non-fatal heuristic errors */
                                             }
                                         }
                                         cudaError_t es = cudaStreamSynchronize(wst); /* unconditional: drain before destroy */
-                                        if (em == cudaSuccess && eg == cudaSuccess && es == cudaSuccess) ok = true;
+                                        if (em == cudaSuccess && eg == cudaSuccess && es == cudaSuccess) {
+                                            ok = true;
+                                            if (warmed_vae) fdit_detail::vae_mark_lt_warmed(dev_id);
+                                        }
                                         cudaStreamDestroy(wst);
                                     }
                                 }
