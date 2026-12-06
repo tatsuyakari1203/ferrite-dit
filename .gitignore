@@ -9,5 +9,6 @@ __pycache__/
 *.safetensors
 *.pt
 *.png
+!docs/assets/charts/*.png
 cuda/build/
 .pytest_cache/
