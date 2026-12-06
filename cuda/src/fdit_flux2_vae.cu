@@ -87,6 +87,12 @@ __device__ __forceinline__ float warp_max_f32(float v) {
     return v;
 }
 
+__device__ __forceinline__ int32_t ctz_pow2_dev_i32(int32_t v) {
+    int32_t s = 0;
+    while (v > 1) { v >>= 1; ++s; }
+    return s;
+}
+
 __device__ __forceinline__ float silu_f32(float x) {
     /* MUFU.EX2 fast path (__expf) instead of libdevice expf; PSNR gate verified. */
     return x / (1.0f + __expf(-x));
@@ -1472,6 +1478,24 @@ __global__ void vae_attn_accum_kernel(
     const float* __restrict__ row_alpha,
     int32_t qb, int32_t D)
 {
+    /* K-11a: vectorized float4 path when D is a power-of-two multiple of 4 and both buffers 16B-aligned;
+     * row index via shift (ctz_pow2_i32(D>>2)) -> ZERO 64-bit idx/D division. Scalar fallback otherwise. */
+    const bool vec = (D > 0) && ((D & 3) == 0) && ((D & (D - 1)) == 0) &&
+                     ((((uintptr_t)o_acc) | ((uintptr_t)o_tmp)) & 15u) == 0u;
+    if (vec) {
+        const int32_t sh = ctz_pow2_dev_i32(D >> 2);
+        const int64_t total4 = static_cast<int64_t>(qb) * (D >> 2);
+        const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx >= total4) return;
+        const int32_t r = static_cast<int32_t>(idx >> sh);
+        const float ra = row_alpha[r];
+        const float4 a = reinterpret_cast<const float4*>(o_acc)[idx];
+        const float4 t = reinterpret_cast<const float4*>(o_tmp)[idx];
+        float4 o;
+        o.x = a.x * ra + t.x; o.y = a.y * ra + t.y; o.z = a.z * ra + t.z; o.w = a.w * ra + t.w;
+        reinterpret_cast<float4*>(o_acc)[idx] = o;
+        return;
+    }
     int64_t total = static_cast<int64_t>(qb) * D;
     int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
@@ -2607,8 +2631,7 @@ struct FditFlux2Vae {
         for (int32_t q0 = 0; q0 < N; q0 += kQBlk) {
             int32_t qb = (N - q0 < kQBlk) ? (N - q0) : kQBlk;
             vae_attn_init_rows_kernel<<<(qb + 63) / 64, 64, 0, stream>>>(d_rm, d_rl, qb);
-            e = cudaMemsetAsync(d_o_acc, 0, static_cast<size_t>(qb) * D * sizeof(float), stream);
-            if (e != cudaSuccess) return e;
+            /* K-11a: k0==0 GEMM writes d_o_acc directly (beta=0) -> skip memset AND accum kernel. */
             const __nv_bfloat16* qp = d_q + static_cast<int64_t>(q0) * D;
             for (int32_t k0 = 0; k0 < N; k0 += kKBlk) {
                 int32_t kb = (N - k0 < kKBlk) ? (N - k0) : kKBlk;
@@ -2618,10 +2641,15 @@ struct FditFlux2Vae {
                 if (e != cudaSuccess) return e;
                 vae_online_softmax_kernel<<<static_cast<uint32_t>(qb), 256, 0, stream>>>(
                     d_s, d_p, d_rm, d_rl, d_ra, qb, kb, scale);
-                e = run_gemm(d_p, vp, d_o_tmp, qb, D, kb, /*out_f32=*/true, /*pv_mode=*/true, /*beta1=*/false, nullptr, stream);
+                e = run_gemm(d_p, vp, (k0 == 0) ? d_o_acc : d_o_tmp, qb, D, kb, /*out_f32=*/true, /*pv_mode=*/true, /*beta1=*/false, nullptr, stream);
                 if (e != cudaSuccess) return e;
-                int32_t qd = qb * D;
-                vae_attn_accum_kernel<<<(qd + 255) / 256, 256, 0, stream>>>(d_o_acc, d_o_tmp, d_ra, qb, D);
+                if (k0 > 0) {
+                    /* K-11a fix: 4x-fewer idle threads when the kernel's float4 vec path applies (D pow2-mult-of-4, 16B-aligned). */
+                    const bool dvec = (D > 0) && ((D & 3) == 0) && ((D & (D - 1)) == 0) &&
+                                      ((((uintptr_t)d_o_acc) | ((uintptr_t)d_o_tmp)) & 15u) == 0u;
+                    const int64_t qd = dvec ? (static_cast<int64_t>(qb) * (D >> 2)) : (static_cast<int64_t>(qb) * D);
+                    vae_attn_accum_kernel<<<static_cast<uint32_t>((qd + 255) / 256), 256, 0, stream>>>(d_o_acc, d_o_tmp, d_ra, qb, D);
+                }
             }
             int32_t qd = qb * D;
             vae_attn_finalize_kernel<<<(qd + 255) / 256, 256, 0, stream>>>(
@@ -2731,13 +2759,31 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
         }
 
         const uint8_t* raw = mf.data + data_base;
-        auto upload = [&](const void* src, size_t nb, void** dst) -> bool {
-            void* p = nullptr;
-            if (cudaMalloc(&p, nb) != cudaSuccess) return false;
-            if (cudaMemcpy(p, src, nb, cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(p); return false; }
-            vae->weight_allocs.push_back(p);
-            vae->weights_bytes += nb;
-            *dst = p;
+        /* K-11a fix: two-phase deferred packer. Phase 1 validates headers + reserves offsets (ZERO big allocs);
+         * phase 2 does ONE uninit host alloc + ONE cudaMalloc + ONE parallel transpose pool + ONE cudaMemcpy. */
+        size_t total_bytes = 0;
+        struct Patch { void** target; size_t offset; };
+        std::vector<Patch> patches;
+        struct SmallCopy { size_t offset; std::vector<uint8_t> data; };
+        std::vector<SmallCopy> small_copies;   /* tiny bn/gn/bias tensors, total < 1 MiB */
+        struct ConvJob { fdit::StTensorInfo info; size_t w_off; int32_t co, co_pad, ci, ksz; };
+        std::vector<ConvJob> conv_jobs;
+
+        auto reserve = [&](size_t nb) -> size_t {
+            if (total_bytes > SIZE_MAX - kAlign) return SIZE_MAX;
+            const size_t off = align_up(total_bytes);
+            if (off > SIZE_MAX - nb) return SIZE_MAX;   /* align_up overflow guard */
+            total_bytes = off + nb;
+            return off;
+        };
+        auto stage_small = [&](const void* src, size_t nb, void** dst_field) -> bool {
+            const size_t off = reserve(nb);
+            if (off == SIZE_MAX) return false;
+            SmallCopy sc; sc.offset = off; sc.data.resize(nb);
+            if (nb > 0u) memcpy(sc.data.data(), src, nb);
+            small_copies.push_back(std::move(sc));
+            patches.push_back(Patch{dst_field, off});
+            vae->weights_bytes += nb;   /* preserve exact reported byte count */
             return true;
         };
 
@@ -2750,10 +2796,8 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
         auto load_gn = [&](const std::string& prefix, int32_t C, GnW& dst) -> bool {
             std::vector<float> hw, hb;
             if (!load_vec_f32(prefix + ".weight", C, hw) || !load_vec_f32(prefix + ".bias", C, hb)) return false;
-            void *dw = nullptr, *db = nullptr;
-            if (!upload(hw.data(), hw.size() * 4u, &dw) || !upload(hb.data(), hb.size() * 4u, &db)) return false;
-            dst.w = static_cast<float*>(dw);
-            dst.b = static_cast<float*>(db);
+            if (!stage_small(hw.data(), hw.size() * 4u, reinterpret_cast<void**>(&dst.w)) ||
+                !stage_small(hb.data(), hb.size() * 4u, reinterpret_cast<void**>(&dst.b))) return false;
             dst.C = C;
             return true;
         };
@@ -2764,34 +2808,28 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
             if (iw == hdr.end() || iw->second.shape.size() != 4) return false;
             if (iw->second.shape[0] != co || iw->second.shape[1] != ci ||
                 iw->second.shape[2] != ksz || iw->second.shape[3] != ksz) return false;
-            std::vector<float> hw, hb;
             size_t nw = static_cast<size_t>(co) * ci * ksz * ksz;
-            if (!read_as_f32(raw, iw->second, nw, hw)) return false;
+            if (iw->second.end < iw->second.begin || iw->second.end > mf.size - data_base) return false;
+            const uint64_t nb_src = iw->second.end - iw->second.begin;
+            const bool is_f32 = (iw->second.dtype == "F32") && (nb_src == static_cast<uint64_t>(nw) * 4ULL);
+            const bool is_bf16 = (iw->second.dtype == "BF16") && (nb_src == static_cast<uint64_t>(nw) * 2ULL);
+            const bool is_f16 = (iw->second.dtype == "F16") && (nb_src == static_cast<uint64_t>(nw) * 2ULL);
+            if (!is_f32 && !is_bf16 && !is_f16) return false;
+            std::vector<float> hb;
             if (!load_vec_f32(prefix + ".bias", co, hb)) return false;
 
-            /* Convert OIHW -> OHWI BF16 [co_pad, ksz*ksz*ci] so im2col matches contiguous Cin slices! */
-            int32_t K = ksz * ksz * ci;
-            std::vector<uint16_t> w_bf16(static_cast<size_t>(co_pad) * K, 0u);
-            for (int32_t o = 0; o < co; ++o) {
-                for (int32_t kh = 0; kh < ksz; ++kh) {
-                    for (int32_t kw = 0; kw < ksz; ++kw) {
-                        int32_t kbase = (kh * ksz + kw) * ci;
-                        for (int32_t i = 0; i < ci; ++i) {
-                            size_t src_i = ((static_cast<size_t>(o) * ci + i) * ksz + kh) * ksz + kw;
-                            w_bf16[static_cast<size_t>(o) * K + kbase + i] = f32_to_bf16_rn(hw[src_i]);
-                        }
-                    }
-                }
-            }
-            void *dw = nullptr, *db = nullptr, *dbb = nullptr;
+            /* Phase 1: reserve 256B-aligned w_off for BF16 [co_pad, K]; conversion deferred to phase-2 pool. */
+            const int32_t K = ksz * ksz * ci;
+            const size_t w_off = reserve(static_cast<size_t>(co_pad) * K * 2u);
+            if (w_off == SIZE_MAX) return false;
+            conv_jobs.push_back(ConvJob{iw->second, w_off, co, co_pad, ci, ksz});
+            patches.push_back(Patch{reinterpret_cast<void**>(&dst.w), w_off});
+            vae->weights_bytes += static_cast<size_t>(co_pad) * K * 2u;   /* exact same accounting */
+
             std::vector<uint16_t> b_bf16(static_cast<size_t>(co), 0u);
             for (int32_t o = 0; o < co; ++o) b_bf16[static_cast<size_t>(o)] = f32_to_bf16_rn(hb[static_cast<size_t>(o)]);
-            if (!upload(w_bf16.data(), w_bf16.size() * 2u, &dw) ||
-                !upload(hb.data(), hb.size() * 4u, &db) ||
-                !upload(b_bf16.data(), b_bf16.size() * 2u, &dbb)) return false;
-            dst.w = static_cast<__nv_bfloat16*>(dw);
-            dst.b = static_cast<float*>(db);
-            dst.b_bf16 = static_cast<__nv_bfloat16*>(dbb);
+            if (!stage_small(hb.data(), hb.size() * 4u, reinterpret_cast<void**>(&dst.b)) ||
+                !stage_small(b_bf16.data(), b_bf16.size() * 2u, reinterpret_cast<void**>(&dst.b_bf16))) return false;
             dst.c_out = co;
             dst.c_out_pad = co_pad;
             dst.c_in = ci;
@@ -2823,10 +2861,8 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
             if (!isfinite(bn_m[i]) || !isfinite(bn_v[i]) || bn_v[i] < 0.0f) { delete vae; return -6; }
             bn_s[i] = sqrtf(bn_v[i] + kBnEps);
         }
-        void *dm = nullptr, *ds = nullptr;
-        if (!upload(bn_m.data(), 128 * 4u, &dm) || !upload(bn_s.data(), 128 * 4u, &ds)) { delete vae; return -5; }
-        vae->d_bn_mean = static_cast<float*>(dm);
-        vae->d_bn_std  = static_cast<float*>(ds);
+        if (!stage_small(bn_m.data(), 128 * 4u, reinterpret_cast<void**>(&vae->d_bn_mean)) ||
+            !stage_small(bn_s.data(), 128 * 4u, reinterpret_cast<void**>(&vae->d_bn_std))) { delete vae; return -5; }
 
         /* 2. post_quant_conv (supports both decoder.post_quant_conv and post_quant_conv) + conv_in */
         bool has_dec_pqc = (hdr.find("decoder.post_quant_conv.weight") != hdr.end());
@@ -2870,6 +2906,120 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
         if (!load_gn("decoder.norm_out", 128, vae->norm_out) ||
             !load_conv("decoder.conv_out", 3, 128, 3, 8, vae->conv_out)) {
             delete vae; return -9;
+        }
+
+        /* K-11a fix: phase 2 — ONE uninit host blob + ONE cudaMalloc + ONE parallel transpose pool + ONE cudaMemcpy. */
+        if (total_bytes > 0u) {
+            std::unique_ptr<uint8_t[]> h_blob(new (std::nothrow) uint8_t[total_bytes]);
+            if (!h_blob) { delete vae; return -5; }
+            void* d_blob = nullptr;
+            if (cudaMalloc(&d_blob, total_bytes) != cudaSuccess) { delete vae; return -5; }
+            vae->weight_allocs.push_back(d_blob);   /* ANY later failure frees d_blob with 0 leak */
+
+            for (const SmallCopy& sc : small_copies) memcpy(h_blob.get() + sc.offset, sc.data.data(), sc.data.size());
+
+            struct ConvSlice { size_t job_idx; int32_t o_lo, o_hi; };
+            std::vector<ConvSlice> slices;
+            for (size_t ji = 0; ji < conv_jobs.size(); ++ji) {
+                const ConvJob& j = conv_jobs[ji];
+                const bool direct = (j.info.dtype == "F32" || j.info.dtype == "BF16");
+                if (!direct) {
+                    slices.push_back(ConvSlice{ji, 0, j.co});   /* single slice: read_as_f32 called once per job */
+                } else {
+                    for (int32_t o = 0; o < j.co; o += 64) slices.push_back(ConvSlice{ji, o, std::min(o + 64, j.co)});
+                }
+                if (j.co_pad > j.co) slices.push_back(ConvSlice{ji, j.co, j.co_pad});   /* pad-row zeroing */
+            }
+
+            std::atomic<size_t> next_idx{0};
+            std::atomic<bool> ok{true};
+            const size_t nthreads = std::min<size_t>(8u, std::min<size_t>(slices.size(),
+                std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency()))));
+            std::vector<std::thread> workers;
+            workers.reserve(nthreads);
+            auto worker = [&]() {
+              try {
+                for (;;) {
+                    const size_t s = next_idx.fetch_add(1u);
+                    if (s >= slices.size()) break;
+                    const ConvSlice& sl = slices[s];
+                    const ConvJob& job = conv_jobs[sl.job_idx];
+                    const uint8_t* src_b = raw + job.info.begin;
+                    uint16_t* dst_w = reinterpret_cast<uint16_t*>(h_blob.get() + job.w_off);
+                    const int32_t K = job.ksz * job.ksz * job.ci;
+                    if (sl.o_lo >= job.co) {   /* pad rows co..co_pad-1: zero only */
+                        const int32_t hi = std::min(sl.o_hi, job.co_pad);
+                        memset(dst_w + static_cast<size_t>(sl.o_lo) * K, 0, static_cast<size_t>(hi - sl.o_lo) * K * 2u);
+                        continue;
+                    }
+                    if (job.info.dtype == "F32") {
+                        for (int32_t o = sl.o_lo; o < sl.o_hi; ++o) {
+                            uint16_t* do_p = dst_w + static_cast<size_t>(o) * K;
+                            if (job.ksz == 1) {
+                                for (int32_t i = 0; i < job.ci; ++i) {
+                                    float fv; memcpy(&fv, src_b + (static_cast<size_t>(o) * job.ci + i) * 4u, 4u);
+                                    do_p[i] = f32_to_bf16_rn(fv);
+                                }
+                            } else {
+                                for (int32_t i = 0; i < job.ci; ++i) {
+                                    const uint8_t* srow = src_b + ((static_cast<size_t>(o) * job.ci + i) * static_cast<size_t>(job.ksz * job.ksz)) * 4u;
+                                    for (int32_t tap = 0; tap < job.ksz * job.ksz; ++tap) {
+                                        float fv; memcpy(&fv, srow + tap * 4u, 4u);
+                                        do_p[tap * job.ci + i] = f32_to_bf16_rn(fv);
+                                    }
+                                }
+                            }
+                        }
+                    } else if (job.info.dtype == "BF16") {
+                        for (int32_t o = sl.o_lo; o < sl.o_hi; ++o) {
+                            uint16_t* do_p = dst_w + static_cast<size_t>(o) * K;
+                            if (job.ksz == 1) {
+                                for (int32_t i = 0; i < job.ci; ++i) {
+                                    uint16_t u; memcpy(&u, src_b + (static_cast<size_t>(o) * job.ci + i) * 2u, 2u);
+                                    do_p[i] = u;
+                                }
+                            } else {
+                                for (int32_t i = 0; i < job.ci; ++i) {
+                                    const uint8_t* srow = src_b + ((static_cast<size_t>(o) * job.ci + i) * static_cast<size_t>(job.ksz * job.ksz)) * 2u;
+                                    for (int32_t tap = 0; tap < job.ksz * job.ksz; ++tap) {
+                                        uint16_t u; memcpy(&u, srow + tap * 2u, 2u);
+                                        do_p[tap * job.ci + i] = u;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        /* rare fallback (F16 etc.): read_as_f32 once per job, single-slice only */
+                        std::vector<float> hw;
+                        if (!read_as_f32(raw, job.info, static_cast<size_t>(job.co) * job.ci * job.ksz * job.ksz, hw)) { ok.store(false); continue; }
+                        for (int32_t o = sl.o_lo; o < sl.o_hi; ++o) {
+                            uint16_t* do_p = dst_w + static_cast<size_t>(o) * K;
+                            for (int32_t kh = 0; kh < job.ksz; ++kh) {
+                                for (int32_t kw = 0; kw < job.ksz; ++kw) {
+                                    const int32_t kbase = (kh * job.ksz + kw) * job.ci;
+                                    for (int32_t i = 0; i < job.ci; ++i) {
+                                        const size_t src_i = ((static_cast<size_t>(o) * job.ci + i) * job.ksz + kh) * job.ksz + kw;
+                                        do_p[kbase + i] = f32_to_bf16_rn(hw[src_i]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+              } catch (...) { ok.store(false); }   /* allocation exception in a thread must not terminate() */
+            };
+            try {
+                for (size_t t = 0; t < nthreads; ++t) workers.emplace_back(worker);
+            } catch (...) {
+                ok.store(false);   /* all spawned threads still joined below -> 0 leak */
+            }
+            for (std::thread& w : workers) w.join();
+
+            if (!ok.load()) { delete vae; return -6; }
+            if (cudaMemcpy(d_blob, h_blob.get(), total_bytes, cudaMemcpyHostToDevice) != cudaSuccess) { delete vae; return -5; }
+            for (const Patch& pt : patches) {
+                *pt.target = static_cast<uint8_t*>(d_blob) + pt.offset;
+            }
         }
 
         /* 6. Fixed GN reduction scratch */
