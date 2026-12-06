@@ -1219,6 +1219,182 @@ __global__ void vae_conv_out_rgb_kernel(
     }
 }
 
+/* K-7: im2col-fallback conv_out variant writing packed rgb8 (bit-exact with f32 path + CPU nearbyintf). */
+__global__ void vae_conv_out_rgb_u8_kernel(
+    const __nv_bfloat16* __restrict__ pad8,
+    const float* __restrict__ bias3,
+    uint8_t* __restrict__ rgb_u8,
+    int32_t npix)
+{
+    int64_t p = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (p >= npix) return;
+    const __nv_bfloat16* sp = pad8 + p * 8LL;
+    uint8_t* dp = rgb_u8 + p * 3LL;
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        float v = __bfloat162float(sp[c]) + bias3[c];
+        v = (v + 1.0f) * 0.5f;
+        v = fminf(fmaxf(v, 0.0f), 1.0f);
+        int iv = __float2int_rn(v * 255.0f);
+        if (iv < 0) iv = 0;
+        if (iv > 255) iv = 255;
+        dp[c] = static_cast<uint8_t>(iv);
+    }
+}
+
+/* K-7: Direct fused GN+SiLU + 3x3 conv (Cin=128 -> Cout=3) -> rgb_f32 or rgb_u8. Zero im2col!
+ * Block = 256 threads = 8 warps split-K BF16 Tensor Core (ig_mma_m16n8k16_bf16), 16 pixels/row,
+ * sliding DR=32 consecutive output rows with 3-slot sIn ring buffer and 2-barrier double-buffered sRed. */
+__global__ void vae_conv_out_3x3_direct_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ wgt,   /* [3][9*128] OHWI row-major */
+    const float* __restrict__ bias3,
+    const float* __restrict__ eff_s,         /* d_gn_eff_s [128] */
+    const float* __restrict__ eff_b,         /* d_gn_eff_b [128] */
+    float* __restrict__ rgb_f32,             /* [H, W, 3] (one of the two is null) */
+    uint8_t* __restrict__ rgb_u8,            /* [H, W, 3] */
+    int32_t H, int32_t W)
+{
+    constexpr int DR = 32;                   /* output rows per block */
+    constexpr int PIX = 16;                  /* output pixels per row */
+    constexpr int kW = PIX + 2;              /* 18 input pixels (16 + 2 halo) */
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;               /* 0..7 */
+    const int lane = tid & 31;
+    const int gid = lane >> 2;               /* 0..7 */
+    const int t4 = lane & 3;                 /* 0..3 */
+
+    const int ox0 = blockIdx.x * PIX;
+    const int oy0 = blockIdx.y * DR;
+
+    /* Static SMEM: 19,648 B total. */
+    __shared__ uint32_t sIn[3][8][kW][9];    /* ring rows x warps x pixels x (16 BF16 + 1 pad) */
+    __shared__ float sEs[128], sEb[128];     /* GN affine, loaded once */
+    __shared__ float sRed[2][8][16][3];      /* double-buffered warp reduction */
+
+    /* Load GN affine once. */
+    if (tid < 128) { sEs[tid] = eff_s[tid]; sEb[tid] = eff_b[tid]; }
+    __syncthreads();   /* make sEs/sEb visible to ALL threads before load_row reads them (fixes NON-DET race) */
+
+    /* Preload weight tiles into registers: wb0[9], wb1[9] (18 regs). ZERO sW SMEM. */
+    uint32_t wb0[9], wb1[9];
+    #pragma unroll
+    for (int tap = 0; tap < 9; ++tap) {
+        if (gid < 3) {
+            const uint32_t* wp32 = reinterpret_cast<const uint32_t*>(
+                wgt + static_cast<int64_t>(gid) * (9 * 128) + tap * 128 + warp * 16);
+            wb0[tap] = wp32[t4];
+            wb1[tap] = wp32[t4 + 4];
+        } else {
+            wb0[tap] = 0u;
+            wb1[tap] = 0u;
+        }
+    }
+
+    /* Load one global row iy into ring slot: kW sx x 16 sc, zero-pad OOB AFTER GN+SiLU. */
+    auto load_row = [&](int iy, int slot) {
+        for (int k = tid; k < kW * 16; k += 256) {
+            const int sx = k >> 4;
+            const int sc = k & 15;
+            const int w_id = sc >> 1;
+            const int half = sc & 1;
+            const int ix = ox0 - 1 + sx;
+            uint32_t p[4] = {0u, 0u, 0u, 0u};
+            if (iy >= 0 && iy < H && ix >= 0 && ix < W) {
+                const uint4 u = *reinterpret_cast<const uint4*>(
+                    x + (static_cast<int64_t>(iy) * W + ix) * 128 + sc * 8);
+                __nv_bfloat16 vb[8], ob[8];
+                memcpy(vb, &u, sizeof(u));
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int c = sc * 8 + j;
+                    float v = fmaf(__bfloat162float(vb[j]), sEs[c], sEb[c]);
+                    __nv_bfloat16 rb = __float2bfloat16(v);          /* BF16 round before SiLU (matches golden ref) */
+                    ob[j] = __float2bfloat16(silu_f32(__bfloat162float(rb)));
+                }
+                memcpy(p, ob, 16);
+            }
+            uint32_t* dst = &sIn[slot][w_id][sx][half * 4];
+            dst[0] = p[0]; dst[1] = p[1]; dst[2] = p[2]; dst[3] = p[3];
+        }
+    };
+
+    const float b0_val = bias3[0], b1_val = bias3[1], b2_val = bias3[2];
+    load_row(oy0 - 1, 0);
+    load_row(oy0, 1);
+
+    /* Outer dr loop NOT unrolled: keep code size compact and REG <= 64. */
+    for (int dr = 0; dr < DR; ++dr) {
+        const int oy = oy0 + dr;
+        if (oy >= H) break;                  /* uniform across block: barrier-safe */
+        load_row(oy + 1, (dr + 2) % 3);
+        __syncthreads();                     /* sIn[(dr+2)%3] ready AND tid<16 done reading sRed[dr&1] from dr-2 */
+
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int kh = 0; kh < 3; ++kh) {
+            const int slot = (dr + kh) % 3;
+            #pragma unroll
+            for (int kw = 0; kw < 3; ++kw) {
+                const int tap = kh * 3 + kw;
+                const int r0 = gid + kw;
+                const int r1 = r0 + 8;
+                uint32_t a[4] = {
+                    sIn[slot][warp][r0][t4],
+                    sIn[slot][warp][r1][t4],
+                    sIn[slot][warp][r0][t4 + 4],
+                    sIn[slot][warp][r1][t4 + 4]
+                };
+                ig_mma_m16n8k16_bf16(d, a, wb0[tap], wb1[tap], d);
+            }
+        }
+
+        /* Write co=0,1,2 partials to sRed[rb]. */
+        const int rb = dr & 1;
+        if (t4 == 0) {
+            sRed[rb][warp][gid][0] = d[0];
+            sRed[rb][warp][gid][1] = d[1];
+            sRed[rb][warp][gid + 8][0] = d[2];
+            sRed[rb][warp][gid + 8][1] = d[3];
+        } else if (t4 == 1) {
+            sRed[rb][warp][gid][2] = d[0];
+            sRed[rb][warp][gid + 8][2] = d[2];
+        }
+        __syncthreads();                     /* all warps done reading sIn[dr%3] AND writing sRed[rb] */
+
+        /* tid < 16: fixed-order ascending warp sum, BF16 round before bias, clamp, store. */
+        if (tid < 16) {
+            const int ox = ox0 + tid;
+            if (ox < W) {
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                for (int w = 0; w < 8; ++w) {
+                    s0 += sRed[rb][w][tid][0];
+                    s1 += sRed[rb][w][tid][1];
+                    s2 += sRed[rb][w][tid][2];
+                }
+                float r = fminf(fmaxf((__bfloat162float(__float2bfloat16(s0)) + b0_val + 1.0f) * 0.5f, 0.0f), 1.0f);
+                float g = fminf(fmaxf((__bfloat162float(__float2bfloat16(s1)) + b1_val + 1.0f) * 0.5f, 0.0f), 1.0f);
+                float b = fminf(fmaxf((__bfloat162float(__float2bfloat16(s2)) + b2_val + 1.0f) * 0.5f, 0.0f), 1.0f);
+                const int64_t p = static_cast<int64_t>(oy) * W + ox;
+                if (rgb_u8 != nullptr) {
+                    int ir = __float2int_rn(r * 255.0f), ig = __float2int_rn(g * 255.0f), ib = __float2int_rn(b * 255.0f);
+                    if (ir < 0) ir = 0; if (ir > 255) ir = 255;
+                    if (ig < 0) ig = 0; if (ig > 255) ig = 255;
+                    if (ib < 0) ib = 0; if (ib > 255) ib = 255;
+                    rgb_u8[p * 3 + 0] = static_cast<uint8_t>(ir);
+                    rgb_u8[p * 3 + 1] = static_cast<uint8_t>(ig);
+                    rgb_u8[p * 3 + 2] = static_cast<uint8_t>(ib);
+                } else {
+                    rgb_f32[p * 3 + 0] = r;
+                    rgb_f32[p * 3 + 1] = g;
+                    rgb_f32[p * 3 + 2] = b;
+                }
+            }
+        }
+    }
+}
+
 /* Online softmax step for mid.attn_1: S_f32 [qb, kb] -> P_bf16 [qb, kb] + update row_m/row_l/row_alpha. */
 __global__ void vae_online_softmax_kernel(
     const float* __restrict__ S,
@@ -1849,7 +2025,8 @@ struct FditFlux2Vae {
     cudaError_t run_conv3x3(
         const __nv_bfloat16* x, __nv_bfloat16* out, int32_t H, int32_t W,
         const ConvW& cv, const GnW* opt_gn, int32_t gn_idx, int32_t gn_mode, float gn_alpha,
-        const __nv_bfloat16* residual, bool out_rgb_f32, float* rgb_out, cudaStream_t stream)
+        const __nv_bfloat16* residual, bool out_rgb_f32, float* rgb_out, cudaStream_t stream,
+        uint8_t* opt_rgb8_out = nullptr)
     {
         cudaError_t e = cudaSuccess;
         /* Dynamic conv-mode switch: FDIT_VAE_CONV_MODE = auto (default) | igemm | wino | im2col.
@@ -1927,6 +2104,16 @@ struct FditFlux2Vae {
             return cudaSuccess;
             } /* avail_ig == 0 -> fall through to im2col */
         }
+        /* K-7 fix1: Direct fused GN+SiLU + 3x3 conv_out (128->3) fast path: warp split-K BF16 Tensor Core, DR=32 rows/block. */
+        if (out_rgb_f32 && cv.ksz == 3 && cv.c_in == 128 && cv.c_out == 3 && opt_gn != nullptr &&
+            H >= 1 && W >= 1 && cm != kCmIm2col &&
+            (((uintptr_t)x | (uintptr_t)cv.w) & 15u) == 0u && (H + 31) / 32 <= 65535) {
+            dim3 dgrid(static_cast<uint32_t>((W + 15) / 16), static_cast<uint32_t>((H + 31) / 32), 1u);
+            vae_conv_out_3x3_direct_kernel<<<dgrid, 256, 0, stream>>>(
+                x, cv.w, cv.b, d_gn_eff_s, d_gn_eff_b, opt_rgb8_out ? nullptr : rgb_out, opt_rgb8_out, H, W);
+            e = cudaGetLastError();
+            return e;
+        }
         const size_t row_in_bytes  = static_cast<size_t>(W) * static_cast<size_t>(cv.c_in) * 2u;
         const size_t row_col_bytes = static_cast<size_t>(W) * static_cast<size_t>(cv.c_in) * 9u * 2u;
         const size_t row_pad_bytes = out_rgb_f32 ? (static_cast<size_t>(W) * 8u * 2u) : 0u;
@@ -1990,8 +2177,14 @@ struct FditFlux2Vae {
                 __nv_bfloat16* pad8 = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
                 e = run_gemm(col_ptr, cv.w, pad8, m_pix, cv.c_out_pad, 9 * cv.c_in, false, false, false, nullptr, stream);
                 if (e != cudaSuccess) return e;
-                vae_conv_out_rgb_kernel<<<(m_pix + 255) / 256, 256, 0, stream>>>(
-                    pad8, cv.b, rgb_out + static_cast<int64_t>(y0) * W * 3LL, m_pix);
+                if (opt_rgb8_out != nullptr) {
+                    /* Single-tile rgb8 path: write u8 straight from pad8 (no f32 intermediate, no aliasing). */
+                    vae_conv_out_rgb_u8_kernel<<<(m_pix + 255) / 256, 256, 0, stream>>>(
+                        pad8, cv.b, opt_rgb8_out + static_cast<int64_t>(y0) * W * 3LL, m_pix);
+                } else {
+                    vae_conv_out_rgb_kernel<<<(m_pix + 255) / 256, 256, 0, stream>>>(
+                        pad8, cv.b, rgb_out + static_cast<int64_t>(y0) * W * 3LL, m_pix);
+                }
             } else {
                 __nv_bfloat16* dst_p = out + static_cast<int64_t>(y0) * W * cv.c_out;
                 const __nv_bfloat16* res_p = residual ? (residual + static_cast<int64_t>(y0) * W * cv.c_out) : nullptr;
@@ -2316,7 +2509,7 @@ struct FditFlux2Vae {
 
     /* Decode contiguous device tile d_z_tile [128, th, tw] -> d_rgb_tile [th*16, tw*16, 3] F32 in [0,1].
      * When need_rgb == false (GN record pass), runs through norm_out stats and skips conv_out! */
-    cudaError_t decode_tile(int32_t th, int32_t tw, int32_t gn_mode, float gn_alpha, bool need_rgb, cudaStream_t stream) {
+    cudaError_t decode_tile(int32_t th, int32_t tw, int32_t gn_mode, float gn_alpha, bool need_rgb, cudaStream_t stream, uint8_t* opt_rgb8_out = nullptr) {
         int32_t H = th * 2;
         int32_t W = tw * 2;
         int64_t zn = static_cast<int64_t>(th) * tw * 128LL;
@@ -2358,7 +2551,7 @@ struct FditFlux2Vae {
             return prepare_gn(d_buf_a, H, W, norm_out, gn_last, gn_mode, gn_alpha, stream);
         }
         return run_conv3x3(d_buf_a, nullptr, H, W, conv_out, &norm_out, gn_last, gn_mode, gn_alpha,
-                           nullptr, /*out_rgb_f32=*/true, d_rgb_tile, stream);
+                           nullptr, /*out_rgb_f32=*/true, d_rgb_tile, stream, opt_rgb8_out);
     }
 
     ~FditFlux2Vae() {
@@ -2666,16 +2859,15 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
         if (!multi_tile) {
             cudaError_t e = upload_sub(0, 0, 1, 1, lat_h, lat_w);
             if (e != cudaSuccess) return -12;
-            e = vae->decode_tile(lat_h, lat_w, 0, 0.0f, true, stream);
+            /* K-7: single-tile on-GPU rgb8 pack into d_rgb_tile (np*3*4 B >= np*3 B): zero extra VRAM. */
+            uint8_t* d_rgb8 = reinterpret_cast<uint8_t*>(vae->d_rgb_tile);
+            e = vae->decode_tile(lat_h, lat_w, 0, 0.0f, true, stream, d_rgb8);
             if (e != cudaSuccess) return -13;
             size_t np = static_cast<size_t>(out_h) * out_w;
-            h_rgb_tile.resize(np * 3u);
-            e = cudaMemcpyAsync(h_rgb_tile.data(), vae->d_rgb_tile, np * 3u * sizeof(float),
-                                cudaMemcpyDeviceToHost, stream);
+            e = cudaMemcpyAsync(out_rgb8_host, d_rgb8, np * 3u, cudaMemcpyDeviceToHost, stream);
             if (e != cudaSuccess) return -14;
             e = cudaStreamSynchronize(stream);
             if (e != cudaSuccess) return -14;
-            for (size_t i = 0; i < np * 3u; ++i) out_rgb8_host[i] = f_to_u8(h_rgb_tile[i]);
         } else {
             size_t full_pix = static_cast<size_t>(out_h) * out_w;
             std::vector<float> acc(full_pix * 3u, 0.0f);
