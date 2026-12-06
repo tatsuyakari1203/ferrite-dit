@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Comprehensive Edge-Case, Fuzz, Determinism, Multi-Stream & 50x Zero-Leak Stress Suite for Ferrite-DiT.
 
-Run via local GPU lock wrapper:
-  /home/kari/project/local-inkling/tools/gpu_run_5060ti.sh --priority bg --timeout 90 -- \
-      /home/kari/ComfyUI-latest/.venv/bin/python tests/stress_test_ferrite_dit.py
+Run via Python (example):
+  python tests/stress_test_ferrite_dit.py [vae|all]
 """
 from __future__ import annotations
 
@@ -41,7 +40,7 @@ F3_W4 = CACHE / "flux3_base_distil4_sr_mixed_w4a8.safetensors"
 F3_NV = CACHE / "flux3_nvfp4_bal_g16_a085.safetensors"
 F2_W4 = CACHE / "flux2_klein9b_mixed_w4a8.safetensors"
 F2_NV = CACHE / "flux2_klein9b_nvfp4_bal_g16_a065.safetensors"
-VAE_PATH = Path("/home/kari/ComfyUI/models/vae/flux2-vae.safetensors")
+VAE_PATH = Path(os.environ.get("FDIT_VAE_PATH", str(Path.home() / "ComfyUI" / "models" / "vae" / "flux2-vae.safetensors")))
 
 
 def _mem_snapshot() -> tuple[int, int, float]:

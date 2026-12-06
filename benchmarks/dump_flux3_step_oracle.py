@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
-COMFY_ROOT = "/home/kari/ComfyUI-latest"
+COMFY_ROOT = os.environ.get("COMFYUI_ROOT", str(Path.home() / "ComfyUI-latest"))
 _USER_ARGV = sys.argv[1:]
 sys.argv = ["dump_oracle", "--fast-disk", "--use-ck-attention"]
 sys.path.insert(0, COMFY_ROOT)
@@ -17,9 +18,10 @@ import comfy.sd
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--unet", default="/home/kari/.cache/ferrite-dit/folded/flux3_base_distil4_sr_int8_convrot.safetensors")
-    ap.add_argument("--cond", default="/home/kari/.cache/ferrite-dit/conds/flux3_default_cond.pt")
-    ap.add_argument("--out-dir", default="/home/kari/.cache/ferrite-dit/oracle_step")
+    _cache = Path(os.environ.get("FDIT_CACHE_ROOT", str(Path.home() / ".cache" / "ferrite-dit")))
+    ap.add_argument("--unet", default=str(_cache / "folded" / "flux3_base_distil4_sr_int8_convrot.safetensors"))
+    ap.add_argument("--cond", default=str(_cache / "conds" / "flux3_default_cond.pt"))
+    ap.add_argument("--out-dir", default=str(_cache / "oracle_step"))
     ap.add_argument("--lat-h", type=int, default=64)
     ap.add_argument("--lat-w", type=int, default=64)
     ap.add_argument("--timestep", type=float, default=0.85)

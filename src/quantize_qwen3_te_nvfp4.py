@@ -213,8 +213,8 @@ def convert_qwen3_te_to_nvfp4(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src", default="/home/kari/ComfyUI/models/text_encoders/qwen_3_8b_fp8mixed.safetensors")
-    ap.add_argument("--out", default="/home/kari/.cache/ferrite-dit/folded/qwen_3_8b_nvfp4.safetensors")
+    ap.add_argument("--src", default=os.path.expanduser("~/ComfyUI/models/text_encoders/qwen_3_8b_fp8mixed.safetensors"))
+    ap.add_argument("--out", default=os.path.expanduser("~/.cache/ferrite-dit/folded/qwen_3_8b_nvfp4.safetensors"))
     ap.add_argument("--no-embed-convrot", action="store_true")
     ap.add_argument("--keep-boundary-layers", type=int, default=0)
     ap.add_argument("--device", default="cuda")

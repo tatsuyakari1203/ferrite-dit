@@ -3,7 +3,7 @@
 - **Hardware Measured:** `NVIDIA GeForce RTX 5060 Ti 16GB` (`sm_120`, `448 GB/s` GDDR7, `15,849.8 MiB` usable CUDA) + hard VRAM caps mimicking `RTX 3060 8GB` Windows WDDM (`--mem-frac 0.45` = `7.13 GiB`) and `6 GB` laptop GPUs (`--mem-frac 0.35` = `5.55 GiB`).
 - **Software Stack:** PyTorch `2.14.1+cu132`, `triton 3.8.0`, `nvcc 13.2.86`, ComfyUI-latest `v0.46.0` (100% read-only!), `comfy_kitchen` CUDA backend.
 - **GPU Sharing Hygiene:** Every GPU invocation ran under `scripts/gpu_run.sh` (`flock -w 300 /tmp/local_5060ti.lock` + `/tmp/local_5060ti.want_ferrite` yield). Yielded automatically **`4/4` times** to `Ferrite-MoE` with **0 collisions, 0 OOMs**, returning VRAM to **`2 MiB / 16,311 MiB`** after every burst.
-- **Checkpoints & Seed:** Fixed prompt cached in `.fcond`, fixed noise `seed=42`, `CFG=1.0`. All original `.safetensors` files left untouched; folded/quantized copies live in `/home/kari/.cache/ferrite-dit/folded/`.
+- **Checkpoints & Seed:** Fixed prompt cached in `.fcond`, fixed noise `seed=42`, `CFG=1.0`. All original `.safetensors` files left untouched; folded/quantized copies live in `~/.cache/ferrite-dit/folded/`.
 
 ---
 
@@ -115,7 +115,7 @@ All `#263` findings resolved (`P0`: trailing `__syncthreads()` in `block_reduce_
 
 ## 6. `W6A8` Hybrid-Boundary `sol_attn` `tau` Sweep (`19` Dense Boundary + `24` Sparse Interior Blocks)
 
-Previews (`1024px`) saved under `/home/kari/.cache/ferrite-dit/previews/`.
+Previews (`1024px`) saved under `~/.cache/ferrite-dit/previews/`.
 
 | Run Tag | Resolution | `steady ms/st` | Speedup vs Dense | `alloc` / `smi` (`MiB`) | `lat_cos` | Image Metrics vs `3072²` Dense |
 |---|---|---:|---:|---:|---:|---|
@@ -200,14 +200,14 @@ Previews (`1024px`) saved under `/home/kari/.cache/ferrite-dit/previews/`.
   - **Stage-1 TE (`W4A8`):** **`5,620 MiB` `smi`** (down from `9,118 MiB` = **`-3,498 MiB`!**), `7.69s`, **`pos cos = 0.996047`**, **`neg cos = 0.997330`**.
   - **Stage-2 DiT (`W4A8`):** **`6,992 MiB` `smi`**, `824.9 ms/st` (`8.65s`).
   - **Stage-3 Hann Tiled VAE (`BF16`):** **`802 MiB` `smi`**, `3.45s`.
-  - Preview: `/home/kari/.cache/ferrite-dit/previews/flux2_1024_full8g_w4a8_te.png`.
+  - Preview: `~/.cache/ferrite-dit/previews/flux2_1024_full8g_w4a8_te.png`.
 
 ### 9.5 Opt-In `comfy_node/` 6× Consecutive Zero-Leak Verification
 - Added `FditFlux3Runner` (RAII `fdit_flux3_destroy`) + `sage_attn_qkv_bf16` in `src/fdit_cuda_ext.py` and `FerriteDiTFlux3SampleStandalone` in `comfy_node/nodes.py`.
 - Executed **6 consecutive `1024²` generations** (`INT8+VAE` → `W6A8+VAE` → `W4A8+VAE` → `3× INT8 4-step` @ **`2.22s / 2.22s / 2.23s`** including cold load + 4 steps + teardown):
   - Post-run PyTorch `memory_allocated` = **`0 B`**, `memory_reserved` = **`0 B`** across all `6/6` runs.
   - Post-run `cudaMemGetInfo` used = **`173.6 MiB`** exact (`0.0 MiB` drift across all `6/6` runs!), `nvidia-smi` = **`174 MiB`** exact, and **`2 / 16,311 MiB`** after process exit.
-  - Preview: `/home/kari/.cache/ferrite-dit/previews/flux3_1024_comfynode_cpp_sage.png`.
+  - Preview: `~/.cache/ferrite-dit/previews/flux3_1024_comfynode_cpp_sage.png`.
 
 ---
 
@@ -317,7 +317,7 @@ Forcing **Step `0` (`t = 1.0`, pure noise) dense** preserves global layout befor
   - `BF16`: `675.7 ms` | `fdit_i8`: `211.5 ms` (`cos=0.99995`) | `ck_cutlass_i8`: `182.8 ms`
   - **`NVFP4` raw (`ck.scaled_mm_nvfp4` / `cuBLASLt VEC16_UE4M3`):** **`105.2 ms` raw MM (`302–347 TOPS`, `2.01×` < `fdit_i8`, `1.74×` < CUTLASS `INT8`, `6.42×` < `BF16`!)** · `121.7 ms` E2E · **`cos = 0.99114–0.99125`**.
   - **Negative findings (honest!):** `convrot_w4a4_linear` (`INT4 g64`) = **`258.9 ms` (SLOWER than `INT8`!)** & lower `cos = 0.9864–0.9882`. Rotating `NVFP4` with `FWHT-256` **hurt** both quality & speed (`g16` `UE4M3` scales already isolate per-channel outliers natively — `FWHT-256` smears 1 outlier across `16` micro-blocks!).
-- **`FLUX.3 1024²` REAL 4-step E2E `NVFP4` & weight-only `SVDQuant` sweep** (`/home/kari/.cache/ferrite-dit/previews/flux3_1024_nvfp4_*.png`):
+- **`FLUX.3 1024²` REAL 4-step E2E `NVFP4` & weight-only `SVDQuant` sweep** (`~/.cache/ferrite-dit/previews/flux3_1024_nvfp4_*.png`):
 
 | Config | Python `ms/st` | Peak `alloc` | `lat_cos` vs `INT8` | PSNR (`dB`) | SSIM | `img_cos` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -388,7 +388,7 @@ Real 4-step calibration captured `162/162` `FLUX.3` (`5.99 s`) & `121/121` `FLUX
 
 ### 12.4 Standalone Zero-Python C++ `NVFP4` & `SpargeAttn` (`k_sim`) Real-Silicon E2E Benchmarks (`RTX 5060 Ti`)
 
-**A. `FLUX.3` `1024×1024` 4-Step E2E (`libferrite_dit.so` + Hann Tiled BF16 VAE, previews in `/home/kari/.cache/ferrite-dit/previews/`):**
+**A. `FLUX.3` `1024×1024` 4-Step E2E (`libferrite_dit.so` + Hann Tiled BF16 VAE, previews in `~/.cache/ferrite-dit/previews/`):**
 
 | Config (`FLUX.3 1024²`) | 4-Step Total | Steady `ms/st` | VRAM `used` | `lat_cos` vs `I8` | **PSNR (`dB`)** | **SSIM** | `img_cos` |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -411,7 +411,7 @@ Real 4-step calibration captured `162/162` `FLUX.3` (`5.99 s`) & `121/121` `FLUX
   - **`f2_nvfp4_raw_dense`:** **`1,839.8 ms` (`436.7 ms/st`)** · **`lat_cos=0.87517` · `PSNR=16.80 dB` · `SSIM=0.7246` · `img_cos=0.98593`** *(beats `g16_rms a=0.65` `0.8662 / 16.49 dB` slightly on 4-step trajectory because `FLUX.2` RMS outliers are `18×` milder than `FLUX.3` — use `g16_rms a=0.85` for `FLUX.3` and `raw` for `FLUX.2`!)*
   - **`f2_nvfp4_g16_pramp`:** **`1,644.3 ms` (`403.0 ms/st` @ `txt=512`!)** · `lat_cos=0.88119` · `PSNR=16.55 dB` · `SSIM=0.7264`
   - **`f2_nvfp4_g16_psparge (k_sim=0.55)`:** **`1,714.6 ms` (`426.3 ms/st`)** · **`lat_cos=0.88250` · `PSNR=16.91 dB` · `SSIM=0.7319` · `img_cos=0.98618`**!
-- **Saved PNG previews (`/home/kari/.cache/ferrite-dit/previews/`):** `f3_nvfp4_bal_dense_1024.png`, `f3_nvfp4_mid96_dense_1024.png`, `f3_i8_sparge0_055_1024.png`, `f3_i8_prog_sparge055_1024.png`, `f2_nvfp4_raw_dense_1024.png`, `f2_nvfp4_g16_dense_1024.png`, `f2_nvfp4_g16_psparge_1024.png`.
+- **Saved PNG previews (`~/.cache/ferrite-dit/previews/`):** `f3_nvfp4_bal_dense_1024.png`, `f3_nvfp4_mid96_dense_1024.png`, `f3_i8_sparge0_055_1024.png`, `f3_i8_prog_sparge055_1024.png`, `f2_nvfp4_raw_dense_1024.png`, `f2_nvfp4_g16_dense_1024.png`, `f2_nvfp4_g16_psparge_1024.png`.
 
 ### 12.5 `SpargeAttn` Kernel Resource Usage & Expanded Stress Suite (`tests/stress_test_ferrite_dit.py`)
 - **`cuobjdump` (`fdit_sage_attn.cu.o`):** `sage_prep_kv_kernel` `REG:54, STACK:0, LOCAL:0` (`sm_86` & `sm_120`); `sage_attn_int8_kernel<true>` `REG:128, STACK:8, LOCAL:0` (`2` CTAs/SM preserved on both archs). Note: `k_sim_thr >= 1.0f` automatically routes to the 2-stage double-buffered dense kernel.
@@ -529,7 +529,7 @@ Read-only conversion (`5.89 s` convert + `4.16 s` save) passing through `85` exi
 | BASE 20-step **`TaylorSeer-1 (i=3)`** | `6,876 ms` | `11/20` | **`2.21×`** | **`32.05`** | **`0.9607`** | Max speed draft mode |
 
 ### 14.3 Standalone Zero-Python E2E `ferrite_dit_cli --vae --out-png` Verification (`FLUX.3 NVFP4 bal 1024²`)
-Strict 2-stage zero-swap (`fdit_flux3_destroy` before `fdit_flux2_vae_create`), real prompt conditioning (`oracle_step/txt.bin`, `txt_len=80`, `--seed 42`, `--prog-ramp`, `--steps 4`, `--vae-tile 64 --vae-overlap 12`). Saved under `/home/kari/.cache/ferrite-dit/previews/` (`0` repo pollution):
+Strict 2-stage zero-swap (`fdit_flux3_destroy` before `fdit_flux2_vae_create`), real prompt conditioning (`oracle_step/txt.bin`, `txt_len=80`, `--seed 42`, `--prog-ramp`, `--steps 4`, `--vae-tile 64 --vae-overlap 12`). Saved under `~/.cache/ferrite-dit/previews/` (`0` repo pollution):
 
 | CLI Run (`1024×1024`, zero-dep RFC-2083 PNG) | Load | DiT 4-Step | VAE Load / Dec | E2E Wall | Peak DiT / VAE VRAM | PNG SHA-256 (16 hex) | Pixel Stats (`min/max/mean/std`) |
 |---|---:|---:|---:|---:|---:|---|---|
@@ -556,7 +556,7 @@ Strict 2-stage zero-swap (`fdit_flux3_destroy` before `fdit_flux2_vae_create`), 
 
 ## 15. Phase I (`FM-28`): Deterministic `SageAttention`, `315.8 ms` L2-Resident Zero-cuDNN VAE, Zero-Spill RoPE/INT8 & Stress v4 (`d8ce4c3 .. c190369`)
 
-Clean uncontested `RTX 5060 Ti` `P0` baseline verified (`test_fwht256`: `399.7 / 396.3 / 407.2 GB/s`, idle `2 / 16,311 MiB`, `48/48` `FDIT_API`, `12` cubins `6× sm_86 + 6× sm_120`, `0` warnings, `ALL LOCAL:0`). Every wave passed Cold-Eyes static audit + live silicon A/B (`gpu_run_5060ti.sh --priority bg`).
+Clean uncontested `RTX 5060 Ti` `P0` baseline verified (`test_fwht256`: `399.7 / 396.3 / 407.2 GB/s`, idle `2 / 16,311 MiB`, `48/48` `FDIT_API`, `12` cubins `6× sm_86 + 6× sm_120`, `0` warnings, `ALL LOCAL:0`). Every wave passed static code audit + live silicon A/B.
 
 ### 15.1 Merged Phase I Commits (`master`, `6` verified commits)
 
@@ -725,7 +725,7 @@ All 6 commits verified triple-arch **`sm_80;86;120`**: `0` user warnings, **`50/
   - **Stress & unit tests:** `tests/stress_test_ferrite_dit.py vae` PASS in `1.57s` (`9/9 fuzz + 5/5 bad-arg`, `8×` lifecycle `141.6 MiB exact, 0 B leak`, `+2 MiB` driver FP16 cubin ctx); `test_fwht256` PASS (`407.1 GB/s`).
 - **Ruled-Out / Discarded in `K-17` (NOT merged):**
   - **`K-17c` (`3abe858a`, discarded):** `uint4` (`128-bit`) `sage_prep_kv_u4_kernel` (`+166/-2` LOC, bit-exact `LDG.E.128=4`) — exact `0.0 ms` tie (`F2 128 1100.1 vs 1100.1`, `F2 512 1196.8 vs 1196.7`, `sol 1060.3 vs 1060.6`; already 100% DRAM-BW saturated at `415–450 GB/s`).
-  - **`K-17e` (discarded):** Eliminating the final `2/98` `sm_120` spills (`sage_attn_int8_kernel<false>` `STACK:32`, `<true>` `STACK:8`). Pure `__forceinline__` `asm volatile` `read_tid_nolicm()` + `read_hbase_nolicm()` (`%tid.x` / `%ctaid.y`, zero `__noinline__`, zero extra `CALL`) **did** achieve **`255/255` (`100%`) `STACK:0 LOCAL:0`** (`STL=0 LDL=0`) across `sm_80;86;120` with exact golden PNG — **however**, interleaved `3×3` `FLUX.3` measured **`891.3 → 893.0 ms min (+1.70 ms), 892.5 → 893.6 ms med (+1.10 ms)`** because `ptxas`'s prologue-only spills (`4 STL` dense / `1 STL` SOL outside the inner K/V loop -> L1-hit `LDL`) beat per-tile `S2R + IMAD.WIDE` address recomputation on Blackwell `sm_120`! *(Note: Qwen4's attempt-2 `__noinline__` `opaque_u32/ptr` was also rejected by Cold-Eyes SASS audit for emitting `CALL.REL.NOINC`.)*
+  - **`K-17e` (discarded):** Eliminating the final `2/98` `sm_120` spills (`sage_attn_int8_kernel<false>` `STACK:32`, `<true>` `STACK:8`). Pure `__forceinline__` `asm volatile` `read_tid_nolicm()` + `read_hbase_nolicm()` (`%tid.x` / `%ctaid.y`, zero `__noinline__`, zero extra `CALL`) **did** achieve **`255/255` (`100%`) `STACK:0 LOCAL:0`** (`STL=0 LDL=0`) across `sm_80;86;120` with exact golden PNG — **however**, interleaved `3×3` `FLUX.3` measured **`891.3 → 893.0 ms min (+1.70 ms), 892.5 → 893.6 ms med (+1.10 ms)`** because `ptxas`'s prologue-only spills (`4 STL` dense / `1 STL` SOL outside the inner K/V loop -> L1-hit `LDL`) beat per-tile `S2R + IMAD.WIDE` address recomputation on Blackwell `sm_120`! *(Note: an alternative `__noinline__` `opaque_u32/ptr` helper was also rejected by SASS audit for emitting `CALL.REL.NOINC`.)*
 
 ### 16.15 Phase K-18 (`fac26b7 .. f9cfe7b`) + `A100 sm_80` Cert (`02347c0`) — **SUB-140ms `1K` VAE (`139.23 ms` = `4.09×` PyTorch+cuDNN!!), `3.60 s` `4K 5×5` (`3.31 s` `7×7`), `1.731 s` `FLUX.3` E2E (`5/5` ZERO-SPIKE `LOAD`)!**
 - **`A100-SXM4-40GB` (`sm_80`) Official Cert (`02347c0`, `GREEN`):**

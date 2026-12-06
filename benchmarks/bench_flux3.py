@@ -1,7 +1,7 @@
 """Headless ComfyUI-latest FLUX.3 silicon benchmark (Baseline vs Hadamard Fold vs 3-Stage Zero-Swap).
 
-Strictly read-only on /home/kari/ComfyUI-latest and /home/kari/ComfyUI/models/.
-All outputs/caches go under /home/kari/.cache/ferrite-dit/.
+Strictly read-only on $COMFYUI_ROOT and $COMFYUI_MODELS_ROOT.
+All outputs/caches go under ~/.cache/ferrite-dit/.
 """
 from __future__ import annotations
 
@@ -17,9 +17,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image
 
-COMFY_ROOT = "/home/kari/ComfyUI-latest"
-MODELS_ROOT = "/home/kari/ComfyUI/models"
-CACHE_ROOT = Path("/home/kari/.cache/ferrite-dit")
+COMFY_ROOT = os.environ.get("COMFYUI_ROOT", str(Path.home() / "ComfyUI-latest"))
+MODELS_ROOT = os.environ.get("COMFYUI_MODELS_ROOT", str(Path.home() / "ComfyUI" / "models"))
+CACHE_ROOT = Path(os.environ.get("FDIT_CACHE_ROOT", str(Path.home() / ".cache" / "ferrite-dit")))
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 DEFAULT_UNET_BASE = f"{MODELS_ROOT}/diffusion_models/flux3_image_klein_int8_convrot.safetensors"

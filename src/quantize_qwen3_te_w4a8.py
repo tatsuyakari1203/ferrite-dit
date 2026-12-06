@@ -193,8 +193,8 @@ def convert_qwen3_te_to_w4a8(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src", default="/home/kari/ComfyUI/models/text_encoders/qwen_3_8b_fp8mixed.safetensors")
-    ap.add_argument("--out", default="/home/kari/.cache/ferrite-dit/folded/qwen_3_8b_w4a8_int8.safetensors")
+    ap.add_argument("--src", default=os.path.expanduser("~/ComfyUI/models/text_encoders/qwen_3_8b_fp8mixed.safetensors"))
+    ap.add_argument("--out", default=os.path.expanduser("~/.cache/ferrite-dit/folded/qwen_3_8b_w4a8_int8.safetensors"))
     ap.add_argument("--bits", type=int, default=4, choices=[4, 6])
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()

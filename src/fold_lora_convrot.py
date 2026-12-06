@@ -471,7 +471,7 @@ def main() -> None:
     ap.add_argument("--selftest", action="store_true", help="Run CPU mathematical self-test and exit.")
     ap.add_argument("--base", type=str, help="Path to read-only base INT8 ConvRot .safetensors")
     ap.add_argument("--lora", action="append", default=[], help="LoRA spec path[:strength] (repeatable)")
-    ap.add_argument("--out", type=str, help="Output .safetensors path (in /home/kari/.cache/ferrite-dit/...)")
+    ap.add_argument("--out", type=str, help="Output .safetensors path (e.g. ~/.cache/ferrite-dit/...)")
     ap.add_argument("--device", type=str, default="cpu", help="Compute device (cpu or cuda)")
     ap.add_argument("--verify-all", action="store_true", help="Verify reconstruction error on all I8 layers")
     ap.add_argument("--rounding", type=str, default="stochastic", choices=["nearest", "stochastic"],
