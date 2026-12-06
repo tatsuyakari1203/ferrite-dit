@@ -583,6 +583,222 @@ __global__ void vae_im2col_3x3_upsample2x_struct_kernel(
     }
 }
 
+/* ---- Winograd F(2x2, 3x3) kernels (Lavin & Gray 2016), all STACK:0 LOCAL:0, uint4-vectorized ---- */
+
+/* Filter transform U = G g G^T (3x3 -> 4x4) from OHWI BF16 [Cout_pad, 9*Cin] into [16, Cout, Cin] BF16.
+ * Each thread owns 8 Cin lanes (uint4) for one output channel. FP32 math, BF16 store. */
+__global__ void vae_wino23_filter_kernel(
+    const __nv_bfloat16* __restrict__ w,   /* [Cout, 9*Cin] row-major OHWI */
+    __nv_bfloat16* __restrict__ U,         /* [16, Cout, Cin] row-major */
+    int32_t Cout, int32_t Cin)
+{
+    const int32_t cvv = Cin >> 3;                 /* uint4 vectors per channel row */
+    int64_t total = static_cast<int64_t>(Cout) * cvv;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const uint4* w4 = reinterpret_cast<const uint4*>(w);
+    uint4* u4 = reinterpret_cast<uint4*>(U);
+    for (int64_t i = idx; i < total; i += stride) {
+        int32_t co = static_cast<int32_t>(i / cvv);
+        int32_t civ = static_cast<int32_t>(i - static_cast<int64_t>(co) * cvv);
+        /* Load 9 filter taps (each 8 BF16) for this (co, ci-block): g[kh][kw] at k=kh*3+kw. */
+        float g[3][3][8];
+        #pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            uint4 v = w4[static_cast<int64_t>(co) * (9 * cvv) + static_cast<int64_t>(k) * cvv + civ];
+            __nv_bfloat16 b[8]; memcpy(b, &v, sizeof(v));
+            int kh = k / 3, kw = k - kh * 3;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) g[kh][kw][j] = __bfloat162float(b[j]);
+        }
+        /* Stage 1: row transform over kw -> t[kh][0..3]. */
+        float t[3][4][8];
+        #pragma unroll
+        for (int kh = 0; kh < 3; ++kh) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float a = g[kh][0][j], b = g[kh][1][j], c = g[kh][2][j];
+                t[kh][0][j] = a;
+                t[kh][1][j] = 0.5f * (a + b + c);
+                t[kh][2][j] = 0.5f * (a - b + c);
+                t[kh][3][j] = c;
+            }
+        }
+        /* Stage 2: col transform over kh -> u[r][c]. Write U[b=r*4+c][co][ci-block]. */
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                uint4 o; __nv_bfloat16 ob[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float v0 = t[0][c][j], v1 = t[1][c][j], v2 = t[2][c][j];
+                    float res;
+                    if (r == 0)      res = v0;
+                    else if (r == 1) res = 0.5f * (v0 + v1 + v2);
+                    else if (r == 2) res = 0.5f * (v0 - v1 + v2);
+                    else             res = v2;
+                    ob[j] = __float2bfloat16(res);
+                }
+                memcpy(&o, ob, sizeof(o));
+                int32_t b = r * 4 + c;
+                u4[(static_cast<int64_t>(b) * Cout + co) * cvv + civ] = o;
+            }
+        }
+    }
+}
+
+/* Input transform V = B^T d B (4x4 -> 4x4) from GN+SiLU slab [slab_h, W, Cin] into [16, P, Cin] BF16.
+ * Tile (lty,tx) covers output [2*lty..2*lty+1, 2*tx..2*tx+1]; OOB reads exact 0.0f (zero-pad AFTER GN+SiLU).
+ * Each thread owns 8 Cin lanes (uint4). FP32 math, BF16 store. */
+__global__ void vae_wino23_input_kernel(
+    const __nv_bfloat16* __restrict__ slab,   /* 0-based [slab_h, W, Cin], starts at row slab_y0 */
+    __nv_bfloat16* __restrict__ V,            /* [16, P, Cin] row-major, P = th_t*tw */
+    int32_t H, int32_t W, int32_t Cin, int32_t tw, int32_t th_t, int32_t ty0, int32_t slab_y0)
+{
+    const int32_t cvv = Cin >> 3;
+    const int32_t P = th_t * tw;
+    int64_t total = static_cast<int64_t>(P) * cvv;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const uint4* s4 = reinterpret_cast<const uint4*>(slab);
+    uint4* v4 = reinterpret_cast<uint4*>(V);
+    for (int64_t i = idx; i < total; i += stride) {
+        int32_t p = static_cast<int32_t>(i / cvv);
+        int32_t civ = static_cast<int32_t>(i - static_cast<int64_t>(p) * cvv);
+        int32_t lty = p / tw, tx = p - lty * tw;
+        /* Load 4x4 patch d[r][c] at global (y=2*(ty0+lty)-1+r, x=2*tx-1+c). */
+        float d[4][4][8];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int32_t y = 2 * (ty0 + lty) - 1 + r;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                int32_t x = 2 * tx - 1 + c;
+                if (y < 0 || y >= H || x < 0 || x >= W) {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) d[r][c][j] = 0.0f;
+                } else {
+                    uint4 v = s4[(static_cast<int64_t>(y - slab_y0) * W + x) * cvv + civ];
+                    __nv_bfloat16 b[8]; memcpy(b, &v, sizeof(v));
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) d[r][c][j] = __bfloat162float(b[j]);
+                }
+            }
+        }
+        /* Row transform over c: t0=d0-d2, t1=d1+d2, t2=d2-d1, t3=d1-d3. */
+        float t[4][4][8];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float d0 = d[r][0][j], d1 = d[r][1][j], d2 = d[r][2][j], d3 = d[r][3][j];
+                t[r][0][j] = d0 - d2;
+                t[r][1][j] = d1 + d2;
+                t[r][2][j] = d2 - d1;
+                t[r][3][j] = d1 - d3;
+            }
+        }
+        /* Col transform over r: v0=t0-t2, v1=t1+t2, v2=t2-t1, v3=t1-t3. Write V[b=r*4+c][p][ci-block]. */
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                uint4 o; __nv_bfloat16 ob[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float v0 = t[0][c][j], v1 = t[1][c][j], v2 = t[2][c][j], v3 = t[3][c][j];
+                    float res;
+                    if (r == 0)      res = v0 - v2;
+                    else if (r == 1) res = v1 + v2;
+                    else if (r == 2) res = v2 - v1;
+                    else             res = v1 - v3;
+                    ob[j] = __float2bfloat16(res);
+                }
+                memcpy(&o, ob, sizeof(o));
+                int32_t b = r * 4 + c;
+                v4[(static_cast<int64_t>(b) * P + p) * cvv + civ] = o;
+            }
+        }
+    }
+}
+
+/* Output inverse transform Y = A^T m A (4x4 -> 2x2) + F32 bias + optional BF16 residual -> NHWC [H, W, Cout].
+ * Each thread owns 8 Cout lanes (uint4). FP32 math, BF16 store. M is [16, P, Cout] row-major. */
+__global__ void vae_wino23_output_kernel(
+    const __nv_bfloat16* __restrict__ M,      /* [16, P, Cout] row-major */
+    const float* __restrict__ bias,           /* [Cout] F32 */
+    const __nv_bfloat16* __restrict__ residual, /* [H, W, Cout] or nullptr */
+    __nv_bfloat16* __restrict__ out,          /* [H, W, Cout] */
+    int32_t H, int32_t W, int32_t Cout, int32_t tw, int32_t th_t, int32_t ty0)
+{
+    const int32_t cvv = Cout >> 3;
+    const int32_t P = th_t * tw;
+    int64_t total = static_cast<int64_t>(P) * cvv;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const uint4* m4 = reinterpret_cast<const uint4*>(M);
+    for (int64_t i = idx; i < total; i += stride) {
+        int32_t p = static_cast<int32_t>(i / cvv);
+        int32_t cov = static_cast<int32_t>(i - static_cast<int64_t>(p) * cvv);
+        int32_t lty = p / tw, tx = p - lty * tw;
+        /* Load m[r][c] for r,c in 0..3 (b = r*4+c). */
+        float m[4][4][8];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                int32_t b = r * 4 + c;
+                uint4 v = m4[(static_cast<int64_t>(b) * P + p) * cvv + cov];
+                __nv_bfloat16 bb[8]; memcpy(bb, &v, sizeof(v));
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) m[r][c][j] = __bfloat162float(bb[j]);
+            }
+        }
+        /* Row transform over c: t0=m0+m1+m2, t1=m1-m2-m3. */
+        float t[4][2][8];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[r][0][j] = m[r][0][j] + m[r][1][j] + m[r][2][j];
+                t[r][1][j] = m[r][1][j] - m[r][2][j] - m[r][3][j];
+            }
+        }
+        /* Col transform over r: y0=t0+t1+t2, y1=t1-t2-t3. Write out + bias + residual. */
+        float bvals[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) bvals[j] = bias[cov * 8 + j];
+        #pragma unroll
+        for (int dy = 0; dy < 2; ++dy) {
+            #pragma unroll
+            for (int dx = 0; dx < 2; ++dx) {
+                int32_t oy = 2 * (ty0 + lty) + dy;
+                int32_t ox = 2 * tx + dx;
+                int64_t base = (static_cast<int64_t>(oy) * W + ox) * Cout + static_cast<int64_t>(cov) * 8;
+                uint4 o; __nv_bfloat16 ob[8];
+                __nv_bfloat16 rb[8];
+                if (residual) {
+                    uint4 rv = *reinterpret_cast<const uint4*>(residual + base);
+                    memcpy(rb, &rv, sizeof(rv));
+                }
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float y0 = t[0][dx][j], y1 = t[1][dx][j], y2 = t[2][dx][j], y3 = t[3][dx][j];
+                    float res;
+                    if (dy == 0) res = y0 + y1 + y2;
+                    else         res = y1 - y2 - y3;
+                    res += bvals[j];
+                    if (residual) res += __bfloat162float(rb[j]);
+                    ob[j] = __float2bfloat16(res);
+                }
+                memcpy(&o, ob, sizeof(o));
+                *reinterpret_cast<uint4*>(out + base) = o;
+            }
+        }
+    }
+}
+
 /* Add per-channel F32 bias (+ optional BF16 residual) in-place on NHWC [npix, C]. */
 __global__ void vae_add_bias_bf16_kernel(
     __nv_bfloat16* __restrict__ out,
@@ -948,11 +1164,12 @@ struct FditFlux2Vae {
         const __nv_bfloat16* X, const __nv_bfloat16* W_or_V,
         void* D, int32_t M, int32_t N, int32_t K,
         bool out_f32, bool pv_mode, bool beta1, const __nv_bfloat16* bias_bf16, cudaStream_t stream,
-        bool* bias_applied = nullptr)
+        bool* bias_applied = nullptr, int32_t batch = 1)
     {
+        if (batch != 1 && batch != 16) return cudaErrorInvalidValue;
         if (bias_applied) *bias_applied = false;
         const bool want_bias = (bias_bf16 != nullptr);
-        int32_t flags = (out_f32 ? 1 : 0) | (pv_mode ? 2 : 0) | (beta1 ? 4 : 0) | (want_bias ? 8 : 0);
+        int32_t flags = (out_f32 ? 1 : 0) | (pv_mode ? 2 : 0) | (beta1 ? 4 : 0) | (want_bias ? 8 : 0) | (batch > 1 ? 16 : 0);
         VaeGemmKey key{M, N, K, flags};
         auto it = algo_cache.find(key);
         VaeCachedAlgo* slot = nullptr;
@@ -990,6 +1207,23 @@ struct FditFlux2Vae {
                 cublasLtMatrixLayoutCreate(&fresh.layC, dt_out, N, M, N) != CUBLAS_STATUS_SUCCESS ||
                 cublasLtMatrixLayoutCreate(&fresh.layD, dt_out, N, M, N) != CUBLAS_STATUS_SUCCESS) {
                 destroy_cached_algo(fresh); return cudaErrorInvalidValue;
+            }
+            if (batch > 1) {
+                /* Strided-batched (Winograd): A=U stride N*K, B=X stride M*K, C/D stride M*N. */
+                int32_t bc = batch;
+                int64_t sa = static_cast<int64_t>(N) * K;
+                int64_t sb = static_cast<int64_t>(M) * K;
+                int64_t sc = static_cast<int64_t>(M) * N;
+                bool bok =
+                    cublasLtMatrixLayoutSetAttribute(fresh.layA, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc)) == CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatrixLayoutSetAttribute(fresh.layA, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sa, sizeof(sa)) == CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatrixLayoutSetAttribute(fresh.layB, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc)) == CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatrixLayoutSetAttribute(fresh.layB, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sb, sizeof(sb)) == CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatrixLayoutSetAttribute(fresh.layC, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc)) == CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatrixLayoutSetAttribute(fresh.layC, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sc, sizeof(sc)) == CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatrixLayoutSetAttribute(fresh.layD, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc)) == CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatrixLayoutSetAttribute(fresh.layD, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sc, sizeof(sc)) == CUBLAS_STATUS_SUCCESS;
+                if (!bok) { destroy_cached_algo(fresh); return cudaErrorInvalidValue; }
             }
             cublasLtMatmulPreference_t pref = nullptr;
             cublasLtMatmulHeuristicResult_t res{};
@@ -1090,6 +1324,118 @@ struct FditFlux2Vae {
         return cudaGetLastError();
     }
 
+    /* Winograd F(2x2,3x3) fast path for 3x3 convs with Cin,Cout >= 128 (mult of 8), even H,W.
+     * Returns: 0 = fallback before any launch, 1 = handled ok, -1 = CUDA error in *err_out. */
+    int run_conv3x3_winograd23(
+        const __nv_bfloat16* x, __nv_bfloat16* out, int32_t H, int32_t W,
+        const ConvW& cv, const GnW* opt_gn, int32_t gn_idx, int32_t gn_mode, float gn_alpha,
+        const __nv_bfloat16* residual, cudaStream_t stream, cudaError_t* err_out)
+    {
+        (void)gn_idx; (void)gn_mode; (void)gn_alpha;   /* GN affine prepared by caller via prepare_gn */
+        const int32_t Cin = cv.c_in, Cout = cv.c_out;
+        const int32_t tw = W >> 1, th_total = H >> 1;
+        if (tw < 1 || th_total < 1) return 0;
+        const size_t u_bytes = align_up(16ULL * static_cast<size_t>(Cout) * Cin * 2ULL);
+        const size_t halo_bytes = opt_gn ? align_up(2ULL * static_cast<size_t>(W) * Cin * 2ULL) : 0ULL;
+        const size_t slack = 4096u;
+        if (u_bytes + halo_bytes + slack >= im2col_bytes) return 0;
+        const size_t avail = im2col_bytes - u_bytes - slack;
+        /* Conservative per-tile-row cost: GN 2 rows + V(16*tw*Cin) + M(16*tw*Cout). */
+        const size_t per_trow = (opt_gn ? (2ULL * static_cast<size_t>(W) * Cin * 2ULL) : 0ULL)
+                              + 16ULL * tw * Cin * 2ULL + 16ULL * tw * static_cast<size_t>(Cout) * 2ULL;
+        int32_t th_chunk = static_cast<int32_t>(avail / per_trow);
+        if (th_chunk < 1) return 0;
+        if (th_chunk > th_total) th_chunk = th_total;
+        /* Clamp so worst-case chunk (slab_h <= 2*th+2 rows) fits in avail. */
+        while (th_chunk >= 1) {
+            int32_t sh = (2 * th_chunk + 2 < H) ? (2 * th_chunk + 2) : H;
+            size_t need = (opt_gn ? align_up(static_cast<size_t>(sh) * static_cast<size_t>(W) * Cin * 2ULL) : 0ULL)
+                        + align_up(16ULL * th_chunk * tw * Cin * 2ULL)
+                        + align_up(16ULL * th_chunk * tw * static_cast<size_t>(Cout) * 2ULL);
+            if (need <= avail) break;
+            --th_chunk;
+        }
+        if (th_chunk < 1) return 0;
+
+        /* Filter transform once into head of d_im2col. */
+        __nv_bfloat16* U = reinterpret_cast<__nv_bfloat16*>(d_im2col);
+        {
+            int64_t tot = static_cast<int64_t>(Cout) * (Cin >> 3);
+            int64_t blk = (tot + 255LL) / 256LL;
+            if (blk > 65535LL) blk = 65535LL;
+            vae_wino23_filter_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(cv.w, U, Cout, Cin);
+        }
+        cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { *err_out = e; return -1; }
+
+        const int32_t cvv_in = Cin >> 3, cvv_out = Cout >> 3;
+        for (int32_t ty0 = 0; ty0 < th_total; ty0 += th_chunk) {
+            int32_t th_t = th_total - ty0;
+            if (th_t > th_chunk) th_t = th_chunk;
+            const int32_t P = th_t * tw;
+            int32_t slab_y0 = (ty0 > 0) ? (2 * ty0 - 1) : 0;
+            int32_t slab_y1 = (2 * (ty0 + th_t) + 1 < H) ? (2 * (ty0 + th_t) + 1) : H;
+            int32_t slab_h = slab_y1 - slab_y0;
+
+            size_t off = u_bytes;
+            const __nv_bfloat16* slab_ptr = x + static_cast<int64_t>(slab_y0) * W * Cin;
+            if (opt_gn) {
+                __nv_bfloat16* norm_slab = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
+                off = align_up(off + static_cast<size_t>(slab_h) * static_cast<size_t>(W) * Cin * 2ULL);
+                int64_t ne = static_cast<int64_t>(slab_h) * W * Cin;
+                int blk_u4 = (int)(((ne >> 3) + 255) / 256);
+                if (blk_u4 > 4096) blk_u4 = 4096;
+                const __nv_bfloat16* u4_x = x + static_cast<int64_t>(slab_y0) * W * Cin;
+                if ((Cin & (Cin - 1)) == 0 && (Cin & 7) == 0 &&
+                    ((((uintptr_t)u4_x | (uintptr_t)norm_slab) & 15u) == 0u)) {
+                    vae_apply_gn_rows_u4_kernel<<<static_cast<uint32_t>(blk_u4), 256, 0, stream>>>(
+                        x, d_gn_eff_s, d_gn_eff_b, norm_slab, W, Cin, slab_y0, slab_h, /*do_silu=*/1);
+                } else {
+                    int64_t blk = (ne + 255LL) / 256LL;
+                    if (blk > 4096LL) blk = 4096LL;
+                    vae_apply_gn_rows_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(
+                        x, d_gn_eff_s, d_gn_eff_b, norm_slab, W, Cin, slab_y0, slab_h, /*do_silu=*/1);
+                }
+                slab_ptr = norm_slab;
+            }
+            __nv_bfloat16* V = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
+            off = align_up(off + 16ULL * P * Cin * 2ULL);
+            __nv_bfloat16* M = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
+            if (off + align_up(16ULL * P * static_cast<size_t>(Cout) * 2ULL) > im2col_bytes) {
+                if (ty0 == 0) return 0;
+                *err_out = cudaErrorMemoryAllocation;
+                return -1;
+            }
+
+            /* Input transform. */
+            {
+                int64_t tot = static_cast<int64_t>(P) * cvv_in;
+                int64_t blk = (tot + 255LL) / 256LL;
+                if (blk > 65535LL) blk = 65535LL;
+                vae_wino23_input_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(
+                    slab_ptr, V, H, W, Cin, tw, th_t, ty0, slab_y0);
+            }
+            e = cudaGetLastError();
+            if (e != cudaSuccess) { *err_out = e; return -1; }
+
+            /* Strided-batched GEMM: M[b,P,Cout] = V[b,P,Cin] @ U[b,Cout,Cin]^T. */
+            e = run_gemm(V, U, M, P, Cout, Cin, false, false, false, nullptr, stream, nullptr, /*batch=*/16);
+            if (e != cudaSuccess) { *err_out = e; return -1; }
+
+            /* Output inverse transform + bias + residual. */
+            {
+                int64_t tot = static_cast<int64_t>(P) * cvv_out;
+                int64_t blk = (tot + 255LL) / 256LL;
+                if (blk > 65535LL) blk = 65535LL;
+                vae_wino23_output_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(
+                    M, cv.b, residual, out, H, W, Cout, tw, th_t, ty0);
+            }
+            e = cudaGetLastError();
+            if (e != cudaSuccess) { *err_out = e; return -1; }
+        }
+        return 1;
+    }
+
     /* Row-chunked Conv3x3 with optional fused GroupNorm+SiLU slab (NO extra full-tensor norm buffer!). */
     cudaError_t run_conv3x3(
         const __nv_bfloat16* x, __nv_bfloat16* out, int32_t H, int32_t W,
@@ -1100,6 +1446,15 @@ struct FditFlux2Vae {
         if (opt_gn) {
             e = prepare_gn(x, H, W, *opt_gn, gn_idx, gn_mode, gn_alpha, stream);
             if (e != cudaSuccess) return e;
+        }
+        /* Winograd F(2x2,3x3) fast path (zero cuDNN, reuses d_im2col, 0 extra VRAM). */
+        if (!out_rgb_f32 && cv.ksz == 3 && cv.c_in >= 128 && cv.c_out >= 128 &&
+            (cv.c_in & 7) == 0 && (cv.c_out & 7) == 0 && cv.c_out == cv.c_out_pad &&
+            H >= 2 && W >= 2 && (H & 1) == 0 && (W & 1) == 0) {
+            cudaError_t werr = cudaSuccess;
+            int wres = run_conv3x3_winograd23(x, out, H, W, cv, opt_gn, gn_idx, gn_mode, gn_alpha, residual, stream, &werr);
+            if (wres == 1) return cudaSuccess;
+            if (wres == -1) return werr;
         }
         const size_t row_in_bytes  = static_cast<size_t>(W) * static_cast<size_t>(cv.c_in) * 2u;
         const size_t row_col_bytes = static_cast<size_t>(W) * static_cast<size_t>(cv.c_in) * 9u * 2u;
