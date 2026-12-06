@@ -7,6 +7,7 @@
 ![Runtime](https://img.shields.io/badge/Runtime-Zero%20Python%20%7C%20PyTorch%20%7C%20cuDNN-1F6FEB)
 ![ABI](https://img.shields.io/badge/C%20ABI-50%20exports%20%7C%20Linux%20%26%20Windows-2EA44F)
 ![Determinism](https://img.shields.io/badge/Output-100%25%20Bitwise%20Deterministic-6F42C1)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 Ferrite-DiT compiles to a single portable shared library (`libferrite_dit.so` / `ferrite_dit.dll`) and standalone CLI (`ferrite_dit_cli`) linking **only** `libcudart` and `libcublasLt`. It brings consumer 4–16 GB GPUs sub-second `1024×1024` diffusion inference, native Blackwell `NVFP4` (`W4A4 E2M1 + UE4M3 g16`) with intra-group SmoothQuant, deterministic `SageAttn-2` (`Sol-Attn` / `SpargeAttn`), async PCIe block streaming (`fdit_pinned_ring`), and a zero-cuDNN Hann-tiled `4K` VAE decoder in **`642 MiB` VRAM**.
 
@@ -249,6 +250,6 @@ Contributions are welcome — please review the build, `50`-symbol ABI, `STACK:0
 
 ## License
 
-> **License Pending:** No `LICENSE` file is currently committed in this repository. Before public distribution, select and add a top-level `LICENSE` file (e.g., **MIT** or **Apache-2.0**).
+Ferrite-DiT is licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
 
-Model weights (`FLUX.1`, `FLUX.2`, `FLUX.3`, `Qwen3`, `flux2-vae`) are **not** bundled and remain subject to their respective upstream model licenses.
+Model weights (`FLUX.1`, `FLUX.2`, `FLUX.3`, `Qwen3`, `flux2-vae`) are **not** bundled and remain subject to their respective upstream model licenses (e.g., Apache-2.0 for `FLUX.1 [schnell]` / `FLUX.2 [klein] 4B`, and the FLUX Non-Commercial License for `FLUX.2 [klein] 9B` / `[dev]`).

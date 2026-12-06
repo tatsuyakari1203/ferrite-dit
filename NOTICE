@@ -1,0 +1,15 @@
+Ferrite-DiT
+Copyright 2026 Ferrite-DiT Contributors (tatsuyakari1203)
+
+This product includes software developed by the Ferrite-DiT project
+(https://github.com/tatsuyakari1203/ferrite-dit).
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Third-party model weights (FLUX.1, FLUX.2, FLUX.3, Qwen3, flux2-vae) are not
+distributed with this repository and remain subject to their respective
+upstream licenses.
