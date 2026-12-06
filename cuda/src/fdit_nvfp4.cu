@@ -1369,14 +1369,14 @@ FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
     }
     if (!found) {
         cublasLtMatmulPreference_t pref = nullptr;
-        cublasLtMatmulHeuristicResult_t res[8]{};
+        cublasLtMatmulHeuristicResult_t res[16]{};
         int n_ret = 0;
         if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
             cleanup();
             return cudaErrorUnknown;
         }
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_cap, sizeof(ws_cap));
-        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, desc, layA, layB, layC, layD, pref, 8, res, &n_ret);
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, desc, layA, layB, layC, layD, pref, 16, res, &n_ret);
         cublasLtMatmulPreferenceDestroy(pref);
         if (hs != CUBLAS_STATUS_SUCCESS || n_ret <= 0) {
             cleanup();
@@ -1400,7 +1400,9 @@ FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
                                                 residual_bf16 ? 1 : 0, n_ret);
 
         bool disk_hit = false;
-        const bool want_tune = (n_ret > 1 && M >= 512 && K >= 8192);
+        /* Autotune large-K (linear2 K=16384/9216) AND wide-N/large-FLOP GEMMs
+         * (FLUX.2 dbl_gu/sgl_mlp N=24576, qkv N=12288; FLUX.3 mlp_in N=18432, qkv N=9216). */
+        const bool want_tune = (n_ret > 1 && M >= 512 && (K >= 8192 || N >= 9216));
         if (can_io && want_tune) {
             int bi = -1; uint64_t sig = 0;
             if (nvfp4_disk_load(dkey, bi, sig) &&
@@ -1440,11 +1442,11 @@ FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
                     if (s1 == CUBLAS_STATUS_SUCCESS && s2 == CUBLAS_STATUS_SUCCESS &&
                         cudaEventSynchronize(ev_e) == cudaSuccess) {
                         float ms = 1e30f;
-                        /* Strict deterministic tie-break: require >0.5% improvement so tiny timing
-                         * jitter between close algos cannot flip the winner across processes. */
+                        /* Strict deterministic hysteresis: switch away from heur[0] only when an
+                         * alternate algo is genuinely >=3% faster; noise-tied algos keep heur[0]. */
                         if (cudaEventElapsedTime(&ms, ev_s, ev_e) == cudaSuccess) {
                             did_tune = true;
-                            if (ms < best_ms * 0.995f) {
+                            if (best_ms == 1e30f || ms < best_ms * 0.97f) {
                                 best_ms = ms;
                                 algo = res[ai].algo;
                                 algo_ws = res[ai].workspaceSize;
