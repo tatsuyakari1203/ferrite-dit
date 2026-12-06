@@ -169,11 +169,12 @@ static __device__ __forceinline__ uint32_t hmul2_u32(uint32_t a, uint32_t b) {
     return u;
 }
 
-/* ---- Pass 1: Parallel multi-block per-head K mean [H, 128] + V max [H] (single pass!) ---- */
+/* ---- Pass 1a: Parallel multi-block per-chunk K partial sums [n_chunks, H, 128] + V max [H].
+ * Deterministic: each chunk writes its own slice (no atomicAdd); stage 1b reduces in fixed order. ---- */
 __global__ void sage_k_mean_parallel_kernel(
     const __nv_bfloat16* __restrict__ qkv,
-    float* __restrict__ k_mean,       /* pre-zeroed [H, 128] */
-    uint32_t* __restrict__ v_max_u32, /* pre-zeroed [H] (positive IEEE754 float bits for atomicMax!) */
+    float* __restrict__ partial_k_mean, /* [n_chunks, H, 128] per-chunk partial sums */
+    uint32_t* __restrict__ v_max_u32,   /* pre-zeroed [H] (positive IEEE754 float bits for atomicMax!) */
     int32_t N,
     int32_t num_heads,
     float inv_N)
@@ -200,13 +201,30 @@ __global__ void sage_k_mean_parallel_kernel(
         float vv = fabsf(__bfloat162float(qkv[row_off + v_col]));
         if (isfinite(vv)) vm = fmaxf(vm, vv);
     }
-    atomicAdd(&k_mean[static_cast<int64_t>(head) * kSG_D + d], sum * inv_N);
+    partial_k_mean[(static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + d] = sum * inv_N;
     vm = warp_max_f(vm);
     if ((d & 31) == 0) {
         uint32_t bits;
         memcpy(&bits, &vm, 4);
-        atomicMax(&v_max_u32[head], bits);
+        atomicMax(&v_max_u32[head], bits); /* associative & deterministic: max of positive floats */
     }
+}
+
+/* ---- Pass 1b: Deterministic fast reduce of per-chunk K partial sums -> k_mean [H, 128].
+ * Fixed ascending chunk order; zero host sync; cudaStreamIsCapturing-safe. ---- */
+__global__ void sage_k_mean_reduce_kernel(
+    const float* __restrict__ partial_k_mean, /* [n_chunks, H, 128] */
+    float* __restrict__ k_mean,               /* [H, 128] */
+    int32_t n_chunks,
+    int32_t num_heads)
+{
+    int32_t hd = blockIdx.x * blockDim.x + threadIdx.x; /* 0..H*128-1 */
+    if (hd >= num_heads * kSG_D) return;
+    float acc = 0.0f;
+    for (int32_t c = 0; c < n_chunks; ++c) {
+        acc += partial_k_mean[(static_cast<int64_t>(c) * num_heads) * kSG_D + hd];
+    }
+    k_mean[hd] = acc;
 }
 
 /* ---- Pass 2: Pre-quantize K -> INT8 [H, N_pad, 128] (smoothed by -k_mean, per-token scale)
@@ -905,6 +923,7 @@ FDIT_API size_t fdit_sage_attn_workspace_bytes(int32_t N, int32_t num_heads, int
     size_t H = static_cast<size_t>(num_heads);
     size_t tot = 0;
     tot += align256(H * kSG_D * sizeof(float));             /* k_mean */
+    tot += align256(32u * H * kSG_D * sizeof(float));       /* partial_k_mean (up to 32 chunks) */
     tot += align256(H * sizeof(uint32_t));                  /* v_max_u32 */
     tot += align256(H * sizeof(float));                     /* v_head_scale */
     tot += align256(H * n_pad * kSG_D * sizeof(int8_t));    /* k_i8 */
@@ -958,8 +977,10 @@ static cudaError_t launch_sage_attn_impl(
     size_t H = static_cast<size_t>(num_heads);
     uint8_t* p = static_cast<uint8_t*>(workspace);
     size_t km_bytes = align256(H * kSG_D * sizeof(float));
+    size_t pkm_bytes = align256(32u * H * kSG_D * sizeof(float));
     size_t vm_bytes = align256(H * sizeof(uint32_t));
     float*    k_mean       = reinterpret_cast<float*>(p);    p += km_bytes;
+    float*    partial_k_mean = reinterpret_cast<float*>(p);  p += pkm_bytes;
     uint32_t* v_max_u32    = reinterpret_cast<uint32_t*>(p); p += vm_bytes;
     float*    v_head_scale = reinterpret_cast<float*>(p);    p += align256(H * sizeof(float));
     int8_t*   k_i8         = reinterpret_cast<int8_t*>(p);   p += align256(H * n_pad_sz * kSG_D * sizeof(int8_t));
@@ -975,15 +996,21 @@ static cudaError_t launch_sage_attn_impl(
     }
 
     const __nv_bfloat16* qkv = static_cast<const __nv_bfloat16*>(qkv_bf16);
-    /* Zero both k_mean and v_max_u32 in ONE async memset! */
-    cudaError_t em = cudaMemsetAsync(k_mean, 0, km_bytes + vm_bytes, stream);
+    /* Zero v_max_u32 only (k_mean/partial_k_mean are fully overwritten below). */
+    cudaError_t em = cudaMemsetAsync(v_max_u32, 0, vm_bytes, stream);
     if (em != cudaSuccess) return em;
     int32_t km_chunks = (N + 255) / 256;
     if (km_chunks > 32) km_chunks = 32;
     if (km_chunks < 1) km_chunks = 1;
     dim3 g_km(static_cast<uint32_t>(km_chunks), static_cast<uint32_t>(num_heads));
     sage_k_mean_parallel_kernel<<<g_km, kSG_D, 0, stream>>>(
-        qkv, k_mean, v_max_u32, N, num_heads, 1.0f / static_cast<float>(N));
+        qkv, partial_k_mean, v_max_u32, N, num_heads, 1.0f / static_cast<float>(N));
+
+    /* Stage 1b: deterministic ascending-order reduce (no atomics, no host sync). */
+    int32_t hd_total = num_heads * kSG_D;
+    dim3 g_red((static_cast<uint32_t>(hd_total) + 255u) / 256u);
+    sage_k_mean_reduce_kernel<<<g_red, 256, 0, stream>>>(
+        partial_k_mean, k_mean, km_chunks, num_heads);
 
     dim3 g_prep(static_cast<uint32_t>(n_kt), static_cast<uint32_t>(num_heads));
     sage_prep_kv_kernel<<<g_prep, 128, 0, stream>>>(
