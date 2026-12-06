@@ -53,6 +53,13 @@ FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_prestats_bf16(
     int32_t N, int32_t num_heads, int32_t enable_sol, float sol_tau, float k_sim_thr,
     cudaStream_t stream);
 FDIT_DETAIL_HIDDEN void vae_mark_lt_warmed(int dev_id);
+FDIT_DETAIL_HIDDEN cudaError_t gated_res_adaln_nvfp4_quant_1pass_bf16(
+    __nv_bfloat16* x, const __nv_bfloat16* out,
+    const __nv_bfloat16* gate0, const __nv_bfloat16* gate1,
+    const __nv_bfloat16* scale0, const __nv_bfloat16* shift0,
+    const __nv_bfloat16* scale1, const __nv_bfloat16* shift1,
+    int32_t span0_len, const __nv_bfloat16* inv_s, const float* d_tscale,
+    uint8_t* q_out, uint8_t* bs_out, int32_t M, int32_t K, float eps, cudaStream_t stream);
 } /* namespace fdit_detail */
 
 namespace {
@@ -919,6 +926,31 @@ struct FditFlux3Engine {
         return !attn_cb && attn_mode != FDIT_ATTN_BF16_FA2 && d_sage_ws != nullptr && !no_fuse_rope_kmean();
     }
 
+    /* K-21c-1: FDIT_NO_FUSE_RES_ADALN=1 (exact "1") disables the fused gated-residual+AdaLN path.
+     * Read per-forward so runtime A/B toggling in the same process works. */
+    static inline bool no_fuse_res_adaln() {
+        const char* e = std::getenv("FDIT_NO_FUSE_RES_ADALN");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }
+
+    /* K-21c-1: block-level eligibility for fused gated_residual_add + AdaLN NVFP4 1-pass quant.
+     * Must match the exact entry predicate in run_block / run_f2_single_block so a deferred
+     * residual is NEVER dropped on Step 0 (nv_1pass_active == false) or invalid slot/dim! */
+    bool f3_can_fuse_in(const Flux3BlockW& blk) const {
+        return nv_1pass_active && d_nv_layer_ts != nullptr &&
+               blk.qkv.kind == QuantKind::kNvfp4 && blk.mlp_in.kind == QuantKind::kNvfp4 &&
+               blk.shared_in_nvfp4_smooth &&
+               blk.qkv.nv_slot >= 0 && blk.qkv.nv_slot < nvfp4_count &&
+               (H >> 4) <= 256 && (H & 63) == 0 && !no_fuse_res_adaln();
+    }
+
+    bool f2_can_fuse_in(const Flux2SingleBlockW& blk) const {
+        return nv_1pass_active && d_nv_layer_ts != nullptr &&
+               blk.lin1_qkv.kind == QuantKind::kNvfp4 &&
+               blk.lin1_qkv.nv_slot >= 0 && blk.lin1_qkv.nv_slot < nvfp4_count &&
+               (H >> 4) <= 256 && (H & 63) == 0 && !no_fuse_res_adaln();
+    }
+
     cudaError_t run_attn(const void* qkv_bf16, void* out_bf16, int32_t M, bool is_boundary_block, cudaStream_t stream, bool prestats = false) {
         if (attn_cb) {
             return attn_cb(qkv_bf16, out_bf16, M, num_heads, stream, attn_ctx);
@@ -983,9 +1015,23 @@ struct FditFlux3Engine {
         /* 4. Image proj + MLP (SwiGLU) */
         e = run_quant_linear_bf16(attn_img, blk.img_proj, nullptr, d_out, n_img, stream);
         if (e != cudaSuccess) return e;
-        e = fdit_gated_residual_add_bf16(d_img_tok, d_out, im + 2u * hb, n_img, H, stream);
-        if (e != cudaSuccess) return e;
-        e = run_adaln_linear_bf16(d_img_tok, im + 4u * hb, im + 3u * hb, d_out, blk.img_mlp0, nullptr, d_mlp, n_img, stream);
+        if (!no_fuse_res_adaln() && nv_1pass_active && d_nv_layer_ts &&
+            blk.img_mlp0.kind == QuantKind::kNvfp4 && blk.img_mlp0.nv_slot >= 0 && blk.img_mlp0.nv_slot < nvfp4_count &&
+            (H >> 4) <= 256 && (H & 63) == 0) {
+            const float* ts_p = d_nv_layer_ts + blk.img_mlp0.nv_slot;
+            e = fdit_detail::gated_res_adaln_nvfp4_quant_1pass_bf16(
+                static_cast<__nv_bfloat16*>(d_img_tok), static_cast<const __nv_bfloat16*>(d_out),
+                reinterpret_cast<const __nv_bfloat16*>(im + 2u * hb), nullptr,
+                reinterpret_cast<const __nv_bfloat16*>(im + 4u * hb), reinterpret_cast<const __nv_bfloat16*>(im + 3u * hb),
+                nullptr, nullptr, n_img, static_cast<const __nv_bfloat16*>(blk.img_mlp0.smooth_inv), ts_p,
+                reinterpret_cast<uint8_t*>(d_xq), reinterpret_cast<uint8_t*>(d_nv_bs), n_img, H, 1e-6f, stream);
+            if (e != cudaSuccess) return e;
+            e = run_nvfp4_gemm(blk.img_mlp0, nullptr, d_mlp, n_img, stream, ts_p);
+        } else {
+            e = fdit_gated_residual_add_bf16(d_img_tok, d_out, im + 2u * hb, n_img, H, stream);
+            if (e != cudaSuccess) return e;
+            e = run_adaln_linear_bf16(d_img_tok, im + 4u * hb, im + 3u * hb, d_out, blk.img_mlp0, nullptr, d_mlp, n_img, stream);
+        }
         if (e != cudaSuccess) return e;
         e = run_swiglu_linear_bf16(d_mlp, blk.img_mlp2, nullptr, d_out, n_img, stream);
         if (e != cudaSuccess) return e;
@@ -995,9 +1041,23 @@ struct FditFlux3Engine {
         /* 5. Text proj + MLP (SwiGLU) */
         e = run_quant_linear_bf16(d_attn, blk.txt_proj, nullptr, d_out, n_txt, stream);
         if (e != cudaSuccess) return e;
-        e = fdit_gated_residual_add_bf16(d_txt_states, d_out, tm + 2u * hb, n_txt, H, stream);
-        if (e != cudaSuccess) return e;
-        e = run_adaln_linear_bf16(d_txt_states, tm + 4u * hb, tm + 3u * hb, d_out, blk.txt_mlp0, nullptr, d_mlp, n_txt, stream);
+        if (!no_fuse_res_adaln() && nv_1pass_active && d_nv_layer_ts &&
+            blk.txt_mlp0.kind == QuantKind::kNvfp4 && blk.txt_mlp0.nv_slot >= 0 && blk.txt_mlp0.nv_slot < nvfp4_count &&
+            (H >> 4) <= 256 && (H & 63) == 0) {
+            const float* ts_p = d_nv_layer_ts + blk.txt_mlp0.nv_slot;
+            e = fdit_detail::gated_res_adaln_nvfp4_quant_1pass_bf16(
+                static_cast<__nv_bfloat16*>(d_txt_states), static_cast<const __nv_bfloat16*>(d_out),
+                reinterpret_cast<const __nv_bfloat16*>(tm + 2u * hb), nullptr,
+                reinterpret_cast<const __nv_bfloat16*>(tm + 4u * hb), reinterpret_cast<const __nv_bfloat16*>(tm + 3u * hb),
+                nullptr, nullptr, n_txt, static_cast<const __nv_bfloat16*>(blk.txt_mlp0.smooth_inv), ts_p,
+                reinterpret_cast<uint8_t*>(d_xq), reinterpret_cast<uint8_t*>(d_nv_bs), n_txt, H, 1e-6f, stream);
+            if (e != cudaSuccess) return e;
+            e = run_nvfp4_gemm(blk.txt_mlp0, nullptr, d_mlp, n_txt, stream, ts_p);
+        } else {
+            e = fdit_gated_residual_add_bf16(d_txt_states, d_out, tm + 2u * hb, n_txt, H, stream);
+            if (e != cudaSuccess) return e;
+            e = run_adaln_linear_bf16(d_txt_states, tm + 4u * hb, tm + 3u * hb, d_out, blk.txt_mlp0, nullptr, d_mlp, n_txt, stream);
+        }
         if (e != cudaSuccess) return e;
         e = run_swiglu_linear_bf16(d_mlp, blk.txt_mlp2, nullptr, d_out, n_txt, stream);
         if (e != cudaSuccess) return e;
@@ -1006,7 +1066,8 @@ struct FditFlux3Engine {
 
     /* FLUX.2 SingleStreamBlock (zero-copy linear1 slicing + fused concat+SwiGLU INT8/NVFP4!). */
     cudaError_t run_f2_single_block(
-        const Flux2SingleBlockW& blk, int32_t n_tot, bool is_boundary_block, cudaStream_t stream)
+        const Flux2SingleBlockW& blk, int32_t n_tot, bool is_boundary_block, cudaStream_t stream,
+        bool consume_prev_res = false, bool defer_res = false)
     {
         constexpr float kQkEps = 1.1920929e-7f;
         constexpr float kTheta = 2000.0f;
@@ -1018,9 +1079,18 @@ struct FditFlux3Engine {
             /* lin1_qkv & lin1_mlp are sliced from the same linear1 -> share 1x quant! (d_out is dead!) */
             if (nv_1pass_active && d_nv_layer_ts && blk.lin1_qkv.nv_slot >= 0 && blk.lin1_qkv.nv_slot < nvfp4_count) {
                 const float* ts_p = d_nv_layer_ts + blk.lin1_qkv.nv_slot;
-                e = fdit_adaln_nvfp4_quant_1pass_bf16(
-                    d_x_joint, sm + hb, sm, nullptr, nullptr, n_tot, blk.lin1_qkv.smooth_inv,
-                    d_xq, d_nv_bs, ts_p, n_tot, H, 1e-6f, stream);
+                if (consume_prev_res) {
+                    e = fdit_detail::gated_res_adaln_nvfp4_quant_1pass_bf16(
+                        static_cast<__nv_bfloat16*>(d_x_joint), static_cast<const __nv_bfloat16*>(d_out),
+                        reinterpret_cast<const __nv_bfloat16*>(sm + 2u * hb), nullptr,
+                        reinterpret_cast<const __nv_bfloat16*>(sm + hb), reinterpret_cast<const __nv_bfloat16*>(sm),
+                        nullptr, nullptr, n_tot, static_cast<const __nv_bfloat16*>(blk.lin1_qkv.smooth_inv), ts_p,
+                        reinterpret_cast<uint8_t*>(d_xq), reinterpret_cast<uint8_t*>(d_nv_bs), n_tot, H, 1e-6f, stream);
+                } else {
+                    e = fdit_adaln_nvfp4_quant_1pass_bf16(
+                        d_x_joint, sm + hb, sm, nullptr, nullptr, n_tot, blk.lin1_qkv.smooth_inv,
+                        d_xq, d_nv_bs, ts_p, n_tot, H, 1e-6f, stream);
+                }
                 if (e != cudaSuccess) return e;
                 e = run_nvfp4_gemm(blk.lin1_qkv, nullptr, d_qkv, n_tot, stream, ts_p);
                 if (e != cudaSuccess) return e;
@@ -1077,6 +1147,7 @@ struct FditFlux3Engine {
             e = run_i8_linear(d_xq, d_xsc, blk.lin2, nullptr, d_out, n_tot, stream);
             if (e != cudaSuccess) return e;
         }
+        if (defer_res) return cudaSuccess;
         return fdit_gated_residual_add_bf16(d_x_joint, d_out, sm + 2u * hb, n_tot, H, stream);
     }
 
@@ -1090,7 +1161,9 @@ struct FditFlux3Engine {
         const void* mod1_bf16,  /* optional [3*H] for rows [span0_len..M) */
         const float* pos4_d,
         bool is_boundary_block,
-        cudaStream_t stream)
+        cudaStream_t stream,
+        bool consume_prev_res = false,
+        bool defer_res = false)
     {
         const size_t h_bytes = static_cast<size_t>(H) * 2;
         const uint8_t* m0 = static_cast<const uint8_t*>(mod0_bf16);
@@ -1123,9 +1196,20 @@ struct FditFlux3Engine {
             const float* ts_p = d_nv_layer_ts + blk.qkv.nv_slot;
             const void* scale1 = (mod1_bf16 && span0_len < M) ? (static_cast<const uint8_t*>(mod1_bf16) + h_bytes) : nullptr;
             const void* shift1 = (mod1_bf16 && span0_len < M) ? mod1_bf16 : nullptr;
-            e = fdit_adaln_nvfp4_quant_1pass_bf16(
-                x_bf16, scale0, shift0, scale1, shift1, span0_len, blk.qkv.smooth_inv,
-                d_xq, d_nv_bs, ts_p, M, H, 1e-6f, stream);
+            if (consume_prev_res && !no_fuse_res_adaln() && (H >> 4) <= 256 && (H & 63) == 0) {
+                const void* gate1 = (mod1_bf16 && span0_len < M) ? (static_cast<const uint8_t*>(mod1_bf16) + 2 * h_bytes) : nullptr;
+                e = fdit_detail::gated_res_adaln_nvfp4_quant_1pass_bf16(
+                    static_cast<__nv_bfloat16*>(x_bf16), static_cast<const __nv_bfloat16*>(d_out),
+                    static_cast<const __nv_bfloat16*>(gate0), static_cast<const __nv_bfloat16*>(gate1),
+                    static_cast<const __nv_bfloat16*>(scale0), static_cast<const __nv_bfloat16*>(shift0),
+                    static_cast<const __nv_bfloat16*>(scale1), static_cast<const __nv_bfloat16*>(shift1),
+                    span0_len, static_cast<const __nv_bfloat16*>(blk.qkv.smooth_inv), ts_p,
+                    reinterpret_cast<uint8_t*>(d_xq), reinterpret_cast<uint8_t*>(d_nv_bs), M, H, 1e-6f, stream);
+            } else {
+                e = fdit_adaln_nvfp4_quant_1pass_bf16(
+                    x_bf16, scale0, shift0, scale1, shift1, span0_len, blk.qkv.smooth_inv,
+                    d_xq, d_nv_bs, ts_p, M, H, 1e-6f, stream);
+            }
             if (e != cudaSuccess) return e;
             e = run_nvfp4_gemm(blk.qkv, nullptr, d_qkv, M, stream, ts_p);
             if (e != cudaSuccess) return e;
@@ -1183,6 +1267,8 @@ struct FditFlux3Engine {
         /* 6. mlp_out: Fused SwiGLU+Quant -> GEMM + fused in-place residual (+ d_out) */
         e = run_swiglu_linear_bf16(d_mlp, blk.mlp_out, d_out, d_out, M, stream);
         if (e != cudaSuccess) return e;
+
+        if (defer_res) return cudaSuccess;
 
         /* 7. Gated residual update per span: x += out * gate */
         e = fdit_gated_residual_add_bf16(x_bf16, d_out, gate0, span0_len, H, stream);
@@ -2362,6 +2448,7 @@ FDIT_API int32_t fdit_flux3_forward(
                 }
                 void* f2_img_joint = static_cast<uint8_t*>(eng->d_x_joint) + txt_bytes;
                 bool fbc_skipped = false, fbc_record = false;
+                bool prev_deferred_f2 = false;
                 for (int32_t i = 0; i < n_sres; ++i) {
                     if (!eng->stream_sync_mode && n_sst > 0 && i == n_sres - 1 && !s0_prefetched && !(fbc_active && i == 0)) {
                         be = eng->streamer.prefetch(0, eng->f2_single_streamed[0].pinned->ptr,
@@ -2370,8 +2457,11 @@ FDIT_API int32_t fdit_flux3_forward(
                         s0_prefetched = true;
                     }
                     bool is_bnd = (i < 2 || i >= eng->depth_single - 2);
-                    be = eng->run_f2_single_block(eng->f2_single_blocks[static_cast<size_t>(i)], n_tot, is_bnd, st);
+                    bool defer_out = !(fbc_active && i == 0) && (i + 1 < n_sres) && eng->f2_can_fuse_in(eng->f2_single_blocks[i + 1]);
+                    be = eng->run_f2_single_block(eng->f2_single_blocks[static_cast<size_t>(i)], n_tot, is_bnd, st,
+                                                  prev_deferred_f2, defer_out);
                     if (be != cudaSuccess) return -100 - i;
+                    prev_deferred_f2 = defer_out;
                     if (fbc_active && i == 0) {
                         be = fbc_eval_after_b0(f2_img_joint, img_bytes, need_txt, fbc_skipped, fbc_record, st);
                         if (be != cudaSuccess) return -198;
@@ -2552,6 +2642,7 @@ FDIT_API int32_t fdit_flux3_forward(
             const int32_t n_sst  = static_cast<int32_t>(eng->single_streamed.size());
             bool s0_prefetched = false;
 
+            bool prev_deferred = false;
             for (int32_t i = 0; i < n_ires; ++i) {
                 if (!eng->stream_sync_mode && n_ist == 0 && n_sres == 0 && n_sst > 0 && i == n_ires - 1) {
                     be = eng->streamer.prefetch(0, eng->single_streamed[0].pinned->ptr,
@@ -2559,9 +2650,12 @@ FDIT_API int32_t fdit_flux3_forward(
                     if (be != cudaSuccess) return -100;
                     s0_prefetched = true;
                 }
+                bool defer_out = (i + 1 < n_ires) && eng->f3_can_fuse_in(eng->img_blocks[i + 1]);
                 be = eng->run_block(eng->img_blocks[static_cast<size_t>(i)], eng->d_img_tok,
-                                    n_img, n_img, eng->d_mod_ei, nullptr, eng->d_pos_joint, true, st);
+                                    n_img, n_img, eng->d_mod_ei, nullptr, eng->d_pos_joint, true, st,
+                                    prev_deferred, defer_out);
                 if (be != cudaSuccess) return -40 - i;
+                prev_deferred = defer_out;
             }
             if (n_ist > 0) {
                 int32_t irc = run_f3_block_stream_seq(
@@ -2584,6 +2678,7 @@ FDIT_API int32_t fdit_flux3_forward(
                 eng->fbc_valid = false; eng->fbc_consec = 0; eng->fbc_total_skips = 0; eng->fbc_last_l1 = -1.0f;
             }
             bool fbc_skipped = false, fbc_record = false;
+            bool prev_deferred_s = false;
             for (int32_t i = 0; i < n_sres; ++i) {
                 if (!eng->stream_sync_mode && n_sst > 0 && i == n_sres - 1 && !s0_prefetched && !(fbc_active && i == 0)) {
                     be = eng->streamer.prefetch(0, eng->single_streamed[0].pinned->ptr,
@@ -2592,9 +2687,12 @@ FDIT_API int32_t fdit_flux3_forward(
                     s0_prefetched = true;
                 }
                 bool is_bnd = (i < 2 || i >= eng->depth_single - 2);
+                bool defer_out = !(fbc_active && i == 0) && (i + 1 < n_sres) && eng->f3_can_fuse_in(eng->single_blocks[i + 1]);
                 be = eng->run_block(eng->single_blocks[static_cast<size_t>(i)], eng->d_x_joint,
-                                    n_tot, n_img, eng->d_mod_si, eng->d_mod_st, eng->d_pos_joint, is_bnd, st);
+                                    n_tot, n_img, eng->d_mod_si, eng->d_mod_st, eng->d_pos_joint, is_bnd, st,
+                                    prev_deferred_s, defer_out);
                 if (be != cudaSuccess) return -100 - i;
+                prev_deferred_s = defer_out;
                 if (fbc_active && i == 0) {
                     be = fbc_eval_after_b0(eng->d_x_joint, img_bytes, need_txt, fbc_skipped, fbc_record, st);
                     if (be != cudaSuccess) return -198;

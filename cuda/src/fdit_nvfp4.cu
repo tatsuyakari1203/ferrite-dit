@@ -56,6 +56,12 @@
   #include <unistd.h>
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define FDIT_DETAIL_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define FDIT_DETAIL_HIDDEN
+#endif
+
 namespace {
 
 constexpr float kNvfp4E2M1Max = 6.0f;
@@ -558,6 +564,162 @@ __global__ void nvfp4_adaln_quant_1pass_reg_kernel(
     /* Pass 3: AdaLN + optional inv_smooth + quantize/pack. */
     const __nv_bfloat16* sc_p = (scale1 != nullptr && r >= span0_len) ? scale1 : scale0;
     const __nv_bfloat16* sh_p = (scale1 != nullptr && r >= span0_len) ? shift1 : shift0;
+    float y[16];
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float sc_t[8], sh_t[8];
+        load_bf16x8(sc_p + k0 + h * 8, sc_t);
+        load_bf16x8(sh_p + k0 + h * 8, sh_t);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int i = h * 8 + j;
+            y[i] = fmaf((v[i] - mean) * istd, 1.0f + sc_t[j], sh_t[j]);
+            y[i] = __bfloat162float(__float2bfloat16(y[i]));
+        }
+    }
+    if (inv_s != nullptr) {
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float s_t[8];
+            load_bf16x8(inv_s + k0 + h * 8, s_t);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) y[h * 8 + j] *= s_t[j];
+        }
+    }
+    float ts = *d_tscale;
+    if (!isfinite(ts) || !(ts > 0.0f)) ts = 1.0f;
+    uint2 q_u2;
+    uint8_t bs_u8;
+    pack_16_to_nvfp4(y, ts, &q_u2, &bs_u8);
+    *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = q_u2;
+    bs_out[swizzle_bscale_idx(r, g, n_col_blocks)] = bs_u8;
+}
+
+/* ---- K-21c-1: Fused gated_residual_add + AdaLN + NVFP4 1-pass quant (register-resident two-pass LayerNorm) ---- */
+__global__ void nvfp4_gated_res_adaln_quant_1pass_reg_kernel(
+    __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ gate0,
+    const __nv_bfloat16* __restrict__ gate1,
+    const __nv_bfloat16* __restrict__ scale0,
+    const __nv_bfloat16* __restrict__ shift0,
+    const __nv_bfloat16* __restrict__ scale1,
+    const __nv_bfloat16* __restrict__ shift1,
+    int32_t span0_len,
+    const __nv_bfloat16* __restrict__ inv_s,
+    const float* __restrict__ d_tscale,
+    uint8_t* __restrict__ q_out,
+    uint8_t* __restrict__ bs_out,
+    int32_t M, int32_t M_pad16, int32_t M_pad128, int32_t K, float eps)
+{
+    int32_t ng = K >> 4;
+    int32_t n_col_blocks = (ng + 3) >> 2;
+    int32_t r = static_cast<int32_t>(blockIdx.x);
+    int32_t g = static_cast<int32_t>(threadIdx.x);
+    if (r >= M_pad128) return;
+
+    if (r >= M) {
+        if (g < ng) {
+            bs_out[swizzle_bscale_idx(r, g, n_col_blocks)] = 0u;
+            if (r < M_pad16)
+                *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = make_uint2(0u, 0u);
+        }
+        return;
+    }
+
+    bool is_s1 = (scale1 != nullptr && r >= span0_len);
+    const __nv_bfloat16* gp = is_s1 ? gate1 : gate0;
+    const __nv_bfloat16* sc_p = is_s1 ? scale1 : scale0;
+    const __nv_bfloat16* sh_p = is_s1 ? shift1 : shift0;
+
+    int32_t k0 = g << 4;
+    __shared__ __nv_bfloat16 s_x[4096];
+    float v[16];
+    if (g < ng) {
+        const __nv_bfloat16* xp = x + static_cast<int64_t>(r) * K + k0;
+        const __nv_bfloat16* op = out + static_cast<int64_t>(r) * K + k0;
+        const __nv_bfloat16* gpp = gp + k0;
+
+        uint4 xr0 = *reinterpret_cast<const uint4*>(xp);
+        uint4 xr1 = *reinterpret_cast<const uint4*>(xp + 8);
+        uint4 or0 = *reinterpret_cast<const uint4*>(op);
+        uint4 or1 = *reinterpret_cast<const uint4*>(op + 8);
+        uint4 gr0 = *reinterpret_cast<const uint4*>(gpp);
+        uint4 gr1 = *reinterpret_cast<const uint4*>(gpp + 8);
+
+        auto fma_pair = [](uint32_t xu, uint32_t ou, uint32_t gu) -> uint32_t {
+            __nv_bfloat162 xh, oh, gh;
+            memcpy(&xh, &xu, 4); memcpy(&oh, &ou, 4); memcpy(&gh, &gu, 4);
+            float2 xf = __bfloat1622float2(xh);
+            float2 of = __bfloat1622float2(oh);
+            float2 gf = __bfloat1622float2(gh);
+            __nv_bfloat162 yh = __floats2bfloat162_rn(fmaf(of.x, gf.x, xf.x), fmaf(of.y, gf.y, xf.y));
+            uint32_t yu;
+            memcpy(&yu, &yh, 4);
+            return yu;
+        };
+
+        uint4 yr0 = make_uint4(fma_pair(xr0.x, or0.x, gr0.x), fma_pair(xr0.y, or0.y, gr0.y),
+                               fma_pair(xr0.z, or0.z, gr0.z), fma_pair(xr0.w, or0.w, gr0.w));
+        uint4 yr1 = make_uint4(fma_pair(xr1.x, or1.x, gr1.x), fma_pair(xr1.y, or1.y, gr1.y),
+                               fma_pair(xr1.z, or1.z, gr1.z), fma_pair(xr1.w, or1.w, gr1.w));
+
+        *reinterpret_cast<uint4*>(x + static_cast<int64_t>(r) * K + k0) = yr0;
+        *reinterpret_cast<uint4*>(x + static_cast<int64_t>(r) * K + k0 + 8) = yr1;
+        *reinterpret_cast<uint4*>(s_x + k0)     = yr0;
+        *reinterpret_cast<uint4*>(s_x + k0 + 8) = yr1;
+
+        auto unpack_pair = [](uint32_t yu, float& a, float& b) {
+            __nv_bfloat162 yb;
+            memcpy(&yb, &yu, 4);
+            float2 yf = __bfloat1622float2(yb);
+            a = yf.x; b = yf.y;
+        };
+        unpack_pair(yr0.x, v[0],  v[1]);  unpack_pair(yr0.y, v[2],  v[3]);
+        unpack_pair(yr0.z, v[4],  v[5]);  unpack_pair(yr0.w, v[6],  v[7]);
+        unpack_pair(yr1.x, v[8],  v[9]);  unpack_pair(yr1.y, v[10], v[11]);
+        unpack_pair(yr1.z, v[12], v[13]); unpack_pair(yr1.w, v[14], v[15]);
+    }
+
+    /* Bit-exact stride-256 two-pass LayerNorm via 8 KiB SMEM (0 global re-reads, 0-ULP vs adaln_bf16_kernel!). */
+    __syncthreads();
+    float ls = 0.0f;
+    for (int32_t c = threadIdx.x; c < K; c += blockDim.x) ls += __bfloat162float(s_x[c]);
+    ls = warp_sum(ls);
+    __shared__ float s_w[8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int n_warps = blockDim.x >> 5;
+    if (lane == 0) s_w[warp] = ls;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < n_warps) ? s_w[lane] : 0.0f;
+        w = warp_sum(w);
+        if (lane == 0) s_w[0] = w;
+    }
+    __syncthreads();
+    float mean = s_w[0] / static_cast<float>(K);
+    __syncthreads();
+
+    float lv = 0.0f;
+    for (int32_t c = threadIdx.x; c < K; c += blockDim.x) {
+        float d = __bfloat162float(s_x[c]) - mean;
+        lv = fmaf(d, d, lv);
+    }
+    lv = warp_sum(lv);
+    if (lane == 0) s_w[warp] = lv;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < n_warps) ? s_w[lane] : 0.0f;
+        w = warp_sum(w);
+        if (lane == 0) s_w[0] = w;
+    }
+    __syncthreads();
+    float istd = rsqrtf(s_w[0] / static_cast<float>(K) + eps);
+    __syncthreads();
+
+    if (g >= ng) return;
+
+    /* Pass 3: AdaLN + optional inv_smooth + quantize/pack. */
     float y[16];
     #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -1495,3 +1657,64 @@ FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
 }
 
 } /* extern "C" */
+namespace fdit_detail {
+
+FDIT_DETAIL_HIDDEN cudaError_t gated_res_adaln_nvfp4_quant_1pass_bf16(
+    __nv_bfloat16* x,
+    const __nv_bfloat16* out,
+    const __nv_bfloat16* gate0,
+    const __nv_bfloat16* gate1,
+    const __nv_bfloat16* scale0,
+    const __nv_bfloat16* shift0,
+    const __nv_bfloat16* scale1,
+    const __nv_bfloat16* shift1,
+    int32_t span0_len,
+    const __nv_bfloat16* inv_s,
+    const float* d_tscale,
+    uint8_t* q_out,
+    uint8_t* bs_out,
+    int32_t M, int32_t K, float eps, cudaStream_t stream)
+{
+    if (!x || !out || !gate0 || !scale0 || !shift0 || !d_tscale || !q_out || !bs_out)
+        return cudaErrorInvalidValue;
+    if ((scale1 == nullptr) != (shift1 == nullptr) || (scale1 == nullptr) != (gate1 == nullptr))
+        return cudaErrorInvalidValue;
+    if (scale1 != nullptr && (span0_len < 0 || span0_len > M))
+        return cudaErrorInvalidValue;
+    if (M <= 0 || K <= 0 || (K & 63) != 0 || (K >> 4) > 256 || M > kNvfp4MaxM || !isfinite(eps) || eps < 0.0f)
+        return cudaErrorInvalidValue;
+    if (x == out || q_out == bs_out ||
+        x == reinterpret_cast<__nv_bfloat16*>(q_out) || x == reinterpret_cast<__nv_bfloat16*>(bs_out) ||
+        out == reinterpret_cast<const __nv_bfloat16*>(q_out) || out == reinterpret_cast<const __nv_bfloat16*>(bs_out) ||
+        gate0 == reinterpret_cast<const __nv_bfloat16*>(q_out) || gate0 == reinterpret_cast<const __nv_bfloat16*>(bs_out) ||
+        scale0 == reinterpret_cast<const __nv_bfloat16*>(q_out) || scale0 == reinterpret_cast<const __nv_bfloat16*>(bs_out) ||
+        shift0 == reinterpret_cast<const __nv_bfloat16*>(q_out) || shift0 == reinterpret_cast<const __nv_bfloat16*>(bs_out) ||
+        (gate1 && (gate1 == reinterpret_cast<const __nv_bfloat16*>(q_out) || gate1 == reinterpret_cast<const __nv_bfloat16*>(bs_out))) ||
+        (scale1 && (scale1 == reinterpret_cast<const __nv_bfloat16*>(q_out) || scale1 == reinterpret_cast<const __nv_bfloat16*>(bs_out))) ||
+        (shift1 && (shift1 == reinterpret_cast<const __nv_bfloat16*>(q_out) || shift1 == reinterpret_cast<const __nv_bfloat16*>(bs_out))) ||
+        (inv_s && (inv_s == reinterpret_cast<const __nv_bfloat16*>(q_out) || inv_s == reinterpret_cast<const __nv_bfloat16*>(bs_out))))
+        return cudaErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(x) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(out) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(gate0) & 15u) != 0u) ||
+        (gate1 && ((reinterpret_cast<uintptr_t>(gate1) & 15u) != 0u)) ||
+        ((reinterpret_cast<uintptr_t>(scale0) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(shift0) & 15u) != 0u) ||
+        (scale1 && ((reinterpret_cast<uintptr_t>(scale1) & 15u) != 0u)) ||
+        (shift1 && ((reinterpret_cast<uintptr_t>(shift1) & 15u) != 0u)) ||
+        (inv_s && ((reinterpret_cast<uintptr_t>(inv_s) & 15u) != 0u)) ||
+        ((reinterpret_cast<uintptr_t>(q_out) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(bs_out) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(d_tscale) & 3u) != 0u))
+        return cudaErrorMisalignedAddress;
+
+    int32_t m_pad16  = round_up_i32(M, 16);
+    int32_t m_pad128 = round_up_i32(M, 128);
+    int32_t span_eff = (scale1 != nullptr) ? span0_len : M;
+    nvfp4_gated_res_adaln_quant_1pass_reg_kernel<<<static_cast<uint32_t>(m_pad128), 256, 0, stream>>>(
+        x, out, gate0, gate1, scale0, shift0, scale1, shift1, span_eff, inv_s, d_tscale, q_out, bs_out,
+        M, m_pad16, m_pad128, K, eps);
+    return cudaGetLastError();
+}
+
+} /* namespace fdit_detail */
