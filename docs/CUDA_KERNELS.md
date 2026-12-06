@@ -73,6 +73,6 @@ Zero-dependency, deterministic FlashAttention-2 with quantized inner loops (`hea
   - `float4` vectorized GroupNorm apply + optional fast SiLU on FP16 Winograd (`vae_apply_gn_rows_u4_kernel<FastSilu>`, `sm_120 REG=44/46 STK=0`).
   - Zero-atomic producer-fused GroupNorm-32 epilogues (`<HasRes, EmitGn>`) on **both** `FP16` and `BF16` Winograd output transforms (accumulate exact rounded BF16 outputs, `3 KiB` SMEM, deadlock-free partial-tile guard).
 - **Implicit GEMM (`vae_conv3x3_igemm_bf16_kernel`):** Zero-atomic `+0 B` SMEM (`sA` reuse) fused GroupNorm-32 epilogue for `Cout=128`, closing `100%` (`3.50/3.50 GB`) of GN-32 DRAM re-reads at `1024²`.
-- **In-Place Bottom-to-Top Upsample:** Eliminates `99.3%` (`208 MiB` @ `1K`) of temporary D2D copy traffic (`FDIT_VAE_NO_INPLACE_UP=1` opts out).
+- **In-Place Bottom-to-Top Upsample:** Eliminates `96.3%` (`~7.6 MiB` prefix vs `208 MiB` @ `1K`) of temporary D2D copy traffic (`FDIT_VAE_NO_INPLACE_UP=1` opts out).
 - **Persistent Disk-Cached `cuBLASLt` Tuning:** Saves best batched Winograd / `mid.attn_1` algorithms to `vae_lt_v1.txt` (`FDIT_VAE_LT_NO_TUNE=1` skips warmup tuning for lowest cold-start).
 - **Mode Selection (`FDIT_VAE_CONV_MODE`):** `auto` (default, mixes `wino` + `igemm` per layer shape) | `wino` | `igemm` | `im2col`.

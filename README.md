@@ -6,12 +6,12 @@
 
 ### Pure C++/CUDA FLUX Inference for Consumer GPUs
 
-*Sub-second `1024×1024` generation · Seamless `4K` decoding in `0.63 GB` VRAM · Zero Python, PyTorch, or cuDNN at runtime.*
+*Sub-second `1024×1024` generation · Seamless `4K` decoding in `0.63 GiB` VRAM · Zero Python, PyTorch, or cuDNN during diffusion &amp; image decoding.*
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-F97316?style=flat-square)](LICENSE)
-[![CUDA](https://img.shields.io/badge/CUDA-Ampere%20%7C%20Blackwell-76B900?style=flat-square&logo=nvidia&logoColor=white)](docs/CUDA_KERNELS.md)
+[![CUDA](https://img.shields.io/badge/CUDA-Ampere%20%7C%20Ada%20%7C%20Blackwell-76B900?style=flat-square&logo=nvidia&logoColor=white)](docs/CUDA_KERNELS.md)
 [![Platforms](https://img.shields.io/badge/OS-Linux%20%7C%20Windows-38BDF8?style=flat-square)](docs/BUILD_AND_USAGE.md)
-[![Runtime](https://img.shields.io/badge/Runtime-Zero%20Python%20%2F%20cuDNN-0F172A?style=flat-square)](docs/ARCHITECTURE.md)
+[![Runtime](https://img.shields.io/badge/DiT%20%2B%20VAE-Zero%20Python%20%2F%20cuDNN-0F172A?style=flat-square)](docs/ARCHITECTURE.md)
 [![Determinism](https://img.shields.io/badge/Output-100%25%20Deterministic-34D399?style=flat-square)](docs/STRESS_AND_BENCHMARK_REPORT.md)
 
 <p>
@@ -24,9 +24,9 @@
   <a href="#documentation">Docs</a>
 </p>
 
-<img src="docs/assets/hero_banner.jpg" alt="Ferrite-DiT Live Showcase — Editorial Portrait, Parisian Café at Dusk, Victorian Botanical Conservatory, Classic Silver Grand Tourer" width="100%" />
+<img src="docs/assets/hero_banner.jpg" alt="Ferrite-DiT Live Showcase — Editorial Portrait, Parisian Café at Dusk, Porcelain Kintsugi Bowl, Classic Silver Grand Tourer" width="100%" />
 
-<sub>All images above generated <strong>100% live</strong> on an RTX 5060 Ti (16 GB) using 4-bit weights in <strong>1.76–1.81 s</strong> warm speed (4 steps, zero Python/PyTorch/cuDNN).</sub>
+<sub>All images above generated <strong>100% live</strong> on an RTX 5060 Ti (16 GiB) using 4-bit <strong>FLUX.2 9B</strong> weights in <strong>1.69–1.81 s</strong> warm speed (portrait / square / widescreen; <strong>FLUX.3</strong> hits <strong>0.99 s</strong> at <code>1024×1024</code>). Diffusion, image decoding, and PNG writing use zero Python, PyTorch, or cuDNN.</sub>
 
 </div>
 
@@ -37,19 +37,19 @@
   <tr>
     <td align="center" width="25%">
       <h2><code>0.99 s</code></h2>
-      <sub><strong>Warm 1024×1024 speed</strong><br/>Model in VRAM · <code>1.59 s</code> cold CLI → PNG</sub>
+      <sub><strong>Warm 1024×1024 speed</strong><br/>Model in VRAM · <code>1.59 s</code> best cold CLI</sub>
     </td>
     <td align="center" width="25%">
       <h2><code>4.5×</code></h2>
       <sub><strong>Faster image decoder (VAE)</strong><br/><code>0.13 s</code> vs <code>0.57 s</code> PyTorch + cuDNN</sub>
     </td>
     <td align="center" width="25%">
-      <h2><code>0.63 GB</code></h2>
+      <h2><code>0.63 GiB</code></h2>
       <sub><strong>Seamless 4K decode</strong><br/>16.8 MP in <code>3.0 s</code> · zero tile seams</sub>
     </td>
     <td align="center" width="25%">
-      <h2><code>1.3 GB</code></h2>
-      <sub><strong>Low-VRAM streaming</strong><br/>Fits 4–6 GB consumer GPUs</sub>
+      <h2><code>1.26 GiB</code></h2>
+      <sub><strong>Low-VRAM streaming</strong><br/>Fits 4–6 GiB consumer GPUs</sub>
     </td>
   </tr>
 </table>
@@ -57,17 +57,17 @@
 
 ## Why Ferrite-DiT?
 
-- **One tiny standalone runtime** — Links only `cudart` and `cublasLt` (`libferrite_dit.so` / `ferrite_dit.dll` + `ferrite_dit_cli`), with built-in parallel PNG writing and zero Python, PyTorch, or cuDNN dependencies.
-- **Built for real consumer GPUs (4–16 GB)** — Frees the generator before decoding and streams layers asynchronously over PCIe when VRAM is tight, preventing system-RAM swap stalls.
-- **Native 4-bit & 8-bit quantization** — Runs Blackwell 4-bit (`NVFP4`), mixed `W4A8`/`W6A8`, `INT8`, and `BF16` directly from read-only `.safetensors` checkpoints with sharper quality than naive 2-pass quantization (`+1.0 dB` PSNR).
+- **One tiny standalone inference core** — Links only `cudart` and `cublasLt` (`libferrite_dit.so` / `ferrite_dit.dll` + `ferrite_dit_cli`), with built-in parallel PNG writing and zero Python, PyTorch, or cuDNN during diffusion and VAE decoding. *(One-time prompt encoding — and optional RGB-to-latent encoding for I2I — run beforehand in Python/PyTorch, or automatically inside ComfyUI.)*
+- **Built for real consumer GPUs (4–16 GiB)** — Frees the diffusion generator before decoding and streams layers asynchronously over PCIe when VRAM is tight, preventing system-RAM swap stalls.
+- **Native 4-bit, 6-bit &amp; 8-bit quantization** — Loads read-only `.safetensors` checkpoints directly with Blackwell 4-bit (`NVFP4`) on RTX 50 series and fast 4/6/8-bit kernels on RTX 30/40 series, delivering sharper results than naive two-pass quantization.
 - **100% reproducible, zero memory leaks** — Repeat runs produce byte-for-byte identical PNGs (`39/39` multi-res stress cases verified) with `0 B` leaked VRAM across repeated cycles.
-- **Drop-in ComfyUI support** — Includes optional custom nodes (`comfy_node/`) for artists alongside the C++ CLI and a clean 50-function C API (`ferrite_dit_api.h`).
+- **Drop-in ComfyUI support** — Includes optional custom nodes (`comfy_node/`) that handle text and image encoding automatically for artists, alongside the C++ CLI and a clean 50-function C API (`ferrite_dit_api.h`).
 
 ---
 
 ## Showcase Gallery
 
-Every image below was rendered **live** on an **NVIDIA GeForce RTX 5060 Ti (16 GB)** with `ferrite_dit_cli` (4 steps, `CFG 1.0`, narrative prompts encoded with `Qwen3`). Warm times measure **diffusion + image decode** with the model loaded in VRAM.
+Every image below was rendered **live** on an **NVIDIA GeForce RTX 5060 Ti (16 GiB)** with `ferrite_dit_cli` (4 steps, `CFG 1.0`, narrative prompts pre-encoded once with `Qwen3` in Python). Warm times measure **diffusion + image decode** with the model loaded in VRAM.
 
 <table>
   <tr>
@@ -112,22 +112,24 @@ Every image below was rendered **live** on an **NVIDIA GeForce RTX 5060 Ti (16 G
 
 ### Image-to-Image Transformation (`--init-latent --denoise --flux2-shift`)
 
+*Note: `--init-latent` reads a pre-encoded BF16 latent `.bin` (the standalone C++ library ships the **VAE decoder only**; reuse a latent saved via `--save-latent`, or encode an RGB photo beforehand via PyTorch `flux2-vae` in `~0.17–1.09 s` warm).*
+
 <p align="center">
   <img src="docs/assets/showcase/i2i_transform.jpg" alt="Warm Sunrise Pavilion to Snow-Covered Winter Dusk I2I Transformation" width="100%" /><br/>
-  <sub><strong>Sunrise → Winter Twilight</strong> · Single-pass restyling from the pavilion above · FLUX.2 9B (4-bit) · 1216×832 · <code>1.76 s</code> per strength</sub>
+  <sub><strong>Sunrise → Winter Twilight</strong> · Single-pass restyling from the pavilion above · FLUX.2 9B (4-bit) · 1216×832 · <code>1.76–1.81 s</code> per strength</sub>
 </p>
 
 ### Seamless `4K` (`4096×4096` · 16.8 MP) Tiled Image Decoder
 
 <p align="center">
   <img src="docs/assets/showcase/vae_4k_crop.jpg" alt="4096x4096 5x5 Tiled VAE Zero-Seam Native Zoom" width="100%" /><br/>
-  <sub><strong>Zero-Seam 4K Decode</strong> · Full <code>4096×4096</code> overview (left) and unmodified <code>1:1</code> crop across a 4-tile boundary (right) · <code>3.32 s</code> in <code>1.03 GB</code> VRAM (<code>0.63 GB</code> in low-VRAM mode)</sub>
+  <sub><strong>Zero-Seam 4K Decode</strong> · Full <code>4096×4096</code> overview with <code>5×5</code> tile grid (left) and unmodified <code>1:1</code> crop across a 4-tile boundary marked by outer edge ticks (right) · <code>3.32 s</code> in <code>1.03 GiB</code> VRAM (<code>0.63 GiB</code> in low-VRAM mode)</sub>
 </p>
 
 <details>
 <summary><strong>Full Prompts, Seeds, Flags &amp; Exact Hashes (click to expand)</strong></summary>
 
-All raw lossless PNG outputs were checked for determinism; JPEGs shown above are lightweight (`212–557 KB`) quality-92 exports. Optional one-time prompt encoding runs with `Qwen3-8B FP8` (`~0.67 s` steady) for `FLUX.2` or `Qwen3-VL-4B INT8` (`~0.23–0.28 s` steady) for `FLUX.3`.
+All raw lossless PNG outputs were checked for determinism; JPEGs shown above are lightweight quality-92 exports. One-time prompt encoding runs beforehand in Python/PyTorch via `Qwen3-VL-4B INT8` (`FLUX.3`: `~0.16–0.20 s` warm for `80–160` tokens, `~0.23–0.28 s` for `240`-token long narrative prompts; cold load `~3.0 s`, `4.7 GiB` peak alloc) or `Qwen3-8B FP8` (`FLUX.2`: `~0.67 s` warm for `512` tokens; cold load `~5.0 s`, `8.4 GiB` peak alloc).
 
 1. **Classic Grand Tourer** (`automotive_studio.jpg`) — `FLUX.2 [klein] 9B NVFP4` · `1344×768` (`lat=48×84`) · `seed=42` · `--attn sage --flux2-shift` · DiT `1,543.1 ms` + VAE `262.0 ms` · cold `2.81 s` · `6,705.6 MiB` · SHA `d3d316ad52a2`
    > *A classic 1960s silver metallic European grand tourer sports car parked at a confident three-quarter angle across dark wet volcanic slate tiles inside a vast minimalist architectural concrete studio. Framed low and wide from the front fender with generous negative space along the moody dark background wall, allowing the sculpted curved roofline, polished chrome grille slats, spoked wire wheels, and glass headlamp domes to command the composition. Photographed on a Phase One IQ4 150MP medium format camera with an 80mm lens at f/5.6, crisp edge-to-edge optical clarity and completely clean digital tonal gradation with zero noise. Illuminated by a single monumental overhead softbox light strip that sweeps an unbroken liquid specular highlight along the brushed aluminum hood and fenders, balanced against soft cool slate fill reflected cleanly in the shallow water film on the floor. Every surface shows immaculate physical detail: fine metallic silver lacquer, machined chrome bevels, supple saddle-tan leather glimpsed through clean glass, and damp mineral pores in the dark stone.*
@@ -143,9 +145,9 @@ All raw lossless PNG outputs were checked for determinism; JPEGs shown above are
    > *A serene contemporary Japanese pavilion constructed from warm horizontal cedar timber, pale honed travertine stone, and floor-to-ceiling frameless glass, cantilevered effortlessly over a mirror-still misty mountain lake at early sunrise. The low architectural silhouette sits centered in a calm symmetrical composition with dark cypress silhouettes receding into soft silver valley mist across the far shore and a smooth pale sky gradient above. Shot on a medium format camera with a 24mm tilt-shift lens at f/8, guaranteeing ruler-straight vertical mullions and tack-sharp architectural geometry across the entire frame. Low warm amber morning sunlight breaks obliquely across the lake, carving crisp diagonal light shafts across the travertine terrace and kissing the water surface with soft rose-gold warmth against cool misty slate reflections. Rich tactile details include pale porous travertine stone blocks, fine natural cedar woodgrain, minimal blackened steel roof fascia, and serene glassy reflections.*
 7. **Victorian Botanical Conservatory** (`solarpunk_conservatory.jpg`) — `FLUX.2 [klein] 9B NVFP4` · `1344×768` (`lat=48×84`) · `seed=99` · `--attn sage --flux2-shift` · DiT `1,551.6 ms` + VAE `262.8 ms` · cold `2.82 s` · `6,705.6 MiB` · SHA `99b24ec5ea9a`
    > *Interior of a breathtaking cathedral-scale Victorian botanical conservatory built from soaring arched white-painted wrought iron ribs and towering crystalline glass vaults. Lush giant tree ferns, glossy monstera fronds, cascading emerald mosses, and blooming white orchids frame a winding pale limestone path crossing a low stone bridge over a crystal-clear turquoise koi pond fed by a delicate sunlit waterfall dropping from a mossy stone grotto. Shot symmetrically down the soaring central nave on a full-frame camera with a 24mm lens at f/4, emphasizing majestic vertical height, delicate iron filigree, and layered botanical depth. Brilliant golden late-morning sunbeams angle cleanly through the bright glass roof panes, lighting translucent emerald leaves from behind against cool deep forest shadows below. Immaculate surfaces of limestone pavers, riveted ironwork, shimmering water revealing smooth river pebbles and vibrant orange-and-white koi, and crisp veined foliage.*
-8. **I2I Winter Twilight** (`i2i_transform.jpg`) — Source: `architecture_pavilion.jpg` latent · `seed=770` · `--attn sage --flux2-shift` · `d=0.58` (`1,508.1 ms` DiT + `250.5 ms` VAE, SHA `eee6fa581eb4`) · `d=0.72` (`1,508.0 ms` DiT + `247.5 ms` VAE, SHA `d442d8985d26`).
-   > *The same minimalist Japanese cedar, travertine, and glass pavilion cantilevered over the calm mountain lake, completely transformed into a hushed snow-covered winter evening during deep cobalt blue-hour twilight. Thick pristine fresh white snow blankets the flat overhanging roof, stone terrace steps, surrounding pine trees, and far snowy mountain peaks, while delicate snowflakes drift softly through the crisp cold air. Warm glowing amber paper lanterns float gently along the dark glassy water and line the wooden porch, casting rich shimmering golden reflections across the partly frosted mirror lake. Inside the floor-to-ceiling glass walls, cozy warm fireplace light glows bright amber-gold against the deep indigo winter twilight sky. Crisp architectural photography with clean smooth gradients, sharp snow edges, and dramatic blue-and-gold contrast.*
-9. **4K Zero-Seam Crop** (`vae_4k_crop.jpg`) — Source: `solarpunk_conservatory` generated at native `1536×1536` (`4,303.2 ms` DiT + `597.7 ms` VAE, SHA `387dfadc6a05`), tiled-encoded to `[1, 128, 256, 256]` via `flux2-vae`, decoded standalone with `--vae-only --vae-tile 64 --vae-overlap 12 --vae-sync-gn 1` (`3,316.1 ms` decode, `25.6 ms` PNG write, `1,051.6 MiB` VRAM).
+8. **I2I Winter Twilight** (`i2i_transform.jpg`) — Source: `architecture_pavilion.jpg` latent · `seed=108` · `--attn sage --flux2-shift` · `d=0.56` (`1,555.9 ms` DiT + `256.5 ms` VAE, first cold-disk run, SHA `ac155d3978cd`) · `d=0.70` (`1,510.2 ms` DiT + `247.7 ms` VAE, warm cache, SHA `b69a5e3d3c2f`).
+   > *The same minimalist Japanese cedar, travertine, and glass pavilion cantilevered over the calm mountain lake, transformed into a quiet winter twilight evening during deep cobalt blue hour. A thin, perfectly flat, uniform layer of fresh white snow rests evenly along the razor-flat horizontal cantilevered roof fascia with crisp straight architectural lines and zero piled mounds or domes. A light delicate dusting of fresh white snow and crisp frost patches coats the foreground pale travertine stone boardwalk planks and terrace edges, while pine trees and distant mountain peaks are blanketed in white winter snow under softly falling snowflakes. Warm glowing amber paper lanterns float gently on the dark mirror-still lake beside the terrace, casting rich golden reflections across the icy water. Inside the floor-to-ceiling glass walls, a cozy warm hearth glows bright amber-gold against the deep indigo winter evening sky. Crisp medium-format tilt-shift architectural photography with ruler-straight horizontal roofline, clean smooth shadows, and vivid blue-and-gold contrast.*
+9. **4K Zero-Seam Crop** (`vae_4k_crop.jpg`) — Source: `cafe_dusk_paris` generated at native `1536×1536` (`seed=88`, `4,299.9 ms` DiT + `599.2 ms` VAE, SHA `9fb1aa32f994`), upscaled &amp; tiled-encoded to `[1, 128, 256, 256]` via `flux2-vae`, decoded standalone with `--vae-only --vae-tile 64 --vae-overlap 12 --vae-sync-gn 1` (`3,323.1 ms` decode, `16.5 ms` PNG write, `w=94.8 MiB + scr=813.0 MiB`, standalone peak `1,051.6 MiB` = `1.03 GiB` VRAM, SHA `e6823daed368`; unmodified `1024×1024` crop centered on the `(1760, 2592)` 4-tile overlap intersection).
 
 </details>
 
@@ -153,71 +155,65 @@ All raw lossless PNG outputs were checked for determinism; JPEGs shown above are
 
 ## Performance & Memory
 
-> **What is timed?** Benchmarks measure **4-step image diffusion + VAE image decoding** on an **NVIDIA GeForce RTX 5060 Ti (16 GB)** using cached prompt embeddings. *Cold CLI launch* includes starting the process, loading the weights into VRAM, running all 4 steps, decoding, and writing the PNG to disk. Optional one-time text encoding takes `~0.2 s` (`Qwen3-VL-4B`, `FLUX.3`) or `~0.67 s` (`Qwen3-8B`, `FLUX.2`). Memory values report real peak GPU VRAM (`cudaMemGetInfo`, in GiB).
+> **What is timed?** Benchmarks measure **4-step image diffusion + VAE image decoding** on an **NVIDIA GeForce RTX 5060 Ti (16 GiB)** using cached prompt embeddings. *Cold CLI launch* includes starting the process, loading weights into VRAM, running all 4 steps, decoding, and writing the PNG. Separate one-time prompt encoding in Python/PyTorch takes `~0.16–0.20 s` warm (`Qwen3-VL-4B`, `FLUX.3`, `80–160` tok; cold load `~3.0 s`, `4.7 GiB` alloc) or `~0.67 s` warm (`Qwen3-8B`, `FLUX.2`, `512` tok; cold load `~5.0 s`, `8.4 GiB` alloc) — run sequentially and unload before diffusion on 4–8 GiB GPUs. Memory reports real peak GPU VRAM (`cudaMemGetInfo`; `1 GiB = 1,024 MiB ≈ 1.07 GB`).
 
 <p align="center">
   <img src="docs/assets/charts/chart_headline_speed.png" alt="Headline 1024x1024 Generation Speed and Image Decoder Speedup" width="100%" /><br/>
-  <sub><strong>FLUX.3 (4-bit)</strong> finishes a <code>1024×1024</code> image in <strong>0.99 s warm</strong> (<code>1.60 s</code> cold; best <code>1.59 s</code>). The custom image decoder runs <strong>4.5× faster</strong> than PyTorch + cuDNN with <code>+1.1 dB</code> higher accuracy than BF16.</sub>
+  <sub><strong>FLUX.3 (4-bit)</strong> finishes a <code>1024×1024</code> image in <strong>0.99 s warm</strong> (<code>1.60 s</code> cold in stress matrix; best <code>1.59 s</code>). The custom FP16 image decoder runs <strong>4.5× faster</strong> than PyTorch + cuDNN and is <code>+1.14 dB</code> PSNR sharper than our BF16 decoder.</sub>
 </p>
 
 <p align="center">
   <img src="docs/assets/charts/chart_resolution_scaling.png" alt="Multi-Resolution T2I Latency and VRAM Scaling from 512x512 to 2048x2048" width="100%" /><br/>
-  <sub>Even at native <strong>2048×2048 (4.2 MP)</strong>, peak VRAM stays under <strong>4.9 GB</strong> on FLUX.3 and <strong>8.1 GB</strong> on FLUX.2 9B. <em>Note: <code>1344×768</code> exceeds a single <code>1024px</code> decoder tile, so it uses <code>2×1</code> overlapping tiles (<code>+0.13 s</code> vs <code>1024×1024</code>).</em></sub>
+  <sub>Even at native <strong>2048×2048 (4.2 MP)</strong>, peak VRAM stays under <strong>4.9 GiB</strong> (<code>4.85 GiB</code>) on FLUX.3 and under <strong>8.2 GiB</strong> (<code>8.13 GiB</code>) on FLUX.2 9B. <em>Note: <code>1344×768</code> exceeds a single <code>1024px</code> decoder tile, so it uses <code>2×1</code> overlapping tiles (<code>+0.13 s</code> vs <code>1024×1024</code>).</em></sub>
 </p>
 
 <p align="center">
-  <img src="docs/assets/charts/chart_low_vram.png" alt="Peak GPU VRAM Footprint across Consumer GPUs from 4 GB to 16 GB" width="100%" /><br/>
-  <sub><strong>Low-VRAM Streaming Mode</strong> cuts <code>1024×1024</code> peak memory down to <strong>1.26 GB</strong> (FLUX.3) and <strong>4.10 GB</strong> (FLUX.2 9B), while seamless <strong>4K decoding</strong> needs as little as <strong>0.63 GB</strong>.</sub>
+  <img src="docs/assets/charts/chart_low_vram.png" alt="Peak GPU VRAM Footprint across Consumer GPUs from 4 GiB to 16 GiB" width="100%" /><br/>
+  <sub><strong>Low-VRAM Streaming Mode</strong> cuts <code>1024×1024</code> diffusion peak memory to <strong>1.26 GiB</strong> (FLUX.3, <code>1.5 s</code> DiT) and <strong>4.10 GiB</strong> (FLUX.2 9B, <code>2.1 s</code> DiT), while seamless <strong>4K decoding</strong> needs as little as <strong>0.63 GiB</strong>.</sub>
 </p>
 
 <p align="center">
   <img src="docs/assets/charts/chart_optimization_journey.png" alt="Optimization Trajectory from Baseline to Sub-Second Inference" width="100%" /><br/>
-  <sub>Cumulative verified speedup across 22 optimization phases: decoder cut from <strong>569 → 127 ms</strong> (<code>-78%</code>) and cold CLI launch from <strong>2.47 → 1.59 s</strong> (<code>-0.88 s</code>).</sub>
+  <sub>Cumulative verified speedup across 22 optimization phases (zero-anchored axes): decoder cut from <strong>569 → 127 ms</strong> (<code>−78%</code>) and cold CLI launch from <strong>2.47 → 1.59 s</strong> (<code>−0.88 s</code> best; <code>1.60 s</code> in multi-res matrix).</sub>
 </p>
 
 <details>
-<summary><strong>Detailed Benchmark Tables, A100 Reference &amp; Bit-Exact Hashes (click to expand)</strong></summary>
+<summary><strong>Detailed Benchmark Tables &amp; A100 Reference (click to expand)</strong></summary>
 
-Complete 39-case T2I, I2I (`0.35 / 0.55 / 0.75`), 4K tiled VAE, and leak telemetry live in **[docs/STRESS_AND_BENCHMARK_REPORT.md](docs/STRESS_AND_BENCHMARK_REPORT.md)**.
+Full 39-case T2I, I2I (`0.35 / 0.55 / 0.75`), 4K tiled VAE, bit-exact SHA-256 hashes, and leak telemetry live in **[docs/STRESS_AND_BENCHMARK_REPORT.md](docs/STRESS_AND_BENCHMARK_REPORT.md)**. Kernel-level metrics (`FWHT-256`, register/stack audits, oracle hashes) live in **[docs/CUDA_KERNELS.md](docs/CUDA_KERNELS.md)** and **[docs/BENCHMARK_RESULTS_2026-12-06.md](docs/BENCHMARK_RESULTS_2026-12-06.md)**.
 
-#### 1. Multi-Resolution T2I Matrix — `RTX 5060 Ti 16GB` (`4` steps, `2×` runs, `100%` deterministic)
+#### 1. Multi-Resolution T2I Matrix — `RTX 5060 Ti 16 GiB` (`4` steps, `2×` runs, `100%` deterministic)
 
-| Resolution | `FLUX.3 NVFP4` Warm | `FLUX.3` Cold | `FLUX.3` VRAM | `FLUX.2 9B NVFP4` (`txt=512`) Warm | `FLUX.2 9B` Cold | `FLUX.2 9B` VRAM | VAE Tiles |
+| Resolution | `FLUX.3` (4-bit, `txt=80`) Warm | `FLUX.3` Cold | `FLUX.3` VRAM | `FLUX.2 9B` (4-bit, `txt=512`) Warm | `FLUX.2 9B` Cold | `FLUX.2 9B` VRAM | VAE Tiles |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `512×512` | `242.3 ms` | `846.2 ms` | `3,489.6 MiB` | `463.8 ms` | `1,481.4 ms` | `6,301.6 MiB` | `1×1` |
-| `768×768` | `519.4 ms` | `1,130.5 ms` | `3,607.6 MiB` | `879.1 ms` | `1,886.1 ms` | `6,471.6 MiB` | `1×1` |
-| `1024×1024` | **`993.0 ms`** | `1,602.0 ms` *(best `1,589.0`)* | `3,785.6 MiB` | **`1,533.0 ms`** *(`1,415.3` @ `t=128`)* | `2,553.1 ms` *(best `2,438.2`)* | `6,705.6 MiB` | `1×1` |
-| `832×1216` | `1,085.3 ms` | `1,709.2 ms` | `3,769.6 MiB` | `1,617.2 ms` | `2,628.4 ms` | `6,695.6 MiB` | `1×2` |
-| `1216×832` | `1,079.2 ms` | `1,686.5 ms` | `3,769.6 MiB` | `1,609.8 ms` | `2,623.2 ms` | `6,695.6 MiB` | `2×1` |
-| `1344×768` | `1,123.9 ms` | `1,748.3 ms` | `3,785.6 MiB` | `1,662.4 ms` | `2,673.1 ms` | `6,705.6 MiB` | `2×1` |
-| `1920×1088`* | `2,941.0 ms` | `3,556.7 ms` | `4,175.6 MiB` | `3,911.5 ms` | `4,925.8 ms` | `7,245.6 MiB` | `3×2` |
-| `1536×1536` | `3,075.8 ms` | `3,853.8 ms` | `4,279.6 MiB` | `4,181.8 ms` | `5,196.0 ms` | `7,385.6 MiB` | `2×2` |
-| `2048×2048` | `7,044.6 ms` | `7,972.0 ms` | `4,961.6 MiB` | `8,767.1 ms` | — | `8,323.6 MiB` | `3×3` |
+| `512×512` | `0.24 s` (`242 ms`) | `0.85 s` | `3.41 GiB` (`3,490 MiB`) | `0.46 s` (`464 ms`) | `1.48 s` | `6.15 GiB` (`6,302 MiB`) | `1×1` |
+| `768×768` | `0.52 s` (`519 ms`) | `1.13 s` | `3.52 GiB` (`3,608 MiB`) | `0.88 s` (`879 ms`) | `1.89 s` | `6.32 GiB` (`6,472 MiB`) | `1×1` |
+| `1024×1024` | **`0.99 s`** (`993 ms`) | `1.60 s` *(best `1.59 s`)* | `3.70 GiB` (`3,786 MiB`) | **`1.53 s`** *(`1.42 s` @ `txt=128`)* | `2.55 s` *(`2.45 s` @ `txt=128`; best `2.44 s`†)* | `6.55 GiB` (`6,706 MiB`) | `1×1` |
+| `832×1216` | `1.09 s` (`1,085 ms`) | `1.71 s` | `3.68 GiB` (`3,770 MiB`) | `1.62 s` (`1,617 ms`) | `2.63 s` | `6.54 GiB` (`6,696 MiB`) | `1×2` |
+| `1216×832` | `1.08 s` (`1,079 ms`) | `1.69 s` | `3.68 GiB` (`3,770 MiB`) | `1.61 s` (`1,610 ms`) | `2.62 s` | `6.54 GiB` (`6,696 MiB`) | `2×1` |
+| `1344×768` | `1.12 s` (`1,124 ms`) | `1.75 s` | `3.70 GiB` (`3,786 MiB`) | `1.66 s` (`1,662 ms`) | `2.67 s` | `6.55 GiB` (`6,706 MiB`) | `2×1` |
+| `1920×1088`* | `2.94 s` (`2,941 ms`) | `3.56 s` | `4.08 GiB` (`4,176 MiB`) | `3.91 s` (`3,912 ms`) | `4.93 s` | `7.08 GiB` (`7,246 MiB`) | `3×2` |
+| `1536×1536` | `3.08 s` (`3,076 ms`) | `3.85 s` | `4.18 GiB` (`4,280 MiB`) | `4.18 s` (`4,182 ms`) | `5.20 s` | `7.21 GiB` (`7,386 MiB`) | `2×2` |
+| `2048×2048` | `7.04 s` (`7,045 ms`) | `7.97 s` | `4.85 GiB` (`4,962 MiB`) | `8.77 s` (`8,767 ms`) | — | `8.13 GiB` (`8,324 MiB`) | `3×3` |
 
-*\*Nearest multiple-of-16 latent resolution to `1920×1080` (`120×68` patches). `FLUX.2 [klein] 9B KV INT8` (`1024²`, `txt=512`): `2,112.4 ms` DiT + `130.8 ms` VAE = `2,243.2 ms` warm, `3,767.7 ms` cold, `10,857.6 MiB` VRAM.*
+*\*Nearest multiple-of-16 latent resolution to `1920×1080` (`120×68` patches). †`2,438.2 ms` (`2.44 s`) measured at `txt=128` in Phase K-21; `txt=128` stress-matrix peak VRAM is `6.49 GiB` (`6,649.6 MiB`). `FLUX.2 [klein] 9B KV` (`INT8`, `1024²`, `txt=512`): `2.24 s` warm (`2,112.4 ms` DiT + `130.8 ms` VAE), `3.77 s` cold, `10.60 GiB` (`10,857.6 MiB`) VRAM.*
 
 #### 2. Standalone `4096×4096` (16.78 MP) Hann-Tiled VAE (`RTX 5060 Ti`, `--vae-sync-gn 1`)
 
 | Grid | Tile / Overlap | Decode (`ms`) | PNG Write (`ms`) | Cold-to-PNG (`ms`) | Peak VRAM |
 |---|---|---:|---:|---:|---:|
-| `5×5` Hann | `64 / 12` | `3,316.3` | `16.6 – 41.3` | `3,566 – 3,593` | `1,051.6 MiB` |
-| `7×7` Hann | `48 / 12` | `3,636.5` | `32.3` | `3,908.7` | `711.6 MiB` |
-| `7×7` Hann (low-VRAM) | `44 / 8` | **`3,046.1`** *(iso: `3,027.3`)* | `30.6` | **`3,314.6`** | **`641.6 MiB`** |
+| `5×5` Hann | `64 / 12` | `3,316.3` | `41.3` *(stress; `16.5–25.6` photo)* | `3,593.2` *(stress; `3,512–3,597` photo)* | `1.03 GiB` (`1,051.6 MiB`) |
+| `7×7` Hann | `48 / 12` | `3,636.5` | `32.3` | `3,908.7` | `0.69 GiB` (`711.6 MiB`) |
+| `7×7` Hann (low-VRAM) | `44 / 8` | **`3,046.1`** *(iso: `3,027.3`)* | `30.6` | **`3,314.6`** | **`0.63 GiB`** (`641.6 MiB`) |
 
 #### 3. Certified Datacenter Reference — `A100-SXM4-40GB` (`sm_80`, `1410 MHz` locked, `4ebc911`)
 
-| Benchmark | Result | Peak VRAM / BW | Safety / Parity |
+| Benchmark | Result | Peak VRAM / Throughput | Verification |
 |---|---|---|---|
-| `1024²` Zero-cuDNN BF16 VAE (`auto`) | **`71.88 ms`** (`1.85×` vs `132.62 ms`) | `1,373.9 MiB` | `0/3,145,728` diff bytes vs `NO_TUNE` (`72.46 ms`) |
-| `4096²` Hann `5×5` / `7×7` | **`1,909.44 ms`** / `2,027.37 ms` | `1,387.9` / `1,047.9 MiB` | `r1_vs_r2_nz = 0` |
-| `SageAttn-2` (`N=4608, H=24` / `32`) | **`1.346 ms`** / `1.816 ms` | **`193.9`** / `191.6 TFLOP/s` (`1.82×` FA-2) | `cos = 0.999987` |
-| `fwht256` (`convrot_i8` / `swiglu`) | `0.126 ms` / `0.649 ms` | **`1,220.9`** / `1,181.1 GB/s` | `max_qdiff = 0, cos = 1.0` |
+| `1024²` Zero-cuDNN BF16 VAE (`auto`) | **`71.88 ms`** (`1.85×` vs baseline) | `1.34 GiB` (`1,373.9 MiB`) | `0/3,145,728` diff bytes vs untuned |
+| `4096²` Hann `5×5` / `7×7` | **`1.91 s`** / `2.03 s` | `1.36` / `1.02 GiB` | `100%` bitwise identical repeat |
+| `SageAttn-2` (`N=4608, H=24` / `32`) | **`1.35 ms`** / `1.82 ms` | **`193.9`** / `191.6 TFLOP/s` (`1.82×` FA-2) | `cos = 0.999987` |
 | `compute-sanitizer memcheck` | **`6 / 6` PASS** | `--leak-check full` | **`0 errors · 0 bytes leaked`** |
-
-#### 4. Bit-Exact Oracle Verification (`FLUX.3` `1024²` fixed seed)
-- **Default fast path:** SHA-256 prefix `746c00512298665a` (`28.41 dB` PNG PSNR vs BF16 FA-2, `+1.00 dB` higher than 2-pass).
-- **2-pass exact opt-out (`FDIT_NO_SPEC_SWIGLU=1`):** SHA-256 prefix `b758074157e83ab3`.
-- **Golden BF16 opt-out (`+ FDIT_VAE_WINO_FP16=0 FDIT_VAE_MID_FP16=0 FDIT_VAE_NO_FUSED_GN=1`):** `7c1770d14a12414a538d8cc8c9cb0909acfdfcc0e4ff00a296acce57b9174b16`.
 
 </details>
 
@@ -225,14 +221,16 @@ Complete 39-case T2I, I2I (`0.35 / 0.55 / 0.75`), 4K tiled VAE, and leak telemet
 
 ## Which GPU Do I Need?
 
-Ferrite-DiT supports **NVIDIA RTX 30 / 40 / 50 series** and **Ampere+ datacenter GPUs** (`CUDA 12.8+`). Native 4-bit `NVFP4` runs on RTX 50 series (Blackwell); RTX 30/40 series use `W4A8`, `W6A8`, or `INT8`.
+Ferrite-DiT supports **NVIDIA RTX 30 / 40 / 50 series** and **Ampere+ datacenter GPUs** (`CUDA 12.8+`). Native 4-bit `NVFP4` runs on RTX 50 series (Blackwell); RTX 30/40 series use fast `W4A8`, `W6A8`, or `INT8` weights (`1 GiB = 1,024 MiB ≈ 1.07 GB`).
 
-| Your GPU VRAM | Example Cards | Recommended Mode | Peak VRAM (`1024²`) | `4K` Decode |
-|---|---|---|---:|---|
-| **4 – 6 GB** | RTX 3050 · Laptop 3060 / 4050 | `FLUX.3` + **Low-VRAM Streaming** (`FDIT_STREAM_BLOCKS=2`) | **~1.3 GB** | `0.63 GB` (`tile=44`) |
-| **8 GB** | RTX 3060 8G · 3070 · 4060 · 5060 | `FLUX.3` full speed **or** `FLUX.2 9B` streaming (`FDIT_STREAM_BLOCKS=1`) | **3.7 – 4.1 GB** | `0.63 GB` (`tile=44`) |
-| **12 GB** | RTX 3060 12G · 4070 · 5070 | `FLUX.2 9B` (4-bit) full speed up to **`2048×2048`** | **6.5 – 8.1 GB** | `1.03 GB` (`tile=64`) |
-| **16 GB+** | RTX 4060 Ti 16G · 5060 Ti 16G · 4080 · 5090 | All models full speed (`NVFP4` & `INT8`), **`4K`** tiled decode | **3.7 – 10.6 GB** | `1.03 GB` (`tile=64`) |
+| Your GPU VRAM | Example Cards | Recommended Mode | Peak VRAM (`1024²`)* | Est. Relative Speed (`1024²`)† | `4K` Decode |
+|---|---|---|---:|---|---|
+| **4 – 6 GiB** | RTX 3050 · Laptop 3060 / 4050 | `FLUX.3` + **Streaming** (`FDIT_STREAM_BLOCKS=2`) | **`1.26 GiB`** | `~0.6×` full speed (`1.5 s` DiT on 5060 Ti) | `0.63 GiB` (`tile=44`) |
+| **8 GiB** | RTX 3060 8G · 3070 · 4060 · 5060 | `FLUX.3` full **or** `FLUX.2 9B` streaming (`=1`) | **`3.70 – 4.10 GiB`** | `1.0×` (`FLUX.3`) / `~0.65×` (`9B` stream) | `0.63 GiB` (`tile=44`) |
+| **12 GiB** | RTX 3060 12G · 4070 · 5070 | `FLUX.2 9B` (4-bit) full speed up to **`2048²`** | **`6.49 – 8.13 GiB`** | `1.0×` full speed (zero PCIe streaming) | `1.03 GiB` (`tile=64`) |
+| **16 GiB+** | RTX 4060 Ti 16G · 5060 Ti 16G · 4080 · 5090 | All models full speed (`NVFP4` &amp; `INT8`) | **`3.70 – 10.60 GiB`** | `0.99 s` (`F3`) · `1.42–1.53 s` (`F2 9B`) | `1.03 GiB` (`tile=64`) |
+
+*\*DiT + VAE stage only. On **4–8 GiB GPUs**, run the one-time `Qwen3` text encoder sequentially (and unload it before launching DiT), or offload to CPU / use ComfyUI automatic memory management. †Speeds scale with GPU tensor-core throughput; `W4A8`/`INT8` on RTX 30/40 runs slightly slower than native Blackwell `NVFP4`.*
 
 ---
 
@@ -245,56 +243,87 @@ git clone https://github.com/tatsuyakari1203/ferrite-dit.git
 cd ferrite-dit
 
 # Linux (GCC/Clang + CUDA 12.8/13.x + CMake >= 3.22)
-cmake -S cuda -B /tmp/ferrite-dit-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="86;120"
+# Archs: 80=A100, 86=RTX 30, 89=RTX 40, 120=RTX 50 (or use -DCMAKE_CUDA_ARCHITECTURES=native)
+cmake -S cuda -B /tmp/ferrite-dit-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="80;86;89;120"
 cmake --build /tmp/ferrite-dit-build -j"$(nproc)"
 ```
 
 ```powershell
 # Windows 10/11 (MSVC 2022 Developer PowerShell)
-.\scripts\build_windows.ps1 -Archs "86;120" -Config Release
+.\scripts\build_windows.ps1 -Archs "86;89;120" -Config Release
 ```
 
-### 2. Generate Images (Zero Python)
+### 2. Prepare Weights &amp; Prompt *(One-Time Setup)*
+
+> **Tip for ComfyUI users:** Skip manual prompt/image `.bin` export — jump straight to [Step 4 (`comfy_node/`)](#4-comfyui-drop-in-custom-nodes-optional), which handles text encoding and I2I image encoding automatically once `libferrite_dit.so` is built.
+
+Download upstream weights (`flux2-vae.safetensors`, `Qwen3` text encoder, and a compatible `INT8 ConvRot` `.safetensors` diffusion checkpoint — see [black-forest-labs on Hugging Face](https://huggingface.co/black-forest-labs) and [docs/BUILD_AND_USAGE.md](docs/BUILD_AND_USAGE.md)), then optionally pack to 4-bit:
+
+```bash
+# RTX 50 series (Blackwell) — offline mixed NVFP4 packing from INT8 ConvRot source
+python3 src/quantize_mixed_nvfp4.py \
+  --src /path/to/flux2_klein9b_int8_convrot.safetensors \
+  --out /path/to/flux2_klein9b_nvfp4.safetensors \
+  --profile balanced --flux2 --alpha 0.65
+
+# RTX 30 / 40 series (Ampere / Ada) — offline W4A8 packing (or --bits 6 for W6A8)
+python3 src/quantize_mixed_w4a8.py \
+  --src /path/to/flux2_klein9b_int8_convrot.safetensors \
+  --out /path/to/flux2_klein9b_w4a8.safetensors \
+  --profile balanced --bits 4
+```
+
+Export any `Qwen3` conditioning tensor `cond` (`[1, T, D]`, e.g. `[1, 512, 12288]` for `FLUX.2 9B`) as raw `bfloat16` bytes:
+
+```python
+import torch
+# Encode once via ComfyUI / Transformers, then save raw BF16 bytes for zero-Python CLI runs:
+cond.to(torch.bfloat16).contiguous().view(torch.uint8).cpu().numpy().tofile("prompt_bf16.bin")
+```
+
+### 3. Generate Images *(Zero-Python DiT + VAE Runtime)*
+
+Latent dimensions are pixel size divided by 16: `--lat-h (height / 16) --lat-w (width / 16)` (e.g., `64×64` = `1024×1024`, `52×76` = `1216×832`). Pass `--prog-ramp` on `FLUX.3` to enable the progressive sparse attention ramp.
 
 ```bash
 # Text-to-Image (1024x1024, 4 steps, shifted FLUX.2 schedule)
 FDIT_NVFP4_1PASS=1 /tmp/ferrite-dit-build/bin/ferrite_dit_cli \
   --safetensors /path/to/flux2_klein9b_nvfp4.safetensors \
-  --txt-bin /path/to/prompt_bf16.bin \
+  --txt-bin prompt_bf16.bin \
   --seed 42 --lat-h 64 --lat-w 64 --steps 4 --attn sage --flux2-shift \
   --vae /path/to/flux2-vae.safetensors \
   --out-png output.png
 
-# Image-to-Image (restyle an encoded latent at strength 0.58)
+# Image-to-Image (restyle a pre-encoded 1216x832 latent [lat=52x76] at strength 0.56)
 FDIT_NVFP4_1PASS=1 /tmp/ferrite-dit-build/bin/ferrite_dit_cli \
   --safetensors /path/to/flux2_klein9b_nvfp4.safetensors \
-  --init-latent source_lat_bf16.bin --denoise 0.58 --seed 770 \
-  --txt-bin /path/to/edit_prompt_bf16.bin \
+  --init-latent source_lat_bf16.bin --denoise 0.56 --seed 108 \
+  --txt-bin edit_prompt_bf16.bin \
   --lat-h 52 --lat-w 76 --steps 4 --attn sage --flux2-shift \
   --vae /path/to/flux2-vae.safetensors --vae-sync-gn 1 \
   --out-png edited.png
 
-# Low-VRAM Streaming Mode (fits 4-6 GB GPUs: ~1.3 GB peak VRAM)
+# Low-VRAM Streaming Mode (fits 4-6 GiB GPUs: 1.26 GiB peak DiT VRAM)
 FDIT_NVFP4_1PASS=1 FDIT_STREAM_BLOCKS=2 /tmp/ferrite-dit-build/bin/ferrite_dit_cli \
   --safetensors /path/to/flux3_nvfp4.safetensors \
-  --txt-bin /path/to/prompt_bf16.bin --seed 55 --steps 4 --prog-ramp --flux2-shift \
+  --txt-bin prompt_bf16.bin --seed 55 --steps 4 --prog-ramp --flux2-shift \
   --vae /path/to/flux2-vae.safetensors --vae-tile 44 --vae-overlap 8 --out-png out_lowvram.png
 
-# Seamless 4K (4096x4096) standalone decode in 0.63 GB VRAM
+# Seamless 4K (4096x4096, lat=256x256) standalone decode in 0.63 GiB VRAM
 /tmp/ferrite-dit-build/bin/ferrite_dit_cli --vae-only \
   --vae /path/to/flux2-vae.safetensors --latent-bin lat_256x256.bin \
   --lat-h 256 --lat-w 256 --vae-tile 44 --vae-overlap 8 --vae-sync-gn 1 --out-png out_4k.png
 ```
 
-### 3. ComfyUI Drop-In Custom Nodes (Optional)
+### 4. ComfyUI Drop-In Custom Nodes *(Optional)*
 
 ```bash
 ln -s /path/to/ferrite-dit/comfy_node /path/to/ComfyUI/custom_nodes/ferrite_dit
 ```
 
-Adds four nodes under **`Ferrite-DiT`** (standalone sampler, C++ tiled VAE decoder, hybrid VAE decoder, and Hadamard LoRA folder) with **zero changes to ComfyUI core**.
+Adds four nodes under **`Ferrite-DiT`** (standalone sampler, C++ tiled VAE decoder, hybrid VAE decoder, and Hadamard LoRA folder) with **zero changes to ComfyUI core** and automatic text/image encoding.
 
-See **[docs/BUILD_AND_USAGE.md](docs/BUILD_AND_USAGE.md)** for offline quantization (`quantize_mixed_nvfp4.py`, `quantize_mixed_w4a8.py`), every CLI flag, and all runtime environment toggles.
+See **[docs/BUILD_AND_USAGE.md](docs/BUILD_AND_USAGE.md)** for full offline quantization instructions, every CLI flag, and all runtime environment toggles.
 
 ---
 
@@ -302,7 +331,7 @@ See **[docs/BUILD_AND_USAGE.md](docs/BUILD_AND_USAGE.md)** for offline quantizat
 
 ```mermaid
 flowchart LR
-    P["Cached Prompt (.bin)<br/>&amp; Optional Init Image"] --> E["Transformer Engine<br/>(FLUX.2 / FLUX.3 Auto-Detect)<br/>4-bit / 8-bit Quantized"]
+    P["Pre-Encoded Prompt (.bin)<br/>&amp; Optional Init Latent"] --> E["Transformer Engine<br/>(FLUX.2 / FLUX.3 Auto-Detect)<br/>4-bit / 6-bit / 8-bit"]
     W["Checkpoint (.safetensors)<br/>mmap + Async PCIe Streaming"] --> E
     E <--> L["GPU Euler Loop<br/>T2I &amp; I2I (Shifted Schedule)"]
     L -- "Frees generator<br/>before decoding" --> V["Zero-cuDNN Tiled VAE<br/>Seamless 2D-Hann Blending<br/>&amp; Global Tone Sync"]
@@ -314,8 +343,8 @@ flowchart LR
 
 - **Zero-Spill Multi-Arch Kernels (`sm_80;86;120`):** `0` compiler warnings, `372/372 LOCAL:0`, `124/124 STACK:0` on both `sm_80` and `sm_86` (`120/124` on `sm_120`, `4/4` sparse attention `STACK:0`), exact `50/50` exported `FDIT_API` C ABI symbols (`18` cubins).
 - **Attention:** Custom deterministic `SageAttn-2` (`mma.sync.m16n8k32.s8` INT8 `QK^T` + `2×`-rate FP16-inner `PV` with FP32 outer accumulator), optional `Sol-Attn` / edge-guarded `SpargeAttn`, fused QKNorm + 4D RoPE + in-place INT8 `Q` pre-quantization (`-3.41 GB` DRAM), and 0-ULP fused NVFP4 output epilogue in dead shared memory at `2 CTAs/SM`.
-- **Quantization:** Native Blackwell `CUDA_R_4F_E2M1` + swizzled `UE4M3 g16` with offline intra-group RMS SmoothQuant, Step-0 speculative 1-pass `ts0=0.5` SwiGLU quantization with zero-host-sync GPU overflow fallback, fused in-register `W4A8` / `W6A8` GEMM, and Regular Hadamard `FWHT-256` ConvRot (`1,220.9 GB/s` on A100).
-- **Zero-cuDNN VAE:** Winograd $F(2\times2, 3\times3)$ + Implicit GEMM with zero-atomic producer-fused GroupNorm-32 epilogues (`3.50 GB` DRAM reads eliminated), `uint4` sparse upsample transforms, in-place bottom-to-top upsample (`-99.3%` D2D copy), consumer `FP16 C16F` accumulation (auto `BF16 C32F` on `sm_80`), and deferred Step-2 async `munmap` (`-83.6 ms` cold start).
+- **Quantization:** Native Blackwell `CUDA_R_4F_E2M1` + swizzled `UE4M3 g16` with offline intra-group RMS SmoothQuant, Step-0 speculative 1-pass `ts0=0.5` SwiGLU quantization (`+1.00 dB` PNG PSNR vs 2-pass) with zero-host-sync GPU overflow fallback, fused in-register `W4A8` / `W6A8` GEMM, and Regular Hadamard `FWHT-256` ConvRot (`1,220.9 GB/s` on A100).
+- **Zero-cuDNN VAE:** Winograd $F(2\times2, 3\times3)$ + Implicit GEMM with zero-atomic producer-fused GroupNorm-32 epilogues (`3.50 GB` DRAM reads eliminated), `uint4` sparse upsample transforms, in-place bottom-to-top upsample (`-96.3%` D2D copy, `~7.6 MiB` prefix vs `208 MiB`), consumer `FP16 C16F` accumulation (auto `BF16 C32F` on `sm_80`), and deferred Step-2 async `munmap` (`-83.6 ms` cold start).
 
 </details>
 
@@ -328,8 +357,8 @@ flowchart LR
 | **FLUX.3** | Distilled / Base / SD (`flow_map`) | `NVFP4`, `W4A8`, `W6A8`, `INT8`, `BF16` | **Supported** (T2I · I2I · 4K) |
 | **FLUX.2** | `[klein] 9B` | `NVFP4`, `W4A8`, `W6A8`, `INT8`, `BF16` | **Supported** (T2I · I2I · 4K) |
 | **FLUX.2** | `[klein] 9B KV` | `INT8` (`NVFP4` via quantizer) | **T2I Supported** · *Multi-ref KV editing next (Phase L-1)* |
-| **FLUX.2** | `[klein] 4B` / `4B Base` / `9B Base` *(Apache-2.0)* | Auto-depth engine + quantizer ready | **Next (Phase L-1)** |
-| **FLUX.2** | `[dev] 32B` | `guidance_in` + quantizer ready | **Planned (Phase L-2)** *(low-VRAM streaming)* |
+| **FLUX.2** | `[klein] 4B` / `4B Base` / `9B Base` *(Apache-2.0)* | Auto-depth + quantizer ready *(untested on real weights)* | **Next (Phase L-1)** |
+| **FLUX.2** | `[dev] 32B` | `guidance_in` + quantizer ready *(untested on real weights)* | **Planned (Phase L-2)** *(low-VRAM streaming)* |
 | **FLUX.1** | `schnell` · `dev` · `Kontext` · `Fill` · `Krea` | `12B` + 16-ch tiled `ae.safetensors` VAE | **Planned (Phase L-3)** |
 
 ---

@@ -29,7 +29,7 @@ All notable verified milestones for Ferrite-DiT are recorded here. Detailed inte
 ## Phase K-17 .. K-20 — `FP16 C16F` Consumer VAE, In-Place Upsample, Async `munmap`, Fused FP16 GN-32
 
 - **`K-20` (`4193f49`):** Zero-atomic producer-fused GroupNorm-32 epilogue on FP16 Winograd (`1K` VAE `129.00 ms`, `4K 7×7` `3.09 s`, `FLUX.2 9B` `2.471 s`, `+0 MiB` VRAM).
-- **`K-19` (`a373b79`):** In-place bottom-to-top `upsample_conv3x3` (`-99.3%` D2D copy), arch-scoped `vae_lt_warmup` (`-137.6 MiB` VRAM, `4K` down to `641.6 MiB`), deferred Step-2 async `munmap` (`-83.6 ms` cold-to-PNG).
+- **`K-19` (`a373b79`):** In-place bottom-to-top `upsample_conv3x3` (`-96.3%` D2D copy), arch-scoped `vae_lt_warmup` (`-137.6 MiB` VRAM, `4K` down to `641.6 MiB`), deferred Step-2 async `munmap` (`-83.6 ms` cold-to-PNG).
 - **`K-18` (`4fed059`):** Shared-memory slack tuning (`P=384 → 768`), breaking `140 ms` `1K` VAE (`139.23 ms`).
 - **`K-17` (`4ddbc08`):** Consumer `FP16 C16F` Winograd & `mid.attn_1` (`+1.14 dB` higher PSNR than BF16, `14.3%` faster), disk-cached NVFP4 `cuBLASLt` tuning (`nvfp4_lt_v1.txt`), overlapped background VAE weight preload & destroy.
 
