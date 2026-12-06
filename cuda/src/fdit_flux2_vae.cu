@@ -130,6 +130,12 @@ static inline int32_t vae_wino_slab_512_mb() {
     return 32;
 }
 
+/* K-19a: strict env toggle (exact "1" match); disables in-place bottom-to-top upsample. */
+static inline bool vae_no_inplace_up() {
+    const char* e = std::getenv("FDIT_VAE_NO_INPLACE_UP");
+    return (e != nullptr && e[0] == '1' && e[1] == '\0');
+}
+
 /* ---- CUDA Kernels (all STACK:0 LOCAL:0, sm_86 + sm_120) ---- */
 
 __device__ __forceinline__ float warp_sum_f32(float v) {
@@ -2909,8 +2915,30 @@ static bool vae_lt_warmup(cublasLtHandle_t lt, void* ws, size_t ws_bytes) {
         { 256, 512, 256, true,  true,  false, false },  /* BF16 -> F32 PV               */
         { 256, 128, 128, false, false, false, true  },  /* K-17a: FP16 -> FP16 C16F     */
     };
+
+    /* K-19a: Arch-scoped warmup - skip unused entries based on compute capability. */
+    int dev_id = 0;
+    cudaGetDevice(&dev_id);
+    int cc_maj = 0, cc_min = 0;
+    cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev_id);
+    cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev_id);
+    const bool is_fp16_arch = is_fp16_fast_arch(cc_maj, cc_min);
+
     bool all_ok = true;
     for (const WC& c : calls) {
+        /* Skip BF16->F32 attn entries on fp16-fast arch unless env vars force them. */
+        if (is_fp16_arch && c.out_f32) {
+            const char* mid_fp16 = std::getenv("FDIT_VAE_MID_FP16");
+            const char* wino_fp16 = std::getenv("FDIT_VAE_WINO_FP16");
+            const char* conv_mode = std::getenv("FDIT_VAE_CONV_MODE");
+            bool force_attn = (mid_fp16 && mid_fp16[0] == '0' && mid_fp16[1] == '\0') ||
+                              (wino_fp16 && wino_fp16[0] == '0' && wino_fp16[1] == '\0') ||
+                              (conv_mode && strcmp(conv_mode, "im2col") == 0);
+            if (!force_attn) continue;
+        }
+        /* Skip FP16 C16F entry on datacenter arch. */
+        if (!is_fp16_arch && c.fp16) continue;
+
         cublasLtMatmulDesc_t desc = nullptr;
         cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr, layD = nullptr;
         cublasLtMatmulPreference_t pref = nullptr;
@@ -3912,11 +3940,14 @@ struct FditFlux2Vae {
     }
 
     /* K-6: Sparse Winograd F(2x2,3x3) fast path for fused 2x-upsample + 3x3 conv (9 batches, integer-only).
-     * Returns: 0 = fallback before any launch, 1 = handled ok, -1 = CUDA error in *err_out. */
+     * Returns: 0 = fallback before any launch, 1 = handled ok, -1 = CUDA error in *err_out.
+     * K-19a: when prefix_buf != nullptr, runs in-place descending order with per-chunk src selection. */
     int run_upsample_conv3x3_winograd23(
         const __nv_bfloat16* src, __nv_bfloat16* dst, int32_t Hin, int32_t Win,
-        const ConvW& cv, cudaStream_t stream, cudaError_t* err_out)
+        const ConvW& cv, cudaStream_t stream, cudaError_t* err_out,
+        const __nv_bfloat16* prefix_buf = nullptr, int32_t prefix_rows = 0)
     {
+        (void)prefix_rows;
         const int32_t Cin = cv.c_in, Cout = cv.c_out;
         const int32_t tw = Win, th_total = Hin;
         if (tw < 1 || th_total < 1) return 0;
@@ -3958,16 +3989,21 @@ struct FditFlux2Vae {
                 }
                 cudaError_t fe = cudaGetLastError();
                 if (fe != cudaSuccess) { *err_out = fe; return -1; }
-                for (int32_t ty0 = 0; ty0 < th_total; ty0 += th_chunk) {
+                const int32_t n_chunks = (th_total + th_chunk - 1) / th_chunk;
+                for (int32_t ci = 0; ci < n_chunks; ++ci) {
+                    const int32_t idx = (prefix_buf != nullptr) ? (n_chunks - 1 - ci) : ci;
+                    const int32_t ty0 = idx * th_chunk;
                     int32_t th_t = th_total - ty0;
                     if (th_t > th_chunk) th_t = th_chunk;
+                    const int64_t read_hi = std::min<int64_t>(Hin, static_cast<int64_t>(ty0) + th_t + 1);
+                    const __nv_bfloat16* chunk_src = (prefix_buf != nullptr && 4LL * ty0 < read_hi) ? prefix_buf : src;
                     const int32_t P = th_t * tw;
                     size_t off = u_bytes;
                     __half* V = reinterpret_cast<__half*>(d_im2col + off);
                     off = align_up(off + 9ULL * P * Cin * 2ULL);
                     __half* M = reinterpret_cast<__half*>(d_im2col + off);
                     if (off + align_up(9ULL * P * static_cast<size_t>(Cout) * 2ULL) > im2col_bytes) {
-                        if (ty0 == 0) return 0;
+                        if (ci == 0) return 0;
                         *err_out = cudaErrorMemoryAllocation;
                         return -1;
                     }
@@ -3975,7 +4011,7 @@ struct FditFlux2Vae {
                         const int32_t cvsh4 = ctz_pow2_i32(cvv4_in);
                         const int32_t tpb = 256 >> cvsh4;
                         dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
-                        vae_wino23_up_input_u2_f16_kernel<<<grid, 256, 0, stream>>>(src, V, Hin, Win, Cin, tw, th_t, ty0, cvsh4);
+                        vae_wino23_up_input_u2_f16_kernel<<<grid, 256, 0, stream>>>(chunk_src, V, Hin, Win, Cin, tw, th_t, ty0, cvsh4);
                     }
                     fe = cudaGetLastError();
                     if (fe != cudaSuccess) { *err_out = fe; return -1; }
@@ -4017,9 +4053,14 @@ struct FditFlux2Vae {
 
         const bool allow_u2 = !vae_no_wino_u2();
         const int32_t cvv_in = Cin >> 1, cvv_out = Cout >> 1;
-        for (int32_t ty0 = 0; ty0 < th_total; ty0 += th_chunk) {
+        const int32_t n_chunks_bf = (th_total + th_chunk - 1) / th_chunk;
+        for (int32_t ci = 0; ci < n_chunks_bf; ++ci) {
+            const int32_t idx = (prefix_buf != nullptr) ? (n_chunks_bf - 1 - ci) : ci;
+            const int32_t ty0 = idx * th_chunk;
             int32_t th_t = th_total - ty0;
             if (th_t > th_chunk) th_t = th_chunk;
+            const int64_t read_hi = std::min<int64_t>(Hin, static_cast<int64_t>(ty0) + th_t + 1);
+            const __nv_bfloat16* chunk_src = (prefix_buf != nullptr && 4LL * ty0 < read_hi) ? prefix_buf : src;
             const int32_t P = th_t * tw;
 
             size_t off = u_bytes;
@@ -4027,7 +4068,7 @@ struct FditFlux2Vae {
             off = align_up(off + 9ULL * P * Cin * 2ULL);
             __nv_bfloat16* M = reinterpret_cast<__nv_bfloat16*>(d_im2col + off);
             if (off + align_up(9ULL * P * static_cast<size_t>(Cout) * 2ULL) > im2col_bytes) {
-                if (ty0 == 0) return 0;
+                if (ci == 0) return 0;
                 *err_out = cudaErrorMemoryAllocation;
                 return -1;
             }
@@ -4038,21 +4079,21 @@ struct FditFlux2Vae {
                 if (allow_u2 && (Cin & 3) == 0 && cvv4_in > 0 &&
                     ((cvv4_in & (cvv4_in - 1)) == 0) && cvv4_in <= 256 &&
                     tw <= 65535 && th_t <= 65535 &&
-                    ((((uintptr_t)src | (uintptr_t)V) & 7u) == 0u)) {
+                    ((((uintptr_t)chunk_src | (uintptr_t)V) & 7u) == 0u)) {
                     const int32_t cvsh4 = ctz_pow2_i32(cvv4_in);
                     const int32_t tpb = 256 >> cvsh4;
                     dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
-                    vae_wino23_up_input_u2_kernel<<<grid, 256, 0, stream>>>(src, V, Hin, Win, Cin, tw, th_t, ty0, cvsh4);
+                    vae_wino23_up_input_u2_kernel<<<grid, 256, 0, stream>>>(chunk_src, V, Hin, Win, Cin, tw, th_t, ty0, cvsh4);
                 } else if (((cvv_in & (cvv_in - 1)) == 0) && cvv_in <= 256 && tw <= 65535 && th_t <= 65535) {
                     const int32_t cvsh = ctz_pow2_i32(cvv_in);
                     const int32_t tpb = 256 >> cvsh;
                     dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
-                    vae_wino23_up_input_kernel<<<grid, 256, 0, stream>>>(src, V, Hin, Win, Cin, tw, th_t, ty0, cvsh);
+                    vae_wino23_up_input_kernel<<<grid, 256, 0, stream>>>(chunk_src, V, Hin, Win, Cin, tw, th_t, ty0, cvsh);
                 } else {
                     int64_t tot = static_cast<int64_t>(P) * cvv_in;
                     int64_t blk = (tot + 255LL) / 256LL;
                     if (blk > 65535LL) blk = 65535LL;
-                    vae_wino23_up_input_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(src, V, Hin, Win, Cin, tw, th_t, ty0, -1);
+                    vae_wino23_up_input_kernel<<<static_cast<uint32_t>(blk), 256, 0, stream>>>(chunk_src, V, Hin, Win, Cin, tw, th_t, ty0, -1);
                 }
             }
             e = cudaGetLastError();
@@ -4151,6 +4192,65 @@ struct FditFlux2Vae {
             if (e != cudaSuccess) return e;
         }
         return cudaSuccess;
+    }
+
+    /* K-19a: In-place bottom-to-top upsample helper. Returns 1=handled in-place,
+     * 0=fallback before touching buf_a, -1=CUDA error in *err_out. */
+    int run_upsample_conv3x3_inplace(__nv_bfloat16* buf_a, __nv_bfloat16* buf_b, int32_t H, int32_t W,
+                                      const ConvW& cv, cudaStream_t stream, cudaError_t* err_out) {
+        if (vae_no_inplace_up()) return 0;
+        if (cv.ksz != 3 || cv.c_in != cv.c_out || cv.c_in < 128 || cv.c_out < 128) return 0;
+        if ((cv.c_in & 7) != 0 || (cv.c_out & 7) != 0 || cv.c_out != cv.c_out_pad) return 0;
+        if (H < 1 || W < 1) return 0;
+        if (const char* s = std::getenv("FDIT_VAE_CONV_MODE")) {
+            if (strcmp(s, "im2col") == 0) return 0;
+        }
+
+        /* prefix_rows over the SAME forward chunk indices that winograd23 reverses:
+         * unsafe chunks (4*ty0 < read_hi) read the buf_b snapshot instead of buf_a. */
+        const size_t u_bytes = align_up(9ULL * static_cast<size_t>(cv.c_out) * cv.c_in * 2ULL);
+        const size_t slack = 4096u;
+        if (u_bytes + slack >= im2col_bytes) return 0;
+        const size_t avail = im2col_bytes - u_bytes - slack;
+        const size_t per_trow = 9ULL * static_cast<size_t>(W) * (static_cast<size_t>(cv.c_in) + static_cast<size_t>(cv.c_out)) * 2ULL;
+        int32_t th_chunk = static_cast<int32_t>(avail / per_trow);
+        if (th_chunk > H) th_chunk = H;
+        while (th_chunk >= 1) {
+            size_t need = align_up(9ULL * static_cast<size_t>(th_chunk) * static_cast<size_t>(W) * cv.c_in * 2ULL)
+                        + align_up(9ULL * static_cast<size_t>(th_chunk) * static_cast<size_t>(W) * static_cast<size_t>(cv.c_out) * 2ULL);
+            if (need <= avail) break;
+            --th_chunk;
+        }
+        if (th_chunk < 1) return 0;
+
+        const int32_t n_chunks = (H + th_chunk - 1) / th_chunk;
+        int32_t prefix_rows = 0, prev_read_hi = 0;
+        for (int32_t idx = 0; idx < n_chunks; ++idx) {
+            const int32_t ty0 = idx * th_chunk;
+            const int32_t th_t = (H - ty0 < th_chunk) ? (H - ty0) : th_chunk;
+            const int64_t read_hi = std::min<int64_t>(H, static_cast<int64_t>(ty0) + th_t + 1);
+            if (4LL * ty0 < read_hi) {
+                /* Unsafe: reads buf_b snapshot, exempt from clobber checks. */
+                if (read_hi > prefix_rows) prefix_rows = static_cast<int32_t>(read_hi);
+            } else {
+                /* Safe: reads buf_a. Winograd runs descending, so this chunk's write region
+                 * [4*ty0, 4*(ty0+th_t)) in input-row bytes must not clobber any EARLIER-processed
+                 * (larger-ty0) safe chunk's read region [ty0j, rhj). Since rhj <= ty0+1 <= 4*ty0
+                 * for ty0 >= 1, only prev_read_hi matters. */
+                if (4LL * ty0 < prev_read_hi) return 0; /* clobber -> fallback */
+                prev_read_hi = static_cast<int32_t>(read_hi);
+            }
+        }
+        if (prefix_rows <= 0 || prefix_rows >= H) return 0;
+
+        /* Copy only prefix rows to buf_b, then run winograd in descending order. */
+        const size_t prefix_b = static_cast<size_t>(prefix_rows) * W * cv.c_in * 2u;
+        if (prefix_b > buf_b_bytes) return 0;
+        cudaError_t e = cudaMemcpyAsync(buf_b, buf_a, prefix_b, cudaMemcpyDeviceToDevice, stream);
+        if (e != cudaSuccess) { *err_out = e; return -1; }
+
+        int wr = run_upsample_conv3x3_winograd23(buf_a, buf_a, H, W, cv, stream, err_out, buf_b, prefix_rows);
+        return wr; /* winograd23 returns 0 only BEFORE any write to buf_a. */
     }
 
     cudaError_t run_conv1x1(
@@ -4423,12 +4523,18 @@ struct FditFlux2Vae {
                 if (e != cudaSuccess) return e;
             }
             if (up[lvl].has_upsample) {
-                /* Save compact source [H, W, C] into d_buf_b (<= 128 MiB @ up.1!), then fused upsample+conv -> d_buf_a! */
-                size_t src_b = static_cast<size_t>(H) * static_cast<size_t>(W) * static_cast<size_t>(up[lvl].upsample.c_in) * 2u;
-                e = cudaMemcpyAsync(d_buf_b, d_buf_a, src_b, cudaMemcpyDeviceToDevice, stream);
-                if (e != cudaSuccess) return e;
-                e = run_upsample_conv3x3(d_buf_b, d_buf_a, H, W, up[lvl].upsample, stream);
-                if (e != cudaSuccess) return e;
+                /* K-19a: Try in-place bottom-to-top upsample first; fall back to full copy if not eligible. */
+                cudaError_t ierr = cudaSuccess;
+                int iwr = run_upsample_conv3x3_inplace(d_buf_a, d_buf_b, H, W, up[lvl].upsample, stream, &ierr);
+                if (iwr == -1) return ierr;
+                if (iwr == 0) {
+                    /* Original path: save compact source [H, W, C] into d_buf_b, then fused upsample+conv -> d_buf_a. */
+                    size_t src_b = static_cast<size_t>(H) * static_cast<size_t>(W) * static_cast<size_t>(up[lvl].upsample.c_in) * 2u;
+                    e = cudaMemcpyAsync(d_buf_b, d_buf_a, src_b, cudaMemcpyDeviceToDevice, stream);
+                    if (e != cudaSuccess) return e;
+                    e = run_upsample_conv3x3(d_buf_b, d_buf_a, H, W, up[lvl].upsample, stream);
+                    if (e != cudaSuccess) return e;
+                }
                 H <<= 1;
                 W <<= 1;
             }
