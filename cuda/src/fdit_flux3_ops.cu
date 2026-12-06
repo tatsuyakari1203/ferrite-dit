@@ -16,10 +16,18 @@
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 
 namespace {
+
+/* Phase K-5: deterministic per-block partial-sum ring for FBC delta-L1 (zero atomicAdd, zero cudaMalloc,
+ * capture-safe). 8 slots x 512 blocks x 2 floats = 32 KiB of device .bss. */
+constexpr int32_t kFbcMaxBlocks = 512;
+constexpr int32_t kFbcRingSlots = 8;
+static __device__ float g_fbc_part[kFbcRingSlots][kFbcMaxBlocks * 2];
+static std::atomic<uint32_t> g_fbc_slot_seq{0u};
 
 static __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + expf(-x));
@@ -962,7 +970,8 @@ __global__ void fbc_delta_l1_kernel(
     const __nv_bfloat16* __restrict__ after_b0,
     const __nv_bfloat16* __restrict__ before_b0,
     const __nv_bfloat16* __restrict__ prev_delta,
-    float* __restrict__ sums2,
+    float* __restrict__ out_sums2,
+    int32_t slot,
     int32_t n)
 {
     int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
@@ -993,8 +1002,13 @@ __global__ void fbc_delta_l1_kernel(
             br += __shfl_down_sync(0xffffffffu, br, off);
         }
         if (lane == 0) {
-            atomicAdd(&sums2[0], bd);
-            atomicAdd(&sums2[1], br);
+            if (gridDim.x == 1) {
+                out_sums2[0] = bd;
+                out_sums2[1] = br;
+            } else {
+                g_fbc_part[slot][blockIdx.x * 2 + 0] = bd;
+                g_fbc_part[slot][blockIdx.x * 2 + 1] = br;
+            }
         }
     }
 }
@@ -1005,7 +1019,8 @@ __global__ void fbc_delta_l1_vec8_kernel(
     const __nv_bfloat16* __restrict__ after_b0,
     const __nv_bfloat16* __restrict__ before_b0,
     const __nv_bfloat16* __restrict__ prev_delta,
-    float* __restrict__ sums2,
+    float* __restrict__ out_sums2,
+    int32_t slot,
     int32_t n8)
 {
     int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
@@ -1047,9 +1062,36 @@ __global__ void fbc_delta_l1_vec8_kernel(
             br += __shfl_down_sync(0xffffffffu, br, off);
         }
         if (lane == 0) {
-            atomicAdd(&sums2[0], bd);
-            atomicAdd(&sums2[1], br);
+            if (gridDim.x == 1) {
+                out_sums2[0] = bd;
+                out_sums2[1] = br;
+            } else {
+                g_fbc_part[slot][blockIdx.x * 2 + 0] = bd;
+                g_fbc_part[slot][blockIdx.x * 2 + 1] = br;
+            }
         }
+    }
+}
+
+/* Phase K-5 Stage 2: deterministic ascending double-precision reduction of per-block partials.
+ * One warp (32 lanes): lane t accumulates blocks t, t+32, t+64, ... in ascending order, then a
+ * shfl_down tree folds lanes 0..31 in ascending order. No atomicAdd, no serial single-thread loop. */
+__global__ void fbc_delta_l1_reduce_kernel(int32_t slot, int32_t n_blocks, float* __restrict__ sums2) {
+    const int32_t lane = static_cast<int32_t>(threadIdx.x);
+    const float* p = &g_fbc_part[slot][0];
+    double sd = 0.0, sr = 0.0;
+    for (int32_t b = lane; b < n_blocks; b += 32) {
+        sd += static_cast<double>(p[b * 2 + 0]);
+        sr += static_cast<double>(p[b * 2 + 1]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sd += __shfl_down_sync(0xffffffffu, sd, off);
+        sr += __shfl_down_sync(0xffffffffu, sr, off);
+    }
+    if (lane == 0) {
+        sums2[0] = static_cast<float>(sd);
+        sums2[1] = static_cast<float>(sr);
     }
 }
 
@@ -1114,8 +1156,7 @@ FDIT_API cudaError_t fdit_fbc_delta_l1_bf16(
     if (!after_b0_bf16 || !before_b0_bf16 || !prev_delta_bf16 || !sums2_dev_f32 || n <= 0)
         return cudaErrorInvalidValue;
     if ((reinterpret_cast<uintptr_t>(sums2_dev_f32) & 3u) != 0u) return cudaErrorMisalignedAddress;
-    cudaError_t e = cudaMemsetAsync(sums2_dev_f32, 0, 2u * sizeof(float), stream);
-    if (e != cudaSuccess) return e;
+    const int32_t slot = static_cast<int32_t>(g_fbc_slot_seq.fetch_add(1u, std::memory_order_relaxed) % static_cast<uint32_t>(kFbcRingSlots));
     const bool vec_ok = ((n & 7) == 0) &&
         ((reinterpret_cast<uintptr_t>(after_b0_bf16) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(before_b0_bf16) & 15u) == 0u) &&
@@ -1123,22 +1164,34 @@ FDIT_API cudaError_t fdit_fbc_delta_l1_bf16(
     if (vec_ok) {
         int32_t n8 = n >> 3;
         int64_t blocks = (static_cast<int64_t>(n8) + 255LL) / 256LL;
-        if (blocks > 512LL) blocks = 512LL;
+        if (blocks > kFbcMaxBlocks) blocks = kFbcMaxBlocks;
         fbc_delta_l1_vec8_kernel<<<static_cast<uint32_t>(blocks), 256, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(after_b0_bf16),
             static_cast<const __nv_bfloat16*>(before_b0_bf16),
             static_cast<const __nv_bfloat16*>(prev_delta_bf16),
-            sums2_dev_f32, n8);
-        return cudaGetLastError();
+            sums2_dev_f32, slot, n8);
+        cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
+        if (blocks > 1) {
+            fbc_delta_l1_reduce_kernel<<<1, 32, 0, stream>>>(slot, static_cast<int32_t>(blocks), sums2_dev_f32);
+            return cudaGetLastError();
+        }
+        return e;
     }
     int64_t blocks = (static_cast<int64_t>(n) + 255LL) / 256LL;
-    if (blocks > 512LL) blocks = 512LL;
+    if (blocks > kFbcMaxBlocks) blocks = kFbcMaxBlocks;
     fbc_delta_l1_kernel<<<static_cast<uint32_t>(blocks), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(after_b0_bf16),
         static_cast<const __nv_bfloat16*>(before_b0_bf16),
         static_cast<const __nv_bfloat16*>(prev_delta_bf16),
-        sums2_dev_f32, n);
-    return cudaGetLastError();
+        sums2_dev_f32, slot, n);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return e;
+    if (blocks > 1) {
+        fbc_delta_l1_reduce_kernel<<<1, 32, 0, stream>>>(slot, static_cast<int32_t>(blocks), sums2_dev_f32);
+        return cudaGetLastError();
+    }
+    return e;
 }
 
 FDIT_API cudaError_t fdit_transpose_2d_bf16(const void* in_bf16, void* out_bf16, int32_t rows, int32_t cols, cudaStream_t stream) {
