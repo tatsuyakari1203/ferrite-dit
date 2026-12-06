@@ -22,12 +22,37 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <memory>
 #include <new>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+/* K-16a: internal C++ helpers defined in fdit_sage_attn.cu (namespace fdit_detail, hidden
+ * visibility — NOT part of the 50 FDIT_API fdit_* exports). */
+#if defined(__GNUC__) || defined(__clang__)
+#define FDIT_DETAIL_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define FDIT_DETAIL_HIDDEN
+#endif
+
+namespace fdit_detail {
+FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_sage_stats_bf16(
+    void* qkv_bf16,
+    const void* txt_q_scale, const void* txt_k_scale,
+    const void* img_q_scale, const void* img_k_scale,
+    const float* pos4_f32,
+    void* sage_ws, size_t sage_ws_bytes,
+    int32_t n_txt, int32_t N, int32_t num_heads,
+    float eps, float theta,
+    cudaStream_t stream);
+FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_prestats_bf16(
+    const void* qkv_bf16, void* out_bf16, void* workspace, size_t workspace_bytes,
+    int32_t N, int32_t num_heads, int32_t enable_sol, float sol_tau, float k_sim_thr,
+    cudaStream_t stream);
+} /* namespace fdit_detail */
 
 namespace {
 
@@ -869,12 +894,36 @@ struct FditFlux3Engine {
         return cudaSuccess;
     }
 
-    cudaError_t run_attn(const void* qkv_bf16, void* out_bf16, int32_t M, bool is_boundary_block, cudaStream_t stream) {
+    /* K-16a: FDIT_NO_FUSE_ROPE_KMEAN=1 (exact "1") disables the fused rope+k_mean path.
+     * getenv read once via function-local static (NOT per block). */
+    static inline bool no_fuse_rope_kmean() {
+        static const bool v = [] {
+            const char* e = std::getenv("FDIT_NO_FUSE_ROPE_KMEAN");
+            return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        return v;
+    }
+
+    bool can_fuse_rope_kmean() const {
+        return !attn_cb && attn_mode != FDIT_ATTN_BF16_FA2 && d_sage_ws != nullptr && !no_fuse_rope_kmean();
+    }
+
+    cudaError_t run_attn(const void* qkv_bf16, void* out_bf16, int32_t M, bool is_boundary_block, cudaStream_t stream, bool prestats = false) {
         if (attn_cb) {
             return attn_cb(qkv_bf16, out_bf16, M, num_heads, stream, attn_ctx);
         }
         if (attn_mode == FDIT_ATTN_BF16_FA2) {
             return fdit_flash_attn_qkv_bf16(qkv_bf16, out_bf16, M, num_heads, stream);
+        }
+        if (prestats) {
+            /* K-16a: fused rope kernel already wrote partial_k_mean/partial_v_max into d_sage_ws. */
+            if (attn_mode == FDIT_ATTN_SAGE_INT8_SPARGE && !(sol_keep_boundary && is_boundary_block)) {
+                return fdit_detail::sage_attn_qkv_prestats_bf16(
+                    qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, 1, sol_tau, sparge_k_sim, stream);
+            }
+            int32_t use_sol = (attn_mode == FDIT_ATTN_SAGE_INT8_SOL && !(sol_keep_boundary && is_boundary_block)) ? 1 : 0;
+            return fdit_detail::sage_attn_qkv_prestats_bf16(
+                qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, use_sol, sol_tau, 0.0f, stream);
         }
         if (attn_mode == FDIT_ATTN_SAGE_INT8_SPARGE && !(sol_keep_boundary && is_boundary_block)) {
             return fdit_sage_attn_qkv_sparge_bf16(
@@ -904,14 +953,20 @@ struct FditFlux3Engine {
         e = run_adaln_linear_bf16(d_img_tok, im + hb, im, d_out, blk.img_qkv, nullptr, qkv_img, n_img, stream);
         if (e != cudaSuccess) return e;
 
-        /* 2. Per-stream QKNorm + 4-axis RoPE (theta=2000) */
-        e = fdit_qknorm_rope_4d_qkv_bf16(d_qkv, blk.txt_q_norm, blk.txt_k_norm, d_pos_joint, n_txt, num_heads, kQkEps, kTheta, stream);
-        if (e != cudaSuccess) return e;
-        e = fdit_qknorm_rope_4d_qkv_bf16(qkv_img, blk.img_q_norm, blk.img_k_norm, d_pos_joint + static_cast<size_t>(n_txt) * 4u, n_img, num_heads, kQkEps, kTheta, stream);
-        if (e != cudaSuccess) return e;
-
-        /* 3. Joint [txt, img] attention */
-        e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream);
+        /* 2. Per-stream QKNorm + 4-axis RoPE (theta=2000) [+ K-16a fused SageAttn k_mean/v_max stats] */
+        if (can_fuse_rope_kmean()) {
+            e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
+                d_qkv, blk.txt_q_norm, blk.txt_k_norm, blk.img_q_norm, blk.img_k_norm,
+                d_pos_joint, d_sage_ws, sage_ws_bytes, n_txt, n_tot, num_heads, kQkEps, kTheta, stream);
+            if (e != cudaSuccess) return e;
+            e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream, /*prestats=*/true);
+        } else {
+            e = fdit_qknorm_rope_4d_qkv_bf16(d_qkv, blk.txt_q_norm, blk.txt_k_norm, d_pos_joint, n_txt, num_heads, kQkEps, kTheta, stream);
+            if (e != cudaSuccess) return e;
+            e = fdit_qknorm_rope_4d_qkv_bf16(qkv_img, blk.img_q_norm, blk.img_k_norm, d_pos_joint + static_cast<size_t>(n_txt) * 4u, n_img, num_heads, kQkEps, kTheta, stream);
+            if (e != cudaSuccess) return e;
+            e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream);
+        }
         if (e != cudaSuccess) return e;
 
         /* 4. Image proj + MLP (SwiGLU) */
@@ -979,9 +1034,17 @@ struct FditFlux3Engine {
             e = run_i8_linear(d_xq, d_xsc, blk.lin1_mlp, nullptr, d_mlp, n_tot, stream);
             if (e != cudaSuccess) return e;
         }
-        e = fdit_qknorm_rope_4d_qkv_bf16(d_qkv, blk.q_norm, blk.k_norm, d_pos_joint, n_tot, num_heads, kQkEps, kTheta, stream);
-        if (e != cudaSuccess) return e;
-        e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream);
+        if (can_fuse_rope_kmean()) {
+            e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
+                d_qkv, nullptr, nullptr, blk.q_norm, blk.k_norm,
+                d_pos_joint, d_sage_ws, sage_ws_bytes, 0, n_tot, num_heads, kQkEps, kTheta, stream);
+            if (e != cudaSuccess) return e;
+            e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream, /*prestats=*/true);
+        } else {
+            e = fdit_qknorm_rope_4d_qkv_bf16(d_qkv, blk.q_norm, blk.k_norm, d_pos_joint, n_tot, num_heads, kQkEps, kTheta, stream);
+            if (e != cudaSuccess) return e;
+            e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream);
+        }
         if (e != cudaSuccess) return e;
         if (blk.lin2.kind == QuantKind::kNvfp4) {
             const float* ts_p = d_nv_ts;
@@ -1087,13 +1150,19 @@ struct FditFlux3Engine {
             }
         }
 
-        /* 3. Fused QKNorm + 4-axis RoPE in-place on qkv */
-        e = fdit_qknorm_rope_4d_qkv_bf16(
-            d_qkv, blk.q_norm_scale, blk.k_norm_scale, pos4_d, M, num_heads, 1e-6f, 10000.0f, stream);
-        if (e != cudaSuccess) return e;
-
-        /* 4. Native INT8 SageAttention (default), optional Sol-Attn block skip, BF16 FA2, or callback! */
-        e = run_attn(d_qkv, d_attn, M, is_boundary_block, stream);
+        /* 3. Fused QKNorm + 4-axis RoPE in-place on qkv [+ K-16a fused SageAttn k_mean/v_max stats] */
+        if (can_fuse_rope_kmean()) {
+            e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
+                d_qkv, nullptr, nullptr, blk.q_norm_scale, blk.k_norm_scale,
+                pos4_d, d_sage_ws, sage_ws_bytes, 0, M, num_heads, 1e-6f, 10000.0f, stream);
+            if (e != cudaSuccess) return e;
+            e = run_attn(d_qkv, d_attn, M, is_boundary_block, stream, /*prestats=*/true);
+        } else {
+            e = fdit_qknorm_rope_4d_qkv_bf16(
+                d_qkv, blk.q_norm_scale, blk.k_norm_scale, pos4_d, M, num_heads, 1e-6f, 10000.0f, stream);
+            if (e != cudaSuccess) return e;
+            e = run_attn(d_qkv, d_attn, M, is_boundary_block, stream);
+        }
         if (e != cudaSuccess) return e;
 
         /* 5. attn_out -> d_out */
