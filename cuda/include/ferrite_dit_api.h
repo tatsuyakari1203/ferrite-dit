@@ -398,6 +398,14 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
 FDIT_API int32_t fdit_flux2_vae_get_stats(const FditFlux2Vae* vae, FditFlux2VaeStats* out_stats);
 FDIT_API void    fdit_flux2_vae_destroy(FditFlux2Vae* vae);
 
+/* Fused GPU Euler step: x_f32[i] += dt * bf16_to_f32(vel_bf16[i]);
+ * if (x_next_bf16 != NULL) x_next_bf16[i] = f32_to_bf16_rn(x_f32[i]);
+ * Capture-safe (no alloc, no sync, launched strictly on stream).
+ * Returns 0 on success, -1 on invalid args, or CUDA error code != 0. */
+FDIT_API int fdit_euler_step_f32_bf16(float* x_f32, const void* vel_bf16,
+                                      void* x_next_bf16, float dt,
+                                      int64_t n, cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

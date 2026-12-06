@@ -1149,4 +1149,102 @@ FDIT_API cudaError_t fdit_transpose_2d_bf16(const void* in_bf16, void* out_bf16,
     return cudaGetLastError();
 }
 
+/* ---- Phase J-5: fused GPU Euler denoising step (no PCIe round-trips) ---- */
+__global__ void euler_step_vec8_kernel(float* __restrict__ x_f32,
+                                       const __nv_bfloat16* __restrict__ vel,
+                                       __nv_bfloat16* __restrict__ x_next,
+                                       float dt, int64_t n_groups) {
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t g = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         g < n_groups; g += stride) {
+        float4 xa = reinterpret_cast<float4*>(x_f32)[g * 2];
+        float4 xb = reinterpret_cast<float4*>(x_f32)[(g * 2) + 1];
+        uint4 vb = reinterpret_cast<const uint4*>(vel)[g];
+        const __nv_bfloat16* v = reinterpret_cast<const __nv_bfloat16*>(&vb);
+        float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+        __nv_bfloat16 on[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            xv[k] += dt * __bfloat162float(v[k]);
+            on[k] = __float2bfloat16_rn(xv[k]);
+        }
+        reinterpret_cast<float4*>(x_f32)[g * 2] = make_float4(xv[0], xv[1], xv[2], xv[3]);
+        reinterpret_cast<float4*>(x_f32)[(g * 2) + 1] = make_float4(xv[4], xv[5], xv[6], xv[7]);
+        if (x_next != nullptr) {
+            uint4 ov;
+            memcpy(&ov, on, sizeof(ov));
+            reinterpret_cast<uint4*>(x_next)[g] = ov;
+        }
+    }
+}
+
+__global__ void euler_step_vec4_kernel(float* __restrict__ x_f32,
+                                       const __nv_bfloat16* __restrict__ vel,
+                                       __nv_bfloat16* __restrict__ x_next,
+                                       float dt, int64_t n_groups) {
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t g = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         g < n_groups; g += stride) {
+        float4 xa = reinterpret_cast<float4*>(x_f32)[g];
+        uint2 vb = reinterpret_cast<const uint2*>(vel)[g];
+        const __nv_bfloat16* v = reinterpret_cast<const __nv_bfloat16*>(&vb);
+        float xv[4] = {xa.x, xa.y, xa.z, xa.w};
+        __nv_bfloat16 on[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            xv[k] += dt * __bfloat162float(v[k]);
+            on[k] = __float2bfloat16_rn(xv[k]);
+        }
+        reinterpret_cast<float4*>(x_f32)[g] = make_float4(xv[0], xv[1], xv[2], xv[3]);
+        if (x_next != nullptr) {
+            uint2 ov;
+            memcpy(&ov, on, sizeof(ov));
+            reinterpret_cast<uint2*>(x_next)[g] = ov;
+        }
+    }
+}
+
+__global__ void euler_step_scalar_kernel(float* __restrict__ x_f32,
+                                         const __nv_bfloat16* __restrict__ vel,
+                                         __nv_bfloat16* __restrict__ x_next,
+                                         float dt, int64_t n) {
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        float xv = x_f32[i] + dt * __bfloat162float(vel[i]);
+        x_f32[i] = xv;
+        if (x_next != nullptr) x_next[i] = __float2bfloat16_rn(xv);
+    }
+}
+
+FDIT_API int fdit_euler_step_f32_bf16(float* x_f32, const void* vel_bf16,
+                                      void* x_next_bf16, float dt,
+                                      int64_t n, cudaStream_t stream) {
+    if (x_f32 == nullptr || vel_bf16 == nullptr || n < 0 || !isfinite(dt)) return -1;
+    if (n == 0) return 0;
+    const __nv_bfloat16* vel = static_cast<const __nv_bfloat16*>(vel_bf16);
+    __nv_bfloat16* x_next = static_cast<__nv_bfloat16*>(x_next_bf16);
+    uintptr_t ax = reinterpret_cast<uintptr_t>(x_f32);
+    uintptr_t av = reinterpret_cast<uintptr_t>(vel);
+    uintptr_t an = reinterpret_cast<uintptr_t>(x_next);
+    if (((ax & 3u) != 0u) || ((av & 1u) != 0u) || (an != 0u && (an & 1u) != 0u)) {
+        return static_cast<int>(cudaErrorMisalignedAddress);
+    }
+    bool al8 = ((ax & 31u) == 0u) && ((av & 15u) == 0u) && (an == 0u || (an & 15u) == 0u);
+    bool al4 = ((ax & 15u) == 0u) && ((av & 7u) == 0u) && (an == 0u || (an & 7u) == 0u);
+    int64_t grid;
+    if ((n % 8) == 0 && al8) {
+        int64_t groups = n >> 3;
+        grid = (groups + 255) / 256; if (grid > 65535) grid = 65535;
+        euler_step_vec8_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(x_f32, vel, x_next, dt, groups);
+    } else if ((n % 4) == 0 && al4) {
+        int64_t groups = n >> 2;
+        grid = (groups + 255) / 256; if (grid > 65535) grid = 65535;
+        euler_step_vec4_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(x_f32, vel, x_next, dt, groups);
+    } else {
+        grid = (n + 255) / 256; if (grid > 65535) grid = 65535;
+        euler_step_scalar_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(x_f32, vel, x_next, dt, n);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
 } /* extern "C" */

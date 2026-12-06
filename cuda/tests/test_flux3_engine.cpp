@@ -390,9 +390,19 @@ int main(int argc, char** argv) {
 
         if (euler_mode && dump_dir.empty()) {
             std::vector<float> x_f32(x_elems);
-            std::vector<__nv_bfloat16> hv(x_elems), hx_tmp(x_elems);
             const __nv_bfloat16* x0p = reinterpret_cast<const __nv_bfloat16*>(hx.data());
             for (size_t i = 0; i < x_elems; ++i) x_f32[i] = __bfloat162float(x0p[i]);
+
+            /* GPU-resident FP32 latent: one H2D before step 0, no per-step PCIe round-trips. */
+            float* dx_f32 = nullptr;
+            if (cudaMalloc(&dx_f32, x_elems * sizeof(float)) != cudaSuccess) {
+                fprintf(stderr, "cudaMalloc failed for dx_f32\n");
+                cudaStreamDestroy(stream);
+                cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                fdit_flux3_destroy(eng);
+                return 1;
+            }
+            cudaMemcpyAsync(dx_f32, x_f32.data(), x_elems * sizeof(float), cudaMemcpyHostToDevice, stream);
 
             auto t_dit0 = std::chrono::steady_clock::now();
             for (int s = 0; s < steps; ++s) {
@@ -412,23 +422,24 @@ int main(int argc, char** argv) {
                 if (fbc_thr > 0.0f) {
                     fdit_flux3_set_fbc(eng, (s == steps - 1) ? 0.0f : fbc_thr, fbc_max);
                 }
-                if (s > 0) {
-                    for (size_t i = 0; i < x_elems; ++i) hx_tmp[i] = __float2bfloat16(x_f32[i]);
-                    cudaMemcpyAsync(dx, hx_tmp.data(), x_bytes, cudaMemcpyHostToDevice, stream);
-                }
                 rc = fdit_flux3_forward(eng, dx, lat_h, lat_w, sig, nxt,
                                         (s == 0) ? dtxt : nullptr, txt_len, (s > 0) ? 1 : 0, dout, stream);
                 if (rc != 0) {
                     fprintf(stderr, "Euler step %d failed rc=%d\n", s, rc);
                     cudaStreamDestroy(stream);
-                    cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                    cudaFree(dx); cudaFree(dtxt); cudaFree(dout); cudaFree(dx_f32);
                     fdit_flux3_destroy(eng);
                     return 1;
                 }
-                cudaMemcpyAsync(hv.data(), dout, x_bytes, cudaMemcpyDeviceToHost, stream);
-                cudaStreamSynchronize(stream);
                 float dt = nxt - sig;
-                for (size_t i = 0; i < x_elems; ++i) x_f32[i] += dt * __bfloat162float(hv[i]);
+                int erc = fdit_euler_step_f32_bf16(dx_f32, dout, dx, dt, static_cast<int64_t>(x_elems), stream);
+                if (erc != 0) {
+                    fprintf(stderr, "Euler step %d fused update failed erc=%d\n", s, erc);
+                    cudaStreamDestroy(stream);
+                    cudaFree(dx); cudaFree(dtxt); cudaFree(dout); cudaFree(dx_f32);
+                    fdit_flux3_destroy(eng);
+                    return 1;
+                }
                 fdit_flux3_get_stats(eng, &st);
                 printf("[EULER %d/%d] sigma=%.4f->%.4f | %.2f ms%s\n",
                        s + 1, steps, sig, nxt, st.forward_ms,
@@ -438,9 +449,11 @@ int main(int argc, char** argv) {
             printf("[DIT TOTAL] %.1f ms (%d steps, fbc_skips=%d) | scratch=%.1f MiB\n",
                    dit_ms, steps, fdit_flux3_get_fbc_skips(eng),
                    static_cast<double>(st.scratch_vram_bytes) / (1024.0 * 1024.0));
+            /* Single final D2H of the GPU bf16 latent. */
             final_lat_host.resize(x_bytes);
-            __nv_bfloat16* lp = reinterpret_cast<__nv_bfloat16*>(final_lat_host.data());
-            for (size_t i = 0; i < x_elems; ++i) lp[i] = __float2bfloat16(x_f32[i]);
+            cudaMemcpyAsync(final_lat_host.data(), dx, x_bytes, cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            cudaFree(dx_f32);
             if (!save_lat.empty()) {
                 if (!write_bin(save_lat, final_lat_host.data(), final_lat_host.size())) {
                     fprintf(stderr, "Failed to write --save-latent '%s'\n", save_lat.c_str());
