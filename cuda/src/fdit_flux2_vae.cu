@@ -41,6 +41,11 @@ static inline size_t align_up(size_t x, size_t a = kAlign) {
     return (x + a - 1u) & ~(a - 1u);
 }
 
+/* L2-adaptive im2col cap: >=40 MiB L2 (A100/H100/RTX PRO) prefers 48 MiB, smaller keeps 24 MiB. */
+static inline size_t default_im2col_cap_bytes(int l2_bytes) {
+    return (l2_bytes >= (40 << 20)) ? (size_t)(48ULL << 20) : (size_t)(24ULL << 20);
+}
+
 /* ---- CUDA Kernels (all STACK:0 LOCAL:0, sm_86 + sm_120) ---- */
 
 __device__ __forceinline__ float warp_sum_f32(float v) {
@@ -786,7 +791,7 @@ struct FditFlux2Vae {
     size_t scratch_bytes = 0;
     __nv_bfloat16* d_buf_a = nullptr;  /* cap_pix * 256 * 2 (512M @ tile=64, 288M @ tile=48) */
     __nv_bfloat16* d_buf_b = nullptr;  /* cap_pix * 128 * 2 (256M @ tile=64, 144M @ tile=48) */
-    uint8_t*       d_im2col = nullptr; /* ~48 MiB chunked norm-slab + im2col / online-softmax */
+    uint8_t*       d_im2col = nullptr; /* L2-adaptive 24 MiB (<40 MiB L2) / 48 MiB (>=40 MiB L2) chunked norm-slab + im2col / online-softmax */
     __nv_bfloat16* d_z_tile = nullptr; /* [128, th, tw] */
     float*         d_rgb_tile = nullptr; /* [cap_pix, 3] F32 (12M @ tile=64, 6.75M @ tile=48) */
 
@@ -806,7 +811,14 @@ struct FditFlux2Vae {
         size_t w_full = static_cast<size_t>(max_tw) * 16u;
         size_t min_col_up0 = align_up(3u * w_full * 256u * 2u) + align_up(w_full * 9u * 256u * 2u);
         size_t min_col_up1 = align_up(3u * (w_full / 2u) * 512u * 2u) + align_up((w_full / 2u) * 9u * 512u * 2u);
-        size_t need_im2col = 24ULL << 20;
+        /* Query active device L2 once; safe fallback to 24 MiB on any CUDA error. */
+        static const size_t need_im2col_base = [] {
+            int dev = 0, l2 = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess) return (size_t)(24ULL << 20);
+            if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) return (size_t)(24ULL << 20);
+            return default_im2col_cap_bytes(l2);
+        }();
+        size_t need_im2col = need_im2col_base;
         if (min_col_up0 > need_im2col) need_im2col = align_up(min_col_up0, 1ULL << 20);
         if (min_col_up1 > need_im2col) need_im2col = align_up(min_col_up1, 1ULL << 20);
 
