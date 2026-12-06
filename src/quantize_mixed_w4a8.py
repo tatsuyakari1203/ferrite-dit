@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import struct
 import time
 from typing import Dict, List, Optional, Tuple
@@ -34,28 +35,44 @@ def _read_meta(path: str) -> Dict[str, str]:
     return {str(k): str(v) for k, v in (hdr.get("__metadata__") or {}).items()}
 
 
-def _is_sensitive_layer(weight_key: str, profile: str) -> bool:
+def _detect_num_single_blocks(keys: List[str]) -> int:
+    """Auto-detect single_blocks count (4B=20, 9B=24, F3=28, 32B dev=48)."""
+    max_idx = -1
+    pat = re.compile(r"(?:^|\.)single_blocks\.(\d+)\.")
+    for k in keys:
+        m = pat.search(k)
+        if m is not None:
+            idx = int(m.group(1))
+            if idx > max_idx:
+                max_idx = idx
+    return (max_idx + 1) if max_idx >= 0 else 28
+
+
+def _is_sensitive_layer(weight_key: str, profile: str, num_single: Optional[int] = None) -> bool:
     """Return True if this I8 layer should STAY in full INT8 ConvRot."""
     if profile == "all_w4a8":
         return False
-    # Always keep boundary image/single blocks in INT8 for crisp edges (FLUX.3 & FLUX.2 Klein 9B!)
+    ns = num_single if (num_single is not None and num_single > 0) else 28
+    last_s = f"single_blocks.{ns - 1}."
+    # Always keep boundary image/double/single blocks in INT8 for crisp edges
     if any(p in weight_key for p in (
         "content_mode_blocks.image.0.",
         "double_blocks.0.",
         "single_blocks.0.",
-        "single_blocks.23.",   # last single_block in FLUX.2 Klein 9B (24 single_blocks: 0..23)
-        "single_blocks.27.",   # last single_block in FLUX.3 Klein (28 single_blocks: 0..27)
+        last_s,
         "txt_in.",
         "final_layer.",
+        "time_in.",
+        "guidance_in.",
+        "vector_in.",
     )):
         return True
     if profile == "mlp_only":
         return not (weight_key.endswith(".mlp_in.weight") or weight_key.endswith(".mlp_out.weight"))
     if profile == "single_blocks":
-        return not weight_key.startswith("single_blocks.")
+        return "single_blocks." not in weight_key
     if profile == "balanced":
-        # Compress all interior single_blocks (1..26), interior image/image_cond blocks (1..4),
-        # and all txt_mode_blocks (0..4) — keep image.0, image_cond.0, single.0, single.27 in INT8.
+        # Compress interior single_blocks (1..ns-2) and interior early/double blocks.
         if "content_mode_blocks.image_cond.0." in weight_key:
             return True
         return False
@@ -99,6 +116,7 @@ def convert_int8_to_mixed_w4a8(
 
     with safe_open(src_path, framework="pt", device="cpu") as sf:
         keys = list(sf.keys())
+        num_single = _detect_num_single_blocks(keys)
         skip = set()
         for k in keys:
             if k in skip:
@@ -124,7 +142,7 @@ def convert_int8_to_mixed_w4a8(
             sc = sf.get_tensor(scale_k)
             bytes_before_i8 += q_i8.numel() + sc.numel() * 4
 
-            if _is_sensitive_layer(k, profile) or (q_i8.shape[1] % convrot_groupsize != 0):
+            if _is_sensitive_layer(k, profile, num_single=num_single) or (q_i8.shape[1] % convrot_groupsize != 0):
                 out_tensors[k] = q_i8
                 out_tensors[scale_k] = sc
                 out_tensors[cq_k] = sf.get_tensor(cq_k)

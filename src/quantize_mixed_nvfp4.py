@@ -24,6 +24,7 @@ import argparse
 import ctypes
 import json
 import os
+import re
 import struct
 import sys
 import time
@@ -61,50 +62,78 @@ def _read_meta(path: str) -> Dict[str, str]:
     return {str(k): str(v) for k, v in (hdr.get("__metadata__") or {}).items()}
 
 
-def _is_sensitive_layer(weight_key: str, profile: str, is_flux2: bool) -> bool:
-    """Return True if this I8 layer should STAY in full INT8 ConvRot."""
+def _detect_num_single_blocks(keys: List[str], is_flux2: bool) -> int:
+    """Auto-detect single_blocks count from checkpoint keys (4B=20, 9B=24, F3=28, 32B dev=48)."""
+    max_idx = -1
+    pat = re.compile(r"(?:^|\.)single_blocks\.(\d+)\.")
+    for k in keys:
+        m = pat.search(k)
+        if m is not None:
+            idx = int(m.group(1))
+            if idx > max_idx:
+                max_idx = idx
+    if max_idx >= 0:
+        return max_idx + 1
+    return 24 if is_flux2 else 28
+
+
+def _is_sensitive_layer(
+    weight_key: str,
+    profile: str,
+    is_flux2: bool,
+    num_single: Optional[int] = None,
+) -> bool:
+    """Return True if this I8 layer should STAY in full INT8 ConvRot.
+
+    Supports arbitrary single_blocks depth (`FLUX.2 [klein] 4B`: 5d/20s,
+    `FLUX.2 [klein] 9B` / `9B KV`: 8d/24s, `FLUX.2 [dev] 32B`: 8d/48s,
+    `FLUX.3`: 5d/28s) by protecting `single_blocks.0.` and `single_blocks.{ns-1}.`.
+    """
     if profile == "all_nvfp4":
         return False
-    # Never touch embedding / output heads
-    if any(p in weight_key for p in ("txt_in.", "final_layer.", "emb_in.", "img_in.")):
+    # Never touch embedding / output / guidance heads
+    if any(p in weight_key for p in (
+        "txt_in.", "final_layer.", "emb_in.", "img_in.", "time_in.", "guidance_in.", "vector_in.",
+    )):
         return True
+    ns = num_single if (num_single is not None and num_single > 0) else (24 if is_flux2 else 28)
+    last_s = f"single_blocks.{ns - 1}."
+    prev_s = f"single_blocks.{max(0, ns - 2)}."
     if is_flux2:
-        # FLUX.2 Klein 9B: double_blocks.0..7, single_blocks.0..23
-        if any(p in weight_key for p in ("double_blocks.0.", "single_blocks.0.", "single_blocks.23.")):
+        if any(p in weight_key for p in ("double_blocks.0.", "single_blocks.0.", last_s)):
             return True
         if profile == "balanced":
             return False
         if profile == "mid_hq":
-            # Keep double_blocks.0..1, single_blocks.0..1, single_blocks.22..23 + txt streams in INT8
+            # Keep first 2 double, first 2 & last 2 single blocks + txt streams in INT8
             if any(p in weight_key for p in (
-                "double_blocks.1.", "single_blocks.1.", "single_blocks.22.",
+                "double_blocks.1.", "single_blocks.1.", prev_s,
                 ".txt_attn.", ".txt_mlp.",
             )):
                 return True
             return False
         if profile == "single_only":
-            return not weight_key.startswith("single_blocks.")
+            return "single_blocks." not in weight_key
     else:
-        # FLUX.3 Klein: content_mode_blocks.image.0..4, txt_mode_blocks.0..4, single_blocks.0..27
         if any(p in weight_key for p in (
             "content_mode_blocks.image.0.",
             "content_mode_blocks.image_cond.0.",
             "single_blocks.0.",
-            "single_blocks.27.",
+            last_s,
         )):
             return True
         if profile == "balanced":
             return False
         if profile == "mid_hq":
-            # Matches Phase E NVFP4_96_mid_raw (keeps early image/txt + 2 boundary single blocks each end)
-            if not weight_key.startswith("single_blocks."):
+            # Keep early image/txt + 2 boundary single blocks at each end in INT8
+            if "single_blocks." not in weight_key:
                 return True
-            if any(p in weight_key for p in ("single_blocks.1.", "single_blocks.26.")):
+            if any(p in weight_key for p in ("single_blocks.1.", prev_s)):
                 return True
             return False
         if profile == "mid_104":
-            # All interior single_blocks.1..26 (104 linears) NVFP4, keep early image/txt in INT8
-            return not weight_key.startswith("single_blocks.")
+            # All interior single_blocks.1..(ns-2) NVFP4, keep early image/txt in INT8
+            return "single_blocks." not in weight_key
     raise ValueError(f"Unknown profile: {profile}")
 
 
@@ -307,7 +336,8 @@ def convert_int8_to_mixed_nvfp4(
     with safe_open(src_path, framework="pt", device="cpu") as sf:
         keys = list(sf.keys())
         key_set = set(keys)
-        is_flux2 = any(k.startswith("double_blocks.") for k in keys)
+        is_flux2 = any("double_blocks." in k for k in keys)
+        num_single = _detect_num_single_blocks(keys, is_flux2)
 
         # Identify which stems will be converted to NVFP4
         fp4_stems = set()
@@ -319,7 +349,7 @@ def convert_int8_to_mixed_nvfp4(
             stem = k[:-len(".weight")]
             if (stem + ".weight_scale") not in key_set:
                 continue
-            if not _is_sensitive_layer(k, profile, is_flux2):
+            if not _is_sensitive_layer(k, profile, is_flux2, num_single=num_single):
                 fp4_stems.add(stem)
 
         # Precompute un-rotated w_max for stems that need SmoothQuant (joint across qkv + mlp_in!)

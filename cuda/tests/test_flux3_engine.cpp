@@ -445,11 +445,13 @@ static inline bool cli_no_preload_vae() {
 }
 
 int main(int argc, char** argv) {
-    std::string ckpt, dump_dir, vae_path, noise_bin, txt_bin, latent_bin, save_lat, out_ppm, out_png;
+    std::string ckpt, dump_dir, vae_path, noise_bin, init_lat_bin, txt_bin, latent_bin, save_lat, out_ppm, out_png;
     std::string attn_str = "sage";
     float sol_tau = 0.50f;
     float sparge_sim = 0.55f;
     float fbc_thr = 0.0f;
+    float denoise = 1.0f;
+    float guidance = -1.0f;
     int32_t fbc_max = 1;
     int32_t sol_keep_boundary = 1;
     int32_t lat_h = 64, lat_w = 64, txt_len = 77, steps = 4;
@@ -467,6 +469,9 @@ int main(int argc, char** argv) {
         else if (a == "--vae-only") vae_only = true;
         else if (a == "--latent-bin" && i + 1 < argc) latent_bin = argv[++i];
         else if (a == "--noise-bin" && i + 1 < argc) noise_bin = argv[++i];
+        else if (a == "--init-latent" && i + 1 < argc) { init_lat_bin = argv[++i]; euler_mode = true; }
+        else if (a == "--denoise" && i + 1 < argc) denoise = static_cast<float>(atof(argv[++i]));
+        else if (a == "--guidance" && i + 1 < argc) guidance = static_cast<float>(atof(argv[++i]));
         else if (a == "--txt-bin" && i + 1 < argc) txt_bin = argv[++i];
         else if (a == "--save-latent" && i + 1 < argc) save_lat = argv[++i];
         else if (a == "--out-ppm" && i + 1 < argc) out_ppm = argv[++i];
@@ -498,7 +503,8 @@ int main(int argc, char** argv) {
                 "  DiT bench/E2E: %s --safetensors <model.safetensors> [--attn bf16|sage|sol|sparge]\n"
                 "    [--sol-tau 0.50] [--sparge-sim 0.55] [--sol-keep-boundary 1] [--verify-dump <dir>]\n"
                 "    [--euler] [--prog-ramp|--prog-sparge] [--fbc-thr 0.0 --fbc-max 1]\n"
-                "    [--noise-bin <x.bin>|--seed 42] [--txt-bin <txt.bin>] [--save-latent <lat.bin>]\n"
+                "    [--noise-bin <x.bin>|--seed 42] [--init-latent <x0.bin> --denoise 0.55] [--guidance 4.0]\n"
+                "    [--txt-bin <txt.bin>] [--save-latent <lat.bin>]\n"
                 "    [--vae <flux2-vae.safetensors> --vae-tile 64 --vae-overlap 12 --vae-sync-gn 1]\n"
                 "    [--out-png <out.png>] [--out-ppm <out.ppm>] [--lat-h 64 --lat-w 64 --txt-len 77 --steps 4]\n"
                 "  VAE only:      %s --vae-only --vae <flux2-vae.safetensors> --latent-bin <lat.bin>\n"
@@ -514,6 +520,19 @@ int main(int argc, char** argv) {
     if (!vae_only && (steps <= 0 || txt_len <= 0)) {
         fprintf(stderr, "Invalid --steps (%d) or --txt-len (%d) (expected > 0)\n", steps, txt_len);
         return 2;
+    }
+    if (!isfinite(denoise) || denoise <= 0.0f || denoise > 1.0f) {
+        fprintf(stderr, "Invalid --denoise (%.4f) (expected in (0, 1])\n", denoise);
+        return 2;
+    }
+    if (guidance >= 0.0f && isfinite(guidance)) {
+        char gbuf[32];
+        snprintf(gbuf, sizeof(gbuf), "%.6g", static_cast<double>(guidance));
+#ifdef _WIN32
+        _putenv_s("FDIT_GUIDANCE", gbuf);
+#else
+        setenv("FDIT_GUIDANCE", gbuf, 1);
+#endif
     }
     if (!vae_path.empty() && !dump_dir.empty()) {
         fprintf(stderr, "--vae cannot be combined with --verify-dump\n");
@@ -603,7 +622,25 @@ int main(int argc, char** argv) {
                     if (euler_mode && dump_dir.empty()) {
                         x_f32.resize(x_elems);
                         const __nv_bfloat16* x0p = reinterpret_cast<const __nv_bfloat16*>(hx.data());
-                        for (size_t i = 0; i < x_elems; ++i) x_f32[i] = __bfloat162float(x0p[i]);
+                        if (!init_lat_bin.empty()) {
+                            std::vector<uint8_t> hinit;
+                            if (!read_bin(init_lat_bin, hinit) || hinit.size() != x_elems * 2u) {
+                                preload_err = "Failed to read --init-latent '" + init_lat_bin + "' (expected " + std::to_string(x_elems * 2u) + " bytes)";
+                                preload_ok = false;
+                                return;
+                            }
+                            const __nv_bfloat16* ip = reinterpret_cast<const __nv_bfloat16*>(hinit.data());
+                            __nv_bfloat16* dst_p = reinterpret_cast<__nv_bfloat16*>(hx.data());
+                            const float w_img = 1.0f - denoise;
+                            const float w_eps = denoise;
+                            for (size_t i = 0; i < x_elems; ++i) {
+                                float v = w_img * __bfloat162float(ip[i]) + w_eps * __bfloat162float(x0p[i]);
+                                x_f32[i] = v;
+                                dst_p[i] = __float2bfloat16(v);
+                            }
+                        } else {
+                            for (size_t i = 0; i < x_elems; ++i) x_f32[i] = __bfloat162float(x0p[i]);
+                        }
                     }
                 }
             } catch (...) {
@@ -714,8 +751,12 @@ int main(int argc, char** argv) {
 
             auto t_dit0 = std::chrono::steady_clock::now();
             for (int s = 0; s < steps; ++s) {
-                float sig = 1.0f - static_cast<float>(s) / static_cast<float>(steps);
-                float nxt = 1.0f - static_cast<float>(s + 1) / static_cast<float>(steps);
+                float sig = (denoise == 1.0f)
+                    ? (1.0f - static_cast<float>(s) / static_cast<float>(steps))
+                    : (denoise * (1.0f - static_cast<float>(s) / static_cast<float>(steps)));
+                float nxt = (denoise == 1.0f)
+                    ? (1.0f - static_cast<float>(s + 1) / static_cast<float>(steps))
+                    : (denoise * (1.0f - static_cast<float>(s + 1) / static_cast<float>(steps)));
                 if (prog_ramp || prog_sparge) {
                     if (s == 0) {
                         fdit_flux3_set_attn_mode(eng, FDIT_ATTN_SAGE_INT8, 0.0f, sol_keep_boundary);

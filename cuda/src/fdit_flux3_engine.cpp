@@ -548,6 +548,7 @@ struct FditFlux3Engine {
     int32_t in_ch = 128;
     int32_t txt_in_dim = 20480;
     bool flow_map = false;
+    bool has_guidance = false; /* Optional guidance_in (FLUX.2 [dev] 32B) */
 
     std::vector<void*> weight_allocs;
     cudaStream_t upload_stream = nullptr; /* async H2D weight upload stream; drained in ~FditFlux3Engine */
@@ -568,6 +569,7 @@ struct FditFlux3Engine {
     Bf16Linear emb_in_img;
     Bf16Linear txt_in;
     Bf16Linear time_in_0, time_in_1;
+    Bf16Linear guidance_in_0, guidance_in_1;
     Bf16Linear ref_time_in_0, ref_time_in_1;
     Bf16Linear early_mod_img, early_mod_txt;
     Bf16Linear single_mod_img, single_mod_txt;
@@ -1894,6 +1896,14 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             if (!ok2) { delete eng; return -6; }
             eng->txt_in_dim = eng->txt_in.in_f;
             eng->flow_map = false;
+            eng->has_guidance = (hdr.find("guidance_in.in_layer.weight") != hdr.end());
+            if (eng->has_guidance) {
+                if (!load_bf16("guidance_in.in_layer.weight", eng->guidance_in_0, eng->H, 256) ||
+                    !load_bf16("guidance_in.out_layer.weight", eng->guidance_in_1, eng->H, eng->H)) {
+                    delete eng;
+                    return -6;
+                }
+            }
 
             /* Auto-count double_blocks & single_blocks (supports INT8/W4/W6 & NVFP4!) */
             auto has_lin = [&](const std::string& stem) -> bool {
@@ -2525,6 +2535,18 @@ FDIT_API int32_t fdit_flux3_forward(
             sync_guard.active = true;
             e = eng->embed_time(0, timestep_f32, eng->time_in_0, eng->time_in_1, eng->d_vec_img, stream);
             if (e != cudaSuccess) return -10;
+            if (eng->has_guidance) {
+                float guidance_val = 4.0f;
+                if (const char* ge = std::getenv("FDIT_GUIDANCE")) {
+                    char* endp = nullptr;
+                    float gv = strtof(ge, &endp);
+                    if (endp != ge && isfinite(gv) && gv >= 0.0f) guidance_val = gv;
+                }
+                e = eng->embed_time(1, guidance_val, eng->guidance_in_0, eng->guidance_in_1, eng->d_vec_zero, stream);
+                if (e != cudaSuccess) return -11;
+                e = fdit_add_bf16(eng->d_vec_img, eng->d_vec_zero, eng->d_vec_img, eng->H, stream);
+                if (e != cudaSuccess) return -13;
+            }
 
             if (eng->cached_pos_h != lat_h || eng->cached_pos_w != lat_w || eng->cached_pos_t != txt_len) {
                 std::vector<float> h_pos(static_cast<size_t>(n_tot) * 4u, 0.0f);
