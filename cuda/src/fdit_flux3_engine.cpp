@@ -65,6 +65,91 @@ static int32_t env_int_value(const char* name, int32_t default_val) {
     return static_cast<int32_t>(val);
 }
 
+/* Phase K-14b: warm a specific cuBLASLt BF16 variant (out dtype / epilogue / transpose mode) by running a
+ * tiny heuristic-selected matmul on zeroed, non-overlapping slices of the shared lt_ws buffer. All descriptors
+ * and layouts are destroyed on every exit path (no host leak). Best-effort: returns false on any failure. */
+static bool warm_cublaslt_bf16_variant(cublasLtHandle_t lt, uint8_t* ws_base, size_t ws_cap,
+                                       int M, int N, int K, bool out_f32, bool pv_mode, bool use_bias,
+                                       cudaStream_t st) {
+    /* Slice layout (256-byte aligned, zero aliasing):
+     *   A    : [0, off_b)            N*K bf16
+     *   B    : [off_b, off_c)        K*M bf16
+     *   C/D  : [off_c, off_bias)     M*N (f32 or bf16)
+     *   bias : [off_bias, off_ws)    N f32 (only when use_bias)
+     *   ws   : [off_ws, ws_cap)      cuBLASLt workspace (up to 8 MiB)
+     */
+    auto align256 = [](size_t x) -> size_t { return (x + 255u) & ~static_cast<size_t>(255u); };
+    const size_t a_bytes    = align256(static_cast<size_t>(N) * static_cast<size_t>(K) * 2u);
+    const size_t b_bytes    = align256(static_cast<size_t>(K) * static_cast<size_t>(M) * 2u);
+    const size_t c_bytes    = align256(static_cast<size_t>(M) * static_cast<size_t>(N) * (out_f32 ? 4u : 2u));
+    const size_t off_a      = 0;
+    const size_t off_b      = align256(off_a + a_bytes);
+    const size_t off_c      = align256(off_b + b_bytes);
+    const size_t bias_bytes = use_bias ? align256(static_cast<size_t>(N) * 4u) : 0u;
+    const size_t off_bias   = align256(off_c + c_bytes);
+    const size_t off_ws     = align256(off_bias + bias_bytes);
+    if (off_ws >= ws_cap) return false; /* no room for workspace */
+
+    const size_t max_ws = []() -> size_t { return 8u << 20; }();
+    const size_t ws_avail = ws_cap - off_ws;
+    const size_t ws_use = (max_ws > ws_avail) ? ws_avail : max_ws;
+
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulHeuristicResult_t hr{};
+    int n_ret = 0;
+    bool ok = false;
+
+    do {
+        if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) break;
+        cublasOperation_t ta = pv_mode ? CUBLAS_OP_N : CUBLAS_OP_T;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) != CUBLAS_STATUS_SUCCESS) break;
+        cublasOperation_t tb = CUBLAS_OP_N;
+        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)) != CUBLAS_STATUS_SUCCESS) break;
+        if (use_bias) {
+            cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
+            if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep)) != CUBLAS_STATUS_SUCCESS) break;
+            const void* bias_ptr = ws_base + off_bias;
+            if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr, sizeof(bias_ptr)) != CUBLAS_STATUS_SUCCESS) break;
+            cudaDataType_t bias_type = CUDA_R_16BF;
+            if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(bias_type)) != CUBLAS_STATUS_SUCCESS) break;
+        }
+        /* layA: pv ? (N,K,N) : (K,N,K); layB: (K,M,K); layC: (N,M,N) with out type. */
+        uint64_t a_rows = pv_mode ? static_cast<uint64_t>(N) : static_cast<uint64_t>(K);
+        uint64_t a_cols = pv_mode ? static_cast<uint64_t>(K) : static_cast<uint64_t>(N);
+        uint64_t a_ld   = pv_mode ? static_cast<uint64_t>(N) : static_cast<uint64_t>(K);
+        if (cublasLtMatrixLayoutCreate(&layA, CUDA_R_16BF, a_rows, a_cols, a_ld) != CUBLAS_STATUS_SUCCESS) break;
+        if (cublasLtMatrixLayoutCreate(&layB, CUDA_R_16BF, static_cast<uint64_t>(K), static_cast<uint64_t>(M), static_cast<uint64_t>(K)) != CUBLAS_STATUS_SUCCESS) break;
+        cudaDataType_t out_type = out_f32 ? CUDA_R_32F : CUDA_R_16BF;
+        if (cublasLtMatrixLayoutCreate(&layC, out_type, static_cast<uint64_t>(N), static_cast<uint64_t>(M), static_cast<uint64_t>(N)) != CUBLAS_STATUS_SUCCESS) break;
+
+        if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) break;
+        if (cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_use, sizeof(ws_use)) != CUBLAS_STATUS_SUCCESS) break;
+
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, desc, layA, layB, layC, layC, pref, 1, &hr, &n_ret);
+        if (hs != CUBLAS_STATUS_SUCCESS || n_ret <= 0 || hr.state != CUBLAS_STATUS_SUCCESS || hr.workspaceSize > ws_use) break;
+
+        float alpha = 1.0f, beta = 0.0f;
+        cublasStatus_t ms = cublasLtMatmul(lt, desc, &alpha,
+                                           ws_base + off_a, layA,
+                                           ws_base + off_b, layB,
+                                           &beta,
+                                           ws_base + off_c, layC,
+                                           ws_base + off_c, layC,
+                                           &hr.algo,
+                                           ws_base + off_ws, ws_use, st);
+        if (ms == CUBLAS_STATUS_SUCCESS) ok = true;
+    } while (false);
+
+    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    if (layC) cublasLtMatrixLayoutDestroy(layC);
+    if (layB) cublasLtMatrixLayoutDestroy(layB);
+    if (layA) cublasLtMatrixLayoutDestroy(layA);
+    if (desc) cublasLtMatmulDescDestroy(desc);
+    return ok;
+}
+
 static uint32_t float_bits(float f) {
     uint32_t u = 0;
     memcpy(&u, &f, sizeof(u));
@@ -1123,17 +1208,29 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                 if ((g_lt_warmed_mask.fetch_or(bit, std::memory_order_acq_rel) & bit) == 0ULL) {
                     cublasLtHandle_t lt_h = eng->lt;
                     uint8_t* ws_base = static_cast<uint8_t*>(eng->lt_ws);
+                    const size_t ws_cap = static_cast<size_t>(eng->lt_ws_bytes);
                     try {
-                        eng->lt_warmup_thread = std::thread([lt_h, ws_base, dev_id, bit]() {
+                        eng->lt_warmup_thread = std::thread([lt_h, ws_base, ws_cap, dev_id, bit]() {
                             bool ok = false;
                             try {
                                 if (cudaSetDevice(dev_id) == cudaSuccess) {
                                     cudaStream_t wst = nullptr;
                                     if (cudaStreamCreateWithFlags(&wst, cudaStreamNonBlocking) == cudaSuccess) {
-                                        cudaMemsetAsync(ws_base, 0, 4096u, wst);
-                                        (void)fdit_bf16_gemm_bf16(lt_h, ws_base, ws_base + 1024u, ws_base + 2048u,
-                                                                  ws_base + 4096u, (1ULL << 20), 1, 16, 16, wst);
-                                        if (cudaStreamSynchronize(wst) == cudaSuccess) ok = true;
+                                        /* Zero once: covers max(off_ws) = 256K+256K+512K+4K = 1028 KiB with margin. */
+                                        cudaError_t em = cudaMemsetAsync(ws_base, 0, (ws_cap >= (10ULL << 20)) ? (1280u << 10) : 4096u, wst);
+                                        cudaError_t eg = fdit_bf16_gemm_bf16(lt_h, ws_base, ws_base + 1024u, ws_base + 2048u,
+                                                                             ws_base + 4096u, (1ULL << 20), 1, 16, 16, wst);
+                                        if (em == cudaSuccess && eg == cudaSuccess) {
+                                            /* Phase K-14b: extra BF16->F32 / EPILOGUE_BIAS / PV variants when we have >=10 MiB. */
+                                            if (ws_cap >= (10ULL << 20)) {
+                                                (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 128, 128, false, false, true, wst);
+                                                (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 256, 512, true, false, false, wst);
+                                                (void)warm_cublaslt_bf16_variant(lt_h, ws_base, ws_cap, 256, 512, 256, true, true, false, wst);
+                                                (void)cudaGetLastError(); /* clear non-fatal heuristic errors */
+                                            }
+                                        }
+                                        cudaError_t es = cudaStreamSynchronize(wst); /* unconditional: drain before destroy */
+                                        if (em == cudaSuccess && eg == cudaSuccess && es == cudaSuccess) ok = true;
                                         cudaStreamDestroy(wst);
                                     }
                                 }
