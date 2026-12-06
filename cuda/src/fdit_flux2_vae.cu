@@ -77,6 +77,12 @@ static inline int32_t ctz_pow2_i32(int32_t v) {
     return s;
 }
 
+/* K-16b: strict env toggle (exact "1" match); read dynamically per call for clean runtime A/B. */
+static inline bool vae_no_wino_u2() {
+    const char* e = std::getenv("FDIT_VAE_NO_WINO_U2");
+    return (e != nullptr && e[0] == '1' && e[1] == '\0');
+}
+
 /* ---- CUDA Kernels (all STACK:0 LOCAL:0, sm_86 + sm_120) ---- */
 
 __device__ __forceinline__ float warp_sum_f32(float v) {
@@ -629,6 +635,23 @@ static __device__ __forceinline__ void st_f2_bf16x2(__nv_bfloat16* p, float2 f) 
     *reinterpret_cast<uint32_t*>(p) = u;
 }
 
+/* K-16b: 4-lane BF16 vector load/store (uint2 -> LDG.E.64/STG.E.64). Identical per-lane
+ * __float22bfloat162_rn rounding as the bf16x2 path -> guaranteed 0-ULP bit-exact. */
+static __device__ __forceinline__ float4 ld_bf16x4_f4(const __nv_bfloat16* p) {
+    uint2 u = *reinterpret_cast<const uint2*>(p);
+    __nv_bfloat162 h0, h1;
+    memcpy(&h0, &u.x, 4); memcpy(&h1, &u.y, 4);
+    float2 f0 = __bfloat1622float2(h0), f1 = __bfloat1622float2(h1);
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+static __device__ __forceinline__ void st_f4_bf16x4(__nv_bfloat16* p, float4 f) {
+    __nv_bfloat162 h0 = __float22bfloat162_rn(make_float2(f.x, f.y));
+    __nv_bfloat162 h1 = __float22bfloat162_rn(make_float2(f.z, f.w));
+    uint2 u;
+    memcpy(&u.x, &h0, 4); memcpy(&u.y, &h1, 4);
+    *reinterpret_cast<uint2*>(p) = u;
+}
+
 /* Filter transform U = G g G^T (3x3 -> 4x4) from OHWI BF16 [Cout_pad, 9*Cin] into [16, Cout, Cin] BF16.
  * Body: one (co, ci2-pair) lane; holds only float2 t[3][4] (24 floats). FP32 math, BF16 store. */
 __device__ __forceinline__ void wino23_filter_body(
@@ -1000,6 +1023,283 @@ __global__ void vae_wino23_up_output_kernel(
             const int32_t lty = p / tw;
             wino23_up_output_body(M, bias, out, Wout, Cout, tw, th_t, ty_base, lty, p - lty * tw,
                                   static_cast<int32_t>(i - static_cast<int64_t>(p) * cvv));
+        }
+    }
+}
+
+/* ---- K-16b: uint2 (4x bf16, LDG.E.64/STG.E.64) vectorized Winograd kernels ----
+ * Same exact FP32 arithmetic order as the bf16x2 bodies -> 0-ULP bit-exact.
+ * Dispatched only when C%4==0, cvv4=C>>2 pow2<=256, grid dims <=65535, and all
+ * BF16 pointers 8-byte aligned (+ bias 16-byte aligned for output kernels). */
+
+__global__ void vae_wino23_input_u2_kernel(
+    const __nv_bfloat16* __restrict__ slab,   /* 0-based [slab_h, W, Cin], starts at row slab_y0 */
+    __nv_bfloat16* __restrict__ V,            /* [16, P, Cin] row-major, P = th_t*tw */
+    int32_t H, int32_t W, int32_t Cin, int32_t tw, int32_t th_t, int32_t ty0, int32_t slab_y0, int32_t cvsh4)
+{
+    const int32_t cvv4 = Cin >> 2;
+    const int32_t tpb = 256 >> cvsh4;                       /* tiles per block */
+    const int32_t tx = blockIdx.x * tpb + (threadIdx.x >> cvsh4);
+    if (tx >= tw) return;
+    const int32_t ci4 = threadIdx.x & (cvv4 - 1);
+    const int32_t lty = blockIdx.y;
+    const int32_t p = lty * tw + tx;
+    const int32_t P = th_t * tw;
+    const int64_t p_stride = static_cast<int64_t>(P) * Cin;
+    __nv_bfloat16* v_base = V + static_cast<int64_t>(p) * Cin + ci4 * 4;
+
+    const int32_t y0 = 2 * (ty0 + lty) - 1;
+    const int32_t x0 = 2 * tx - 1;
+    const bool interior = (y0 >= 0 && y0 + 3 < H && x0 >= 0 && x0 + 3 < W);
+
+    /* Load all 16 uint2 (4x bf16, LDG.E.64) pixels once into raw[4][4] (32 regs), then do the
+     * exact B^T d B 2D transform: rows r=0..3 then cols c=0..3 on the lo bf16x2 half -> vlo[16],
+     * then the same on the hi half reusing t[4][4], emitting STG.E.64 (vlo,vhi). 0-ULP bit-exact. */
+    auto u32_to_f2 = [](uint32_t u) -> float2 {
+        __nv_bfloat162 h; memcpy(&h, &u, 4); return __bfloat1622float2(h);
+    };
+    auto f2_to_u32 = [](float2 f) -> uint32_t {
+        __nv_bfloat162 h = __float22bfloat162_rn(f); uint32_t u; memcpy(&u, &h, 4); return u;
+    };
+
+    uint2 raw[4][4];
+    if (interior) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const __nv_bfloat16* rp = slab + (static_cast<int64_t>(y0 + r - slab_y0) * W + x0) * Cin + ci4 * 4;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                raw[r][c] = *reinterpret_cast<const uint2*>(rp + static_cast<int64_t>(c) * Cin);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int32_t y = y0 + r;
+            const bool yok = (y >= 0 && y < H);
+            const int64_t rowoff = yok ? static_cast<int64_t>(y - slab_y0) * W : 0;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int32_t x = x0 + c;
+                raw[r][c] = (yok && x >= 0 && x < W)
+                    ? *reinterpret_cast<const uint2*>(slab + (rowoff + x) * Cin + ci4 * 4)
+                    : make_uint2(0u, 0u);
+            }
+        }
+    }
+
+    /* lo bf16x2 half: rows then cols -> vlo[16]. */
+    float2 t[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const float2 d0 = u32_to_f2(raw[r][0].x), d1 = u32_to_f2(raw[r][1].x),
+                     d2 = u32_to_f2(raw[r][2].x), d3 = u32_to_f2(raw[r][3].x);
+        t[r][0] = make_float2(d0.x - d2.x, d0.y - d2.y);
+        t[r][1] = make_float2(d1.x + d2.x, d1.y + d2.y);
+        t[r][2] = make_float2(d2.x - d1.x, d2.y - d1.y);
+        t[r][3] = make_float2(d1.x - d3.x, d1.y - d3.y);
+    }
+    uint32_t vlo[16];
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const float2 v0 = t[0][c], v1 = t[1][c], v2 = t[2][c], v3 = t[3][c];
+        vlo[0 * 4 + c] = f2_to_u32(make_float2(v0.x - v2.x, v0.y - v2.y));
+        vlo[1 * 4 + c] = f2_to_u32(make_float2(v1.x + v2.x, v1.y + v2.y));
+        vlo[2 * 4 + c] = f2_to_u32(make_float2(v2.x - v1.x, v2.y - v1.y));
+        vlo[3 * 4 + c] = f2_to_u32(make_float2(v1.x - v3.x, v1.y - v3.y));
+    }
+
+    /* hi bf16x2 half reusing t[4][4], emit STG.E.64 combining vlo + vhi. */
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const float2 d0 = u32_to_f2(raw[r][0].y), d1 = u32_to_f2(raw[r][1].y),
+                     d2 = u32_to_f2(raw[r][2].y), d3 = u32_to_f2(raw[r][3].y);
+        t[r][0] = make_float2(d0.x - d2.x, d0.y - d2.y);
+        t[r][1] = make_float2(d1.x + d2.x, d1.y + d2.y);
+        t[r][2] = make_float2(d2.x - d1.x, d2.y - d1.y);
+        t[r][3] = make_float2(d1.x - d3.x, d1.y - d3.y);
+    }
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const float2 v0 = t[0][c], v1 = t[1][c], v2 = t[2][c], v3 = t[3][c];
+        *reinterpret_cast<uint2*>(v_base + (0 * 4 + c) * p_stride) =
+            make_uint2(vlo[0 * 4 + c], f2_to_u32(make_float2(v0.x - v2.x, v0.y - v2.y)));
+        *reinterpret_cast<uint2*>(v_base + (1 * 4 + c) * p_stride) =
+            make_uint2(vlo[1 * 4 + c], f2_to_u32(make_float2(v1.x + v2.x, v1.y + v2.y)));
+        *reinterpret_cast<uint2*>(v_base + (2 * 4 + c) * p_stride) =
+            make_uint2(vlo[2 * 4 + c], f2_to_u32(make_float2(v2.x - v1.x, v2.y - v1.y)));
+        *reinterpret_cast<uint2*>(v_base + (3 * 4 + c) * p_stride) =
+            make_uint2(vlo[3 * 4 + c], f2_to_u32(make_float2(v1.x - v3.x, v1.y - v3.y)));
+    }
+}
+
+template <bool HasRes>
+__global__ void vae_wino23_output_u2_kernel(
+    const __nv_bfloat16* __restrict__ M,      /* [16, P, Cout] row-major */
+    const float* __restrict__ bias,           /* [Cout] F32, 16-byte aligned */
+    const __nv_bfloat16* __restrict__ residual, /* [H, W, Cout] or nullptr */
+    __nv_bfloat16* __restrict__ out,          /* [H, W, Cout] */
+    int32_t H, int32_t W, int32_t Cout, int32_t tw, int32_t th_t, int32_t ty0, int32_t cvsh4)
+{
+    const int32_t cvv4 = Cout >> 2;
+    const int32_t tpb = 256 >> cvsh4;                       /* tiles per block */
+    const int32_t tx = blockIdx.x * tpb + (threadIdx.x >> cvsh4);
+    if (tx >= tw) return;
+    const int32_t co4 = threadIdx.x & (cvv4 - 1);
+    const int32_t lty = blockIdx.y;
+    const int32_t p = lty * tw + tx;
+    const int32_t P = th_t * tw;
+    const int64_t p_stride = static_cast<int64_t>(P) * Cout;
+    const __nv_bfloat16* m_base = M + static_cast<int64_t>(p) * Cout + co4 * 4;
+
+    float4 t[4][2];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        float4 m[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            m[c] = ld_bf16x4_f4(m_base + (r * 4 + c) * p_stride);
+        }
+        t[r][0] = make_float4((m[0].x + m[1].x) + m[2].x, (m[0].y + m[1].y) + m[2].y,
+                              (m[0].z + m[1].z) + m[2].z, (m[0].w + m[1].w) + m[2].w);
+        t[r][1] = make_float4((m[1].x - m[2].x) - m[3].x, (m[1].y - m[2].y) - m[3].y,
+                              (m[1].z - m[2].z) - m[3].z, (m[1].w - m[2].w) - m[3].w);
+    }
+    const float4 b = *reinterpret_cast<const float4*>(bias + co4 * 4);
+    #pragma unroll
+    for (int dy = 0; dy < 2; ++dy) {
+        #pragma unroll
+        for (int dx = 0; dx < 2; ++dx) {
+            const int32_t oy = 2 * (ty0 + lty) + dy;
+            const int32_t ox = 2 * tx + dx;
+            const int64_t base = (static_cast<int64_t>(oy) * W + ox) * Cout + static_cast<int64_t>(co4) * 4;
+            float4 res;
+            if (dy == 0) res = make_float4((t[0][dx].x + t[1][dx].x) + t[2][dx].x,
+                                           (t[0][dx].y + t[1][dx].y) + t[2][dx].y,
+                                           (t[0][dx].z + t[1][dx].z) + t[2][dx].z,
+                                           (t[0][dx].w + t[1][dx].w) + t[2][dx].w);
+            else         res = make_float4((t[1][dx].x - t[2][dx].x) - t[3][dx].x,
+                                           (t[1][dx].y - t[2][dx].y) - t[3][dx].y,
+                                           (t[1][dx].z - t[2][dx].z) - t[3][dx].z,
+                                           (t[1][dx].w - t[2][dx].w) - t[3][dx].w);
+            res.x += b.x; res.y += b.y; res.z += b.z; res.w += b.w;
+            if (HasRes) {
+                const float4 rv = ld_bf16x4_f4(residual + base);
+                res.x += rv.x; res.y += rv.y; res.z += rv.z; res.w += rv.w;
+            }
+            st_f4_bf16x4(out + base, res);
+        }
+    }
+}
+
+__global__ void vae_wino23_up_input_u2_kernel(
+    const __nv_bfloat16* __restrict__ src,   /* 0-based [Hin, Win, Cin] */
+    __nv_bfloat16* __restrict__ V,            /* [9, P, Cin] row-major, P = th_t*tw */
+    int32_t Hin, int32_t Win, int32_t Cin, int32_t tw, int32_t th_t, int32_t ty_base, int32_t cvsh4)
+{
+    const int32_t cvv4 = Cin >> 2;
+    const int32_t tpb = 256 >> cvsh4;                       /* tiles per block */
+    const int32_t tx = blockIdx.x * tpb + (threadIdx.x >> cvsh4);
+    if (tx >= tw) return;
+    const int32_t ci4 = threadIdx.x & (cvv4 - 1);
+    const int32_t lty = blockIdx.y;
+    const int32_t p = lty * tw + tx;
+    const int32_t P = th_t * tw;
+    const int64_t p_stride = static_cast<int64_t>(P) * Cin;
+    __nv_bfloat16* v_base = V + static_cast<int64_t>(p) * Cin + ci4 * 4;
+
+    const int32_t gy = ty_base + lty;
+    const int32_t iy0 = gy - 1;
+    const int32_t ix0 = tx - 1;
+    const bool interior = (iy0 >= 0 && iy0 + 2 < Hin && ix0 >= 0 && ix0 + 2 < Win);
+
+    float4 t[3][3];
+    if (interior) {
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            const int64_t rowoff = static_cast<int64_t>(iy0 + r) * Win;
+            const __nv_bfloat16* row_ptr = src + (rowoff + ix0) * Cin + ci4 * 4;
+            float4 d[3];
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) d[c] = ld_bf16x4_f4(row_ptr + c * Cin);
+            t[r][0] = make_float4(d[0].x - d[1].x, d[0].y - d[1].y, d[0].z - d[1].z, d[0].w - d[1].w);
+            t[r][1] = d[1];
+            t[r][2] = make_float4(d[1].x - d[2].x, d[1].y - d[2].y, d[1].z - d[2].z, d[1].w - d[2].w);
+        }
+    } else {
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            const int32_t y = iy0 + r;
+            const bool yok = (y >= 0 && y < Hin);
+            const int64_t rowoff = yok ? static_cast<int64_t>(y) * Win : 0;
+            float4 d[3];
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                const int32_t x = ix0 + c;
+                if (yok && x >= 0 && x < Win) {
+                    d[c] = ld_bf16x4_f4(src + (rowoff + x) * Cin + ci4 * 4);
+                } else {
+                    d[c] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+            }
+            t[r][0] = make_float4(d[0].x - d[1].x, d[0].y - d[1].y, d[0].z - d[1].z, d[0].w - d[1].w);
+            t[r][1] = d[1];
+            t[r][2] = make_float4(d[1].x - d[2].x, d[1].y - d[2].y, d[1].z - d[2].z, d[1].w - d[2].w);
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const float4 v0 = t[0][c], v1 = t[1][c], v2 = t[2][c];
+        st_f4_bf16x4(v_base + (0 * 3 + c) * p_stride,
+                     make_float4(v0.x - v1.x, v0.y - v1.y, v0.z - v1.z, v0.w - v1.w));
+        st_f4_bf16x4(v_base + (1 * 3 + c) * p_stride, v1);
+        st_f4_bf16x4(v_base + (2 * 3 + c) * p_stride,
+                     make_float4(v1.x - v2.x, v1.y - v2.y, v1.z - v2.z, v1.w - v2.w));
+    }
+}
+
+__global__ void vae_wino23_up_output_u2_kernel(
+    const __nv_bfloat16* __restrict__ M,      /* [9, P, Cout] row-major */
+    const float* __restrict__ bias,           /* [Cout] F32, 16-byte aligned */
+    __nv_bfloat16* __restrict__ out,          /* [Hout, Wout, Cout] */
+    int32_t Wout, int32_t Cout, int32_t tw, int32_t th_t, int32_t ty_base, int32_t cvsh4)
+{
+    const int32_t cvv4 = Cout >> 2;
+    const int32_t tpb = 256 >> cvsh4;                       /* tiles per block */
+    const int32_t tx = blockIdx.x * tpb + (threadIdx.x >> cvsh4);
+    if (tx >= tw) return;
+    const int32_t co4 = threadIdx.x & (cvv4 - 1);
+    const int32_t lty = blockIdx.y;
+    const int32_t p = lty * tw + tx;
+    const int32_t P = th_t * tw;
+    const int64_t p_stride = static_cast<int64_t>(P) * Cout;
+    const __nv_bfloat16* m_base = M + static_cast<int64_t>(p) * Cout + co4 * 4;
+
+    float4 t[3][2];
+    #pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        float4 m[3];
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            m[c] = ld_bf16x4_f4(m_base + (r * 3 + c) * p_stride);
+        }
+        t[r][0] = make_float4(m[0].x + m[1].x, m[0].y + m[1].y, m[0].z + m[1].z, m[0].w + m[1].w);
+        t[r][1] = make_float4(m[1].x - m[2].x, m[1].y - m[2].y, m[1].z - m[2].z, m[1].w - m[2].w);
+    }
+    const float4 b = *reinterpret_cast<const float4*>(bias + co4 * 4);
+    #pragma unroll
+    for (int dy = 0; dy < 2; ++dy) {
+        #pragma unroll
+        for (int dx = 0; dx < 2; ++dx) {
+            const int32_t oy = 2 * (ty_base + lty) + dy;
+            const int32_t ox = 2 * tx + dx;
+            const int64_t base = (static_cast<int64_t>(oy) * Wout + ox) * Cout + static_cast<int64_t>(co4) * 4;
+            float4 res;
+            if (dy == 0) res = make_float4(t[0][dx].x + t[1][dx].x + b.x, t[0][dx].y + t[1][dx].y + b.y,
+                                           t[0][dx].z + t[1][dx].z + b.z, t[0][dx].w + t[1][dx].w + b.w);
+            else         res = make_float4(t[1][dx].x - t[2][dx].x + b.x, t[1][dx].y - t[2][dx].y + b.y,
+                                           t[1][dx].z - t[2][dx].z + b.z, t[1][dx].w - t[2][dx].w + b.w);
+            st_f4_bf16x4(out + base, res);
         }
     }
 }
@@ -2326,6 +2626,7 @@ struct FditFlux2Vae {
         cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { *err_out = e; return -1; }
 
+        const bool allow_u2 = !vae_no_wino_u2();
         const int32_t cvv_in = Cin >> 1, cvv_out = Cout >> 1;
         for (int32_t ty0 = 0; ty0 < th_total; ty0 += th_chunk) {
             int32_t th_t = th_total - ty0;
@@ -2371,7 +2672,17 @@ struct FditFlux2Vae {
 
             /* Input transform. */
             {
-                if (((cvv_in & (cvv_in - 1)) == 0) && cvv_in <= 256 && tw <= 65535 && th_t <= 65535) {
+                const int32_t cvv4_in = Cin >> 2;
+                if (allow_u2 && (Cin & 3) == 0 && cvv4_in > 0 &&
+                    ((cvv4_in & (cvv4_in - 1)) == 0) && cvv4_in <= 256 &&
+                    tw <= 65535 && th_t <= 65535 &&
+                    ((((uintptr_t)slab_ptr | (uintptr_t)V) & 7u) == 0u)) {
+                    const int32_t cvsh4 = ctz_pow2_i32(cvv4_in);
+                    const int32_t tpb = 256 >> cvsh4;
+                    dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
+                    vae_wino23_input_u2_kernel<<<grid, 256, 0, stream>>>(
+                        slab_ptr, V, H, W, Cin, tw, th_t, ty0, slab_y0, cvsh4);
+                } else if (((cvv_in & (cvv_in - 1)) == 0) && cvv_in <= 256 && tw <= 65535 && th_t <= 65535) {
                     const int32_t cvsh = ctz_pow2_i32(cvv_in);
                     const int32_t tpb = 256 >> cvsh;
                     dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
@@ -2394,7 +2705,23 @@ struct FditFlux2Vae {
 
             /* Output inverse transform + bias + residual. */
             {
-                if (((cvv_out & (cvv_out - 1)) == 0) && cvv_out <= 256 && tw <= 65535 && th_t <= 65535) {
+                const int32_t cvv4_out = Cout >> 2;
+                const bool res_ok = (residual == nullptr) || (((uintptr_t)residual & 7u) == 0u);
+                if (allow_u2 && (Cout & 3) == 0 && cvv4_out > 0 &&
+                    ((cvv4_out & (cvv4_out - 1)) == 0) && cvv4_out <= 256 &&
+                    tw <= 65535 && th_t <= 65535 && res_ok &&
+                    ((((uintptr_t)M | (uintptr_t)out) & 7u) == 0u && ((uintptr_t)cv.b & 15u) == 0u)) {
+                    const int32_t cvsh4 = ctz_pow2_i32(cvv4_out);
+                    const int32_t tpb = 256 >> cvsh4;
+                    dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
+                    if (residual != nullptr) {
+                        vae_wino23_output_u2_kernel<true><<<grid, 256, 0, stream>>>(
+                            M, cv.b, residual, out, H, W, Cout, tw, th_t, ty0, cvsh4);
+                    } else {
+                        vae_wino23_output_u2_kernel<false><<<grid, 256, 0, stream>>>(
+                            M, cv.b, residual, out, H, W, Cout, tw, th_t, ty0, cvsh4);
+                    }
+                } else if (((cvv_out & (cvv_out - 1)) == 0) && cvv_out <= 256 && tw <= 65535 && th_t <= 65535) {
                     const int32_t cvsh = ctz_pow2_i32(cvv_out);
                     const int32_t tpb = 256 >> cvsh;
                     dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
@@ -2649,6 +2976,7 @@ struct FditFlux2Vae {
         cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { *err_out = e; return -1; }
 
+        const bool allow_u2 = !vae_no_wino_u2();
         const int32_t cvv_in = Cin >> 1, cvv_out = Cout >> 1;
         for (int32_t ty0 = 0; ty0 < th_total; ty0 += th_chunk) {
             int32_t th_t = th_total - ty0;
@@ -2667,7 +2995,16 @@ struct FditFlux2Vae {
 
             /* Input transform. */
             {
-                if (((cvv_in & (cvv_in - 1)) == 0) && cvv_in <= 256 && tw <= 65535 && th_t <= 65535) {
+                const int32_t cvv4_in = Cin >> 2;
+                if (allow_u2 && (Cin & 3) == 0 && cvv4_in > 0 &&
+                    ((cvv4_in & (cvv4_in - 1)) == 0) && cvv4_in <= 256 &&
+                    tw <= 65535 && th_t <= 65535 &&
+                    ((((uintptr_t)src | (uintptr_t)V) & 7u) == 0u)) {
+                    const int32_t cvsh4 = ctz_pow2_i32(cvv4_in);
+                    const int32_t tpb = 256 >> cvsh4;
+                    dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
+                    vae_wino23_up_input_u2_kernel<<<grid, 256, 0, stream>>>(src, V, Hin, Win, Cin, tw, th_t, ty0, cvsh4);
+                } else if (((cvv_in & (cvv_in - 1)) == 0) && cvv_in <= 256 && tw <= 65535 && th_t <= 65535) {
                     const int32_t cvsh = ctz_pow2_i32(cvv_in);
                     const int32_t tpb = 256 >> cvsh;
                     dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
@@ -2688,7 +3025,16 @@ struct FditFlux2Vae {
 
             /* Output inverse transform + bias. */
             {
-                if (((cvv_out & (cvv_out - 1)) == 0) && cvv_out <= 256 && tw <= 65535 && th_t <= 65535) {
+                const int32_t cvv4_out = Cout >> 2;
+                if (allow_u2 && (Cout & 3) == 0 && cvv4_out > 0 &&
+                    ((cvv4_out & (cvv4_out - 1)) == 0) && cvv4_out <= 256 &&
+                    tw <= 65535 && th_t <= 65535 &&
+                    ((((uintptr_t)M | (uintptr_t)dst) & 7u) == 0u && ((uintptr_t)cv.b & 15u) == 0u)) {
+                    const int32_t cvsh4 = ctz_pow2_i32(cvv4_out);
+                    const int32_t tpb = 256 >> cvsh4;
+                    dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
+                    vae_wino23_up_output_u2_kernel<<<grid, 256, 0, stream>>>(M, cv.b, dst, Win << 1, Cout, tw, th_t, ty0, cvsh4);
+                } else if (((cvv_out & (cvv_out - 1)) == 0) && cvv_out <= 256 && tw <= 65535 && th_t <= 65535) {
                     const int32_t cvsh = ctz_pow2_i32(cvv_out);
                     const int32_t tpb = 256 >> cvsh;
                     dim3 grid(static_cast<uint32_t>((tw + tpb - 1) / tpb), static_cast<uint32_t>(th_t), 1u);
