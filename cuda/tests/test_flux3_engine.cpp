@@ -18,9 +18,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 static bool read_bin(const std::string& path, std::vector<uint8_t>& buf) {
@@ -55,11 +57,12 @@ static bool write_ppm_rgb8(const std::string& path, const uint8_t* rgb, int32_t 
 }
 
 /* Minimal zero-dependency valid PNG writer (RFC-2083 + RFC-1950/1951 stored DEFLATE blocks). */
-static void put_be32(std::vector<uint8_t>& out, uint32_t v) {
-    out.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
-    out.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
-    out.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
-    out.push_back(static_cast<uint8_t>(v & 0xffu));
+/* Stack-target BE32 writer: avoids a heap allocation for the 13-byte IHDR payload. */
+static void put_be32_u8(uint8_t* out, uint32_t v) {
+    out[0] = static_cast<uint8_t>((v >> 24) & 0xffu);
+    out[1] = static_cast<uint8_t>((v >> 16) & 0xffu);
+    out[2] = static_cast<uint8_t>((v >> 8) & 0xffu);
+    out[3] = static_cast<uint8_t>(v & 0xffu);
 }
 
 static void write_png_chunk(FILE* f, const char type[4], const uint8_t* payload, uint32_t len) {
@@ -117,21 +120,22 @@ static void write_png_chunk(FILE* f, const char type[4], const uint8_t* payload,
 }
 
 static bool write_png_rgb8(const std::string& path, const uint8_t* rgb, int32_t w, int32_t h) {
+    if (w <= 0 || h <= 0) return false;
     FILE* f = fopen(path.c_str(), "wb");
     if (!f) return false;
     static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
     fwrite(sig, 1, 8, f);
 
-    std::vector<uint8_t> ihdr;
-    ihdr.reserve(13);
-    put_be32(ihdr, static_cast<uint32_t>(w));
-    put_be32(ihdr, static_cast<uint32_t>(h));
-    ihdr.push_back(8); /* bit depth */
-    ihdr.push_back(2); /* color type: truecolor RGB */
-    ihdr.push_back(0); /* compression */
-    ihdr.push_back(0); /* filter */
-    ihdr.push_back(0); /* interlace */
-    write_png_chunk(f, "IHDR", ihdr.data(), static_cast<uint32_t>(ihdr.size()));
+    /* Stack IHDR payload: no heap allocation for the fixed 13-byte header. */
+    uint8_t ihdr[13];
+    put_be32_u8(ihdr + 0, static_cast<uint32_t>(w));
+    put_be32_u8(ihdr + 4, static_cast<uint32_t>(h));
+    ihdr[8] = 8; /* bit depth */
+    ihdr[9] = 2; /* color type: truecolor RGB */
+    ihdr[10] = 0; /* compression */
+    ihdr[11] = 0; /* filter */
+    ihdr[12] = 0; /* interlace */
+    write_png_chunk(f, "IHDR", ihdr, 13u);
 
     /* Build raw scanlines: [filter=0, R, G, B, ...] wrapped in stored DEFLATE blocks (<= 65535 B). */
     const size_t row_bytes = static_cast<size_t>(w) * 3u;
@@ -139,53 +143,88 @@ static bool write_png_rgb8(const std::string& path, const uint8_t* rgb, int32_t 
     const size_t raw_total = stride * static_cast<size_t>(h);
     const size_t max_blk = 65535u;
     const size_t n_blks = (raw_total + max_blk - 1u) / max_blk;
+    /* Guard against size_t overflow in the DEFLATE envelope. */
+    if (raw_total > SIZE_MAX - 6u || (n_blks + 1u) * 5u > SIZE_MAX - raw_total - 6u) {
+        fclose(f);
+        return false;
+    }
+    const size_t zcap = 2u + raw_total + (n_blks + 1u) * 5u + 4u;
+    std::unique_ptr<uint8_t[]> zbuf(new uint8_t[zcap]);
+    size_t zpos = 0;
+    zbuf[zpos++] = 0x78u; /* CMF: deflate 32K window */
+    zbuf[zpos++] = 0x01u; /* FLG: FCHECK (0x7801 % 31 == 0) */
+    size_t blk_hdr = 2u;   /* start of current stored-block header slot */
+    size_t blk_len = 0u;  /* bytes accumulated in the current stored block */
+    zpos = 2u + 5u;        /* reserve the first block's 5-byte header slot */
 
-    std::vector<uint8_t> zbuf;
-    zbuf.reserve(2u + raw_total + (n_blks + 1u) * 5u + 4u);
-    zbuf.push_back(0x78u); /* CMF: deflate 32K window */
-    zbuf.push_back(0x01u); /* FLG: FCHECK (0x7801 % 31 == 0) */
-
-    /* Adler-32 (RFC-1950/2083) with deferred modulo: accumulate raw sums for up to NMAX=5552 bytes,
-     * then reduce mod 65521 once. Bit-identical to per-byte conditional subtract (mod is associative). */
+    /* Branch-free NMAX-chunked Adler-32 (RFC-1950/2083): accumulate raw sums for up to
+     * NMAX=5552 bytes, then reduce mod 65521 once per chunk. Bit-identical to the previous
+     * per-byte deferred-modulo loop (mod is associative); the 8-byte unroll keeps the inner
+     * loop tight while room_adler keeps every chunk <= NMAX so s2 never overflows uint32_t. */
     constexpr uint32_t ADLER_BASE = 65521u;
     constexpr size_t NMAX = 5552u;
     uint32_t s1 = 1u, s2 = 0u;          /* reduced state between chunks */
     uint64_t a1 = 0u, a2 = 0u;          /* raw accumulators within a chunk */
-    size_t pending = 0u;                /* bytes accumulated since last reduce */
-    std::vector<uint8_t> blk;
-    blk.reserve(max_blk);
+    size_t adler_pending = 0u;          /* bytes accumulated since last reduce */
     auto adler_reduce = [&]() {
-        if (pending == 0u) return;
+        if (adler_pending == 0u) return;
         s1 = static_cast<uint32_t>((s1 + a1) % ADLER_BASE);
         s2 = static_cast<uint32_t>((s2 + a2) % ADLER_BASE);
-        a1 = 0u; a2 = 0u; pending = 0u;
+        a1 = 0u; a2 = 0u; adler_pending = 0u;
     };
-    auto flush_blk = [&](bool is_final) {
-        uint16_t blen = static_cast<uint16_t>(blk.size());
+    auto adler_update = [&](const uint8_t* p, size_t n) {
+        size_t pos = 0;
+        while (pos < n) {
+            size_t room_adler = NMAX - adler_pending;
+            size_t chunk = std::min(n - pos, room_adler);
+            size_t i = 0;
+            for (; i + 8u <= chunk; i += 8u) {
+                const uint8_t* q = p + pos + i;
+                uint64_t v0 = q[0], v1 = q[1], v2 = q[2], v3 = q[3];
+                uint64_t v4 = q[4], v5 = q[5], v6 = q[6], v7 = q[7];
+                uint64_t A = a1;
+                uint64_t sum8 = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7;
+                uint64_t wsum = 8u * v0 + 7u * v1 + 6u * v2 + 5u * v3 +
+                              4u * v4 + 3u * v5 + 2u * v6 + 1u * v7;
+                a1 += sum8;
+                a2 += 8u * s1 + 8u * A + wsum;
+            }
+            for (; i < chunk; ++i) {
+                uint64_t v = p[pos + i];
+                a1 += v;
+                a2 += s1 + a1;   /* running s1 = reduced s1 + raw a1 */
+            }
+            adler_pending += chunk;
+            if (adler_pending == NMAX) adler_reduce();
+            pos += chunk;
+        }
+    };
+    auto patch_blk_hdr = [&](bool is_final) {
+        uint16_t blen = static_cast<uint16_t>(blk_len);
         uint16_t nlen = static_cast<uint16_t>(~blen);
-        zbuf.push_back(is_final ? 0x01u : 0x00u);
-        zbuf.push_back(static_cast<uint8_t>(blen & 0xffu));
-        zbuf.push_back(static_cast<uint8_t>((blen >> 8) & 0xffu));
-        zbuf.push_back(static_cast<uint8_t>(nlen & 0xffu));
-        zbuf.push_back(static_cast<uint8_t>((nlen >> 8) & 0xffu));
-        zbuf.insert(zbuf.end(), blk.begin(), blk.end());
-        blk.clear();
+        uint8_t* hp = zbuf.get() + blk_hdr;
+        hp[0] = is_final ? 0x01u : 0x00u;
+        hp[1] = static_cast<uint8_t>(blen & 0xffu);
+        hp[2] = static_cast<uint8_t>((blen >> 8) & 0xffu);
+        hp[3] = static_cast<uint8_t>(nlen & 0xffu);
+        hp[4] = static_cast<uint8_t>((nlen >> 8) & 0xffu);
     };
     auto feed_bytes = [&](const uint8_t* p, size_t n) {
         size_t pos = 0;
         while (pos < n) {
-            size_t room = max_blk - blk.size();
-            size_t take = (n - pos < room) ? (n - pos) : room;
-            for (size_t i = 0; i < take; ++i) {
-                uint32_t v = p[pos + i];
-                a1 += v;
-                a2 += s1 + a1;   /* running s1 = reduced s1 + raw a1 */
-                ++pending;
-                if (pending == NMAX) adler_reduce();
-            }
-            blk.insert(blk.end(), p + pos, p + pos + take);
+            size_t room = max_blk - blk_len;
+            size_t take = std::min(n - pos, room);
+            adler_update(p + pos, take);
+            memcpy(zbuf.get() + zpos, p + pos, take);
+            zpos += take;
+            blk_len += take;
             pos += take;
-            if (blk.size() == max_blk) flush_blk(false);
+            if (blk_len == max_blk) {
+                patch_blk_hdr(false);
+                blk_hdr = zpos;   /* next block's header slot starts here */
+                zpos += 5u;       /* reserve it */
+                blk_len = 0u;
+            }
         }
     };
     uint8_t fzero = 0u;
@@ -193,15 +232,16 @@ static bool write_png_rgb8(const std::string& path, const uint8_t* rgb, int32_t 
         feed_bytes(&fzero, 1u);
         feed_bytes(rgb + static_cast<size_t>(y) * row_bytes, row_bytes);
     }
-    flush_blk(true);
+    patch_blk_hdr(true);          /* always emit the final block, even when blk_len == 0 */
     adler_reduce();
-    put_be32(zbuf, (s2 << 16) | s1);
+    put_be32_u8(zbuf.get() + zpos, (s2 << 16) | s1);
+    zpos += 4u;
 
     /* Emit IDAT in 16 MiB chunks so uint32_t chunk length never overflows even at 4K+! */
     const size_t max_idat = 16ULL << 20;
-    for (size_t off = 0; off < zbuf.size(); off += max_idat) {
-        size_t take = (zbuf.size() - off < max_idat) ? (zbuf.size() - off) : max_idat;
-        write_png_chunk(f, "IDAT", zbuf.data() + off, static_cast<uint32_t>(take));
+    for (size_t off = 0; off < zpos; off += max_idat) {
+        size_t take = std::min(zpos - off, max_idat);
+        write_png_chunk(f, "IDAT", zbuf.get() + off, static_cast<uint32_t>(take));
     }
     write_png_chunk(f, "IEND", nullptr, 0u);
     int ferr = ferror(f);
@@ -319,6 +359,72 @@ int main(int argc, char** argv) {
         else if (attn_str == "sparge") attn_mode = FDIT_ATTN_SAGE_INT8_SPARGE;
         else { fprintf(stderr, "Unknown --attn '%s'\n", attn_str.c_str()); return 2; }
 
+        /* K-12b: overlap pure-host input prep (dump reads / noise+txt generation /
+         * Euler BF16->FP32 latent conversion) with CUDA ctx init & fdit_flux3_create.
+         * The preload thread makes ZERO CUDA calls; JoinGuard guarantees .join() on every
+         * early error return so no detached thread outlives its captured locals. */
+        std::vector<uint8_t> hx, htxt, href;
+        std::vector<float> x_f32;
+        int32_t pre_lat_h = lat_h, pre_lat_w = lat_w, pre_txt_len = txt_len;
+        float pre_timestep = 1.0f, pre_next_sigma = 0.0f;
+        bool preload_ok = true;
+        std::string preload_err;
+        std::thread preload_thr;
+        struct JoinGuard {
+            std::thread* t;
+            ~JoinGuard() { if (t && t->joinable()) t->join(); }
+        } join_guard{&preload_thr};
+
+        preload_thr = std::thread([&]() {
+            try {
+                if (!dump_dir.empty()) {
+                    FILE* mf = fopen((dump_dir + "/meta.txt").c_str(), "r");
+                    if (!mf || fscanf(mf, "%d %d %d %f %f", &pre_lat_h, &pre_lat_w, &pre_txt_len, &pre_timestep, &pre_next_sigma) < 4) {
+                        preload_err = "Failed to read " + dump_dir + "/meta.txt";
+                        if (mf) fclose(mf);
+                        preload_ok = false;
+                        return;
+                    }
+                    fclose(mf);
+                    if (!read_bin(dump_dir + "/x.bin", hx) ||
+                        !read_bin(dump_dir + "/txt.bin", htxt) ||
+                        !read_bin(dump_dir + "/ref_out.bin", href)) {
+                        preload_err = "Failed to read x.bin / txt.bin / ref_out.bin in " + dump_dir;
+                        preload_ok = false;
+                        return;
+                    }
+                } else {
+                    size_t x_elems = static_cast<size_t>(128) * static_cast<size_t>(pre_lat_h) * static_cast<size_t>(pre_lat_w);
+                    if (!noise_bin.empty()) {
+                        if (!read_bin(noise_bin, hx) || hx.size() != x_elems * 2u) {
+                            preload_err = "Failed to read --noise-bin '" + noise_bin + "' (expected " + std::to_string(x_elems * 2u) + " bytes)";
+                            preload_ok = false;
+                            return;
+                        }
+                    } else if (has_seed || euler_mode) {
+                        fill_gaussian_bf16(hx, x_elems, seed);
+                    } else {
+                        hx.assign(x_elems * 2u, 0x3cu);
+                    }
+                    if (!txt_bin.empty()) {
+                        if (!read_bin(txt_bin, htxt)) {
+                            preload_err = "Failed to read --txt-bin '" + txt_bin + "'";
+                            preload_ok = false;
+                            return;
+                        }
+                    }
+                    if (euler_mode && dump_dir.empty()) {
+                        x_f32.resize(x_elems);
+                        const __nv_bfloat16* x0p = reinterpret_cast<const __nv_bfloat16*>(hx.data());
+                        for (size_t i = 0; i < x_elems; ++i) x_f32[i] = __bfloat162float(x0p[i]);
+                    }
+                }
+            } catch (...) {
+                preload_err = "Preload thread threw an exception";
+                preload_ok = false;
+            }
+        });
+
         size_t free0 = 0, total0 = 0;
         cudaMemGetInfo(&free0, &total0);
 
@@ -339,46 +445,22 @@ int main(int argc, char** argv) {
                attn_str.c_str(), sol_tau, sol_keep_boundary,
                static_cast<double>(st.weights_vram_bytes) / (1024.0 * 1024.0));
 
+        preload_thr.join();
+        if (!preload_ok) {
+            fprintf(stderr, "%s\n", preload_err.c_str());
+            fdit_flux3_destroy(eng);
+            return 1;
+        }
         float timestep = 1.0f, next_sigma = 0.0f;
-        std::vector<uint8_t> hx, htxt, href;
         if (!dump_dir.empty()) {
-            FILE* mf = fopen((dump_dir + "/meta.txt").c_str(), "r");
-            if (!mf || fscanf(mf, "%d %d %d %f %f", &lat_h, &lat_w, &txt_len, &timestep, &next_sigma) < 4) {
-                fprintf(stderr, "Failed to read %s/meta.txt\n", dump_dir.c_str());
-                if (mf) fclose(mf);
-                fdit_flux3_destroy(eng);
-                return 1;
-            }
-            fclose(mf);
-            if (!read_bin(dump_dir + "/x.bin", hx) ||
-                !read_bin(dump_dir + "/txt.bin", htxt) ||
-                !read_bin(dump_dir + "/ref_out.bin", href)) {
-                fprintf(stderr, "Failed to read x.bin / txt.bin / ref_out.bin in %s\n", dump_dir.c_str());
-                fdit_flux3_destroy(eng);
-                return 1;
-            }
+            lat_h = pre_lat_h; lat_w = pre_lat_w; txt_len = pre_txt_len;
+            timestep = pre_timestep; next_sigma = pre_next_sigma;
             printf("[VERIFY] dump=%s | lat=%dx%d (%dpx x %dpx) txt_len=%d t=%.6f next_t=%.6f\n",
                    dump_dir.c_str(), lat_h, lat_w, lat_h * 16, lat_w * 16, txt_len, timestep, next_sigma);
         } else {
-            size_t x_elems = static_cast<size_t>(128) * static_cast<size_t>(lat_h) * static_cast<size_t>(lat_w);
-            if (!noise_bin.empty()) {
-                if (!read_bin(noise_bin, hx) || hx.size() != x_elems * 2u) {
-                    fprintf(stderr, "Failed to read --noise-bin '%s' (expected %zu bytes)\n", noise_bin.c_str(), x_elems * 2u);
-                    fdit_flux3_destroy(eng);
-                    return 1;
-                }
-            } else if (has_seed || euler_mode) {
-                fill_gaussian_bf16(hx, x_elems, seed);
-            } else {
-                hx.assign(x_elems * 2u, 0x3cu);
-            }
+            /* Validate/expand txt now that st.txt_in_dim is known. */
             size_t txt_bytes_exp = static_cast<size_t>(txt_len) * static_cast<size_t>(st.txt_in_dim) * 2u;
             if (!txt_bin.empty()) {
-                if (!read_bin(txt_bin, htxt)) {
-                    fprintf(stderr, "Failed to read --txt-bin '%s'\n", txt_bin.c_str());
-                    fdit_flux3_destroy(eng);
-                    return 1;
-                }
                 size_t row_b = static_cast<size_t>(st.txt_in_dim) * 2u;
                 if (htxt.size() == 0 || (htxt.size() % row_b) != 0) {
                     fprintf(stderr, "--txt-bin size %zu not divisible by row bytes %zu\n", htxt.size(), row_b);
@@ -412,9 +494,6 @@ int main(int argc, char** argv) {
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
 
         if (euler_mode && dump_dir.empty()) {
-            std::vector<float> x_f32(x_elems);
-            const __nv_bfloat16* x0p = reinterpret_cast<const __nv_bfloat16*>(hx.data());
-            for (size_t i = 0; i < x_elems; ++i) x_f32[i] = __bfloat162float(x0p[i]);
 
             /* GPU-resident FP32 latent: one H2D before step 0, no per-step PCIe round-trips. */
             float* dx_f32 = nullptr;
