@@ -1,0 +1,455 @@
+"""Mixed-Precision SmoothQuant + Native NVFP4 (W4A4 E2M1 + UE4M3 g16) Re-Quantizer.
+
+Converts an INT8 ConvRot FLUX.3 or FLUX.2 Klein 9B `.safetensors` checkpoint (READ-ONLY!)
+into a standalone Ferrite-DiT `.safetensors` targeting Blackwell `sm_120` (RTX 5060 Ti / PRO 5000).
+
+Key design (real-silicon verified in Phase E/F):
+  - **NO FWHT-256 rotation on NVFP4 layers!** Un-rotates INT8 ConvRot weights back to raw space
+    (`W_raw = FWHT256(q_w * s_w)`) offline so NVFP4's 16-element `UE4M3` micro-blocks isolate
+    per-channel outliers natively instead of smearing them across 16 groups.
+  - **Offline SmoothQuant migration (`alpha` tunable):**
+      `s_j = clamp(act_max[j]^alpha / w_max[j]^(1 - alpha), 1/clip, clip)`
+    Absorbs `W_smooth = W_raw * s_j` offline into `qdata_nvfp4 + bscale_nvfp4 + tscale_nvfp4`,
+    and stores `smooth_inv = 1 / s_j` (BF16 `[K]`).
+  - **Joint `qkv + mlp_in` SmoothQuant scale:** Shares ONE `smooth_inv` vector between `qkv` and
+    `mlp_in` (which both consume identical `AdaLN(x)`), letting the C++ engine run
+    `AdaLN -> Smooth -> NVFP4` ONLY ONCE per block!
+  - Uses `libferrite_dit.so`'s exact `fdit_nvfp4_quant_bf16` (CUDA_R_4F_E2M1 lo=even/hi=odd +
+    cuBLASLt `32x4x4` swizzled `UE4M3` scales) for 100% bit-exact C++ runtime parity.
+  - Preserves boundary blocks in full `INT8 ConvRot` + all `BF16` modulation/norm/head tensors.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import struct
+import sys
+import time
+from typing import Dict, List, Optional, Tuple
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+
+def _load_fdit_lib() -> ctypes.CDLL:
+    candidates = [
+        os.environ.get("FERRITE_DIT_LIB", ""),
+        os.path.expanduser("~/.cache/ferrite-dit/cuda-build/bin/libferrite_dit.so"),
+        os.path.join(os.path.dirname(__file__), "..", "cuda", "build", "bin", "libferrite_dit.so"),
+    ]
+    for p in candidates:
+        if p and os.path.isfile(p):
+            lib = ctypes.CDLL(p)
+            vp, ci, cs = ctypes.c_void_p, ctypes.c_int32, ctypes.c_size_t
+            lib.fdit_fwht256_f32.argtypes = [vp, vp, ci, ci, vp]
+            lib.fdit_fwht256_f32.restype = ci
+            lib.fdit_nvfp4_bscale_bytes.argtypes = [ci, ci]
+            lib.fdit_nvfp4_bscale_bytes.restype = cs
+            lib.fdit_nvfp4_quant_bf16.argtypes = [vp, vp, vp, vp, vp, ci, ci, vp]
+            lib.fdit_nvfp4_quant_bf16.restype = ci
+            return lib
+    raise FileNotFoundError(f"Could not find libferrite_dit.so in {candidates}")
+
+
+def _read_meta(path: str) -> Dict[str, str]:
+    with open(path, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(n))
+    return {str(k): str(v) for k, v in (hdr.get("__metadata__") or {}).items()}
+
+
+def _is_sensitive_layer(weight_key: str, profile: str, is_flux2: bool) -> bool:
+    """Return True if this I8 layer should STAY in full INT8 ConvRot."""
+    if profile == "all_nvfp4":
+        return False
+    # Never touch embedding / output heads
+    if any(p in weight_key for p in ("txt_in.", "final_layer.", "emb_in.", "img_in.")):
+        return True
+    if is_flux2:
+        # FLUX.2 Klein 9B: double_blocks.0..7, single_blocks.0..23
+        if any(p in weight_key for p in ("double_blocks.0.", "single_blocks.0.", "single_blocks.23.")):
+            return True
+        if profile == "balanced":
+            return False
+        if profile == "mid_hq":
+            # Keep double_blocks.0..1, single_blocks.0..1, single_blocks.22..23 + txt streams in INT8
+            if any(p in weight_key for p in (
+                "double_blocks.1.", "single_blocks.1.", "single_blocks.22.",
+                ".txt_attn.", ".txt_mlp.",
+            )):
+                return True
+            return False
+        if profile == "single_only":
+            return not weight_key.startswith("single_blocks.")
+    else:
+        # FLUX.3 Klein: content_mode_blocks.image.0..4, txt_mode_blocks.0..4, single_blocks.0..27
+        if any(p in weight_key for p in (
+            "content_mode_blocks.image.0.",
+            "content_mode_blocks.image_cond.0.",
+            "single_blocks.0.",
+            "single_blocks.27.",
+        )):
+            return True
+        if profile == "balanced":
+            return False
+        if profile == "mid_hq":
+            # Matches Phase E NVFP4_96_mid_raw (keeps early image/txt + 2 boundary single blocks each end)
+            if not weight_key.startswith("single_blocks."):
+                return True
+            if any(p in weight_key for p in ("single_blocks.1.", "single_blocks.26.")):
+                return True
+            return False
+        if profile == "mid_104":
+            # All interior single_blocks.1..26 (104 linears) NVFP4, keep early image/txt in INT8
+            return not weight_key.startswith("single_blocks.")
+    raise ValueError(f"Unknown profile: {profile}")
+
+
+def _unrotate_fwht256_inplace(lib: ctypes.CDLL, w_f32: torch.Tensor) -> torch.Tensor:
+    """In-place Regular FWHT-256 on [N, K] contiguous CUDA F32 (H_256^-1 == H_256!)."""
+    assert w_f32.is_cuda and w_f32.dtype == torch.float32 and w_f32.is_contiguous()
+    N, K = w_f32.shape
+    assert K % 256 == 0
+    st = torch.cuda.current_stream().cuda_stream
+    rc = lib.fdit_fwht256_f32(w_f32.data_ptr(), w_f32.data_ptr(), N, K, st)
+    if rc != 0:
+        raise RuntimeError(f"fdit_fwht256_f32 failed rc={rc}")
+    return w_f32
+
+
+def _quant_nvfp4_cuda(
+    lib: ctypes.CDLL, w_bf16: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize [N, K] CUDA BF16 -> (qdata[N, K/2] U8, bscale[pad128(N), K/16] U8, tscale[1] F32)."""
+    assert w_bf16.is_cuda and w_bf16.dtype == torch.bfloat16 and w_bf16.is_contiguous()
+    N, K = w_bf16.shape
+    assert (N % 16) == 0 and (K % 64) == 0
+    bs_bytes = lib.fdit_nvfp4_bscale_bytes(N, K)
+    pad_n = ((N + 127) // 128) * 128
+    pad_c = ((K // 16 + 3) // 4) * 4
+    assert bs_bytes == pad_n * pad_c
+    qd = torch.empty((N, K // 2), dtype=torch.uint8, device=w_bf16.device)
+    bs = torch.empty((pad_n, pad_c), dtype=torch.uint8, device=w_bf16.device)
+    ts = torch.empty((1,), dtype=torch.float32, device=w_bf16.device)
+    st = torch.cuda.current_stream().cuda_stream
+    rc = lib.fdit_nvfp4_quant_bf16(
+        w_bf16.data_ptr(), 0, qd.data_ptr(), bs.data_ptr(), ts.data_ptr(), N, K, st
+    )
+    if rc != 0:
+        raise RuntimeError(f"fdit_nvfp4_quant_bf16 failed rc={rc}")
+    return qd, bs, ts
+
+
+def calibrate_act_max_comfy(
+    src_path: str,
+    cond_path: str,
+    noise_path: str,
+    out_calib_path: str,
+    steps: int = 4,
+    is_flux2: bool = False,
+) -> Dict[str, torch.Tensor]:
+    """Collect per-input-channel raw activation max(|X_j|) via forward pre-hooks on 4 real steps."""
+    import comfy.model_management as mm
+    import comfy.sample
+    import comfy.samplers
+    import comfy.sd
+
+    t0 = time.perf_counter()
+    mp = comfy.sd.load_diffusion_model(src_path)
+    dm = mp.model.diffusion_model
+
+    act_max: Dict[str, torch.Tensor] = {}
+    hooks = []
+    saved_ff: List[Tuple[torch.nn.Module, Optional[bool]]] = []
+
+    def _make_hook(stem: str):
+        def _pre(_mod, inputs):
+            if not inputs:
+                return
+            x = inputs[0]
+            if not isinstance(x, torch.Tensor) or x.ndim < 2:
+                return
+            cur = x.detach().abs().amax(dim=tuple(range(x.ndim - 1))).to(torch.float32)
+            cur = torch.where(torch.isfinite(cur), cur, torch.zeros_like(cur))
+            prev = act_max.get(stem)
+            if prev is None:
+                act_max[stem] = cur
+            else:
+                torch.maximum(prev, cur, out=prev)
+        return _pre
+
+    for name, mod in dm.named_modules():
+        if isinstance(mod, torch.nn.Linear) or (hasattr(mod, "in_features") and hasattr(mod, "out_features")):
+            if hasattr(mod, "comfy_force_forward"):
+                saved_ff.append((mod, getattr(mod, "comfy_force_forward")))
+                mod.comfy_force_forward = True
+            hooks.append(mod.register_forward_pre_hook(_make_hook(name)))
+    mm.load_models_gpu([mp])
+
+    cond_obj = torch.load(cond_path, map_location="cpu", weights_only=False)
+    noise = torch.load(noise_path, map_location="cpu", weights_only=True)
+    if isinstance(cond_obj, dict):
+        pos = cond_obj.get("pos") or cond_obj.get("positive")
+        neg = cond_obj.get("neg") or cond_obj.get("negative")
+        if neg is None:
+            neg = [[torch.zeros_like(pos[0][0]), dict(pos[0][1])]]
+    else:
+        pos = cond_obj
+        neg = [[torch.zeros_like(pos[0][0]), dict(pos[0][1])]]
+
+    # Sample with cfg=1.0 (distilled 4-step) using exact ComfyUI sampler
+    latent_in = torch.zeros_like(noise)
+    sigmas = torch.linspace(1.0, 0.0, steps + 1, dtype=torch.float32)
+    if not is_flux2:
+        # Match FLUX.3 / Flux2 shifted schedule (simple flow matching works great for calibration!)
+        pass
+    try:
+        with torch.inference_mode():
+            comfy.sample.sample(
+                mp, noise, steps, 1.0, "euler", "simple", pos, neg, latent_in,
+                disable_noise=False, force_full_denoise=True, disable_pbar=True, seed=42
+            )
+    finally:
+        for h in hooks:
+            h.remove()
+        for mod, old in saved_ff:
+            mod.comfy_force_forward = old
+        mm.unload_all_models()
+        mm.soft_empty_cache()
+
+    if not act_max:
+        raise RuntimeError(f"Calibration captured 0 Linear layers on {src_path}!")
+
+    cpu_dict = {k: v.cpu() for k, v in act_max.items()}
+    os.makedirs(os.path.dirname(out_calib_path), exist_ok=True)
+    torch.save(cpu_dict, out_calib_path)
+    print(f"[CALIB] Captured {len(cpu_dict)} Linear act_max vectors in {time.perf_counter()-t0:.2f}s -> {out_calib_path}")
+    return cpu_dict
+
+
+def _shared_pair_partner(stem: str, is_flux2: bool) -> Optional[str]:
+    """Return partner stem that consumes the identical AdaLN(x) input for joint smooth_inv.
+    In FLUX.3, `.qkv` and `.mlp_in` share ONE AdaLN(x). In FLUX.2, DoubleStreamBlock uses separate
+    mod1/mod2 AdaLNs, while SingleStreamBlock already packs qkv+mlp into a single `linear1`."""
+    if is_flux2:
+        return None
+    if stem.endswith(".qkv"):
+        return stem[:-len(".qkv")] + ".mlp_in"
+    if stem.endswith(".mlp_in"):
+        return stem[:-len(".mlp_in")] + ".qkv"
+    return None
+
+
+def _compute_smooth_scale(
+    act_stat: torch.Tensor,
+    w_stat: torch.Tensor,
+    alpha: float,
+    clip: float = 16.0,
+    mode: str = "g16_rms",
+) -> torch.Tensor:
+    """Compute SmoothQuant channel scale `s_j` (weight multiplied by `s_j`, activation divided by `s_j`).
+
+    Modes:
+      - `g16_rms` (default for NVFP4!): symmetric damped equalization `s = (a / w)^(alpha * 0.5)`
+        normalized by the geometric mean INSIDE each 16-element micro-block (`g16`) so global
+        `tensor_scale_w` and neighboring `UE4M3` block scales are NEVER distorted!
+        `alpha=0.0` smoothly reduces to `s=1.0` (exact raw NVFP4).
+      - `global_max`: classic W8A8 SmoothQuant `s = a^alpha / w^(1 - alpha)`, global gmean=1.
+    """
+    a = act_stat.float().clamp(min=1e-4)
+    w = w_stat.float().clamp(min=1e-4)
+    if mode == "g16_rms":
+        ag = a.view(-1, 16)
+        wg = w.view(-1, 16)
+        # Intra-g16 relative ratio (channels only compete against the other 15 in their g16 tile!)
+        a_rel = ag / torch.exp(torch.log(ag).mean(dim=-1, keepdim=True))
+        w_rel = wg / torch.exp(torch.log(wg).mean(dim=-1, keepdim=True))
+        s = (a_rel / w_rel).pow(alpha * 0.5).clamp(min=1.0 / clip, max=clip)
+        s = (s / torch.exp(torch.log(s).mean(dim=-1, keepdim=True))).clamp(min=1.0 / clip, max=clip)
+        s = s.flatten()
+    else:
+        s = (a.pow(alpha)) / (w.pow(1.0 - alpha))
+        gm = torch.exp(torch.log(s.clamp(min=1e-6, max=1e6)).mean())
+        s = (s / gm).clamp(min=1.0 / clip, max=clip)
+    s = torch.where(torch.isfinite(s), s, torch.ones_like(s))
+    return s
+
+
+def convert_int8_to_mixed_nvfp4(
+    src_path: str,
+    out_path: str,
+    profile: str = "balanced",
+    alpha: float = 0.50,
+    clip: float = 4.0,
+    smooth_mode: str = "g16_rms",
+    calib_path: Optional[str] = None,
+    device: str = "cuda",
+) -> Dict[str, object]:
+    """Convert an INT8 ConvRot FLUX.3 / FLUX.2 Klein 9B checkpoint to SmoothQuant NVFP4."""
+    t0 = time.perf_counter()
+    lib = _load_fdit_lib()
+    dev = torch.device(device)
+    meta = _read_meta(src_path)
+    calib: Dict[str, torch.Tensor] = {}
+    if calib_path and alpha > 0.0:
+        calib = torch.load(calib_path, map_location="cpu", weights_only=True)
+
+    out_tensors: Dict[str, torch.Tensor] = {}
+    n_fp4 = 0
+    n_i8 = 0
+    n_bf16 = 0
+    bytes_before_i8 = 0
+    bytes_after_fp4 = 0
+
+    with safe_open(src_path, framework="pt", device="cpu") as sf:
+        keys = list(sf.keys())
+        key_set = set(keys)
+        is_flux2 = any(k.startswith("double_blocks.") for k in keys)
+
+        # Identify which stems will be converted to NVFP4
+        fp4_stems = set()
+        for k in keys:
+            if not k.endswith(".weight"):
+                continue
+            if sf.get_slice(k).get_dtype() != "I8":
+                continue
+            stem = k[:-len(".weight")]
+            if (stem + ".weight_scale") not in key_set:
+                continue
+            if not _is_sensitive_layer(k, profile, is_flux2):
+                fp4_stems.add(stem)
+
+        # Precompute un-rotated w_max for stems that need SmoothQuant (joint across qkv + mlp_in!)
+        def _load_unrotated_f32(stem: str) -> torch.Tensor:
+            w = sf.get_tensor(stem + ".weight").to(dev, dtype=torch.float32)
+            sw = sf.get_tensor(stem + ".weight_scale").to(dev, dtype=torch.float32).reshape(-1, 1)
+            w.mul_(sw)
+            return _unrotate_fwht256_inplace(lib, w.contiguous())
+
+        wmax_cache: Dict[str, torch.Tensor] = {}
+        smooth_cache: Dict[str, torch.Tensor] = {}
+
+        if alpha > 0.0 and calib:
+            for stem in sorted(fp4_stems):
+                partner = _shared_pair_partner(stem, is_flux2)
+                if stem in smooth_cache:
+                    continue
+                if stem not in calib and (partner is None or partner not in calib):
+                    continue
+                w = _load_unrotated_f32(stem)
+                wm = w.pow(2).mean(dim=0).sqrt() if smooth_mode == "g16_rms" else w.abs().amax(dim=0)
+                del w
+                if partner and partner in fp4_stems:
+                    wp = _load_unrotated_f32(partner)
+                    wmp = wp.pow(2).mean(dim=0).sqrt() if smooth_mode == "g16_rms" else wp.abs().amax(dim=0)
+                    torch.maximum(wm, wmp, out=wm)
+                    del wp
+                    am = calib.get(stem, calib.get(partner)).to(dev)
+                    if partner in calib and stem in calib:
+                        am = torch.maximum(calib[stem].to(dev), calib[partner].to(dev))
+                    s = _compute_smooth_scale(am, wm, alpha=alpha, clip=clip, mode=smooth_mode).cpu()
+                    smooth_cache[stem] = s
+                    smooth_cache[partner] = s
+                else:
+                    am = calib[stem].to(dev)
+                    smooth_cache[stem] = _compute_smooth_scale(am, wm, alpha=alpha, clip=clip, mode=smooth_mode).cpu()
+
+        skip_scales = {s + ".weight_scale" for s in fp4_stems}
+        skip_qcfg = {s + ".comfy_quant" for s in fp4_stems}
+
+        for k in keys:
+            if k in skip_scales or k in skip_qcfg:
+                continue
+            if not k.endswith(".weight"):
+                out_tensors[k] = sf.get_tensor(k)
+                continue
+            stem = k[:-len(".weight")]
+            if stem not in fp4_stems:
+                t = sf.get_tensor(k)
+                out_tensors[k] = t
+                if t.dtype == torch.int8:
+                    n_i8 += 1
+                else:
+                    n_bf16 += 1
+                continue
+
+            w_f32 = _load_unrotated_f32(stem)
+            N, K = w_f32.shape
+            bytes_before_i8 += N * K + N * 4
+            s_cpu = smooth_cache.get(stem)
+            if s_cpu is not None:
+                s_dev = s_cpu.to(dev, dtype=torch.float32)
+                # Quantize inv_s to BF16 first, then multiply W by exact 1/bf16(inv_s) to zero rounding bias!
+                inv_s_bf16 = (1.0 / s_dev).to(torch.bfloat16)
+                exact_s = (1.0 / inv_s_bf16.float().clamp(min=1e-6))
+                w_f32.mul_(exact_s[None, :])
+                out_tensors[stem + ".smooth_inv"] = inv_s_bf16.cpu()
+                bytes_after_fp4 += K * 2
+            w_bf16 = w_f32.to(torch.bfloat16).contiguous()
+            del w_f32
+            qd, bs, ts = _quant_nvfp4_cuda(lib, w_bf16)
+            del w_bf16
+            out_tensors[stem + ".qdata_nvfp4"] = qd.cpu()
+            out_tensors[stem + ".bscale_nvfp4"] = bs.cpu()
+            out_tensors[stem + ".tscale_nvfp4"] = ts.cpu()
+            bytes_after_fp4 += qd.numel() + bs.numel() + 4
+            n_fp4 += 1
+
+    torch.cuda.synchronize()
+    meta["ferrite_dit_format"] = "mixed_nvfp4_e2m1_ue4m3_g16"
+    meta["ferrite_dit_profile"] = profile
+    meta["ferrite_dit_smooth_alpha"] = f"{alpha:.3f}"
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    save_file(out_tensors, out_path, metadata=meta)
+    dt = time.perf_counter() - t0
+    sz_gib = os.path.getsize(out_path) / (1024 ** 3)
+    stats = {
+        "out": out_path,
+        "arch": "FLUX.2" if is_flux2 else "FLUX.3",
+        "profile": profile,
+        "alpha": alpha,
+        "n_nvfp4": n_fp4,
+        "n_smooth": len(smooth_cache),
+        "n_kept_i8": n_i8,
+        "n_bf16": n_bf16,
+        "i8_mib": round(bytes_before_i8 / 1048576.0, 1),
+        "fp4_mib": round(bytes_after_fp4 / 1048576.0, 1),
+        "file_gib": round(sz_gib, 3),
+        "wall_s": round(dt, 2),
+    }
+    print(f"[EXPORT] {stats}")
+    return stats
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Export SmoothQuant mixed NVFP4 .safetensors for Ferrite-DiT.")
+    ap.add_argument("--src", required=True, help="Source INT8 ConvRot .safetensors (read-only)")
+    ap.add_argument("--out", help="Output mixed NVFP4 .safetensors")
+    ap.add_argument("--profile", default="balanced", choices=["balanced", "mid_hq", "mid_104", "single_only", "all_nvfp4"])
+    ap.add_argument("--alpha", type=float, default=0.50, help="SmoothQuant migration strength (0.0 = raw NVFP4)")
+    ap.add_argument("--clip", type=float, default=4.0, help="Max SmoothQuant scale clamp [1/clip, clip]")
+    ap.add_argument("--smooth-mode", default="g16_rms", choices=["g16_rms", "global_max"])
+    ap.add_argument("--calib", help="Path to cached act_max .pt file (load or save)")
+    ap.add_argument("--run-calib", action="store_true", help="Run 4-step ComfyUI activation calibration first")
+    ap.add_argument("--cond", help="Cached conditioning .pt for --run-calib")
+    ap.add_argument("--noise", help="Cached noise .pt for --run-calib")
+    ap.add_argument("--steps", type=int, default=4)
+    ap.add_argument("--flux2", action="store_true")
+    args = ap.parse_args()
+
+    if args.run_calib:
+        assert args.calib and args.cond and args.noise, "--run-calib needs --calib, --cond, --noise"
+        calibrate_act_max_comfy(args.src, args.cond, args.noise, args.calib, steps=args.steps, is_flux2=args.flux2)
+    if args.out:
+        convert_int8_to_mixed_nvfp4(
+            args.src, args.out, profile=args.profile, alpha=args.alpha, clip=args.clip,
+            smooth_mode=args.smooth_mode, calib_path=args.calib
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

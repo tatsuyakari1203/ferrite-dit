@@ -110,12 +110,17 @@ class FerriteDiTFlux3SampleStandalone:
                     "sage_int8",
                     "progressive_sol_hq",
                     "progressive_sol_ramp",
+                    "progressive_sparge",
+                    "sage_int8_sparge",
                     "sage_int8_sol",
                     "bf16_fa2",
                 ],),
                 "sol_tau": ("FLOAT", {"default": -0.50, "min": -2.0, "max": 2.0, "step": 0.05}),
                 "keep_boundary": ("BOOLEAN", {"default": True}),
-            }
+            },
+            "optional": {
+                "sparge_k_sim": ("FLOAT", {"default": 0.55, "min": 0.0, "max": 1.0, "step": 0.05}),
+            },
         }
 
     RETURN_TYPES = ("LATENT",)
@@ -131,11 +136,13 @@ class FerriteDiTFlux3SampleStandalone:
         attn_mode: str,
         sol_tau: float,
         keep_boundary: bool,
+        sparge_k_sim: float = 0.55,
     ):
         from src.fdit_cuda_ext import (
             FDIT_ATTN_BF16_FA2,
             FDIT_ATTN_SAGE_INT8,
             FDIT_ATTN_SAGE_INT8_SOL,
+            FDIT_ATTN_SAGE_INT8_SPARGE,
             FditFlux3Runner,
         )
 
@@ -143,6 +150,7 @@ class FerriteDiTFlux3SampleStandalone:
             "bf16_fa2": FDIT_ATTN_BF16_FA2,
             "sage_int8": FDIT_ATTN_SAGE_INT8,
             "sage_int8_sol": FDIT_ATTN_SAGE_INT8_SOL,
+            "sage_int8_sparge": FDIT_ATTN_SAGE_INT8_SPARGE,
         }
         x0 = latent_in["samples"]
         if x0.ndim != 4 or x0.shape[0] != 1 or x0.shape[1] != 128:
@@ -157,6 +165,7 @@ class FerriteDiTFlux3SampleStandalone:
         out_cpu: torch.Tensor
         try:
             with FditFlux3Runner(safetensors_path) as eng:
+                eng.set_sparge_sim(float(sparge_k_sim))
                 x_f32 = x_dev.float()
                 n_steps = int(steps)
                 for i in range(n_steps):
@@ -164,13 +173,14 @@ class FerriteDiTFlux3SampleStandalone:
                         # Step 0 dense (locks global layout: +9.9 dB PSNR!), remaining steps sol -0.50
                         m_i = FDIT_ATTN_SAGE_INT8 if i == 0 else FDIT_ATTN_SAGE_INT8_SOL
                         t_i = -0.50
-                    elif attn_mode == "progressive_sol_ramp":
+                    elif attn_mode in ("progressive_sol_ramp", "progressive_sparge"):
                         # Step 0 dense -> linear ramp -0.50 .. +0.50 (+7.95 dB PSNR / +0.161 SSIM vs all-sol!)
                         if i == 0:
                             m_i, t_i = FDIT_ATTN_SAGE_INT8, 0.0
                         else:
                             frac = float(i - 1) / float(max(n_steps - 2, 1))
-                            m_i, t_i = FDIT_ATTN_SAGE_INT8_SOL, -0.50 + 1.00 * frac
+                            m_i = FDIT_ATTN_SAGE_INT8_SPARGE if attn_mode == "progressive_sparge" else FDIT_ATTN_SAGE_INT8_SOL
+                            t_i = -0.50 + 1.00 * frac
                     else:
                         m_i, t_i = mode_map[attn_mode], float(sol_tau)
                     eng.set_attn_mode(m_i, float(t_i), bool(keep_boundary))

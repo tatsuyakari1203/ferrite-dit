@@ -221,6 +221,7 @@ __global__ void sage_prep_kv_kernel(
     float* __restrict__ v_head_scale, /* [H]: multiply output by this once in epilogue! */
     float* __restrict__ k_summary,
     float* __restrict__ v_summary,
+    float* __restrict__ k_sim,       /* optional [H, n_kt] SpargeAttn self-similarity ||mean(K)||/mean(||K||) */
     int32_t N,
     int32_t N_pad,
     int32_t num_heads)
@@ -239,9 +240,12 @@ __global__ void sage_prep_kv_kernel(
     s_km[tid] = k_mean[static_cast<int64_t>(head) * kSG_D + tid];
     __shared__ float s_ksum[kSG_D];
     __shared__ float s_vsum[kSG_D];
+    __shared__ float s_knorm;
+    __shared__ float s_kmean_sq[4];
     if (k_summary != nullptr) {
         s_ksum[tid] = 0.0f;
         s_vsum[tid] = 0.0f;
+        if (tid == 0) s_knorm = 0.0f;
     }
     __syncthreads();
 
@@ -259,6 +263,7 @@ __global__ void sage_prep_kv_kernel(
     const float km3 = s_km[lane * 4 + 3];
     float acc_k0 = 0.0f, acc_k1 = 0.0f, acc_k2 = 0.0f, acc_k3 = 0.0f;
     float acc_v0 = 0.0f, acc_v1 = 0.0f, acc_v2 = 0.0f, acc_v3 = 0.0f;
+    float acc_knorm = 0.0f;
 
     int64_t h_base = static_cast<int64_t>(head) * N_pad;
     for (int32_t r = warp; r < kSG_Bc; r += 4) {
@@ -297,6 +302,10 @@ __global__ void sage_prep_kv_kernel(
             if (k_summary != nullptr) {
                 acc_k0 += k0; acc_k1 += k1; acc_k2 += k2; acc_k3 += k3;
                 acc_v0 += vs0; acc_v1 += vs1; acc_v2 += vs2; acc_v3 += vs3;
+                if (k_sim != nullptr) {
+                    float kn2 = warp_sum_f(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+                    if (lane == 0) acc_knorm += sqrtf(fmaxf(kn2, 0.0f));
+                }
             }
         } else {
             if (lane == 0) k_scale[h_base + gr] = 0.0f;
@@ -313,13 +322,26 @@ __global__ void sage_prep_kv_kernel(
         atomicAdd(&s_vsum[lane * 4 + 1], acc_v1);
         atomicAdd(&s_vsum[lane * 4 + 2], acc_v2);
         atomicAdd(&s_vsum[lane * 4 + 3], acc_v3);
+        if (k_sim != nullptr && lane == 0) atomicAdd(&s_knorm, acc_knorm);
         __syncthreads();
         int32_t live = N - t0;
         if (live > kSG_Bc) live = kSG_Bc;
         float inv_live = (live > 0) ? (1.0f / static_cast<float>(live)) : 0.0f;
         int64_t soff = (static_cast<int64_t>(head) * n_kt + kt) * kSG_D + tid;
-        k_summary[soff] = s_ksum[tid] * inv_live;
+        float km_val = s_ksum[tid] * inv_live;
+        k_summary[soff] = km_val;
         v_summary[soff] = s_vsum[tid] * inv_live;
+        if (k_sim != nullptr) {
+            float sq = warp_sum_f(km_val * km_val);
+            if (lane == 0) s_kmean_sq[warp] = sq;
+            __syncthreads();
+            if (tid == 0) {
+                float mean_norm = sqrtf(fmaxf(s_kmean_sq[0] + s_kmean_sq[1] + s_kmean_sq[2] + s_kmean_sq[3], 0.0f));
+                float avg_norm  = s_knorm * inv_live;
+                float r_sim = (avg_norm > 1e-6f) ? fminf(mean_norm / avg_norm, 1.0f) : 1.0f;
+                k_sim[static_cast<int64_t>(head) * n_kt + kt] = isfinite(r_sim) ? r_sim : 0.0f;
+            }
+        }
     }
 }
 
@@ -470,11 +492,13 @@ sage_attn_int8_kernel(
     const float* __restrict__ v_head_scale,
     const float* __restrict__ k_summary,
     const float* __restrict__ v_summary,
+    const float* __restrict__ k_sim,
     __nv_bfloat16* __restrict__ out,
     int32_t N,
     int32_t N_pad,
     int32_t num_heads,
-    float sol_tau)
+    float sol_tau,
+    float k_sim_thr)
 {
     extern __shared__ uint8_t smem_raw[];
     constexpr int kBufs = kUseSol ? 1 : 2;
@@ -655,6 +679,10 @@ sage_attn_int8_kernel(
         for (int32_t kt = 0; kt < n_kt; ++kt) {
             const int32_t k_row0 = kt * kSG_Bc;
             bool force_exact = (kt == q_kt0) || (kt == q_kt1) || (kt < 2) || (kt >= n_kt - 2);
+            if (!force_exact && k_sim != nullptr) {
+                /* SpargeAttn self-similarity guard: diverse edge/text tiles (low r_sim) cancel in mean-pool -> force exact! */
+                force_exact = (k_sim[static_cast<int64_t>(head) * n_kt + kt] < k_sim_thr);
+            }
             if (!force_exact) {
                 int64_t soff = (static_cast<int64_t>(head) * n_kt + kt) * kSG_D;
                 float d = (tid < kSG_D) ? (s_qmean[tid] * k_summary[soff + tid]) : 0.0f;
@@ -884,11 +912,12 @@ FDIT_API size_t fdit_sage_attn_workspace_bytes(int32_t N, int32_t num_heads, int
     if (enable_sol) {
         tot += align256(H * n_kt * kSG_D * sizeof(float));  /* k_summary */
         tot += align256(H * n_kt * kSG_D * sizeof(float));  /* v_summary */
+        tot += align256(H * n_kt * sizeof(float));          /* k_sim (SpargeAttn self-similarity) */
     }
     return tot;
 }
 
-FDIT_API cudaError_t fdit_sage_attn_qkv_bf16(
+static cudaError_t launch_sage_attn_impl(
     const void* qkv_bf16,
     void* out_bf16,
     void* workspace,
@@ -897,6 +926,7 @@ FDIT_API cudaError_t fdit_sage_attn_qkv_bf16(
     int32_t num_heads,
     int32_t enable_sol,
     float sol_tau,
+    float k_sim_thr,
     cudaStream_t stream)
 {
     if (!qkv_bf16 || !out_bf16 || !workspace || qkv_bf16 == out_bf16 ||
@@ -906,12 +936,14 @@ FDIT_API cudaError_t fdit_sage_attn_qkv_bf16(
         (reinterpret_cast<uintptr_t>(out_bf16) & 3u) != 0u ||
         (reinterpret_cast<uintptr_t>(workspace) & 15u) != 0u)
         return cudaErrorMisalignedAddress;
-    if (enable_sol && !isfinite(sol_tau)) return cudaErrorInvalidValue;
+    if (enable_sol && (!isfinite(sol_tau) || !isfinite(k_sim_thr) || k_sim_thr < 0.0f || k_sim_thr > 1.0f))
+        return cudaErrorInvalidValue;
 
     size_t n_pad_sz = ((static_cast<size_t>(N) + kSG_Bc - 1u) / kSG_Bc) * kSG_Bc;
     int32_t N_pad = static_cast<int32_t>(n_pad_sz);
     int32_t n_kt = N_pad / kSG_Bc;
-    const bool do_sol = (enable_sol != 0 && n_kt > 6);
+    const bool do_sol = (enable_sol != 0 && n_kt > 6 && k_sim_thr < 1.0f);
+    const bool do_sparge = (do_sol && k_sim_thr > 0.0f);
 
     size_t need = fdit_sage_attn_workspace_bytes(N, num_heads, do_sol ? 1 : 0);
     if (need == 0 || workspace_bytes < need) return cudaErrorInvalidValue;
@@ -934,9 +966,11 @@ FDIT_API cudaError_t fdit_sage_attn_qkv_bf16(
     __half*   v_f16        = reinterpret_cast<__half*>(p);   p += align256(H * n_pad_sz * kSG_D * sizeof(__half));
     float*    k_summary    = nullptr;
     float*    v_summary    = nullptr;
+    float*    k_sim        = nullptr;
     if (do_sol) {
         k_summary = reinterpret_cast<float*>(p); p += align256(H * static_cast<size_t>(n_kt) * kSG_D * sizeof(float));
-        v_summary = reinterpret_cast<float*>(p);
+        v_summary = reinterpret_cast<float*>(p); p += align256(H * static_cast<size_t>(n_kt) * kSG_D * sizeof(float));
+        if (do_sparge) k_sim = reinterpret_cast<float*>(p);
     }
 
     const __nv_bfloat16* qkv = static_cast<const __nv_bfloat16*>(qkv_bf16);
@@ -952,20 +986,51 @@ FDIT_API cudaError_t fdit_sage_attn_qkv_bf16(
 
     dim3 g_prep(static_cast<uint32_t>(n_kt), static_cast<uint32_t>(num_heads));
     sage_prep_kv_kernel<<<g_prep, 128, 0, stream>>>(
-        qkv, k_mean, v_max_u32, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, N, N_pad, num_heads);
+        qkv, k_mean, v_max_u32, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim, N, N_pad, num_heads);
 
     dim3 g_attn(static_cast<uint32_t>((static_cast<size_t>(N) + kSG_Br - 1u) / kSG_Br),
                 static_cast<uint32_t>(num_heads));
     if (do_sol) {
         sage_attn_int8_kernel<true><<<g_attn, 256, kSmemSolBytes, stream>>>(
-            qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary,
-            static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau);
+            qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
+            static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr);
     } else {
         sage_attn_int8_kernel<false><<<g_attn, 256, kSmemDenseBytes, stream>>>(
-            qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr,
-            static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f);
+            qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
+            static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f);
     }
     return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_sage_attn_qkv_bf16(
+    const void* qkv_bf16,
+    void* out_bf16,
+    void* workspace,
+    size_t workspace_bytes,
+    int32_t N,
+    int32_t num_heads,
+    int32_t enable_sol,
+    float sol_tau,
+    cudaStream_t stream)
+{
+    float k_sim_thr = (enable_sol == 2) ? 0.55f : 0.0f;
+    return launch_sage_attn_impl(qkv_bf16, out_bf16, workspace, workspace_bytes, N, num_heads,
+                                 enable_sol, sol_tau, k_sim_thr, stream);
+}
+
+FDIT_API cudaError_t fdit_sage_attn_qkv_sparge_bf16(
+    const void* qkv_bf16,
+    void* out_bf16,
+    void* workspace,
+    size_t workspace_bytes,
+    int32_t N,
+    int32_t num_heads,
+    float sol_tau,
+    float k_sim_thr,
+    cudaStream_t stream)
+{
+    return launch_sage_attn_impl(qkv_bf16, out_bf16, workspace, workspace_bytes, N, num_heads,
+                                 1, sol_tau, k_sim_thr, stream);
 }
 
 FDIT_API cudaError_t fdit_unpack_w4a8_to_i8(

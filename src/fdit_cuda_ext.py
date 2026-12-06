@@ -53,6 +53,20 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
     lib.fdit_sage_attn_workspace_bytes.restype = c_sz
     lib.fdit_sage_attn_qkv_bf16.argtypes = [c_vp, c_vp, c_vp, c_sz, c_i32, c_i32, c_i32, c_f32, c_vp]
     lib.fdit_sage_attn_qkv_bf16.restype = c_i32
+    lib.fdit_sage_attn_qkv_sparge_bf16.argtypes = [c_vp, c_vp, c_vp, c_sz, c_i32, c_i32, c_f32, c_f32, c_vp]
+    lib.fdit_sage_attn_qkv_sparge_bf16.restype = c_i32
+    lib.fdit_nvfp4_bscale_bytes.argtypes = [c_i32, c_i32]
+    lib.fdit_nvfp4_bscale_bytes.restype = c_sz
+    lib.fdit_nvfp4_is_supported.argtypes = []
+    lib.fdit_nvfp4_is_supported.restype = c_i32
+    lib.fdit_nvfp4_quant_bf16.argtypes = [c_vp, c_vp, c_vp, c_vp, c_vp, c_i32, c_i32, c_vp]
+    lib.fdit_nvfp4_quant_bf16.restype = c_i32
+    lib.fdit_swiglu_nvfp4_quant_bf16.argtypes = [c_vp, c_vp, c_vp, c_vp, c_vp, c_i32, c_i32, c_vp]
+    lib.fdit_swiglu_nvfp4_quant_bf16.restype = c_i32
+    lib.fdit_concat_swiglu_nvfp4_quant_bf16.argtypes = [c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_i32, c_i32, c_i32, c_vp]
+    lib.fdit_concat_swiglu_nvfp4_quant_bf16.restype = c_i32
+    lib.fdit_nvfp4_gemm_bf16.argtypes = [c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_f32, c_vp, c_vp, c_vp, c_vp, c_sz, c_i32, c_i32, c_i32, c_vp]
+    lib.fdit_nvfp4_gemm_bf16.restype = c_i32
     lib.fdit_unpack_w4a8_to_i8.argtypes = [c_vp, c_vp, c_vp, c_vp, c_i32, c_i32, c_vp]
     lib.fdit_unpack_w4a8_to_i8.restype = c_i32
     lib.fdit_unpack_w6a8_to_i8.argtypes = [c_vp, c_vp, c_vp, c_i32, c_i32, c_vp]
@@ -61,6 +75,8 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
     lib.fdit_flux3_create.restype = c_i32
     lib.fdit_flux3_set_attn_mode.argtypes = [c_vp, c_i32, c_f32, c_i32]
     lib.fdit_flux3_set_attn_mode.restype = None
+    lib.fdit_flux3_set_sparge_sim.argtypes = [c_vp, c_f32]
+    lib.fdit_flux3_set_sparge_sim.restype = None
     lib.fdit_flux3_get_stats.argtypes = [c_vp, ctypes.POINTER(FditFlux3Stats)]
     lib.fdit_flux3_get_stats.restype = c_i32
     lib.fdit_flux3_forward.argtypes = [
@@ -76,6 +92,7 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
 FDIT_ATTN_BF16_FA2 = 0
 FDIT_ATTN_SAGE_INT8 = 1
 FDIT_ATTN_SAGE_INT8_SOL = 2
+FDIT_ATTN_SAGE_INT8_SPARGE = 3
 
 
 class FditFlux3Stats(ctypes.Structure):
@@ -96,6 +113,7 @@ class FditFlux3Stats(ctypes.Structure):
         ("flow_map", ctypes.c_int32),
         ("txt_in_dim", ctypes.c_int32),
         ("arch", ctypes.c_int32),
+        ("nvfp4_layers", ctypes.c_int32),
     ]
 
 
@@ -209,6 +227,11 @@ class FditFlux3Runner:
         self._lib.fdit_flux3_set_attn_mode(
             self._handle, int(mode), float(sol_tau), 1 if keep_boundary else 0
         )
+
+    def set_sparge_sim(self, k_sim_thr: float = 0.55) -> None:
+        if not self._handle.value:
+            raise RuntimeError("FditFlux3Runner is closed")
+        self._lib.fdit_flux3_set_sparge_sim(self._handle, float(k_sim_thr))
 
     def stats(self) -> FditFlux3Stats:
         if not self._handle.value:

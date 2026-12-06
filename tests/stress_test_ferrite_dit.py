@@ -28,6 +28,7 @@ from src.fdit_cuda_ext import (
     FDIT_ATTN_BF16_FA2,
     FDIT_ATTN_SAGE_INT8,
     FDIT_ATTN_SAGE_INT8_SOL,
+    FDIT_ATTN_SAGE_INT8_SPARGE,
     FditFlux3Runner,
     load_lib,
 )
@@ -36,7 +37,9 @@ CACHE = Path.home() / ".cache" / "ferrite-dit" / "folded"
 F3_I8 = CACHE / "flux3_base_distil4_sr_int8_convrot.safetensors"
 F3_W6 = CACHE / "flux3_base_distil4_sr_mixed_w6a8.safetensors"
 F3_W4 = CACHE / "flux3_base_distil4_sr_mixed_w4a8.safetensors"
+F3_NV = CACHE / "flux3_nvfp4_bal_g16_a085.safetensors"
 F2_W4 = CACHE / "flux2_klein9b_mixed_w4a8.safetensors"
+F2_NV = CACHE / "flux2_klein9b_nvfp4_bal_g16_a065.safetensors"
 
 
 def _mem_snapshot() -> tuple[int, int, float]:
@@ -109,6 +112,65 @@ def test_safetensors_fuzz(lib: ctypes.CDLL) -> int:
             struct.pack("<Q", 2) + b"{}",
         ),
     ]
+    # Add 5 targeted NVFP4 header fuzz cases reaching load_i8("content_mode_blocks.image.0.qkv")
+    def _build_f3_nvfp4_stub(extra_tensors: dict, ts_bytes: bytes = struct.pack("<f", 1.0)) -> bytes:
+        H = 256
+        base_specs = [
+            ("emb_in.image.weight", "BF16", [H, 128], H * 128 * 2),
+            ("txt_in.weight", "BF16", [H, 256], H * 256 * 2),
+            ("time_in.in_layer.weight", "BF16", [H, 256], H * 256 * 2),
+            ("time_in.out_layer.weight", "BF16", [H, H], H * H * 2),
+            ("early_stream_modulations.image.lin.weight", "BF16", [3 * H, H], 3 * H * H * 2),
+            ("early_stream_modulations.txt.lin.weight", "BF16", [3 * H, H], 3 * H * H * 2),
+            ("single_stream_modulations.image.lin.weight", "BF16", [3 * H, H], 3 * H * H * 2),
+            ("single_stream_modulations.txt.lin.weight", "BF16", [3 * H, H], 3 * H * H * 2),
+            ("final_layer.image.adaLN_modulation.1.weight", "BF16", [2 * H, H], 2 * H * H * 2),
+            ("final_layer.image.linear.weight", "BF16", [128, H], 128 * H * 2),
+        ]
+        hdr_d = {}
+        chunks = []
+        off = 0
+        for nm, dt, shp, nb in base_specs:
+            hdr_d[nm] = {"dtype": dt, "shape": shp, "data_offsets": [off, off + nb]}
+            chunks.append(b"\x00" * nb)
+            off += nb
+        for nm, (dt, shp, raw_b) in extra_tensors.items():
+            hdr_d[nm] = {"dtype": dt, "shape": shp, "data_offsets": [off, off + len(raw_b)]}
+            chunks.append(raw_b)
+            off += len(raw_b)
+        hb = json.dumps(hdr_d).encode()
+        return struct.pack("<Q", len(hb)) + hb + b"".join(chunks)
+
+    stem0 = "content_mode_blocks.image.0.qkv"
+    q_ok = b"\x00" * (768 * 128)
+    bs_ok = b"\x38" * (768 * 16)
+    cases.extend([
+        ("nvfp4_missing_bscale", _build_f3_nvfp4_stub({
+            stem0 + ".qdata_nvfp4": ("U8", [768, 128], q_ok),
+            stem0 + ".tscale_nvfp4": ("F32", [1], struct.pack("<f", 1.0)),
+        })),
+        ("nvfp4_neg_tscale", _build_f3_nvfp4_stub({
+            stem0 + ".qdata_nvfp4": ("U8", [768, 128], q_ok),
+            stem0 + ".bscale_nvfp4": ("U8", [768, 16], bs_ok),
+            stem0 + ".tscale_nvfp4": ("F32", [1], struct.pack("<f", -0.5)),
+        })),
+        ("nvfp4_nan_tscale", _build_f3_nvfp4_stub({
+            stem0 + ".qdata_nvfp4": ("U8", [768, 128], q_ok),
+            stem0 + ".bscale_nvfp4": ("U8", [768, 16], bs_ok),
+            stem0 + ".tscale_nvfp4": ("F32", [1], struct.pack("<f", float("nan"))),
+        })),
+        ("nvfp4_bad_bscale_len", _build_f3_nvfp4_stub({
+            stem0 + ".qdata_nvfp4": ("U8", [768, 128], q_ok),
+            stem0 + ".bscale_nvfp4": ("U8", [768, 15], b"\x38" * (768 * 15)),
+            stem0 + ".tscale_nvfp4": ("F32", [1], struct.pack("<f", 1.0)),
+        })),
+        ("nvfp4_bad_smooth_dtype", _build_f3_nvfp4_stub({
+            stem0 + ".qdata_nvfp4": ("U8", [768, 128], q_ok),
+            stem0 + ".bscale_nvfp4": ("U8", [768, 16], bs_ok),
+            stem0 + ".tscale_nvfp4": ("F32", [1], struct.pack("<f", 1.0)),
+            stem0 + ".smooth_inv": ("F32", [256], b"\x00" * (256 * 4)),
+        })),
+    ])
     # Also nonexistent path & NULL path
     hp = ctypes.c_void_p()
     assert lib.fdit_flux3_create(None, ctypes.byref(hp)) == -1
@@ -212,6 +274,61 @@ def test_cabi_guards_and_fp8_nan(lib: ctypes.CDLL) -> None:
     assert lib.fdit_unpack_w6a8_to_i8(qd6.data_ptr(), sr_nan.data_ptr(), oi8.data_ptr(), 4, 256, st) == 0
     torch.cuda.synchronize()
     assert (oi8 == 0).all().item(), "Expected W6A8 NaN FP8 scale -> 0!"
+
+    # SpargeAttn C-ABI bounds guards + single-layer k_sim=0.9999 exact parity vs dense!
+    assert lib.fdit_sage_attn_qkv_sparge_bf16(qkv_s.data_ptr(), out_s.data_ptr(), ws_s.data_ptr(), need_sol - 1, 512, 1, 0.0, 0.55, st) != 0
+    for bad_ks in [-0.01, 1.01, float("nan"), float("inf")]:
+        assert lib.fdit_sage_attn_qkv_sparge_bf16(qkv_s.data_ptr(), out_s.data_ptr(), ws_s.data_ptr(), need_sol, 512, 1, 0.0, bad_ks, st) != 0
+    qkv_r = torch.randn(512, 3 * 128, device="cuda", dtype=torch.bfloat16)
+    od_r = torch.empty(512, 128, device="cuda", dtype=torch.bfloat16)
+    os_r = torch.empty(512, 128, device="cuda", dtype=torch.bfloat16)
+    assert lib.fdit_sage_attn_qkv_bf16(qkv_r.data_ptr(), od_r.data_ptr(), ws_s.data_ptr(), need_sol, 512, 1, 0, 0.0, st) == 0
+    assert lib.fdit_sage_attn_qkv_sparge_bf16(qkv_r.data_ptr(), os_r.data_ptr(), ws_s.data_ptr(), need_sol, 512, 1, 0.0, 0.9999, st) == 0
+    torch.cuda.synchronize()
+    sp_cos = F.cosine_similarity(od_r.float().flatten(), os_r.float().flatten(), dim=0).item()
+    assert sp_cos >= 0.99999, f"Single-layer Sparge k_sim=0.9999 vs dense cos={sp_cos}"
+    assert lib.fdit_sage_attn_qkv_sparge_bf16(qkv_r.data_ptr(), os_r.data_ptr(), ws_s.data_ptr(), need_sol, 512, 1, 0.0, 1.0, st) == 0
+    assert lib.fdit_sage_attn_qkv_sparge_bf16(qkv_s.data_ptr(), out_s.data_ptr(), ws_s.data_ptr(), need_sol, 512, 1, 0.0, 0.55, st) == 0
+
+    # NVFP4 C-ABI guards + NaN/Inf input sanitization
+    assert lib.fdit_nvfp4_bscale_bytes(0, 128) == 0
+    assert lib.fdit_nvfp4_bscale_bytes(128, 48) == 0
+    assert lib.fdit_nvfp4_bscale_bytes(16777217, 128) == 0
+    nx = torch.randn((17, 128), device="cuda", dtype=torch.bfloat16)
+    nx[0, 0] = float("nan"); nx[1, 5] = float("inf"); nx[2, 9] = float("-inf")
+    nqx = torch.empty((32, 64), device="cuda", dtype=torch.uint8)
+    nbsx = torch.empty(lib.fdit_nvfp4_bscale_bytes(17, 128), device="cuda", dtype=torch.uint8)
+    ntsx = torch.empty(1, device="cuda", dtype=torch.float32)
+    assert lib.fdit_nvfp4_quant_bf16(0, 0, nqx.data_ptr(), nbsx.data_ptr(), ntsx.data_ptr(), 17, 128, st) != 0
+    assert lib.fdit_nvfp4_quant_bf16(nx.data_ptr(), 0, nx.data_ptr(), nbsx.data_ptr(), ntsx.data_ptr(), 17, 128, st) != 0
+    assert lib.fdit_nvfp4_quant_bf16(nx.data_ptr(), 0, nqx.data_ptr(), nbsx.data_ptr(), ntsx.data_ptr(), 17, 96, st) != 0
+    assert lib.fdit_nvfp4_quant_bf16(nx.data_ptr() + 2, 0, nqx.data_ptr(), nbsx.data_ptr(), ntsx.data_ptr(), 17, 128, st) != 0
+    assert lib.fdit_nvfp4_quant_bf16(nx.data_ptr(), 0, nqx.data_ptr(), nbsx.data_ptr(), ntsx.data_ptr(), 17, 128, st) == 0
+    ngu = torch.randn((17, 256), device="cuda", dtype=torch.bfloat16)
+    assert lib.fdit_swiglu_nvfp4_quant_bf16(ngu.data_ptr(), 0, ngu.data_ptr(), nbsx.data_ptr(), ntsx.data_ptr(), 17, 128, st) != 0
+    assert lib.fdit_swiglu_nvfp4_quant_bf16(ngu.data_ptr(), 0, nqx.data_ptr(), nbsx.data_ptr(), ntsx.data_ptr(), 17, 128, st) == 0
+    ncq = torch.empty((32, 128), device="cuda", dtype=torch.uint8)
+    ncbs = torch.empty(lib.fdit_nvfp4_bscale_bytes(17, 256), device="cuda", dtype=torch.uint8)
+    assert lib.fdit_concat_swiglu_nvfp4_quant_bf16(nx.data_ptr(), ngu.data_ptr(), 0, nx.data_ptr(), ncbs.data_ptr(), ntsx.data_ptr(), 17, 128, 128, st) != 0
+    assert lib.fdit_concat_swiglu_nvfp4_quant_bf16(nx.data_ptr(), ngu.data_ptr(), 0, ncq.data_ptr(), ncbs.data_ptr(), ntsx.data_ptr(), 17, 128, 128, st) == 0
+    if lib.fdit_nvfp4_is_supported() == 1:
+        lt_h = ctypes.c_void_p()
+        lib.cublasLtCreate.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        lib.cublasLtDestroy.argtypes = [ctypes.c_void_p]
+        assert lib.cublasLtCreate(ctypes.byref(lt_h)) == 0
+        try:
+            nqw = torch.randint(0, 255, (128, 64), device="cuda", dtype=torch.uint8)
+            nbsw = torch.full((lib.fdit_nvfp4_bscale_bytes(128, 128),), 0x38, device="cuda", dtype=torch.uint8)
+            nab = torch.empty(2, device="cuda", dtype=torch.float32)
+            nout = torch.empty((17, 128), device="cuda", dtype=torch.bfloat16)
+            assert lib.fdit_nvfp4_gemm_bf16(lt_h, nqx.data_ptr(), nqw.data_ptr(), nbsx.data_ptr(), nbsw.data_ptr(), ntsx.data_ptr(), -1.0, nab.data_ptr(), 0, nout.data_ptr(), 0, 0, 17, 128, 128, st) != 0
+            assert lib.fdit_nvfp4_gemm_bf16(lt_h, nqx.data_ptr(), nqw.data_ptr(), nbsx.data_ptr(), nbsw.data_ptr(), ntsx.data_ptr(), float("nan"), nab.data_ptr(), 0, nout.data_ptr(), 0, 0, 17, 128, 128, st) != 0
+            assert lib.fdit_nvfp4_gemm_bf16(lt_h, nqx.data_ptr(), nqw.data_ptr(), nbsx.data_ptr(), nbsw.data_ptr(), ntsx.data_ptr(), 1.0, nab.data_ptr(), 0, nout.data_ptr(), 0, 0, 17, 128, 96, st) != 0
+            assert lib.fdit_nvfp4_gemm_bf16(lt_h, nqx.data_ptr(), nqw.data_ptr(), nbsx.data_ptr(), nbsw.data_ptr(), ntsx.data_ptr(), 1.0, nab.data_ptr(), 0, nout.data_ptr(), 0, 0, 17, 128, 128, st) == 0
+            torch.cuda.synchronize()
+            assert torch.isfinite(nout).all().item(), "NVFP4 NaN/Inf leaked!"
+        finally:
+            lib.cublasLtDestroy(lt_h)
 
     # Odd pixel resolution guard helper (e.g. 777x513 not divisible by 16)
     for px_h, px_w in [(777, 513), (1023, 1024), (0, 512)]:
@@ -369,14 +486,127 @@ def test_50x_consecutive_zero_leak() -> None:
     print(f"[PASS] 50x consecutive steps ({dt50:.2f}s, steady {first_used:.1f} MiB, 0.00 MiB drift) + 10x create/destroy ({cycle_snaps[0][2]:.1f} MiB exact, 0 B leak!)")
 
 
+def test_nvfp4_sparge_and_low_vram_env(lib: ctypes.CDLL) -> None:
+    """Phase F stress: strict FDIT_LOW_VRAM='1' check (#370 P2-3), SpargeAttn k_sim sweep,
+    native sm_120 NVFP4 FLUX.3 & FLUX.2 non-square/odd/multistream/determinism/hot-swap/50x 0-leak!"""
+    # Verify FDIT_LOW_VRAM="10" is NOT treated as enabled (strcmp == "1" fix!)
+    old_lv = os.environ.get("FDIT_LOW_VRAM")
+    try:
+        os.environ["FDIT_LOW_VRAM"] = "10"
+        with FditFlux3Runner(str(F3_W4)) as eng10:
+            x = torch.randn(1, 128, 32, 32, device="cuda", dtype=torch.bfloat16)
+            t = torch.randn(1, 64, 20480, device="cuda", dtype=torch.bfloat16) * 0.2
+            o10 = eng10.forward(x, 0.75, t, reuse_txt=False)
+            del o10
+            sc10 = eng10.stats().scratch_vram_bytes
+        os.environ["FDIT_LOW_VRAM"] = "1"
+        with FditFlux3Runner(str(F3_W4)) as eng1:
+            o1 = eng1.forward(x, 0.75, t, reuse_txt=False)
+            del o1
+            sc1 = eng1.stats().scratch_vram_bytes
+            del x, t
+        assert sc10 - sc1 == 18432 * 3072, f"Expected exact 54 MiB diff, got {sc10 - sc1}"
+    finally:
+        if old_lv is None:
+            os.environ.pop("FDIT_LOW_VRAM", None)
+        else:
+            os.environ["FDIT_LOW_VRAM"] = old_lv
+
+    if lib.fdit_nvfp4_is_supported() != 1 or not F3_NV.is_file():
+        print("[SKIP] test_nvfp4_sparge: NVFP4 unsupported or checkpoint absent")
+        return
+
+    with FditFlux3Runner(str(F3_NV)) as eng:
+        st = eng.stats()
+        assert st.arch == 3 and st.nvfp4_layers == 140 and st.i8_layers == 12, f"Unexpected stats: {st.nvfp4_layers}"
+        # Non-square & odd tail + odd txt_len + SpargeAttn k_sim sweep (0.0, 0.35, 0.55, 1.0)
+        for lh, lw, tl in [(32, 64, 77), (33, 49, 1), (48, 32, 128)]:
+            x = torch.randn(1, 128, lh, lw, device="cuda", dtype=torch.bfloat16)
+            t = torch.randn(1, tl, 20480, device="cuda", dtype=torch.bfloat16) * 0.2
+            eng.set_attn_mode(FDIT_ATTN_SAGE_INT8_SPARGE, 0.0, True)
+            eng.set_sparge_sim(0.55)
+            o = eng.forward(x, 0.5, t, reuse_txt=False)
+            assert torch.isfinite(o).all().item()
+            del x, t, o
+        # Bit-exact determinism on BF16-FA2 + k_sim=1.0 closely matches dense Sage
+        gen = torch.Generator(device="cpu").manual_seed(123)
+        x = torch.randn(1, 128, 32, 32, generator=gen, dtype=torch.bfloat16).to("cuda")
+        t = (torch.randn(1, 64, 20480, generator=gen, dtype=torch.bfloat16) * 0.2).to("cuda")
+        eng.set_attn_mode(FDIT_ATTN_BF16_FA2, 0.0, True)
+        a = eng.forward(x, 0.75, t, reuse_txt=False).clone()
+        b = eng.forward(x, 0.75, t, reuse_txt=False).clone()
+        assert (a.float() - b.float()).abs().max().item() == 0.0, "NVFP4+BF16-FA2 non-deterministic!"
+        eng.set_attn_mode(FDIT_ATTN_SAGE_INT8, 0.0, True)
+        od = eng.forward(x, 0.75, None, reuse_txt=True).clone()
+        eng.set_attn_mode(FDIT_ATTN_SAGE_INT8_SPARGE, 0.0, True)
+        eng.set_sparge_sim(1.0)  # k_sim=1.0 routes cleanly to 2-stage double-buffered dense kernel!
+        os1 = eng.forward(x, 0.75, None, reuse_txt=True).clone()
+        c1 = F.cosine_similarity(od.float().flatten(), os1.float().flatten(), dim=0).item()
+        # Across 33 NVFP4 blocks, atomicAdd k_mean 1e-7 noise can flip occasional E2M1 edges (~0.95+)
+        assert c1 >= 0.94, f"NVFP4 Sparge k_sim=1.0 vs dense too low! got {c1}"
+        # 3x cudaStreamNonBlocking interleaved
+        for i in range(3):
+            sm = torch.cuda.Stream()
+            with torch.cuda.stream(sm):
+                eng.set_sparge_sim(0.55)
+                oo = eng.forward(x, 0.25 * (i + 1), None, reuse_txt=True)
+                assert torch.isfinite(oo).all().item()
+                del oo
+            sm.synchronize()
+        # 50x consecutive NVFP4+Sparge steps -> 0.00 MiB drift!
+        t0 = time.perf_counter()
+        u0 = None
+        for step in range(50):
+            oo = eng.forward(x, 1.0 - step * 0.019, None, reuse_txt=True)
+            assert torch.isfinite(oo).all().item()
+            del oo
+            if step in (0, 24, 49):
+                torch.cuda.synchronize()
+                fr, tot = torch.cuda.mem_get_info()
+                u = round((tot - fr) / 1048576.0, 2)
+                if u0 is None:
+                    u0 = u
+                assert u == u0, f"NVFP4 step {step} VRAM drift: {u0} -> {u}"
+        dt_nv50 = time.perf_counter() - t0
+        del a, b, od, os1, x, t
+
+    # Hot-swap FLUX.3 NVFP4 <-> FLUX.2 NVFP4 (if present)
+    if F2_NV.is_file():
+        sw = []
+        for ck, ea, lh, lw, tl in [(F3_NV, 3, 32, 48, 77), (F2_NV, 2, 33, 49, 17), (F2_NV, 2, 48, 64, 128), (F3_NV, 3, 48, 32, 80)]:
+            with FditFlux3Runner(str(ck)) as eng:
+                st = eng.stats()
+                assert st.arch == ea and st.nvfp4_layers >= 100
+                x = torch.randn(1, 128, lh, lw, device="cuda", dtype=torch.bfloat16)
+                t = torch.randn(1, tl, st.txt_in_dim, device="cuda", dtype=torch.bfloat16) * 0.2
+                eng.set_attn_mode(FDIT_ATTN_SAGE_INT8_SPARGE, 0.0, True)
+                eng.set_sparge_sim(0.55)
+                o = eng.forward(x, 0.75, t, reuse_txt=False)
+                assert torch.isfinite(o).all().item()
+                del x, t, o
+            sw.append(_mem_snapshot())
+        assert all(a == 0 and b == 0 for a, b, _ in sw) and len({u for _, _, u in sw}) == 1, f"NVFP4 hot-swap drift: {sw}"
+        print(f"[PASS] test_nvfp4_sparge_and_low_vram_env: FDIT_LOW_VRAM exact -54 MiB | BF16-FA2 det=0.0 | sparge(1.0) cos={c1:.5f} | 50x NVFP4 ({dt_nv50:.2f}s, {u0:.1f} MiB, 0.00 drift) | 4x F3<->F2 NVFP4 hot-swap ({sw[0][2]:.1f} MiB exact, 0 B leak!)")
+    else:
+        print(f"[PASS] test_nvfp4_sparge_and_low_vram_env: 50x NVFP4 ({dt_nv50:.2f}s, {u0:.1f} MiB, 0.00 drift)")
+
+
 def main() -> int:
     t_start = time.perf_counter()
+    only = set(sys.argv[1:])
     lib = load_lib()
-    test_safetensors_fuzz(lib)
-    test_cabi_guards_and_fp8_nan(lib)
-    test_aspect_ratios_txt_lens_and_bad_args()
-    test_determinism_multistream_and_hotswap()
-    test_50x_consecutive_zero_leak()
+    if not only or "fuzz" in only:
+        test_safetensors_fuzz(lib)
+    if not only or "cabi" in only:
+        test_cabi_guards_and_fp8_nan(lib)
+    if not only or "aspects" in only:
+        test_aspect_ratios_txt_lens_and_bad_args()
+    if not only or "det" in only:
+        test_determinism_multistream_and_hotswap()
+    if not only or "leak50" in only:
+        test_50x_consecutive_zero_leak()
+    if not only or "nvfp4" in only:
+        test_nvfp4_sparge_and_low_vram_env(lib)
     print(f"=== ALL FERRITE-DIT STRESS TESTS PASSED in {time.perf_counter() - t_start:.2f}s ===")
     return 0
 

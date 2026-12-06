@@ -22,6 +22,7 @@ add_library(ferrite_dit SHARED
   src/fdit_convrot_fwht256.cu
   src/fdit_flux3_ops.cu
   src/fdit_int8_gemm.cu
+  src/fdit_nvfp4.cu
   src/fdit_sage_attn.cu
   src/fdit_flux3_engine.cpp
 )

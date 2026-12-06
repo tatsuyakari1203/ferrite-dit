@@ -155,6 +155,19 @@ FDIT_API cudaError_t fdit_sage_attn_qkv_bf16(
     float sol_tau,
     cudaStream_t stream);
 
+/* SpargeAttn variant: force-keeps K tiles whose self-similarity ||mean(K)||/mean(||K||) < k_sim_thr
+ * (e.g. 0.55) so sharp ink edges / fine text strokes are never falsely pruned by mean pooling! */
+FDIT_API cudaError_t fdit_sage_attn_qkv_sparge_bf16(
+    const void* qkv_bf16,
+    void* out_bf16,
+    void* workspace,
+    size_t workspace_bytes,
+    int32_t N,
+    int32_t num_heads,
+    float sol_tau,
+    float k_sim_thr,
+    cudaStream_t stream);
+
 /* On-GPU grouped W4A8 (4-bit Lloyd-Max + FP8 g16) & W6A8 (6-bit uniform + FP8 g16) -> INT8 unpack. */
 FDIT_API cudaError_t fdit_unpack_w4a8_to_i8(
     const void* qdata, const void* s_rel_fp8, const float* codebook_f32,
@@ -173,6 +186,45 @@ FDIT_API cudaError_t fdit_w4a8_gemm_bf16(
 FDIT_API cudaError_t fdit_w6a8_gemm_bf16(
     const int8_t* q_x, const void* q_w6, const void* s_rel_fp8,
     const float* scale_x, const float* scale_w, const void* residual_bf16, void* out_bf16,
+    int32_t M, int32_t N, int32_t K, cudaStream_t stream);
+
+/* ---- Phase F Native sm_120 NVFP4 (W4A4 E2M1 + UE4M3 g16, SmoothQuant-ready) ---- */
+
+/* Bytes required for cuBLASLt 32x4x4-swizzled UE4M3 block scales of shape [rows, K]. */
+FDIT_API size_t fdit_nvfp4_bscale_bytes(int32_t rows, int32_t K);
+
+/* Returns 1 if active CUDA device supports native NVFP4 cuBLASLt (cc >= 120), else 0. */
+FDIT_API int32_t fdit_nvfp4_is_supported(void);
+
+/* Zero-sync dynamic BF16 [M, K] (* optional inv_smooth_bf16[K]) -> packed E2M1 [pad16(M), K/2]
+ * + swizzled UE4M3 block scales + device F32 tensor scale (no FWHT-256 rotation!). */
+FDIT_API cudaError_t fdit_nvfp4_quant_bf16(
+    const void* x_bf16, const void* inv_smooth_bf16,
+    void* q_out_u8, void* bscale_out_u8, float* tscale_dev_f32,
+    int32_t M, int32_t K, cudaStream_t stream);
+
+/* Fused SwiGLU ([M, 2*K] -> silu(gate)*up [* inv_smooth[K]]) -> dynamic NVFP4. */
+FDIT_API cudaError_t fdit_swiglu_nvfp4_quant_bf16(
+    const void* x_gate_up_bf16, const void* inv_smooth_bf16,
+    void* q_out_u8, void* bscale_out_u8, float* tscale_dev_f32,
+    int32_t M, int32_t K, cudaStream_t stream);
+
+/* Fused Concat+SwiGLU ([attn[M,H] | silu(gate)*up[M,mlp_h]] [* inv_smooth[H+mlp_h]]) -> NVFP4. */
+FDIT_API cudaError_t fdit_concat_swiglu_nvfp4_quant_bf16(
+    const void* attn_bf16, const void* mlp_gu_bf16, const void* inv_smooth_bf16,
+    void* q_out_u8, void* bscale_out_u8, float* tscale_dev_f32,
+    int32_t M, int32_t H, int32_t mlp_h, cudaStream_t stream);
+
+/* Native sm_120 cuBLASLt NVFP4 GEMM: out_bf16[M,N] = (q_x @ q_w^T) * (*ts_x * ts_w) [+ residual].
+ * Cleanly returns cudaErrorNotSupported on sm_86. Zero host synchronization! */
+FDIT_API cudaError_t fdit_nvfp4_gemm_bf16(
+    void* cublaslt_handle,
+    const void* q_x_u8, const void* q_w_u8,
+    const void* bs_x_u8, const void* bs_w_u8,
+    const float* tscale_x_dev_f32, float tscale_w_host_f32,
+    float* alpha_beta_dev_2f32,
+    const void* residual_bf16, void* out_bf16,
+    void* lt_ws, size_t lt_ws_bytes,
     int32_t M, int32_t N, int32_t K, cudaStream_t stream);
 
 /* Gated residual add: x[0..rows, c] += out[0..rows, c] * gate[c] (in-place on span pointers). */
@@ -225,6 +277,7 @@ typedef struct FditFlux3Stats {
     int32_t flow_map;
     int32_t txt_in_dim;          /* FLUX.3: 20480; FLUX.2 Klein 9B: 12288 */
     int32_t arch;                /* FDIT_ARCH_FLUX3 (3) or FDIT_ARCH_FLUX2 (2) */
+    int32_t nvfp4_layers;        /* Native sm_120 NVFP4 (W4A4 E2M1 + UE4M3 g16) layers */
 } FditFlux3Stats;
 
 #define FDIT_ARCH_FLUX2         2
@@ -233,7 +286,8 @@ typedef struct FditFlux3Stats {
 /* Built-in attention modes for fdit_flux3_set_attn_mode: */
 #define FDIT_ATTN_BF16_FA2      0  /* Pure BF16 mma.sync.m16n8k16 FlashAttention-2 */
 #define FDIT_ATTN_SAGE_INT8     1  /* Native INT8 mma.sync.m16n8k32.s8 SageAttention (default!) */
-#define FDIT_ATTN_SAGE_INT8_SOL 2  /* Native INT8 SageAttention + Sol-Attn pooled block-skip */
+#define FDIT_ATTN_SAGE_INT8_SOL    2  /* Native INT8 SageAttention + Sol-Attn pooled block-skip */
+#define FDIT_ATTN_SAGE_INT8_SPARGE 3  /* Native INT8 SageAttention + Sol-Attn + SpargeAttn k_sim guard */
 
 /* Optional external attention callback (e.g. plug in INT8 SageAttention / sol_attn!). */
 typedef cudaError_t (*FditAttnCallback)(
@@ -241,6 +295,7 @@ typedef cudaError_t (*FditAttnCallback)(
 
 FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine** out_engine);
 FDIT_API void    fdit_flux3_set_attn_mode(FditFlux3Engine* engine, int32_t mode, float sol_tau, int32_t keep_boundary);
+FDIT_API void    fdit_flux3_set_sparge_sim(FditFlux3Engine* engine, float k_sim_thr);
 FDIT_API void    fdit_flux3_set_attn_callback(FditFlux3Engine* engine, FditAttnCallback cb, void* user_ctx);
 FDIT_API int32_t fdit_flux3_get_stats(const FditFlux3Engine* engine, FditFlux3Stats* out_stats);
 
