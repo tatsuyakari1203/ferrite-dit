@@ -621,6 +621,14 @@ struct FditFlux3Engine {
     {
         cudaError_t e;
         if (lin.kind == QuantKind::kNvfp4) {
+            if (nv_1pass_active && d_nv_layer_ts && lin.nv_slot >= 0 && lin.nv_slot < nvfp4_count) {
+                const float* ts_p = d_nv_layer_ts + lin.nv_slot;
+                e = fdit_adaln_nvfp4_quant_1pass_bf16(
+                    x_bf16, scale_bf16, shift_bf16, nullptr, nullptr, M, lin.smooth_inv,
+                    d_xq, d_nv_bs, ts_p, M, lin.in_f, 1e-6f, stream);
+                if (e != cudaSuccess) return e;
+                return run_nvfp4_gemm(lin, residual_bf16, out_bf16, M, stream, ts_p);
+            }
             e = fdit_adaln_bf16(x_bf16, scale_bf16, shift_bf16, tmp_bf16, M, lin.in_f, 1e-6f, stream);
             if (e != cudaSuccess) return e;
             return run_quant_linear_bf16(tmp_bf16, lin, residual_bf16, out_bf16, M, stream);
@@ -797,15 +805,27 @@ struct FditFlux3Engine {
 
         if (blk.lin1_qkv.kind == QuantKind::kNvfp4) {
             /* lin1_qkv & lin1_mlp are sliced from the same linear1 -> share 1x quant! (d_out is dead!) */
-            e = fdit_adaln_bf16(d_x_joint, sm + hb, sm, d_out, n_tot, H, 1e-6f, stream);
-            if (e != cudaSuccess) return e;
-            const float* ts_p = d_nv_ts;
-            e = quant_nvfp4_slot(d_out, blk.lin1_qkv.smooth_inv, blk.lin1_qkv.nv_slot, n_tot, H, stream, ts_p);
-            if (e != cudaSuccess) return e;
-            e = run_nvfp4_gemm(blk.lin1_qkv, nullptr, d_qkv, n_tot, stream, ts_p);
-            if (e != cudaSuccess) return e;
-            e = run_nvfp4_gemm(blk.lin1_mlp, nullptr, d_mlp, n_tot, stream, ts_p);
-            if (e != cudaSuccess) return e;
+            if (nv_1pass_active && d_nv_layer_ts && blk.lin1_qkv.nv_slot >= 0 && blk.lin1_qkv.nv_slot < nvfp4_count) {
+                const float* ts_p = d_nv_layer_ts + blk.lin1_qkv.nv_slot;
+                e = fdit_adaln_nvfp4_quant_1pass_bf16(
+                    d_x_joint, sm + hb, sm, nullptr, nullptr, n_tot, blk.lin1_qkv.smooth_inv,
+                    d_xq, d_nv_bs, ts_p, n_tot, H, 1e-6f, stream);
+                if (e != cudaSuccess) return e;
+                e = run_nvfp4_gemm(blk.lin1_qkv, nullptr, d_qkv, n_tot, stream, ts_p);
+                if (e != cudaSuccess) return e;
+                e = run_nvfp4_gemm(blk.lin1_mlp, nullptr, d_mlp, n_tot, stream, ts_p);
+                if (e != cudaSuccess) return e;
+            } else {
+                const float* ts_p = d_nv_ts;
+                e = fdit_adaln_bf16(d_x_joint, sm + hb, sm, d_out, n_tot, H, 1e-6f, stream);
+                if (e != cudaSuccess) return e;
+                e = quant_nvfp4_slot(d_out, blk.lin1_qkv.smooth_inv, blk.lin1_qkv.nv_slot, n_tot, H, stream, ts_p);
+                if (e != cudaSuccess) return e;
+                e = run_nvfp4_gemm(blk.lin1_qkv, nullptr, d_qkv, n_tot, stream, ts_p);
+                if (e != cudaSuccess) return e;
+                e = run_nvfp4_gemm(blk.lin1_mlp, nullptr, d_mlp, n_tot, stream, ts_p);
+                if (e != cudaSuccess) return e;
+            }
         } else {
             e = fdit_adaln_convrot_quant_i8_bf16(d_x_joint, sm + hb, sm, d_xq, d_xsc, n_tot, H, 1e-6f, stream);
             if (e != cudaSuccess) return e;
@@ -877,6 +897,20 @@ struct FditFlux3Engine {
             e = run_i8_linear(d_xq, d_xsc, blk.qkv, nullptr, d_qkv, M, stream);
             if (e != cudaSuccess) return e;
             e = run_i8_linear(d_xq, d_xsc, blk.mlp_in, nullptr, d_mlp, M, stream);
+            if (e != cudaSuccess) return e;
+        } else if (qkv_fp4 && mlp_fp4 && blk.shared_in_nvfp4_smooth &&
+                   nv_1pass_active && d_nv_layer_ts && blk.qkv.nv_slot >= 0 && blk.qkv.nv_slot < nvfp4_count) {
+            /* Fused AdaLN + NVFP4 1-pass quant: 1 kernel launch replacing 3! */
+            const float* ts_p = d_nv_layer_ts + blk.qkv.nv_slot;
+            const void* scale1 = (mod1_bf16 && span0_len < M) ? (static_cast<const uint8_t*>(mod1_bf16) + h_bytes) : nullptr;
+            const void* shift1 = (mod1_bf16 && span0_len < M) ? mod1_bf16 : nullptr;
+            e = fdit_adaln_nvfp4_quant_1pass_bf16(
+                x_bf16, scale0, shift0, scale1, shift1, span0_len, blk.qkv.smooth_inv,
+                d_xq, d_nv_bs, ts_p, M, H, 1e-6f, stream);
+            if (e != cudaSuccess) return e;
+            e = run_nvfp4_gemm(blk.qkv, nullptr, d_qkv, M, stream, ts_p);
+            if (e != cudaSuccess) return e;
+            e = run_nvfp4_gemm(blk.mlp_in, nullptr, d_mlp, M, stream, ts_p);
             if (e != cudaSuccess) return e;
         } else {
             /* d_out [M, H] is 100% dead at start of block -> zero extra VRAM for AdaLN output! */

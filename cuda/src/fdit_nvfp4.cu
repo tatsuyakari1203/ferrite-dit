@@ -78,6 +78,16 @@ static __device__ __forceinline__ void atomic_max_pos_f32(uint32_t* addr, float 
     atomicMax(addr, bits); /* Valid for non-negative IEEE-754 floats! */
 }
 
+/* Bit-exact clone of fdit_flux3_ops.cu warp_sum (xor butterfly) so fused AdaLN matches adaln_bf16_kernel. */
+static __device__ __forceinline__ float warp_sum(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+}
+
 static __device__ __forceinline__ float warp_max_f32(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -467,6 +477,222 @@ __global__ void nvfp4_concat_swiglu_quant_kernel(
     pack_16_to_nvfp4(v, ts, &q_u2, &bs_u8);
     *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = q_u2;
     bs_out[bs_idx] = bs_u8;
+}
+
+/* ---- Fused AdaLN + NVFP4 1-pass quant (register-resident, ng <= 256) ---- */
+__global__ void nvfp4_adaln_quant_1pass_reg_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ scale0,
+    const __nv_bfloat16* __restrict__ shift0,
+    const __nv_bfloat16* __restrict__ scale1,
+    const __nv_bfloat16* __restrict__ shift1,
+    int32_t span0_len,
+    const __nv_bfloat16* __restrict__ inv_s,
+    const float* __restrict__ d_tscale,
+    uint8_t* __restrict__ q_out,
+    uint8_t* __restrict__ bs_out,
+    int32_t M, int32_t M_pad16, int32_t M_pad128, int32_t K, float eps)
+{
+    int32_t ng = K >> 4;
+    int32_t n_col_blocks = (ng + 3) >> 2;
+    int32_t r = static_cast<int32_t>(blockIdx.x);
+    int32_t g = static_cast<int32_t>(threadIdx.x);
+    if (r >= M_pad128) return;
+
+    if (r >= M) {
+        if (g < ng) {
+            bs_out[swizzle_bscale_idx(r, g, n_col_blocks)] = 0u;
+            if (r < M_pad16)
+                *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = make_uint2(0u, 0u);
+        }
+        return;
+    }
+
+    /* Pass 1: load x once into registers (kept warm for Pass 3). */
+    int32_t k0 = g << 4;
+    const __nv_bfloat16* xp = x + static_cast<int64_t>(r) * K + k0;
+    float v[16];
+    if (g < ng) {
+        load_bf16x8(xp,     v);
+        load_bf16x8(xp + 8, v + 8);
+    }
+    /* Bit-exact adaln_bf16_kernel reduction: element-wise stride-256 sum + xor-butterfly warp_sum. */
+    const __nv_bfloat16* xr = x + static_cast<int64_t>(r) * K;
+    float ls2 = 0.0f;
+    for (int32_t c = threadIdx.x; c < K; c += blockDim.x) ls2 += __bfloat162float(xr[c]);
+    ls2 = warp_sum(ls2);
+    __shared__ float s_w[8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int n_warps = blockDim.x >> 5;
+    if (lane == 0) s_w[warp] = ls2;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < n_warps) ? s_w[lane] : 0.0f;
+        w = warp_sum(w);
+        if (lane == 0) s_w[0] = w;
+    }
+    __syncthreads();
+    float mean = s_w[0] / static_cast<float>(K);
+    __syncthreads();
+
+    /* Pass 2: exact two-pass variance, same order as adaln_bf16_kernel. */
+    float lv = 0.0f;
+    for (int32_t c = threadIdx.x; c < K; c += blockDim.x) {
+        float d = __bfloat162float(xr[c]) - mean;
+        lv = fmaf(d, d, lv);
+    }
+    lv = warp_sum(lv);
+    if (lane == 0) s_w[warp] = lv;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < n_warps) ? s_w[lane] : 0.0f;
+        w = warp_sum(w);
+        if (lane == 0) s_w[0] = w;
+    }
+    __syncthreads();
+    float istd = rsqrtf(s_w[0] / static_cast<float>(K) + eps);
+    __syncthreads();
+
+    if (g >= ng) return;
+
+    /* Pass 3: AdaLN + optional inv_smooth + quantize/pack. */
+    const __nv_bfloat16* sc_p = (scale1 != nullptr && r >= span0_len) ? scale1 : scale0;
+    const __nv_bfloat16* sh_p = (scale1 != nullptr && r >= span0_len) ? shift1 : shift0;
+    float y[16];
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float sc_t[8], sh_t[8];
+        load_bf16x8(sc_p + k0 + h * 8, sc_t);
+        load_bf16x8(sh_p + k0 + h * 8, sh_t);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int i = h * 8 + j;
+            y[i] = fmaf((v[i] - mean) * istd, 1.0f + sc_t[j], sh_t[j]);
+            y[i] = __bfloat162float(__float2bfloat16(y[i]));
+        }
+    }
+    if (inv_s != nullptr) {
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float s_t[8];
+            load_bf16x8(inv_s + k0 + h * 8, s_t);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) y[h * 8 + j] *= s_t[j];
+        }
+    }
+    float ts = *d_tscale;
+    if (!isfinite(ts) || !(ts > 0.0f)) ts = 1.0f;
+    uint2 q_u2;
+    uint8_t bs_u8;
+    pack_16_to_nvfp4(y, ts, &q_u2, &bs_u8);
+    *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = q_u2;
+    bs_out[swizzle_bscale_idx(r, g, n_col_blocks)] = bs_u8;
+}
+
+/* ---- Fused AdaLN + NVFP4 1-pass quant (generic fallback, ng > 256) ---- */
+__global__ void nvfp4_adaln_quant_1pass_wide_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ scale0,
+    const __nv_bfloat16* __restrict__ shift0,
+    const __nv_bfloat16* __restrict__ scale1,
+    const __nv_bfloat16* __restrict__ shift1,
+    int32_t span0_len,
+    const __nv_bfloat16* __restrict__ inv_s,
+    const float* __restrict__ d_tscale,
+    uint8_t* __restrict__ q_out,
+    uint8_t* __restrict__ bs_out,
+    int32_t M, int32_t M_pad16, int32_t M_pad128, int32_t K, float eps)
+{
+    int32_t ng = K >> 4;
+    int32_t n_col_blocks = (ng + 3) >> 2;
+    int32_t r = static_cast<int32_t>(blockIdx.x);
+    if (r >= M_pad128) return;
+
+    if (r >= M) {
+        for (int32_t g = threadIdx.x; g < ng; g += blockDim.x) {
+            bs_out[swizzle_bscale_idx(r, g, n_col_blocks)] = 0u;
+            if (r < M_pad16)
+                *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = make_uint2(0u, 0u);
+        }
+        return;
+    }
+
+    /* Bit-exact adaln_bf16_kernel reduction: element-wise stride-256 sum + xor-butterfly warp_sum. */
+    const __nv_bfloat16* xr = x + static_cast<int64_t>(r) * K;
+    float ls = 0.0f;
+    for (int32_t c = threadIdx.x; c < K; c += blockDim.x) ls += __bfloat162float(xr[c]);
+    ls = warp_sum(ls);
+    __shared__ float s_w[8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int n_warps = blockDim.x >> 5;
+    if (lane == 0) s_w[warp] = ls;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < n_warps) ? s_w[lane] : 0.0f;
+        w = warp_sum(w);
+        if (lane == 0) s_w[0] = w;
+    }
+    __syncthreads();
+    float mean = s_w[0] / static_cast<float>(K);
+    __syncthreads();
+
+    /* Pass 2: variance, same order as adaln_bf16_kernel. */
+    float lv = 0.0f;
+    for (int32_t c = threadIdx.x; c < K; c += blockDim.x) {
+        float d = __bfloat162float(xr[c]) - mean;
+        lv = fmaf(d, d, lv);
+    }
+    lv = warp_sum(lv);
+    if (lane == 0) s_w[warp] = lv;
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < n_warps) ? s_w[lane] : 0.0f;
+        w = warp_sum(w);
+        if (lane == 0) s_w[0] = w;
+    }
+    __syncthreads();
+    float istd = rsqrtf(s_w[0] / static_cast<float>(K) + eps);
+    __syncthreads();
+
+    /* Pass 3: AdaLN + quantize/pack. */
+    const __nv_bfloat16* sc_p = (scale1 != nullptr && r >= span0_len) ? scale1 : scale0;
+    const __nv_bfloat16* sh_p = (scale1 != nullptr && r >= span0_len) ? shift1 : shift0;
+    float ts = *d_tscale;
+    if (!isfinite(ts) || !(ts > 0.0f)) ts = 1.0f;
+    for (int32_t g = threadIdx.x; g < ng; g += blockDim.x) {
+        int32_t k0 = g << 4;
+        const __nv_bfloat16* xp = x + static_cast<int64_t>(r) * K + k0;
+        float v[16];
+        load_bf16x8(xp,     v);
+        load_bf16x8(xp + 8, v + 8);
+        float y[16];
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float sc_t[8], sh_t[8];
+            load_bf16x8(sc_p + k0 + h * 8, sc_t);
+            load_bf16x8(sh_p + k0 + h * 8, sh_t);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int i = h * 8 + j;
+                y[i] = fmaf((v[i] - mean) * istd, 1.0f + sc_t[j], sh_t[j]);
+                y[i] = __bfloat162float(__float2bfloat16(y[i]));
+            }
+        }
+        if (inv_s != nullptr) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                float s_t[8];
+                load_bf16x8(inv_s + k0 + h * 8, s_t);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) y[h * 8 + j] *= s_t[j];
+            }
+        }
+        uint2 q_u2;
+        uint8_t bs_u8;
+        pack_16_to_nvfp4(y, ts, &q_u2, &bs_u8);
+        *reinterpret_cast<uint2*>(q_out + (static_cast<int64_t>(r) * ng + g) * 8LL) = q_u2;
+        bs_out[swizzle_bscale_idx(r, g, n_col_blocks)] = bs_u8;
+    }
 }
 
 __global__ void nvfp4_prep_alpha_beta_kernel(
@@ -942,6 +1168,82 @@ FDIT_API cudaError_t fdit_concat_swiglu_nvfp4_quant_1pass_bf16(
         static_cast<uint8_t*>(q_out_u8),
         static_cast<uint8_t*>(bscale_out_u8),
         M, m_pad16, m_pad128, H, mlp_h);
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_adaln_nvfp4_quant_1pass_bf16(
+    const void* x_bf16,
+    const void* scale0_bf16,
+    const void* shift0_bf16,
+    const void* scale1_bf16,
+    const void* shift1_bf16,
+    int32_t span0_len,
+    const void* inv_smooth_bf16,
+    void* q_out_u8,
+    void* bscale_out_u8,
+    const float* cached_tscale_dev_f32,
+    int32_t M,
+    int32_t K,
+    float eps,
+    cudaStream_t stream)
+{
+    if (!x_bf16 || !scale0_bf16 || !shift0_bf16 || !q_out_u8 || !bscale_out_u8 || !cached_tscale_dev_f32)
+        return cudaErrorInvalidValue;
+    if ((scale1_bf16 == nullptr) != (shift1_bf16 == nullptr)) return cudaErrorInvalidValue;
+    if (scale1_bf16 != nullptr && (span0_len < 0 || span0_len > M)) return cudaErrorInvalidValue;
+    if (M <= 0 || K <= 0 || (K & 63) != 0 || M > kNvfp4MaxM || K > kNvfp4MaxK || !isfinite(eps) || eps < 0.0f)
+        return cudaErrorInvalidValue;
+    if (q_out_u8 == bscale_out_u8 ||
+        x_bf16 == q_out_u8 || scale0_bf16 == q_out_u8 || shift0_bf16 == q_out_u8 ||
+        scale1_bf16 == q_out_u8 || shift1_bf16 == q_out_u8 ||
+        (inv_smooth_bf16 != nullptr && inv_smooth_bf16 == q_out_u8) ||
+        x_bf16 == bscale_out_u8 || scale0_bf16 == bscale_out_u8 || shift0_bf16 == bscale_out_u8 ||
+        scale1_bf16 == bscale_out_u8 || shift1_bf16 == bscale_out_u8 ||
+        (inv_smooth_bf16 != nullptr && inv_smooth_bf16 == bscale_out_u8))
+        return cudaErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(x_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(scale0_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(shift0_bf16) & 15u) != 0u) ||
+        (scale1_bf16 != nullptr && (reinterpret_cast<uintptr_t>(scale1_bf16) & 15u) != 0u) ||
+        (shift1_bf16 != nullptr && (reinterpret_cast<uintptr_t>(shift1_bf16) & 15u) != 0u) ||
+        (inv_smooth_bf16 != nullptr && (reinterpret_cast<uintptr_t>(inv_smooth_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(q_out_u8) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(bscale_out_u8) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(cached_tscale_dev_f32) & 3u) != 0u))
+        return cudaErrorMisalignedAddress;
+
+    int32_t m_pad16  = round_up_i32(M, 16);
+    int32_t m_pad128 = round_up_i32(M, 128);
+    int32_t ng = K >> 4;
+    int32_t span_eff = (scale1_bf16 != nullptr) ? span0_len : M;
+    if (ng <= 256) {
+        int32_t bd = 256; /* match adaln_bf16_kernel blockDim for bit-exact reduction order */
+        nvfp4_adaln_quant_1pass_reg_kernel<<<static_cast<uint32_t>(m_pad128), static_cast<uint32_t>(bd), 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x_bf16),
+            static_cast<const __nv_bfloat16*>(scale0_bf16),
+            static_cast<const __nv_bfloat16*>(shift0_bf16),
+            static_cast<const __nv_bfloat16*>(scale1_bf16),
+            static_cast<const __nv_bfloat16*>(shift1_bf16),
+            span_eff,
+            static_cast<const __nv_bfloat16*>(inv_smooth_bf16),
+            cached_tscale_dev_f32,
+            static_cast<uint8_t*>(q_out_u8),
+            static_cast<uint8_t*>(bscale_out_u8),
+            M, m_pad16, m_pad128, K, eps);
+    } else {
+        nvfp4_adaln_quant_1pass_wide_kernel<<<static_cast<uint32_t>(m_pad128), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x_bf16),
+            static_cast<const __nv_bfloat16*>(scale0_bf16),
+            static_cast<const __nv_bfloat16*>(shift0_bf16),
+            static_cast<const __nv_bfloat16*>(scale1_bf16),
+            static_cast<const __nv_bfloat16*>(shift1_bf16),
+            span_eff,
+            static_cast<const __nv_bfloat16*>(inv_smooth_bf16),
+            cached_tscale_dev_f32,
+            static_cast<uint8_t*>(q_out_u8),
+            static_cast<uint8_t*>(bscale_out_u8),
+            M, m_pad16, m_pad128, K, eps);
+    }
     return cudaGetLastError();
 }
 

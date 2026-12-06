@@ -231,6 +231,27 @@ FDIT_API cudaError_t fdit_concat_swiglu_nvfp4_quant_1pass_bf16(
     void* q_out_u8, void* bscale_out_u8, const float* cached_tscale_dev_f32,
     int32_t M, int32_t H, int32_t mlp_h, cudaStream_t stream);
 
+/* Fused AdaLN (mean/var LayerNorm + (1+scale)*nv + shift) + optional SmoothQuant inv_smooth
+ * + 1-pass NVFP4 quantization (using pre-recorded device tensor_scale).
+ * Supports optional 2nd modulation span for rows [span0_len .. M) when scale1_bf16 && shift1_bf16
+ * (fuses FLUX.3 joint [img, txt] single_block into 1 kernel launch at ANY resolution, even when
+ * span0_len is not a multiple of 128!). For single-span callers pass span0_len=M, scale1=shift1=NULL. */
+FDIT_API cudaError_t fdit_adaln_nvfp4_quant_1pass_bf16(
+    const void* x_bf16,
+    const void* scale0_bf16,
+    const void* shift0_bf16,
+    const void* scale1_bf16,       /* nullable; must both be set or both NULL */
+    const void* shift1_bf16,       /* nullable */
+    int32_t span0_len,             /* in [0, M] when scale1!=NULL; ignored or M when NULL */
+    const void* inv_smooth_bf16,   /* nullable */
+    void* q_out_u8,
+    void* bscale_out_u8,
+    const float* cached_tscale_dev_f32,
+    int32_t M,
+    int32_t K,
+    float eps,
+    cudaStream_t stream);
+
 FDIT_API cudaError_t fdit_nvfp4_scale_copy_dev(
     const float* src_tscale_dev_f32, float* dst_tscale_dev_f32, float mult, cudaStream_t stream);
 
