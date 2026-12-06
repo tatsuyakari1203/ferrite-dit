@@ -70,6 +70,18 @@ FDIT_API cudaError_t fdit_swiglu_convrot_quant_i8_bf16(
     int32_t K,
     cudaStream_t stream);
 
+/* Triple-fused Concat+SwiGLU ([attn | silu(gate)*up]) -> Regular FWHT-256 -> Joint Rowwise INT8
+ * (for FLUX.2 SingleStreamBlock linear2; eliminates [M, H + mlp_h] BF16 concat buffer!). */
+FDIT_API cudaError_t fdit_concat_swiglu_convrot_quant_i8_bf16(
+    const void* attn_bf16,       /* [M, H] */
+    const void* mlp_gu_bf16,     /* [M, 2*mlp_h] */
+    int8_t* q_out,               /* [M, H + mlp_h] */
+    float* scale_out,            /* [M] */
+    int32_t M,
+    int32_t H,
+    int32_t mlp_h,
+    cudaStream_t stream);
+
 /* ---- Phase B Standalone Flux3 Building Blocks ---- */
 
 /* cuBLASLt IMMA INT8 GEMM: out_bf16[M, N] = (q_x[M, K] @ q_w[N, K]^T) * sx[M] * sw[N] [+ residual].
@@ -197,10 +209,15 @@ typedef struct FditFlux3Stats {
     int32_t bf16_layers;
     int32_t hidden_size;
     int32_t num_heads;
-    int32_t depth_early;
-    int32_t depth_single;
+    int32_t depth_early;         /* FLUX.3: depth_early (5); FLUX.2: depth_double (8) */
+    int32_t depth_single;        /* FLUX.3: 28; FLUX.2: 24 */
     int32_t flow_map;
+    int32_t txt_in_dim;          /* FLUX.3: 20480; FLUX.2 Klein 9B: 12288 */
+    int32_t arch;                /* FDIT_ARCH_FLUX3 (3) or FDIT_ARCH_FLUX2 (2) */
 } FditFlux3Stats;
+
+#define FDIT_ARCH_FLUX2         2
+#define FDIT_ARCH_FLUX3         3
 
 /* Built-in attention modes for fdit_flux3_set_attn_mode: */
 #define FDIT_ATTN_BF16_FA2      0  /* Pure BF16 mma.sync.m16n8k16 FlashAttention-2 */

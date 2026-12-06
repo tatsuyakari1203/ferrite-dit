@@ -36,7 +36,7 @@ static __device__ __forceinline__ void cp_async_cg_16_pred(void* smem_dst, const
     uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
     int src_sz = pred ? 16 : 0;
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                 :: "r"(s_addr), "l"(gmem_src), "r"(src_sz));
+                 :: "r"(s_addr), "l"(gmem_src), "r"(src_sz) : "memory");
 #else
     *reinterpret_cast<uint4*>(smem_dst) = pred ? *reinterpret_cast<const uint4*>(gmem_src)
                                                : make_uint4(0u, 0u, 0u, 0u);
@@ -46,7 +46,7 @@ static __device__ __forceinline__ void cp_async_cg_16_pred(void* smem_dst, const
 static __device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_src) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s_addr), "l"(gmem_src));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s_addr), "l"(gmem_src) : "memory");
 #else
     *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
 #endif
@@ -306,10 +306,14 @@ cudaError_t fdit_launch_int8_gemm_fused_bf16(
     int32_t K,
     cudaStream_t stream)
 {
-    int32_t grid_m = (M + kGM - 1) / kGM;
-    int32_t grid_n = N / kGN;
-    int64_t total_ctas = static_cast<int64_t>(grid_m) * static_cast<int64_t>(grid_n);
+    int64_t grid_m64 = (static_cast<int64_t>(M) + kGM - 1) / kGM;
+    int64_t grid_n64 = static_cast<int64_t>(N) / kGN;
+    if (grid_m64 <= 0 || grid_n64 <= 0 || grid_m64 > 0x7fffffffLL || grid_n64 > 0x7fffffffLL)
+        return cudaErrorInvalidValue;
+    int64_t total_ctas = grid_m64 * grid_n64;
     if (total_ctas <= 0 || total_ctas > 0x7fffffffLL) return cudaErrorInvalidValue;
+    int32_t grid_m = static_cast<int32_t>(grid_m64);
+    int32_t grid_n = static_cast<int32_t>(grid_n64);
     ensure_gemm_carveout();
 
     if (residual_bf16 != nullptr) {

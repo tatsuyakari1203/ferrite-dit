@@ -67,7 +67,7 @@ static __device__ __forceinline__ int8_t q_i8(float v, float inv_s) {
 static __device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_src) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s_addr), "l"(gmem_src));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s_addr), "l"(gmem_src) : "memory");
 #else
     *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
 #endif
@@ -355,7 +355,8 @@ static __device__ __forceinline__ void sage_compute_tile(
     float s_reg[8][4];
     float rm0 = -1e30f, rm1 = -1e30f;
 
-    /* Compute 2 n8 tiles (16 K cols) at a time so int32 acc uses 8 regs instead of 32 -> STACK:0 at 2 CTAs/SM! */
+    /* Compute 2 n8 tiles (16 K cols) at a time so int32 acc uses 8 regs instead of 32
+     * (enables REG:128 / 2 CTAs per SM: +14% dense & +32% Sol vs 1 CTA/SM on sm_120). */
     #pragma unroll
     for (int jb2 = 0; jb2 < 4; ++jb2) {
         int32_t acc0[4] = {0, 0, 0, 0};
@@ -416,6 +417,7 @@ static __device__ __forceinline__ void sage_compute_tile(
         o_reg[od][1] = hmul2_u32(o_reg[od][1], a1_h2);
     }
 
+    /* Convert s_reg[8][4] (32 regs) -> p_reg[4][4] (16 regs) BEFORE PV so s_reg dies immediately! */
     float ps0 = 0.0f, ps1 = 0.0f;
     uint32_t p_reg[4][4];
     #pragma unroll
@@ -443,7 +445,6 @@ static __device__ __forceinline__ void sage_compute_tile(
     l0 = l0 * a0 + ps0;
     l1 = l1 * a1 + ps1;
 
-    /* kp-outer -> 16 independent 2x-rate FP16 HMMA chains accumulating DIRECTLY in o_reg! */
     #pragma unroll
     for (int kp = 0; kp < 4; ++kp) {
         int vr = kp * 16 + ldm_r;
@@ -622,11 +623,11 @@ sage_attn_int8_kernel(
     };
 
     if constexpr (!kUseSol) {
-        /* 2-stage double-buffered cp.async pipeline: full tiles (0..n_full-1) completely unmasked! */
-        const int32_t n_full = N / kSG_Bc;
+        /* 2-stage double-buffered cp.async pipeline (single unmasked loop + conditional tail mask
+         * keeps I-cache compact & eliminates 64-bit pointer register pressure!). */
         issue_kv(0, 0);
         int cur = 0;
-        for (int32_t kt = 0; kt < n_full; ++kt) {
+        for (int32_t kt = 0; kt < n_kt; ++kt) {
             int nxt = cur ^ 1;
             if (kt + 1 < n_kt) {
                 issue_kv(nxt, kt + 1);
@@ -635,19 +636,17 @@ sage_attn_int8_kernel(
                 cp_async_wait<0>();
             }
             __syncthreads();
-            sage_compute_tile<false>(
-                s_k + cur * (kSG_Bc * 8), s_v + cur * (kSG_Bc * 16), s_ksc + cur * kSG_Bc,
-                q_reg, qsc0, qsc1, kt * kSG_Bc, N, lane, t2, m0, m1, l0, l1, o_reg);
+            const int32_t k_row0 = kt * kSG_Bc;
+            const uint4* sk_c = s_k + cur * (kSG_Bc * 8);
+            const uint4* sv_c = s_v + cur * (kSG_Bc * 16);
+            const float* sc_c = s_ksc + cur * kSG_Bc;
+            if (k_row0 + kSG_Bc <= N) {
+                sage_compute_tile<false>(sk_c, sv_c, sc_c, q_reg, qsc0, qsc1, k_row0, N, lane, t2, m0, m1, l0, l1, o_reg);
+            } else {
+                sage_compute_tile<true>(sk_c, sv_c, sc_c, q_reg, qsc0, qsc1, k_row0, N, lane, t2, m0, m1, l0, l1, o_reg);
+            }
             __syncthreads();
             cur = nxt;
-        }
-        if (n_full < n_kt) {
-            cp_async_wait<0>();
-            __syncthreads();
-            sage_compute_tile<true>(
-                s_k + cur * (kSG_Bc * 8), s_v + cur * (kSG_Bc * 16), s_ksc + cur * kSG_Bc,
-                q_reg, qsc0, qsc1, n_full * kSG_Bc, N, lane, t2, m0, m1, l0, l1, o_reg);
-            __syncthreads();
         }
     } else {
         /* Sol-Attn block-skipping path (force exact on diagonal pair & sink/tail text blocks!) */
@@ -655,7 +654,7 @@ sage_attn_int8_kernel(
         const int32_t q_kt1 = q_kt0 + 1;
         for (int32_t kt = 0; kt < n_kt; ++kt) {
             const int32_t k_row0 = kt * kSG_Bc;
-            bool force_exact = (kt == q_kt0) || (kt == q_kt1) || (kt == 0) || (kt >= n_kt - 2);
+            bool force_exact = (kt == q_kt0) || (kt == q_kt1) || (kt < 2) || (kt >= n_kt - 2);
             if (!force_exact) {
                 int64_t soff = (static_cast<int64_t>(head) * n_kt + kt) * kSG_D;
                 float d = (tid < kSG_D) ? (s_qmean[tid] * k_summary[soff + tid]) : 0.0f;
@@ -762,7 +761,7 @@ __global__ void unpack_w4a8_g16_kernel(
     int32_t grp = static_cast<int32_t>(gid - static_cast<int64_t>(row) * groups);
     float sr = fp8_e4m3_to_f32(s_rel[gid]);
 
-    const uint8_t* src = qdata + static_cast<int64_t>(row) * (K >> 1) + (grp << 3);
+    const uint8_t* src = qdata + static_cast<int64_t>(row) * (K >> 1) + (static_cast<int64_t>(grp) << 3);
     uint2 raw;
     memcpy(&raw, src, sizeof(raw));
     uint32_t words[2] = {raw.x, raw.y};
@@ -785,7 +784,7 @@ __global__ void unpack_w4a8_g16_kernel(
                 (static_cast<uint32_t>(static_cast<uint8_t>(v3)) << 24);
         }
     }
-    *reinterpret_cast<uint4*>(out_i8 + (static_cast<int64_t>(row) * K + (grp << 4))) =
+    *reinterpret_cast<uint4*>(out_i8 + (static_cast<int64_t>(row) * K + (static_cast<int64_t>(grp) << 4))) =
         make_uint4(dst_w[0], dst_w[1], dst_w[2], dst_w[3]);
 }
 
@@ -806,8 +805,8 @@ __global__ void unpack_w6a8_g16_kernel(
     float sr = fp8_e4m3_to_f32(s_rel[gid]);
 
     const int64_t row_stride = (static_cast<int64_t>(K) * 3) >> 2;
-    const uint8_t* lo_p = qdata + row * row_stride + (grp << 3);
-    const uint8_t* hi_p = qdata + row * row_stride + (K >> 1) + (grp << 2);
+    const uint8_t* lo_p = qdata + row * row_stride + (static_cast<int64_t>(grp) << 3);
+    const uint8_t* hi_p = qdata + row * row_stride + (K >> 1) + (static_cast<int64_t>(grp) << 2);
     uint2 lo_raw;
     uint32_t hi_raw;
     memcpy(&lo_raw, lo_p, sizeof(lo_raw));
@@ -833,7 +832,7 @@ __global__ void unpack_w6a8_g16_kernel(
             (static_cast<uint32_t>(static_cast<uint8_t>(v2)) << 16) |
             (static_cast<uint32_t>(static_cast<uint8_t>(v3)) << 24);
     }
-    *reinterpret_cast<uint4*>(out_i8 + (static_cast<int64_t>(row) * K + (grp << 4))) =
+    *reinterpret_cast<uint4*>(out_i8 + (static_cast<int64_t>(row) * K + (static_cast<int64_t>(grp) << 4))) =
         make_uint4(dst_w[0], dst_w[1], dst_w[2], dst_w[3]);
 }
 
@@ -900,7 +899,8 @@ FDIT_API cudaError_t fdit_sage_attn_qkv_bf16(
     float sol_tau,
     cudaStream_t stream)
 {
-    if (!qkv_bf16 || !out_bf16 || !workspace || N <= 0 || N > 1048576 || num_heads <= 0 || num_heads > 65535)
+    if (!qkv_bf16 || !out_bf16 || !workspace || qkv_bf16 == out_bf16 ||
+        N <= 0 || N > 1048576 || num_heads <= 0 || num_heads > 65535)
         return cudaErrorInvalidValue;
     if ((reinterpret_cast<uintptr_t>(qkv_bf16) & 7u) != 0u ||
         (reinterpret_cast<uintptr_t>(out_bf16) & 3u) != 0u ||
@@ -908,12 +908,20 @@ FDIT_API cudaError_t fdit_sage_attn_qkv_bf16(
         return cudaErrorMisalignedAddress;
     if (enable_sol && !isfinite(sol_tau)) return cudaErrorInvalidValue;
 
-    size_t need = fdit_sage_attn_workspace_bytes(N, num_heads, enable_sol);
-    if (need == 0 || workspace_bytes < need) return cudaErrorInvalidValue;
-
     size_t n_pad_sz = ((static_cast<size_t>(N) + kSG_Bc - 1u) / kSG_Bc) * kSG_Bc;
     int32_t N_pad = static_cast<int32_t>(n_pad_sz);
     int32_t n_kt = N_pad / kSG_Bc;
+    const bool do_sol = (enable_sol != 0 && n_kt > 6);
+
+    size_t need = fdit_sage_attn_workspace_bytes(N, num_heads, do_sol ? 1 : 0);
+    if (need == 0 || workspace_bytes < need) return cudaErrorInvalidValue;
+
+    /* Opt-in SMEM BEFORE any async memset/kernel launch (zero partial launch on failure, #322 P2-3)! */
+    if (!do_sol) {
+        cudaError_t es = ensure_dense_optin_smem();
+        if (es != cudaSuccess) return es;
+    }
+
     size_t H = static_cast<size_t>(num_heads);
     uint8_t* p = static_cast<uint8_t*>(workspace);
     size_t km_bytes = align256(H * kSG_D * sizeof(float));
@@ -926,7 +934,7 @@ FDIT_API cudaError_t fdit_sage_attn_qkv_bf16(
     __half*   v_f16        = reinterpret_cast<__half*>(p);   p += align256(H * n_pad_sz * kSG_D * sizeof(__half));
     float*    k_summary    = nullptr;
     float*    v_summary    = nullptr;
-    if (enable_sol) {
+    if (do_sol) {
         k_summary = reinterpret_cast<float*>(p); p += align256(H * static_cast<size_t>(n_kt) * kSG_D * sizeof(float));
         v_summary = reinterpret_cast<float*>(p);
     }
@@ -948,13 +956,11 @@ FDIT_API cudaError_t fdit_sage_attn_qkv_bf16(
 
     dim3 g_attn(static_cast<uint32_t>((static_cast<size_t>(N) + kSG_Br - 1u) / kSG_Br),
                 static_cast<uint32_t>(num_heads));
-    if (enable_sol && n_kt > 6) {
+    if (do_sol) {
         sage_attn_int8_kernel<true><<<g_attn, 256, kSmemSolBytes, stream>>>(
             qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary,
             static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau);
     } else {
-        cudaError_t es = ensure_dense_optin_smem();
-        if (es != cudaSuccess) return es;
         sage_attn_int8_kernel<false><<<g_attn, 256, kSmemDenseBytes, stream>>>(
             qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr,
             static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f);

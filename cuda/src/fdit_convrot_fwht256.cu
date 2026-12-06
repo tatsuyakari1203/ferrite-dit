@@ -358,6 +358,69 @@ __global__ void swiglu_convrot_quant_i8_kernel(
     }
 }
 
+/* 5. Triple-fused Concat+SwiGLU ([attn | silu(gate)*up]) -> Regular FWHT-256 -> Joint Rowwise INT8 */
+__global__ void concat_swiglu_convrot_quant_i8_kernel(
+    const __nv_bfloat16* __restrict__ attn,
+    const __nv_bfloat16* __restrict__ mlp_gu,
+    int8_t* __restrict__ q_out,
+    float* __restrict__ scale_out,
+    int32_t H,
+    int32_t mlp_h)
+{
+    int row = blockIdx.x;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int n_warps = blockDim.x >> 5;
+    int g_attn = H / kGroupSize;
+    int g_mlp  = mlp_h / kGroupSize;
+    int g_tot  = g_attn + g_mlp;
+    int64_t K_tot = static_cast<int64_t>(H) + static_cast<int64_t>(mlp_h);
+
+    const __nv_bfloat16* a_row    = attn + static_cast<int64_t>(row) * H;
+    const __nv_bfloat16* gate_row = mlp_gu + static_cast<int64_t>(row) * (2LL * mlp_h);
+    const __nv_bfloat16* up_row   = gate_row + mlp_h;
+    int8_t* q_row = q_out + static_cast<int64_t>(row) * K_tot;
+
+    extern __shared__ float s_buf[];
+    float* s_red = s_buf;
+    float* s_rot = s_buf + kMaxWarpsPerBlock;
+
+    float amax = 0.0f;
+    for (int g = warp; g < g_tot; g += n_warps) {
+        float v[8];
+        if (g < g_attn) {
+            int col = g * kGroupSize + lane * 8;
+            load_bf16x8(a_row + col, v);
+        } else {
+            int col = (g - g_attn) * kGroupSize + lane * 8;
+            float vg[8], vu[8];
+            load_bf16x8(gate_row + col, vg);
+            load_bf16x8(up_row + col, vu);
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) v[r] = silu_f32(vg[r]) * vu[r];
+        }
+        fwht256_regular_warp(v);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) amax = fmaxf(amax, fabsf(v[r]));
+        int dst = g * kGroupSize + lane * 8;
+        *reinterpret_cast<float4*>(s_rot + dst)     = make_float4(v[0], v[1], v[2], v[3]);
+        *reinterpret_cast<float4*>(s_rot + dst + 4) = make_float4(v[4], v[5], v[6], v[7]);
+    }
+
+    float row_max = block_reduce_max(amax, warp, lane, n_warps, s_red);
+    float scale = fmaxf(row_max * (1.0f / 127.0f), 1e-30f);
+    float inv_scale = 1.0f / scale;
+    if (threadIdx.x == 0) scale_out[row] = scale;
+
+    for (int g = warp; g < g_tot; g += n_warps) {
+        int col = g * kGroupSize + lane * 8;
+        float4 a = *reinterpret_cast<const float4*>(s_rot + col);
+        float4 b = *reinterpret_cast<const float4*>(s_rot + col + 4);
+        float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        store_i8x8(q_row + col, v, inv_scale);
+    }
+}
+
 static bool aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
@@ -389,6 +452,7 @@ static cudaError_t ensure_dyn_smem(KernelFn fn, size_t smem, std::atomic<int> (&
 
 static std::atomic<int> g_smem_multi[16];
 static std::atomic<int> g_smem_swiglu[16];
+static std::atomic<int> g_smem_cat_swiglu[16];
 
 } /* namespace */
 
@@ -462,6 +526,33 @@ FDIT_API cudaError_t fdit_swiglu_convrot_quant_i8_bf16(
     int n_warps = (K / kGroupSize < kMaxWarpsPerBlock) ? (K / kGroupSize) : kMaxWarpsPerBlock;
     swiglu_convrot_quant_i8_kernel<<<static_cast<uint32_t>(M), n_warps * 32, smem, stream>>>(
         static_cast<const __nv_bfloat16*>(x_gate_up_bf16), q_out, scale_out, K);
+    return cudaGetLastError();
+}
+
+FDIT_API cudaError_t fdit_concat_swiglu_convrot_quant_i8_bf16(
+    const void* attn_bf16, const void* mlp_gu_bf16,
+    int8_t* q_out, float* scale_out,
+    int32_t M, int32_t H, int32_t mlp_h, cudaStream_t stream)
+{
+    if (!attn_bf16 || !mlp_gu_bf16 || !q_out || !scale_out)
+        return cudaErrorInvalidValue;
+    if (attn_bf16 == q_out || mlp_gu_bf16 == q_out)
+        return cudaErrorInvalidValue;
+    if (M <= 0 || H <= 0 || mlp_h <= 0 || (H % kGroupSize) != 0 || (mlp_h % kGroupSize) != 0)
+        return cudaErrorInvalidValue;
+    if (!aligned16(attn_bf16) || !aligned16(mlp_gu_bf16) || ((reinterpret_cast<uintptr_t>(q_out) & 7u) != 0u))
+        return cudaErrorMisalignedAddress;
+    uint64_t k_tot = static_cast<uint64_t>(H) + static_cast<uint64_t>(mlp_h);
+    if (k_tot > (1ULL << 20)) return cudaErrorInvalidValue;
+    size_t smem = (static_cast<size_t>(kMaxWarpsPerBlock) + static_cast<size_t>(k_tot)) * sizeof(float);
+    cudaError_t err = ensure_dyn_smem(concat_swiglu_convrot_quant_i8_kernel, smem, g_smem_cat_swiglu);
+    if (err != cudaSuccess) return err;
+    int g_tot = static_cast<int>(k_tot / kGroupSize);
+    int n_warps = (g_tot < kMaxWarpsPerBlock) ? g_tot : kMaxWarpsPerBlock;
+    concat_swiglu_convrot_quant_i8_kernel<<<static_cast<uint32_t>(M), n_warps * 32, smem, stream>>>(
+        static_cast<const __nv_bfloat16*>(attn_bf16),
+        static_cast<const __nv_bfloat16*>(mlp_gu_bf16),
+        q_out, scale_out, H, mlp_h);
     return cudaGetLastError();
 }
 

@@ -68,9 +68,9 @@ int main(int argc, char** argv) {
     fdit_flux3_set_attn_mode(eng, attn_mode, sol_tau, sol_keep_boundary);
     FditFlux3Stats st{};
     fdit_flux3_get_stats(eng, &st);
-    printf("[LOAD] %.1f ms | I8=%d W6A8=%d W4A8=%d BF16=%d | H=%d heads=%d depth=%d+%d flow_map=%d | attn=%s (tau=%.2f bnd=%d) | weights=%.1f MiB\n",
-           st.load_ms, st.i8_layers, st.w6a8_layers, st.w4a8_layers, st.bf16_layers,
-           st.hidden_size, st.num_heads, st.depth_early, st.depth_single, st.flow_map,
+    printf("[LOAD] %.1f ms | arch=FLUX.%d | I8=%d W6A8=%d W4A8=%d BF16=%d | H=%d heads=%d depth=%d+%d txt_dim=%d flow_map=%d | attn=%s (tau=%.2f bnd=%d) | weights=%.1f MiB\n",
+           st.load_ms, st.arch, st.i8_layers, st.w6a8_layers, st.w4a8_layers, st.bf16_layers,
+           st.hidden_size, st.num_heads, st.depth_early, st.depth_single, st.txt_in_dim, st.flow_map,
            attn_str.c_str(), sol_tau, sol_keep_boundary,
            static_cast<double>(st.weights_vram_bytes) / (1024.0 * 1024.0));
 
@@ -96,11 +96,11 @@ int main(int argc, char** argv) {
                dump_dir.c_str(), lat_h, lat_w, lat_h * 16, lat_w * 16, txt_len, timestep, next_sigma);
     } else {
         hx.assign(static_cast<size_t>(128) * lat_h * lat_w * 2, 0x3cu);
-        htxt.assign(static_cast<size_t>(txt_len) * 20480 * 2, 0x3cu);
+        htxt.assign(static_cast<size_t>(txt_len) * static_cast<size_t>(st.txt_in_dim) * 2, 0x3cu);
     }
 
     size_t x_bytes = static_cast<size_t>(128) * lat_h * lat_w * 2;
-    size_t txt_bytes = static_cast<size_t>(txt_len) * 20480 * 2;
+    size_t txt_bytes = static_cast<size_t>(txt_len) * static_cast<size_t>(st.txt_in_dim) * 2;
     void *dx = nullptr, *dtxt = nullptr, *dout = nullptr;
     cudaMalloc(&dx, x_bytes);
     cudaMalloc(&dtxt, txt_bytes);
@@ -139,8 +139,8 @@ int main(int argc, char** argv) {
         double cos = dot / sqrt(fmax(na * nb, 1e-30));
         double rel = sqrt(nd) / sqrt(fmax(na, 1e-30));
         double rmse = sqrt(nd / static_cast<double>(hgot.size()));
-        printf("[PARITY vs PyTorch Flux3] cosine=%.6f | rel_frob=%.6f | rmse=%.6f | max_abs=%.6f\n",
-               cos, rel, rmse, max_abs);
+        printf("[PARITY vs PyTorch FLUX.%d] cosine=%.6f | rel_frob=%.6f | rmse=%.6f | max_abs=%.6f\n",
+               st.arch, cos, rel, rmse, max_abs);
     }
 
     /* Timed steady-state steps (reusing cached txt_states!) */

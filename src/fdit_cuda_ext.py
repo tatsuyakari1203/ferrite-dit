@@ -18,12 +18,19 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
         return _LIB
     if path is None:
         fname = "ferrite_dit.dll" if sys.platform == "win32" else "libferrite_dit.so"
+        repo = Path(__file__).resolve().parent.parent
         candidates = [
-            Path(__file__).resolve().parent.parent / "cuda" / "build" / "bin" / fname,
-            Path(__file__).resolve().parent.parent / "cuda" / "build" / fname,
+            repo / "build-win" / "bin" / "Release" / fname,
+            repo / "build-win" / "bin" / fname,
+            repo / "cuda" / "build" / "bin" / "Release" / fname,
+            repo / "cuda" / "build" / "bin" / fname,
+            repo / "cuda" / "build" / fname,
             Path.home() / ".cache" / "ferrite-dit" / "cuda-build" / "bin" / fname,
             Path.home() / ".cache" / "ferrite-dit" / "cuda-build" / fname,
         ]
+        env_path = os.environ.get("FERRITE_DIT_LIB")
+        if env_path:
+            candidates.insert(0, Path(env_path))
         for c in candidates:
             if c.exists():
                 path = str(c)
@@ -87,6 +94,8 @@ class FditFlux3Stats(ctypes.Structure):
         ("depth_early", ctypes.c_int32),
         ("depth_single", ctypes.c_int32),
         ("flow_map", ctypes.c_int32),
+        ("txt_in_dim", ctypes.c_int32),
+        ("arch", ctypes.c_int32),
     ]
 
 

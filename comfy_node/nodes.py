@@ -91,10 +91,11 @@ class FerriteDiTVAEDecodeHannTiled:
 
 
 class FerriteDiTFlux3SampleStandalone:
-    """Opt-in zero-Python-overhead FLUX.3 Euler sampler backed directly by libferrite_dit.so/.dll.
+    """Opt-in zero-Python-overhead FLUX.2/FLUX.3 Euler sampler backed directly by libferrite_dit.so/.dll.
 
-    Supports native INT8 ConvRot, mixed W6A8, and mixed W4A8 checkpoints with built-in
-    SageAttention INT8 (or hybrid-boundary Sol-Attn) and explicit RAII GPU teardown (0 VRAM leak).
+    Auto-detects FLUX.3 and FLUX.2 (Klein 4B/9B/Dev) in native INT8 ConvRot, mixed W6A8, or mixed W4A8
+    checkpoints with built-in SageAttention INT8 (or hybrid-boundary Sol-Attn) and explicit RAII
+    GPU teardown (0 VRAM leak).
     """
 
     @classmethod
@@ -182,5 +183,5 @@ NODE_CLASS_MAPPINGS = {
 NODE_DISPLAY_NAME_MAPPINGS = {
     "FerriteDiTLoraFoldConvRot": "Ferrite-DiT: Hadamard ConvRot LoRA Fold",
     "FerriteDiTVAEDecodeHannTiled": "Ferrite-DiT: GroupNorm-Synced Hann Tiled VAE Decode",
-    "FerriteDiTFlux3SampleStandalone": "Ferrite-DiT: Standalone C++/CUDA FLUX.3 Sampler",
+    "FerriteDiTFlux3SampleStandalone": "Ferrite-DiT: Standalone C++/CUDA FLUX.2/3 Sampler",
 }

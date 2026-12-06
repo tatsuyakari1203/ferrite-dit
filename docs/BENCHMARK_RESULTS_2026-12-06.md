@@ -208,3 +208,45 @@ Previews (`1024px`) saved under `/home/kari/.cache/ferrite-dit/previews/`.
   - Post-run PyTorch `memory_allocated` = **`0 B`**, `memory_reserved` = **`0 B`** across all `6/6` runs.
   - Post-run `cudaMemGetInfo` used = **`173.6 MiB`** exact (`0.0 MiB` drift across all `6/6` runs!), `nvidia-smi` = **`174 MiB`** exact, and **`2 / 16,311 MiB`** after process exit.
   - Preview: `/home/kari/.cache/ferrite-dit/previews/flux3_1024_comfynode_cpp_sage.png`.
+
+---
+
+## 10. Phase D — Standalone C++/CUDA `FLUX.2 Klein 9B`, `3072²` (`9.44 MP`) `FLUX.3` CLI, `#322` Fixes & Production Docs (`#318` + `#322`)
+
+**Build:** Dual-arch **`8` cubins (`4× sm_86 + 4× sm_120`)**, **`0` warnings**, `libferrite_dit.so` `1.2 MiB` (`24` `FDIT_API` exports incl. `fdit_concat_swiglu_convrot_quant_i8_bf16`), `ferrite_dit_cli` `31 KiB`.
+
+### 10.1 `#322` Cold-Eyes Fixes Closed (`1/1 P1 + 5/5 P2`)
+- **`P1` (`cudaStreamNonBlocking`):** Added `cudaStreamSynchronize(nullptr)` at end of `fdit_flux3_create()` (guards `<= 64 KB` default-stream H2D copies); changed `d_pos_joint`/`d_pos_txt` uploads to `cudaMemcpyAsync(..., stream) + cudaStreamSynchronize(stream)`. Verified live on `torch.cuda.Stream()` (`cudaStreamNonBlocking`) for both `FLUX.3` (`348.13 ms/st`, `cos0=0.986821 / cos1=0.987523`) and `FLUX.2` (`584.53 ms/st`, `cos0=0.988644 / cos1=0.988892`).
+- **`P2-1`:** Compacted `sage_attn_int8_kernel<false>` dense loop (`sm_120` `STACK: 72 -> 64 B`, `<true>` `STACK: 0`, accurate comment noting `REG:128` 2 CTAs/SM outperforms `REG:183` 1 CTA/SM `STACK:0` by `+14%` dense / `+32%` Sol!).
+- **`P2-2`:** Added `qkv_bf16 == out_bf16` guard in `fdit_sage_attn_qkv_bf16` and `attn == q_out || mlp_gu == q_out` in `fdit_concat_swiglu_convrot_quant_i8_bf16` (both verified rejecting alias!).
+- **`P2-3`:** Moved `ensure_dense_optin_smem()` before `cudaMemsetAsync` (0 partial launch); gated `k_summary`/`v_summary` writes strictly on `do_sol = (enable_sol && n_kt > 6)`.
+- **`P2-4`:** Added RAII `SyncOnEarlyExit` guard in `fdit_flux3_forward()` draining `stream` on any early error after `embed_time()` (prevents freeing in-flight `h_temb_pinned`).
+- **`P2-5`:** Added `"memory"` clobber to all `cp.async.cg` PTX asm statements (`fdit_int8_gemm.cu`, `fdit_sage_attn.cu`); widened `(M + kGM - 1) / kGM` and `grp << {2,3,4}` to `int64_t`.
+
+### 10.2 Standalone Zero-Python `FLUX.2 Klein 9B` (`8 double + 24 single`, `H=4096, 32 heads, theta=2000, [txt, img]`)
+- New triple-fused `fdit_concat_swiglu_convrot_quant_i8_bf16` (`REG: 44/48, STACK: 0, LOCAL: 0` on `sm_86`/`sm_120`): **`max_qdiff = 0, max_sc_diff = 0.00e+00`** vs F32 `FWHT-256` (`M=32, H=4096, mlp=12288`); eliminates `[M, 16384]` BF16 concat buffer!
+- Zero-copy row-slicing of `single_blocks.i.linear1 [36864, 4096]` -> `qkv [12288, 4096]` + `mlp [24576, 4096]` cuts `d_w_unpack` `144 -> 96 MiB` (`-48 MiB`).
+- **Apples-to-apples PyTorch ComfyUI `INT8` oracle (`1024²`, `txt_len=128`, `t=0.75` exact in BF16):** ComfyUI steady = **`716.3 ms/st`**, `alloc = 9,511.9 MiB` (`smi ~10,222 MiB`).
+
+| Res (`lat`, `txt_len`) | Format | Layers (`I8/W6/W4/BF16`) | Attn Mode | Standalone C++ `ms/st` | vs ComfyUI | 1-step `cos` vs ComfyUI `INT8` | VRAM `used` (`delta`) |
+|---|---|---|---:|---:|---:|---:|---|
+| **`1024²` (`64×64, 128`)** | **`INT8`** (`9,003M`) | `112/0/0/9` | **`sage` dense** | **`557.34 ms`** | **`1.29×` faster!** *(`-159 ms`)* | **`0.998937`** *(`max=0.164`)* | **`9,759.6 MiB`** (`9,622`, `-462M`) |
+| `1024²` (`64×64, 128`) | `INT8` | `112/0/0/9` | `bf16` | `682.65 ms` | `1.05×` faster | `0.998716` *(`max=0.215`)* | `9,759.6 MiB` |
+| **`1024²` (`64×64, 128`)** | **`W6A8`** (`7,599M`) | `12/100/0/9` | **`sage` dense** | **`589.59 ms`** | **`1.41×` faster** *(vs `831 ms`)* | **`0.997894`** *(`max=0.250`)* | **`8,501.6 MiB`** (`8,364`, fits 12GB!) |
+| **`1024²` (`64×64, 128`)** | **`W4A8`** (`5,727M`) | `12/0/100/9` | **`sage` dense** | **`585.68 ms`** | **`1.41×` faster** | **`0.988262`** | **`6,629.6 MiB`** (`6,492`, **6.47 GiB!**) |
+| **`1024²` (`64×64, 512`)** | **`W4A8`** | `12/0/100/9` | **`sage` dense** | **`632.11 ms`** | **`1.31×` faster** *(vs `828 ms`)* | — | **`6,685.6 MiB`** (`6,548`, **-430M** vs Comfy!) |
+| **`2048²` (`128×128, 128`)** | **`W4A8`** | `12/0/100/9` | `sage` / `sol 0.00` | `3,295.25` / **`2,845.62 ms`** | — | — | **`8,229.6 MiB`** (`8,092`, fits 12GB!) |
+
+- **Sol-Attn text guard updated:** `kt < 2 || kt >= n_kt - 2` protects both `FLUX.2` leading `[txt, img]` and `FLUX.3` trailing `[img, txt]` tokens.
+
+### 10.3 Standalone `3072×3072` (`9.44 MP`, `192×192`, `N=36,944`) `FLUX.3` CLI
+
+| Format | Attn Mode | Standalone C++ `ms/st` | Standalone VRAM `used` (`delta`) | vs ComfyUI Python VRAM (`smi`) |
+|---|---|---:|---:|---:|
+| **`W4A8`** (`3,052M`, `484 ms` load!) | `sage` dense | `8,164.85 ms` | **`6,995.6 MiB`** (`6,858`, **6.83 GiB — fits 8GB!**) | **`-2,090 MiB` vs `9,086 MiB`!** |
+| **`W4A8`** | `sol 0.00` hybrid-bnd | `6,664.05 ms` | **`7,119.6 MiB`** (`6,982`, **6.95 GiB!**) | **`-1,966 MiB`!** |
+| **`W4A8`** | `sol 0.50` hybrid-bnd | **`6,104.61 ms`** | **`7,115.6 MiB`** (`6,978`, **6.95 GiB!**) | **`-1,970 MiB`!** |
+| **`W6A8`** (`4,076M`) | `sage` dense | `8,252.03 ms` | **`8,115.6 MiB`** (`7,978`, **7.93 GiB!**) | **`-1,646 MiB` vs `9,762 MiB`!** |
+| **`W6A8`** | `sol 0.00` hybrid-bnd | **`6,708.68 ms`** | **`8,115.6 MiB`** (`7,978`, **7.93 GiB!**) | **`-1,646 MiB`!** |
+
+*(3-stage `FLUX.3 3072² W4A8` stays `< 7.0 GiB` DiT + `912 MiB` Hann Tiled VAE — zero tiling artifact, zero swap on 8 GB GPUs!)*
