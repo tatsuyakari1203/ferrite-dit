@@ -457,7 +457,7 @@ int main(int argc, char** argv) {
     int32_t lat_h = 64, lat_w = 64, txt_len = 77, steps = 4;
     int32_t vae_tile = 64, vae_overlap = 12, vae_sync_gn = 1;
     float vae_gn_alpha = 1.0f;
-    bool euler_mode = false, prog_ramp = false, prog_sparge = false, vae_only = false;
+    bool euler_mode = false, prog_ramp = false, prog_sparge = false, vae_only = false, flux2_shift = false;
     bool has_seed = false;
     uint64_t seed = 42ULL;
 
@@ -491,6 +491,7 @@ int main(int argc, char** argv) {
         else if (a == "--vae-sync-gn" && i + 1 < argc) vae_sync_gn = atoi(argv[++i]);
         else if (a == "--vae-gn-alpha" && i + 1 < argc) vae_gn_alpha = static_cast<float>(atof(argv[++i]));
         else if (a == "--euler") euler_mode = true;
+        else if (a == "--flux2-shift") { flux2_shift = true; euler_mode = true; }
         else if (a == "--prog-ramp") { prog_ramp = true; euler_mode = true; }
         else if (a == "--prog-sparge") { prog_sparge = true; euler_mode = true; }
         else if (a == "--seed" && i + 1 < argc) { has_seed = true; seed = strtoull(argv[++i], nullptr, 10); }
@@ -502,7 +503,7 @@ int main(int argc, char** argv) {
                 "Usage:\n"
                 "  DiT bench/E2E: %s --safetensors <model.safetensors> [--attn bf16|sage|sol|sparge]\n"
                 "    [--sol-tau 0.50] [--sparge-sim 0.55] [--sol-keep-boundary 1] [--verify-dump <dir>]\n"
-                "    [--euler] [--prog-ramp|--prog-sparge] [--fbc-thr 0.0 --fbc-max 1]\n"
+                "    [--euler] [--flux2-shift] [--prog-ramp|--prog-sparge] [--fbc-thr 0.0 --fbc-max 1]\n"
                 "    [--noise-bin <x.bin>|--seed 42] [--init-latent <x0.bin> --denoise 0.55] [--guidance 4.0]\n"
                 "    [--txt-bin <txt.bin>] [--save-latent <lat.bin>]\n"
                 "    [--vae <flux2-vae.safetensors> --vae-tile 64 --vae-overlap 12 --vae-sync-gn 1]\n"
@@ -629,10 +630,19 @@ int main(int argc, char** argv) {
                                 preload_ok = false;
                                 return;
                             }
+                            float sigma0 = denoise;
+                            if (flux2_shift && denoise > 0.0f && denoise < 1.0f) {
+                                const double seq = static_cast<double>(pre_lat_h) * static_cast<double>(pre_lat_w);
+                                const double m200 = 0.00016927 * seq + 0.45666666;
+                                const double m10  = 8.73809524e-05 * seq + 1.89833333;
+                                const double mu = (seq > 4300.0) ? m200 : (((m200 - m10) / 190.0) * steps + (m200 - 200.0 * ((m200 - m10) / 190.0)));
+                                const double emu = exp(mu);
+                                sigma0 = static_cast<float>(emu / (emu + (1.0 / static_cast<double>(denoise) - 1.0)));
+                            }
                             const __nv_bfloat16* ip = reinterpret_cast<const __nv_bfloat16*>(hinit.data());
                             __nv_bfloat16* dst_p = reinterpret_cast<__nv_bfloat16*>(hx.data());
-                            const float w_img = 1.0f - denoise;
-                            const float w_eps = denoise;
+                            const float w_img = 1.0f - sigma0;
+                            const float w_eps = sigma0;
                             for (size_t i = 0; i < x_elems; ++i) {
                                 float v = w_img * __bfloat162float(ip[i]) + w_eps * __bfloat162float(x0p[i]);
                                 x_f32[i] = v;
@@ -750,13 +760,24 @@ int main(int argc, char** argv) {
             cudaMemcpyAsync(dx_f32, x_f32.data(), x_elems * sizeof(float), cudaMemcpyHostToDevice, stream);
 
             auto t_dit0 = std::chrono::steady_clock::now();
+            auto shift_sigma = [&](float u) -> float {
+                if (!flux2_shift || u <= 0.0f || u >= 1.0f) return u;
+                const double seq = static_cast<double>(lat_h) * static_cast<double>(lat_w);
+                const double m200 = 0.00016927 * seq + 0.45666666;
+                const double m10  = 8.73809524e-05 * seq + 1.89833333;
+                const double mu = (seq > 4300.0) ? m200 : (((m200 - m10) / 190.0) * steps + (m200 - 200.0 * ((m200 - m10) / 190.0)));
+                const double emu = exp(mu);
+                return static_cast<float>(emu / (emu + (1.0 / static_cast<double>(u) - 1.0)));
+            };
             for (int s = 0; s < steps; ++s) {
-                float sig = (denoise == 1.0f)
+                float u_sig = (denoise == 1.0f)
                     ? (1.0f - static_cast<float>(s) / static_cast<float>(steps))
                     : (denoise * (1.0f - static_cast<float>(s) / static_cast<float>(steps)));
-                float nxt = (denoise == 1.0f)
+                float u_nxt = (denoise == 1.0f)
                     ? (1.0f - static_cast<float>(s + 1) / static_cast<float>(steps))
                     : (denoise * (1.0f - static_cast<float>(s + 1) / static_cast<float>(steps)));
+                float sig = shift_sigma(u_sig);
+                float nxt = shift_sigma(u_nxt);
                 if (prog_ramp || prog_sparge) {
                     if (s == 0) {
                         fdit_flux3_set_attn_mode(eng, FDIT_ATTN_SAGE_INT8, 0.0f, sol_keep_boundary);

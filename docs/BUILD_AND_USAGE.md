@@ -188,6 +188,7 @@ FDIT_NVFP4_1PASS=1 FDIT_RESIDENT_BLOCKS=8 ./bin/ferrite_dit_cli ...
 | `--guidance <float>` | `4.0` (if present) | Embedded guidance scale for `FLUX.2` models with `guidance_in` |
 | `--lat-h / --lat-w <int>` | `64 / 64` | Latent height / width (`pixels = lat * 16`, range `1..1024`) |
 | `--steps <int>` | `4` | Euler denoising steps |
+| `--flux2-shift` | off | Apply official `Flux2Scheduler` empirical-$\mu$ time-SNR shifted sigmas (recommended for `FLUX.2` 4-step T2I & I2I) |
 | `--attn <mode>` | `sage` | `bf16` (FA-2) \| `sage` (INT8) \| `sol` (sparse) \| `sparge` (edge-guarded sparse) |
 | `--prog-ramp` | off | Progressive Sol-Attn ramp (Step 0 dense, Steps `1..N-1` `tau: -0.50 → +0.50`) |
 | `--prog-sparge` | off | Progressive SpargeAttn ramp (adds `k_sim` edge guard) |
