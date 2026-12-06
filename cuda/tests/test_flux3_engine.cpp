@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include <chrono>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -70,20 +71,41 @@ static void write_png_chunk(FILE* f, const char type[4], const uint8_t* payload,
     memcpy(hdr + 4, type, 4);
     fwrite(hdr, 1, 8, f);
     if (len > 0) fwrite(payload, 1, len, f);
-    /* Incremental IEEE CRC-32 over type + payload via a lazily-built 256-entry table (poly 0xEDB88320):
-     * one table lookup per byte instead of 8 shift/xor rounds -> ~8x faster, bit-identical output. */
-    static const uint32_t* crc_tab = [] {
-        static uint32_t t[256];
+    /* Slice-by-8 IEEE CRC-32 (Sarwate, poly 0xEDB88320): breaks the 1-byte loop-carried
+     * dependency into 8 independent table lookups per 8 bytes -> ~5x faster, RFC-2083 identical. */
+    static const uint32_t (*crc_tab)[256] = [] {
+        static uint32_t t[8][256];
         for (uint32_t n = 0; n < 256; ++n) {
             uint32_t c = n;
             for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xedb88320u & static_cast<uint32_t>(-static_cast<int32_t>(c & 1u)));
-            t[n] = c;
+            t[0][n] = c;
         }
+        for (int s = 1; s < 8; ++s)
+            for (uint32_t n = 0; n < 256; ++n)
+                t[s][n] = (t[s - 1][n] >> 8) ^ t[0][t[s - 1][n] & 0xffu];
         return t;
     }();
     uint32_t crc = 0xffffffffu;
-    for (int i = 0; i < 4; ++i) crc = (crc >> 8) ^ crc_tab[(crc ^ static_cast<uint8_t>(type[i])) & 0xffu];
-    for (size_t i = 0; i < len; ++i) crc = (crc >> 8) ^ crc_tab[(crc ^ payload[i]) & 0xffu];
+    for (int i = 0; i < 4; ++i) crc = (crc >> 8) ^ crc_tab[0][(crc ^ static_cast<uint8_t>(type[i])) & 0xffu];
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    {
+        size_t i = 0;
+        while (i + 8u <= len) {
+            uint32_t lo, hi;
+            memcpy(&lo, payload + i, 4);
+            memcpy(&hi, payload + i + 4, 4);
+            crc ^= lo;
+            crc = crc_tab[7][crc & 0xffu] ^ crc_tab[6][(crc >> 8) & 0xffu] ^
+                  crc_tab[5][(crc >> 16) & 0xffu] ^ crc_tab[4][(crc >> 24) & 0xffu] ^
+                  crc_tab[3][hi & 0xffu] ^ crc_tab[2][(hi >> 8) & 0xffu] ^
+                  crc_tab[1][(hi >> 16) & 0xffu] ^ crc_tab[0][(hi >> 24) & 0xffu];
+            i += 8u;
+        }
+        for (; i < len; ++i) crc = (crc >> 8) ^ crc_tab[0][(crc ^ payload[i]) & 0xffu];
+    }
+#else
+    for (size_t i = 0; i < len; ++i) crc = (crc >> 8) ^ crc_tab[0][(crc ^ payload[i]) & 0xffu];
+#endif
     crc = ~crc;
     uint8_t cb[4] = {
         static_cast<uint8_t>((crc >> 24) & 0xffu),
@@ -286,6 +308,7 @@ int main(int argc, char** argv) {
     }
 
     auto t_wall0 = std::chrono::steady_clock::now();
+    double dit_free_ms = 0.0, vae_free_ms = 0.0, png_ms = 0.0;
     std::vector<uint8_t> final_lat_host;
 
     if (!vae_only) {
@@ -521,10 +544,13 @@ int main(int argc, char** argv) {
                static_cast<double>(total1) / (1024.0 * 1024.0),
                static_cast<double>(free0 - free1) / (1024.0 * 1024.0));
 
+
         /* Strict 2-stage zero-swap: destroy DiT engine & buffers BEFORE loading VAE! */
+        auto t_dit_free = std::chrono::steady_clock::now();
         cudaStreamDestroy(stream);
         cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
         fdit_flux3_destroy(eng);
+        dit_free_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dit_free).count();
     } else {
         size_t exp_b = static_cast<size_t>(128) * static_cast<size_t>(lat_h) * static_cast<size_t>(lat_w) * 2u;
         if (!read_bin(latent_bin, final_lat_host) || final_lat_host.size() != exp_b) {
@@ -532,6 +558,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+
 
     if (!vae_path.empty()) {
         FditFlux2Vae* vae = nullptr;
@@ -541,12 +568,12 @@ int main(int argc, char** argv) {
             return 1;
         }
         int32_t out_h = lat_h * 16, out_w = lat_w * 16;
-        std::vector<uint8_t> rgb(static_cast<size_t>(out_h) * static_cast<size_t>(out_w) * 3u);
+        std::unique_ptr<uint8_t[]> rgb(new uint8_t[static_cast<size_t>(out_h) * static_cast<size_t>(out_w) * 3u]);
         cudaStream_t vstream = nullptr;
         cudaStreamCreateWithFlags(&vstream, cudaStreamNonBlocking);
         vrc = fdit_flux2_vae_decode_hann_rgb8(
             vae, final_lat_host.data(), /*is_device_ptr=*/0,
-            lat_h, lat_w, vae_tile, vae_overlap, vae_sync_gn, vae_gn_alpha, rgb.data(), vstream);
+            lat_h, lat_w, vae_tile, vae_overlap, vae_sync_gn, vae_gn_alpha, rgb.get(), vstream);
         cudaStreamDestroy(vstream);
         if (vrc != 0) {
             fprintf(stderr, "fdit_flux2_vae_decode_hann_rgb8 failed: rc=%d\n", vrc);
@@ -563,22 +590,28 @@ int main(int argc, char** argv) {
                static_cast<double>(vst.weights_vram_bytes) / (1024.0 * 1024.0),
                static_cast<double>(vst.scratch_vram_bytes) / (1024.0 * 1024.0),
                static_cast<double>(tv - fv) / (1024.0 * 1024.0));
+        auto t_vae_free = std::chrono::steady_clock::now();
         fdit_flux2_vae_destroy(vae);
+        vae_free_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vae_free).count();
 
         if (!out_ppm.empty()) {
-            if (!write_ppm_rgb8(out_ppm, rgb.data(), out_w, out_h)) {
+            if (!write_ppm_rgb8(out_ppm, rgb.get(), out_w, out_h)) {
                 fprintf(stderr, "Failed to write PPM '%s'\n", out_ppm.c_str());
                 return 1;
             }
             printf("[OUT] PPM %s (%dx%d)\n", out_ppm.c_str(), out_w, out_h);
         }
         if (!out_png.empty()) {
-            if (!write_png_rgb8(out_png, rgb.data(), out_w, out_h)) {
+            auto t_png = std::chrono::steady_clock::now();
+            bool png_ok = write_png_rgb8(out_png, rgb.get(), out_w, out_h);
+            png_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_png).count();
+            if (!png_ok) {
                 fprintf(stderr, "Failed to write PNG '%s'\n", out_png.c_str());
                 return 1;
             }
             printf("[OUT] PNG %s (%dx%d, zero-dep RFC-2083)\n", out_png.c_str(), out_w, out_h);
         }
+        printf("[TIMING] dit_free=%.1f ms vae_free=%.1f ms png=%.1f ms\n", dit_free_ms, vae_free_ms, png_ms);
         double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wall0).count();
         printf("[E2E WALL] %.1f ms (ZERO Python / ZERO PyTorch / ZERO cuDNN!)\n", wall_ms);
     }
