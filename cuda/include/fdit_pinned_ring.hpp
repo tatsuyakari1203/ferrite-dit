@@ -81,7 +81,13 @@ public:
                                         cudaMemcpyHostToDevice, h2d_stream_);
         if (e != cudaSuccess) return e;
         e = cudaEventRecord(ready_ev_[slot], h2d_stream_);
-        if (e == cudaSuccess) prefetched_[slot] = true;
+        if (e == cudaSuccess) {
+            prefetched_[slot] = true;
+#ifdef _WIN32
+            /* Flush WDDM user-mode command buffer immediately so PCIe H2D overlaps compute. */
+            (void)cudaStreamQuery(h2d_stream_);
+#endif
+        }
         return e;
     }
 
@@ -103,7 +109,11 @@ public:
         }
         in_use_[slot] = true;
         prefetched_[slot] = false;
-        return cudaEventRecord(consumed_ev_[slot], compute_stream);
+        cudaError_t e = cudaEventRecord(consumed_ev_[slot], compute_stream);
+#ifdef _WIN32
+        if (e == cudaSuccess) (void)cudaStreamQuery(compute_stream);
+#endif
+        return e;
     }
 
     size_t slot_bytes() const { return slot_bytes_; }

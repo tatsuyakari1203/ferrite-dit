@@ -42,13 +42,14 @@ Build outputs are placed under `<build_dir>/bin/`:
 - `ferrite_dit_cli` — Standalone zero-Python T2I / I2I / VAE-only CLI (`RFC-2083` PNG & `P6` PPM output).
 - `test_fwht256` — Unit parity & HBM bandwidth benchmark for Regular FWHT-256 ConvRot kernels.
 
-### Windows 10 / 11 (MSVC 2022 Developer PowerShell)
+### Windows 10 / 11 (MSVC 2022 + CUDA 12.8+/13.x)
 
 ```powershell
+# Runs directly from standard PowerShell or Developer PowerShell (auto-locates VS 2022 CMake/dumpbin & CUDA >= 12.8)
 .\scripts\build_windows.ps1 -Archs "86;120" -Config Release
 ```
 
-Produces `ferrite_dit.dll`, `ferrite_dit_cli.exe`, and `test_fwht256.exe` in the same `bin\Release` directory (no `PATH` changes needed) and verifies `dumpbin /exports` contains all `50` `fdit_*` entry points.
+Produces `ferrite_dit.dll`, `ferrite_dit_cli.exe`, and `test_fwht256.exe` in the same `bin\Release` directory (no `PATH` changes needed) and verifies `dumpbin /exports` contains exact `50 / 50` `fdit_*` entry points. Optional flags: `-BuildDir <path>`, `-Generator Ninja`, `-CudaVersion 12.8`.
 
 ---
 
@@ -220,6 +221,7 @@ FDIT_NVFP4_1PASS=1 FDIT_RESIDENT_BLOCKS=8 ./bin/ferrite_dit_cli ...
 | `FDIT_NO_FUSE_RES_ADALN` | `0` | `1` disables fused gated-residual + AdaLN |
 | `FDIT_NO_FUSE_ROPE_KMEAN` | `0` | `1` disables fused RoPE + K-mean/V-max stats |
 | `FDIT_NO_ASYNC_UNMAP` | `0` | `1` disables deferred Step-2 async `munmap` |
+| `FDIT_WIN_MMAP_LOAD` | `0` | Windows only: `1` forces legacy `MapViewOfFile` loading instead of the multi-threaded `ReadFile` + pinned staging ring fast path |
 | `FDIT_NO_PRELOAD_VAE` | `0` | `1` disables overlapped background VAE weight preload & teardown |
 | `FDIT_NO_LT_WARMUP` | `0` | `1` skips overlapped `cuBLASLt` warmup thread |
 | `FDIT_NO_WEIGHT_ARENA` | `0` | `1` allocates weights individually instead of single contiguous arena |

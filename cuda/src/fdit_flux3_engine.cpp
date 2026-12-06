@@ -20,10 +20,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <thread>
@@ -226,8 +228,21 @@ static uint32_t float_bits(float f) {
     return u;
 }
 
+#ifdef _WIN32
+struct WinHostRead {
+    uint64_t file_off;
+    void* dst;
+    size_t len;
+};
+struct WinDevUpload {
+    uint64_t file_off;
+    void* dst;
+    size_t len;
+};
+#endif
+
 struct BlockPacker {
-    struct Slice { const void* src; size_t off; size_t len; };
+    struct Slice { const void* src; uint64_t file_off; size_t off; size_t len; };
     std::vector<Slice> slices;
     size_t total = 256u; /* Reserve [0..256) so every valid offset is non-zero (distinct from nullptr). */
 
@@ -238,11 +253,33 @@ struct BlockPacker {
     bool add(const void* src, size_t nbytes, size_t& out_off) {
         if (nbytes > SIZE_MAX - 512u || total > SIZE_MAX - 512u - nbytes) return false;
         size_t off = (total + 255u) & ~size_t(255u);
-        slices.push_back(Slice{src, off, nbytes});
+        slices.push_back(Slice{src, 0ULL, off, nbytes});
         total = off + nbytes;
         out_off = off;
         return true;
     }
+#ifdef _WIN32
+    bool add_file_off(uint64_t foff, size_t nbytes, size_t& out_off) {
+        if (nbytes > SIZE_MAX - 512u || total > SIZE_MAX - 512u - nbytes) return false;
+        size_t off = (total + 255u) & ~size_t(255u);
+        slices.push_back(Slice{nullptr, foff, off, nbytes});
+        total = off + nbytes;
+        out_off = off;
+        return true;
+    }
+    bool finalize_win_deferred(fdit::PinnedHostBlock& out, std::vector<WinHostRead>& reads) const {
+        if (total > SIZE_MAX - 255u) return false;
+        size_t alloc_sz = (total + 255u) & ~size_t(255u);
+        if (alloc_sz <= 256u) return false;
+        if (out.alloc(alloc_sz) != cudaSuccess) return false;
+        uint8_t* dst = static_cast<uint8_t*>(out.ptr);
+        memset(dst, 0, 256u);
+        for (const auto& s : slices) {
+            if (s.len > 0u) reads.push_back(WinHostRead{s.file_off, dst + s.off, s.len});
+        }
+        return true;
+    }
+#endif
     bool finalize(fdit::PinnedHostBlock& out) const {
         if (total > SIZE_MAX - 255u) return false;
         size_t alloc_sz = (total + 255u) & ~size_t(255u);
@@ -760,7 +797,7 @@ struct FditFlux3Engine {
             alloc(&d_x_joint,   s_tot * static_cast<size_t>(H) * 2) &&
             alloc(&d_img_tok,   s_img * static_cast<size_t>(H) * 2) &&
             alloc(&d_txt_states,s_txt * static_cast<size_t>(H) * 2) &&
-            (arch != FDIT_ARCH_FLUX2 || alloc(&d_txt_in_cache, s_txt * static_cast<size_t>(H) * 2)) &&
+            ((arch != FDIT_ARCH_FLUX2 && !flow_map) || alloc(&d_txt_in_cache, s_txt * static_cast<size_t>(H) * 2)) &&
             alloc(&d_patch_tmp, s_img * static_cast<size_t>(in_ch) * 2) &&
             alloc(&d_pos_joint, s_tot * 4 * sizeof(float)) &&
             alloc(&d_pos_txt,   s_txt * 4 * sizeof(float)) &&
@@ -1543,13 +1580,32 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
     auto mf_ptr = std::unique_ptr<MappedFile>(new (std::nothrow) MappedFile()); /* K-10b fix2: outside try so mf outlives `delete eng` in catch(...); happy path hands ownership to unmap_thread. */
     if (!mf_ptr) return -4;
     MappedFile& mf = *mf_ptr;
+#ifdef _WIN32
+    const bool use_win_pread = !env_flag_enabled("FDIT_WIN_MMAP_LOAD");
+    fdit::WinFileReader win_rf;
+    std::vector<WinDevUpload> win_dev_uploads;
+    std::vector<WinHostRead> win_host_reads;
+#endif
     try {
         auto t0 = std::chrono::steady_clock::now();
-        if (!mf.open_ro(safetensors_path)) return -2;
-
         uint64_t data_base = 0;
         std::unordered_map<std::string, StTensorInfo> hdr;
+        size_t file_size = 0;
+#ifdef _WIN32
+        if (use_win_pread) {
+            if (!win_rf.open_ro(safetensors_path)) return -2;
+            if (!win_rf.parse_header(data_base, hdr)) return -3;
+            file_size = win_rf.size;
+        } else {
+            if (!mf.open_ro(safetensors_path)) return -2;
+            if (!parse_safetensors_header(mf.data, mf.size, data_base, hdr)) return -3;
+            file_size = mf.size;
+        }
+#else
+        if (!mf.open_ro(safetensors_path)) return -2;
         if (!parse_safetensors_header(mf.data, mf.size, data_base, hdr)) return -3;
+        file_size = mf.size;
+#endif
 
         eng = new (std::nothrow) FditFlux3Engine();
         if (!eng) return -4;
@@ -1670,6 +1726,28 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             return true;
         };
 
+        auto arena_upload_span = [&](uint64_t rel_off, size_t nbytes, void** dst_out) -> bool {
+#ifdef _WIN32
+            if (use_win_pread) {
+                void* d = nullptr;
+                if (no_weight_arena) {
+                    if (cudaMalloc(&d, nbytes == 0 ? 256u : nbytes) != cudaSuccess) return false;
+                    eng->weight_allocs.push_back(d);
+                } else {
+                    d = arena.alloc(nbytes);
+                    if (!d) return false;
+                }
+                if (nbytes > 0u) {
+                    win_dev_uploads.push_back(WinDevUpload{data_base + rel_off, d, nbytes});
+                }
+                eng->weights_bytes += nbytes;
+                *dst_out = d;
+                return true;
+            }
+#endif
+            return arena_upload(mf.data + data_base + rel_off, nbytes, dst_out);
+        };
+
         auto valid_dim = [](int64_t d, int64_t max_d = 1LL << 20) -> bool {
             return d > 0 && d <= max_d;
         };
@@ -1686,21 +1764,28 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             uint64_t nb = it->second.end - it->second.begin;
             uint64_t exp_nb = static_cast<uint64_t>(s0) * static_cast<uint64_t>(s1) * 2ULL;
             if (nb != exp_nb) return false;
-            if (!arena_upload(mf.data + data_base + it->second.begin, static_cast<size_t>(nb), &dst.w))
+            if (!arena_upload_span(it->second.begin, static_cast<size_t>(nb), &dst.w))
                 return false;
             eng->bf16_count++;
             return true;
         };
 
         BlockPacker* cur_packer = nullptr;
-        auto upload_or_stage = [&](const void* src, size_t nbytes, void** dst_out) -> bool {
+        auto upload_or_stage_span = [&](uint64_t rel_off, size_t nbytes, void** dst_out) -> bool {
             if (cur_packer) {
                 size_t off = 0;
-                if (!cur_packer->add(src, nbytes, off)) return false;
+#ifdef _WIN32
+                if (use_win_pread) {
+                    if (!cur_packer->add_file_off(data_base + rel_off, nbytes, off)) return false;
+                    *dst_out = reinterpret_cast<void*>(static_cast<uintptr_t>(off));
+                    return true;
+                }
+#endif
+                if (!cur_packer->add(mf.data + data_base + rel_off, nbytes, off)) return false;
                 *dst_out = reinterpret_cast<void*>(static_cast<uintptr_t>(off));
                 return true;
             }
-            return arena_upload(src, nbytes, dst_out);
+            return arena_upload_span(rel_off, nbytes, dst_out);
         };
 
         auto load_vec_bf16 = [&](const std::string& key, int32_t expected_len, void** dst) -> bool {
@@ -1708,7 +1793,7 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             if (it == hdr.end() || it->second.dtype != "BF16") return false;
             uint64_t nb = it->second.end - it->second.begin;
             if (nb != static_cast<uint64_t>(expected_len) * 2ULL) return false;
-            return upload_or_stage(mf.data + data_base + it->second.begin, static_cast<size_t>(nb), dst);
+            return upload_or_stage_span(it->second.begin, static_cast<size_t>(nb), dst);
         };
 
         bool nvfp4_unsupported = false;
@@ -1742,18 +1827,25 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                 if (nbb != static_cast<uint64_t>(exp_bs)) return false;
                 if (nbt != sizeof(float)) return false;
                 float ts_val = 0.0f;
-                memcpy(&ts_val, mf.data + data_base + its->second.begin, sizeof(float));
+#ifdef _WIN32
+                if (use_win_pread) {
+                    if (!win_rf.pread_exact(data_base + its->second.begin, &ts_val, sizeof(float))) return false;
+                } else
+#endif
+                {
+                    memcpy(&ts_val, mf.data + data_base + its->second.begin, sizeof(float));
+                }
                 if (!isfinite(ts_val) || ts_val < 0.0f) return false;
 
                 void *dw = nullptr, *dbs = nullptr, *dsm = nullptr;
-                if (!upload_or_stage(mf.data + data_base + iq4->second.begin, static_cast<size_t>(nbq), &dw)) return false;
-                if (!upload_or_stage(mf.data + data_base + ibs->second.begin, static_cast<size_t>(nbb), &dbs)) return false;
+                if (!upload_or_stage_span(iq4->second.begin, static_cast<size_t>(nbq), &dw)) return false;
+                if (!upload_or_stage_span(ibs->second.begin, static_cast<size_t>(nbb), &dbs)) return false;
                 auto ism = hdr.find(stem + ".smooth_inv");
                 if (ism != hdr.end()) {
                     if (ism->second.dtype != "BF16") return false;
                     uint64_t nbsm = ism->second.end - ism->second.begin;
                     if (nbsm != static_cast<uint64_t>(in_f) * 2ULL) return false;
-                    if (!upload_or_stage(mf.data + data_base + ism->second.begin, static_cast<size_t>(nbsm), &dsm)) return false;
+                    if (!upload_or_stage_span(ism->second.begin, static_cast<size_t>(nbsm), &dsm)) return false;
                 }
                 dst.kind = QuantKind::kNvfp4;
                 dst.w = static_cast<int8_t*>(dw);
@@ -1806,9 +1898,9 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                 if (nbc != static_cast<uint64_t>(out_f) * sizeof(float)) return false;
 
                 void *dw = nullptr, *dr = nullptr, *dc = nullptr, *dcb = nullptr;
-                if (!upload_or_stage(mf.data + data_base + iw->second.begin, static_cast<size_t>(nbw), &dw)) return false;
-                if (!upload_or_stage(mf.data + data_base + is_rel->second.begin, static_cast<size_t>(nbr), &dr)) return false;
-                if (!upload_or_stage(mf.data + data_base + is_ch->second.begin, static_cast<size_t>(nbc), &dc)) return false;
+                if (!upload_or_stage_span(iw->second.begin, static_cast<size_t>(nbw), &dw)) return false;
+                if (!upload_or_stage_span(is_rel->second.begin, static_cast<size_t>(nbr), &dr)) return false;
+                if (!upload_or_stage_span(is_ch->second.begin, static_cast<size_t>(nbc), &dc)) return false;
 
                 if (qk == QuantKind::kW4A8) {
                     auto icb = hdr.find(stem + ".weight_codebook");
@@ -1816,7 +1908,7 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                         if (icb->second.dtype != "F32") return false;
                         uint64_t nbcb = icb->second.end - icb->second.begin;
                         if (nbcb != 16ULL * sizeof(float)) return false;
-                        if (!upload_or_stage(mf.data + data_base + icb->second.begin, static_cast<size_t>(nbcb), &dcb)) return false;
+                        if (!upload_or_stage_span(icb->second.begin, static_cast<size_t>(nbcb), &dcb)) return false;
                     }
                     eng->w4a8_count++;
                 } else {
@@ -1849,9 +1941,9 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             if (nbw != static_cast<uint64_t>(s0) * static_cast<uint64_t>(s1)) return false;
             if (nbs != static_cast<uint64_t>(out_f) * sizeof(float)) return false;
             void *dw = nullptr, *ds = nullptr;
-            if (!upload_or_stage(mf.data + data_base + iw->second.begin, static_cast<size_t>(nbw), &dw))
+            if (!upload_or_stage_span(iw->second.begin, static_cast<size_t>(nbw), &dw))
                 return false;
-            if (!upload_or_stage(mf.data + data_base + is->second.begin, static_cast<size_t>(nbs), &ds))
+            if (!upload_or_stage_span(is->second.begin, static_cast<size_t>(nbs), &ds))
                 return false;
             dst.kind = QuantKind::kInt8;
             dst.w = static_cast<int8_t*>(dw);
@@ -1869,7 +1961,13 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
         eng->stream_sync_mode = env_flag_enabled("FDIT_STREAM_SYNC");
         /* K-10b fix1: cap final slab by remaining hint; force 64 MiB slabs when streaming. */
         arena.stream_active = (stream_mode != 0);
-        arena.total_hint = (stream_mode != 0) ? 0 : (mf.size > data_base ? static_cast<size_t>(mf.size - data_base) : 0);
+        arena.total_hint = (stream_mode != 0) ? 0 : (file_size > data_base ? static_cast<size_t>(file_size - data_base) : 0);
+        auto finalize_packer = [&](const BlockPacker& pk, fdit::PinnedHostBlock& out) -> bool {
+#ifdef _WIN32
+            if (use_win_pread) return pk.finalize_win_deferred(out, win_host_reads);
+#endif
+            return pk.finalize(out);
+        };
         size_t max_stream_blk_bytes = 0u;
         BlockPacker packer;
 
@@ -1965,7 +2063,7 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                     off.txt_q_norm = staged_ptr_to_off(db.txt_q_norm);
                     off.txt_k_norm = staged_ptr_to_off(db.txt_k_norm);
                     off.pinned.reset(new (std::nothrow) fdit::PinnedHostBlock());
-                    if (!off.pinned || !packer.finalize(*off.pinned)) { delete eng; return -5; }
+                    if (!off.pinned || !finalize_packer(packer, *off.pinned)) { delete eng; return -5; }
                     if (off.pinned->bytes > max_stream_blk_bytes) max_stream_blk_bytes = off.pinned->bytes;
                     eng->f2_double_streamed.push_back(std::move(off));
                 }
@@ -1993,7 +2091,7 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                     off.q_norm = staged_ptr_to_off(qn);
                     off.k_norm = staged_ptr_to_off(kn);
                     off.pinned.reset(new (std::nothrow) fdit::PinnedHostBlock());
-                    if (!off.pinned || !packer.finalize(*off.pinned)) { delete eng; return -5; }
+                    if (!off.pinned || !finalize_packer(packer, *off.pinned)) { delete eng; return -5; }
                     if (off.pinned->bytes > max_stream_blk_bytes) max_stream_blk_bytes = off.pinned->bytes;
                     eng->f2_single_streamed.push_back(std::move(off));
                 } else {
@@ -2061,10 +2159,23 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                     } else if (iq_s != hdr.end() && im_s != hdr.end()) {
                         uint64_t lq = iq_s->second.end - iq_s->second.begin;
                         uint64_t lm = im_s->second.end - im_s->second.begin;
-                        blk.shared_in_nvfp4_smooth = (lq == lm) &&
-                            (memcmp(mf.data + data_base + iq_s->second.begin,
-                                    mf.data + data_base + im_s->second.begin,
-                                    static_cast<size_t>(lq)) == 0);
+                        if (lq == lm && lq <= (16ULL << 20)) {
+#ifdef _WIN32
+                            if (use_win_pread) {
+                                std::vector<uint8_t> bq(static_cast<size_t>(lq)), bm(static_cast<size_t>(lm));
+                                blk.shared_in_nvfp4_smooth =
+                                    win_rf.pread_exact(data_base + iq_s->second.begin, bq.data(), bq.size()) &&
+                                    win_rf.pread_exact(data_base + im_s->second.begin, bm.data(), bm.size()) &&
+                                    (memcmp(bq.data(), bm.data(), bq.size()) == 0);
+                            } else
+#endif
+                            {
+                                blk.shared_in_nvfp4_smooth =
+                                    (memcmp(mf.data + data_base + iq_s->second.begin,
+                                            mf.data + data_base + im_s->second.begin,
+                                            static_cast<size_t>(lq)) == 0);
+                            }
+                        }
                     }
                 }
                 return load_i8(prefix + ".attn_out", blk.attn_out, eng->H, eng->H) &&
@@ -2088,7 +2199,7 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                 off.k_norm_scale = staged_ptr_to_off(tmp.k_norm_scale);
                 off.shared_in_nvfp4_smooth = tmp.shared_in_nvfp4_smooth;
                 off.pinned.reset(new (std::nothrow) fdit::PinnedHostBlock());
-                if (!off.pinned || !packer.finalize(*off.pinned)) return -5;
+                if (!off.pinned || !finalize_packer(packer, *off.pinned)) return -5;
                 if (off.pinned->bytes > max_stream_blk_bytes) max_stream_blk_bytes = off.pinned->bytes;
                 dst_vec.push_back(std::move(off));
                 return 0;
@@ -2175,6 +2286,205 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             cudaMalloc(&eng->d_mod_st, 3 * hb) == cudaSuccess &&
             cudaMalloc(&eng->d_mod_fin, 2 * hb) == cudaSuccess;
         if (!sok) { delete eng; return -10; }
+
+#ifdef _WIN32
+        /* Windows fast path: multi-threaded per-handle ReadFile -> 4x16 MiB pinned staging ring
+         * -> async H2D DMA + WDDM cudaStreamQuery flush. Eliminates ~2.0 s pageable H2D overhead
+         * and ~0.7-1.0 s UnmapViewOfFile TLB shootdown (opt-out: FDIT_WIN_MMAP_LOAD=1). */
+        if (use_win_pread) {
+            int cur_dev = 0;
+            (void)cudaGetDevice(&cur_dev);
+            std::atomic<bool> io_ok{true};
+
+            /* 1. Streamed block pinned host reads (if FDIT_STREAM_BLOCKS / FDIT_RESIDENT_BLOCKS active). */
+            if (!win_host_reads.empty()) {
+                std::sort(win_host_reads.begin(), win_host_reads.end(),
+                          [](const WinHostRead& a, const WinHostRead& b) { return a.file_off < b.file_off; });
+                const size_t n_hw = std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency()));
+                const size_t n_thr = std::min<size_t>(4u, std::min<size_t>(n_hw, win_host_reads.size()));
+                std::atomic<size_t> next_r{0};
+                std::vector<std::thread> rthrs;
+                rthrs.reserve(n_thr);
+                auto hworker = [&]() {
+                    HANDLE wh = win_rf.open_worker_handle();
+                    if (wh == INVALID_HANDLE_VALUE) { io_ok.store(false); return; }
+                    for (;;) {
+                        const size_t ri = next_r.fetch_add(1u, std::memory_order_relaxed);
+                        if (ri >= win_host_reads.size() || !io_ok.load(std::memory_order_relaxed)) break;
+                        const WinHostRead& r = win_host_reads[ri];
+                        if (!fdit::WinFileReader::pread_handle(wh, r.file_off, r.dst, r.len)) {
+                            io_ok.store(false);
+                            break;
+                        }
+                    }
+                    CloseHandle(wh);
+                };
+                try {
+                    for (size_t t = 0; t < n_thr; ++t) rthrs.emplace_back(hworker);
+                } catch (...) {
+                    io_ok.store(false);
+                }
+                for (auto& t : rthrs) t.join();
+                if (!io_ok.load()) { delete eng; return -5; }
+            }
+
+            /* 2. Resident GPU weight uploads via multi-threaded ReadFile -> pinned staging ring. */
+            if (!win_dev_uploads.empty()) {
+                std::sort(win_dev_uploads.begin(), win_dev_uploads.end(),
+                          [](const WinDevUpload& a, const WinDevUpload& b) { return a.file_off < b.file_off; });
+                const size_t n_hw = std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency()));
+                size_t n_slots = std::min<size_t>(4u, n_hw);
+                size_t slot_sz = 16u << 20;
+
+                struct StagingRing {
+                    std::vector<uint8_t*> bufs;
+                    std::vector<cudaEvent_t> evs;
+                    bool pinned = false;
+                    cudaStream_t st = nullptr;
+                    void cleanup() {
+                        if (st) (void)cudaStreamSynchronize(st);
+                        for (auto& e : evs) { if (e) { cudaEventDestroy(e); e = nullptr; } }
+                        evs.clear();
+                        for (auto& b : bufs) {
+                            if (!b) continue;
+                            if (pinned) cudaFreeHost(b);
+                            else delete[] b;
+                            b = nullptr;
+                        }
+                        bufs.clear();
+                    }
+                    ~StagingRing() { cleanup(); }
+                } ring;
+                ring.st = eng->upload_stream;
+
+                auto try_alloc_pinned = [&](size_t ns, size_t sz) -> bool {
+                    ring.cleanup();
+                    ring.pinned = true;
+                    ring.bufs.assign(ns, nullptr);
+                    ring.evs.assign(ns, nullptr);
+                    for (size_t s = 0; s < ns; ++s) {
+                        void* p = nullptr;
+                        if (cudaHostAlloc(&p, sz, cudaHostAllocDefault) != cudaSuccess ||
+                            cudaEventCreateWithFlags(&ring.evs[s], cudaEventDisableTiming) != cudaSuccess) {
+                            (void)cudaGetLastError();
+                            ring.cleanup();
+                            return false;
+                        }
+                        ring.bufs[s] = static_cast<uint8_t*>(p);
+                    }
+                    return true;
+                };
+                if (!try_alloc_pinned(n_slots, slot_sz)) {
+                    slot_sz = 4u << 20;
+                    n_slots = std::min<size_t>(2u, n_slots);
+                    if (!try_alloc_pinned(n_slots, slot_sz)) {
+                        /* Ultra-low host RAM fallback: single pageable staging buffer. */
+                        ring.pinned = false;
+                        n_slots = 1u;
+                        slot_sz = 4u << 20;
+                        ring.bufs.push_back(new (std::nothrow) uint8_t[slot_sz]);
+                        if (!ring.bufs[0]) { delete eng; return -5; }
+                    }
+                }
+
+                struct FileRead { uint64_t f_off; size_t pin_off; size_t len; };
+                struct H2dOp { size_t pin_off; uint8_t* dst; size_t len; };
+                struct Batch { std::vector<FileRead> reads; std::vector<H2dOp> h2ds; size_t bytes = 0; };
+                struct Chunk { uint64_t f_off; uint8_t* dst; size_t len; };
+                std::vector<Chunk> chunks;
+                chunks.reserve(win_dev_uploads.size() + 64u);
+                for (const auto& sp : win_dev_uploads) {
+                    size_t done = 0;
+                    uint8_t* dbase = static_cast<uint8_t*>(sp.dst);
+                    while (done < sp.len) {
+                        size_t take = std::min(slot_sz, sp.len - done);
+                        chunks.push_back(Chunk{sp.file_off + done, dbase + done, take});
+                        done += take;
+                    }
+                }
+                std::vector<Batch> batches;
+                for (size_t i = 0; i < chunks.size();) {
+                    Batch b;
+                    while (i < chunks.size() && b.bytes + chunks[i].len <= slot_sz) {
+                        uint64_t f0 = chunks[i].f_off;
+                        size_t flen = chunks[i].len;
+                        size_t j = i + 1;
+                        while (j < chunks.size() && b.bytes + flen + chunks[j].len <= slot_sz &&
+                               chunks[j].f_off == f0 + flen) {
+                            flen += chunks[j].len;
+                            ++j;
+                        }
+                        b.reads.push_back(FileRead{f0, b.bytes, flen});
+                        size_t poff = b.bytes;
+                        for (size_t k = i; k < j; ++k) {
+                            b.h2ds.push_back(H2dOp{poff, chunks[k].dst, chunks[k].len});
+                            poff += chunks[k].len;
+                        }
+                        b.bytes += flen;
+                        i = j;
+                    }
+                    batches.push_back(std::move(b));
+                }
+
+                const size_t n_thr = std::min<size_t>(n_slots, batches.size());
+                std::atomic<size_t> next_b{0};
+                std::mutex gpu_mu;
+                auto uworker = [&](size_t slot) {
+                    if (cudaSetDevice(cur_dev) != cudaSuccess) { io_ok.store(false); return; }
+                    HANDLE wh = win_rf.open_worker_handle();
+                    if (wh == INVALID_HANDLE_VALUE) { io_ok.store(false); return; }
+                    bool in_flight = false;
+                    for (;;) {
+                        const size_t bi = next_b.fetch_add(1u, std::memory_order_relaxed);
+                        if (bi >= batches.size() || !io_ok.load(std::memory_order_relaxed)) break;
+                        if (in_flight && ring.pinned) {
+                            if (cudaEventSynchronize(ring.evs[slot]) != cudaSuccess) { io_ok.store(false); break; }
+                        }
+                        const Batch& b = batches[bi];
+                        bool r_ok = true;
+                        for (const auto& r : b.reads) {
+                            if (!fdit::WinFileReader::pread_handle(wh, r.f_off, ring.bufs[slot] + r.pin_off, r.len)) {
+                                r_ok = false;
+                                break;
+                            }
+                        }
+                        if (!r_ok) { io_ok.store(false); break; }
+                        {
+                            std::lock_guard<std::mutex> lk(gpu_mu);
+                            if (!io_ok.load(std::memory_order_relaxed)) break;
+                            for (const auto& op : b.h2ds) {
+                                cudaError_t ce = ring.pinned
+                                    ? cudaMemcpyAsync(op.dst, ring.bufs[slot] + op.pin_off, op.len, cudaMemcpyHostToDevice, eng->upload_stream)
+                                    : cudaMemcpy(op.dst, ring.bufs[slot] + op.pin_off, op.len, cudaMemcpyHostToDevice);
+                                if (ce != cudaSuccess) { io_ok.store(false); break; }
+                            }
+                            if (io_ok.load(std::memory_order_relaxed) && ring.pinned) {
+                                if (cudaEventRecord(ring.evs[slot], eng->upload_stream) != cudaSuccess) {
+                                    io_ok.store(false);
+                                    break;
+                                }
+                                /* Kick WDDM command queue immediately so PCIe DMA overlaps ReadFile. */
+                                (void)cudaStreamQuery(eng->upload_stream);
+                            }
+                        }
+                        in_flight = true;
+                    }
+                    CloseHandle(wh);
+                };
+                std::vector<std::thread> uthrs;
+                uthrs.reserve(n_thr);
+                try {
+                    for (size_t t = 0; t < n_thr; ++t) uthrs.emplace_back(uworker, t);
+                } catch (...) {
+                    io_ok.store(false);
+                }
+                for (auto& t : uthrs) t.join();
+                ring.cleanup();
+                if (!io_ok.load()) { delete eng; return -5; }
+            }
+            win_rf.close_file();
+        }
+#endif
 
         /* #322 P1: ensure all <=64KB synchronous default-stream H2D weight copies complete before
          * caller launches on a cudaStreamNonBlocking stream! */
@@ -2803,29 +3113,40 @@ FDIT_API int32_t fdit_flux3_forward(
             eng->cached_pos_t = txt_len;
         }
 
-        /* 3. Text early blocks (5x txt_mode_blocks): run once & cache unless flow_map or reuse_txt==0! */
-        const bool need_txt = eng->flow_map || !reuse_txt || !eng->txt_cache_valid || eng->cached_txt_len != txt_len;
+        /* 3. Text early blocks (5x txt_mode_blocks):
+         *    - Non-flow_map FLUX.3: run txt_in + 5x txt_mode_blocks once and cache d_txt_states.
+         *    - flow_map FLUX.3 SD: cache txt_in projection in d_txt_in_cache (so reuse_txt=1 with
+         *      txt_bf16=nullptr works on steps 1..N-1 and skips txt_in GEMM), then run 5x
+         *      txt_mode_blocks inside f3_body with the step's updated d_vec_zero (next_sigma) so
+         *      FDIT_CUDA_GRAPH=1 also captures flow_map steps cleanly! */
+        const bool need_txt = !reuse_txt || !eng->txt_cache_valid || eng->cached_txt_len != txt_len;
         eng->last_txt_ms = 0.0;
         if (need_txt) {
             if (!txt_bf16) return -16;
             auto tt0 = std::chrono::steady_clock::now();
-            e = fdit_bf16_gemm_bf16(eng->lt, txt_bf16, eng->txt_in.w, eng->d_txt_states,
-                                    eng->lt_ws, eng->lt_ws_bytes, txt_len, eng->H, eng->txt_in_dim, stream);
-            if (e != cudaSuccess) return -18;
-            e = eng->compute_mod(eng->d_vec_zero, eng->early_mod_txt, eng->d_mod_et, stream);
-            if (e != cudaSuccess) return -19;
-            for (size_t i = 0; i < eng->txt_blocks.size(); ++i) {
-                e = eng->run_block(eng->txt_blocks[i], eng->d_txt_states,
-                                   txt_len, txt_len, eng->d_mod_et, nullptr, eng->d_pos_txt, true, stream);
-                if (e != cudaSuccess) return -20 - static_cast<int32_t>(i);
+            if (eng->flow_map) {
+                e = fdit_bf16_gemm_bf16(eng->lt, txt_bf16, eng->txt_in.w, eng->d_txt_in_cache,
+                                        eng->lt_ws, eng->lt_ws_bytes, txt_len, eng->H, eng->txt_in_dim, stream);
+                if (e != cudaSuccess) return -18;
+            } else {
+                e = fdit_bf16_gemm_bf16(eng->lt, txt_bf16, eng->txt_in.w, eng->d_txt_states,
+                                        eng->lt_ws, eng->lt_ws_bytes, txt_len, eng->H, eng->txt_in_dim, stream);
+                if (e != cudaSuccess) return -18;
+                e = eng->compute_mod(eng->d_vec_zero, eng->early_mod_txt, eng->d_mod_et, stream);
+                if (e != cudaSuccess) return -19;
+                for (size_t i = 0; i < eng->txt_blocks.size(); ++i) {
+                    e = eng->run_block(eng->txt_blocks[i], eng->d_txt_states,
+                                       txt_len, txt_len, eng->d_mod_et, nullptr, eng->d_pos_txt, true, stream);
+                    if (e != cudaSuccess) return -20 - static_cast<int32_t>(i);
+                }
+                if (!eng->txt_streamed.empty()) {
+                    int32_t trc = run_f3_block_stream_seq(
+                        eng->txt_streamed, static_cast<int32_t>(eng->txt_blocks.size()), eng->depth_early, false,
+                        eng->d_txt_states, txt_len, txt_len, eng->d_mod_et, nullptr, eng->d_pos_txt, stream, -20);
+                    if (trc != 0) return trc;
+                }
             }
-            if (!eng->txt_streamed.empty()) {
-                int32_t trc = run_f3_block_stream_seq(
-                    eng->txt_streamed, static_cast<int32_t>(eng->txt_blocks.size()), eng->depth_early, false,
-                    eng->d_txt_states, txt_len, txt_len, eng->d_mod_et, nullptr, eng->d_pos_txt, stream, -20);
-                if (trc != 0) return trc;
-            }
-            eng->txt_cache_valid = !eng->flow_map;
+            eng->txt_cache_valid = true;
             eng->cached_txt_len = txt_len;
             cudaStreamSynchronize(stream);
             eng->last_txt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tt0).count();
@@ -2836,8 +3157,27 @@ FDIT_API int32_t fdit_flux3_forward(
         if (e != cudaSuccess) return -30;
 
         auto f3_body = [&](cudaStream_t st) -> int32_t {
-            cudaError_t be = fdit_bf16_gemm_bf16(eng->lt, eng->d_patch_tmp, eng->emb_in_img.w, eng->d_img_tok,
-                                                 eng->lt_ws, eng->lt_ws_bytes, n_img, eng->H, eng->in_ch, st);
+            cudaError_t be = cudaSuccess;
+            if (eng->flow_map) {
+                const size_t txt_in_bytes = static_cast<size_t>(txt_len) * static_cast<size_t>(eng->H) * 2u;
+                be = cudaMemcpyAsync(eng->d_txt_states, eng->d_txt_in_cache, txt_in_bytes, cudaMemcpyDeviceToDevice, st);
+                if (be != cudaSuccess) return -19;
+                be = eng->compute_mod(eng->d_vec_zero, eng->early_mod_txt, eng->d_mod_et, st);
+                if (be != cudaSuccess) return -19;
+                for (size_t i = 0; i < eng->txt_blocks.size(); ++i) {
+                    be = eng->run_block(eng->txt_blocks[i], eng->d_txt_states,
+                                        txt_len, txt_len, eng->d_mod_et, nullptr, eng->d_pos_txt, true, st);
+                    if (be != cudaSuccess) return -20 - static_cast<int32_t>(i);
+                }
+                if (!eng->txt_streamed.empty()) {
+                    int32_t trc = run_f3_block_stream_seq(
+                        eng->txt_streamed, static_cast<int32_t>(eng->txt_blocks.size()), eng->depth_early, false,
+                        eng->d_txt_states, txt_len, txt_len, eng->d_mod_et, nullptr, eng->d_pos_txt, st, -20);
+                    if (trc != 0) return trc;
+                }
+            }
+            be = fdit_bf16_gemm_bf16(eng->lt, eng->d_patch_tmp, eng->emb_in_img.w, eng->d_img_tok,
+                                     eng->lt_ws, eng->lt_ws_bytes, n_img, eng->H, eng->in_ch, st);
             if (be != cudaSuccess) return -31;
 
             /* 5. Compute image early modulation + single-stream modulations */
@@ -2973,7 +3313,7 @@ FDIT_API int32_t fdit_flux3_forward(
             return 0;
         };
 
-        const bool can_graph = (!eng->flow_map && reuse_txt != 0 && eng->txt_cache_valid && !need_txt);
+        const bool can_graph = (reuse_txt != 0 && eng->txt_cache_valid && !need_txt);
         if (want_nv_1pass) {
             if (need_txt) eng->nv_ts_valid = false;
             eng->nv_1pass_active = eng->nv_ts_valid && !need_txt;

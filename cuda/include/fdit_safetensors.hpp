@@ -59,6 +59,7 @@ struct MappedFile {
         hfile = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (hfile == INVALID_HANDLE_VALUE) return false;
+        if (GetFileType(hfile) != FILE_TYPE_DISK) { close_file(); return false; }
         LARGE_INTEGER li{};
         if (!GetFileSizeEx(hfile, &li) || li.QuadPart <= 0) { close_file(); return false; }
         size = static_cast<size_t>(li.QuadPart);
@@ -186,15 +187,15 @@ struct JsonCursor {
     }
 };
 
-inline bool parse_safetensors_header(
-    const uint8_t* data, size_t file_size,
+inline bool parse_safetensors_header_bounded(
+    const uint8_t* data, size_t data_avail, size_t file_size,
     uint64_t& data_base_off,
     std::unordered_map<std::string, StTensorInfo>& out_map)
 {
-    if (file_size < 8) return false;
+    if (file_size < 8 || data_avail < 8) return false;
     uint64_t hdr_len = 0;
     memcpy(&hdr_len, data, 8);
-    if (hdr_len == 0 || hdr_len > (128ULL << 20) || hdr_len > file_size - 8) return false;
+    if (hdr_len == 0 || hdr_len > (128ULL << 20) || hdr_len > file_size - 8 || hdr_len > data_avail - 8) return false;
     data_base_off = 8 + hdr_len;
 
     // Pre-size the map to avoid incremental rehash churn on untrusted headers.
@@ -247,6 +248,100 @@ inline bool parse_safetensors_header(
     }
     return true;
 }
+
+inline bool parse_safetensors_header(
+    const uint8_t* data, size_t file_size,
+    uint64_t& data_base_off,
+    std::unordered_map<std::string, StTensorInfo>& out_map)
+{
+    return parse_safetensors_header_bounded(data, file_size, file_size, data_base_off, out_map);
+}
+
+#ifdef _WIN32
+/*
+ * Win32 Zero-MMap Positioned File Reader: avoids both 4 KB demand-fault storms on multi-GB
+ * MapViewOfFile views and the ~0.7-1.0 s MiUnmapViewOfSection TLB shootdown on UnmapViewOfFile.
+ * Per-thread FILE_ATTRIBUTE_NORMAL handles let multi-threaded ReadFile saturate cached & NVMe I/O.
+ */
+struct WinFileReader {
+    HANDLE hfile = INVALID_HANDLE_VALUE;
+    size_t size = 0;
+    std::vector<wchar_t> wpath;
+
+    WinFileReader() = default;
+    WinFileReader(const WinFileReader&) = delete;
+    WinFileReader& operator=(const WinFileReader&) = delete;
+
+    static bool pread_handle(HANDLE h, uint64_t off, void* dst, size_t len) {
+        if (len == 0) return true;
+        if (h == INVALID_HANDLE_VALUE || !dst) return false;
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t rem = len;
+        while (rem > 0) {
+            const DWORD chunk = static_cast<DWORD>(rem > (1u << 30) ? (1u << 30) : rem);
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(off & 0xffffffffULL);
+            ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+            DWORD got = 0;
+            if (!ReadFile(h, p, chunk, &got, &ov) || got == 0) return false;
+            p += got;
+            off += got;
+            rem -= got;
+        }
+        return true;
+    }
+
+    bool open_ro(const char* path) {
+        close_file();
+        if (!path || !path[0]) return false;
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
+        if (wlen <= 0) return false;
+        wpath.resize(static_cast<size_t>(wlen));
+        if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath.data(), wlen) <= 0) {
+            wpath.clear();
+            return false;
+        }
+        hfile = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hfile == INVALID_HANDLE_VALUE) { wpath.clear(); return false; }
+        if (GetFileType(hfile) != FILE_TYPE_DISK) { close_file(); return false; }
+        LARGE_INTEGER li{};
+        if (!GetFileSizeEx(hfile, &li) || li.QuadPart <= 0) { close_file(); return false; }
+        size = static_cast<size_t>(li.QuadPart);
+        return true;
+    }
+
+    HANDLE open_worker_handle() const {
+        if (wpath.empty()) return INVALID_HANDLE_VALUE;
+        return CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+
+    bool pread_exact(uint64_t off, void* dst, size_t len) const {
+        if (off > size || len > size - off) return false;
+        return pread_handle(hfile, off, dst, len);
+    }
+
+    bool parse_header(uint64_t& data_base_off, std::unordered_map<std::string, StTensorInfo>& out_map) const {
+        if (hfile == INVALID_HANDLE_VALUE || size < 8) return false;
+        uint64_t hdr_len = 0;
+        if (!pread_exact(0, &hdr_len, 8)) return false;
+        if (hdr_len == 0 || hdr_len > (128ULL << 20) || hdr_len > size - 8) return false;
+        std::vector<uint8_t> hdr_buf(static_cast<size_t>(8ULL + hdr_len));
+        memcpy(hdr_buf.data(), &hdr_len, 8);
+        if (!pread_exact(8, hdr_buf.data() + 8, static_cast<size_t>(hdr_len))) return false;
+        return parse_safetensors_header_bounded(hdr_buf.data(), hdr_buf.size(), size, data_base_off, out_map);
+    }
+
+    void close_file() {
+        if (hfile != INVALID_HANDLE_VALUE) { CloseHandle(hfile); hfile = INVALID_HANDLE_VALUE; }
+        size = 0;
+        wpath.clear();
+    }
+
+    ~WinFileReader() { close_file(); }
+};
+#endif
 
 } /* namespace fdit */
 
