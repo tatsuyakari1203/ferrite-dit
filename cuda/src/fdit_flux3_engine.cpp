@@ -20,10 +20,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <new>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -32,6 +34,9 @@ namespace {
 using fdit::MappedFile;
 using fdit::StTensorInfo;
 using fdit::parse_safetensors_header;
+
+/* Phase K-12d: process-wide per-device cuBLASLt BF16 warmup guard. Bit N set => GPU N already warmed. */
+static std::atomic<uint64_t> g_lt_warmed_mask{0};
 
 static bool env_flag_enabled(const char* name) {
 #ifdef _WIN32
@@ -391,6 +396,7 @@ struct FditFlux3Engine {
 
     std::vector<void*> weight_allocs;
     cudaStream_t upload_stream = nullptr; /* async H2D weight upload stream; drained in ~FditFlux3Engine */
+    std::thread lt_warmup_thread; /* Phase K-12d: overlapped cuBLASLt BF16 warmup; joined FIRST in dtor. */
     size_t weights_bytes = 0;
     int32_t i8_count = 0;
     int32_t w4a8_count = 0;
@@ -1046,6 +1052,8 @@ struct FditFlux3Engine {
     }
 
     ~FditFlux3Engine() {
+        /* Phase K-12d: join the cuBLASLt warmup thread FIRST so it can never outlive lt/lt_ws on any path. */
+        if (lt_warmup_thread.joinable()) lt_warmup_thread.join();
         /* P1 teardown order: drain & destroy the async upload stream BEFORE freeing weight_allocs,
          * so any in-flight H2D copy completes while mf.data is still mapped (delete eng runs inside
          * the try-block before MappedFile unmaps). */
@@ -1102,6 +1110,42 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
         if (!eng) return -4;
         if (cublasLtCreate(&eng->lt) != CUBLAS_STATUS_SUCCESS) { delete eng; return -4; }
         if (cudaMalloc(&eng->lt_ws, eng->lt_ws_bytes) != cudaSuccess) { delete eng; return -5; }
+
+        /* Phase K-12d: one-time overlapped cuBLASLt BF16 warmup on a side thread so the ~66-75 ms lazy
+         * cubin/heuristic init hides behind the PCIe weight upload. Best-effort: any failure resets the
+         * per-device guard bit and is completely harmless. eng->lt / eng->lt_ws are read-only here (used
+         * only in fdit_flux3_forward), so no data race with the upload loop. */
+        if (!env_flag_enabled("FDIT_NO_LT_WARMUP") && eng->lt_ws_bytes >= (2ULL << 20)) {
+            int dev_id = -1;
+            const bool got_dev = (cudaGetDevice(&dev_id) == cudaSuccess && dev_id >= 0 && dev_id < 64);
+            const uint64_t bit = got_dev ? (1ULL << dev_id) : 0ULL;
+            if (bit) {
+                if ((g_lt_warmed_mask.fetch_or(bit, std::memory_order_acq_rel) & bit) == 0ULL) {
+                    cublasLtHandle_t lt_h = eng->lt;
+                    uint8_t* ws_base = static_cast<uint8_t*>(eng->lt_ws);
+                    try {
+                        eng->lt_warmup_thread = std::thread([lt_h, ws_base, dev_id, bit]() {
+                            bool ok = false;
+                            try {
+                                if (cudaSetDevice(dev_id) == cudaSuccess) {
+                                    cudaStream_t wst = nullptr;
+                                    if (cudaStreamCreateWithFlags(&wst, cudaStreamNonBlocking) == cudaSuccess) {
+                                        cudaMemsetAsync(ws_base, 0, 4096u, wst);
+                                        (void)fdit_bf16_gemm_bf16(lt_h, ws_base, ws_base + 1024u, ws_base + 2048u,
+                                                                  ws_base + 4096u, (1ULL << 20), 1, 16, 16, wst);
+                                        if (cudaStreamSynchronize(wst) == cudaSuccess) ok = true;
+                                        cudaStreamDestroy(wst);
+                                    }
+                                }
+                            } catch (...) {}
+                            if (!ok) g_lt_warmed_mask.fetch_and(~bit, std::memory_order_release);
+                        });
+                    } catch (...) {
+                        g_lt_warmed_mask.fetch_and(~bit, std::memory_order_release); /* thread spawn failed */
+                    }
+                }
+            }
+        }
 
         /* Phase K-10b fix1: async H2D upload stream lives on the engine so ~FditFlux3Engine always
          * drains it BEFORE cudaFree(weight_allocs) on ANY error path (delete eng runs while mf is alive). */
@@ -1662,6 +1706,9 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             eng->upload_stream = nullptr;
             if (se != cudaSuccess) { delete eng; return -11; }
         }
+
+        /* Phase K-12d: happy path — join warmup thread now so it never outlives this engine. */
+        if (eng->lt_warmup_thread.joinable()) eng->lt_warmup_thread.join();
 
         auto t1 = std::chrono::steady_clock::now();
         eng->load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
