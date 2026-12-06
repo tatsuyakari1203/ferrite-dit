@@ -943,8 +943,142 @@ static __device__ __forceinline__ void sage_compute_tile(
     sage_compute_pv(sv_stage, p_reg, lane, o_reg);
 }
 
+/* ---- K-22b: fused NVFP4 1-pass quantization epilogue helpers (bit-exact clone of fdit_nvfp4.cu) ---- */
+struct SageNvfp4Out {
+    uint8_t* q_out;
+    uint8_t* bs_out;
+    const __nv_bfloat16* inv_s; /* nullable [Hdim] */
+    const float* d_tscale;      /* device float [1] */
+    int32_t out_ng;             /* output row stride in 16-elem groups */
+};
+
+static __device__ __forceinline__ float sage_nv_abs_finite(float x) {
+    return isfinite(x) ? fabsf(x) : 0.0f;
+}
+
+static __device__ __forceinline__ uint8_t sage_nv_f32_to_ue4m3_sat(float v, float* out_rounded) {
+    if (!(v > 0.0f) || !isfinite(v)) { *out_rounded = 0.0f; return 0u; }
+    if (v > 448.0f) v = 448.0f;
+    __nv_fp8_storage_t st = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+    __half_raw hr = __nv_cvt_fp8_to_halfraw(st, __NV_E4M3);
+    __half h;
+    memcpy(&h, &hr, sizeof(h));
+    *out_rounded = __half2float(h);
+    return static_cast<uint8_t>(st);
+}
+
+static __device__ __forceinline__ uint8_t sage_nv_cvt_f32x2_to_e2m1x2(float v0_even, float v1_odd) {
+    if (!isfinite(v0_even)) v0_even = 0.0f;
+    if (!isfinite(v1_odd))  v1_odd  = 0.0f;
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    unsigned short storage = 0;
+    asm volatile(
+        "{ .reg .b8 __tmp_fp4;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 __tmp_fp4, %2, %1;\n"
+        "  mov.b16 %0, {__tmp_fp4, 0}; }\n"
+        : "=h"(storage)
+        : "f"(v0_even), "f"(v1_odd));
+    return static_cast<uint8_t>(storage & 0xFFu);
+#else
+    auto one = [](float x) -> uint8_t {
+        uint32_t xb;
+        memcpy(&xb, &x, 4);
+        uint32_t sign = (xb >> 28) & 8u;
+        float a = fabsf(x);
+        uint32_t mag = static_cast<uint32_t>(a >  0.25f)
+                     + static_cast<uint32_t>(a >= 0.75f)
+                     + static_cast<uint32_t>(a >  1.25f)
+                     + static_cast<uint32_t>(a >= 1.75f)
+                     + static_cast<uint32_t>(a >  2.50f)
+                     + static_cast<uint32_t>(a >= 3.50f)
+                     + static_cast<uint32_t>(a >  5.00f);
+        return static_cast<uint8_t>(sign | mag);
+    };
+    return static_cast<uint8_t>(one(v0_even) | (one(v1_odd) << 4));
+#endif
+}
+
+static __device__ __forceinline__ size_t sage_nv_swizzle_bscale_idx(int32_t r, int32_t c, int32_t n_col_blocks) {
+    size_t rb     = static_cast<size_t>(r >> 7);
+    size_t r_in   = static_cast<size_t>(r & 127);
+    size_t cb     = static_cast<size_t>(c >> 2);
+    size_t c_in   = static_cast<size_t>(c & 3);
+    size_t r_sub  = r_in >> 5;
+    size_t r_lane = r_in & 31;
+    size_t blk    = rb * static_cast<size_t>(n_col_blocks) + cb;
+    return (blk << 9) + (r_lane << 4) + (r_sub << 2) + c_in;
+}
+
+/* K-22b: quantize one warp's private 8x128 BF16 SMEM tile (2,048 B inside dead smem_raw)
+ * to 0-ULP bit-exact NVFP4 E2M1 + swizzled UE4M3. All 32 lanes emit coalesced 64-B stores
+ * with #pragma unroll 1 -> keeps full 2 CTAs/SM (__launch_bounds__(256, 2)) & STACK:0! */
+static __device__ __forceinline__ void sage_quant_smem_8x128_nvfp4(
+    const uint8_t* sw_b, int32_t row_base, int32_t head, int32_t N,
+    int32_t m_pad16, int32_t n_col_blocks, float ts, int lane, const SageNvfp4Out& nv_out)
+{
+    auto unpack_u4 = [](uint4 u, float dst[8]) {
+        uint32_t ws[4] = {u.x, u.y, u.z, u.w};
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            __nv_bfloat162 h;
+            memcpy(&h, &ws[i], 4);
+            float2 f = __bfloat1622float2(h);
+            dst[i * 2 + 0] = f.x;
+            dst[i * 2 + 1] = f.y;
+        }
+    };
+    #pragma unroll 1
+    for (int it = 0; it < 2; ++it) {
+        const int idx = it * 32 + lane; /* 0..63 = 8 rows x 8 groups */
+        const int r_loc = idx >> 3;
+        const int gp    = idx & 7;
+        const int32_t gr    = row_base + r_loc;
+        const int32_t g_col = head * 8 + gp;
+        const size_t bs_idx = sage_nv_swizzle_bscale_idx(gr, g_col, n_col_blocks);
+        if (gr >= N) {
+            nv_out.bs_out[bs_idx] = 0u;
+            if (gr < m_pad16) {
+                *reinterpret_cast<uint2*>(
+                    nv_out.q_out + (static_cast<int64_t>(gr) * nv_out.out_ng + g_col) * 8LL) = make_uint2(0u, 0u);
+            }
+            continue;
+        }
+        float v[16];
+        const uint8_t* rp = sw_b + (r_loc * kSG_D + gp * 16) * 2;
+        unpack_u4(*reinterpret_cast<const uint4*>(rp),      v);
+        unpack_u4(*reinterpret_cast<const uint4*>(rp + 16), v + 8);
+        if (nv_out.inv_s != nullptr) {
+            const __nv_bfloat16* sp = nv_out.inv_s + head * kSG_D + gp * 16;
+            float s[16];
+            unpack_u4(*reinterpret_cast<const uint4*>(sp),     s);
+            unpack_u4(*reinterpret_cast<const uint4*>(sp + 8), s + 8);
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) v[i] *= s[i];
+        }
+        float m = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) m = fmaxf(m, sage_nv_abs_finite(v[i]));
+        float bs_rnd = 0.0f;
+        uint8_t bs_u8 = sage_nv_f32_to_ue4m3_sat((m / 6.0f) / ts, &bs_rnd);
+        float tot = ts * bs_rnd;
+        float inv = (tot > 0.0f && isfinite(tot)) ? (1.0f / tot) : 0.0f;
+        uint8_t b[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            b[i] = sage_nv_cvt_f32x2_to_e2m1x2(v[i * 2 + 0] * inv, v[i * 2 + 1] * inv);
+        }
+        uint32_t w0 = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
+                      (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
+        uint32_t w1 = static_cast<uint32_t>(b[4]) | (static_cast<uint32_t>(b[5]) << 8) |
+                      (static_cast<uint32_t>(b[6]) << 16) | (static_cast<uint32_t>(b[7]) << 24);
+        *reinterpret_cast<uint2*>(
+            nv_out.q_out + (static_cast<int64_t>(gr) * nv_out.out_ng + g_col) * 8LL) = make_uint2(w0, w1);
+        nv_out.bs_out[bs_idx] = bs_u8;
+    }
+}
+
 /* ---- Pass 3: Br=128, Bc=64, 8-warp (256-thr) Native INT8 SageAttention Kernel ---- */
-template <bool kUseSol, bool kPreQuantQ = false>
+template <bool kUseSol, bool kPreQuantQ = false, bool kEmitNvfp4 = false>
 __global__ void __launch_bounds__(256, 2)
 sage_attn_int8_kernel(
     const __nv_bfloat16* __restrict__ qkv,
@@ -961,7 +1095,8 @@ sage_attn_int8_kernel(
     int32_t num_heads,
     float sol_tau,
     float k_sim_thr,
-    const uint8_t* __restrict__ q_meta = nullptr)
+    const uint8_t* __restrict__ q_meta = nullptr,
+    SageNvfp4Out nv_out = {})
 {
     extern __shared__ uint8_t smem_raw[];
     constexpr int kBufs = 1; /* K-15a: both dense & SOL use 1-stage zero-SMEM staggered pipeline. */
@@ -1361,22 +1496,53 @@ sage_attn_int8_kernel(
     const float inv_l1 = v_sc / fmaxf(l1, 1e-30f);
     const int32_t gr0 = q_row0 + wr0;
     const int32_t gr1 = q_row0 + wr1;
-    #pragma unroll
-    for (int od = 0; od < 16; ++od) {
-        int col = head * kSG_D + od * 8 + t2;
-        if (gr0 < N) {
-            __half2 h0;
-            memcpy(&h0, &o_reg[od][0], 4);
-            float2 f0 = __half22float2(h0);
-            uint32_t u0 = pack_bf16x2_u32(f0.x * inv_l0, f0.y * inv_l0);
-            *reinterpret_cast<uint32_t*>(out + static_cast<int64_t>(gr0) * Hdim + col) = u0;
+    if constexpr (kEmitNvfp4) {
+        /* K-22b: reuse dead smem_raw (16,384 B <= 24,576 B) as 8 warp-private 8x128 BF16 slices
+         * (2,048 B/warp) -> coalesced 32-lane NVFP4 stores at full 2 CTAs/SM occupancy! */
+        static_assert(8192u + 16384u >= 8u * 8u * kSG_D * 2u, "smem_raw fits 8 warp-private 8x128 BF16 tiles");
+        __syncthreads();
+        float ts = *nv_out.d_tscale;
+        if (!isfinite(ts) || !(ts > 0.0f)) ts = 1.0f;
+        const int32_t m_pad16 = (N + 15) & ~15;
+        const int32_t n_col_blocks = (nv_out.out_ng + 3) >> 2;
+        uint8_t* sw_b = smem_raw + warp * 2048u;
+        uint32_t* sw_u32 = reinterpret_cast<uint32_t*>(sw_b);
+        const int sub = lane & 3;
+        #pragma unroll
+        for (int od = 0; od < 16; ++od) {
+            __half2 hh; memcpy(&hh, &o_reg[od][0], 4);
+            float2 ff = __half22float2(hh);
+            sw_u32[g * 64 + od * 4 + sub] = pack_bf16x2_u32(ff.x * inv_l0, ff.y * inv_l0);
         }
-        if (gr1 < N) {
-            __half2 h1;
-            memcpy(&h1, &o_reg[od][1], 4);
-            float2 f1 = __half22float2(h1);
-            uint32_t u1 = pack_bf16x2_u32(f1.x * inv_l1, f1.y * inv_l1);
-            *reinterpret_cast<uint32_t*>(out + static_cast<int64_t>(gr1) * Hdim + col) = u1;
+        __syncwarp();
+        sage_quant_smem_8x128_nvfp4(sw_b, q_row0 + warp * 16, head, N, m_pad16, n_col_blocks, ts, lane, nv_out);
+        __syncwarp();
+        #pragma unroll
+        for (int od = 0; od < 16; ++od) {
+            __half2 hh; memcpy(&hh, &o_reg[od][1], 4);
+            float2 ff = __half22float2(hh);
+            sw_u32[g * 64 + od * 4 + sub] = pack_bf16x2_u32(ff.x * inv_l1, ff.y * inv_l1);
+        }
+        __syncwarp();
+        sage_quant_smem_8x128_nvfp4(sw_b, q_row0 + warp * 16 + 8, head, N, m_pad16, n_col_blocks, ts, lane, nv_out);
+    } else {
+        #pragma unroll
+        for (int od = 0; od < 16; ++od) {
+            int col = head * kSG_D + od * 8 + t2;
+            if (gr0 < N) {
+                __half2 h0;
+                memcpy(&h0, &o_reg[od][0], 4);
+                float2 f0 = __half22float2(h0);
+                uint32_t u0 = pack_bf16x2_u32(f0.x * inv_l0, f0.y * inv_l0);
+                *reinterpret_cast<uint32_t*>(out + static_cast<int64_t>(gr0) * Hdim + col) = u0;
+            }
+            if (gr1 < N) {
+                __half2 h1;
+                memcpy(&h1, &o_reg[od][1], 4);
+                float2 f1 = __half22float2(h1);
+                uint32_t u1 = pack_bf16x2_u32(f1.x * inv_l1, f1.y * inv_l1);
+                *reinterpret_cast<uint32_t*>(out + static_cast<int64_t>(gr1) * Hdim + col) = u1;
+            }
         }
     }
 }
@@ -1558,7 +1724,9 @@ static cudaError_t launch_sage_attn_impl(
     float sol_tau,
     float k_sim_thr,
     cudaStream_t stream,
-    bool skip_k_mean = false)
+    bool skip_k_mean = false,
+    bool emit_nvfp4 = false,
+    SageNvfp4Out nv_out = {})
 {
     if (!qkv_bf16 || !out_bf16 || !workspace || qkv_bf16 == out_bf16 ||
         N <= 0 || N > 1048576 || num_heads <= 0 || num_heads > 65535)
@@ -1625,25 +1793,53 @@ static cudaError_t launch_sage_attn_impl(
                 static_cast<uint32_t>(num_heads));
     if (do_sol) {
         if (use_pq) {
-            sage_attn_int8_kernel<true, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
-                qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
-                static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
-                q_meta);
+            if (emit_nvfp4) {
+                sage_attn_int8_kernel<true, true, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
+                    qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
+                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
+                    q_meta, nv_out);
+            } else {
+                sage_attn_int8_kernel<true, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
+                    qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
+                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
+                    q_meta);
+            }
         } else {
-            sage_attn_int8_kernel<true, false><<<g_attn, 256, kSmemSolBytes, stream>>>(
-                qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
-                static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr);
+            if (emit_nvfp4) {
+                sage_attn_int8_kernel<true, false, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
+                    qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
+                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
+                    nullptr, nv_out);
+            } else {
+                sage_attn_int8_kernel<true, false><<<g_attn, 256, kSmemSolBytes, stream>>>(
+                    qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
+                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr);
+            }
         }
     } else {
         if (use_pq) {
-            sage_attn_int8_kernel<false, true><<<g_attn, 256, kSmemDenseBytes, stream>>>(
-                qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
-                static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f,
-                q_meta);
+            if (emit_nvfp4) {
+                sage_attn_int8_kernel<false, true, true><<<g_attn, 256, kSmemDenseBytes, stream>>>(
+                    qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
+                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f,
+                    q_meta, nv_out);
+            } else {
+                sage_attn_int8_kernel<false, true><<<g_attn, 256, kSmemDenseBytes, stream>>>(
+                    qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
+                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f,
+                    q_meta);
+            }
         } else {
-            sage_attn_int8_kernel<false, false><<<g_attn, 256, kSmemDenseBytes, stream>>>(
-                qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
-                static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f);
+            if (emit_nvfp4) {
+                sage_attn_int8_kernel<false, false, true><<<g_attn, 256, kSmemDenseBytes, stream>>>(
+                    qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
+                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f,
+                    nullptr, nv_out);
+            } else {
+                sage_attn_int8_kernel<false, false><<<g_attn, 256, kSmemDenseBytes, stream>>>(
+                    qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
+                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f);
+            }
         }
     }
     return cudaGetLastError();
@@ -1802,6 +1998,41 @@ FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_prestats_bf16(
 {
     return launch_sage_attn_impl(qkv_bf16, out_bf16, workspace, workspace_bytes, N, num_heads,
                                  enable_sol, sol_tau, k_sim_thr, stream, /*skip_k_mean=*/true);
+}
+
+FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_nvfp4_bf16(
+    const void* qkv_bf16,
+    void* q_out_u8, void* bs_out_u8,
+    const void* inv_smooth_bf16, const float* d_tscale_f32,
+    int32_t out_ng,
+    void* workspace, size_t workspace_bytes,
+    int32_t N, int32_t num_heads,
+    int32_t enable_sol, float sol_tau, float k_sim_thr,
+    bool skip_k_mean,
+    cudaStream_t stream)
+{
+    if (!q_out_u8 || !bs_out_u8 || !d_tscale_f32 || !qkv_bf16 || !workspace)
+        return cudaErrorInvalidValue;
+    if (q_out_u8 == qkv_bf16 || bs_out_u8 == qkv_bf16 || q_out_u8 == bs_out_u8 ||
+        (inv_smooth_bf16 != nullptr && (inv_smooth_bf16 == q_out_u8 || inv_smooth_bf16 == bs_out_u8)))
+        return cudaErrorInvalidValue;
+    if ((reinterpret_cast<uintptr_t>(q_out_u8) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(bs_out_u8) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(d_tscale_f32) & 3u) != 0u ||
+        (inv_smooth_bf16 != nullptr && (reinterpret_cast<uintptr_t>(inv_smooth_bf16) & 15u) != 0u))
+        return cudaErrorMisalignedAddress;
+    if (out_ng < num_heads * 8 || (out_ng & 3) != 0)
+        return cudaErrorInvalidValue;
+
+    SageNvfp4Out nv_out;
+    nv_out.q_out   = static_cast<uint8_t*>(q_out_u8);
+    nv_out.bs_out  = static_cast<uint8_t*>(bs_out_u8);
+    nv_out.inv_s   = static_cast<const __nv_bfloat16*>(inv_smooth_bf16);
+    nv_out.d_tscale = d_tscale_f32;
+    nv_out.out_ng  = out_ng;
+    return launch_sage_attn_impl(qkv_bf16, q_out_u8, workspace, workspace_bytes, N, num_heads,
+                                 enable_sol, sol_tau, k_sim_thr, stream, skip_k_mean,
+                                 /*emit_nvfp4=*/true, nv_out);
 }
 
 } /* namespace fdit_detail */

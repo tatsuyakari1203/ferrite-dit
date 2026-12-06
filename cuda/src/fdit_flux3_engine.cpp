@@ -52,6 +52,17 @@ FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_prestats_bf16(
     const void* qkv_bf16, void* out_bf16, void* workspace, size_t workspace_bytes,
     int32_t N, int32_t num_heads, int32_t enable_sol, float sol_tau, float k_sim_thr,
     cudaStream_t stream);
+/* K-22b: fused SageAttention + NVFP4 1-pass quant epilogue (defined in fdit_sage_attn.cu). */
+FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_nvfp4_bf16(
+    const void* qkv_bf16,
+    void* q_out_u8, void* bs_out_u8,
+    const void* inv_smooth_bf16, const float* d_tscale_f32,
+    int32_t out_ng,
+    void* workspace, size_t workspace_bytes,
+    int32_t N, int32_t num_heads,
+    int32_t enable_sol, float sol_tau, float k_sim_thr,
+    bool skip_k_mean,
+    cudaStream_t stream);
 FDIT_DETAIL_HIDDEN void vae_mark_lt_warmed(int dev_id);
 FDIT_DETAIL_HIDDEN cudaError_t gated_res_adaln_nvfp4_quant_1pass_bf16(
     __nv_bfloat16* x, const __nv_bfloat16* out,
@@ -940,6 +951,12 @@ struct FditFlux3Engine {
         return e != nullptr && e[0] == '1' && e[1] == '\0';
     }
 
+    /* K-22b: FDIT_NO_FUSE_ATTN_NVFP4=1 (exact "1") disables the fused attn+NVFP4 epilogue. */
+    static inline bool no_fuse_attn_nvfp4() {
+        const char* e = std::getenv("FDIT_NO_FUSE_ATTN_NVFP4");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }
+
     /* K-21c-1: block-level eligibility for fused gated_residual_add + AdaLN NVFP4 1-pass quant.
      * Must match the exact entry predicate in run_block / run_f2_single_block so a deferred
      * residual is NEVER dropped on Step 0 (nv_1pass_active == false) or invalid slot/dim! */
@@ -1300,23 +1317,59 @@ struct FditFlux3Engine {
         }
 
         /* 3. Fused QKNorm + 4-axis RoPE in-place on qkv [+ K-16a fused SageAttn k_mean/v_max stats] */
-        if (can_fuse_rope_kmean()) {
-            e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
-                d_qkv, nullptr, nullptr, blk.q_norm_scale, blk.k_norm_scale,
-                pos4_d, d_sage_ws, sage_ws_bytes, 0, M, num_heads, 1e-6f, 10000.0f, stream);
+        /* K-22b: fuse the NVFP4 1-pass quant epilogue into sage_attn_int8_kernel when eligible —
+         * eliminates the d_attn BF16 global write + the separate fdit_nvfp4_quant_1pass launch. */
+        const bool fuse_attn_fp4 =
+            !no_fuse_attn_nvfp4() && !attn_cb && attn_mode != FDIT_ATTN_BF16_FA2 &&
+            d_sage_ws != nullptr && nv_1pass_active && d_nv_layer_ts != nullptr &&
+            blk.attn_out.kind == QuantKind::kNvfp4 &&
+            blk.attn_out.nv_slot >= 0 && blk.attn_out.nv_slot < nvfp4_count &&
+            (H & 63) == 0 && ((H >> 4) == num_heads * 8);
+        if (fuse_attn_fp4) {
+            const bool prestats = can_fuse_rope_kmean();
+            if (prestats) {
+                e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
+                    d_qkv, nullptr, nullptr, blk.q_norm_scale, blk.k_norm_scale,
+                    pos4_d, d_sage_ws, sage_ws_bytes, 0, M, num_heads, 1e-6f, 10000.0f, stream);
+            } else {
+                e = fdit_qknorm_rope_4d_qkv_bf16(
+                    d_qkv, blk.q_norm_scale, blk.k_norm_scale, pos4_d, M, num_heads, 1e-6f, 10000.0f, stream);
+            }
             if (e != cudaSuccess) return e;
-            e = run_attn(d_qkv, d_attn, M, is_boundary_block, stream, /*prestats=*/true);
+            /* use_sol / k_sim_thr identical to run_attn (works for both prestats true & false). */
+            int32_t use_sol = 0; float k_sim_thr = 0.0f;
+            if (attn_mode == FDIT_ATTN_SAGE_INT8_SPARGE && !(sol_keep_boundary && is_boundary_block)) {
+                use_sol = 1; k_sim_thr = sparge_k_sim;
+            } else {
+                use_sol = (attn_mode == FDIT_ATTN_SAGE_INT8_SOL && !(sol_keep_boundary && is_boundary_block)) ? 1 : 0;
+            }
+            const float* ts_p = d_nv_layer_ts + blk.attn_out.nv_slot;
+            e = fdit_detail::sage_attn_qkv_nvfp4_bf16(
+                d_qkv, d_xq, d_nv_bs, blk.attn_out.smooth_inv, ts_p, H >> 4,
+                d_sage_ws, sage_ws_bytes, M, num_heads, use_sol, sol_tau, k_sim_thr, prestats, stream);
+            if (e != cudaSuccess) return e;
+            /* 5. attn_out -> d_out (d_xq/d_nv_bs already written by the fused epilogue). */
+            e = run_nvfp4_gemm(blk.attn_out, nullptr, d_out, M, stream, ts_p);
+            if (e != cudaSuccess) return e;
         } else {
-            e = fdit_qknorm_rope_4d_qkv_bf16(
-                d_qkv, blk.q_norm_scale, blk.k_norm_scale, pos4_d, M, num_heads, 1e-6f, 10000.0f, stream);
+            if (can_fuse_rope_kmean()) {
+                e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
+                    d_qkv, nullptr, nullptr, blk.q_norm_scale, blk.k_norm_scale,
+                    pos4_d, d_sage_ws, sage_ws_bytes, 0, M, num_heads, 1e-6f, 10000.0f, stream);
+                if (e != cudaSuccess) return e;
+                e = run_attn(d_qkv, d_attn, M, is_boundary_block, stream, /*prestats=*/true);
+            } else {
+                e = fdit_qknorm_rope_4d_qkv_bf16(
+                    d_qkv, blk.q_norm_scale, blk.k_norm_scale, pos4_d, M, num_heads, 1e-6f, 10000.0f, stream);
+                if (e != cudaSuccess) return e;
+                e = run_attn(d_qkv, d_attn, M, is_boundary_block, stream);
+            }
             if (e != cudaSuccess) return e;
-            e = run_attn(d_qkv, d_attn, M, is_boundary_block, stream);
-        }
-        if (e != cudaSuccess) return e;
 
-        /* 5. attn_out -> d_out */
-        e = run_quant_linear_bf16(d_attn, blk.attn_out, nullptr, d_out, M, stream);
-        if (e != cudaSuccess) return e;
+            /* 5. attn_out -> d_out */
+            e = run_quant_linear_bf16(d_attn, blk.attn_out, nullptr, d_out, M, stream);
+            if (e != cudaSuccess) return e;
+        }
 
         /* 6. mlp_out: Fused SwiGLU+Quant -> GEMM + fused in-place residual (+ d_out) */
         e = run_swiglu_linear_bf16(d_mlp, blk.mlp_out, d_out, d_out, M, stream);
