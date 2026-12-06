@@ -34,6 +34,22 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include <stdio.h>
+#include <limits.h>
+#ifdef _WIN32
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <windows.h> /* MoveFileExA / MOVEFILE_REPLACE_EXISTING for atomic cache rename. */
+  #include <direct.h>
+  #include <process.h>
+#else
+  #include <sys/stat.h>
+  #include <unistd.h>
+#endif
 
 namespace {
 
@@ -1641,6 +1657,147 @@ static inline uint16_t f32_to_bf16_rn(float f) {
     return static_cast<uint16_t>(u >> 16);
 }
 
+/* ---- K-13a: persistent cuBLASLt VAE autotune winner disk cache ----
+ * Stores the heuristic INDEX (not raw algo bytes) keyed by a strict hardware/driver/CUDA
+ * tuple so upgrades never load a stale algo. Atomic write; silently skips I/O on failure. */
+static uint64_t vae_algo_sig(const cublasLtMatmulAlgo_t& a) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (int i = 0; i < 8; ++i) { h ^= static_cast<uint64_t>(a.data[i]); h *= 0x100000001b3ULL; }
+    return h;
+}
+
+static std::string vae_cache_path() {
+    const char* env = std::getenv("FDIT_VAE_ALGO_CACHE");
+    if (env) {
+        std::string s(env);
+        if (s.empty() || s == "0" || s == "off") return std::string(); /* explicit disable */
+        return s;
+    }
+#ifdef _WIN32
+    const char* la = std::getenv("LOCALAPPDATA");
+    if (!la || !*la) return std::string();
+    return std::string(la) + "\\ferrite-dit\\vae_lt_v1.txt";
+#else
+    const char* xdg = std::getenv("XDG_CACHE_HOME");
+    const char* home = std::getenv("HOME");
+    std::string base = (xdg && *xdg) ? std::string(xdg)
+                   : ((home && *home) ? std::string(home) + "/.cache" : std::string());
+    if (base.empty()) return std::string();
+    return base + "/ferrite-dit/vae_lt_v1.txt";
+#endif
+}
+
+static void vae_mkdir_parents(const std::string& p) {
+    for (size_t i = 1; i < p.size(); ++i) {
+        if (p[i] == '/' || p[i] == '\\') {
+            std::string d = p.substr(0, i);
+#ifdef _WIN32
+            _mkdir(d.c_str());
+#else
+            mkdir(d.c_str(), 0755);
+#endif
+        }
+    }
+}
+
+static std::string vae_disk_key(int cc_maj, int cc_min, int smc, int batch, int M, int N, int K, int flags, int n_ret) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "FDIT_VAE_LT_V1_%d_%d_%d_%d_%d_%d_%d_%d_%d_%d_%d",
+             cc_maj, cc_min, smc, (int)cublasLtGetVersion(), (int)CUDART_VERSION, batch, M, N, K, flags, n_ret);
+    return std::string(buf);
+}
+
+/* Process-wide in-memory mirror of the disk cache: one fopen per path change so all ~15
+ * batched shapes in a decode hit RAM. Tests switching FDIT_VAE_ALGO_CACHE mid-process always reload. */
+static std::mutex g_vae_disk_mu;
+static std::string g_vae_disk_loaded_path;
+static std::unordered_map<std::string, std::pair<int, uint64_t>> g_vae_disk_map;
+
+static void vae_disk_reload_locked(const std::string& path) {
+    g_vae_disk_map.clear();
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) { g_vae_disk_loaded_path = path; return; }
+    char line[512], k[256];
+    long idx = 0; unsigned long long sig = 0;
+    int count = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (++count > 4096) break; /* cap parsed entries; reject malformed cleanly */
+        if (sscanf(line, "%255s %ld %llx", k, &idx, &sig) == 3 && idx >= 0 && idx <= INT_MAX) {
+            g_vae_disk_map[k] = {static_cast<int>(idx), static_cast<uint64_t>(sig)};
+        }
+    }
+    fclose(f);
+    g_vae_disk_loaded_path = path;
+}
+
+static bool vae_disk_load(const std::string& key, int& out_idx, uint64_t& out_sig) {
+    const std::string path = vae_cache_path();
+    if (path.empty()) return false;
+    std::lock_guard<std::mutex> lk(g_vae_disk_mu);
+    if (path != g_vae_disk_loaded_path) vae_disk_reload_locked(path); /* reload ONCE on path change */
+    auto it = g_vae_disk_map.find(key);
+    if (it == g_vae_disk_map.end()) return false;
+    if (it->second.first < 0 || it->second.first > INT_MAX) return false;
+    out_idx = it->second.first; out_sig = it->second.second;
+    return true;
+}
+
+static bool vae_atomic_rename(const std::string& tmp, const std::string& dst) {
+#ifdef _WIN32
+    return MoveFileExA(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return rename(tmp.c_str(), dst.c_str()) == 0;
+#endif
+}
+
+static void vae_disk_save(const std::string& key, int idx, uint64_t sig) {
+    const std::string path = vae_cache_path();
+    if (path.empty()) return;
+    std::lock_guard<std::mutex> lk(g_vae_disk_mu);
+    if (path != g_vae_disk_loaded_path) vae_disk_reload_locked(path);
+    vae_mkdir_parents(path);
+
+    /* Update in-memory map (cap 4096 or existing key). */
+    if (g_vae_disk_map.size() < 4096u || g_vae_disk_map.count(key)) g_vae_disk_map[key] = {idx, sig};
+
+    /* Merge existing valid lines from disk, dropping stale line for this key. */
+    std::vector<std::string> lines;
+    {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (f) {
+            char line[512]; int count = 0;
+            while (fgets(line, sizeof(line), f) && ++count <= 4096) {
+                char k[256]; long li = 0; unsigned long long ls = 0;
+                if (sscanf(line, "%255s %ld %llx", k, &li, &ls) == 3 && li >= 0 && li <= INT_MAX && key != k && lines.size() < 4095) {
+                    std::string s(line);
+                    if (!s.empty() && s.back() != '\n') s.push_back('\n');
+                    lines.push_back(s);
+                }
+            }
+            fclose(f);
+        }
+    }
+
+    char nl[512];
+    snprintf(nl, sizeof(nl), "%s %d %llx\n", key.c_str(), idx, static_cast<unsigned long long>(sig));
+    lines.push_back(std::string(nl));
+
+    int pid = 0;
+#ifdef _WIN32
+    pid = _getpid();
+#else
+    pid = static_cast<int>(getpid());
+#endif
+    const std::string tmp = path + ".tmp." + std::to_string(pid);
+    FILE* out = fopen(tmp.c_str(), "wb");
+    if (!out) return;
+    bool ok = true;
+    for (const std::string& s : lines) { if (fprintf(out, "%s", s.c_str()) < 0) { ok = false; break; } }
+    int ff = fflush(out); int fc = fclose(out); if (ff != 0 || fc != 0) ok = false;
+    if (ok && vae_atomic_rename(tmp, path)) return;
+    remove(tmp.c_str()); /* clean up temp file on failure */
+}
+
 } /* namespace */
 
 struct FditFlux2Vae {
@@ -1690,6 +1847,8 @@ struct FditFlux2Vae {
      * Initialized once in fdit_flux2_vae_create via cudaGetDevice + cudaDeviceGetAttribute; per-instance
      * so multi-GPU is safe. Drives the per-arch auto 128->128 conv routing in run_conv3x3. */
     int32_t cc_major = 8;
+    int32_t cc_minor = 0;   /* K-13a: compute-capability minor for disk cache key. */
+    int32_t sm_count = 0;   /* K-13a: SM count for disk cache key. */
 
     /* K-10a: lazily-allocated host/stream helpers for overlapped multi-tile pinned D2H + async Hann blend.
      * Cleanly destroyed in free_scratch() / ~FditFlux2Vae() (0 B GPU/host leak!). */
@@ -1890,36 +2049,49 @@ struct FditFlux2Vae {
                 if (ok && batch > 1 && n_ret > 1 && !beta1 && !want_bias && D != X && D != W_or_V && M >= 64) {
                     const char* nt = std::getenv("FDIT_VAE_LT_NO_TUNE");
                     if (!(nt && nt[0] == '1' && nt[1] == '\0')) {
-                        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-                        const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
-                                                cap_st != cudaStreamCaptureStatusNone);
-                        if (!capturing) {
-                            /* Non-captured: event-based micro-benchmark with 3% hysteresis. */
-                            cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-                            if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
-                                for (int i = 0; i < n_ret; ++i) {
-                                    if (cands[i].state != CUBLAS_STATUS_SUCCESS || cands[i].workspaceSize > lt_ws_bytes) continue;
-                                    float ta = 1.0f, tb = 0.0f;
-                                    /* 1 warmup call. */
-                                    if (cublasLtMatmul(lt, fresh.desc, &ta, W_or_V, fresh.layA, X, fresh.layB, &tb,
-                                                       D, fresh.layC, D, fresh.layD, &cands[i].algo, lt_ws, lt_ws_bytes, stream)
-                                        != CUBLAS_STATUS_SUCCESS) continue;
-                                    if (cudaEventRecord(ev0, stream) != cudaSuccess) break;
-                                    /* 2 timed calls. */
-                                    if (cublasLtMatmul(lt, fresh.desc, &ta, W_or_V, fresh.layA, X, fresh.layB, &tb,
-                                                       D, fresh.layC, D, fresh.layD, &cands[i].algo, lt_ws, lt_ws_bytes, stream)
-                                        != CUBLAS_STATUS_SUCCESS) continue;
-                                    if (cublasLtMatmul(lt, fresh.desc, &ta, W_or_V, fresh.layA, X, fresh.layB, &tb,
-                                                       D, fresh.layC, D, fresh.layD, &cands[i].algo, lt_ws, lt_ws_bytes, stream)
-                                        != CUBLAS_STATUS_SUCCESS) continue;
-                                    if (cudaEventRecord(ev1, stream) != cudaSuccess || cudaEventSynchronize(ev1) != cudaSuccess) break;
-                                    float ms = 0.0f;
-                                    if (cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess || !(ms > 0.0f)) continue;
-                                    if (best_ms < 0.0f || ms < best_ms * 0.97f) { best_ms = ms; best_idx = i; }
+                        /* K-13a: check persistent disk cache first; skip micro-benchmark on hit. */
+                        const std::string dkey = vae_disk_key(cc_major, cc_minor, sm_count, batch, M, N, K, flags, n_ret);
+                        int cached_idx = -1; uint64_t cached_sig = 0;
+                        bool disk_hit = vae_disk_load(dkey, cached_idx, cached_sig);
+                        if (disk_hit && cached_idx >= 0 && cached_idx < n_ret &&
+                            cands[cached_idx].state == CUBLAS_STATUS_SUCCESS &&
+                            cands[cached_idx].workspaceSize <= lt_ws_bytes &&
+                            vae_algo_sig(cands[cached_idx].algo) == cached_sig) {
+                            best_idx = cached_idx; /* skip event micro-benchmark entirely */
+                        } else {
+                            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                            const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                                                    cap_st != cudaStreamCaptureStatusNone);
+                            if (!capturing) {
+                                /* Non-captured: event-based micro-benchmark with 3% hysteresis. */
+                                cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                                if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+                                    for (int i = 0; i < n_ret; ++i) {
+                                        if (cands[i].state != CUBLAS_STATUS_SUCCESS || cands[i].workspaceSize > lt_ws_bytes) continue;
+                                        float ta = 1.0f, tb = 0.0f;
+                                        /* 1 warmup call. */
+                                        if (cublasLtMatmul(lt, fresh.desc, &ta, W_or_V, fresh.layA, X, fresh.layB, &tb,
+                                                           D, fresh.layC, D, fresh.layD, &cands[i].algo, lt_ws, lt_ws_bytes, stream)
+                                            != CUBLAS_STATUS_SUCCESS) continue;
+                                        if (cudaEventRecord(ev0, stream) != cudaSuccess) break;
+                                        /* 2 timed calls. */
+                                        if (cublasLtMatmul(lt, fresh.desc, &ta, W_or_V, fresh.layA, X, fresh.layB, &tb,
+                                                           D, fresh.layC, D, fresh.layD, &cands[i].algo, lt_ws, lt_ws_bytes, stream)
+                                            != CUBLAS_STATUS_SUCCESS) continue;
+                                        if (cublasLtMatmul(lt, fresh.desc, &ta, W_or_V, fresh.layA, X, fresh.layB, &tb,
+                                                           D, fresh.layC, D, fresh.layD, &cands[i].algo, lt_ws, lt_ws_bytes, stream)
+                                            != CUBLAS_STATUS_SUCCESS) continue;
+                                        if (cudaEventRecord(ev1, stream) != cudaSuccess || cudaEventSynchronize(ev1) != cudaSuccess) break;
+                                        float ms = 0.0f;
+                                        if (cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess || !(ms > 0.0f)) continue;
+                                        if (best_ms < 0.0f || ms < best_ms * 0.97f) { best_ms = ms; best_idx = i; }
+                                    }
                                 }
+                                if (ev0) cudaEventDestroy(ev0);
+                                if (ev1) cudaEventDestroy(ev1);
                             }
-                            if (ev0) cudaEventDestroy(ev0);
-                            if (ev1) cudaEventDestroy(ev1);
+                            const bool did_tune = (best_ms > 0.0f && best_idx >= 0);
+                            if (did_tune) vae_disk_save(dkey, best_idx, vae_algo_sig(cands[best_idx].algo));
                         }
                         if (best_idx >= 0) { fresh.algo = cands[best_idx].algo; fresh.ws_size = cands[best_idx].workspaceSize; }
                     }
@@ -2749,6 +2921,7 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
         /* K-10a: per-instance compute-capability major (safe fallback 8 on any CUDA error). */
         {
             int dev = 0, cc = 0;
+            int vmin = 0, vsm = 0;
             if (cudaGetDevice(&dev) == cudaSuccess &&
                 cudaDeviceGetAttribute(&cc, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                 cc > 0) {
@@ -2756,6 +2929,10 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
             } else {
                 vae->cc_major = 8;
             }
+            if (cudaDeviceGetAttribute(&vmin, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) vmin = 0;
+            if (cudaDeviceGetAttribute(&vsm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) vsm = 0;
+            vae->cc_minor = vmin;
+            vae->sm_count = vsm;
         }
 
         const uint8_t* raw = mf.data + data_base;
