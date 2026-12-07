@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <atomic>
+#include <cmath>
 #include <mutex>
 #include <unordered_map>
 
@@ -569,9 +570,10 @@ __global__ void extract_kv_untwist_bf16_kernel(
 /* Phase S1-b: Lightweight NAG (Normalized Attention Guidance, arXiv:2505.21179) micro-FA2 kernel.
  * Separate from fdit_sage_attn.cu so SageAttention's inner MMA registers stay 100% untouched!
  *   - kApply == false: writes cross-attention Z_pos = softmax(Q_img @ K_kv^T / sqrt(128)) @ V_kv -> tmp_pos.
- *   - kApply == true:  computes Z_neg against neg K/V, forms Z_tilde = Z_joint + phi*(Z_pos - Z_neg),
- *                      clamps per-head 128-dim L1 norm ||Z_tilde||_1 <= tau * ||Z_joint||_1 via 2-step
- *                      quad butterfly (0 SMEM!), blends Z_joint + alpha*(Z_tilde - Z_joint) -> attn_img. */
+ *   - kApply == true:  computes Z_neg against neg K/V, forms Z_txt_tilde = Z_pos + phi*(Z_pos - Z_neg),
+ *                      clamps per-head 128-dim L1 norm ||Z_txt_tilde||_1 <= tau * ||Z_pos||_1 via 2-step
+ *                      quad butterfly (0 SMEM!) -> Z_txt_hat, and applies additive text-space Eq. 3-5:
+ *                      Z_out = Z_joint + alpha*(Z_txt_hat - Z_pos) -> attn_img (leaves image self-attn intact). */
 template <bool kApply>
 __global__ void __launch_bounds__(128, 2)
 nag_cross_attn_mma_bf16_kernel(
@@ -688,8 +690,8 @@ nag_cross_attn_mma_bf16_kernel(
 
         float m0_new = fmaxf(m0, rm0);
         float m1_new = fmaxf(m1, rm1);
-        float a0 = (kt > 0) ? exp2f(m0 - m0_new) : 0.0f;
-        float a1 = (kt > 0) ? exp2f(m1 - m1_new) : 0.0f;
+        float a0 = (kt > 0 && isfinite(m0) && isfinite(m0_new)) ? exp2f(m0 - m0_new) : 0.0f;
+        float a1 = (kt > 0 && isfinite(m1) && isfinite(m1_new)) ? exp2f(m1 - m1_new) : 0.0f;
         m0 = m0_new;
         m1 = m1_new;
         if (kt > 0) {
@@ -802,12 +804,16 @@ nag_cross_attn_mma_bf16_kernel(
         nt0 += __shfl_xor_sync(0xffffffffu, nt0, 1); nt0 += __shfl_xor_sync(0xffffffffu, nt0, 2);
         np1 += __shfl_xor_sync(0xffffffffu, np1, 1); np1 += __shfl_xor_sync(0xffffffffu, np1, 2);
         nt1 += __shfl_xor_sync(0xffffffffu, nt1, 1); nt1 += __shfl_xor_sync(0xffffffffu, nt1, 2);
-        const float sc0 = (nt0 > tau * np0 && nt0 > 1e-6f) ? ((tau * np0) / nt0) : 1.0f;
-        const float sc1 = (nt1 > tau * np1 && nt1 > 1e-6f) ? ((tau * np1) / nt1) : 1.0f;
+        const bool ok0 = isfinite(nt0) && isfinite(np0);
+        const bool ok1 = isfinite(nt1) && isfinite(np1);
+        const float lim0 = tau * np0;
+        const float lim1 = tau * np1;
+        const float sc0 = (ok0 && isfinite(lim0) && nt0 > lim0 && nt0 > 1e-6f) ? (lim0 / nt0) : 1.0f;
+        const float sc1 = (ok1 && isfinite(lim1) && nt1 > lim1 && nt1 > 1e-6f) ? (lim1 / nt1) : 1.0f;
         #pragma unroll
         for (int od = 0; od < 16; ++od) {
             int col = head * kFA_D + od * 8 + t;
-            if (gr0 < N_img) {
+            if (gr0 < N_img && ok0) {
                 int64_t off = static_cast<int64_t>(gr0) * Hdim + col;
                 float2 zp = unpack2(tmp_pos + off);
                 float2 zj = unpack2(attn_img + off);
@@ -816,7 +822,7 @@ nag_cross_attn_mma_bf16_kernel(
                 uint32_t u0 = pack_bf16x2_u32(y0, y1);
                 memcpy(attn_img + off, &u0, 4);
             }
-            if (gr1 < N_img) {
+            if (gr1 < N_img && ok1) {
                 int64_t off = static_cast<int64_t>(gr1) * Hdim + col;
                 float2 zp = unpack2(tmp_pos + off);
                 float2 zj = unpack2(attn_img + off);
@@ -1471,7 +1477,11 @@ cudaError_t nag_apply_cross_attn_bf16(
 {
     if (!qkv_img_bf16 || !qkv_pos_bf16 || !qkv_neg_bf16 || !tmp_pos_bf16 || !attn_img_bf16)
         return cudaErrorInvalidValue;
-    if (N_img <= 0 || N_pos <= 0 || N_neg <= 0 || num_heads <= 0) return cudaErrorInvalidValue;
+    if (N_img <= 0 || N_pos <= 0 || N_neg <= 0 || num_heads <= 0 || num_heads > 65535)
+        return cudaErrorInvalidValue;
+    if (!std::isfinite(nag_scale) || !std::isfinite(nag_tau) || !std::isfinite(nag_alpha) ||
+        !(nag_tau > 0.0f))
+        return cudaErrorInvalidValue;
     if (((reinterpret_cast<uintptr_t>(qkv_img_bf16) & 15u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(qkv_pos_bf16) & 15u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(qkv_neg_bf16) & 15u) != 0u) ||
@@ -1487,6 +1497,8 @@ cudaError_t nag_apply_cross_attn_bf16(
         static_cast<__nv_bfloat16*>(tmp_pos_bf16),
         nullptr,
         N_img, N_pos, num_heads, 0.0f, nag_tau, nag_alpha);
+    cudaError_t err1 = cudaGetLastError();
+    if (err1 != cudaSuccess) return err1;
     nag_cross_attn_mma_bf16_kernel<true><<<grid, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(qkv_img_bf16),
         static_cast<const __nv_bfloat16*>(qkv_neg_bf16),
@@ -2181,7 +2193,7 @@ __global__ void euler_step_masked_kernel(
         float xv;
         if (diff_mask != nullptr && x_src != nullptr) {
             const float m = diff_mask[p];
-            if (m <= 0.0f || next_sigma > m) {
+            if (!isfinite(m) || m <= 0.0f || next_sigma > m) {
                 const float xs = __bfloat162float(x_src[i]);
                 const float ns = (noise != nullptr && next_sigma > 0.0f) ? __bfloat162float(noise[i]) : 0.0f;
                 xv = fmaf(next_sigma, ns, w_src * xs);
@@ -2217,9 +2229,12 @@ FDIT_API int fdit_euler_step_masked_f32_bf16(
     int32_t hw,
     cudaStream_t stream)
 {
-    if (!x_f32 || !vel_bf16 || channels <= 0 || hw <= 0 || !isfinite(dt) || !isfinite(next_sigma))
+    if (!x_f32 || !vel_bf16 || channels <= 0 || hw <= 0 || !std::isfinite(dt) || !std::isfinite(next_sigma))
         return -1;
-    if (diff_mask_f32 == nullptr && (vel_detail_bf16 == nullptr || detail_mask_f32 == nullptr)) {
+    if ((diff_mask_f32 != nullptr && x_src_bf16 == nullptr) ||
+        ((vel_detail_bf16 != nullptr) != (detail_mask_f32 != nullptr)))
+        return -1;
+    if (diff_mask_f32 == nullptr && vel_detail_bf16 == nullptr) {
         return fdit_euler_step_f32_bf16(
             x_f32, vel_bf16, x_next_bf16, dt, static_cast<int64_t>(channels) * hw, stream);
     }

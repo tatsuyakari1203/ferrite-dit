@@ -1817,6 +1817,39 @@ static void account_linear_stats(fdit_qwen3_te* te, const LinearSpec& s) {
     }
 }
 
+/* Resolve W4A16 vs native W4A4 from the actual runtime mode (after FDIT_TE_MODE_AUTO fallback)
+ * and recompute per-linear scratch requirements so ensure_scratch() matches the chosen kernel path. */
+static void resolve_nvfp4_mode_and_stats(fdit_qwen3_te* te) {
+    const char* w4a16_env = getenv("FDIT_TE_NVFP4_W4A16");
+    const char* w4a4_env  = getenv("FDIT_TE_NVFP4_W4A4");
+    bool use_w4a16 = (te->info.active_mode == FDIT_TE_MODE_STREAM);
+    if (w4a4_env && w4a4_env[0] == '1' && w4a4_env[1] == '\0') use_w4a16 = false;
+    if (w4a16_env && w4a16_env[0] == '0' && w4a16_env[1] == '\0') use_w4a16 = false;
+    if (w4a16_env && w4a16_env[0] == '1' && w4a16_env[1] == '\0') use_w4a16 = true;
+    te->info.native_nvfp4_hw = use_w4a16 ? 0 : fdit_nvfp4_is_supported();
+
+    te->info.nvfp4_linears = 0;
+    te->info.fp8_linears   = 0;
+    te->info.bf16_linears  = 0;
+    te->info.fp16_linears  = 0;
+    te->info.int8_linears  = 0;
+    te->info.w4a8_linears  = 0;
+    te->max_dequant_elems     = 0;
+    te->max_i32_elems_per_row = 0;
+    te->need_nvfp4_act        = false;
+    te->need_i8_act           = false;
+    te->need_inv_smooth_tmp   = false;
+    for (const LayerSpec& ls : te->layers) {
+        account_linear_stats(te, ls.q_proj);
+        account_linear_stats(te, ls.k_proj);
+        account_linear_stats(te, ls.v_proj);
+        account_linear_stats(te, ls.o_proj);
+        account_linear_stats(te, ls.gate_proj);
+        account_linear_stats(te, ls.up_proj);
+        account_linear_stats(te, ls.down_proj);
+    }
+}
+
 static int32_t load_gpu_resources(fdit_qwen3_te* te) {
     auto t0 = std::chrono::steady_clock::now();
     fdit_qwen3_te_unload(te);
@@ -1847,6 +1880,7 @@ static int32_t load_gpu_resources(fdit_qwen3_te* te) {
     int32_t mode = te->requested_mode;
     if (te->info.num_layers_active == 0) {
         te->info.active_mode = FDIT_TE_MODE_RESIDENT;
+        resolve_nvfp4_mode_and_stats(te);
         te->info.weights_vram_bytes = 0;
         te->info.pinned_host_bytes = 0;
         te->info.is_loaded = 1;
@@ -1940,6 +1974,7 @@ static int32_t load_gpu_resources(fdit_qwen3_te* te) {
         te->info.pinned_host_bytes = total_pinned;
     }
 
+    resolve_nvfp4_mode_and_stats(te);
     te->info.is_loaded = 1;
     te->info.scratch_vram_bytes = kLtWsBytes + static_cast<size_t>(half_d) * sizeof(float);
     te->info.load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -2432,16 +2467,8 @@ FDIT_API int32_t fdit_qwen3_te_create(
     te->info.out_dim           = k_ext * H;
     te->info.embed_dtype       = te->embed.fmt;
     te->info.embed_convrot     = te->embed.convrot ? 1 : 0;
-    /* Smart STREAM auto-W4A16: on PCIe-bound streaming links, W4A16 hides behind H2D prefetch
-     * (+2.1-4.6 ms) while lifting NVFP4 parity from 0.987 to 0.99995. Override via
-     * FDIT_TE_NVFP4_W4A4=1 or FDIT_TE_NVFP4_W4A16=0|1. */
-    const char* w4a16_env = getenv("FDIT_TE_NVFP4_W4A16");
-    const char* w4a4_env  = getenv("FDIT_TE_NVFP4_W4A4");
-    bool use_w4a16 = (mode == FDIT_TE_MODE_STREAM);
-    if (w4a4_env && w4a4_env[0] == '1' && w4a4_env[1] == '\0') use_w4a16 = false;
-    if (w4a16_env && w4a16_env[0] == '0' && w4a16_env[1] == '\0') use_w4a16 = false;
-    if (w4a16_env && w4a16_env[0] == '1' && w4a16_env[1] == '\0') use_w4a16 = true;
-    te->info.native_nvfp4_hw   = use_w4a16 ? 0 : fdit_nvfp4_is_supported();
+    /* Smart STREAM auto-W4A16 is resolved in load_gpu_resources() once active_mode settles. */
+    te->info.native_nvfp4_hw   = 0;
     te->info.rope_theta        = env_f32_or("FDIT_TE_ROPE_THETA", 1000000.0f);
     te->info.rms_norm_eps      = env_f32_or("FDIT_TE_RMS_EPS", 1e-6f);
 
@@ -2494,14 +2521,6 @@ FDIT_API int32_t fdit_qwen3_te_create(
         te->resident_layer_offs[static_cast<size_t>(i)] = te->total_packed_bytes;
         te->total_packed_bytes += ls.total_bytes;
         if (ls.total_bytes > te->max_layer_bytes) te->max_layer_bytes = ls.total_bytes;
-
-        account_linear_stats(te.get(), ls.q_proj);
-        account_linear_stats(te.get(), ls.k_proj);
-        account_linear_stats(te.get(), ls.v_proj);
-        account_linear_stats(te.get(), ls.o_proj);
-        account_linear_stats(te.get(), ls.gate_proj);
-        account_linear_stats(te.get(), ls.up_proj);
-        account_linear_stats(te.get(), ls.down_proj);
     }
 
     int32_t lrc = load_gpu_resources(te.get());

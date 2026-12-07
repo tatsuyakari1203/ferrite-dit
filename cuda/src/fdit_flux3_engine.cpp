@@ -22,6 +22,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <memory>
 #include <new>
@@ -505,6 +507,9 @@ struct FditKvFileHeader {
     uint64_t ref_blk_bytes;
     uint64_t payload_checksum;
 };
+static_assert(sizeof(FditKvFileHeader) == 64, "FditKvFileHeader must be 64 bytes with no padding");
+static_assert(offsetof(FditKvFileHeader, payload_checksum) == 56,
+              "FditKvFileHeader::payload_checksum must be the final 8-byte field");
 static_assert(sizeof(FditKvFileHeader) <= kFditKvHdrBytes, "FditKvFileHeader exceeds 256 bytes");
 
 /* Fast 4-lane unrolled 64-bit streaming hash (~20 GB/s) for .fditkv integrity checks. */
@@ -553,16 +558,40 @@ struct FastHash64 {
 };
 
 static inline uint64_t compute_kv_arch_hash(
-    int32_t arch, int32_t H, int32_t num_heads, int32_t depth_early, int32_t depth_single)
+    int32_t arch, int32_t H, int32_t num_heads, int32_t depth_early, int32_t depth_single,
+    int32_t mlp_h, int32_t txt_in_dim)
 {
-    uint64_t vals[6] = {
+    uint64_t vals[8] = {
         static_cast<uint64_t>(arch), static_cast<uint64_t>(H),
         static_cast<uint64_t>(num_heads), 128ULL,
-        static_cast<uint64_t>(depth_early), static_cast<uint64_t>(depth_single)
+        static_cast<uint64_t>(depth_early), static_cast<uint64_t>(depth_single),
+        static_cast<uint64_t>(mlp_h), static_cast<uint64_t>(txt_in_dim)
     };
     FastHash64 fh;
     fh.update(vals, sizeof(vals));
     return fh.finalize();
+}
+
+static std::atomic<uint64_t> g_fditkv_tmp_seq{1};
+
+static inline FILE* fopen_wb_utf8(const std::string& path) {
+#ifdef _WIN32
+    int wl = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (wl <= 0) return nullptr;
+    std::vector<wchar_t> w(static_cast<size_t>(wl));
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), wl);
+    return _wfopen(w.data(), L"wb");
+#else
+    return fopen(path.c_str(), "wb");
+#endif
+}
+
+static inline bool fseek_i64_set(FILE* fp, int64_t offset) {
+#ifdef _WIN32
+    return _fseeki64(fp, offset, SEEK_SET) == 0;
+#else
+    return fseeko(fp, static_cast<off_t>(offset), SEEK_SET) == 0;
+#endif
 }
 
 static inline bool atomic_rename_file(const std::string& tmp_path, const char* dst_path) {
@@ -944,7 +973,7 @@ struct FditFlux3Engine {
     int32_t  nag_pos_active = 0; /* <=0 -> min(n_txt, 128) */
     float    nag_scale = 1.0f;
     float    nag_tau = 2.5f;
-    float    nag_alpha = 0.35f;
+    float    nag_alpha = 0.20f;
     uint64_t nag_gen = 0;
     void*    d_nag_txt_cache = nullptr;  /* BF16 [kNagMaxTok, H] */
     void*    d_nag_txt_states = nullptr; /* BF16 [kNagMaxTok, H] */
@@ -982,7 +1011,7 @@ struct FditFlux3Engine {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
                 const size_t headroom = 1536ULL << 20;
-                use_offload = (free_b < total_kv_bytes + headroom);
+                use_offload = (free_b < headroom || free_b - headroom < total_kv_bytes);
             }
         }
         auto alloc_res = [&]() -> bool {
@@ -3276,7 +3305,7 @@ FDIT_API int32_t fdit_flux3_forward(
                             be = eng->kv_acquire_dev(gi, st, &kv_p);
                             if (be != cudaSuccess) return -40 - gi;
                         }
-                        be = eng->run_f2_double_block(tmp, txt_len, n_img, gi < 2, st, kv_p, n_ref);
+                        be = eng->run_f2_double_block(tmp, txt_len, n_img, gi < 2, st, kv_p, n_ref, (si == n_dst - 1));
                         if (be != cudaSuccess) return -40 - gi;
                         if (n_ref > 0) {
                             be = eng->kv_release_dev(gi, st);
@@ -3980,8 +4009,10 @@ FDIT_API int32_t fdit_flux2_save_ref_kv(const FditFlux3Engine* engine, const cha
         return -2;
     }
     try {
-        std::string tmp_path = std::string(path) + ".tmp." + std::to_string(current_pid_ul());
-        FILE* fp = fopen(tmp_path.c_str(), "wb");
+        const uint64_t seq = g_fditkv_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+        std::string tmp_path = std::string(path) + ".tmp." +
+                               std::to_string(current_pid_ul()) + "." + std::to_string(seq);
+        FILE* fp = fopen_wb_utf8(tmp_path);
         if (!fp) return -3;
         struct FileGuard {
             FILE* f = nullptr;
@@ -3997,7 +4028,24 @@ FDIT_API int32_t fdit_flux2_save_ref_kv(const FditFlux3Engine* engine, const cha
         memset(pad_hdr, 0, sizeof(pad_hdr));
         if (fwrite(pad_hdr, 1, sizeof(pad_hdr), fp) != sizeof(pad_hdr)) return -4;
 
+        FditKvFileHeader hdr{};
+        memcpy(hdr.magic, "FDITKV01", 8);
+        hdr.version          = kFditKvVersion;
+        hdr.header_bytes     = kFditKvHdrBytes;
+        hdr.arch_hash        = compute_kv_arch_hash(
+            engine->arch, engine->H, engine->num_heads, engine->depth_early, engine->depth_single,
+            engine->mlp_h, engine->txt_in_dim);
+        hdr.num_blocks       = engine->ref_num_blocks;
+        hdr.num_heads        = engine->num_heads;
+        hdr.head_dim         = 128;
+        hdr.ref_tokens       = engine->ref_n_tok;
+        hdr.untwist_beta     = engine->ref_saved_beta;
+        hdr.untwist_hf_frac  = engine->ref_saved_hf_frac;
+        hdr.ref_blk_bytes    = static_cast<uint64_t>(engine->ref_blk_bytes);
+        hdr.payload_checksum = 0;
+
         FastHash64 fh;
+        fh.update(&hdr, offsetof(FditKvFileHeader, payload_checksum));
         std::vector<uint8_t> hstage;
         if (!engine->ref_kv_offloaded) {
             hstage.resize(engine->ref_blk_bytes);
@@ -4025,22 +4073,9 @@ FDIT_API int32_t fdit_flux2_save_ref_kv(const FditFlux3Engine* engine, const cha
             }
         }
 
-        FditKvFileHeader hdr{};
-        memcpy(hdr.magic, "FDITKV01", 8);
-        hdr.version          = kFditKvVersion;
-        hdr.header_bytes     = kFditKvHdrBytes;
-        hdr.arch_hash        = compute_kv_arch_hash(
-            engine->arch, engine->H, engine->num_heads, engine->depth_early, engine->depth_single);
-        hdr.num_blocks       = engine->ref_num_blocks;
-        hdr.num_heads        = engine->num_heads;
-        hdr.head_dim         = 128;
-        hdr.ref_tokens       = engine->ref_n_tok;
-        hdr.untwist_beta     = engine->ref_saved_beta;
-        hdr.untwist_hf_frac  = engine->ref_saved_hf_frac;
-        hdr.ref_blk_bytes    = static_cast<uint64_t>(engine->ref_blk_bytes);
         hdr.payload_checksum = fh.finalize();
         memcpy(pad_hdr, &hdr, sizeof(hdr));
-        if (fseek(fp, 0, SEEK_SET) != 0) return -4;
+        if (!fseek_i64_set(fp, 0)) return -4;
         if (fwrite(pad_hdr, 1, sizeof(pad_hdr), fp) != sizeof(pad_hdr)) return -4;
         if (fflush(fp) != 0) return -4;
         if (fclose(fp) != 0) { fg.f = nullptr; return -4; }
@@ -4057,6 +4092,7 @@ FDIT_API int32_t fdit_flux2_save_ref_kv(const FditFlux3Engine* engine, const cha
 FDIT_API int32_t fdit_flux2_load_ref_kv(FditFlux3Engine* engine, const char* path, cudaStream_t stream) {
     if (!engine || !path || !path[0]) return -1;
     if (engine->arch != FDIT_ARCH_FLUX2) return -2;
+    bool touched_bank = false;
     try {
         MappedFile mf;
         if (!mf.open_ro(path)) return -3;
@@ -4070,13 +4106,16 @@ FDIT_API int32_t fdit_flux2_load_ref_kv(FditFlux3Engine* engine, const char* pat
             return -4;
         }
         const uint64_t exp_hash = compute_kv_arch_hash(
-            engine->arch, engine->H, engine->num_heads, engine->depth_early, engine->depth_single);
+            engine->arch, engine->H, engine->num_heads, engine->depth_early, engine->depth_single,
+            engine->mlp_h, engine->txt_in_dim);
         const int32_t tot_blks = static_cast<int32_t>(
             engine->f2_double_blocks.size() + engine->f2_double_streamed.size() +
             engine->f2_single_blocks.size() + engine->f2_single_streamed.size());
-        if (hdr.arch_hash != exp_hash || hdr.num_blocks != tot_blks ||
+        if (tot_blks <= 0 || hdr.arch_hash != exp_hash || hdr.num_blocks != tot_blks ||
             hdr.num_heads != engine->num_heads || hdr.head_dim != 128 ||
-            hdr.ref_tokens <= 0 || hdr.ref_tokens > 262144) {
+            hdr.ref_tokens <= 0 || hdr.ref_tokens > 262144 ||
+            !std::isfinite(hdr.untwist_beta) || hdr.untwist_beta < 0.0f || hdr.untwist_beta > 1.0f ||
+            !std::isfinite(hdr.untwist_hf_frac) || hdr.untwist_hf_frac <= 0.0f || hdr.untwist_hf_frac > 1.0f) {
             return -5;
         }
         const uint64_t exp_blk = static_cast<uint64_t>(hdr.ref_tokens) * static_cast<uint64_t>(2 * engine->H) * 2ULL;
@@ -4085,21 +4124,32 @@ FDIT_API int32_t fdit_flux2_load_ref_kv(FditFlux3Engine* engine, const char* pat
         const uint64_t exp_size = static_cast<uint64_t>(kFditKvHdrBytes) + exp_blk * static_cast<uint64_t>(tot_blks);
         if (static_cast<uint64_t>(mf.size) != exp_size) return -6;
 
+        /* Verify full header + payload integrity BEFORE touching existing KV bank or issuing DMA. */
+        const size_t blk_bytes = static_cast<size_t>(exp_blk);
+        const uint8_t* payload = mf.data + kFditKvHdrBytes;
+        {
+            FastHash64 fh;
+            fh.update(mf.data, offsetof(FditKvFileHeader, payload_checksum));
+            for (int32_t b = 0; b < tot_blks; ++b) {
+                fh.update(payload + static_cast<size_t>(b) * blk_bytes, blk_bytes);
+            }
+            if (fh.finalize() != hdr.payload_checksum) {
+                return -8;
+            }
+        }
+
         if (engine->lt_warmup_thread.joinable()) engine->lt_warmup_thread.join();
+        touched_bank = true;
         engine->clear_ref_kv();
 
-        const size_t blk_bytes = static_cast<size_t>(exp_blk);
         bool use_offload = false;
         if (!engine->alloc_ref_kv_storage(tot_blks, blk_bytes, use_offload)) {
             engine->clear_ref_kv();
             return -7;
         }
 
-        FastHash64 fh;
-        const uint8_t* payload = mf.data + kFditKvHdrBytes;
         for (int32_t b = 0; b < tot_blks; ++b) {
             const uint8_t* src = payload + static_cast<size_t>(b) * blk_bytes;
-            fh.update(src, blk_bytes);
             if (use_offload) {
                 memcpy(engine->h_ref_kv_pinned[static_cast<size_t>(b)], src, blk_bytes);
             } else {
@@ -4117,10 +4167,6 @@ FDIT_API int32_t fdit_flux2_load_ref_kv(FditFlux3Engine* engine, const char* pat
                 return -9;
             }
         }
-        if (fh.finalize() != hdr.payload_checksum) {
-            engine->clear_ref_kv();
-            return -8;
-        }
 
         engine->ref_n_tok = hdr.ref_tokens;
         engine->ref_num_blocks = tot_blks;
@@ -4135,7 +4181,7 @@ FDIT_API int32_t fdit_flux2_load_ref_kv(FditFlux3Engine* engine, const char* pat
         engine->fbc_consec = 0;
         return 0;
     } catch (...) {
-        engine->clear_ref_kv();
+        if (touched_bank) engine->clear_ref_kv();
         return -99;
     }
 }
