@@ -1,0 +1,158 @@
+name: Windows MSVC CUDA Build
+
+on:
+  push:
+    paths:
+      - 'cuda/**'
+      - 'scripts/build_windows.ps1'
+      - '.github/workflows/windows-build.yml'
+  pull_request:
+    paths:
+      - 'cuda/**'
+      - 'scripts/build_windows.ps1'
+      - '.github/workflows/windows-build.yml'
+  workflow_dispatch:
+    inputs:
+      cuda_version:
+        description: 'CUDA Toolkit version (>= 12.8.0 required for sm_120 + NVFP4)'
+        required: false
+        default: '12.8.1'
+      cuda_archs:
+        description: 'Semicolon-separated CMAKE_CUDA_ARCHITECTURES list'
+        required: false
+        default: '86;89;120'
+      build_config:
+        description: 'CMake build configuration'
+        required: false
+        type: choice
+        default: 'Release'
+        options:
+          - Release
+          - RelWithDebInfo
+
+concurrency:
+  group: windows-cuda-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-msvc:
+    name: MSVC 2022 + CUDA (sm_86;89;120)
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    env:
+      CUDA_VERSION: ${{ inputs.cuda_version || '12.8.1' }}
+      CUDA_ARCHS: ${{ inputs.cuda_archs || '86;89;120' }}
+      BUILD_CONFIG: ${{ inputs.build_config || 'Release' }}
+      EXPECTED_EXPORTS: '52'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure MSVC 2022 x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install CUDA Toolkit (${{ env.CUDA_VERSION }})
+        # CUDA >= 12.8 is required for sm_120 (Blackwell) and cuda_fp4.h (NVFP4).
+        # Minimal sub-packages keep install fast and avoid filling hosted runner disk.
+        uses: Jimver/cuda-toolkit@v0.2.26
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "visual_studio_integration"]'
+          method: 'network'
+
+      - name: Verify toolchain versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake --version
+          nvcc --version
+          cl 2>&1 | Select-Object -First 2
+          Get-Command dumpbin | Select-Object Name, Source
+
+      - name: Build ferrite_dit.dll and ferrite_dit_cli.exe (sm_${{ env.CUDA_ARCHS }})
+        # NOTE: GitHub-hosted windows-2022 runners are CPU-only; no GPU execution step is run here.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\scripts\build_windows.ps1 `
+            -Archs "$env:CUDA_ARCHS" `
+            -BuildDir "build-win" `
+            -Config "$env:BUILD_CONFIG" `
+            -ExpectedExports ([int]$env:EXPECTED_EXPORTS)
+
+      - name: Verify DLL exports, dependents, and package zip artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cfg = $env:BUILD_CONFIG
+          $binDir = Join-Path (Get-Location) "build-win\bin\$cfg"
+          if (-not (Test-Path $binDir)) {
+            $binDir = Join-Path (Get-Location) "build-win\bin"
+          }
+          $libDir = Join-Path (Get-Location) "build-win\lib\$cfg"
+          if (-not (Test-Path $libDir)) {
+            $libDir = Join-Path (Get-Location) "build-win\lib"
+          }
+
+          $dll = Join-Path $binDir "ferrite_dit.dll"
+          $cli = Join-Path $binDir "ferrite_dit_cli.exe"
+          $fwht = Join-Path $binDir "test_fwht256.exe"
+          foreach ($p in @($dll, $cli, $fwht)) {
+            if (-not (Test-Path $p)) { throw "Missing required binary: $p" }
+          }
+
+          $stage = Join-Path (Get-Location) "dist-win"
+          New-Item -ItemType Directory -Force -Path "$stage\include" | Out-Null
+
+          # Record exported C ABI symbols and verify exact floor.
+          $rawExports = & dumpbin /nologo /exports $dll
+          $rawExports | Out-File -FilePath "$stage\exports.txt" -Encoding ascii
+          $fditExports = $rawExports | Select-String -Pattern "\bfdit_[a-z0-9_]+\b"
+          $expCount = ($fditExports | Measure-Object).Count
+          Write-Host "Verified $expCount exported fdit_* C ABI symbols (floor >= $env:EXPECTED_EXPORTS)."
+          if ($expCount -lt [int]$env:EXPECTED_EXPORTS) {
+            throw "Export count regression: got $expCount, expected >= $env:EXPECTED_EXPORTS"
+          }
+
+          # Record DLL runtime dependents (sanity check: no debug CRT in Release builds).
+          $deps = & dumpbin /nologo /dependents $dll
+          $deps | Out-File -FilePath "$stage\dependents.txt" -Encoding ascii
+          if ($cfg -eq "Release" -and ($deps | Select-String -Pattern "VCRUNTIME140D|MSVCP140D|ucrtbased")) {
+            throw "Release ferrite_dit.dll unexpectedly links against a debug CRT!"
+          }
+
+          # Stage binaries, import library (if present), and public headers.
+          Copy-Item $dll, $cli, $fwht -Destination $stage
+          $impLib = Join-Path $libDir "ferrite_dit.lib"
+          if (Test-Path $impLib) {
+            Copy-Item $impLib -Destination $stage
+          }
+          Copy-Item "cuda\include\*.h" -Destination "$stage\include"
+
+          # Generate SHA256SUMS.txt for reproducible release checks (materialize before writing to avoid self-lock).
+          $files = @(Get-ChildItem -Path $stage -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name)
+          $files | ForEach-Object {
+            $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          } | Out-File -FilePath "$stage\SHA256SUMS.txt" -Encoding ascii
+
+          $archTag = ($env:CUDA_ARCHS -replace ';', '_')
+          $zipName = "ferrite-dit-win64-sm${archTag}-cuda${env:CUDA_VERSION}-${cfg}.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipName -Force
+          Get-Item $zipName | Format-Table Name, Length
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferrite-dit-windows-x64-${{ env.BUILD_CONFIG }}
+          path: ${{ env.ZIP_NAME }}
+          retention-days: 14
+          if-no-files-found: error
