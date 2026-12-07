@@ -444,6 +444,33 @@ static inline bool cli_no_preload_vae() {
     return (e != nullptr && e[0] == '1' && e[1] == '\0');
 }
 
+enum ShiftMode {
+    kShiftAuto = 0,   /* flow_map=1 -> Flux3 ref shift (1.93586); flow_map=0 -> linear (preserves golden hashes) */
+    kShiftFlux2 = 1,  /* Flux2Scheduler empirical mu(seq, steps) */
+    kShiftFlux3 = 2,  /* ComfyUI Flux3 ModelSamplingFlux shift (mu = ln(6.93) = 1.93586) */
+    kShiftCustom = 3, /* Explicit --shift <mu> (0.0 forces unshifted linear even on flow_map=1) */
+};
+
+static double resolve_shift_mu(ShiftMode mode, float custom_mu, int32_t flow_map,
+                               int32_t lat_h, int32_t lat_w, int32_t steps) {
+    constexpr double kFlux3ShiftMu = 1.93586; /* ComfyUI supported_models.Flux3: mu = ln(6.93) */
+    if (mode == kShiftFlux2) {
+        const double seq = static_cast<double>(lat_h) * static_cast<double>(lat_w);
+        const double m200 = 0.00016927 * seq + 0.45666666;
+        const double m10  = 8.73809524e-05 * seq + 1.89833333;
+        return (seq > 4300.0) ? m200 : (((m200 - m10) / 190.0) * steps + (m200 - 200.0 * ((m200 - m10) / 190.0)));
+    }
+    if (mode == kShiftFlux3) return kFlux3ShiftMu;
+    if (mode == kShiftCustom) return static_cast<double>(custom_mu);
+    return (flow_map != 0) ? kFlux3ShiftMu : 0.0;
+}
+
+static inline float apply_flux_shift(float u, double mu) {
+    if (mu <= 0.0 || u <= 0.0f || u >= 1.0f) return u;
+    const double emu = exp(mu);
+    return static_cast<float>(emu / (emu + (1.0 / static_cast<double>(u) - 1.0)));
+}
+
 int main(int argc, char** argv) {
     std::string ckpt, dump_dir, vae_path, noise_bin, init_lat_bin, txt_bin, latent_bin, save_lat, out_ppm, out_png;
     std::string attn_str = "sage";
@@ -452,12 +479,14 @@ int main(int argc, char** argv) {
     float fbc_thr = 0.0f;
     float denoise = 1.0f;
     float guidance = -1.0f;
+    float custom_shift_mu = 0.0f;
+    ShiftMode shift_mode = kShiftAuto;
     int32_t fbc_max = 1;
     int32_t sol_keep_boundary = 1;
     int32_t lat_h = 64, lat_w = 64, txt_len = 77, steps = 4;
     int32_t vae_tile = 64, vae_overlap = 12, vae_sync_gn = 1;
     float vae_gn_alpha = 1.0f;
-    bool euler_mode = false, prog_ramp = false, prog_sparge = false, vae_only = false, flux2_shift = false;
+    bool euler_mode = false, prog_ramp = false, prog_sparge = false, vae_only = false;
     bool has_seed = false;
     uint64_t seed = 42ULL;
 
@@ -491,7 +520,9 @@ int main(int argc, char** argv) {
         else if (a == "--vae-sync-gn" && i + 1 < argc) vae_sync_gn = atoi(argv[++i]);
         else if (a == "--vae-gn-alpha" && i + 1 < argc) vae_gn_alpha = static_cast<float>(atof(argv[++i]));
         else if (a == "--euler") euler_mode = true;
-        else if (a == "--flux2-shift") { flux2_shift = true; euler_mode = true; }
+        else if (a == "--flux2-shift") { shift_mode = kShiftFlux2; euler_mode = true; }
+        else if (a == "--flux3-shift") { shift_mode = kShiftFlux3; euler_mode = true; }
+        else if (a == "--shift" && i + 1 < argc) { custom_shift_mu = static_cast<float>(atof(argv[++i])); shift_mode = kShiftCustom; euler_mode = true; }
         else if (a == "--prog-ramp") { prog_ramp = true; euler_mode = true; }
         else if (a == "--prog-sparge") { prog_sparge = true; euler_mode = true; }
         else if (a == "--seed" && i + 1 < argc) { has_seed = true; seed = strtoull(argv[++i], nullptr, 10); }
@@ -503,8 +534,9 @@ int main(int argc, char** argv) {
                 "Usage:\n"
                 "  DiT bench/E2E: %s --safetensors <model.safetensors> [--attn bf16|sage|sol|sparge]\n"
                 "    [--sol-tau 0.50] [--sparge-sim 0.55] [--sol-keep-boundary 1] [--verify-dump <dir>]\n"
-                "    [--euler] [--flux2-shift] [--prog-ramp|--prog-sparge] [--fbc-thr 0.0 --fbc-max 1]\n"
-                "    [--noise-bin <x.bin>|--seed 42] [--init-latent <x0.bin> --denoise 0.55] [--guidance 4.0]\n"
+                "    [--euler] [--flux3-shift|--flux2-shift|--shift <mu>] [--prog-ramp|--prog-sparge]\n"
+                "    [--fbc-thr 0.0 --fbc-max 1] [--noise-bin <x.bin>|--seed 42]\n"
+                "    [--init-latent <x0.bin> --denoise 0.55] [--guidance 4.0]\n"
                 "    [--txt-bin <txt.bin>] [--save-latent <lat.bin>]\n"
                 "    [--vae <flux2-vae.safetensors> --vae-tile 64 --vae-overlap 12 --vae-sync-gn 1]\n"
                 "    [--out-png <out.png>] [--out-ppm <out.ppm>] [--lat-h 64 --lat-w 64 --txt-len 77 --steps 4]\n"
@@ -524,6 +556,10 @@ int main(int argc, char** argv) {
     }
     if (!isfinite(denoise) || denoise <= 0.0f || denoise > 1.0f) {
         fprintf(stderr, "Invalid --denoise (%.4f) (expected in (0, 1])\n", denoise);
+        return 2;
+    }
+    if (shift_mode == kShiftCustom && (!isfinite(custom_shift_mu) || custom_shift_mu < 0.0f)) {
+        fprintf(stderr, "Invalid --shift (%.4f) (expected finite >= 0.0)\n", custom_shift_mu);
         return 2;
     }
     if (guidance >= 0.0f && isfinite(guidance)) {
@@ -570,7 +606,7 @@ int main(int argc, char** argv) {
          * Euler BF16->FP32 latent conversion) with CUDA ctx init & fdit_flux3_create.
          * The preload thread makes ZERO CUDA calls; JoinGuard guarantees .join() on every
          * early error return so no detached thread outlives its captured locals. */
-        std::vector<uint8_t> hx, htxt, href;
+        std::vector<uint8_t> hx, htxt, href, hinit;
         std::vector<float> x_f32;
         int32_t pre_lat_h = lat_h, pre_lat_w = lat_w, pre_txt_len = txt_len;
         float pre_timestep = 1.0f, pre_next_sigma = 0.0f;
@@ -622,33 +658,14 @@ int main(int argc, char** argv) {
                     }
                     if (euler_mode && dump_dir.empty()) {
                         x_f32.resize(x_elems);
-                        const __nv_bfloat16* x0p = reinterpret_cast<const __nv_bfloat16*>(hx.data());
                         if (!init_lat_bin.empty()) {
-                            std::vector<uint8_t> hinit;
                             if (!read_bin(init_lat_bin, hinit) || hinit.size() != x_elems * 2u) {
                                 preload_err = "Failed to read --init-latent '" + init_lat_bin + "' (expected " + std::to_string(x_elems * 2u) + " bytes)";
                                 preload_ok = false;
                                 return;
                             }
-                            float sigma0 = denoise;
-                            if (flux2_shift && denoise > 0.0f && denoise < 1.0f) {
-                                const double seq = static_cast<double>(pre_lat_h) * static_cast<double>(pre_lat_w);
-                                const double m200 = 0.00016927 * seq + 0.45666666;
-                                const double m10  = 8.73809524e-05 * seq + 1.89833333;
-                                const double mu = (seq > 4300.0) ? m200 : (((m200 - m10) / 190.0) * steps + (m200 - 200.0 * ((m200 - m10) / 190.0)));
-                                const double emu = exp(mu);
-                                sigma0 = static_cast<float>(emu / (emu + (1.0 / static_cast<double>(denoise) - 1.0)));
-                            }
-                            const __nv_bfloat16* ip = reinterpret_cast<const __nv_bfloat16*>(hinit.data());
-                            __nv_bfloat16* dst_p = reinterpret_cast<__nv_bfloat16*>(hx.data());
-                            const float w_img = 1.0f - sigma0;
-                            const float w_eps = sigma0;
-                            for (size_t i = 0; i < x_elems; ++i) {
-                                float v = w_img * __bfloat162float(ip[i]) + w_eps * __bfloat162float(x0p[i]);
-                                x_f32[i] = v;
-                                dst_p[i] = __float2bfloat16(v);
-                            }
                         } else {
+                            const __nv_bfloat16* x0p = reinterpret_cast<const __nv_bfloat16*>(hx.data());
                             for (size_t i = 0; i < x_elems; ++i) x_f32[i] = __bfloat162float(x0p[i]);
                         }
                     }
@@ -709,6 +726,28 @@ int main(int argc, char** argv) {
 
         size_t x_elems = static_cast<size_t>(128) * static_cast<size_t>(lat_h) * static_cast<size_t>(lat_w);
         size_t x_bytes = x_elems * 2u;
+        const double eff_shift_mu = resolve_shift_mu(shift_mode, custom_shift_mu, st.flow_map, lat_h, lat_w, steps);
+        if (euler_mode && dump_dir.empty()) {
+            const char* sched_name =
+                (shift_mode == kShiftFlux2) ? "flux2-shift" :
+                (shift_mode == kShiftFlux3) ? "flux3-shift" :
+                (shift_mode == kShiftCustom) ? ((eff_shift_mu > 0.0) ? "custom-shift" : "linear (forced)") :
+                ((eff_shift_mu > 0.0) ? "flux3-shift (auto flow_map=1)" : "linear");
+            printf("[SCHEDULE] %s | mu=%.5f | steps=%d denoise=%.3f\n", sched_name, eff_shift_mu, steps, denoise);
+            if (!init_lat_bin.empty()) {
+                const float sigma0 = apply_flux_shift(denoise, eff_shift_mu);
+                const __nv_bfloat16* ip = reinterpret_cast<const __nv_bfloat16*>(hinit.data());
+                const __nv_bfloat16* x0p = reinterpret_cast<const __nv_bfloat16*>(hx.data());
+                __nv_bfloat16* dst_p = reinterpret_cast<__nv_bfloat16*>(hx.data());
+                const float w_img = 1.0f - sigma0;
+                const float w_eps = sigma0;
+                for (size_t i = 0; i < x_elems; ++i) {
+                    float v = w_img * __bfloat162float(ip[i]) + w_eps * __bfloat162float(x0p[i]);
+                    x_f32[i] = v;
+                    dst_p[i] = __float2bfloat16(v);
+                }
+            }
+        }
         size_t txt_bytes = static_cast<size_t>(txt_len) * static_cast<size_t>(st.txt_in_dim) * 2u;
         void *dx = nullptr, *dtxt = nullptr, *dout = nullptr;
         if (cudaMalloc(&dx, x_bytes) != cudaSuccess ||
@@ -760,15 +799,6 @@ int main(int argc, char** argv) {
             cudaMemcpyAsync(dx_f32, x_f32.data(), x_elems * sizeof(float), cudaMemcpyHostToDevice, stream);
 
             auto t_dit0 = std::chrono::steady_clock::now();
-            auto shift_sigma = [&](float u) -> float {
-                if (!flux2_shift || u <= 0.0f || u >= 1.0f) return u;
-                const double seq = static_cast<double>(lat_h) * static_cast<double>(lat_w);
-                const double m200 = 0.00016927 * seq + 0.45666666;
-                const double m10  = 8.73809524e-05 * seq + 1.89833333;
-                const double mu = (seq > 4300.0) ? m200 : (((m200 - m10) / 190.0) * steps + (m200 - 200.0 * ((m200 - m10) / 190.0)));
-                const double emu = exp(mu);
-                return static_cast<float>(emu / (emu + (1.0 / static_cast<double>(u) - 1.0)));
-            };
             for (int s = 0; s < steps; ++s) {
                 float u_sig = (denoise == 1.0f)
                     ? (1.0f - static_cast<float>(s) / static_cast<float>(steps))
@@ -776,8 +806,8 @@ int main(int argc, char** argv) {
                 float u_nxt = (denoise == 1.0f)
                     ? (1.0f - static_cast<float>(s + 1) / static_cast<float>(steps))
                     : (denoise * (1.0f - static_cast<float>(s + 1) / static_cast<float>(steps)));
-                float sig = shift_sigma(u_sig);
-                float nxt = shift_sigma(u_nxt);
+                float sig = apply_flux_shift(u_sig, eff_shift_mu);
+                float nxt = apply_flux_shift(u_nxt, eff_shift_mu);
                 if (prog_ramp || prog_sparge) {
                     if (s == 0) {
                         fdit_flux3_set_attn_mode(eng, FDIT_ATTN_SAGE_INT8, 0.0f, sol_keep_boundary);
