@@ -1174,13 +1174,14 @@ __global__ void concept_norm_minmax_f32_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const float iw = (isfinite(inv_weight) && inv_weight >= 0.0f) ? inv_weight : 0.0f;
     const float* src = accum + static_cast<int64_t>(c) * n_img;
     float* dst = out + static_cast<int64_t>(c) * n_img;
 
     float lo = 3.402823466e+38f;
     float hi = -3.402823466e+38f;
     for (int32_t i = tid; i < n_img; i += 256) {
-        const float v = finite_or_zero(src[i]) * inv_weight;
+        const float v = finite_or_zero(src[i]) * iw;
         lo = fminf(lo, v);
         hi = fmaxf(hi, v);
     }
@@ -1212,7 +1213,7 @@ __global__ void concept_norm_minmax_f32_kernel(
     const float b_min = s_min;
     const float b_inv = s_inv;
     for (int32_t i = tid; i < n_img; i += 256) {
-        const float v = finite_or_zero(src[i]) * inv_weight;
+        const float v = finite_or_zero(src[i]) * iw;
         dst[i] = (b_inv > 0.0f) ? fminf(1.0f, fmaxf(0.0f, (v - b_min) * b_inv)) : 0.0f;
     }
 }
