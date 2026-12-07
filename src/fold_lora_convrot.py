@@ -416,6 +416,7 @@ def fold_loras_inplace_comfy_model(
 
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
+        torch.cuda.empty_cache()
     dt = time.perf_counter() - t0
     return {
         "i8_layers_folded": i8_folded,
