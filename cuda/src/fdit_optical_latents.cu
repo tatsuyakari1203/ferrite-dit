@@ -233,10 +233,10 @@ static inline void sanitize_fk_cfg(const FditFkConfig* in_cfg, FditFkConfig& c) 
 
 template <bool kVelF32>
 __global__ void fk_x0_hat_kernel(
-    const float* __restrict__ z_t,
-    const void* __restrict__ vel_raw,
+    const float* z_t,
+    const void* vel_raw,
     float sigma_t,
-    float* __restrict__ out_x0,
+    float* out_x0,
     int64_t n)
 {
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
@@ -760,8 +760,8 @@ static inline double u64_to_unit_f64(uint64_t x) {
 /* 1 block (256 threads) per token: fused norm + optional geodesic projection + norm-preserving BF16 write!
  * Zero runtime-indexed local arrays -> STACK:0 LOCAL:0 across sm_80/86/89/120! */
 __global__ void fluxspace_steer_bf16_kernel(
-    const uint16_t* __restrict__ x_in,
-    uint16_t* __restrict__ x_out,
+    const uint16_t* x_in,
+    uint16_t* x_out,
     const float* __restrict__ axes,
     AlphaVec16 alphas,
     const uint8_t* __restrict__ content_mask,
@@ -802,6 +802,7 @@ __global__ void fluxspace_steer_bf16_kernel(
         s_alpha[12] = alphas.v[12]; s_alpha[13] = alphas.v[13];
         s_alpha[14] = alphas.v[14]; s_alpha[15] = alphas.v[15];
     }
+    if (tid < FDIT_FLUXSPACE_MAX_AXES) s_dot[tid] = 0.0f;
     const int lane = tid & 31;
     const int warp = tid >> 5;
 
@@ -823,7 +824,7 @@ __global__ void fluxspace_steer_bf16_kernel(
     __syncthreads();
 
     const float xnorm = s_xnorm;
-    if (!(xnorm > kEpsTiny)) {
+    if (!isfinite(xnorm) || !(xnorm > kEpsTiny)) {
         if (dst != src) {
             for (int32_t d = tid; d < dim; d += 256) dst[d] = src[d];
         }
@@ -836,10 +837,7 @@ __global__ void fluxspace_steer_bf16_kernel(
         const float inv_x = 1.0f / xnorm;
         for (int32_t j = 0; j < num_axes; ++j) {
             const float aj = s_alpha[j];
-            if (aj == 0.0f) {
-                if (tid == 0) s_dot[j] = 0.0f;
-                continue;
-            }
+            if (aj == 0.0f) continue;
             const float* uj = axes + static_cast<int64_t>(j) * dim;
             float dp = 0.0f;
             for (int32_t d = tid; d < dim; d += 256) {
@@ -852,12 +850,13 @@ __global__ void fluxspace_steer_bf16_kernel(
                 float tot = 0.0f;
                 #pragma unroll
                 for (int w = 0; w < 8; ++w) tot += sm[w];
-                s_dot[j] = tot * inv_x;
+                s_dot[j] = finite_or_zero(tot * inv_x);
             }
             __syncthreads();
         }
         for (int32_t j = 0; j < num_axes; ++j) {
-            radial_corr = fmaf(s_alpha[j], s_dot[j], radial_corr);
+            const float aj = s_alpha[j];
+            if (aj != 0.0f) radial_corr = fmaf(aj, s_dot[j], radial_corr);
         }
     }
 
@@ -1097,12 +1096,12 @@ __global__ void guided_apply_kernel(
 }
 
 __global__ void concept_fuse_face_masks_kernel(
-    const float* __restrict__ face_skin,
-    const float* __restrict__ face_eyes,
-    const float* __restrict__ concept_face,
-    const float* __restrict__ concept_hair_eyes,
-    float* __restrict__ out_skin,
-    float* __restrict__ out_eyes_hair,
+    const float* face_skin,
+    const float* face_eyes,
+    const float* concept_face,
+    const float* concept_hair_eyes,
+    float* out_skin,
+    float* out_eyes_hair,
     int64_t n_px, float cw)
 {
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
@@ -1703,7 +1702,8 @@ FDIT_API int32_t fdit_concept_guided_upsample_f32(
     size_t gb = 0u;
     if (!safe_mul_size(ob, 3u, gb)) return -2;
     if (ptr_ranges_overlap(out_mask_f32, ob, guide_rgb_f32, gb)) return -2;
-    if (out_mask_f32 != low_mask_f32 && ptr_ranges_overlap(out_mask_f32, ob, low_mask_f32, lb)) return -2;
+    const bool exact_inplace = (out_mask_f32 == low_mask_f32) && (low_w == out_w) && (low_h == out_h);
+    if (!exact_inplace && ptr_ranges_overlap(out_mask_f32, ob, low_mask_f32, lb)) return -2;
 
     const int32_t rad = (radius > 0) ? std::min(radius, kMaxGuidedRad) : 16;
     const float e_eff = (std::isfinite(eps) && eps > 1.0e-8f) ? eps : 1.0e-3f;

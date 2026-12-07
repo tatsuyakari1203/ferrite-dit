@@ -525,6 +525,39 @@ void test_fluxspace() {
                 ms, max_rel_norm, avg_delta_dot0, avg_delta_dot1);
     CHECK(ms < 0.10f, "FluxSpace fast (%.4f ms)", ms);
 
+    /* [P1-1] Regression: ortho_project=1 with zero & NaN alphas must NEVER race SMEM s_dot or zero tokens! */
+    {
+        const float cases[3][2] = {
+            { 0.10f, 0.00f },
+            { 0.00f, 0.00f },
+            { 0.10f, std::numeric_limits<float>::quiet_NaN() },
+        };
+        const char* cnames[3] = { "[0.1,0.0]", "[0.0,0.0]", "[0.1,NaN]" };
+        for (int ci = 0; ci < 3; ++ci) {
+            CHECK(fdit_fluxspace_steer_bf16(dx, dout, d_ax, cases[ci], nullptr, S, D, 2, 0, S, 1, 1, 0.15f, nullptr) == 0,
+                  "ortho_project case %s rc==0", cnames[ci]);
+            CUDA_OK(cudaMemcpy(ho.data(), dout, hx.size() * 2u, cudaMemcpyDeviceToHost));
+            int zeroed_toks = 0;
+            size_t nonfin = 0;
+            double max_rn = 0.0;
+            for (int t = 0; t < S; ++t) {
+                double nx = 0.0, ny = 0.0;
+                for (int d = 0; d < D; ++d) {
+                    float xv = from_bf16(hx[static_cast<size_t>(t) * D + d]);
+                    float yv = from_bf16(ho[static_cast<size_t>(t) * D + d]);
+                    if (!std::isfinite(yv)) ++nonfin;
+                    nx += static_cast<double>(xv) * xv;
+                    ny += static_cast<double>(yv) * yv;
+                }
+                nx = std::sqrt(nx); ny = std::sqrt(ny);
+                if (ny < 0.5 * nx) ++zeroed_toks;
+                max_rn = std::max(max_rn, std::fabs(ny - nx) / std::max(nx, 1e-8));
+            }
+            CHECK(zeroed_toks == 0 && nonfin == 0 && max_rn < 5.0e-3,
+                  "ortho_project %s: zeroed=%d nonfin=%zu max_rn=%.5f", cnames[ci], zeroed_toks, nonfin, max_rn);
+        }
+    }
+
     /* Negative validation */
     CHECK(fdit_fluxspace_steer_bf16(dx, dout + 1, d_ax, alphas, dmask, S - 1, D, A, 0, 0, 1, 0, 0.15f, nullptr) == 0,
           "non-overlapping shifted aligned dst ok");
@@ -646,6 +679,10 @@ void test_concept_attention() {
         CUDA_OK(cudaStreamDestroy(gs));
         CUDA_OK(cudaFree(d_gscr));
     }
+
+    /* [P2-6] Reject out_mask == low_mask when dimensions differ (prevents undersized overwrite!) */
+    CHECK(fdit_concept_guided_upsample_f32(dom, lw, lh, drgb, ow, oh, 16, 1e-3f, dom, nullptr, 0, nullptr) == -2,
+          "guided upsample mismatched inplace -> -2");
 
     /* BlazeFace + Concept mask fusion exact formula check */
     const int64_t np = 4;
