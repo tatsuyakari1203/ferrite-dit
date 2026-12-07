@@ -303,6 +303,74 @@ static void run_engine_suite(const char* label, const char* ckpt_path) {
         cfg.bg_to_fg_bias = 0.0f;
     } catch (...) { CHECK(false, "forward contract threw"); }
 
+    /* 2.6b FM-36 E1-v2c P0 regression: the Attentive Eraser must fire under EVERY built-in
+     * attn mode (BF16_FA2 + SAGE_INT8), not just BF16_FA2, with no NaN/Inf from the in-place
+     * INT8 Q quantize hazard, and a clean qm == 0 bypass + 0 B extra VRAM after clear(). */
+    try {
+        auto copy_out = [&](std::vector<__nv_bfloat16>& dst) -> bool {
+            dst.assign(n_tok * 256u, __float2bfloat16(0.0f));
+            return cudaMemcpy(dst.data(), d_out, dst.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost) == cudaSuccess;
+        };
+        auto bit_diff = [](const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b) -> size_t {
+            if (a.size() != b.size()) return static_cast<size_t>(-1);
+            const uint16_t* pa = reinterpret_cast<const uint16_t*>(a.data());
+            const uint16_t* pb = reinterpret_cast<const uint16_t*>(b.data());
+            size_t n = 0;
+            for (size_t i = 0; i < a.size(); ++i) n += (pa[i] != pb[i]) ? 1u : 0u;
+            return n;
+        };
+        /* Re-enable with bg_to_fg_bias == 0 so the SAGE test exercises the kFgOnly overlay
+         * (the previous enable at L300 used bg_to_fg_bias = 4.0). */
+        for (size_t i = 0; i < n_tok; ++i) mask[i] = (i % 3 == 0) ? 1.0f : 0.25f;
+        cfg.bg_to_fg_bias = 0.0f;
+        CHECK(fdit_flux3_eraser_enable(eng, &cfg, mask.data(), lat_h, lat_w, 0, nullptr) == 0, "regress bg2fg=0 enable");
+        /* Per-mode baselines: eraser paused -> 0-ULP bypass output in THAT attn mode. */
+        std::vector<__nv_bfloat16> out_base_fa2, out_base_sage, out_fa2, out_sage, out_byp;
+        CHECK(fdit_flux3_eraser_set_active(eng, 0) == 0, "regress pause fa2");
+        fdit_flux3_set_attn_mode(eng, FDIT_ATTN_BF16_FA2, 0.5f, 1);
+        CHECK(auto_forward(lat_h, lat_w) == 0, "regress FA2 baseline forward");
+        CHECK(copy_out(out_base_fa2), "regress FA2 baseline copy");
+        CHECK(fdit_flux3_eraser_set_active(eng, 1) == 0, "regress resume fa2");
+        /* Mode A: FDIT_ATTN_BF16_FA2. */
+        CHECK(fdit_flux3_eraser_get_stats(eng, &es) == 0, "regress stats pre-FA2");
+        const int32_t fa2_prev_steps = es.applied_steps, fa2_prev_blocks = es.applied_blocks;
+        CHECK(auto_forward(lat_h, lat_w) == 0, "regress FA2 forward finite");
+        CHECK(copy_out(out_fa2), "regress FA2 copy");
+        CHECK(fdit_flux3_eraser_get_stats(eng, &es) == 0 && es.applied_steps == fa2_prev_steps + 1 &&
+              es.applied_blocks > fa2_prev_blocks,
+              "FA2 eraser fired delta steps=%d blocks=%d", es.applied_steps - fa2_prev_steps,
+              es.applied_blocks - fa2_prev_blocks);
+        CHECK(bit_diff(out_fa2, out_base_fa2) > 0, "FA2 eraser changes output vs FA2 baseline");
+        /* Mode B: FDIT_ATTN_SAGE_INT8 (default mode; silently bypassed before the fix). */
+        fdit_flux3_set_attn_mode(eng, FDIT_ATTN_SAGE_INT8, 0.5f, 1);
+        CHECK(fdit_flux3_eraser_set_active(eng, 0) == 0, "regress pause sage");
+        CHECK(auto_forward(lat_h, lat_w) == 0, "regress SAGE baseline forward");
+        CHECK(copy_out(out_base_sage), "regress SAGE baseline copy");
+        CHECK(fdit_flux3_eraser_set_active(eng, 1) == 0, "regress resume sage");
+        CHECK(fdit_flux3_eraser_get_stats(eng, &es) == 0, "regress stats pre-SAGE");
+        const int32_t sage_prev_steps = es.applied_steps, sage_prev_blocks = es.applied_blocks;
+        CHECK(auto_forward(lat_h, lat_w) == 0, "regress SAGE forward finite (no NaN/Inf from in-place Q INT8)");
+        CHECK(copy_out(out_sage), "regress SAGE copy");
+        CHECK(fdit_flux3_eraser_get_stats(eng, &es) == 0 && es.applied_steps == sage_prev_steps + 1 &&
+              es.applied_blocks > sage_prev_blocks,
+              "SAGE eraser fired delta steps=%d blocks=%d", es.applied_steps - sage_prev_steps,
+              es.applied_blocks - sage_prev_blocks);
+        CHECK(bit_diff(out_sage, out_base_sage) > 0, "SAGE eraser changes output vs SAGE baseline");
+        /* qm == 0 bypass: an all-zero mask stays bitwise identical to the paused SAGE baseline. */
+        std::fill(mask.begin(), mask.end(), 0.0f);
+        CHECK(fdit_flux3_eraser_enable(eng, &cfg, mask.data(), lat_h, lat_w, 0, nullptr) == 0, "regress all-zero enable");
+        CHECK(auto_forward(lat_h, lat_w) == 0, "regress bypass forward");
+        CHECK(copy_out(out_byp), "regress bypass copy");
+        CHECK(bit_diff(out_byp, out_base_sage) == 0, "qm==0 bypass is 0-ULP identical to SAGE baseline");
+        /* clear() -> 0 B extra VRAM, then restore the mixed-mask enabled state for 2.7+. */
+        fdit_flux3_eraser_clear(eng);
+        CHECK(fdit_flux3_eraser_get_stats(eng, &es) == 0 && es.extra_vram_bytes == 0u,
+              "regress clear vram=%zu", es.extra_vram_bytes);
+        for (size_t i = 0; i < n_tok; ++i) mask[i] = (i % 3 == 0) ? 1.0f : 0.25f;
+        CHECK(fdit_flux3_eraser_enable(eng, &cfg, mask.data(), lat_h, lat_w, 0, nullptr) == 0, "regress re-enable");
+        CHECK(fdit_flux3_eraser_set_active(eng, 1) == 0, "regress re-active");
+    } catch (...) { CHECK(false, "mode regression threw"); }
+
     /* 2.7 set_active(0) pause stats + clear() -> 0 B VRAM. */
     try {
         CHECK(fdit_flux3_eraser_set_active(eng, 0) == 0, "pause stats");

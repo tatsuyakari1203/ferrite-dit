@@ -1864,7 +1864,10 @@ struct FditFlux3Engine {
     }
 
     bool can_fuse_rope_kmean() const {
-        return !attn_cb && attn_mode != FDIT_ATTN_BF16_FA2 && d_sage_ws != nullptr && !no_fuse_rope_kmean();
+        /* FM-36 E1-v2c P0: qknorm_rope_4d_qkv_sage_stats_q_kernel quantizes post-RoPE BF16 Q to
+         * INT8 IN-PLACE in d_qkv; an eraser-tapped block must keep Q in BF16 so that
+         * flash_attn_eraser_qkv_bf16 can overlay it safely. Untapped blocks stay 100% fused. */
+        return !attn_cb && !eraser_attn_fire && attn_mode != FDIT_ATTN_BF16_FA2 && d_sage_ws != nullptr && !no_fuse_rope_kmean();
     }
 
     /* K-21c-1: FDIT_NO_FUSE_RES_ADALN=1 (exact "1") disables the fused gated-residual+AdaLN path.
@@ -2011,8 +2014,10 @@ struct FditFlux3Engine {
                          cudaStream_t stream, bool prestats = false,
                          const void* kv_ref = nullptr, int32_t n_ref = 0,
                          float* out_lse_log2 = nullptr) {
+        /* FM-36 E1-v2c P0: the eraser overlay works across ALL built-in FDIT_ATTN_* modes
+         * (0=BF16_FA2, 1=SAGE_INT8, 2=SAGE_INT8_SOL, 3=SAGE_INT8_SPARGE), not just FA2. */
         const bool eraser_on = eraser_attn_fire && attn_cb == nullptr &&
-                               attn_mode == FDIT_ATTN_BF16_FA2 && d_eraser_mask != nullptr && !eraser_bypass;
+                               d_eraser_mask != nullptr && !eraser_bypass;
         if (!eraser_on) return run_attn_base(qkv_bf16, out_bf16, M, is_boundary_block, stream, prestats, kv_ref, n_ref, out_lse_log2);
         if (eraser_cfg.bg_to_fg_bias != 0.0f) {
             const cudaError_t ee = fdit_detail::flash_attn_eraser_qkv_bf16(
@@ -2240,7 +2245,7 @@ struct FditFlux3Engine {
          * blocks, then quantize only [H..H+mlp_h) SwiGLU (skips 4.15 GB of d_attn BF16 write+read!). */
         const bool fuse_f2_attn_fp4 =
             !force_keep_attn && kv_ref == nullptr &&
-            !no_fuse_attn_nvfp4() && !attn_cb && attn_mode != FDIT_ATTN_BF16_FA2 &&
+            !no_fuse_attn_nvfp4() && !attn_cb && !eraser_attn_fire && attn_mode != FDIT_ATTN_BF16_FA2 &&
             d_sage_ws != nullptr && nv_1pass_active && d_nv_layer_ts != nullptr &&
             blk.lin2.kind == QuantKind::kNvfp4 &&
             blk.lin2.nv_slot >= 0 && blk.lin2.nv_slot < nvfp4_count &&
@@ -2607,7 +2612,7 @@ struct FditFlux3Engine {
         /* K-22b: fuse the NVFP4 1-pass quant epilogue into sage_attn_int8_kernel when eligible —
          * eliminates the d_attn BF16 global write + the separate fdit_nvfp4_quant_1pass launch. */
         const bool fuse_attn_fp4 =
-            !force_keep_attn && !no_fuse_attn_nvfp4() && !attn_cb && attn_mode != FDIT_ATTN_BF16_FA2 &&
+            !force_keep_attn && !no_fuse_attn_nvfp4() && !attn_cb && !eraser_attn_fire && attn_mode != FDIT_ATTN_BF16_FA2 &&
             d_sage_ws != nullptr && nv_1pass_active && d_nv_layer_ts != nullptr &&
             blk.attn_out.kind == QuantKind::kNvfp4 &&
             blk.attn_out.nv_slot >= 0 && blk.attn_out.nv_slot < nvfp4_count &&
@@ -4220,9 +4225,13 @@ FDIT_API int32_t fdit_flux3_forward(
             if (eraser_step_active) {
                 const int32_t fired = eng->eraser_graph_replay ? eng->eraser_taps_per_step
                                                                : eng->eraser_fire_cnt;
-                if (fired > 0) ++eng->eraser_applied_steps;
-                eng->eraser_applied_blocks += fired;
-                eng->eraser_ref_aligned_last = eng->eraser_ref_aligned_now ? 1 : 0;
+                /* FM-36 E1-v2c P0: a custom attn_cb never reaches run_attn()'s eraser overlay,
+                 * so it must not inflate applied_steps/applied_blocks during graph replay. */
+                if (eng->attn_cb == nullptr) {
+                    if (fired > 0) ++eng->eraser_applied_steps;
+                    eng->eraser_applied_blocks += fired;
+                    eng->eraser_ref_aligned_last = eng->eraser_ref_aligned_now ? 1 : 0;
+                }
             }
             if (concept_step_active) {
                 eng->concept_accum_steps += 1;
@@ -4622,9 +4631,13 @@ FDIT_API int32_t fdit_flux3_forward(
         if (eraser_step_active) {
             const int32_t fired = eng->eraser_graph_replay ? eng->eraser_taps_per_step
                                                            : eng->eraser_fire_cnt;
-            if (fired > 0) ++eng->eraser_applied_steps;
-            eng->eraser_applied_blocks += fired;
-            eng->eraser_ref_aligned_last = eng->eraser_ref_aligned_now ? 1 : 0;
+            /* FM-36 E1-v2c P0: a custom attn_cb never reaches run_attn()'s eraser overlay,
+             * so it must not inflate applied_steps/applied_blocks during graph replay. */
+            if (eng->attn_cb == nullptr) {
+                if (fired > 0) ++eng->eraser_applied_steps;
+                eng->eraser_applied_blocks += fired;
+                eng->eraser_ref_aligned_last = eng->eraser_ref_aligned_now ? 1 : 0;
+            }
             /* FM-36 P1-3: reset the per-block fire flag AFTER the body drains so no stale
              * eraser_attn_fire can survive into a later forward (belt-and-suspenders with the
              * start-of-forward reset; covers early-return paths that skip it). */
