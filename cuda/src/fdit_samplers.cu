@@ -1,0 +1,1976 @@
+/*
+ * Ferrite-DiT Wave 1 / Phase S2-b — Unified Flow-Matching Samplers, Schedulers,
+ * Training-Free Guidance Operators (CFG-Zero*, APG, FreSca DoG) & P2 Noise / RF Cascade Helpers.
+ *
+ * Portable Win32 (MSVC /W4) + Linux (GCC/Clang -Wall -Wextra -Werror), sm_80/86/89/120.
+ * Zero GNU builtins, zero atomicAdd, STACK:0 LOCAL:0 on every kernel, [0,0,0] B VRAM leak.
+ */
+#include "fdit_samplers.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <float.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <new>
+#include <vector>
+
+namespace {
+
+constexpr int32_t kMaxSteps        = 4096;
+constexpr int32_t kMaxSpatialDim   = 32768;
+constexpr int32_t kMaxChannels     = 4096;
+constexpr int32_t kReduceMaxBlocks = 256;
+constexpr double  kPiD             = 3.14159265358979323846;
+constexpr float   kTwoPiF          = 6.28318530717958647692f;
+constexpr double  kErSdeMaxSigma   = 1.0 - 1e-4; /* offset sigma_0=1.0 -> avoid ln(0) */
+constexpr int32_t kErSdeQuadPts    = 200;
+
+/* ---- Portable RAII & validation helpers ---- */
+
+struct DevBuf {
+    void*  ptr   = nullptr;
+    size_t bytes = 0;
+
+    cudaError_t alloc(size_t n) {
+        reset();
+        if (n == 0u) return cudaErrorInvalidValue;
+        cudaError_t e = cudaMalloc(&ptr, n);
+        if (e != cudaSuccess) {
+            ptr = nullptr;
+            bytes = 0;
+            (void)cudaGetLastError();
+            return e;
+        }
+        bytes = n;
+        return cudaSuccess;
+    }
+
+    void reset() {
+        if (ptr != nullptr) {
+            (void)cudaFree(ptr);
+            ptr = nullptr;
+            bytes = 0;
+        }
+    }
+
+    ~DevBuf() { reset(); }
+    DevBuf() = default;
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+};
+
+/* Declared AFTER DevBuf locals so destructor drains stream BEFORE cudaFree on any exit. */
+struct StreamSyncGuard {
+    cudaStream_t stream = nullptr;
+    bool         active = false;
+
+    explicit StreamSyncGuard(cudaStream_t s, bool enable = true) : stream(s), active(enable) {}
+    void disarm() { active = false; }
+    ~StreamSyncGuard() {
+        if (active) (void)cudaStreamSynchronize(stream);
+    }
+    StreamSyncGuard(const StreamSyncGuard&) = delete;
+    StreamSyncGuard& operator=(const StreamSyncGuard&) = delete;
+};
+
+static inline bool ptr_ranges_overlap(const void* a, size_t a_bytes,
+                                      const void* b, size_t b_bytes) {
+    if (!a || !b || a_bytes == 0u || b_bytes == 0u) return false;
+    const std::uintptr_t ua = reinterpret_cast<std::uintptr_t>(a);
+    const std::uintptr_t ub = reinterpret_cast<std::uintptr_t>(b);
+    if (ua <= ub) return (ub - ua) < a_bytes;
+    return (ua - ub) < b_bytes;
+}
+
+static inline bool partial_overlap(const void* a, const void* b, size_t bytes) {
+    return (a != b) && ptr_ranges_overlap(a, bytes, b, bytes);
+}
+
+static inline uint32_t grid1d(int64_t n, int32_t max_blocks = 65535) {
+    if (n <= 0) return 0u;
+    const int64_t b = (n - 1) / 256 + 1;
+    return static_cast<uint32_t>(std::min<int64_t>(b, max_blocks));
+}
+
+static inline bool check_n_bytes(int64_t n, size_t elem_size, size_t& out_bytes) {
+    if (n < 0) return false;
+    const uint64_t un = static_cast<uint64_t>(n);
+    if (un > static_cast<uint64_t>(SIZE_MAX) / elem_size) return false;
+    out_bytes = static_cast<size_t>(un) * elem_size;
+    return true;
+}
+
+/* ---- Pure-CPU FP64 special functions & scheduler math ---- */
+
+static inline double compute_flux2_empirical_mu(int64_t seq_len, int32_t steps) {
+    const double seq  = static_cast<double>(seq_len);
+    const double a1   = 8.73809524e-05;
+    const double b1   = 1.89833333;
+    const double a2   = 0.00016927;
+    const double b2   = 0.45666666;
+    const double m200 = a2 * seq + b2;
+    if (seq > 4300.0) return m200;
+    const double m10  = a1 * seq + b1;
+    const double sl   = (m200 - m10) / 190.0;
+    return sl * static_cast<double>(steps) + (m200 - 200.0 * sl);
+}
+
+static inline double apply_mu_shift(double u, double emu) {
+    if (u <= 0.0) return 0.0;
+    if (u >= 1.0) return 1.0;
+    return emu / (emu + (1.0 / u - 1.0));
+}
+
+/* Regularized incomplete beta I_x(a, b) via symmetry + modified Lentz CF (DLMF 8.17.22). */
+static double betacf_f64(double a, double b, double x) {
+    constexpr double kTiny = 1e-300;
+    constexpr double kEps  = 2.220446049250313e-16; /* DBL_EPSILON */
+    const double qab = a + b;
+    const double qap = a + 1.0;
+    const double qam = a - 1.0;
+    double c = 1.0;
+    double d = 1.0 - qab * x / qap;
+    if (std::fabs(d) < kTiny) d = kTiny;
+    d = 1.0 / d;
+    double h = d;
+    for (int m = 1; m <= 400; ++m) {
+        const double dm = static_cast<double>(m);
+        const double m2 = 2.0 * dm;
+        double aa = dm * (b - dm) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa * d;
+        if (std::fabs(d) < kTiny) d = kTiny;
+        c = 1.0 + aa / c;
+        if (std::fabs(c) < kTiny) c = kTiny;
+        d = 1.0 / d;
+        h *= d * c;
+        aa = -(a + dm) * (qab + dm) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa * d;
+        if (std::fabs(d) < kTiny) d = kTiny;
+        c = 1.0 + aa / c;
+        if (std::fabs(c) < kTiny) c = kTiny;
+        d = 1.0 / d;
+        const double del = d * c;
+        h *= del;
+        if (std::fabs(del - 1.0) <= kEps) break;
+    }
+    return h;
+}
+
+static double beta_cdf_f64(double x, double a, double b) {
+    if (x <= 0.0) return 0.0;
+    if (x >= 1.0) return 1.0;
+    const double log_bt = std::lgamma(a + b) - std::lgamma(a) - std::lgamma(b)
+                        + a * std::log(x) + b * std::log1p(-x);
+    const double bt = std::exp(log_bt);
+    if (x < (a + 1.0) / (a + b + 2.0)) {
+        return std::min(1.0, std::max(0.0, bt * betacf_f64(a, b, x) / a));
+    }
+    return std::min(1.0, std::max(0.0, 1.0 - bt * betacf_f64(b, a, 1.0 - x) / b));
+}
+
+static double beta_ppf_impl(double p, double a, double b) {
+    if (!std::isfinite(p) || !std::isfinite(a) || !std::isfinite(b) || a <= 0.0 || b <= 0.0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (p <= 0.0) return 0.0;
+    if (p >= 1.0) return 1.0;
+    /* Use exact symmetry I_x(a, b) = 1 - I_{1-x}(b, a) to avoid 1-eps cancellation near p=1. */
+    if (p > 0.5) {
+        return 1.0 - beta_ppf_impl(1.0 - p, b, a);
+    }
+    double lo = 0.0;
+    double hi = 1.0;
+    for (int it = 0; it < 64; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        if (mid == lo || mid == hi) break;
+        if (beta_cdf_f64(mid, a, b) < p) lo = mid;
+        else hi = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+
+static void fill_atan_segment(int32_t seg_steps, double s_start, double s_end,
+                              double slope, double pivot, double* dst) {
+    dst[0] = s_start;
+    dst[seg_steps] = s_end;
+    if (seg_steps <= 1) return;
+    const double t_d = static_cast<double>(seg_steps);
+    const double offset = pivot * t_d;
+    auto raw_r = [slope, offset](double x) -> double {
+        return 0.5 * ((2.0 / kPiD) * std::atan(-slope * (x - offset)) + 1.0);
+    };
+    const double r0 = raw_r(0.0);
+    const double rT = raw_r(t_d);
+    const double denom = r0 - rT;
+    for (int32_t i = 1; i < seg_steps; ++i) {
+        const double frac = (std::fabs(denom) > 1e-15)
+            ? ((raw_r(static_cast<double>(i)) - rT) / denom)
+            : (1.0 - static_cast<double>(i) / t_d);
+        dst[i] = s_end + frac * (s_start - s_end);
+    }
+}
+
+/* Numerically stable phi_1(-h) = (1 - exp(-h)) / h, h >= 0. */
+static inline double phi1_neg(double h) {
+    if (std::fabs(h) < 1e-4) {
+        return 1.0 - h * (0.5 - h * (1.0 / 6.0 - h * (1.0 / 24.0 - h / 120.0)));
+    }
+    return -std::expm1(-h) / h;
+}
+
+/* Numerically stable phi_2(-h) = (exp(-h) - 1 + h) / h^2 = (1 - phi_1(-h)) / h, h >= 0. */
+static inline double phi2_neg(double h) {
+    if (std::fabs(h) < 1e-4) {
+        return 0.5 - h * (1.0 / 6.0 - h * (1.0 / 24.0 - h * (1.0 / 120.0 - h / 720.0)));
+    }
+    return (1.0 - phi1_neg(h)) / h;
+}
+
+static inline double er_sde_noise_scaler(double lam) {
+    return lam * (std::exp(std::pow(lam, 0.3)) + 10.0);
+}
+
+static inline double er_sde_clamp_sig(double s) {
+    return (s > kErSdeMaxSigma) ? kErSdeMaxSigma : s;
+}
+
+/* ---- Device helpers (zero stack spill, zero -Wclass-memaccess) ---- */
+
+static __device__ __forceinline__ float ld_bf16_f32(const uint16_t* p) {
+    __nv_bfloat16_raw r;
+    r.x = *p;
+    return __bfloat162float(__nv_bfloat16(r));
+}
+
+static __device__ __forceinline__ uint16_t st_f32_bf16(float x) {
+    __nv_bfloat16 h = __float2bfloat16_rn(x);
+    __nv_bfloat16_raw r = h;
+    return r.x;
+}
+
+static __device__ __forceinline__ float finite_or_zero(float x) {
+    return isfinite(x) ? x : 0.0f;
+}
+
+static __device__ __forceinline__ double warp_sum_f64(double v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ int32_t reflect101(int32_t i, int32_t n) {
+    if (n <= 1) return 0;
+    const int32_t p = 2 * (n - 1);
+    int32_t r = i % p;
+    if (r < 0) r += p;
+    return (r < n) ? r : (p - r);
+}
+
+/* Counter-based Philox4x32-10 PRNG (Salmon et al. SC'11, exact canonical constants). */
+static __device__ __forceinline__ uint4 philox4x32_10(uint4 c, uint2 k) {
+    constexpr uint32_t kM0 = 0xD2511F53u;
+    constexpr uint32_t kM1 = 0xCD9E8D57u;
+    constexpr uint32_t kW0 = 0x9E3779B9u;
+    constexpr uint32_t kW1 = 0xBB67AE85u;
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const uint32_t hi0 = __umulhi(kM0, c.x);
+        const uint32_t lo0 = kM0 * c.x;
+        const uint32_t hi1 = __umulhi(kM1, c.z);
+        const uint32_t lo1 = kM1 * c.z;
+        c = make_uint4(hi1 ^ c.y ^ k.x, lo1, hi0 ^ c.w ^ k.y, lo0);
+        k.x += kW0;
+        k.y += kW1;
+    }
+    return c;
+}
+
+/* Convert uint32 -> uniform in (0, 1], clamped >= 1e-7f for safe Box-Muller __logf. */
+static __device__ __forceinline__ float u32_to_u01_open(uint32_t u) {
+    /* 2^-32 * (u + 0.5) in (1.16e-10, 1.0); floor at 1e-7f prevents -Inf in SFU __logf. */
+    return fmaxf((static_cast<float>(u) + 0.5f) * 2.3283064365386963e-10f, 1e-7f);
+}
+
+static __device__ __forceinline__ float philox_gauss_single(
+    uint2 key, uint32_t tag, uint32_t ch, int32_t y, int32_t x)
+{
+    const uint4 r = philox4x32_10(
+        make_uint4(static_cast<uint32_t>(x), static_cast<uint32_t>(y), ch, tag), key);
+    const float u1 = u32_to_u01_open(r.x);
+    const float u2 = (static_cast<float>(r.y) + 0.5f) * 2.3283064365386963e-10f;
+    const float rad = sqrtf(-2.0f * __logf(u1));
+    return rad * __cosf(kTwoPiF * u2);
+}
+
+static __device__ __forceinline__ float sample_octave_bilinear(
+    uint2 key, uint32_t tag, uint32_t ch, int32_t y, int32_t x,
+    int32_t oh, int32_t ow, float inv_scale)
+{
+    const float fy = (static_cast<float>(y) + 0.5f) * inv_scale - 0.5f;
+    const float fx = (static_cast<float>(x) + 0.5f) * inv_scale - 0.5f;
+    const int32_t y0 = static_cast<int32_t>(floorf(fy));
+    const int32_t x0 = static_cast<int32_t>(floorf(fx));
+    const float ty = fminf(fmaxf(fy - static_cast<float>(y0), 0.0f), 1.0f);
+    const float tx = fminf(fmaxf(fx - static_cast<float>(x0), 0.0f), 1.0f);
+    const int32_t iy0 = max(0, min(oh - 1, y0));
+    const int32_t iy1 = max(0, min(oh - 1, y0 + 1));
+    const int32_t ix0 = max(0, min(ow - 1, x0));
+    const int32_t ix1 = max(0, min(ow - 1, x0 + 1));
+    const float g00 = philox_gauss_single(key, tag, ch, iy0, ix0);
+    const float g01 = philox_gauss_single(key, tag, ch, iy0, ix1);
+    const float g10 = philox_gauss_single(key, tag, ch, iy1, ix0);
+    const float g11 = philox_gauss_single(key, tag, ch, iy1, ix1);
+    const float top = fmaf(tx, g01 - g00, g00);
+    const float bot = fmaf(tx, g11 - g10, g10);
+    /* Bilinear interpolation of i.i.d. N(0,1) has variance (2/3)^2 = 4/9 -> scale by 1.5 for unit var. */
+    return 1.5f * fmaf(ty, bot - top, top);
+}
+
+/* ---- CUDA Kernels (all STACK:0 LOCAL:0 across sm_80/86/89/120!) ---- */
+
+template <bool kBf16>
+__global__ void smp_vel_to_x0_kernel(
+    const float* __restrict__ x,
+    const void* __restrict__ v_ptr,
+    float sigma,
+    float* __restrict__ out_x0,
+    int64_t n)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const float*    vf = static_cast<const float*>(v_ptr);
+    const uint16_t* vb = static_cast<const uint16_t*>(v_ptr);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float vv = kBf16 ? ld_bf16_f32(vb + i) : vf[i];
+        out_x0[i] = fmaf(-sigma, vv, x[i]);
+    }
+}
+
+/* Unified capture-safe affine step kernel supporting all 6 samplers, FP32/BF16 d0,
+ * optional spatial mask (0-ULP bit-exact where mask <= 0 or non-finite), and fused BF16 cast. */
+template <bool kD0Bf16, bool kHasMask>
+__global__ void smp_affine_step_kernel(
+    const float* __restrict__ x_in,
+    float* __restrict__ x_out,
+    float c_x,
+    const void* __restrict__ d0_ptr, float c_d0,
+    const float* __restrict__ d1,    float c_d1,
+    const float* __restrict__ d2,    float c_d2,
+    const float* __restrict__ noise, float c_n,
+    const float* __restrict__ mask,  int32_t mask_hw,
+    uint16_t* __restrict__ x_next_bf16,
+    int64_t n)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const float*    d0f = static_cast<const float*>(d0_ptr);
+    const uint16_t* d0b = static_cast<const uint16_t*>(d0_ptr);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float xi = x_in[i];
+        float res;
+        if constexpr (kHasMask) {
+            const float m = mask[i % static_cast<int64_t>(mask_hw)];
+            if (!isfinite(m) || !(m > 0.0f)) {
+                /* Strict 0-ULP bit-exact lock for unmasked pixels. */
+                x_out[i] = xi;
+                if (x_next_bf16 != nullptr) x_next_bf16[i] = st_f32_bf16(xi);
+                continue;
+            }
+            float acc = c_x * xi;
+            if (d0_ptr != nullptr && c_d0 != 0.0f) {
+                const float v0 = kD0Bf16 ? ld_bf16_f32(d0b + i) : d0f[i];
+                acc = fmaf(c_d0, v0, acc);
+            }
+            if (d1 != nullptr && c_d1 != 0.0f) acc = fmaf(c_d1, d1[i], acc);
+            if (d2 != nullptr && c_d2 != 0.0f) acc = fmaf(c_d2, d2[i], acc);
+            if (noise != nullptr && c_n != 0.0f) acc = fmaf(c_n, noise[i], acc);
+            const float mc = fminf(m, 1.0f);
+            res = (mc >= 1.0f) ? acc : fmaf(mc, acc - xi, xi);
+        } else {
+            float acc = c_x * xi;
+            if (d0_ptr != nullptr && c_d0 != 0.0f) {
+                const float v0 = kD0Bf16 ? ld_bf16_f32(d0b + i) : d0f[i];
+                acc = fmaf(c_d0, v0, acc);
+            }
+            if (d1 != nullptr && c_d1 != 0.0f) acc = fmaf(c_d1, d1[i], acc);
+            if (d2 != nullptr && c_d2 != 0.0f) acc = fmaf(c_d2, d2[i], acc);
+            if (noise != nullptr && c_n != 0.0f) acc = fmaf(c_n, noise[i], acc);
+            res = acc;
+        }
+        x_out[i] = res;
+        if (x_next_bf16 != nullptr) x_next_bf16[i] = st_f32_bf16(res);
+    }
+}
+
+__global__ void smp_fill_zero_kernel(float* __restrict__ out, int64_t n) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        out[i] = 0.0f;
+    }
+}
+
+/* ---- Guidance: CFG-Zero* (arXiv:2503.18886) deterministic FP64 2-pass reduction ---- */
+
+__global__ void gd_cfg_zero_reduce1_kernel(
+    const float* __restrict__ vc,
+    const float* __restrict__ vu,
+    double* __restrict__ partials, /* [2 * gridDim.x]: dot then norm2 */
+    int64_t n)
+{
+    double ldot = 0.0, ln2 = 0.0;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const double c = static_cast<double>(finite_or_zero(vc[i]));
+        const double u = static_cast<double>(finite_or_zero(vu[i]));
+        ldot = fma(c, u, ldot);
+        ln2  = fma(u, u, ln2);
+    }
+    ldot = warp_sum_f64(ldot);
+    ln2  = warp_sum_f64(ln2);
+    __shared__ double s_dot[8];
+    __shared__ double s_n2[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        s_dot[warp] = ldot;
+        s_n2[warp]  = ln2;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        double d = (lane < 8) ? s_dot[lane] : 0.0;
+        double q = (lane < 8) ? s_n2[lane]  : 0.0;
+        d = warp_sum_f64(d);
+        q = warp_sum_f64(q);
+        if (lane == 0) {
+            partials[blockIdx.x]              = d;
+            partials[gridDim.x + blockIdx.x]  = q;
+        }
+    }
+}
+
+__global__ void gd_cfg_zero_finalize_kernel(
+    const double* __restrict__ partials,
+    int32_t num_blocks,
+    double eps,
+    double* __restrict__ out_s_star)
+{
+    const int tid = threadIdx.x;
+    double d = (tid < num_blocks) ? partials[tid]              : 0.0;
+    double q = (tid < num_blocks) ? partials[num_blocks + tid] : 0.0;
+    d = warp_sum_f64(d);
+    q = warp_sum_f64(q);
+    __shared__ double s_d[8];
+    __shared__ double s_q[8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) { s_d[warp] = d; s_q[warp] = q; }
+    __syncthreads();
+    if (warp == 0) {
+        double td = (lane < 8) ? s_d[lane] : 0.0;
+        double tq = (lane < 8) ? s_q[lane] : 0.0;
+        td = warp_sum_f64(td);
+        tq = warp_sum_f64(tq);
+        if (lane == 0) {
+            const double denom = (tq > eps) ? tq : eps;
+            const double s = (isfinite(td) && isfinite(denom) && denom > 0.0) ? (td / denom) : 0.0;
+            out_s_star[0] = isfinite(s) ? s : 0.0;
+        }
+    }
+}
+
+__global__ void gd_cfg_zero_apply_kernel(
+    const float* __restrict__ vc,
+    const float* __restrict__ vu,
+    const double* __restrict__ d_s_star,
+    float cfg_scale,
+    float* __restrict__ v_out,
+    int64_t n)
+{
+    const float s = static_cast<float>(d_s_star[0]);
+    const float wu = (1.0f - cfg_scale) * s;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float c = finite_or_zero(vc[i]);
+        const float u = finite_or_zero(vu[i]);
+        v_out[i] = fmaf(wu, u, cfg_scale * c);
+    }
+}
+
+/* ---- Guidance: APG (arXiv:2410.02416) deterministic FP64 2-pass reduction ---- */
+
+__global__ void gd_apg_reduce1_kernel(
+    const float* __restrict__ vc,
+    const float* __restrict__ vu,
+    float* __restrict__ mom, /* nullable; updated in-place m = beta*m + (vc - vu) */
+    float beta,
+    double* __restrict__ partials, /* [3 * gridDim.x]: ||d||^2, <d, vc>, ||vc||^2 */
+    int64_t n)
+{
+    double ld2 = 0.0, ldc = 0.0, lc2 = 0.0;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float c = finite_or_zero(vc[i]);
+        const float u = finite_or_zero(vu[i]);
+        float df = c - u;
+        if (mom != nullptr) {
+            df = fmaf(beta, finite_or_zero(mom[i]), df);
+            mom[i] = finite_or_zero(df);
+        }
+        const double dd = static_cast<double>(finite_or_zero(df));
+        const double dc = static_cast<double>(c);
+        ld2 = fma(dd, dd, ld2);
+        ldc = fma(dd, dc, ldc);
+        lc2 = fma(dc, dc, lc2);
+    }
+    ld2 = warp_sum_f64(ld2);
+    ldc = warp_sum_f64(ldc);
+    lc2 = warp_sum_f64(lc2);
+    __shared__ double s_d2[8];
+    __shared__ double s_dc[8];
+    __shared__ double s_c2[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) { s_d2[warp] = ld2; s_dc[warp] = ldc; s_c2[warp] = lc2; }
+    __syncthreads();
+    if (warp == 0) {
+        double a = (lane < 8) ? s_d2[lane] : 0.0;
+        double b = (lane < 8) ? s_dc[lane] : 0.0;
+        double c = (lane < 8) ? s_c2[lane] : 0.0;
+        a = warp_sum_f64(a);
+        b = warp_sum_f64(b);
+        c = warp_sum_f64(c);
+        if (lane == 0) {
+            partials[blockIdx.x]                 = a;
+            partials[gridDim.x + blockIdx.x]     = b;
+            partials[2u * gridDim.x + blockIdx.x] = c;
+        }
+    }
+}
+
+__global__ void gd_apg_finalize_kernel(
+    const double* __restrict__ partials,
+    int32_t num_blocks,
+    double norm_threshold,
+    double eta,
+    double* __restrict__ out_coeffs) /* [0] = d_scale, [1] = vc_proj_coeff */
+{
+    const int tid = threadIdx.x;
+    double a = (tid < num_blocks) ? partials[tid]                  : 0.0;
+    double b = (tid < num_blocks) ? partials[num_blocks + tid]     : 0.0;
+    double c = (tid < num_blocks) ? partials[2 * num_blocks + tid] : 0.0;
+    a = warp_sum_f64(a);
+    b = warp_sum_f64(b);
+    c = warp_sum_f64(c);
+    __shared__ double s_a[8];
+    __shared__ double s_b[8];
+    __shared__ double s_c[8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) { s_a[warp] = a; s_b[warp] = b; s_c[warp] = c; }
+    __syncthreads();
+    if (warp == 0) {
+        double td2 = (lane < 8) ? s_a[lane] : 0.0;
+        double tdc = (lane < 8) ? s_b[lane] : 0.0;
+        double tc2 = (lane < 8) ? s_c[lane] : 0.0;
+        td2 = warp_sum_f64(td2);
+        tdc = warp_sum_f64(tdc);
+        tc2 = warp_sum_f64(tc2);
+        if (lane == 0) {
+            double d_scale = 1.0;
+            if (norm_threshold > 0.0 && isfinite(td2) && td2 > 0.0) {
+                const double d_norm = sqrt(td2);
+                if (d_norm > norm_threshold) d_scale = norm_threshold / d_norm;
+            }
+            /* Note: scaling d by d_scale scales <d, vc> by d_scale as well!
+             * p = d_scaled + (eta - 1) * (<d_scaled, vc> / ||vc||^2) * vc */
+            const double proj = (isfinite(tc2) && tc2 > 1e-24 && isfinite(tdc))
+                                ? (d_scale * tdc / tc2) : 0.0;
+            const double vc_coeff = (eta - 1.0) * proj;
+            out_coeffs[0] = isfinite(d_scale)  ? d_scale  : 0.0;
+            out_coeffs[1] = isfinite(vc_coeff) ? vc_coeff : 0.0;
+        }
+    }
+}
+
+__global__ void gd_apg_apply_kernel(
+    const float* __restrict__ vc,
+    const float* __restrict__ vu,
+    const float* __restrict__ mom, /* nullable */
+    const double* __restrict__ d_coeffs,
+    float cfg_scale,
+    float* __restrict__ v_out,
+    int64_t n)
+{
+    const float g = cfg_scale - 1.0f;
+    const float d_scale  = static_cast<float>(d_coeffs[0]);
+    const float vc_coeff = static_cast<float>(d_coeffs[1]);
+    const float wc = 1.0f + g * vc_coeff;
+    const float wd = g * d_scale;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float c = finite_or_zero(vc[i]);
+        const float d = (mom != nullptr) ? mom[i] : (c - finite_or_zero(vu[i]));
+        v_out[i] = fmaf(wd, d, wc * c);
+    }
+}
+
+/* ---- Guidance: FreSca spatial DoG (arXiv:2504.02154, separable 5-tap Gaussian) ---- */
+
+__global__ void gd_fresca_blur_h_kernel(
+    const float* __restrict__ vc,
+    const float* __restrict__ vu,
+    float* __restrict__ tmp,
+    int32_t C, int32_t H, int32_t W)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    const int32_t c = static_cast<int32_t>(blockIdx.z);
+    if (x >= W || y >= H || c >= C) return;
+    const int64_t row = (static_cast<int64_t>(c) * H + y) * W;
+    auto df = [vc, vu, row](int32_t xx) -> float {
+        return finite_or_zero(vc[row + xx]) - finite_or_zero(vu[row + xx]);
+    };
+    tmp[row + x] = 0.0625f * (df(reflect101(x - 2, W)) + df(reflect101(x + 2, W)))
+                 + 0.2500f * (df(reflect101(x - 1, W)) + df(reflect101(x + 1, W)))
+                 + 0.3750f *  df(x);
+}
+
+__global__ void gd_fresca_blur_v_apply_kernel(
+    const float* __restrict__ vc,
+    const float* __restrict__ vu,
+    const float* __restrict__ tmp,
+    float* __restrict__ v_out,
+    int32_t C, int32_t H, int32_t W,
+    float cfg_scale, float s_low, float s_high)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    const int32_t c = static_cast<int32_t>(blockIdx.z);
+    if (x >= W || y >= H || c >= C) return;
+    const int64_t ch_base = static_cast<int64_t>(c) * H * W;
+    auto tp = [tmp, ch_base, W, x](int32_t yy) -> float {
+        return tmp[ch_base + static_cast<int64_t>(yy) * W + x];
+    };
+    const float d_low = 0.0625f * (tp(reflect101(y - 2, H)) + tp(reflect101(y + 2, H)))
+                      + 0.2500f * (tp(reflect101(y - 1, H)) + tp(reflect101(y + 1, H)))
+                      + 0.3750f *  tp(y);
+    const int64_t idx = ch_base + static_cast<int64_t>(y) * W + x;
+    const float u = finite_or_zero(vu[idx]);
+    const float d = finite_or_zero(vc[idx]) - u;
+    const float d_scaled = fmaf(s_low - s_high, d_low, s_high * d);
+    v_out[idx] = fmaf(cfg_scale, d_scaled, u);
+}
+
+/* ---- P2 Deterministic Noise Init (Philox4x32-10 + optional 3-octave color + FP64 renorm) ---- */
+
+__global__ void p2_noise_white_kernel(
+    float* __restrict__ out,
+    int64_t n,
+    uint2 key,
+    uint32_t sub_lo,
+    uint32_t sub_hi)
+{
+    const int64_t n_pairs = (n + 1) >> 1;
+    const int64_t stride  = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t p = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; p < n_pairs; p += stride) {
+        const uint32_t plo = static_cast<uint32_t>(static_cast<uint64_t>(p) & 0xFFFFFFFFULL);
+        const uint32_t phi = static_cast<uint32_t>(static_cast<uint64_t>(p) >> 32);
+        const uint4 r = philox4x32_10(make_uint4(plo, phi, sub_lo, sub_hi), key);
+        const float u1 = u32_to_u01_open(r.x);
+        const float u2 = (static_cast<float>(r.y) + 0.5f) * 2.3283064365386963e-10f;
+        const float rad = sqrtf(-2.0f * __logf(u1));
+        float sn, cs;
+        __sincosf(kTwoPiF * u2, &sn, &cs);
+        const int64_t i0 = p << 1;
+        out[i0] = rad * cs;
+        if (i0 + 1 < n) out[i0 + 1] = rad * sn;
+    }
+}
+
+template <int kMode>
+__global__ void p2_noise_colored_kernel(
+    float* __restrict__ out,
+    int32_t C, int32_t H, int32_t W,
+    uint2 key, uint32_t sub_tag,
+    float color_alpha)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    const int32_t c = static_cast<int32_t>(blockIdx.z);
+    if (x >= W || y >= H || c >= C) return;
+    const uint32_t uc = static_cast<uint32_t>(c);
+    const float w0 = philox_gauss_single(key, sub_tag ^ 0x10000000u, uc, y, x);
+    const float o1 = sample_octave_bilinear(key, sub_tag ^ 0x20000001u, uc, y, x,
+                                            max(1, (H + 1) >> 1), max(1, (W + 1) >> 1), 0.5f);
+    const float o2 = sample_octave_bilinear(key, sub_tag ^ 0x30000002u, uc, y, x,
+                                            max(1, (H + 3) >> 2), max(1, (W + 3) >> 2), 0.25f);
+    const float o3 = sample_octave_bilinear(key, sub_tag ^ 0x40000003u, uc, y, x,
+                                            max(1, (H + 7) >> 3), max(1, (W + 7) >> 3), 0.125f);
+    float col;
+    if constexpr (kMode == FDIT_NOISE_PINK) {
+        /* 1/f amplitude ~ octave scale [1, 2, 4] normalized by 1/sqrt(1+4+16) = 1/sqrt(21). */
+        col = (o1 + 2.0f * o2 + 4.0f * o3) * 0.21821789023599236f;
+    } else {
+        /* Pyramid multi-scale [0.5, 0.25, 0.125] normalized by 1/sqrt(0.328125). */
+        col = (0.5f * o1 + 0.25f * o2 + 0.125f * o3) * 1.7457431218879391f;
+    }
+    const int64_t idx = (static_cast<int64_t>(c) * H + y) * W + x;
+    out[idx] = fmaf(color_alpha, col - w0, w0);
+}
+
+/* Exact per-channel FP64 zero-mean, unit-variance re-normalization (1 CTA per channel, zero atomics). */
+__global__ void p2_renorm_per_channel_kernel(float* __restrict__ data, int32_t C, int64_t hw) {
+    const int32_t c = static_cast<int32_t>(blockIdx.x);
+    if (c >= C || hw < 2) return;
+    float* row = data + static_cast<int64_t>(c) * hw;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ double s_buf[8];
+
+    double lsum = 0.0;
+    for (int64_t i = tid; i < hw; i += blockDim.x) lsum += static_cast<double>(row[i]);
+    lsum = warp_sum_f64(lsum);
+    if (lane == 0) s_buf[warp] = lsum;
+    __syncthreads();
+    if (warp == 0) {
+        double s = (lane < 8) ? s_buf[lane] : 0.0;
+        s = warp_sum_f64(s);
+        if (lane == 0) s_buf[0] = s / static_cast<double>(hw);
+    }
+    __syncthreads();
+    const double mean = s_buf[0];
+    __syncthreads();
+
+    double lvar = 0.0;
+    for (int64_t i = tid; i < hw; i += blockDim.x) {
+        const double d = static_cast<double>(row[i]) - mean;
+        lvar = fma(d, d, lvar);
+    }
+    lvar = warp_sum_f64(lvar);
+    if (lane == 0) s_buf[warp] = lvar;
+    __syncthreads();
+    if (warp == 0) {
+        double v = (lane < 8) ? s_buf[lane] : 0.0;
+        v = warp_sum_f64(v);
+        if (lane == 0) {
+            const double var = v / static_cast<double>(hw);
+            s_buf[0] = (var > 1e-24 && isfinite(var)) ? (1.0 / sqrt(var)) : 0.0;
+        }
+    }
+    __syncthreads();
+    const double inv_std = s_buf[0];
+    if (inv_std <= 0.0) return;
+
+    for (int64_t i = tid; i < hw; i += blockDim.x) {
+        row[i] = static_cast<float>((static_cast<double>(row[i]) - mean) * inv_std);
+    }
+}
+
+/* ---- P2 RF forward re-noise: x_t = (1 - sigma) * x0 + sigma * eps ---- */
+
+template <bool kHasMask>
+__global__ void p2_rf_renoise_kernel(
+    const float* __restrict__ x0,
+    const float* __restrict__ eps,
+    float w0, float w1,
+    const float* __restrict__ mask, int32_t mask_hw,
+    float* __restrict__ out_f32,
+    uint16_t* __restrict__ out_bf16,
+    int64_t n)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float b = x0[i];
+        float res;
+        if constexpr (kHasMask) {
+            const float m = mask[i % static_cast<int64_t>(mask_hw)];
+            if (!isfinite(m) || !(m > 0.0f)) {
+                out_f32[i] = b;
+                if (out_bf16 != nullptr) out_bf16[i] = st_f32_bf16(b);
+                continue;
+            }
+            const float xt = fmaf(w1, eps[i], w0 * b);
+            const float mc = fminf(m, 1.0f);
+            res = (mc >= 1.0f) ? xt : fmaf(mc, xt - b, b);
+        } else {
+            res = fmaf(w1, eps[i], w0 * b);
+        }
+        out_f32[i] = res;
+        if (out_bf16 != nullptr) out_bf16[i] = st_f32_bf16(res);
+    }
+}
+
+static bool validate_sampler_config(const FditSamplerConfig& c) {
+    if (c.sampler_type < FDIT_SAMPLER_EULER || c.sampler_type > FDIT_SAMPLER_DPMPP_2M) return false;
+    if (!std::isfinite(c.res2s_c2) || c.res2s_c2 <= 0.0 || c.res2s_c2 > 1.0) return false;
+    if (c.er_sde_max_stage < 1 || c.er_sde_max_stage > 3) return false;
+    if (!std::isfinite(c.er_sde_s_noise) || c.er_sde_s_noise < 0.0) return false;
+    if (!std::isfinite(c.er_sde_stop_sigma) || c.er_sde_stop_sigma < 0.0) return false;
+    if (!std::isfinite(c.ge_gamma)) return false;
+    return true;
+}
+
+} /* anonymous namespace */
+
+struct fdit_sampler_state {
+    FditSamplerConfig cfg{};
+    int64_t           num_elems = 0;
+    DevBuf            buf_cur;   /* current x0 (or v for GRAD_EST) */
+    DevBuf            buf_h1;    /* prev x0/v (or stage-0 x0_1 for RES_2S / bootstrap) */
+    DevBuf            buf_h2;    /* prev2 x0 (ER_SDE only) */
+    float*            p_cur = nullptr;
+    float*            p_h1  = nullptr;
+    float*            p_h2  = nullptr;
+    int32_t           history_len = 0;
+    bool              mid_pending = false;
+    int32_t           mid_step    = -1;
+};
+
+extern "C" {
+
+/* ---- 1. Pure-CPU FP64 Schedulers ---- */
+
+FDIT_API double fdit_beta_ppf_f64(double p, double alpha, double beta) {
+    try {
+        return beta_ppf_impl(p, alpha, beta);
+    } catch (...) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+}
+
+FDIT_API void fdit_sched_default_params(FditSchedParams* out_params) {
+    if (!out_params) return;
+    out_params->steps            = 20;
+    out_params->lat_h            = 64;
+    out_params->lat_w            = 64;
+    out_params->apply_flux_shift = -1; /* auto: shift on FLUX2/BETA57/BETA, raw on others */
+    out_params->denoise          = 1.0;
+    out_params->mu_delta         = 0.0;
+    out_params->beta_alpha       = 0.6;
+    out_params->beta_beta        = 0.6;
+    out_params->tan_slope        = 0.35;
+    out_params->tan_pivot        = 0.55;
+    out_params->tan_two_stage    = 0;
+    out_params->tan_middle       = 0.5;
+    out_params->tan_middle_sigma = 0.0; /* <= 0 -> 0.5 * sigma_max */
+    out_params->tan_slope2       = 0.35;
+    out_params->tan_pivot2       = 0.55;
+    out_params->lq_threshold     = 0.025;
+    out_params->lq_linear_steps  = 0;   /* <= 0 -> steps / 2 */
+    out_params->sigma_min        = 0.01;
+    out_params->sigma_max        = 1.0;
+}
+
+FDIT_API int32_t fdit_build_sigmas_f64(
+    int32_t scheduler_type,
+    const FditSchedParams* params,
+    double* out_sigmas)
+{
+    if (!params || !out_sigmas) return -1;
+    if (scheduler_type < FDIT_SCHED_FLUX2 || scheduler_type > FDIT_SCHED_KL_OPTIMAL) return -2;
+    const int32_t T = params->steps;
+    if (T < 1 || T > kMaxSteps) return -2;
+    if (!std::isfinite(params->denoise) || params->denoise <= 0.0 || params->denoise > 1.0) return -2;
+    if (!std::isfinite(params->mu_delta) || std::fabs(params->mu_delta) > 50.0) return -2;
+    const double smax = params->sigma_max;
+    if (!std::isfinite(smax) || smax <= 0.0 || smax > 1e6) return -2;
+    if (params->apply_flux_shift < -1 || params->apply_flux_shift > 1) return -2;
+
+    try {
+        const bool default_shift = (scheduler_type == FDIT_SCHED_FLUX2 ||
+                                    scheduler_type == FDIT_SCHED_BETA57 ||
+                                    scheduler_type == FDIT_SCHED_BETA);
+        const bool do_shift = (params->apply_flux_shift == -1)
+                              ? default_shift
+                              : (params->apply_flux_shift != 0);
+
+        double emu = 1.0;
+        if (do_shift) {
+            if (params->lat_h <= 0 || params->lat_w <= 0 ||
+                params->lat_h > kMaxSpatialDim || params->lat_w > kMaxSpatialDim) return -2;
+            const int64_t seq = static_cast<int64_t>(params->lat_h) * params->lat_w;
+            const double mu = compute_flux2_empirical_mu(seq, T) + params->mu_delta;
+            if (!std::isfinite(mu) || mu > 80.0 || mu < -80.0) return -2;
+            emu = std::exp(mu);
+        }
+
+        const double d_T = static_cast<double>(T);
+        switch (scheduler_type) {
+            case FDIT_SCHED_FLUX2: {
+                for (int32_t i = 0; i < T; ++i) {
+                    const double u = (params->denoise == 1.0)
+                        ? (1.0 - static_cast<double>(i) / d_T)
+                        : (params->denoise * (1.0 - static_cast<double>(i) / d_T));
+                    out_sigmas[i] = (do_shift ? apply_mu_shift(u, emu) : u) * smax;
+                }
+                out_sigmas[T] = 0.0;
+                break;
+            }
+            case FDIT_SCHED_BETA57:
+            case FDIT_SCHED_BETA: {
+                const double alpha = (scheduler_type == FDIT_SCHED_BETA57) ? 0.5 : params->beta_alpha;
+                const double beta  = (scheduler_type == FDIT_SCHED_BETA57) ? 0.7 : params->beta_beta;
+                if (!std::isfinite(alpha) || !std::isfinite(beta) ||
+                    alpha <= 0.0 || beta <= 0.0 || alpha > 1e4 || beta > 1e4) return -2;
+                for (int32_t i = 0; i < T; ++i) {
+                    const double p = 1.0 - static_cast<double>(i) / d_T;
+                    double u = beta_ppf_impl(p, alpha, beta);
+                    if (!std::isfinite(u)) return -3;
+                    if (params->denoise < 1.0) u *= params->denoise;
+                    out_sigmas[i] = (do_shift ? apply_mu_shift(u, emu) : u) * smax;
+                }
+                out_sigmas[T] = 0.0;
+                break;
+            }
+            case FDIT_SCHED_BONG_TANGENT: {
+                if (!std::isfinite(params->tan_slope) || params->tan_slope < 0.0 ||
+                    !std::isfinite(params->tan_pivot) || params->tan_pivot < 0.0 || params->tan_pivot > 1.0)
+                    return -2;
+                const double s0 = smax * params->denoise;
+                if (params->tan_two_stage != 0 && T >= 2) {
+                    if (!std::isfinite(params->tan_middle) || params->tan_middle <= 0.0 || params->tan_middle >= 1.0 ||
+                        !std::isfinite(params->tan_slope2) || params->tan_slope2 < 0.0 ||
+                        !std::isfinite(params->tan_pivot2) || params->tan_pivot2 < 0.0 || params->tan_pivot2 > 1.0 ||
+                        !std::isfinite(params->tan_middle_sigma))
+                        return -2;
+                    int32_t m_step = static_cast<int32_t>(std::llround(params->tan_middle * d_T));
+                    m_step = std::max(1, std::min(T - 1, m_step));
+                    const double s_mid = (params->tan_middle_sigma > 0.0)
+                        ? (params->tan_middle_sigma * params->denoise)
+                        : (0.5 * s0);
+                    if (!(s_mid > 0.0 && s_mid < s0)) return -2;
+                    fill_atan_segment(m_step, s0, s_mid, params->tan_slope, params->tan_pivot, out_sigmas);
+                    fill_atan_segment(T - m_step, s_mid, 0.0, params->tan_slope2, params->tan_pivot2, out_sigmas + m_step);
+                } else {
+                    fill_atan_segment(T, s0, 0.0, params->tan_slope, params->tan_pivot, out_sigmas);
+                }
+                if (do_shift) {
+                    for (int32_t i = 0; i < T; ++i) {
+                        out_sigmas[i] = apply_mu_shift(out_sigmas[i] / smax, emu) * smax;
+                    }
+                }
+                out_sigmas[T] = 0.0;
+                break;
+            }
+            case FDIT_SCHED_LINEAR_QUADRATIC: {
+                const double theta = params->lq_threshold;
+                if (!std::isfinite(theta) || theta <= 0.0 || theta >= 1.0) return -2;
+                if (T == 1) {
+                    out_sigmas[0] = (do_shift ? apply_mu_shift(params->denoise, emu) : params->denoise) * smax;
+                    out_sigmas[1] = 0.0;
+                } else {
+                    const int32_t L = (params->lq_linear_steps > 0) ? params->lq_linear_steps : (T / 2);
+                    if (L < 1 || L >= T) return -2;
+                    const int32_t Q = T - L;
+                    const double dL = static_cast<double>(L);
+                    const double dQ = static_cast<double>(Q);
+                    const double diff = dL - theta * d_T;
+                    const double a = diff / (dL * dQ * dQ);
+                    const double b = theta / dL - 2.0 * diff / (dQ * dQ);
+                    const double c = a * dL * dL;
+                    for (int32_t i = 0; i < T; ++i) {
+                        const double di = static_cast<double>(i);
+                        const double y = (i < L) ? (di * theta / dL) : (a * di * di + b * di + c);
+                        double u = std::min(1.0, std::max(0.0, 1.0 - y));
+                        if (params->denoise < 1.0) u *= params->denoise;
+                        out_sigmas[i] = (do_shift ? apply_mu_shift(u, emu) : u) * smax;
+                    }
+                    out_sigmas[T] = 0.0;
+                }
+                break;
+            }
+            case FDIT_SCHED_KL_OPTIMAL: {
+                const double smin = params->sigma_min;
+                if (!std::isfinite(smin) || smin <= 0.0 || smin >= smax) return -2;
+                if (T == 1) {
+                    out_sigmas[0] = smax * params->denoise;
+                    out_sigmas[1] = 0.0;
+                } else {
+                    const double s_hi = smax * params->denoise;
+                    const double s_lo = std::min(smin, s_hi * 0.5);
+                    const double a_min = std::atan(s_lo);
+                    const double a_max = std::atan(s_hi);
+                    const double inv_tm1 = 1.0 / static_cast<double>(T - 1);
+                    for (int32_t i = 0; i < T; ++i) {
+                        const double u = static_cast<double>(i) * inv_tm1;
+                        double s = std::tan(u * a_min + (1.0 - u) * a_max);
+                        if (do_shift) s = apply_mu_shift(std::min(1.0, std::max(0.0, s / smax)), emu) * smax;
+                        out_sigmas[i] = s;
+                    }
+                    out_sigmas[T] = 0.0;
+                }
+                break;
+            }
+            default:
+                return -2;
+        }
+        return 0;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_build_sigmas_f32(
+    int32_t scheduler_type,
+    const FditSchedParams* params,
+    float* out_sigmas)
+{
+    if (!params || !out_sigmas) return -1;
+    if (params->steps < 1 || params->steps > kMaxSteps) return -2;
+    try {
+        std::vector<double> tmp(static_cast<size_t>(params->steps) + 1u);
+        const int32_t rc = fdit_build_sigmas_f64(scheduler_type, params, tmp.data());
+        if (rc != 0) return rc;
+        for (int32_t i = 0; i <= params->steps; ++i) {
+            out_sigmas[i] = static_cast<float>(tmp[static_cast<size_t>(i)]);
+        }
+        return 0;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_slice_sigmas_denoise_f64(
+    const double* full_sigmas,
+    int32_t full_steps,
+    double denoise,
+    double sigma_start,
+    double* out_sigmas,
+    int32_t max_out_len,
+    int32_t* out_steps)
+{
+    if (!full_sigmas || !out_sigmas || !out_steps) return -1;
+    if (full_steps < 1 || full_steps > kMaxSteps || max_out_len < 2) return -2;
+    if (!std::isfinite(denoise) || !std::isfinite(sigma_start)) return -2;
+    const size_t in_b = (static_cast<size_t>(full_steps) + 1u) * sizeof(double);
+    const size_t out_b = static_cast<size_t>(max_out_len) * sizeof(double);
+    if (full_sigmas != out_sigmas && ptr_ranges_overlap(full_sigmas, in_b, out_sigmas, out_b)) return -2;
+
+    try {
+        for (int32_t i = 0; i <= full_steps; ++i) {
+            if (!std::isfinite(full_sigmas[i]) || full_sigmas[i] < 0.0) return -2;
+            if (i > 0 && full_sigmas[i] > full_sigmas[i - 1]) return -2;
+        }
+        std::vector<double> res;
+        res.reserve(static_cast<size_t>(full_steps) + 2u);
+        if (sigma_start > 0.0) {
+            const double cap = std::min(sigma_start, full_sigmas[0]);
+            res.push_back(cap);
+            for (int32_t i = 0; i <= full_steps; ++i) {
+                if (full_sigmas[i] < cap - 1e-12) res.push_back(full_sigmas[i]);
+            }
+            if (res.back() > 0.0) res.push_back(0.0);
+        } else {
+            if (denoise <= 0.0 || denoise > 1.0) return -2;
+            int32_t keep = static_cast<int32_t>(std::llround(static_cast<double>(full_steps) * denoise));
+            keep = std::max(1, std::min(full_steps, keep));
+            const int32_t start_idx = full_steps - keep;
+            for (int32_t i = start_idx; i <= full_steps; ++i) res.push_back(full_sigmas[i]);
+            if (res.back() > 0.0) res.push_back(0.0);
+        }
+        if (static_cast<int32_t>(res.size()) > max_out_len) return -4;
+        for (size_t i = 0; i < res.size(); ++i) out_sigmas[i] = res[i];
+        *out_steps = static_cast<int32_t>(res.size()) - 1;
+        return 0;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_slice_sigmas_denoise_f32(
+    const float* full_sigmas,
+    int32_t full_steps,
+    float denoise,
+    float sigma_start,
+    float* out_sigmas,
+    int32_t max_out_len,
+    int32_t* out_steps)
+{
+    if (!full_sigmas || !out_sigmas || !out_steps) return -1;
+    if (full_steps < 1 || full_steps > kMaxSteps || max_out_len < 2) return -2;
+    const size_t in_b = (static_cast<size_t>(full_steps) + 1u) * sizeof(float);
+    const size_t out_b = static_cast<size_t>(max_out_len) * sizeof(float);
+    if (full_sigmas != out_sigmas && ptr_ranges_overlap(full_sigmas, in_b, out_sigmas, out_b)) return -2;
+    try {
+        std::vector<double> in_d(static_cast<size_t>(full_steps) + 1u);
+        for (int32_t i = 0; i <= full_steps; ++i) in_d[static_cast<size_t>(i)] = static_cast<double>(full_sigmas[i]);
+        std::vector<double> out_d(static_cast<size_t>(max_out_len));
+        int32_t ns = 0;
+        const int32_t rc = fdit_slice_sigmas_denoise_f64(
+            in_d.data(), full_steps, static_cast<double>(denoise), static_cast<double>(sigma_start),
+            out_d.data(), max_out_len, &ns);
+        if (rc != 0) return rc;
+        for (int32_t i = 0; i <= ns; ++i) out_sigmas[i] = static_cast<float>(out_d[static_cast<size_t>(i)]);
+        *out_steps = ns;
+        return 0;
+    } catch (...) {
+        return -99;
+    }
+}
+
+/* ---- 2. Unified Flow-Matching Samplers ---- */
+
+FDIT_API void fdit_sampler_default_config(FditSamplerConfig* out_cfg) {
+    if (!out_cfg) return;
+    out_cfg->sampler_type       = FDIT_SAMPLER_EULER;
+    out_cfg->res2m_bootstrap_2s = 0;
+    out_cfg->res2s_c2           = 0.5;
+    out_cfg->er_sde_max_stage   = 3;
+    out_cfg->er_sde_s_noise     = 1.0;
+    out_cfg->er_sde_stop_sigma  = 0.15;
+    out_cfg->ge_gamma           = 1.75;
+}
+
+FDIT_API int32_t fdit_sampler_plan_step(
+    const FditSamplerConfig* cfg,
+    const double* sigmas,
+    int32_t num_steps,
+    int32_t step_idx,
+    int32_t stage_idx,
+    FditSamplerStepPlan* out_plan)
+{
+    if (!cfg || !sigmas || !out_plan) return -1;
+    if (!validate_sampler_config(*cfg)) return -2;
+    if (num_steps < 1 || num_steps > kMaxSteps) return -2;
+    if (step_idx < 0 || step_idx >= num_steps) return -2;
+    if (stage_idx != 0 && stage_idx != 1) return -2;
+
+    try {
+        const double sig_cur = sigmas[step_idx];
+        const double sig_nxt = sigmas[step_idx + 1];
+        if (!std::isfinite(sig_cur) || !std::isfinite(sig_nxt) ||
+            sig_cur <= 0.0 || sig_nxt < 0.0 || sig_nxt >= sig_cur) return -2;
+
+        FditSamplerStepPlan p{};
+        p.sigma_eval = sig_cur;
+        p.sigma_next = sig_nxt;
+
+        const bool use_2s = (sig_nxt > 0.0) &&
+            (cfg->sampler_type == FDIT_SAMPLER_RES_2S ||
+             (cfg->sampler_type == FDIT_SAMPLER_RES_2M && cfg->res2m_bootstrap_2s != 0 && step_idx == 0));
+
+        if (!use_2s && stage_idx != 0) return -2;
+
+        if (use_2s) {
+            const double c2 = cfg->res2s_c2;
+            const double h  = -std::log(sig_nxt / sig_cur);
+            const double sig_mid = (c2 == 0.5) ? std::sqrt(sig_cur * sig_nxt) : (sig_cur * std::exp(-c2 * h));
+            p.is_velocity_space  = 0;
+            p.needs_second_stage = 1;
+            p.sigma_mid          = sig_mid;
+            if (stage_idx == 0) {
+                const double r_mid = sig_mid / sig_cur;
+                p.is_midpoint_stage = 1;
+                p.sigma_eval        = sig_cur;
+                p.sigma_next        = sig_mid;
+                p.c_x               = r_mid;
+                p.c_d0              = 1.0 - r_mid;
+            } else {
+                const double p1 = phi1_neg(h);
+                const double p2 = phi2_neg(h);
+                const double b2 = p2 / c2;
+                const double b1 = p1 - b2;
+                p.is_midpoint_stage = 0;
+                p.sigma_eval        = sig_mid;
+                p.sigma_next        = sig_nxt;
+                p.c_x               = sig_nxt / sig_cur;
+                p.c_d0              = h * b1; /* x0_1 */
+                p.c_d1              = h * b2; /* x0_2 */
+            }
+            *out_plan = p;
+            return 0;
+        }
+
+        switch (cfg->sampler_type) {
+            case FDIT_SAMPLER_EULER: {
+                p.is_velocity_space = 1;
+                p.c_x  = 1.0;
+                p.c_d0 = sig_nxt - sig_cur;
+                break;
+            }
+            case FDIT_SAMPLER_GRAD_EST: {
+                p.is_velocity_space = 1;
+                p.c_x = 1.0;
+                if (sig_nxt <= 0.0) {
+                    p.c_d0 = -sig_cur;
+                } else if (step_idx == 0) {
+                    p.c_d0 = sig_nxt - sig_cur;
+                } else {
+                    const double dt = sig_nxt - sig_cur;
+                    p.c_d0 = cfg->ge_gamma * dt;
+                    p.c_d1 = -(cfg->ge_gamma - 1.0) * dt;
+                }
+                break;
+            }
+            case FDIT_SAMPLER_RES_2S: {
+                /* Terminal step shortcut (sig_nxt == 0.0): 1 NFE x_{i+1} = x0_1! */
+                p.is_velocity_space = 0;
+                p.c_x  = 0.0;
+                p.c_d0 = 1.0;
+                break;
+            }
+            case FDIT_SAMPLER_RES_2M:
+            case FDIT_SAMPLER_DPMPP_2M: {
+                p.is_velocity_space = 0;
+                if (step_idx == 0 || sig_nxt <= 0.0) {
+                    const double ratio = (sig_nxt <= 0.0) ? 0.0 : (sig_nxt / sig_cur);
+                    p.c_x  = ratio;
+                    p.c_d0 = 1.0 - ratio;
+                } else {
+                    const double sig_prev = sigmas[step_idx - 1];
+                    if (!std::isfinite(sig_prev) || sig_prev <= sig_cur) return -2;
+                    const double t      = -std::log(sig_cur);
+                    const double t_prev = -std::log(sig_prev);
+                    const double t_next = -std::log(sig_nxt);
+                    const double h      = t_next - t;
+                    const double c2     = (t_prev - t) / h; /* < 0 */
+                    const double p1     = phi1_neg(h);
+                    const double p2     = (cfg->sampler_type == FDIT_SAMPLER_DPMPP_2M)
+                                          ? (0.5 * p1) : phi2_neg(h);
+                    const double b2     = (std::fabs(c2) > 1e-12) ? (p2 / c2) : 0.0;
+                    const double b1     = p1 - b2;
+                    p.c_x  = sig_nxt / sig_cur;
+                    p.c_d0 = h * b1; /* x0_cur */
+                    p.c_d1 = h * b2; /* x0_prev */
+                }
+                break;
+            }
+            case FDIT_SAMPLER_ER_SDE: {
+                p.is_velocity_space = 0;
+                if (sig_nxt <= 0.0) {
+                    p.c_x          = 0.0;
+                    p.c_d0         = 1.0;
+                    p.er_sde_stage = 1;
+                    break;
+                }
+                const double ss = er_sde_clamp_sig(sig_cur);
+                const double st = er_sde_clamp_sig(sig_nxt);
+                p.sigma_eval = ss;
+                if (st >= ss) {
+                    /* Degenerate both >= 1 - 1e-4 after clamp -> no-op safe step. */
+                    p.c_x          = 1.0;
+                    p.er_sde_stage = 1;
+                    break;
+                }
+                const double as = 1.0 - ss;
+                const double at = 1.0 - st;
+                const double ls = ss / as;
+                const double lt = st / at;
+                const double r_alpha = at / as;
+                const double ns_s = er_sde_noise_scaler(ls);
+                const double ns_t = er_sde_noise_scaler(lt);
+                const double r = ns_t / ns_s;
+                double c0 = at * (1.0 - r);
+                double c1 = 0.0;
+                double c2 = 0.0;
+
+                int32_t stage = std::min(cfg->er_sde_max_stage, step_idx + 1);
+                double l_prev = 0.0, l_prev2 = 0.0;
+                if (stage >= 2) {
+                    const double sp = sigmas[step_idx - 1];
+                    if (!std::isfinite(sp) || sp <= sig_cur) return -2;
+                    const double spc = er_sde_clamp_sig(sp);
+                    l_prev = spc / (1.0 - spc);
+                    if (std::fabs(ls - l_prev) <= 1e-12) stage = 1;
+                }
+                if (stage >= 3) {
+                    const double sp2 = sigmas[step_idx - 2];
+                    if (!std::isfinite(sp2) || sp2 <= sigmas[step_idx - 1]) return -2;
+                    const double sp2c = er_sde_clamp_sig(sp2);
+                    l_prev2 = sp2c / (1.0 - sp2c);
+                    if (std::fabs(l_prev - l_prev2) <= 1e-12 || std::fabs(ls - l_prev2) <= 1e-12) {
+                        stage = 2;
+                    }
+                }
+                if (stage >= 2) {
+                    const double dl = lt - ls; /* < 0 */
+                    const double h_q = -dl / static_cast<double>(kErSdeQuadPts);
+                    double sum_s = 0.0;
+                    double sum_u = 0.0;
+                    for (int32_t k = 0; k < kErSdeQuadPts; ++k) {
+                        /* Midpoint quadrature: O(M^-2) accuracy, never hits lp == 0. */
+                        const double lp  = lt + (static_cast<double>(k) + 0.5) * h_q;
+                        const double inv = 1.0 / er_sde_noise_scaler(lp);
+                        sum_s += inv;
+                        sum_u += (lp - ls) * inv;
+                    }
+                    const double s_val = sum_s * h_q;
+                    const double inv_d1 = 1.0 / (ls - l_prev);
+                    const double w2 = at * (dl + s_val * ns_t) * inv_d1;
+                    c0 += w2;
+                    c1 -= w2;
+                    if (stage >= 3) {
+                        const double su_val = sum_u * h_q;
+                        const double k3 = at * (0.5 * dl * dl + su_val * ns_t) / (0.5 * (ls - l_prev2));
+                        const double inv_d2 = 1.0 / (l_prev - l_prev2);
+                        c0 += k3 * inv_d1;
+                        c1 -= k3 * (inv_d1 + inv_d2);
+                        c2 += k3 * inv_d2;
+                    }
+                }
+                const double eff_s_noise = (sig_nxt < cfg->er_sde_stop_sigma) ? 0.0 : cfg->er_sde_s_noise;
+                const double var = std::max(0.0, lt * lt - ls * ls * r * r);
+                const double cn = eff_s_noise * at * std::sqrt(var);
+                p.c_x          = r_alpha * r;
+                p.c_d0         = c0;
+                p.c_d1         = c1;
+                p.c_d2         = c2;
+                p.c_n          = cn;
+                p.uses_noise   = (cn > 0.0) ? 1 : 0;
+                p.er_sde_stage = stage;
+                break;
+            }
+            default:
+                return -2;
+        }
+        *out_plan = p;
+        return 0;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_vel_to_x0_f32(
+    const float* x_f32,
+    const void* v_ptr,
+    int32_t v_is_bf16,
+    float sigma,
+    float* out_x0_f32,
+    int64_t n,
+    cudaStream_t stream)
+{
+    if (!x_f32 || !v_ptr || !out_x0_f32) return -1;
+    if (!std::isfinite(sigma) || n < 0) return -2;
+    if (n == 0) return 0;
+    size_t f32_b = 0, v_b = 0;
+    if (!check_n_bytes(n, sizeof(float), f32_b)) return -2;
+    if (!check_n_bytes(n, v_is_bf16 ? sizeof(uint16_t) : sizeof(float), v_b)) return -2;
+    if (partial_overlap(x_f32, out_x0_f32, f32_b)) return -2;
+    if (v_is_bf16) {
+        if (ptr_ranges_overlap(v_ptr, v_b, out_x0_f32, f32_b)) return -2;
+    } else {
+        if (partial_overlap(v_ptr, out_x0_f32, f32_b)) return -2;
+    }
+    try {
+        const uint32_t g = grid1d(n);
+        if (v_is_bf16) {
+            smp_vel_to_x0_kernel<true><<<g, 256, 0, stream>>>(x_f32, v_ptr, sigma, out_x0_f32, n);
+        } else {
+            smp_vel_to_x0_kernel<false><<<g, 256, 0, stream>>>(x_f32, v_ptr, sigma, out_x0_f32, n);
+        }
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_sampler_affine_step_f32(
+    const float* x_in_f32,
+    float* x_out_f32,
+    float c_x,
+    const void* d0_ptr, int32_t d0_is_bf16, float c_d0,
+    const float* d1_f32, float c_d1,
+    const float* d2_f32, float c_d2,
+    const float* noise_f32, float c_n,
+    const float* spatial_mask_f32, int32_t mask_hw, int32_t channels,
+    void* x_next_bf16,
+    int64_t n,
+    cudaStream_t stream)
+{
+    if (!x_in_f32 || !x_out_f32) return -1;
+    if (n < 0) return -2;
+    if (!std::isfinite(c_x) || !std::isfinite(c_d0) || !std::isfinite(c_d1) ||
+        !std::isfinite(c_d2) || !std::isfinite(c_n)) return -2;
+    if ((c_d0 != 0.0f && !d0_ptr) || (c_d1 != 0.0f && !d1_f32) ||
+        (c_d2 != 0.0f && !d2_f32) || (c_n != 0.0f && !noise_f32)) return -1;
+    if (spatial_mask_f32 != nullptr) {
+        if (mask_hw <= 0 || channels <= 0 ||
+            static_cast<int64_t>(mask_hw) * channels != n) return -2;
+    }
+    if (n == 0) return 0;
+
+    size_t f32_b = 0, bf16_b = 0;
+    if (!check_n_bytes(n, sizeof(float), f32_b) ||
+        !check_n_bytes(n, sizeof(uint16_t), bf16_b)) return -2;
+    if (partial_overlap(x_in_f32, x_out_f32, f32_b)) return -2;
+    if (d0_ptr != nullptr && c_d0 != 0.0f) {
+        if (d0_is_bf16) {
+            if (ptr_ranges_overlap(d0_ptr, bf16_b, x_out_f32, f32_b)) return -2;
+        } else if (partial_overlap(d0_ptr, x_out_f32, f32_b)) {
+            return -2;
+        }
+    }
+    if (d1_f32 && c_d1 != 0.0f && partial_overlap(d1_f32, x_out_f32, f32_b)) return -2;
+    if (d2_f32 && c_d2 != 0.0f && partial_overlap(d2_f32, x_out_f32, f32_b)) return -2;
+    if (noise_f32 && c_n != 0.0f && partial_overlap(noise_f32, x_out_f32, f32_b)) return -2;
+    if (spatial_mask_f32) {
+        const size_t mb = static_cast<size_t>(mask_hw) * sizeof(float);
+        if (ptr_ranges_overlap(spatial_mask_f32, mb, x_out_f32, f32_b)) return -2;
+        if (x_next_bf16 && ptr_ranges_overlap(spatial_mask_f32, mb, x_next_bf16, bf16_b)) return -2;
+    }
+    if (x_next_bf16 != nullptr) {
+        if (ptr_ranges_overlap(x_next_bf16, bf16_b, x_out_f32, f32_b) ||
+            ptr_ranges_overlap(x_next_bf16, bf16_b, x_in_f32, f32_b)) return -2;
+        if (d0_ptr && c_d0 != 0.0f) {
+            if (d0_is_bf16) {
+                if (partial_overlap(d0_ptr, x_next_bf16, bf16_b)) return -2;
+            } else if (ptr_ranges_overlap(d0_ptr, f32_b, x_next_bf16, bf16_b)) {
+                return -2;
+            }
+        }
+        if (d1_f32 && c_d1 != 0.0f && ptr_ranges_overlap(d1_f32, f32_b, x_next_bf16, bf16_b)) return -2;
+        if (d2_f32 && c_d2 != 0.0f && ptr_ranges_overlap(d2_f32, f32_b, x_next_bf16, bf16_b)) return -2;
+        if (noise_f32 && c_n != 0.0f && ptr_ranges_overlap(noise_f32, f32_b, x_next_bf16, bf16_b)) return -2;
+    }
+
+    try {
+        const uint32_t g = grid1d(n);
+        uint16_t* ob = static_cast<uint16_t*>(x_next_bf16);
+        if (spatial_mask_f32 != nullptr) {
+            if (d0_is_bf16) {
+                smp_affine_step_kernel<true, true><<<g, 256, 0, stream>>>(
+                    x_in_f32, x_out_f32, c_x, d0_ptr, c_d0, d1_f32, c_d1, d2_f32, c_d2,
+                    noise_f32, c_n, spatial_mask_f32, mask_hw, ob, n);
+            } else {
+                smp_affine_step_kernel<false, true><<<g, 256, 0, stream>>>(
+                    x_in_f32, x_out_f32, c_x, d0_ptr, c_d0, d1_f32, c_d1, d2_f32, c_d2,
+                    noise_f32, c_n, spatial_mask_f32, mask_hw, ob, n);
+            }
+        } else {
+            if (d0_is_bf16) {
+                smp_affine_step_kernel<true, false><<<g, 256, 0, stream>>>(
+                    x_in_f32, x_out_f32, c_x, d0_ptr, c_d0, d1_f32, c_d1, d2_f32, c_d2,
+                    noise_f32, c_n, nullptr, 0, ob, n);
+            } else {
+                smp_affine_step_kernel<false, false><<<g, 256, 0, stream>>>(
+                    x_in_f32, x_out_f32, c_x, d0_ptr, c_d0, d1_f32, c_d1, d2_f32, c_d2,
+                    noise_f32, c_n, nullptr, 0, ob, n);
+            }
+        }
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_sampler_state_create(
+    const FditSamplerConfig* cfg,
+    int64_t num_elems,
+    fdit_sampler_state_t** out_state)
+{
+    if (!cfg || !out_state) return -1;
+    *out_state = nullptr;
+    if (!validate_sampler_config(*cfg) || num_elems <= 0) return -2;
+    size_t nb = 0;
+    if (!check_n_bytes(num_elems, sizeof(float), nb)) return -2;
+
+    try {
+        std::unique_ptr<fdit_sampler_state> st(new (std::nothrow) fdit_sampler_state());
+        if (!st) return -3;
+        st->cfg = *cfg;
+        st->num_elems = num_elems;
+
+        const bool need_cur = (cfg->sampler_type != FDIT_SAMPLER_EULER);
+        const bool need_h1  = (cfg->sampler_type != FDIT_SAMPLER_EULER);
+        const bool need_h2  = (cfg->sampler_type == FDIT_SAMPLER_ER_SDE && cfg->er_sde_max_stage >= 3);
+        if (need_cur) {
+            if (st->buf_cur.alloc(nb) != cudaSuccess) return -3;
+            st->p_cur = static_cast<float*>(st->buf_cur.ptr);
+        }
+        if (need_h1) {
+            if (st->buf_h1.alloc(nb) != cudaSuccess) return -3;
+            st->p_h1 = static_cast<float*>(st->buf_h1.ptr);
+        }
+        if (need_h2) {
+            if (st->buf_h2.alloc(nb) != cudaSuccess) return -3;
+            st->p_h2 = static_cast<float*>(st->buf_h2.ptr);
+        }
+        *out_state = st.release();
+        return 0;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_sampler_state_reset(fdit_sampler_state_t* state) {
+    if (!state) return -1;
+    try {
+        state->p_cur = static_cast<float*>(state->buf_cur.ptr);
+        state->p_h1  = static_cast<float*>(state->buf_h1.ptr);
+        state->p_h2  = static_cast<float*>(state->buf_h2.ptr);
+        state->history_len = 0;
+        state->mid_pending = false;
+        state->mid_step    = -1;
+        return 0;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API void fdit_sampler_state_destroy(fdit_sampler_state_t* state) {
+    try {
+        delete state;
+    } catch (...) {
+    }
+}
+
+FDIT_API int32_t fdit_sampler_step(
+    fdit_sampler_state_t* state,
+    const double* sigmas,
+    int32_t num_steps,
+    int32_t step_idx,
+    int32_t stage_idx,
+    float* x_f32,
+    const void* v_ptr,
+    int32_t v_is_bf16,
+    const float* noise_f32,
+    const float* spatial_mask_f32,
+    int32_t mask_hw,
+    int32_t channels,
+    float* x_stage_out_f32,
+    void* x_next_bf16,
+    cudaStream_t stream)
+{
+    if (!state || !sigmas || !x_f32 || !v_ptr) return -1;
+    try {
+        FditSamplerStepPlan plan{};
+        int32_t rc = fdit_sampler_plan_step(&state->cfg, sigmas, num_steps, step_idx, stage_idx, &plan);
+        if (rc != 0) return rc;
+
+        const int64_t n = state->num_elems;
+        if (plan.uses_noise && !noise_f32) return -1;
+        if (step_idx == 0 && stage_idx == 0) {
+            state->history_len = 0;
+            state->mid_pending = false;
+            state->mid_step    = -1;
+        }
+
+        if (state->cfg.sampler_type == FDIT_SAMPLER_EULER) {
+            return fdit_sampler_affine_step_f32(
+                x_f32, x_f32, static_cast<float>(plan.c_x),
+                v_ptr, v_is_bf16, static_cast<float>(plan.c_d0),
+                nullptr, 0.0f, nullptr, 0.0f, nullptr, 0.0f,
+                spatial_mask_f32, mask_hw, channels, x_next_bf16, n, stream);
+        }
+
+        if (state->cfg.sampler_type == FDIT_SAMPLER_GRAD_EST) {
+            if (plan.c_d1 != 0.0 && state->history_len < 1) return -5;
+            /* Save current velocity to p_cur before/while stepping (cast BF16 -> F32 via vel_to_x0 hack? No: affine c_x=0!). */
+            rc = fdit_sampler_affine_step_f32(
+                x_f32, state->p_cur, 0.0f,
+                v_ptr, v_is_bf16, 1.0f,
+                nullptr, 0.0f, nullptr, 0.0f, nullptr, 0.0f,
+                nullptr, 0, 0, nullptr, n, stream);
+            if (rc != 0) return rc;
+            rc = fdit_sampler_affine_step_f32(
+                x_f32, x_f32, static_cast<float>(plan.c_x),
+                state->p_cur, 0, static_cast<float>(plan.c_d0),
+                state->p_h1, static_cast<float>(plan.c_d1),
+                nullptr, 0.0f, nullptr, 0.0f,
+                spatial_mask_f32, mask_hw, channels, x_next_bf16, n, stream);
+            if (rc != 0) return rc;
+            std::swap(state->p_h1, state->p_cur);
+            state->history_len = std::min(state->history_len + 1, 1);
+            return 0;
+        }
+
+        /* 2-stage flow (RES_2S or RES_2M step-0 bootstrap). */
+        if (plan.needs_second_stage) {
+            if (!x_stage_out_f32 || x_stage_out_f32 == x_f32) return -1;
+            size_t f32_b = 0;
+            if (!check_n_bytes(n, sizeof(float), f32_b)) return -2;
+            if (ptr_ranges_overlap(x_f32, f32_b, x_stage_out_f32, f32_b)) return -2;
+            if (stage_idx == 0) {
+                /* x0_1 saved in p_h1; also matches sigmas[0] for RES_2M step 1! */
+                rc = fdit_vel_to_x0_f32(x_f32, v_ptr, v_is_bf16,
+                                        static_cast<float>(plan.sigma_eval), state->p_h1, n, stream);
+                if (rc != 0) return rc;
+                rc = fdit_sampler_affine_step_f32(
+                    x_f32, x_stage_out_f32, static_cast<float>(plan.c_x),
+                    state->p_h1, 0, static_cast<float>(plan.c_d0),
+                    nullptr, 0.0f, nullptr, 0.0f, nullptr, 0.0f,
+                    spatial_mask_f32, mask_hw, channels, x_next_bf16, n, stream);
+                if (rc != 0) return rc;
+                state->mid_pending = true;
+                state->mid_step    = step_idx;
+                return 0;
+            } else {
+                if (!state->mid_pending || state->mid_step != step_idx) return -5;
+                rc = fdit_vel_to_x0_f32(x_stage_out_f32, v_ptr, v_is_bf16,
+                                        static_cast<float>(plan.sigma_eval), state->p_cur, n, stream);
+                if (rc != 0) return rc;
+                rc = fdit_sampler_affine_step_f32(
+                    x_f32, x_f32, static_cast<float>(plan.c_x),
+                    state->p_h1, 0, static_cast<float>(plan.c_d0), /* x0_1 */
+                    state->p_cur, static_cast<float>(plan.c_d1),   /* x0_2 */
+                    nullptr, 0.0f, nullptr, 0.0f,
+                    spatial_mask_f32, mask_hw, channels, x_next_bf16, n, stream);
+                if (rc != 0) return rc;
+                /* Preserve p_h1 = x0_1 (at sigmas[step_idx]) so RES_2M step 1 has exact t_prev! */
+                state->mid_pending = false;
+                state->mid_step    = -1;
+                state->history_len = std::min(state->history_len + 1, 1);
+                return 0;
+            }
+        }
+
+        /* Single-stage x0-space solver: RES_2M, DPMPP_2M, ER_SDE, or RES_2S terminal step. */
+        if (plan.c_d1 != 0.0 && state->history_len < 1) return -5;
+        if (plan.c_d2 != 0.0 && (state->history_len < 2 || state->p_h2 == nullptr)) return -5;
+
+        rc = fdit_vel_to_x0_f32(x_f32, v_ptr, v_is_bf16,
+                                static_cast<float>(plan.sigma_eval), state->p_cur, n, stream);
+        if (rc != 0) return rc;
+        rc = fdit_sampler_affine_step_f32(
+            x_f32, x_f32, static_cast<float>(plan.c_x),
+            state->p_cur, 0, static_cast<float>(plan.c_d0),
+            state->p_h1, static_cast<float>(plan.c_d1),
+            state->p_h2, static_cast<float>(plan.c_d2),
+            plan.uses_noise ? noise_f32 : nullptr, static_cast<float>(plan.c_n),
+            spatial_mask_f32, mask_hw, channels, x_next_bf16, n, stream);
+        if (rc != 0) return rc;
+
+        /* O(1) pointer rotation: h2 <- h1 <- cur <- old_h2. */
+        if (state->p_h2 != nullptr) {
+            float* old_h2 = state->p_h2;
+            state->p_h2   = state->p_h1;
+            state->p_h1   = state->p_cur;
+            state->p_cur  = old_h2;
+            state->history_len = std::min(state->history_len + 1, 2);
+        } else {
+            std::swap(state->p_h1, state->p_cur);
+            state->history_len = std::min(state->history_len + 1, 1);
+        }
+        return 0;
+    } catch (...) {
+        return -99;
+    }
+}
+
+/* ---- 3. Training-Free Guidance Operators ---- */
+
+FDIT_API int32_t fdit_guidance_cfg_zero_star_f32(
+    const float* v_cond_f32,
+    const float* v_uncond_f32,
+    float* v_out_f32,
+    int64_t n,
+    float cfg_scale,
+    int32_t zero_init,
+    float eps,
+    void* scratch_dev,
+    size_t scratch_bytes,
+    float* out_s_star_host_opt,
+    cudaStream_t stream)
+{
+    if (!v_cond_f32 || !v_uncond_f32 || !v_out_f32) return -1;
+    if (n < 0 || !std::isfinite(cfg_scale) || !std::isfinite(eps) || eps <= 0.0f) return -2;
+    if (n == 0) {
+        if (out_s_star_host_opt) *out_s_star_host_opt = 0.0f;
+        return 0;
+    }
+    size_t nb = 0;
+    if (!check_n_bytes(n, sizeof(float), nb)) return -2;
+    if (partial_overlap(v_cond_f32, v_out_f32, nb) ||
+        partial_overlap(v_uncond_f32, v_out_f32, nb)) return -2;
+
+    try {
+        if (zero_init != 0) {
+            smp_fill_zero_kernel<<<grid1d(n), 256, 0, stream>>>(v_out_f32, n);
+            if (out_s_star_host_opt) *out_s_star_host_opt = 0.0f;
+            return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+        }
+        if (scratch_dev != nullptr) {
+            if (scratch_bytes < FDIT_GUIDANCE_SCRATCH_BYTES) return -2;
+            if ((reinterpret_cast<std::uintptr_t>(scratch_dev) & 7u) != 0u) return -2;
+            if (ptr_ranges_overlap(scratch_dev, FDIT_GUIDANCE_SCRATCH_BYTES, v_cond_f32, nb) ||
+                ptr_ranges_overlap(scratch_dev, FDIT_GUIDANCE_SCRATCH_BYTES, v_uncond_f32, nb) ||
+                ptr_ranges_overlap(scratch_dev, FDIT_GUIDANCE_SCRATCH_BYTES, v_out_f32, nb)) return -2;
+        }
+        DevBuf owned;
+        double* ws = nullptr;
+        const bool own_ws = (scratch_dev == nullptr);
+        if (own_ws) {
+            if (owned.alloc(FDIT_GUIDANCE_SCRATCH_BYTES) != cudaSuccess) return -3;
+            ws = static_cast<double*>(owned.ptr);
+        } else {
+            ws = static_cast<double*>(scratch_dev);
+        }
+        StreamSyncGuard guard(stream, own_ws);
+
+        const uint32_t rb = grid1d(n, kReduceMaxBlocks);
+        double* partials = ws;
+        double* d_s_star = ws + 2u * kReduceMaxBlocks;
+        gd_cfg_zero_reduce1_kernel<<<rb, 256, 0, stream>>>(v_cond_f32, v_uncond_f32, partials, n);
+        gd_cfg_zero_finalize_kernel<<<1, 256, 0, stream>>>(
+            partials, static_cast<int32_t>(rb), static_cast<double>(eps), d_s_star);
+        gd_cfg_zero_apply_kernel<<<grid1d(n), 256, 0, stream>>>(
+            v_cond_f32, v_uncond_f32, d_s_star, cfg_scale, v_out_f32, n);
+
+        if (out_s_star_host_opt != nullptr) {
+            double h_s = 0.0;
+            if (cudaMemcpyAsync(&h_s, d_s_star, sizeof(double), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                cudaStreamSynchronize(stream) != cudaSuccess) {
+                guard.disarm();
+                return -10;
+            }
+            guard.disarm();
+            *out_s_star_host_opt = static_cast<float>(h_s);
+            return 0;
+        }
+        if (own_ws) {
+            const cudaError_t e = cudaStreamSynchronize(stream);
+            guard.disarm();
+            return (e == cudaSuccess) ? 0 : -10;
+        }
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_guidance_apg_f32(
+    const float* v_cond_f32,
+    const float* v_uncond_f32,
+    float* momentum_f32_opt,
+    float* v_out_f32,
+    int64_t n,
+    float cfg_scale,
+    float momentum_beta,
+    float norm_threshold,
+    float eta,
+    void* scratch_dev,
+    size_t scratch_bytes,
+    cudaStream_t stream)
+{
+    if (!v_cond_f32 || !v_uncond_f32 || !v_out_f32) return -1;
+    if (n < 0 || !std::isfinite(cfg_scale) || !std::isfinite(momentum_beta) ||
+        !std::isfinite(norm_threshold) || norm_threshold < 0.0f || !std::isfinite(eta)) return -2;
+    if (n == 0) return 0;
+    size_t nb = 0;
+    if (!check_n_bytes(n, sizeof(float), nb)) return -2;
+    if (partial_overlap(v_cond_f32, v_out_f32, nb) ||
+        partial_overlap(v_uncond_f32, v_out_f32, nb)) return -2;
+    if (momentum_f32_opt != nullptr) {
+        if (ptr_ranges_overlap(momentum_f32_opt, nb, v_cond_f32, nb) ||
+            ptr_ranges_overlap(momentum_f32_opt, nb, v_uncond_f32, nb) ||
+            ptr_ranges_overlap(momentum_f32_opt, nb, v_out_f32, nb)) return -2;
+    }
+    if (scratch_dev != nullptr) {
+        if (scratch_bytes < FDIT_GUIDANCE_SCRATCH_BYTES) return -2;
+        if ((reinterpret_cast<std::uintptr_t>(scratch_dev) & 7u) != 0u) return -2;
+        if (ptr_ranges_overlap(scratch_dev, FDIT_GUIDANCE_SCRATCH_BYTES, v_cond_f32, nb) ||
+            ptr_ranges_overlap(scratch_dev, FDIT_GUIDANCE_SCRATCH_BYTES, v_uncond_f32, nb) ||
+            ptr_ranges_overlap(scratch_dev, FDIT_GUIDANCE_SCRATCH_BYTES, v_out_f32, nb) ||
+            (momentum_f32_opt && ptr_ranges_overlap(scratch_dev, FDIT_GUIDANCE_SCRATCH_BYTES, momentum_f32_opt, nb)))
+            return -2;
+    }
+
+    try {
+        DevBuf owned;
+        double* ws = nullptr;
+        const bool own_ws = (scratch_dev == nullptr);
+        if (own_ws) {
+            if (owned.alloc(FDIT_GUIDANCE_SCRATCH_BYTES) != cudaSuccess) return -3;
+            ws = static_cast<double*>(owned.ptr);
+        } else {
+            ws = static_cast<double*>(scratch_dev);
+        }
+        StreamSyncGuard guard(stream, own_ws);
+
+        const uint32_t rb = grid1d(n, kReduceMaxBlocks);
+        double* partials = ws;
+        double* d_coeffs = ws + 3u * kReduceMaxBlocks;
+        gd_apg_reduce1_kernel<<<rb, 256, 0, stream>>>(
+            v_cond_f32, v_uncond_f32, momentum_f32_opt, momentum_beta, partials, n);
+        gd_apg_finalize_kernel<<<1, 256, 0, stream>>>(
+            partials, static_cast<int32_t>(rb),
+            static_cast<double>(norm_threshold), static_cast<double>(eta), d_coeffs);
+        gd_apg_apply_kernel<<<grid1d(n), 256, 0, stream>>>(
+            v_cond_f32, v_uncond_f32, momentum_f32_opt, d_coeffs, cfg_scale, v_out_f32, n);
+
+        if (own_ws) {
+            const cudaError_t e = cudaStreamSynchronize(stream);
+            guard.disarm();
+            return (e == cudaSuccess) ? 0 : -10;
+        }
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_guidance_fresca_dog_f32(
+    const float* v_cond_f32,
+    const float* v_uncond_f32,
+    float* v_out_f32,
+    int32_t channels, int32_t height, int32_t width,
+    float cfg_scale, float s_low, float s_high,
+    void* scratch_dev, size_t scratch_bytes,
+    cudaStream_t stream)
+{
+    if (!v_cond_f32 || !v_uncond_f32 || !v_out_f32) return -1;
+    if (channels <= 0 || height <= 0 || width <= 0 ||
+        channels > kMaxChannels || height > kMaxSpatialDim || width > kMaxSpatialDim) return -2;
+    if (!std::isfinite(cfg_scale) || !std::isfinite(s_low) || !std::isfinite(s_high)) return -2;
+    const int64_t n = static_cast<int64_t>(channels) * height * width;
+    size_t nb = 0;
+    if (!check_n_bytes(n, sizeof(float), nb)) return -2;
+    if (partial_overlap(v_cond_f32, v_out_f32, nb) ||
+        partial_overlap(v_uncond_f32, v_out_f32, nb)) return -2;
+    if (scratch_dev != nullptr) {
+        if (scratch_bytes < nb) return -2;
+        if ((reinterpret_cast<std::uintptr_t>(scratch_dev) & 3u) != 0u) return -2;
+        if (ptr_ranges_overlap(scratch_dev, nb, v_cond_f32, nb) ||
+            ptr_ranges_overlap(scratch_dev, nb, v_uncond_f32, nb) ||
+            ptr_ranges_overlap(scratch_dev, nb, v_out_f32, nb)) return -2;
+    }
+
+    try {
+        DevBuf owned;
+        float* tmp = nullptr;
+        const bool own_ws = (scratch_dev == nullptr);
+        if (own_ws) {
+            if (owned.alloc(nb) != cudaSuccess) return -3;
+            tmp = static_cast<float*>(owned.ptr);
+        } else {
+            tmp = static_cast<float*>(scratch_dev);
+        }
+        StreamSyncGuard guard(stream, own_ws);
+
+        const dim3 b(16, 16, 1);
+        const dim3 g(static_cast<uint32_t>((width + 15) / 16),
+                     static_cast<uint32_t>((height + 15) / 16),
+                     static_cast<uint32_t>(channels));
+        gd_fresca_blur_h_kernel<<<g, b, 0, stream>>>(v_cond_f32, v_uncond_f32, tmp, channels, height, width);
+        gd_fresca_blur_v_apply_kernel<<<g, b, 0, stream>>>(
+            v_cond_f32, v_uncond_f32, tmp, v_out_f32, channels, height, width, cfg_scale, s_low, s_high);
+
+        if (own_ws) {
+            const cudaError_t e = cudaStreamSynchronize(stream);
+            guard.disarm();
+            return (e == cudaSuccess) ? 0 : -10;
+        }
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+    } catch (...) {
+        return -99;
+    }
+}
+
+/* ---- 4. P2 Deterministic Noise Init & RF Cascade Helpers ---- */
+
+FDIT_API int32_t fdit_noise_init_rf_f32(
+    float* out_f32,
+    int32_t channels, int32_t height, int32_t width,
+    uint64_t seed, uint64_t subsequence,
+    int32_t color_mode, float color_alpha,
+    cudaStream_t stream)
+{
+    if (!out_f32) return -1;
+    if (channels <= 0 || height <= 0 || width <= 0 ||
+        channels > kMaxChannels || height > kMaxSpatialDim || width > kMaxSpatialDim) return -2;
+    if (color_mode < FDIT_NOISE_WHITE || color_mode > FDIT_NOISE_PYRAMID) return -2;
+    if (!std::isfinite(color_alpha) || color_alpha < 0.0f || color_alpha > 0.25f) return -2;
+    const int64_t hw = static_cast<int64_t>(height) * width;
+    const int64_t n  = static_cast<int64_t>(channels) * hw;
+    size_t nb = 0;
+    if (!check_n_bytes(n, sizeof(float), nb)) return -2;
+
+    try {
+        const uint2 key = make_uint2(
+            static_cast<uint32_t>(seed & 0xFFFFFFFFULL),
+            static_cast<uint32_t>(seed >> 32));
+        const uint32_t sub_lo = static_cast<uint32_t>(subsequence & 0xFFFFFFFFULL);
+        const uint32_t sub_hi = static_cast<uint32_t>(subsequence >> 32);
+
+        if (color_mode == FDIT_NOISE_WHITE || color_alpha == 0.0f) {
+            const int64_t n_pairs = (n + 1) >> 1;
+            p2_noise_white_kernel<<<grid1d(n_pairs), 256, 0, stream>>>(out_f32, n, key, sub_lo, sub_hi);
+        } else {
+            const uint32_t sub_tag = sub_lo ^ (sub_hi * 0x9E3779B9u);
+            const dim3 b(16, 16, 1);
+            const dim3 g(static_cast<uint32_t>((width + 15) / 16),
+                         static_cast<uint32_t>((height + 15) / 16),
+                         static_cast<uint32_t>(channels));
+            if (color_mode == FDIT_NOISE_PINK) {
+                p2_noise_colored_kernel<FDIT_NOISE_PINK><<<g, b, 0, stream>>>(
+                    out_f32, channels, height, width, key, sub_tag, color_alpha);
+            } else {
+                p2_noise_colored_kernel<FDIT_NOISE_PYRAMID><<<g, b, 0, stream>>>(
+                    out_f32, channels, height, width, key, sub_tag, color_alpha);
+            }
+        }
+        if (hw >= 2) {
+            p2_renorm_per_channel_kernel<<<static_cast<uint32_t>(channels), 256, 0, stream>>>(
+                out_f32, channels, hw);
+        }
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_rf_renoise_f32(
+    const float* x0_f32,
+    const float* eps_f32,
+    float sigma,
+    const float* spatial_mask_f32,
+    int32_t mask_hw,
+    int32_t channels,
+    float* out_xt_f32,
+    void* out_xt_bf16,
+    int64_t n,
+    cudaStream_t stream)
+{
+    if (!x0_f32 || !eps_f32 || !out_xt_f32) return -1;
+    if (n < 0 || !std::isfinite(sigma) || sigma < 0.0f || sigma > 1.0f) return -2;
+    if (spatial_mask_f32 != nullptr) {
+        if (mask_hw <= 0 || channels <= 0 ||
+            static_cast<int64_t>(mask_hw) * channels != n) return -2;
+    }
+    if (n == 0) return 0;
+
+    size_t f32_b = 0, bf16_b = 0;
+    if (!check_n_bytes(n, sizeof(float), f32_b) ||
+        !check_n_bytes(n, sizeof(uint16_t), bf16_b)) return -2;
+    if (partial_overlap(x0_f32, out_xt_f32, f32_b) ||
+        partial_overlap(eps_f32, out_xt_f32, f32_b)) return -2;
+    if (spatial_mask_f32) {
+        const size_t mb = static_cast<size_t>(mask_hw) * sizeof(float);
+        if (ptr_ranges_overlap(spatial_mask_f32, mb, out_xt_f32, f32_b)) return -2;
+        if (out_xt_bf16 && ptr_ranges_overlap(spatial_mask_f32, mb, out_xt_bf16, bf16_b)) return -2;
+    }
+    if (out_xt_bf16 != nullptr) {
+        if (ptr_ranges_overlap(out_xt_bf16, bf16_b, out_xt_f32, f32_b) ||
+            ptr_ranges_overlap(out_xt_bf16, bf16_b, x0_f32, f32_b) ||
+            ptr_ranges_overlap(out_xt_bf16, bf16_b, eps_f32, f32_b)) return -2;
+    }
+
+    try {
+        const float w0 = 1.0f - sigma;
+        const float w1 = sigma;
+        const uint32_t g = grid1d(n);
+        uint16_t* ob = static_cast<uint16_t*>(out_xt_bf16);
+        if (spatial_mask_f32 != nullptr) {
+            p2_rf_renoise_kernel<true><<<g, 256, 0, stream>>>(
+                x0_f32, eps_f32, w0, w1, spatial_mask_f32, mask_hw, out_xt_f32, ob, n);
+        } else {
+            p2_rf_renoise_kernel<false><<<g, 256, 0, stream>>>(
+                x0_f32, eps_f32, w0, w1, nullptr, 0, out_xt_f32, ob, n);
+        }
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+    } catch (...) {
+        return -99;
+    }
+}
+
+} /* extern "C" */

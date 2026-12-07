@@ -34,6 +34,7 @@ add_library(ferrite_dit SHARED
   src/fdit_alpha_decoder.cu
   src/fdit_minimax_vae.cu
   src/fdit_minimax_h3.cu
+  src/fdit_samplers.cu
   src/fdit_flux3_engine.cpp
 )
 target_include_directories(ferrite_dit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -68,6 +69,14 @@ if(MSVC)
 else()
   target_compile_options(ferrite_dit_cli PRIVATE -Wall -Wextra)
 endif()
+add_executable(test_samplers tests/test_samplers.cpp)
+target_link_libraries(test_samplers PRIVATE ferrite_dit CUDA::cudart)
+if(MSVC)
+  target_compile_definitions(test_samplers PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(test_samplers PRIVATE /W4 /EHsc /utf-8)
+else()
+  target_compile_options(test_samplers PRIVATE -Wall -Wextra)
+endif()
 if(UNIX)
-  set_target_properties(test_fwht256 ferrite_dit_cli PROPERTIES BUILD_RPATH "$ORIGIN")
+  set_target_properties(test_fwht256 ferrite_dit_cli test_samplers PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()
