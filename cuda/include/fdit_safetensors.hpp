@@ -59,6 +59,7 @@ struct MappedFile {
         hfile = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (hfile == INVALID_HANDLE_VALUE) return false;
+        if (GetFileType(hfile) != FILE_TYPE_DISK) { close_file(); return false; }
         LARGE_INTEGER li{};
         if (!GetFileSizeEx(hfile, &li) || li.QuadPart <= 0) { close_file(); return false; }
         size = static_cast<size_t>(li.QuadPart);
@@ -186,15 +187,15 @@ struct JsonCursor {
     }
 };
 
-inline bool parse_safetensors_header(
-    const uint8_t* data, size_t file_size,
+inline bool parse_safetensors_header_bounded(
+    const uint8_t* data, size_t data_avail, size_t file_size,
     uint64_t& data_base_off,
     std::unordered_map<std::string, StTensorInfo>& out_map)
 {
-    if (file_size < 8) return false;
+    if (file_size < 8 || data_avail < 8) return false;
     uint64_t hdr_len = 0;
     memcpy(&hdr_len, data, 8);
-    if (hdr_len == 0 || hdr_len > (128ULL << 20) || hdr_len > file_size - 8) return false;
+    if (hdr_len == 0 || hdr_len > (128ULL << 20) || hdr_len > file_size - 8 || hdr_len > data_avail - 8) return false;
     data_base_off = 8 + hdr_len;
 
     // Pre-size the map to avoid incremental rehash churn on untrusted headers.
@@ -247,6 +248,307 @@ inline bool parse_safetensors_header(
     }
     return true;
 }
+
+inline bool parse_safetensors_header(
+    const uint8_t* data, size_t file_size,
+    uint64_t& data_base_off,
+    std::unordered_map<std::string, StTensorInfo>& out_map)
+{
+    return parse_safetensors_header_bounded(data, file_size, file_size, data_base_off, out_map);
+}
+
+#ifdef _WIN32
+/*
+ * Win32 Zero-MMap Positioned File Reader: avoids both 4 KB demand-fault storms on multi-GB
+ * MapViewOfFile views and the ~0.7-1.0 s MiUnmapViewOfSection TLB shootdown on UnmapViewOfFile.
+ * Per-thread FILE_ATTRIBUTE_NORMAL handles let multi-threaded ReadFile saturate cached & NVMe I/O.
+ */
+struct WinFileReader {
+    HANDLE hfile = INVALID_HANDLE_VALUE;
+    size_t size = 0;
+    std::vector<wchar_t> wpath;
+
+    WinFileReader() = default;
+    WinFileReader(const WinFileReader&) = delete;
+    WinFileReader& operator=(const WinFileReader&) = delete;
+
+    static bool pread_handle(HANDLE h, uint64_t off, void* dst, size_t len) {
+        if (len == 0) return true;
+        if (h == INVALID_HANDLE_VALUE || !dst) return false;
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t rem = len;
+        while (rem > 0) {
+            const DWORD chunk = static_cast<DWORD>(rem > (1u << 30) ? (1u << 30) : rem);
+            OVERLAPPED ov{};
+            ov.Offset = static_cast<DWORD>(off & 0xffffffffULL);
+            ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+            DWORD got = 0;
+            if (!ReadFile(h, p, chunk, &got, &ov) || got == 0) return false;
+            p += got;
+            off += got;
+            rem -= got;
+        }
+        return true;
+    }
+
+    bool open_ro(const char* path) {
+        close_file();
+        if (!path || !path[0]) return false;
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
+        if (wlen <= 0) return false;
+        wpath.resize(static_cast<size_t>(wlen));
+        if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath.data(), wlen) <= 0) {
+            wpath.clear();
+            return false;
+        }
+        hfile = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hfile == INVALID_HANDLE_VALUE) { wpath.clear(); return false; }
+        if (GetFileType(hfile) != FILE_TYPE_DISK) { close_file(); return false; }
+        LARGE_INTEGER li{};
+        if (!GetFileSizeEx(hfile, &li) || li.QuadPart <= 0) { close_file(); return false; }
+        size = static_cast<size_t>(li.QuadPart);
+        return true;
+    }
+
+    HANDLE open_worker_handle() const {
+        if (wpath.empty()) return INVALID_HANDLE_VALUE;
+        return CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+
+    /* W-2: Query volume logical sector size for FILE_FLAG_NO_BUFFERING.
+     * Requires power-of-two <= 4096; returns 0 on any query or unsupported-sector failure. */
+    size_t query_sector_size() const {
+        if (wpath.empty()) return 0u;
+        const size_t cap = (wpath.size() + 16u > static_cast<size_t>(MAX_PATH) + 16u)
+            ? (wpath.size() + 16u)
+            : (static_cast<size_t>(MAX_PATH) + 16u);
+        std::vector<wchar_t> root(cap, L'\0');
+        if (!GetVolumePathNameW(wpath.data(), root.data(), static_cast<DWORD>(root.size()))) {
+            return 0u;
+        }
+        DWORD spc = 0, bps = 0, nfc = 0, tnc = 0;
+        if (!GetDiskFreeSpaceW(root.data(), &spc, &bps, &nfc, &tnc)) {
+            return 0u;
+        }
+        if (bps == 0u || bps > 4096u || (bps & (bps - 1u)) != 0u) {
+            return 0u;
+        }
+        return static_cast<size_t>(bps);
+    }
+
+    HANDLE open_direct_handle() const {
+        if (wpath.empty()) return INVALID_HANDLE_VALUE;
+        return CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+    }
+
+    void close_main_handle() {
+        if (hfile != INVALID_HANDLE_VALUE) { CloseHandle(hfile); hfile = INVALID_HANDLE_VALUE; }
+    }
+
+    bool pread_exact(uint64_t off, void* dst, size_t len) const {
+        if (off > size || len > size - off) return false;
+        return pread_handle(hfile, off, dst, len);
+    }
+
+    bool parse_header(uint64_t& data_base_off, std::unordered_map<std::string, StTensorInfo>& out_map) const {
+        if (hfile == INVALID_HANDLE_VALUE || size < 8) return false;
+        uint64_t hdr_len = 0;
+        if (!pread_exact(0, &hdr_len, 8)) return false;
+        if (hdr_len == 0 || hdr_len > (128ULL << 20) || hdr_len > size - 8) return false;
+        std::vector<uint8_t> hdr_buf(static_cast<size_t>(8ULL + hdr_len));
+        memcpy(hdr_buf.data(), &hdr_len, 8);
+        if (!pread_exact(8, hdr_buf.data() + 8, static_cast<size_t>(hdr_len))) return false;
+        return parse_safetensors_header_bounded(hdr_buf.data(), hdr_buf.size(), size, data_base_off, out_map);
+    }
+
+    void close_file() {
+        close_main_handle();
+        size = 0;
+        wpath.clear();
+    }
+
+    ~WinFileReader() { close_file(); }
+};
+
+/*
+ * W-2: Direct Unbuffered Overlapped NVMe Async Worker (FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED + IOCP).
+ * Each worker owns a direct overlapped handle + private IOCP and pipelines 2 MiB sector-aligned
+ * sub-chunks at queue depth up to 8 straight into 4 KB-aligned pinned staging slots.
+ */
+struct WinDirectReadOp {
+    uint64_t f_off;     /* sector-aligned file offset */
+    uint8_t* dst;       /* sector-aligned pinned host pointer */
+    size_t rlen_aln;    /* sector-aligned read length (may round past EOF on final sector) */
+    size_t min_needed;  /* exact minimum bytes required (<= rlen_aln and <= file_size - f_off) */
+};
+
+struct WinDirectWorker {
+    static constexpr size_t kSubChunkBytes = 2u << 20; /* 2 MiB sub-chunks (exact multiple of 4096) */
+    static constexpr size_t kMaxInFlight = 8u;         /* QD 8 per worker -> saturates NVMe queues */
+
+    struct SubReq {
+        uint64_t off;
+        uint8_t* dst;
+        DWORD len;
+        DWORD min_needed;
+    };
+
+    struct InFlightSlot {
+        OVERLAPPED ov;
+        DWORD min_needed;
+    };
+
+    HANDLE hfile = INVALID_HANDLE_VALUE;
+    HANDLE iocp = nullptr;
+    std::vector<SubReq> subs_;
+
+    WinDirectWorker() = default;
+    WinDirectWorker(const WinDirectWorker&) = delete;
+    WinDirectWorker& operator=(const WinDirectWorker&) = delete;
+    WinDirectWorker(WinDirectWorker&& o) noexcept
+        : hfile(o.hfile), iocp(o.iocp), subs_(std::move(o.subs_)) {
+        o.hfile = INVALID_HANDLE_VALUE;
+        o.iocp = nullptr;
+    }
+    WinDirectWorker& operator=(WinDirectWorker&& o) noexcept {
+        if (this != &o) {
+            close();
+            hfile = o.hfile;
+            iocp = o.iocp;
+            subs_ = std::move(o.subs_);
+            o.hfile = INVALID_HANDLE_VALUE;
+            o.iocp = nullptr;
+        }
+        return *this;
+    }
+
+    bool open(const WinFileReader& rf) {
+        close();
+        hfile = rf.open_direct_handle();
+        if (hfile == INVALID_HANDLE_VALUE) return false;
+        iocp = CreateIoCompletionPort(hfile, nullptr, 0, 1);
+        if (!iocp) {
+            close();
+            return false;
+        }
+        return true;
+    }
+
+    bool read_ops(const WinDirectReadOp* ops, size_t n_ops, uint64_t file_size, size_t aln) {
+        if (n_ops == 0u) return true;
+        if (hfile == INVALID_HANDLE_VALUE || !iocp || !ops || aln == 0u || (aln & (aln - 1u)) != 0u) {
+            return false;
+        }
+        const size_t mask = aln - 1u;
+        subs_.clear();
+        for (size_t i = 0; i < n_ops; ++i) {
+            const WinDirectReadOp& op = ops[i];
+            if (op.min_needed == 0u || op.rlen_aln == 0u) continue;
+            if (!op.dst || op.min_needed > op.rlen_aln) return false;
+            if (op.f_off >= file_size || op.min_needed > file_size - op.f_off) return false;
+            if ((op.f_off & static_cast<uint64_t>(mask)) != 0ULL ||
+                (op.rlen_aln & mask) != 0u ||
+                (reinterpret_cast<uintptr_t>(op.dst) & mask) != 0u) {
+                return false;
+            }
+            size_t pos = 0u;
+            while (pos < op.rlen_aln && pos < op.min_needed) {
+                const size_t rem_aln = op.rlen_aln - pos;
+                const size_t take = (rem_aln < kSubChunkBytes) ? rem_aln : kSubChunkBytes;
+                const size_t rem_need = op.min_needed - pos;
+                const size_t need = (rem_need < take) ? rem_need : take;
+                subs_.push_back(SubReq{
+                    op.f_off + static_cast<uint64_t>(pos),
+                    op.dst + pos,
+                    static_cast<DWORD>(take),
+                    static_cast<DWORD>(need)
+                });
+                pos += take;
+            }
+        }
+        if (subs_.empty()) return true;
+
+        static_assert(offsetof(InFlightSlot, ov) == 0, "OVERLAPPED must be at offset 0 of InFlightSlot");
+        InFlightSlot slots[kMaxInFlight]{};
+        size_t free_idx[kMaxInFlight];
+        size_t n_free = kMaxInFlight;
+        for (size_t i = 0; i < kMaxInFlight; ++i) free_idx[i] = kMaxInFlight - 1u - i;
+
+        size_t next_sub = 0u;
+        size_t in_flight = 0u;
+        bool ok = true;
+
+        while (ok && (next_sub < subs_.size() || in_flight > 0u)) {
+            while (ok && next_sub < subs_.size() && n_free > 0u) {
+                const size_t si = free_idx[--n_free];
+                InFlightSlot& sl = slots[si];
+                memset(&sl.ov, 0, sizeof(sl.ov));
+                const SubReq& sr = subs_[next_sub];
+                sl.ov.Offset = static_cast<DWORD>(sr.off & 0xffffffffULL);
+                sl.ov.OffsetHigh = static_cast<DWORD>(sr.off >> 32);
+                sl.min_needed = sr.min_needed;
+                BOOL rok = ReadFile(hfile, sr.dst, sr.len, nullptr, &sl.ov);
+                if (!rok) {
+                    const DWORD err = GetLastError();
+                    if (err != ERROR_IO_PENDING) {
+                        free_idx[n_free++] = si;
+                        ok = false;
+                        break;
+                    }
+                }
+                ++in_flight;
+                ++next_sub;
+            }
+            if (!ok) break;
+            if (in_flight > 0u) {
+                DWORD xfer = 0;
+                ULONG_PTR ckey = 0;
+                LPOVERLAPPED cov = nullptr;
+                BOOL cok = GetQueuedCompletionStatus(iocp, &xfer, &ckey, &cov, INFINITE);
+                (void)ckey;
+                if (!cov) {
+                    ok = false;
+                    break;
+                }
+                InFlightSlot* sl = reinterpret_cast<InFlightSlot*>(cov);
+                const size_t si = static_cast<size_t>(sl - slots);
+                free_idx[n_free++] = si;
+                --in_flight;
+                if (!cok || xfer < sl->min_needed) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        /* Drain every remaining in-flight kernel I/O before stack OVERLAPPED structs go out of scope! */
+        if (!ok && in_flight > 0u) {
+            (void)CancelIoEx(hfile, nullptr);
+            while (in_flight > 0u) {
+                DWORD xfer = 0;
+                ULONG_PTR ckey = 0;
+                LPOVERLAPPED cov = nullptr;
+                (void)GetQueuedCompletionStatus(iocp, &xfer, &ckey, &cov, INFINITE);
+                (void)xfer;
+                (void)ckey;
+                if (!cov) break;
+                --in_flight;
+            }
+        }
+        return ok;
+    }
+
+    void close() {
+        if (iocp) { CloseHandle(iocp); iocp = nullptr; }
+        if (hfile != INVALID_HANDLE_VALUE) { CloseHandle(hfile); hfile = INVALID_HANDLE_VALUE; }
+    }
+
+    ~WinDirectWorker() { close(); }
+};
+#endif
 
 } /* namespace fdit */
 

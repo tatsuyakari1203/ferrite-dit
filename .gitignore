@@ -11,4 +11,5 @@ __pycache__/
 *.png
 !docs/assets/charts/*.png
 cuda/build/
+build-win/
 .pytest_cache/

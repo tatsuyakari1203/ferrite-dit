@@ -66,6 +66,11 @@ constexpr float   kGnEps = 1e-6f;
 constexpr float   kPiF   = 3.14159265358979323846f;
 constexpr size_t  kAlign = 256u;
 
+/* Portable device -inf without MSVC UCRT INFINITY overflow macro (#221-D under NVCC). */
+static __device__ __forceinline__ float neg_inf_f32() {
+    return __int_as_float(static_cast<int>(0xff800000u));
+}
+
 static inline size_t align_up(size_t x, size_t a = kAlign) {
     return (x + a - 1u) & ~(a - 1u);
 }
@@ -191,6 +196,41 @@ __device__ __forceinline__ float silu_fast_f32(float x) {
 static inline bool vae_no_wino_u4() {
     const char* e = std::getenv("FDIT_VAE_NO_WINO_U4");
     return e != nullptr && e[0] == '1' && e[1] == '\0';
+}
+
+/* W-4: Per-tile CUDA Graph cache toggle. FDIT_VAE_CUDA_GRAPH: "0"->off, "1"->on (all tiles),
+ * unset->auto (ON for multi-tile 2K/4K decodes where 25-49 tiles amortize capture for -115 ms net gain;
+ * OFF for single-tile 1K decodes to avoid ~35 ms capture overhead on image #2). */
+static inline bool vae_use_cuda_graph(bool multi_tile) {
+    const char* e = std::getenv("FDIT_VAE_CUDA_GRAPH");
+    if (e != nullptr && e[0] == '0' && e[1] == '\0') return false;
+    if (e != nullptr && e[0] == '1' && e[1] == '\0') return true;
+    return multi_tile;
+}
+
+static inline uint32_t vae_float_bits(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static inline uint32_t vae_graph_env_sig(int32_t cc_major, int32_t cc_minor) {
+    uint32_t cm = 0u;
+    if (const char* s = std::getenv("FDIT_VAE_CONV_MODE")) {
+        if (strcmp(s, "igemm") == 0)       cm = 1u;
+        else if (strcmp(s, "wino") == 0)   cm = 2u;
+        else if (strcmp(s, "im2col") == 0) cm = 3u;
+    }
+    uint32_t slab_mb = static_cast<uint32_t>(vae_wino_slab_512_mb()) & 0xFFu;
+    return cm
+        | (vae_use_wino_fp16(cc_major, cc_minor) ? (1u << 2) : 0u)
+        | (vae_use_mid_fp16(cc_major, cc_minor)  ? (1u << 3) : 0u)
+        | (vae_no_wino_u2()     ? (1u << 4) : 0u)
+        | (vae_no_wino_u4()     ? (1u << 5) : 0u)
+        | (vae_no_tail_slab()   ? (1u << 6) : 0u)
+        | (vae_no_inplace_up()  ? (1u << 7) : 0u)
+        | (vae_no_fused_gn()    ? (1u << 8) : 0u)
+        | (slab_mb << 16);
 }
 
 /* [128, th, tw] NCHW BF16 -> (z * bn_std + bn_mean) -> unpatchify 2x2 -> [2*th, 2*tw, 32] NHWC BF16.
@@ -1530,7 +1570,7 @@ __global__ void vae_wino23_output_u2_kernel(
     const int64_t p_stride = static_cast<int64_t>(P) * Cout;
     const __nv_bfloat16* m_base = M + static_cast<int64_t>(p) * Cout + co4 * 4;
 
-    float ts = 0.0f, tq = 0.0f;
+    [[maybe_unused]] float ts = 0.0f, tq = 0.0f;
     if ((!EmitGn) || (tx < tw)) {
         float4 t[4][2];
         #pragma unroll
@@ -1660,7 +1700,7 @@ __global__ void vae_wino23_up_output_u2_kernel(
     const int64_t p_stride = static_cast<int64_t>(P) * Cout;
     const __nv_bfloat16* m_base = M + static_cast<int64_t>(p) * Cout + co4 * 4;
 
-    float ts = 0.0f, tq = 0.0f;
+    [[maybe_unused]] float ts = 0.0f, tq = 0.0f;
     if ((!EmitGn) || (tx < tw)) {
         float4 t[3][2];
         #pragma unroll
@@ -1877,7 +1917,7 @@ __global__ void vae_wino23_output_u2_f16_kernel(
     const int64_t p_stride = static_cast<int64_t>(P) * Cout;
     const __half* m_base = M + static_cast<int64_t>(p) * Cout + co4 * 4;
 
-    float ts = 0.0f, tq = 0.0f;
+    [[maybe_unused]] float ts = 0.0f, tq = 0.0f;
     if ((!EmitGn) || (tx < tw)) {
         float4 t[4][2];
         #pragma unroll
@@ -2158,7 +2198,7 @@ __global__ void vae_wino23_up_output_u2_f16_kernel(
     const int64_t p_stride = static_cast<int64_t>(P) * Cout;
     const __half* m_base = M + static_cast<int64_t>(p) * Cout + co4 * 4;
 
-    float ts = 0.0f, tq = 0.0f;
+    [[maybe_unused]] float ts = 0.0f, tq = 0.0f;
     if ((!EmitGn) || (tx < tw)) {
         float4 t[3][2];
         #pragma unroll
@@ -2705,7 +2745,7 @@ __global__ void vae_online_softmax_kernel(
     const float* sr = S + static_cast<int64_t>(r) * kb;
     __nv_bfloat16* pr = P + static_cast<int64_t>(r) * kb;
 
-    float lm = -INFINITY;
+    float lm = neg_inf_f32();
     for (int32_t j = threadIdx.x; j < kb; j += blockDim.x) {
         float v = sr[j] * scale;
         lm = fmaxf(lm, v);
@@ -2717,7 +2757,7 @@ __global__ void vae_online_softmax_kernel(
     __syncthreads();
     __shared__ float s_new_m;
     if (warp == 0) {
-        float bm = (lane < (blockDim.x >> 5)) ? sw[lane] : -INFINITY;
+        float bm = (lane < (blockDim.x >> 5)) ? sw[lane] : neg_inf_f32();
         bm = warp_max_f32(bm);
         if (lane == 0) {
             float old_m = row_m[r];
@@ -2751,7 +2791,7 @@ __global__ void vae_online_softmax_kernel(
 
 __global__ void vae_attn_init_rows_kernel(float* row_m, float* row_l, int32_t qb) {
     int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < qb) { row_m[i] = -INFINITY; row_l[i] = 0.0f; }
+    if (i < qb) { row_m[i] = neg_inf_f32(); row_l[i] = 0.0f; }
 }
 
 __global__ void vae_attn_accum_kernel(
@@ -2939,7 +2979,7 @@ __global__ void vae_online_softmax_f16_kernel(
 
     /* K-18a: uint4 fast path (8 elems/thread, LDG.E.128) when kb%8==0 and S/P 16B-aligned. */
     const bool vecF = ((kb & 7) == 0) && ((((uintptr_t)S | (uintptr_t)P) & 15u) == 0u);
-    float lm = -INFINITY;
+    float lm = neg_inf_f32();
     if (vecF) {
         const int32_t nv = kb >> 3;
         for (int32_t j = threadIdx.x; j < nv; j += blockDim.x) {
@@ -2955,7 +2995,7 @@ __global__ void vae_online_softmax_f16_kernel(
                 lm = fmaxf(lm, fmaxf(f.x, f.y));
             }
         }
-        if (lm > -INFINITY && isfinite(lm)) lm *= eff_scale;   /* eff_scale > 0: scale once after max */
+        if (lm > neg_inf_f32() && isfinite(lm)) lm *= eff_scale;   /* eff_scale > 0: scale once after max */
     } else {
         for (int32_t j = threadIdx.x; j < kb; j += blockDim.x) {
             float v = __half2float(sr[j]) * eff_scale;
@@ -2969,7 +3009,7 @@ __global__ void vae_online_softmax_f16_kernel(
     __syncthreads();
     __shared__ float s_new_m;
     if (warp == 0) {
-        float bm = (lane < (blockDim.x >> 5)) ? sw[lane] : -INFINITY;
+        float bm = (lane < (blockDim.x >> 5)) ? sw[lane] : neg_inf_f32();
         bm = warp_max_f32(bm);
         if (lane == 0) {
             float old_m = row_m[r];
@@ -3389,6 +3429,7 @@ static void vae_mkdir_parents(const std::string& p) {
         if (p[i] == '/' || p[i] == '\\') {
             std::string d = p.substr(0, i);
 #ifdef _WIN32
+            if (d.size() == 2 && d[1] == ':') continue;
             std::wstring wd = vae_utf8_to_wide(d);
             if (!wd.empty()) _wmkdir(wd.c_str());
 #else
@@ -3634,6 +3675,69 @@ struct FditFlux2Vae {
      * first line and on the happy path of fdit_flux2_vae_create before load_ms is recorded). */
     std::thread lt_warmup_thread;
     std::unordered_map<VaeGemmKey, VaeCachedAlgo, VaeGemmHash> algo_cache;
+    uint64_t algo_cache_clears = 0;
+
+    /* W-4: Per-tile CUDA Graph cache (max 8 entries, LRU eviction; destroyed in free_scratch / dtor). */
+    static constexpr int kTileGraphCacheSize = 8;
+    struct TileGraphKey {
+        int32_t th = 0;
+        int32_t tw = 0;
+        int32_t gn_mode = 0;
+        uint32_t gn_alpha_bits = 0;
+        int32_t need_rgb = 0;
+        int32_t has_rgb8_out = 0;
+        uintptr_t rgb8_out_ptr = 0;
+        uint32_t env_sig = 0;
+        bool operator==(const TileGraphKey& o) const {
+            return th == o.th && tw == o.tw && gn_mode == o.gn_mode &&
+                   gn_alpha_bits == o.gn_alpha_bits && need_rgb == o.need_rgb &&
+                   has_rgb8_out == o.has_rgb8_out && rgb8_out_ptr == o.rgb8_out_ptr &&
+                   env_sig == o.env_sig;
+        }
+    };
+    struct TileGraphEntry {
+        bool occupied = false;
+        TileGraphKey key{};
+        bool warmed = false;
+        bool capture_failed = false;
+        cudaGraphExec_t exec = nullptr;
+        uint64_t last_use = 0;
+    };
+    TileGraphEntry tile_graphs[kTileGraphCacheSize]{};
+    uint64_t tile_graph_lru = 0;
+    cudaStream_t graph_stream = nullptr;
+    cudaEvent_t  graph_sync_ev = nullptr;
+
+    void free_tile_graphs() {
+        bool any_exec = false;
+        for (int i = 0; i < kTileGraphCacheSize; ++i) {
+            if (tile_graphs[i].exec) { any_exec = true; break; }
+        }
+        if (any_exec && graph_stream) {
+            (void)cudaStreamSynchronize(graph_stream);
+        }
+        for (int i = 0; i < kTileGraphCacheSize; ++i) {
+            if (tile_graphs[i].exec) {
+                (void)cudaGraphExecDestroy(tile_graphs[i].exec);
+                tile_graphs[i].exec = nullptr;
+            }
+            tile_graphs[i].occupied = false;
+            tile_graphs[i].warmed = false;
+            tile_graphs[i].capture_failed = false;
+            tile_graphs[i].last_use = 0;
+            tile_graphs[i].key = TileGraphKey{};
+        }
+        tile_graph_lru = 0;
+        if (graph_stream) {
+            (void)cudaStreamSynchronize(graph_stream);
+            (void)cudaStreamDestroy(graph_stream);
+            graph_stream = nullptr;
+        }
+        if (graph_sync_ev) {
+            (void)cudaEventDestroy(graph_sync_ev);
+            graph_sync_ev = nullptr;
+        }
+    }
 
     std::vector<void*> weight_allocs;
     size_t weights_bytes = 0;
@@ -3771,6 +3875,7 @@ struct FditFlux2Vae {
     }
 
     void free_scratch() {
+        free_tile_graphs(); /* W-4: destroy cached tile graphs before freeing/reallocating scratch ptrs */
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         cf(d_buf_a); cf(d_buf_b); cf(d_im2col); cf(d_z_tile); cf(d_rgb_tile);
         cap_pix = 0; cap_z_elems = 0; im2col_bytes = 0; scratch_bytes = 0;
@@ -3901,6 +4006,7 @@ struct FditFlux2Vae {
     void cleanup_algo_cache() {
         for (auto& kv : algo_cache) destroy_cached_algo(kv.second);
         algo_cache.clear();
+        ++algo_cache_clears;
     }
 
     /* Row-major D[M, N] = X[M, K] @ W[N, K]^T (pv_mode==false) or X[M, K] @ V[K, N] (pv_mode==true).
@@ -5873,6 +5979,146 @@ struct FditFlux2Vae {
         return cudaSuccess;
     }
 
+    /* W-4: Per-tile CUDA Graph capture & replay wrapper around decode_tile().
+     * Caller MUST wait on any prior tile's external D2H event on `stream` BEFORE calling this
+     * so no external cross-stream cudaStreamWaitEvent is ever captured inside a reusable graph. */
+    cudaError_t decode_tile_graphed(
+        int32_t th, int32_t tw, int32_t gn_mode, float gn_alpha, bool need_rgb,
+        cudaStream_t stream, uint8_t* opt_rgb8_out = nullptr, bool multi_tile = true)
+    {
+        if (!vae_use_cuda_graph(multi_tile)) {
+            return decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, stream, opt_rgb8_out, nullptr);
+        }
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusActive;
+        if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+            return decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, stream, opt_rgb8_out, nullptr);
+        }
+
+        const TileGraphKey key{
+            th, tw, gn_mode, vae_float_bits(gn_alpha),
+            need_rgb ? 1 : 0,
+            (opt_rgb8_out != nullptr) ? 1 : 0,
+            reinterpret_cast<uintptr_t>(opt_rgb8_out),
+            vae_graph_env_sig(cc_major, cc_minor)
+        };
+
+        int slot_idx = -1;
+        for (int i = 0; i < kTileGraphCacheSize; ++i) {
+            if (tile_graphs[i].occupied && tile_graphs[i].key == key) {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx < 0) {
+            for (int i = 0; i < kTileGraphCacheSize; ++i) {
+                if (!tile_graphs[i].occupied) { slot_idx = i; break; }
+            }
+            if (slot_idx < 0) {
+                slot_idx = 0;
+                for (int i = 1; i < kTileGraphCacheSize; ++i) {
+                    if (tile_graphs[i].last_use < tile_graphs[slot_idx].last_use) slot_idx = i;
+                }
+                if (tile_graphs[slot_idx].exec) {
+                    if (graph_stream) (void)cudaStreamSynchronize(graph_stream);
+                    (void)cudaStreamSynchronize(stream);
+                    (void)cudaGraphExecDestroy(tile_graphs[slot_idx].exec);
+                    tile_graphs[slot_idx].exec = nullptr;
+                }
+            }
+            TileGraphEntry& fresh = tile_graphs[slot_idx];
+            fresh.occupied = true;
+            fresh.key = key;
+            fresh.warmed = false;
+            fresh.capture_failed = false;
+            fresh.exec = nullptr;
+        }
+        TileGraphEntry& entry = tile_graphs[slot_idx];
+        entry.last_use = ++tile_graph_lru;
+
+        /* Tile 0 (cold key) or failed capture: run eagerly on caller stream (0 overhead on 1-shot 1K). */
+        if (!entry.warmed || entry.capture_failed) {
+            const uint64_t clears_before = algo_cache_clears;
+            cudaError_t er = decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, stream, opt_rgb8_out, nullptr);
+            clear_gn_stat();
+            if (er == cudaSuccess && !entry.capture_failed && algo_cache_clears == clears_before) {
+                entry.warmed = true;
+            }
+            return er;
+        }
+
+        /* Legacy default stream (nullptr) cannot be captured: hand off to reusable non-blocking stream. */
+        cudaStream_t gstream = stream;
+        if (gstream == nullptr) {
+            if (!graph_stream) {
+                if (cudaStreamCreateWithFlags(&graph_stream, cudaStreamNonBlocking) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, stream, opt_rgb8_out, nullptr);
+                }
+            }
+            if (!graph_sync_ev) {
+                if (cudaEventCreateWithFlags(&graph_sync_ev, cudaEventDisableTiming) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, stream, opt_rgb8_out, nullptr);
+                }
+            }
+            if (cudaEventRecord(graph_sync_ev, nullptr) != cudaSuccess ||
+                cudaStreamWaitEvent(graph_stream, graph_sync_ev, 0) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, stream, opt_rgb8_out, nullptr);
+            }
+            gstream = graph_stream;
+        }
+
+        if (!entry.exec) {
+            cudaError_t eb = cudaStreamBeginCapture(gstream, cudaStreamCaptureModeThreadLocal);
+            if (eb == cudaSuccess) {
+                cudaError_t drc = decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, gstream, opt_rgb8_out, nullptr);
+                clear_gn_stat();
+                cudaGraph_t raw_g = nullptr;
+                cudaError_t ee = cudaStreamEndCapture(gstream, &raw_g);
+                if (drc == cudaSuccess && ee == cudaSuccess && raw_g != nullptr) {
+                    cudaError_t ei = cudaGraphInstantiate(&entry.exec, raw_g, 0);
+                    (void)cudaGraphDestroy(raw_g);
+                    if (ei != cudaSuccess) {
+                        entry.exec = nullptr;
+                        entry.capture_failed = true;
+                        (void)cudaGetLastError();
+                    }
+                } else {
+                    if (raw_g) (void)cudaGraphDestroy(raw_g);
+                    entry.capture_failed = true;
+                    (void)cudaGetLastError();
+                }
+            } else {
+                entry.capture_failed = true;
+                (void)cudaGetLastError();
+            }
+            if (!entry.exec) {
+                cudaError_t er = decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, gstream, opt_rgb8_out, nullptr);
+                clear_gn_stat();
+                if (stream == nullptr && er == cudaSuccess) {
+                    cudaError_t es = cudaEventRecord(graph_sync_ev, gstream);
+                    if (es != cudaSuccess) return es;
+                    es = cudaStreamWaitEvent(nullptr, graph_sync_ev, 0);
+                    if (es != cudaSuccess) return es;
+                }
+                return er;
+            }
+        }
+
+        clear_gn_stat();
+        pending_rgb_ev = nullptr;
+        cudaError_t el = cudaGraphLaunch(entry.exec, gstream);
+        if (el != cudaSuccess) return el;
+        if (stream == nullptr) {
+            cudaError_t es = cudaEventRecord(graph_sync_ev, gstream);
+            if (es != cudaSuccess) return es;
+            es = cudaStreamWaitEvent(nullptr, graph_sync_ev, 0);
+            if (es != cudaSuccess) return es;
+        }
+        return cudaSuccess;
+    }
+
     ~FditFlux2Vae() {
         /* K-14c: VERY FIRST LINE - join the warmup thread before touching lt/lt_ws (0 B leak). */
         if (lt_warmup_thread.joinable()) lt_warmup_thread.join();
@@ -5898,12 +6144,28 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
     FditFlux2Vae* vae = nullptr;
     try {
         auto t0 = std::chrono::steady_clock::now();
-        fdit::MappedFile mf;
-        if (!mf.open_ro(safetensors_path)) return -2;
-
         uint64_t data_base = 0;
         std::unordered_map<std::string, fdit::StTensorInfo> hdr;
+        fdit::MappedFile mf;
+        size_t file_size = 0;
+#ifdef _WIN32
+        const char* env_mmap = std::getenv("FDIT_WIN_MMAP_LOAD");
+        const bool use_win_pread = !(env_mmap && env_mmap[0] == '1' && env_mmap[1] == '\0');
+        fdit::WinFileReader win_rf;
+        if (use_win_pread) {
+            if (!win_rf.open_ro(safetensors_path)) return -2;
+            if (!win_rf.parse_header(data_base, hdr)) return -3;
+            file_size = win_rf.size;
+        } else {
+            if (!mf.open_ro(safetensors_path)) return -2;
+            if (!fdit::parse_safetensors_header(mf.data, mf.size, data_base, hdr)) return -3;
+            file_size = mf.size;
+        }
+#else
+        if (!mf.open_ro(safetensors_path)) return -2;
         if (!fdit::parse_safetensors_header(mf.data, mf.size, data_base, hdr)) return -3;
+        file_size = mf.size;
+#endif
 
         vae = new (std::nothrow) FditFlux2Vae();
         if (!vae) return -4;
@@ -5953,7 +6215,7 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
             vae->sm_count = vsm;
         }
 
-        const uint8_t* raw = mf.data + data_base;
+        const uint8_t* raw = mf.data ? (mf.data + data_base) : nullptr;
         /* K-11a fix: two-phase deferred packer. Phase 1 validates headers + reserves offsets (ZERO big allocs);
          * phase 2 does ONE uninit host alloc + ONE cudaMalloc + ONE parallel transpose pool + ONE cudaMemcpy. */
         size_t total_bytes = 0;
@@ -5985,6 +6247,18 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
         auto load_vec_f32 = [&](const std::string& key, int32_t len, std::vector<float>& out) -> bool {
             auto it = hdr.find(key);
             if (it == hdr.end() || it->second.shape.size() != 1 || it->second.shape[0] != len) return false;
+#ifdef _WIN32
+            if (use_win_pread) {
+                const uint64_t nb = it->second.end - it->second.begin;
+                if (nb > (64ULL << 20)) return false;
+                std::vector<uint8_t> tmp(static_cast<size_t>(nb));
+                if (!win_rf.pread_exact(data_base + it->second.begin, tmp.data(), tmp.size())) return false;
+                fdit::StTensorInfo local_info = it->second;
+                local_info.begin = 0;
+                local_info.end = nb;
+                return read_as_f32(tmp.data(), local_info, static_cast<size_t>(len), out);
+            }
+#endif
             return read_as_f32(raw, it->second, static_cast<size_t>(len), out);
         };
 
@@ -6004,7 +6278,7 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
             if (iw->second.shape[0] != co || iw->second.shape[1] != ci ||
                 iw->second.shape[2] != ksz || iw->second.shape[3] != ksz) return false;
             size_t nw = static_cast<size_t>(co) * ci * ksz * ksz;
-            if (iw->second.end < iw->second.begin || iw->second.end > mf.size - data_base) return false;
+            if (iw->second.end < iw->second.begin || iw->second.end > file_size - data_base) return false;
             const uint64_t nb_src = iw->second.end - iw->second.begin;
             const bool is_f32 = (iw->second.dtype == "F32") && (nb_src == static_cast<uint64_t>(nw) * 4ULL);
             const bool is_bf16 = (iw->second.dtype == "BF16") && (nb_src == static_cast<uint64_t>(nw) * 2ULL);
@@ -6133,13 +6407,18 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
             std::vector<std::thread> workers;
             workers.reserve(nthreads);
             auto worker = [&]() {
+#ifdef _WIN32
+              HANDLE wh = use_win_pread ? win_rf.open_worker_handle() : INVALID_HANDLE_VALUE;
+              struct HandleGuard { HANDLE h; ~HandleGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); } } hg{wh};
+              std::vector<uint8_t> slice_buf;
+              if (use_win_pread && wh == INVALID_HANDLE_VALUE) { ok.store(false); return; }
+#endif
               try {
                 for (;;) {
                     const size_t s = next_idx.fetch_add(1u);
                     if (s >= slices.size()) break;
                     const ConvSlice& sl = slices[s];
                     const ConvJob& job = conv_jobs[sl.job_idx];
-                    const uint8_t* src_b = raw + job.info.begin;
                     uint16_t* dst_w = reinterpret_cast<uint16_t*>(h_blob.get() + job.w_off);
                     const int32_t K = job.ksz * job.ksz * job.ci;
                     if (sl.o_lo >= job.co) {   /* pad rows co..co_pad-1: zero only */
@@ -6147,17 +6426,39 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
                         memset(dst_w + static_cast<size_t>(sl.o_lo) * K, 0, static_cast<size_t>(hi - sl.o_lo) * K * 2u);
                         continue;
                     }
+                    const uint8_t* src_b = nullptr;
+                    int32_t o_base = 0;
+#ifdef _WIN32
+                    if (use_win_pread) {
+                        const size_t elem_sz = (job.info.dtype == "F32") ? 4u : 2u;
+                        const size_t row_bytes = static_cast<size_t>(K) * elem_sz;
+                        const size_t slice_bytes = static_cast<size_t>(sl.o_hi - sl.o_lo) * row_bytes;
+                        slice_buf.resize(slice_bytes);
+                        const uint64_t f_off = data_base + job.info.begin + static_cast<uint64_t>(sl.o_lo) * row_bytes;
+                        if (!fdit::WinFileReader::pread_handle(wh, f_off, slice_buf.data(), slice_bytes)) {
+                            ok.store(false);
+                            continue;
+                        }
+                        src_b = slice_buf.data();
+                        o_base = sl.o_lo;
+                    } else
+#endif
+                    {
+                        src_b = raw + job.info.begin;
+                        o_base = 0;
+                    }
                     if (job.info.dtype == "F32") {
                         for (int32_t o = sl.o_lo; o < sl.o_hi; ++o) {
                             uint16_t* do_p = dst_w + static_cast<size_t>(o) * K;
+                            const size_t ro = static_cast<size_t>(o - o_base);
                             if (job.ksz == 1) {
                                 for (int32_t i = 0; i < job.ci; ++i) {
-                                    float fv; memcpy(&fv, src_b + (static_cast<size_t>(o) * job.ci + i) * 4u, 4u);
+                                    float fv; memcpy(&fv, src_b + (ro * job.ci + i) * 4u, 4u);
                                     do_p[i] = f32_to_bf16_rn(fv);
                                 }
                             } else {
                                 for (int32_t i = 0; i < job.ci; ++i) {
-                                    const uint8_t* srow = src_b + ((static_cast<size_t>(o) * job.ci + i) * static_cast<size_t>(job.ksz * job.ksz)) * 4u;
+                                    const uint8_t* srow = src_b + ((ro * job.ci + i) * static_cast<size_t>(job.ksz * job.ksz)) * 4u;
                                     for (int32_t tap = 0; tap < job.ksz * job.ksz; ++tap) {
                                         float fv; memcpy(&fv, srow + tap * 4u, 4u);
                                         do_p[tap * job.ci + i] = f32_to_bf16_rn(fv);
@@ -6168,14 +6469,15 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
                     } else if (job.info.dtype == "BF16") {
                         for (int32_t o = sl.o_lo; o < sl.o_hi; ++o) {
                             uint16_t* do_p = dst_w + static_cast<size_t>(o) * K;
+                            const size_t ro = static_cast<size_t>(o - o_base);
                             if (job.ksz == 1) {
                                 for (int32_t i = 0; i < job.ci; ++i) {
-                                    uint16_t u; memcpy(&u, src_b + (static_cast<size_t>(o) * job.ci + i) * 2u, 2u);
+                                    uint16_t u; memcpy(&u, src_b + (ro * job.ci + i) * 2u, 2u);
                                     do_p[i] = u;
                                 }
                             } else {
                                 for (int32_t i = 0; i < job.ci; ++i) {
-                                    const uint8_t* srow = src_b + ((static_cast<size_t>(o) * job.ci + i) * static_cast<size_t>(job.ksz * job.ksz)) * 2u;
+                                    const uint8_t* srow = src_b + ((ro * job.ci + i) * static_cast<size_t>(job.ksz * job.ksz)) * 2u;
                                     for (int32_t tap = 0; tap < job.ksz * job.ksz; ++tap) {
                                         uint16_t u; memcpy(&u, srow + tap * 2u, 2u);
                                         do_p[tap * job.ci + i] = u;
@@ -6186,7 +6488,16 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
                     } else {
                         /* rare fallback (F16 etc.): read_as_f32 once per job, single-slice only */
                         std::vector<float> hw;
-                        if (!read_as_f32(raw, job.info, static_cast<size_t>(job.co) * job.ci * job.ksz * job.ksz, hw)) { ok.store(false); continue; }
+                        fdit::StTensorInfo local_info = job.info;
+                        const uint8_t* base_p = raw;
+#ifdef _WIN32
+                        if (use_win_pread) {
+                            local_info.begin = 0;
+                            local_info.end = job.info.end - job.info.begin;
+                            base_p = src_b;
+                        }
+#endif
+                        if (!read_as_f32(base_p, local_info, static_cast<size_t>(job.co) * job.ci * job.ksz * job.ksz, hw)) { ok.store(false); continue; }
                         for (int32_t o = sl.o_lo; o < sl.o_hi; ++o) {
                             uint16_t* do_p = dst_w + static_cast<size_t>(o) * K;
                             for (int32_t kh = 0; kh < job.ksz; ++kh) {
@@ -6344,7 +6655,7 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
         if (do_sync_gn) {
             cudaError_t e = upload_sub(0, 0, sh, sw, ph, pw);
             if (e != cudaSuccess) return -10;
-            e = vae->decode_tile(ph, pw, /*gn_mode=*/1, gn_blend_alpha, /*need_rgb=*/false, stream);
+            e = vae->decode_tile_graphed(ph, pw, /*gn_mode=*/1, gn_blend_alpha, /*need_rgb=*/false, stream, nullptr, /*multi_tile=*/false);
             if (e != cudaSuccess) return -11;
             gn_mode = 2;
         }
@@ -6364,7 +6675,7 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
             if (e != cudaSuccess) return -12;
             /* K-7: single-tile on-GPU rgb8 pack into d_rgb_tile (np*3*4 B >= np*3 B): zero extra VRAM. */
             uint8_t* d_rgb8 = reinterpret_cast<uint8_t*>(vae->d_rgb_tile);
-            e = vae->decode_tile(lat_h, lat_w, 0, 0.0f, true, stream, d_rgb8);
+            e = vae->decode_tile_graphed(lat_h, lat_w, 0, 0.0f, true, stream, d_rgb8, /*multi_tile=*/false);
             if (e != cudaSuccess) return -13;
             size_t np = static_cast<size_t>(out_h) * out_w;
             e = cudaMemcpyAsync(out_rgb8_host, d_rgb8, np * 3u, cudaMemcpyDeviceToHost, stream);
@@ -6470,8 +6781,18 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
 
                     cudaError_t e = upload_sub(y0, x0, 1, 1, th, tw);
                     if (e != cudaSuccess) return -20;
-                    e = vae->decode_tile(th, tw, gn_mode, gn_blend_alpha, true, stream, nullptr,
-                                         has_prev_d2h ? prev_d2h_ev : nullptr);
+                    if (vae_use_cuda_graph(/*multi_tile=*/true)) {
+                        /* W-4: hoist prior tile's D2H wait OUTSIDE graph capture so no external
+                         * cross-stream cudaStreamWaitEvent is ever captured inside a reusable graph. */
+                        if (has_prev_d2h) {
+                            e = cudaStreamWaitEvent(stream, prev_d2h_ev, 0);
+                            if (e != cudaSuccess) return -21;
+                        }
+                        e = vae->decode_tile_graphed(th, tw, gn_mode, gn_blend_alpha, true, stream, nullptr, /*multi_tile=*/true);
+                    } else {
+                        e = vae->decode_tile(th, tw, gn_mode, gn_blend_alpha, true, stream, nullptr,
+                                             has_prev_d2h ? prev_d2h_ev : nullptr);
+                    }
                     if (e != cudaSuccess) return -21;
 
                     size_t tnp = static_cast<size_t>(pth) * ptw;
@@ -6484,6 +6805,11 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
                     if (e != cudaSuccess) return -22;
                     e = cudaEventRecord(vae->ev_d2h_done[slot], vae->d2h_stream);
                     if (e != cudaSuccess) return -22;
+#ifdef _WIN32
+                    /* Flush WDDM queues so async tile D2H overlaps with next tile compute. */
+                    (void)cudaStreamQuery(stream);
+                    (void)cudaStreamQuery(vae->d2h_stream);
+#endif
 
                     { std::lock_guard<std::mutex> lk(mtx);
                       slot_busy[slot] = true;
@@ -8177,6 +8503,7 @@ FDIT_API int32_t fdit_flux2_vae_set_despike(
     }
     vae->despike_cfg = next;
     vae->despike_enable = (enable != 0) ? 1 : 0;
+    vae->free_tile_graphs(); /* W-4: config change invalidates cached 2K/4K tile graphs */
     return FDIT_OPT_OK;
 }
 

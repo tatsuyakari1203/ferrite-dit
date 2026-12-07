@@ -6,9 +6,9 @@ All CUDA kernels in `cuda/src/` compile cleanly with zero warnings across `sm_80
 
 | Architecture | Target GPUs | Kernel Functions | `STACK:0` | `LOCAL:0` | Notes |
 |---|---|---:|---:|---:|---|
-| `sm_80` | A100-SXM4-40GB / 80GB | `124` | **`124 / 124` (100%)** | **`124 / 124` (100%)** | Zero spills across all kernels |
-| `sm_86` | RTX 3060 / 3080 / 3090 | `124` | **`124 / 124` (100%)** | **`124 / 124` (100%)** | Zero spills across all kernels |
-| `sm_120` | RTX 5060 Ti / 5070 / 5080 / 5090 | `124` | **`120 / 124` (96.8%)** | **`124 / 124` (100%)** | 4/4 Sol/SpargeAttn `STACK:0`; only dense `sage_attn_int8_kernel<false,*,*>` uses 16–32 B |
+| `sm_80` | A100-SXM4-40GB / 80GB | `128` | **`128 / 128` (100%)** | **`128 / 128` (100%)** | Zero spills across all kernels |
+| `sm_86` | RTX 3060 / 3080 / 3090 | `128` | **`128 / 128` (100%)** | **`128 / 128` (100%)** | Zero spills across all kernels |
+| `sm_120` | RTX 5060 Ti / 5070 / 5080 / 5090 | `128` | **`122 / 128` (95.3%)** | **`128 / 128` (100%)** | `12/12` GEMM kernels `STACK:0`; `3/4` Sol/SpargeAttn `STACK:0` (CUDA 12.8; only dense/emitted `sage_attn` + `qknorm` use 8–32 B) |
 
 Dynamic symbol table (`nm -D --defined-only libferrite_dit.so`): **exact `50 / 50` `FDIT_API` `T` symbols** (`0` leaked internal symbols), `18` device cubins.
 
@@ -55,14 +55,17 @@ Zero-dependency, deterministic FlashAttention-2 with quantized inner loops (`hea
 - **0-ULP Fused NVFP4 1-Pass Output Epilogue (`sage_attn_int8_kernel<kUseSol, kPreQuantQ, kEmitNvfp4>`):**
   - Repurposes dead `smem_raw` as 8 warp-private `8×128` BF16 staging tiles (`2,048 B/warp = 16 KiB <= 24 KiB`) so all 32 lanes emit coalesced 64-byte `uint2` NVFP4 outputs and swizzled `UE4M3` block scales directly from attention at full **`2 CTAs/SM`** (`__launch_bounds__(256, 2)`).
   - Supports arbitrary output stride `out_ng` (`H/16` for `FLUX.3`, `(H+mlp_h)/16` for `FLUX.2` single blocks). Opt-out: `FDIT_NO_FUSE_ATTN_NVFP4=1`.
-- **Sparse Modes:**
-  - `FDIT_ATTN_SAGE_INT8_SOL`: Coarse block-skip when pooled score `< mean + sol_tau * std` (boundary blocks kept dense by default).
+- **Sparse Modes (`d_sol_tau` CUDA Graph-Compatible):**
+  - `FDIT_ATTN_SAGE_INT8_SOL`: Coarse block-skip when pooled score `< mean + eff_tau * std` (boundary blocks kept dense by default). Accepts optional device scalar `d_sol_tau` (`__ldg(d_sol_tau)`) via hidden `fdit_detail` helpers so progressive ramps (`--prog-ramp` / `--prog-sparge`) replay a single captured CUDA Graph across varying `sol_tau` steps.
   - `FDIT_ATTN_SAGE_INT8_SPARGE`: Adds per-K-tile self-similarity guard (`||mean(K)|| / mean(||K||) < k_sim_thr`) to protect sharp ink lines, fine text, and architectural edges from false pruning.
 
 ### 4. Transformer Ops, BF16 FA-2 & W4A8/W6A8 (`fdit_flux3_ops.cu`, `fdit_int8_gemm.cu`)
 - Pure BF16 `mma.sync.m16n8k16` FlashAttention-2 reference kernel (`fdit_flash_attn_qkv_bf16`).
 - Vectorized `adaln_bf16_vec8_kernel` (`REG=40 STACK:0`) + hidden `gated_res_adaln_bf16`.
-- Fused in-register `W4A8` (4-bit Lloyd-Max + FP8 `g16`) and `W6A8` (6-bit uniform + FP8 `g16`) dequant + IMMA INT8 GEMM (zero global unpack buffer when shapes are fuseable).
+- **Fused In-Register `W4A8` & `W6A8` IMMA GEMMs (`w4a8_gemm_bf16_fused_kernel`, `w6a8_gemm_bf16_fused_kernel`, `FDIT_LOW_VRAM=1`):**
+  - `W4A8` precomputes an exact 4 KiB SMEM LUT `s_lut[256][16]` once per CTA using warp-register shuffle codebook lookup (zero `s_cb` bank conflicts; eliminates FP8 decode, FMUL, FRND, F2I, and per-element `isfinite` from the K-loop), then unpacks 4 nibbles in 6 ALU ops (`3× prmt.b32 + shl + 2× lop3.b32 0xE4`) overlapped inside the IMMA K-loop on `sm_80/86` (`36 KiB` SMEM → `2 CTAs/SM`, `12/12` GEMM kernels `REG<=128 STACK:0 LOCAL:0` across `sm_80;86;120`).
+  - `W6A8` uses branchless bit-exact `fp8_e4m3_to_f32` + zero-`I2FP` IEEE-754 `2^23` magic + exact `fmaf` + `cvt.rni.s32.f32` + `__byte_perm` packing with consecutive B-register `ldmatrix` layout.
+  - Verified on RTX 3060 `sm_86`: **`70.2 TOPS`** (`4608×16384×4096`), **`1.77×`** faster on `4096³` (`1.972 ms` vs `3.488 ms`), **`1.36×`** faster E2E 4-step FLUX.3 W4A8 DiT (`3,953 → 2,914 ms`, within `+6.5%` of `d_w_unpack` while saving `54–96 MiB` VRAM, **0-ULP bit-exact**).
 - `cuBLASLt` IMMA INT8 GEMM (`fdit_int8_gemm_bf16`) and hidden fused INT8-to-BF16 epilogue kernel.
 - Capture-safe GPU-resident Euler integrator (`fdit_euler_step_f32_bf16`) and First-Block Cache L1 delta reducer (`fdit_fbc_delta_l1_bf16`).
 
@@ -75,4 +78,5 @@ Zero-dependency, deterministic FlashAttention-2 with quantized inner loops (`hea
 - **Implicit GEMM (`vae_conv3x3_igemm_bf16_kernel`):** Zero-atomic `+0 B` SMEM (`sA` reuse) fused GroupNorm-32 epilogue for `Cout=128`, closing `100%` (`3.50/3.50 GB`) of GN-32 DRAM re-reads at `1024²`.
 - **In-Place Bottom-to-Top Upsample:** Eliminates `96.3%` (`~7.6 MiB` prefix vs `208 MiB` @ `1K`) of temporary D2D copy traffic (`FDIT_VAE_NO_INPLACE_UP=1` opts out).
 - **Persistent Disk-Cached `cuBLASLt` Tuning:** Saves best batched Winograd / `mid.attn_1` algorithms to `vae_lt_v1.txt` (`FDIT_VAE_LT_NO_TUNE=1` skips warmup tuning for lowest cold-start).
+- **Per-Tile CUDA Graph Cache (`FDIT_VAE_CUDA_GRAPH`):** 8-entry LRU graph cache keyed by tile geometry, GroupNorm mode/alpha, output mode, and runtime env signature; warms `cuBLASLt` `algo_cache` eagerly on tile 0, hoists prior-tile `ev_d2h_done` wait outside capture, and automatically accelerates multi-tile 4K decodes (`-114..-119 ms` on RTX 3060 WDDM, `0 B` extra VRAM, 100% bit-exact; unset = auto multi-tile only, `1` = all tiles, `0` = off).
 - **Mode Selection (`FDIT_VAE_CONV_MODE`):** `auto` (default, mixes `wino` + `igemm` per layer shape) | `wino` | `igemm` | `im2col`.

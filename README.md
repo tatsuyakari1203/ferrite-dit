@@ -178,9 +178,9 @@ All raw lossless PNG outputs were checked for determinism; JPEGs shown above are
 </p>
 
 <details>
-<summary><strong>Detailed Benchmark Tables &amp; A100 Reference (click to expand)</strong></summary>
+<summary><strong>Detailed Benchmark Tables — Linux (RTX 5060 Ti), Windows 11 (RTX 3060) &amp; A100 Reference (click to expand)</strong></summary>
 
-Full 39-case T2I, I2I (`0.35 / 0.55 / 0.75`), 4K tiled VAE, bit-exact SHA-256 hashes, and leak telemetry live in **[docs/STRESS_AND_BENCHMARK_REPORT.md](docs/STRESS_AND_BENCHMARK_REPORT.md)**. Kernel-level metrics (`FWHT-256`, register/stack audits, oracle hashes) live in **[docs/CUDA_KERNELS.md](docs/CUDA_KERNELS.md)** and **[docs/BENCHMARK_RESULTS_2026-12-06.md](docs/BENCHMARK_RESULTS_2026-12-06.md)**.
+Full Linux (`39`-case) and Windows 11 (`RTX 3060 12 GiB`) T2I, I2I, `4K` tiled VAE, `20×` continuous soak, bit-exact SHA-256 hashes, PyTorch `BF16` oracle parity, and leak telemetry live in **[docs/STRESS_AND_BENCHMARK_REPORT.md](docs/STRESS_AND_BENCHMARK_REPORT.md)**. Windows WDDM Phase 1–2 interleaved A/B results live in **[docs/WINDOWS_OPTIMIZATION_PLAN.md](docs/WINDOWS_OPTIMIZATION_PLAN.md)**; kernel-level metrics (`FWHT-256`, register/stack audits, oracle hashes) live in **[docs/CUDA_KERNELS.md](docs/CUDA_KERNELS.md)** and **[docs/BENCHMARK_RESULTS_2026-12-06.md](docs/BENCHMARK_RESULTS_2026-12-06.md)**.
 
 #### 1. Multi-Resolution T2I Matrix — `RTX 5060 Ti 16 GiB` (`4` steps, `2×` runs, `100%` deterministic)
 
@@ -206,7 +206,24 @@ Full 39-case T2I, I2I (`0.35 / 0.55 / 0.75`), 4K tiled VAE, bit-exact SHA-256 ha
 | `7×7` Hann | `48 / 12` | `3,636.5` | `32.3` | `3,908.7` | `0.69 GiB` (`711.6 MiB`) |
 | `7×7` Hann (low-VRAM) | `44 / 8` | **`3,046.1`** *(iso: `3,027.3`)* | `30.6` | **`3,314.6`** | **`0.63 GiB`** (`641.6 MiB`) |
 
-#### 3. Certified Datacenter Reference — `A100-SXM4-40GB` (`sm_80`, `1410 MHz` locked, `4ebc911`)
+#### 3. Windows 11 WDDM Reference — `RTX 3060 12 GiB` (`sm_86`, MSVC `19.38` + CUDA `12.8`, Standalone CLI)
+
+Verified natively on Windows 11 WDDM (`HwSchMode=1`, zero Python / PyTorch / ComfyUI / cuDNN during DiT + VAE + PNG) with **`3.3×`** faster Win32 `ReadFile` + pinned ring loading (`2,171 → 648 ms`), `-256 MiB` single-slab `WeightArena`, `1.77×` `4 KiB` PRMT-LUT `W4A8` (`70.2 TOPS` `sm_86`), and automatic `--flux3-shift` ($\mu = 1.93586$) on `FLUX.3 SD` (`flow_map=1`):
+
+| Model &amp; Mode (`4` steps) | Resolution | Load | DiT | VAE | Warm `DiT+VAE` | Cold-to-PNG | VRAM Delta | Notes / Parity |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `FLUX.3 SD INT8` (`--prog-sparge`, `GRAPH=1`) | `1024×1024` | `0.65 s` | **`2.63 s`** | `0.35 s` (`1×1`) | **`2.98 s`** | **`3.82 s`** | `5.32 GiB` (`5,446 MiB`) | `100%` det · **`25.81 dB`** (`bf16`) vs `BF16` |
+| `FLUX.3 SD INT8` (`--attn sage`, `GRAPH=1`) | `832×1216` | `0.64 s` | **`2.59 s`** | `0.88 s` (`1×2`) | **`3.47 s`** | **`4.29 s`** | `5.30 GiB` (`5,430 MiB`) | **`32.91 dB`** vs PyTorch `BF16` (`31.15 dB` vs `KSampler`) |
+| `FLUX.3 SD W4A8` (`LOW_VRAM=1` W-6 + `GRAPH=1`) | `1344×768` | **`0.45 s`** | **`3.01 s`** | `0.76 s` (`2×1`) | **`3.77 s`** | **`4.36 s`** | **`3.57 GiB`** (`3,654 MiB`) | `1.36×` faster vs pre-W-6 (`3.95 → 2.91 s` `1K`) |
+| `FLUX.3 SD INT8` (I2I `d = 0.35 / 0.55 / 0.72`) | `1024×1024` | `0.65 s` | **`2.62–2.76 s`** | `0.34 s` (`1×1`) | **`2.96 s`** | **`3.77–3.93 s`** | `5.31 GiB` (`5,442 MiB`) | Monotonic `cos`: `0.947 → 0.920 → 0.792`, bit-exact |
+| `FLUX.3 SD INT8` (FHD, W-4 multi-tile graph) | `1920×1088` | `0.67 s` | `6.68 s` | `2.07 s` (`3×2`) | `8.75 s` | **`9.59 s`** | `5.69 GiB` (`5,828 MiB`) | Seam-free `3×2` Hann sync-GN |
+| `FLUX.3 SD INT8` (`STREAM_BLOCKS=2` W-5) | `2048×2048` | `1.33 s` | `18.06 s` | `3.27 s` (`3×3`) | `21.33 s` | `23.10 s` | **`2.43 GiB`** (`2,486 MiB`) | `5.43 GiB` model rendering native `2K` in `< 2.5 GiB` |
+| `FLUX.2 9B INT8` (`STREAM_BLOCKS=1`, `--flux2-shift`) | `1024²` / `832×1216` | `1.83–2.10 s` | **`4.99–5.13 s`** | `0.35–0.67 s` | **`5.48–5.65 s`** | **`8.08–8.21 s`** | **`5.36 GiB`** (`5,488 MiB`) | `9.44 GB` 9B model inside half of 12 GiB VRAM |
+| Standalone `4K` VAE (`7×7 44/8`, `--vae-sync-gn 1`) | `4096×4096` | `0.05 s` | — | **`7.17 s`** | **`7.17 s`** | **`7.49 s`** | **`~0.52 GiB`** *(delta)* | W-4 auto multi-tile graph (`-114 ms`), `100%` det |
+
+*Continuous Windows stability: **20-image mixed-res soak** (`65.56 s`, `80` DiT steps + `20` VAE decodes) passed **`20/20` bit-exact**, **`0.0 MiB` steady VRAM drift** (`7,291.5 MiB` flat), `57 → 66 °C` (`1,927–1,965 MHz`, zero throttling); **10-cycle `INT8 ↔ W4A8` swap** passed with **`0 B` VRAM drift**; `compute-sanitizer --tool memcheck --leak-check full` passed with **`0 errors · 0 bytes leaked`**.*
+
+#### 4. Certified Datacenter Reference — `A100-SXM4-40GB` (`sm_80`, `1410 MHz` locked, `4ebc911`)
 
 | Benchmark | Result | Peak VRAM / Throughput | Verification |
 |---|---|---|---|
@@ -227,7 +244,7 @@ Ferrite-DiT supports **NVIDIA RTX 30 / 40 / 50 series** and **Ampere+ datacenter
 |---|---|---|---:|---|---|
 | **4 – 6 GiB** | RTX 3050 · Laptop 3060 / 4050 | `FLUX.3` + **Streaming** (`FDIT_STREAM_BLOCKS=2`) | **`1.26 GiB`** | `~0.6×` full speed (`1.5 s` DiT on 5060 Ti) | `0.63 GiB` (`tile=44`) |
 | **8 GiB** | RTX 3060 8G · 3070 · 4060 · 5060 | `FLUX.3` full **or** `FLUX.2 9B` streaming (`=1`) | **`3.70 – 4.10 GiB`** | `1.0×` (`FLUX.3`) / `~0.65×` (`9B` stream) | `0.63 GiB` (`tile=44`) |
-| **12 GiB** | RTX 3060 12G · 4070 · 5070 | `FLUX.2 9B` (4-bit) full speed up to **`2048²`** | **`6.49 – 8.13 GiB`** | `1.0×` full speed (zero PCIe streaming) | `1.03 GiB` (`tile=64`) |
+| **12 GiB** | RTX 3060 12G · 4070 · 5070 | `FLUX.3` full (`INT8`/`W4A8`) · `FLUX.2 9B` (`4-bit` full / `INT8` `stream=1`) up to **`2048²`** | **`3.57 – 8.13 GiB`** | `2.98 s` (`F3 INT8`) · `5.48 s` (`F2 9B` stream) measured on **RTX 3060 12G Win11** | `0.52–1.03 GiB` |
 | **16 GiB+** | RTX 4060 Ti 16G · 5060 Ti 16G · 4080 · 5090 | All models full speed (`NVFP4` &amp; `INT8`) | **`3.70 – 10.60 GiB`** | `0.99 s` (`F3`) · `1.42–1.53 s` (`F2 9B`) | `1.03 GiB` (`tile=64`) |
 
 *\*DiT + VAE stage only. On **4–8 GiB GPUs**, run the one-time `Qwen3` text encoder sequentially (and unload it before launching DiT), or offload to CPU / use ComfyUI automatic memory management. †Speeds scale with GPU tensor-core throughput; `W4A8`/`INT8` on RTX 30/40 runs slightly slower than native Blackwell `NVFP4`.*
@@ -255,7 +272,7 @@ cmake --build /tmp/ferrite-dit-build -j"$(nproc)"
 
 ### 2. Prepare Weights &amp; Prompt *(One-Time Setup)*
 
-> **Tip for ComfyUI users:** Skip manual prompt/image `.bin` export — jump straight to [Step 4 (`comfy_node/`)](#4-comfyui-drop-in-custom-nodes-optional), which handles text encoding and I2I image encoding automatically once `libferrite_dit.so` is built.
+> **Tip for ComfyUI users:** Skip manual prompt/image `.bin` export — jump straight to [Step 4 (`comfy_node/`)](#4-comfyui-drop-in-custom-nodes-optional), which handles text encoding and I2I image encoding automatically once `libferrite_dit.so` / `ferrite_dit.dll` is built.
 
 Download upstream weights (`flux2-vae.safetensors`, `Qwen3` text encoder, and a compatible `INT8 ConvRot` `.safetensors` diffusion checkpoint — see [black-forest-labs on Hugging Face](https://huggingface.co/black-forest-labs) and [docs/BUILD_AND_USAGE.md](docs/BUILD_AND_USAGE.md)), then optionally pack to 4-bit:
 
@@ -283,7 +300,7 @@ cond.to(torch.bfloat16).contiguous().view(torch.uint8).cpu().numpy().tofile("pro
 
 ### 3. Generate Images *(Zero-Python DiT + VAE Runtime)*
 
-Latent dimensions are pixel size divided by 16: `--lat-h (height / 16) --lat-w (width / 16)` (e.g., `64×64` = `1024×1024`, `52×76` = `1216×832`). Pass `--prog-ramp` on `FLUX.3` to enable the progressive sparse attention ramp.
+Latent dimensions are pixel size divided by 16: `--lat-h (height / 16) --lat-w (width / 16)` (e.g., `64×64` = `1024×1024`, `52×76` = `1216×832`). Pass `--flux2-shift` for `FLUX.2` checkpoints or `--flux3-shift` for `FLUX.3` (auto-enabled on `FLUX.3 SD` `flow_map=1`), and `--prog-ramp` / `--prog-sparge` for progressive sparse attention.
 
 ```bash
 # Text-to-Image (1024x1024, 4 steps, shifted FLUX.2 schedule)
@@ -315,6 +332,15 @@ FDIT_NVFP4_1PASS=1 FDIT_STREAM_BLOCKS=2 /tmp/ferrite-dit-build/bin/ferrite_dit_c
   --lat-h 256 --lat-w 256 --vae-tile 44 --vae-overlap 8 --vae-sync-gn 1 --out-png out_4k.png
 ```
 
+```powershell
+# Windows 11 standalone CLI (RTX 3060 12 GiB: 3.82 s cold / 2.98 s warm, ZERO Python/ComfyUI/cuDNN)
+$env:FDIT_CUDA_GRAPH = "1"
+.\build-win\bin\Release\ferrite_dit_cli.exe `
+  --safetensors .\models\flux3_image_klein_sd_int8_convrot.safetensors `
+  --txt-bin .\prompt_bf16.bin --seed 42 --lat-h 64 --lat-w 64 --steps 4 --prog-sparge `
+  --vae .\models\flux2-vae.safetensors --vae-sync-gn 1 --out-png output_win.png
+```
+
 ### 4. ComfyUI Drop-In Custom Nodes *(Optional)*
 
 ```bash
@@ -341,10 +367,11 @@ flowchart LR
 <details>
 <summary><strong>Under-the-Hood CUDA Engineering Details (click to expand)</strong></summary>
 
-- **Zero-Spill Multi-Arch Kernels (`sm_80;86;120`):** `0` compiler warnings, `372/372 LOCAL:0`, `124/124 STACK:0` on both `sm_80` and `sm_86` (`120/124` on `sm_120`, `4/4` sparse attention `STACK:0`), exact `50/50` exported `FDIT_API` C ABI symbols (`18` cubins).
-- **Attention:** Custom deterministic `SageAttn-2` (`mma.sync.m16n8k32.s8` INT8 `QK^T` + `2×`-rate FP16-inner `PV` with FP32 outer accumulator), optional `Sol-Attn` / edge-guarded `SpargeAttn`, fused QKNorm + 4D RoPE + in-place INT8 `Q` pre-quantization (`-3.41 GB` DRAM), and 0-ULP fused NVFP4 output epilogue in dead shared memory at `2 CTAs/SM`.
-- **Quantization:** Native Blackwell `CUDA_R_4F_E2M1` + swizzled `UE4M3 g16` with offline intra-group RMS SmoothQuant, Step-0 speculative 1-pass `ts0=0.5` SwiGLU quantization (`+1.00 dB` PNG PSNR vs 2-pass) with zero-host-sync GPU overflow fallback, fused in-register `W4A8` / `W6A8` GEMM, and Regular Hadamard `FWHT-256` ConvRot (`1,220.9 GB/s` on A100).
-- **Zero-cuDNN VAE:** Winograd $F(2\times2, 3\times3)$ + Implicit GEMM with zero-atomic producer-fused GroupNorm-32 epilogues (`3.50 GB` DRAM reads eliminated), `uint4` sparse upsample transforms, in-place bottom-to-top upsample (`-96.3%` D2D copy, `~7.6 MiB` prefix vs `208 MiB`), consumer `FP16 C16F` accumulation (auto `BF16 C32F` on `sm_80`), and deferred Step-2 async `munmap` (`-83.6 ms` cold start).
+- **Zero-Spill Multi-Arch Kernels (`sm_80;86;120`):** `0` compiler warnings (GCC + MSVC `/W4`), `128/128 LOCAL:0` across all 3 archs, `128/128 STACK:0` on both `sm_80` and `sm_86` (`122/128` on `sm_120`, `12/12` GEMM & `4/4` sparse attention `STACK:0`), exact `50/50` exported `FDIT_API` C ABI symbols.
+- **Attention:** Custom deterministic `SageAttn-2` (`mma.sync.m16n8k32.s8` INT8 `QK^T` + `2×`-rate FP16-inner `PV` with FP32 outer accumulator), optional `Sol-Attn` / edge-guarded `SpargeAttn` with device-scalar `d_sol_tau` for 2-slot LRU CUDA Graph replay across progressive sparsity steps, fused QKNorm + 4D RoPE + in-place INT8 `Q` pre-quantization (`-3.41 GB` DRAM), and 0-ULP fused NVFP4 output epilogue in dead shared memory at `2 CTAs/SM`.
+- **Quantization:** Native Blackwell `CUDA_R_4F_E2M1` + swizzled `UE4M3 g16` with offline intra-group RMS SmoothQuant, Step-0 speculative 1-pass `ts0=0.5` SwiGLU quantization (`+1.00 dB` PNG PSNR vs 2-pass) with zero-host-sync GPU overflow fallback, `4 KiB` PRMT-LUT `W4A8` (`70.2 TOPS` on `sm_86`, `1.77×` `4096³`, `1.36×` faster `FDIT_LOW_VRAM=1` DiT) & zero-`I2FP` `W6A8` fused IMMA GEMMs, and Regular Hadamard `FWHT-256` ConvRot (`1,220.9 GB/s` on A100).
+- **Zero-cuDNN VAE:** Winograd $F(2\times2, 3\times3)$ + Implicit GEMM with zero-atomic producer-fused GroupNorm-32 epilogues (`3.50 GB` DRAM reads eliminated), `uint4` sparse upsample transforms, in-place bottom-to-top upsample (`-96.3%` D2D copy, `~7.6 MiB` prefix vs `208 MiB`), per-tile CUDA Graph cache (`FDIT_VAE_CUDA_GRAPH=auto`, `-114..-119 ms` on `4K`), consumer `FP16 C16F` accumulation (auto `BF16 C32F` on `sm_80`), and deferred Step-2 async `munmap` (`-83.6 ms` cold start).
+- **Windows WDDM Native Runtime (`#ifdef _WIN32`):** Multi-threaded per-handle Win32 `ReadFile` + reusable process-wide `WinStagingPool` (`3.3×` faster cold load vs `MapViewOfFile`), single-slab resident `WeightArena` (`-256 MiB` VRAM), opt-in unbuffered overlapped NVMe IOCP loader (`FDIT_WIN_DIRECT_IO=1`, `0 B` Standby RAM growth), single-slab `PinnedHostArena` for block streaming (`-210 ms` load, `-78.9 ms` teardown), and WDDM `cudaStreamQuery` command-queue flushes.
 
 </details>
 
@@ -370,7 +397,8 @@ flowchart LR
 | [Build &amp; Usage](docs/BUILD_AND_USAGE.md) | Linux/Windows builds, offline quantizers, full CLI &amp; env-var reference, ComfyUI nodes |
 | [Architecture](docs/ARCHITECTURE.md) | Two-stage zero-swap memory lifecycle, PCIe block streaming, I2I math, Hann-tiled VAE |
 | [CUDA Kernels](docs/CUDA_KERNELS.md) | Register/stack spill audits, FWHT-256, NVFP4, SageAttn-2, and Winograd VAE internals |
-| [Stress &amp; Benchmark Report](docs/STRESS_AND_BENCHMARK_REPORT.md) | Full 39-case T2I, I2I, 4K, streaming, and zero-leak verification report |
+| [Stress &amp; Benchmark Report](docs/STRESS_AND_BENCHMARK_REPORT.md) | Full Linux (`RTX 5060 Ti`), Windows 11 (`RTX 3060`), and `A100` T2I, I2I, `4K`, soak, parity &amp; zero-leak reports |
+| [Windows Optimization Plan](docs/WINDOWS_OPTIMIZATION_PLAN.md) | Deep Windows WDDM Phase 1–2 silicon design (`W-1..W-7`), verified anti-patterns &amp; interleaved A/B results |
 | [Optimization Log](docs/BENCHMARK_RESULTS_2026-12-06.md) | Historical interleaved A/B log across Phases A → K-22 |
 | [Changelog](docs/CHANGELOG.md) · [Contributing](docs/CONTRIBUTING.md) | Release milestones, static build gates, determinism &amp; PR checklist |
 

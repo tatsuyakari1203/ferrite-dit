@@ -12,6 +12,7 @@ Nodes:
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import sys
 import threading
@@ -229,6 +230,7 @@ class FerriteDiTFlux3SampleStandalone:
                 "fbc_threshold": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 0.50, "step": 0.01}),
                 "fbc_max_skips": ("INT", {"default": 1, "min": 1, "max": 4}),
                 "taylor_interval": ("INT", {"default": 1, "min": 1, "max": 4}),
+                "sigma_schedule": (["auto", "flux3_shift", "flux2_shift", "linear"],),
             },
         }
 
@@ -254,6 +256,7 @@ class FerriteDiTFlux3SampleStandalone:
         fbc_threshold: float = 0.0,
         fbc_max_skips: int = 1,
         taylor_interval: int = 1,
+        sigma_schedule: str = "auto",
     ):
         from src.fdit_cuda_ext import (
             FDIT_ATTN_BF16_FA2,
@@ -292,7 +295,6 @@ class FerriteDiTFlux3SampleStandalone:
 
         x_dev = x0.to(device="cuda", dtype=torch.bfloat16).contiguous()
         txt_dev = txt_t.to(device="cuda", dtype=torch.bfloat16).contiguous()
-        sigmas = torch.linspace(1.0, 0.0, int(steps) + 1, dtype=torch.float32).tolist()
         out_cpu: torch.Tensor
         v_prev = v_prev2 = None
         s_prev = s_prev2 = 0.0
@@ -302,6 +304,32 @@ class FerriteDiTFlux3SampleStandalone:
                 eng.set_sparge_sim(float(sparge_k_sim))
                 x_f32 = x_dev.float()
                 n_steps = int(steps)
+                st = eng.stats()
+                sched = sigma_schedule
+                if sched == "auto":
+                    if st.flow_map != 0:
+                        sched = "flux3_shift"
+                    elif st.arch == 2:
+                        sched = "flux2_shift"
+                    else:
+                        sched = "flux3_shift"
+                if sched == "flux3_shift":
+                    mu = 1.93586  # ComfyUI supported_models.Flux3: mu = ln(6.93)
+                elif sched == "flux2_shift":
+                    seq = float(x0.shape[2] * x0.shape[3])
+                    m200 = 0.00016927 * seq + 0.45666666
+                    m10 = 8.73809524e-05 * seq + 1.89833333
+                    mu = m200 if seq > 4300.0 else (((m200 - m10) / 190.0) * n_steps + (m200 - 200.0 * ((m200 - m10) / 190.0)))
+                else:
+                    mu = 0.0
+                if mu > 0.0:
+                    emu = math.exp(mu)
+                    sigmas = [
+                        1.0 if i == 0 else (0.0 if i == n_steps else emu / (emu + (1.0 / (1.0 - i / n_steps) - 1.0)))
+                        for i in range(n_steps + 1)
+                    ]
+                else:
+                    sigmas = torch.linspace(1.0, 0.0, n_steps + 1, dtype=torch.float32).tolist()
                 for i in range(n_steps):
                     sig = float(sigmas[i])
                     nxt = float(sigmas[i + 1])

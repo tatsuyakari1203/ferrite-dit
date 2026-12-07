@@ -42,13 +42,30 @@ Build outputs are placed under `<build_dir>/bin/`:
 - `ferrite_dit_cli` — Standalone zero-Python T2I / I2I / VAE-only CLI (`RFC-2083` PNG & `P6` PPM output).
 - `test_fwht256` — Unit parity & HBM bandwidth benchmark for Regular FWHT-256 ConvRot kernels.
 
-### Windows 10 / 11 (MSVC 2022 Developer PowerShell)
+### Windows 10 / 11 (MSVC 2022 + CUDA 12.8+/13.x)
 
 ```powershell
+# Runs directly from standard PowerShell or Developer PowerShell (auto-locates VS 2022 CMake/dumpbin & CUDA >= 12.8)
 .\scripts\build_windows.ps1 -Archs "86;120" -Config Release
 ```
 
-Produces `ferrite_dit.dll`, `ferrite_dit_cli.exe`, and `test_fwht256.exe` in the same `bin\Release` directory (no `PATH` changes needed) and verifies `dumpbin /exports` contains all `50` `fdit_*` entry points.
+Produces `ferrite_dit.dll`, `ferrite_dit_cli.exe`, and `test_fwht256.exe` in the same `bin\Release` directory (no `PATH` changes needed) and verifies `dumpbin /exports` contains exact `50 / 50` `fdit_*` entry points. Optional flags: `-BuildDir <path>`, `-Generator Ninja`, `-CudaVersion 12.8`.
+
+#### Windows Silicon Tuning Guide (WDDM & ComfyUI)
+
+To extract maximum silicon performance and minimize WDDM overhead on Windows 10/11:
+
+1. **Hardware-Accelerated GPU Scheduling (HAGS):**
+   - Enable in *Settings → System → Display → Graphics → Default graphics settings → Hardware-accelerated GPU scheduling* (registry `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode = 2`, reboot required). Reduces WDDM kernel-submission latency across multi-step DiT and tiled VAE workloads.
+2. **NVIDIA Control Panel — Prevent Silent Sysmem Fallback & Clock Throttling:**
+   - Open *NVIDIA Control Panel → Manage 3D settings*:
+     - **CUDA - Sysmem Fallback Policy:** set to **`Prefer No Sysmem Fallback`** (prevents Windows WDDM from silently spilling tensors over PCIe into system RAM near the VRAM limit, avoiding `5–10×` slowdowns; pair with `FDIT_LOW_VRAM=1` or `FDIT_STREAM_BLOCKS=1/2` for deterministic low-VRAM execution).
+     - **Power management mode:** set to **`Prefer maximum performance`** (per-app for `ferrite_dit_cli.exe` / `python.exe` or global) to avoid P2/P8 clock ramp delays between steps.
+3. **Match CUDA Toolkit Major Version with PyTorch in ComfyUI (`-200..400 MiB` VRAM):**
+   - If your ComfyUI Python environment uses `torch+cu130` (CUDA 13.x), build `ferrite_dit.dll` with **CUDA 13.x** (`-CudaVersion 13.0` or newer) rather than CUDA 12.8 so the process loads only a single `cublasLt64_*.dll` instance instead of both `cublasLt64_12.dll` and `cublasLt64_13.dll` (saving `~200–400 MiB` of resident CUDA context VRAM inside ComfyUI).
+4. **Tight-RAM Systems (`<= 16 GB` Host RAM) & Multi-Model Switching:**
+   - By default on Windows, Ferrite-DiT uses a multi-threaded `ReadFile` + reusable process-wide pinned staging ring (`WinStagingPool`) + single-slab `WeightArena` (`-256 MiB` VRAM vs multi-slab on checkpoints carrying unused conditioning tensors).
+   - Set `FDIT_WIN_DIRECT_IO=1` when switching large models on tight-RAM systems to bypass the Windows File Cache (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` + IOCP) with `0 B` Standby List growth. Leave unset (`0`) when sufficient RAM is available to benefit from warm page-cache loads (`~7+ GiB/s`).
 
 ---
 
@@ -188,7 +205,9 @@ FDIT_NVFP4_1PASS=1 FDIT_RESIDENT_BLOCKS=8 ./bin/ferrite_dit_cli ...
 | `--guidance <float>` | `4.0` (if present) | Embedded guidance scale for `FLUX.2` models with `guidance_in` |
 | `--lat-h / --lat-w <int>` | `64 / 64` | Latent height / width (`pixels = lat * 16`, range `1..1024`) |
 | `--steps <int>` | `4` | Euler denoising steps |
+| `--flux3-shift` | auto (`flow_map=1`) | Apply official ComfyUI `Flux3` `ModelSamplingFlux` shift ($\mu = \ln(6.93) = 1.93586$); auto-enabled for `FLUX.3 SD` (`flow_map=1`) checkpoints |
 | `--flux2-shift` | off | Apply official `Flux2Scheduler` empirical-$\mu$ time-SNR shifted sigmas (recommended for `FLUX.2` 4-step T2I & I2I) |
+| `--shift <float>` | auto | Explicit custom time-SNR shift $\mu \ge 0$ (`--shift 0` forces unshifted linear sigmas even on `flow_map=1`) |
 | `--attn <mode>` | `sage` | `bf16` (FA-2) \| `sage` (INT8) \| `sol` (sparse) \| `sparge` (edge-guarded sparse) |
 | `--prog-ramp` | off | Progressive Sol-Attn ramp (Step 0 dense, Steps `1..N-1` `tau: -0.50 → +0.50`) |
 | `--prog-sparge` | off | Progressive SpargeAttn ramp (adds `k_sim` edge guard) |
@@ -220,12 +239,17 @@ FDIT_NVFP4_1PASS=1 FDIT_RESIDENT_BLOCKS=8 ./bin/ferrite_dit_cli ...
 | `FDIT_NO_FUSE_RES_ADALN` | `0` | `1` disables fused gated-residual + AdaLN |
 | `FDIT_NO_FUSE_ROPE_KMEAN` | `0` | `1` disables fused RoPE + K-mean/V-max stats |
 | `FDIT_NO_ASYNC_UNMAP` | `0` | `1` disables deferred Step-2 async `munmap` |
+| `FDIT_WIN_MMAP_LOAD` | `0` | Windows only: `1` forces legacy `MapViewOfFile` loading instead of the multi-threaded `ReadFile` + pinned staging ring fast path |
+| `FDIT_NO_SINGLE_SLAB` | `0` | Windows only: `1` disables single-slab resident `WeightArena` pre-allocation (reverts to `256 MiB` multi-slab allocator) |
+| `FDIT_NO_PIN_CACHE` | `0` | Windows only: `1` disables the process-wide reusable pinned staging ring (`WinStagingPool`) across consecutive engine loads |
+| `FDIT_WIN_DIRECT_IO` | `0` | Windows only: `1` enables opt-in `FILE_FLAG_NO_BUFFERING \| FILE_FLAG_OVERLAPPED` + IOCP direct NVMe loading (`0 B` Windows Standby List growth on tight-RAM multi-model hosts) |
 | `FDIT_NO_PRELOAD_VAE` | `0` | `1` disables overlapped background VAE weight preload & teardown |
 | `FDIT_NO_LT_WARMUP` | `0` | `1` skips overlapped `cuBLASLt` warmup thread |
 | `FDIT_NO_WEIGHT_ARENA` | `0` | `1` allocates weights individually instead of single contiguous arena |
-| `FDIT_STREAM_BLOCKS` | `0` | `1` stream single blocks, `2` stream all blocks via `fdit_pinned_ring` |
+| `FDIT_STREAM_BLOCKS` | `0` | `1` stream single blocks, `2` stream all blocks via `fdit_pinned_ring` (`PinnedHostArena` single-slab pinned allocation) |
 | `FDIT_RESIDENT_BLOCKS` | `-1` | Explicit count of resident `single_blocks` (`-1` = auto) |
-| `FDIT_CUDA_GRAPH` | `0` | `1` enables CUDA graph capture for fixed attention-mode loops |
+| `FDIT_CUDA_GRAPH` | `0` | `1` enables 2-slot LRU CUDA Graph capture with `d_sol_tau` device-scalar replay across `--prog-ramp` / `--prog-sparge` steps and multi-image batches |
+| `FDIT_VAE_CUDA_GRAPH` | `auto` | Per-tile VAE CUDA Graph cache: `0` = off, `1` = on for all tiles, unset (`auto`) = ON for multi-tile (`2K`/`4K`) decodes and OFF for single-tile `1K` |
 | `FDIT_LOW_VRAM` | `0` | `1` enables conservative scratch/workspace sizing |
 | `FDIT_GUIDANCE` | `4.0` | Embedded guidance scale when checkpoint contains `guidance_in` |
 | `FDIT_NVFP4_ALGO_CACHE` | `~/.cache/ferrite-dit/nvfp4_lt_v1.txt` | Disk cache path for tuned NVFP4 `cuBLASLt` algorithm IDs |

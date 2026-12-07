@@ -21,7 +21,14 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+  #ifdef _MSC_VER
+    #pragma warning(push)
+    #pragma warning(disable: 4100) /* CUDA 12.8 cuda_fp4.hpp unreferenced formal parameter under /W4 */
+  #endif
   #include <cuda_fp4.h>
+  #ifdef _MSC_VER
+    #pragma warning(pop)
+  #endif
   #define FDIT_HAS_CUDA_NVFP4 1
 #else
   #define FDIT_HAS_CUDA_NVFP4 0
@@ -1297,6 +1304,7 @@ static void nvfp4_mkdir_parents(const std::string& p) {
         if (p[i] == '/' || p[i] == '\\') {
             std::string d = p.substr(0, i);
 #ifdef _WIN32
+            if (d.size() == 2 && d[1] == ':') continue;
             std::wstring wd = nvfp4_utf8_to_wide(d);
             if (!wd.empty()) _wmkdir(wd.c_str());
 #else
