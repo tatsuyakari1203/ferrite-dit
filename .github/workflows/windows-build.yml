@@ -136,8 +136,9 @@ jobs:
           }
           Copy-Item "cuda\include\*.h" -Destination "$stage\include"
 
-          # Generate SHA256SUMS.txt for reproducible release checks.
-          Get-ChildItem -Path $stage -File | Sort-Object Name | ForEach-Object {
+          # Generate SHA256SUMS.txt for reproducible release checks (materialize before writing to avoid self-lock).
+          $files = @(Get-ChildItem -Path $stage -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name)
+          $files | ForEach-Object {
             $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$h  $($_.Name)"
           } | Out-File -FilePath "$stage\SHA256SUMS.txt" -Encoding ascii

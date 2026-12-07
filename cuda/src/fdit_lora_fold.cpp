@@ -32,10 +32,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -427,7 +429,7 @@ public:
     bool write(const void* data, size_t len, char* err, size_t err_cap) {
         if (len == 0) return true;
         const uint8_t* p = static_cast<const uint8_t*>(data);
-        if (buf_.size() + len <= kWriteBufBytes) {
+        if (buf_.size() <= kWriteBufBytes && len <= kWriteBufBytes - buf_.size()) {
             buf_.insert(buf_.end(), p, p + len);
             bytes_written_ += static_cast<uint64_t>(len);
             return true;
@@ -457,6 +459,11 @@ public:
 
     bool write_at(uint64_t offset, const void* data, size_t len, char* err, size_t err_cap) {
         if (len == 0) return true;
+        const uint64_t max_i64 = static_cast<uint64_t>((std::numeric_limits<int64_t>::max)());
+        if (offset > max_i64 || static_cast<uint64_t>(len) > max_i64 - offset) {
+            set_err(err, err_cap, "write_at offset exceeds INT64_MAX");
+            return false;
+        }
         if (!flush(err, err_cap)) return false;
         const uint8_t* p = static_cast<const uint8_t*>(data);
 #ifdef _WIN32
@@ -758,21 +765,37 @@ public:
     explicit ThreadPool(int n_threads) {
         if (n_threads <= 1) return;
         workers_.reserve(static_cast<size_t>(n_threads));
-        for (int i = 0; i < n_threads; ++i) {
-            workers_.emplace_back([this]() { worker_loop(); });
+        try {
+            for (int i = 0; i < n_threads; ++i) {
+                workers_.emplace_back([this]() { worker_loop(); });
+            }
+        } catch (...) {
+            shutdown();
+            throw;
         }
     }
 
-    ~ThreadPool() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-            ++gen_;
+    ThreadPool(const ThreadPool&) = delete;
+    ThreadPool& operator=(const ThreadPool&) = delete;
+
+    ~ThreadPool() { shutdown(); }
+
+    void shutdown() noexcept {
+        if (workers_.empty()) return;
+        try {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true;
+                ++gen_;
+            }
+            cv_work_.notify_all();
+            for (auto& t : workers_) {
+                if (t.joinable()) t.join();
+            }
+        } catch (...) {
+            /* noexcept teardown path */
         }
-        cv_work_.notify_all();
-        for (auto& t : workers_) {
-            if (t.joinable()) t.join();
-        }
+        workers_.clear();
     }
 
     int size() const { return workers_.empty() ? 1 : static_cast<int>(workers_.size()); }
@@ -788,6 +811,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             task_fn_ = &fn;
+            task_exc_ = nullptr;
             total_rows_ = total_rows;
             active_workers_ = n;
             remaining_ = n;
@@ -795,9 +819,17 @@ public:
             ++gen_;
         }
         cv_work_.notify_all();
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_done_.wait(lk, [this]() { return remaining_ == 0; });
-        task_fn_ = nullptr;
+        std::exception_ptr exc;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [this]() { return remaining_ == 0; });
+            task_fn_ = nullptr;
+            exc = std::move(task_exc_);
+            task_exc_ = nullptr;
+        }
+        if (exc) {
+            std::rethrow_exception(exc);
+        }
     }
 
 private:
@@ -821,10 +853,18 @@ private:
                 }
             }
             if (fn && tid >= 0) {
-                int64_t r0 = (rows * tid) / n;
-                int64_t r1 = (rows * (tid + 1)) / n;
-                if (r1 > r0) (*fn)(tid, r0, r1);
+                std::exception_ptr local_exc;
+                try {
+                    int64_t r0 = (rows * tid) / n;
+                    int64_t r1 = (rows * (tid + 1)) / n;
+                    if (r1 > r0) (*fn)(tid, r0, r1);
+                } catch (...) {
+                    local_exc = std::current_exception();
+                }
                 std::lock_guard<std::mutex> lk(mu_);
+                if (local_exc && !task_exc_) {
+                    task_exc_ = std::move(local_exc);
+                }
                 if (--remaining_ == 0) {
                     cv_done_.notify_one();
                 }
@@ -837,6 +877,7 @@ private:
     std::condition_variable cv_work_;
     std::condition_variable cv_done_;
     const std::function<void(int, int64_t, int64_t)>* task_fn_ = nullptr;
+    std::exception_ptr task_exc_;
     int64_t total_rows_ = 0;
     int active_workers_ = 0;
     int remaining_ = 0;
@@ -847,25 +888,60 @@ private:
 
 /* ---- Safetensors Opened File Wrapper & LoRA Key Mapping ---- */
 
+static bool verify_non_overlapping_tensors(
+    const std::unordered_map<std::string, fdit::StTensorInfo>& tensors,
+    std::string& bad_key)
+{
+    using Entry = std::pair<const std::string, fdit::StTensorInfo>;
+    std::vector<const Entry*> ordered;
+    ordered.reserve(tensors.size());
+    for (const auto& kv : tensors) {
+        ordered.push_back(&kv);
+    }
+    /* Order zero-byte [x, x] before non-empty [x, y] at the same start offset. */
+    std::sort(ordered.begin(), ordered.end(), [](const Entry* a, const Entry* b) {
+        if (a->second.begin != b->second.begin) return a->second.begin < b->second.begin;
+        if (a->second.end != b->second.end) return a->second.end < b->second.end;
+        return a->first < b->first;
+    });
+    uint64_t prev_end = 0;
+    for (const Entry* e : ordered) {
+        if (e->second.end < e->second.begin || e->second.begin < prev_end) {
+            bad_key = e->first;
+            return false;
+        }
+        prev_end = e->second.end;
+    }
+    return true;
+}
+
 struct OpenStFile {
     std::string path;
     fdit::MappedFile map;
     uint64_t data_base_off = 0;
     std::unordered_map<std::string, fdit::StTensorInfo> tensors;
 
-    bool open(const char* p, char* err, size_t err_cap) {
+    int32_t open(const char* p, char* err, size_t err_cap) {
         path = p;
         if (!map.open_ro(p)) {
             set_err(err, err_cap, "cannot open safetensors file: %s", p);
-            return false;
+            return FDIT_LORA_ERR_IO;
         }
         if (!fdit::parse_safetensors_header(map.data, map.size, data_base_off, tensors)) {
             set_err(err, err_cap, "invalid safetensors header: %s", p);
             map.close_file();
             tensors.clear();
-            return false;
+            return FDIT_LORA_ERR_PARSE;
         }
-        return true;
+        std::string overlap_key;
+        if (!verify_non_overlapping_tensors(tensors, overlap_key)) {
+            set_err(err, err_cap, "overlapping safetensors data_offsets at %s in %s",
+                    overlap_key.c_str(), p);
+            map.close_file();
+            tensors.clear();
+            return FDIT_LORA_ERR_PARSE;
+        }
+        return FDIT_LORA_OK;
     }
 
     const uint8_t* ptr_of(const fdit::StTensorInfo& info) const {
@@ -1220,8 +1296,9 @@ static int32_t open_and_map_loras(
             fidx = pit->second;
         } else {
             auto nf = std::make_unique<OpenStFile>();
-            if (!nf->open(lora_paths[i], err, err_cap)) {
-                return (std::strstr(err, "header") != nullptr) ? FDIT_LORA_ERR_PARSE : FDIT_LORA_ERR_IO;
+            int32_t orc = nf->open(lora_paths[i], err, err_cap);
+            if (orc != FDIT_LORA_OK) {
+                return orc;
             }
             fidx = lora_files.size();
             lora_files.push_back(std::move(nf));
@@ -1954,17 +2031,28 @@ static bool prepare_layer_a(
     h_a_bufs.resize(entries.size());
     if (gpu) gpu->release_a_cache();
 
-    size_t total_a_bytes = 0;
+    uint64_t total_a_bytes_u64 = 0;
+    const uint64_t k_u64 = static_cast<uint64_t>(K);
+    const uint64_t max_sz = static_cast<uint64_t>((std::numeric_limits<size_t>::max)());
     for (const auto& e : entries) {
-        total_a_bytes += static_cast<size_t>(e.rank) * static_cast<size_t>(K) * sizeof(float);
+        uint64_t elems = 0;
+        uint64_t bytes = 0;
+        if (e.rank < 0 || K < 0 ||
+            !mul_u64_checked(static_cast<uint64_t>(e.rank), k_u64, elems) ||
+            !mul_u64_checked(elems, sizeof(float), bytes) ||
+            elems > max_sz ||
+            !add_u64_checked(total_a_bytes_u64, bytes, total_a_bytes_u64)) {
+            set_err(err, err_cap, "LoRA A matrix byte size overflow");
+            return false;
+        }
     }
-    const bool cache_all_gpu = (gpu != nullptr) && (total_a_bytes <= kMaxCachedABytes);
+    const bool cache_all_gpu = (gpu != nullptr) && (total_a_bytes_u64 <= static_cast<uint64_t>(kMaxCachedABytes));
 
     for (size_t ei = 0; ei < entries.size(); ++ei) {
         const LoraDeltaEntry& e = entries[ei];
         const OpenStFile& lf = *lora_files[e.file_idx];
         const fdit::StTensorInfo& ai = lf.tensors.at(e.down_key);
-        const size_t n = static_cast<size_t>(e.rank * K);
+        const size_t n = static_cast<size_t>(e.rank) * static_cast<size_t>(K);
         h_a_bufs[ei].resize(n);
         convert_to_f32(lf.ptr_of(ai), ai.dtype, n, h_a_bufs[ei].data());
         if (gpu && cache_all_gpu) {
@@ -1999,10 +2087,21 @@ static bool launch_gpu_tile(
     size_t err_cap)
 {
     const int64_t tm = tile.r1 - tile.r0;
-    size_t total_b_bytes = 0;
+    uint64_t total_b_bytes_u64 = 0;
+    const uint64_t max_sz = static_cast<uint64_t>((std::numeric_limits<size_t>::max)());
     for (size_t ei : tile.active_entries) {
-        total_b_bytes += static_cast<size_t>(tm) * static_cast<size_t>(entries[ei].rank) * sizeof(float);
+        uint64_t elems = 0;
+        uint64_t bytes = 0;
+        if (tm < 0 || entries[ei].rank < 0 ||
+            !mul_u64_checked(static_cast<uint64_t>(tm), static_cast<uint64_t>(entries[ei].rank), elems) ||
+            !mul_u64_checked(elems, sizeof(float), bytes) ||
+            !add_u64_checked(total_b_bytes_u64, bytes, total_b_bytes_u64) ||
+            total_b_bytes_u64 > max_sz) {
+            set_err(err, err_cap, "LoRA B tile byte size overflow");
+            return false;
+        }
     }
+    const size_t total_b_bytes = static_cast<size_t>(total_b_bytes_u64);
     if (!gpu.reserve_pinned_b(slot, total_b_bytes, err, err_cap)) {
         return false;
     }
@@ -2274,9 +2373,15 @@ static int32_t fold_i8_tensor(
             size_t run_end = ti;
 
             if (gpu) {
-                std::thread async_wr;
                 bool wr_ok = true;
                 char wr_err[256] = {};
+                std::thread async_wr;
+                struct ThreadJoiner {
+                    std::thread& t;
+                    ~ThreadJoiner() {
+                        if (t.joinable()) t.join();
+                    }
+                } wr_guard{async_wr};
                 auto join_wr = [&]() -> bool {
                     if (async_wr.joinable()) async_wr.join();
                     if (!wr_ok) {
@@ -2313,7 +2418,18 @@ static int32_t fold_i8_tensor(
                     const int8_t* wr_ptr = q_tile[cur].data();
                     if (k + 1 < run_end) {
                         async_wr = std::thread([&writer, wr_ptr, nb, &wr_ok, &wr_err]() {
-                            wr_ok = writer.write(wr_ptr, nb, wr_err, sizeof(wr_err));
+                            try {
+                                wr_ok = writer.write(wr_ptr, nb, wr_err, sizeof(wr_err));
+                            } catch (const std::bad_alloc&) {
+                                wr_ok = false;
+                                set_err(wr_err, sizeof(wr_err), "out of memory during async write");
+                            } catch (const std::exception& e) {
+                                wr_ok = false;
+                                set_err(wr_err, sizeof(wr_err), "async write error: %s", e.what());
+                            } catch (...) {
+                                wr_ok = false;
+                                set_err(wr_err, sizeof(wr_err), "unknown async write error");
+                            }
                         });
                     } else {
                         if (!writer.write(wr_ptr, nb, err, err_cap)) return FDIT_LORA_ERR_IO;
@@ -2556,25 +2672,37 @@ FDIT_API int32_t fdit_lora_parse_spec(
     if (!spec || !spec[0] || !out_path || out_path_cap == 0 || !out_strength) {
         return FDIT_LORA_ERR_INVALID_ARG;
     }
-    std::string s(spec);
-    float strength = 1.0f;
-    size_t colon = s.rfind(':');
-    /* Guard Windows drive letter prefix like "C:\..." (colon at index 1). */
-    if (colon != std::string::npos && colon > 1u && colon + 1u < s.size()) {
-        std::string tail = s.substr(colon + 1u);
-        char* endp = nullptr;
-        double v = std::strtod(tail.c_str(), &endp);
-        if (endp != tail.c_str() && *endp == '\0' && std::isfinite(v)) {
-            strength = static_cast<float>(v);
-            s.resize(colon);
+    try {
+        std::string s(spec);
+        float strength = 1.0f;
+        size_t colon = s.rfind(':');
+        /* Guard Windows drive letter prefix like "C:\..." (colon at index 1). */
+        if (colon != std::string::npos && colon > 1u && colon + 1u < s.size()) {
+            std::string tail = s.substr(colon + 1u);
+            char* endp = nullptr;
+            double v = std::strtod(tail.c_str(), &endp);
+            if (endp != tail.c_str() && *endp == '\0') {
+                float vf = static_cast<float>(v);
+                if (!std::isfinite(v) || !std::isfinite(vf)) {
+                    return FDIT_LORA_ERR_INVALID_ARG;
+                }
+                strength = vf;
+                s.resize(colon);
+            }
         }
-    }
-    if (s.empty() || s.size() + 1u > out_path_cap) {
+        if (s.empty() || s.size() + 1u > out_path_cap) {
+            return FDIT_LORA_ERR_INVALID_ARG;
+        }
+        std::memcpy(out_path, s.data(), s.size() + 1u);
+        *out_strength = strength;
+        return FDIT_LORA_OK;
+    } catch (const std::bad_alloc&) {
+        return FDIT_LORA_ERR_OOM;
+    } catch (const std::exception&) {
+        return FDIT_LORA_ERR_INVALID_ARG;
+    } catch (...) {
         return FDIT_LORA_ERR_INVALID_ARG;
     }
-    std::memcpy(out_path, s.data(), s.size() + 1u);
-    *out_strength = strength;
-    return FDIT_LORA_OK;
 }
 
 FDIT_API int32_t fdit_lora_fold_dry_run(
@@ -2594,26 +2722,38 @@ FDIT_API int32_t fdit_lora_fold_dry_run(
         set_err(err_buf, err_cap, "invalid arguments to fdit_lora_fold_dry_run");
         return FDIT_LORA_ERR_INVALID_ARG;
     }
-    char local_err[256] = {};
-    OpenStFile base;
-    if (!base.open(base_path, local_err, sizeof(local_err))) {
-        set_err(err_buf, err_cap, "%s", local_err);
-        return (std::strstr(local_err, "header") != nullptr) ? FDIT_LORA_ERR_PARSE : FDIT_LORA_ERR_IO;
+    try {
+        char local_err[256] = {};
+        OpenStFile base;
+        int32_t orc = base.open(base_path, local_err, sizeof(local_err));
+        if (orc != FDIT_LORA_OK) {
+            set_err(err_buf, err_cap, "%s", local_err);
+            return orc;
+        }
+        std::vector<std::unique_ptr<OpenStFile>> lora_files;
+        std::unordered_map<std::string, std::vector<LoraDeltaEntry>> mapped;
+        std::vector<std::string> unmapped;
+        int32_t mapped_total = 0;
+        int32_t rc = open_and_map_loras(base, lora_paths, lora_strengths, lora_count,
+                                        lora_files, mapped, unmapped, mapped_total,
+                                        local_err, sizeof(local_err));
+        if (rc != FDIT_LORA_OK) {
+            set_err(err_buf, err_cap, "%s", local_err);
+            return rc;
+        }
+        if (out_mapped) *out_mapped = mapped_total;
+        if (out_unmapped) *out_unmapped = static_cast<int32_t>(unmapped.size());
+        return FDIT_LORA_OK;
+    } catch (const std::bad_alloc&) {
+        set_err(err_buf, err_cap, "out of memory");
+        return FDIT_LORA_ERR_OOM;
+    } catch (const std::exception& e) {
+        set_err(err_buf, err_cap, "internal error: %s", e.what());
+        return FDIT_LORA_ERR_IO;
+    } catch (...) {
+        set_err(err_buf, err_cap, "unknown internal error");
+        return FDIT_LORA_ERR_IO;
     }
-    std::vector<std::unique_ptr<OpenStFile>> lora_files;
-    std::unordered_map<std::string, std::vector<LoraDeltaEntry>> mapped;
-    std::vector<std::string> unmapped;
-    int32_t mapped_total = 0;
-    int32_t rc = open_and_map_loras(base, lora_paths, lora_strengths, lora_count,
-                                    lora_files, mapped, unmapped, mapped_total,
-                                    local_err, sizeof(local_err));
-    if (rc != FDIT_LORA_OK) {
-        set_err(err_buf, err_cap, "%s", local_err);
-        return rc;
-    }
-    if (out_mapped) *out_mapped = mapped_total;
-    if (out_unmapped) *out_unmapped = static_cast<int32_t>(unmapped.size());
-    return FDIT_LORA_OK;
 }
 
 FDIT_API int32_t fdit_lora_fold_convrot(
@@ -2632,13 +2772,14 @@ FDIT_API int32_t fdit_lora_fold_convrot(
     FditLoraFoldStats stats{};
     stats.min_cos = 1.0;
 
-    auto finish = [&](int32_t code) -> int32_t {
+    auto finish = [&](int32_t code) noexcept -> int32_t {
         const auto t_end = std::chrono::steady_clock::now();
         stats.elapsed_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
         if (out_stats) *out_stats = stats;
         return code;
     };
 
+    try {
     if (!base_path || !base_path[0] || !out_path || !out_path[0] || !lora_paths || lora_count <= 0) {
         set_err(stats.error_msg, sizeof(stats.error_msg),
                 "invalid arguments (base_path, out_path, lora_paths, lora_count > 0 required)");
@@ -2672,11 +2813,9 @@ FDIT_API int32_t fdit_lora_fold_convrot(
 
     /* 1. Open and validate base checkpoint + raw __metadata__. */
     OpenStFile base;
-    if (!base.open(base_path, stats.error_msg, sizeof(stats.error_msg))) {
-        int32_t rc = (std::strstr(stats.error_msg, "header") != nullptr)
-                         ? FDIT_LORA_ERR_PARSE
-                         : FDIT_LORA_ERR_IO;
-        return finish(rc);
+    int32_t base_rc = base.open(base_path, stats.error_msg, sizeof(stats.error_msg));
+    if (base_rc != FDIT_LORA_OK) {
+        return finish(base_rc);
     }
     std::string raw_meta;
     if (!extract_raw_metadata_json(base.map.data, base.map.size, raw_meta)) {
@@ -2695,12 +2834,24 @@ FDIT_API int32_t fdit_lora_fold_convrot(
         }
         ordered_keys.push_back(kv.first);
     }
-    /* Sort by source file offset for strictly sequential mmap reads on disk. */
+    /* Sort by source file offset (zero-byte [x, x] before [x, y]) for strictly sequential mmap reads. */
     std::sort(ordered_keys.begin(), ordered_keys.end(), [&](const std::string& a, const std::string& b) {
         const auto& ia = base.tensors.at(a);
         const auto& ib = base.tensors.at(b);
-        return (ia.begin != ib.begin) ? (ia.begin < ib.begin) : (a < b);
+        if (ia.begin != ib.begin) return ia.begin < ib.begin;
+        if (ia.end != ib.end) return ia.end < ib.end;
+        return a < b;
     });
+    uint64_t prev_end = 0;
+    for (const std::string& k : ordered_keys) {
+        const auto& info = base.tensors.at(k);
+        if (info.begin < prev_end) {
+            set_err(stats.error_msg, sizeof(stats.error_msg),
+                    "overlapping base data_offsets at tensor: %s", k.c_str());
+            return finish(FDIT_LORA_ERR_PARSE);
+        }
+        prev_end = info.end;
+    }
     stats.total_base_tensors = static_cast<int32_t>(ordered_keys.size());
 
     /* 2. Open and map all LoRA adapters (fail-closed BEFORE any GPU alloc or disk write!). */
@@ -3006,6 +3157,16 @@ FDIT_API int32_t fdit_lora_fold_convrot(
     stats.max_rel_frob_err = max_rel_frob;
     stats.out_size_bytes = final_bytes;
     return finish(FDIT_LORA_OK);
+    } catch (const std::bad_alloc&) {
+        set_err(stats.error_msg, sizeof(stats.error_msg), "out of memory");
+        return finish(FDIT_LORA_ERR_OOM);
+    } catch (const std::exception& e) {
+        set_err(stats.error_msg, sizeof(stats.error_msg), "internal error: %s", e.what());
+        return finish(FDIT_LORA_ERR_IO);
+    } catch (...) {
+        set_err(stats.error_msg, sizeof(stats.error_msg), "unknown internal error");
+        return finish(FDIT_LORA_ERR_IO);
+    }
 }
 
 } /* extern "C" */

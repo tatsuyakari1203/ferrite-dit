@@ -11,6 +11,7 @@
  *
  * Usage:
  *   /tmp/test_lora_fold            (unit + synthetic GPU/CPU + negative/leak tests)
+ *   /tmp/test_lora_fold --cpu      (strictly CPU-only; never initializes CUDA)
  *   /tmp/test_lora_fold --live     (also runs 9.4 GB Klein 9B parity vs Python folded files)
  *   /tmp/test_lora_fold --live --keep-dx /tmp/fdit_dx_verify.safetensors
  */
@@ -279,6 +280,14 @@ static bool test_parse_spec() {
 
     EXPECT(fdit_lora_parse_spec("", p, sizeof(p), &s) == FDIT_LORA_ERR_INVALID_ARG, "empty spec");
     EXPECT(fdit_lora_parse_spec("abcd.safetensors", p, 4, &s) == FDIT_LORA_ERR_INVALID_ARG, "tiny buf");
+    EXPECT(fdit_lora_parse_spec("x.safetensors:1e40", p, sizeof(p), &s) == FDIT_LORA_ERR_INVALID_ARG,
+           "float +inf overflow rejected");
+    EXPECT(fdit_lora_parse_spec("x.safetensors:-1e40", p, sizeof(p), &s) == FDIT_LORA_ERR_INVALID_ARG,
+           "float -inf overflow rejected");
+    EXPECT(fdit_lora_parse_spec("x.safetensors:1e400", p, sizeof(p), &s) == FDIT_LORA_ERR_INVALID_ARG,
+           "double inf overflow rejected");
+    EXPECT(fdit_lora_parse_spec("x.safetensors:nan", p, sizeof(p), &s) == FDIT_LORA_ERR_INVALID_ARG,
+           "nan suffix rejected");
     std::printf("[PASS] test_parse_spec\n");
     return true;
 }
@@ -434,13 +443,15 @@ static bool test_synthetic_formats_and_parity(const fs::path& dir, bool has_gpu)
     fs::path l2_p = dir / "syn_l2_kohya.safetensors";
     EXPECT(write_safetensors(l2_p, l2_entries), "write syn_l2");
 
-    const char* lpaths[2] = {l1_p.c_str(), l2_p.c_str()};
+    const std::string l1_s = l1_p.string();
+    const std::string l2_s = l2_p.string();
+    const char* lpaths[2] = {l1_s.c_str(), l2_s.c_str()};
     const float lstrs[2]  = {0.80f, 0.50f};
 
     /* Dry run check. */
     int32_t dm = -1, du = -1;
     char derr[256] = {};
-    EXPECT(fdit_lora_fold_dry_run(base_p.c_str(), lpaths, lstrs, 2, &dm, &du, derr, sizeof(derr)) == FDIT_LORA_OK,
+    EXPECT(fdit_lora_fold_dry_run(base_p.string().c_str(), lpaths, lstrs, 2, &dm, &du, derr, sizeof(derr)) == FDIT_LORA_OK,
            "dry_run failed: %s", derr);
     EXPECT(dm == 9 && du == 0, "dry_run expected 9/0 got %d/%d", dm, du);
 
@@ -458,8 +469,8 @@ static bool test_synthetic_formats_and_parity(const fs::path& dir, bool has_gpu)
     opts.force_cpu = 1;
     CbTrace trace{};
     FditLoraFoldStats st_cpu{};
-    int32_t rc = fdit_lora_fold_convrot(base_p.c_str(), lpaths, lstrs, 2,
-                                        out_cpu_rtn.c_str(), &opts, progress_cb, &trace, &st_cpu);
+    int32_t rc = fdit_lora_fold_convrot(base_p.string().c_str(), lpaths, lstrs, 2,
+                                        out_cpu_rtn.string().c_str(), &opts, progress_cb, &trace, &st_cpu);
     EXPECT(rc == FDIT_LORA_OK, "cpu rtn fold failed: %s", st_cpu.error_msg);
     EXPECT(st_cpu.mapped_count == 9 && st_cpu.unmapped_count == 0, "mapped=%d unmapped=%d",
            st_cpu.mapped_count, st_cpu.unmapped_count);
@@ -502,7 +513,7 @@ static bool test_synthetic_formats_and_parity(const fs::path& dir, bool has_gpu)
     /* Verify header __metadata__ verbatim, unmodified tensor bit-identical, and oracle cosine! */
     auto verify_out_file = [&](const fs::path& p, const char* tag) -> bool {
         fdit::MappedFile mf;
-        EXPECT(mf.open_ro(p.c_str()), "%s open failed", tag);
+        EXPECT(mf.open_ro(p.string().c_str()), "%s open failed", tag);
         uint64_t hlen = 0;
         std::memcpy(&hlen, mf.data, 8u);
         std::string hdr_str(reinterpret_cast<const char*>(mf.data + 8), static_cast<size_t>(hlen));
@@ -579,8 +590,8 @@ static bool test_synthetic_formats_and_parity(const fs::path& dir, bool has_gpu)
     if (has_gpu) {
         opts.force_cpu = 0;
         FditLoraFoldStats st_gpu{};
-        rc = fdit_lora_fold_convrot(base_p.c_str(), lpaths, lstrs, 2,
-                                    out_gpu_rtn.c_str(), &opts, nullptr, nullptr, &st_gpu);
+        rc = fdit_lora_fold_convrot(base_p.string().c_str(), lpaths, lstrs, 2,
+                                    out_gpu_rtn.string().c_str(), &opts, nullptr, nullptr, &st_gpu);
         EXPECT(rc == FDIT_LORA_OK, "gpu rtn fold failed: %s", st_gpu.error_msg);
         EXPECT(st_gpu.min_cos >= 0.9999, "gpu min_cos=%.6f", st_gpu.min_cos);
         EXPECT(st_gpu.peak_vram_bytes < 512ULL * 1024ULL * 1024ULL,
@@ -593,20 +604,22 @@ static bool test_synthetic_formats_and_parity(const fs::path& dir, bool has_gpu)
     opts.force_cpu = has_gpu ? 0 : 1;
     opts.seed = 0;
     opts.num_threads = 1;
-    EXPECT(fdit_lora_fold_convrot(base_p.c_str(), lpaths, lstrs, 2,
-                                  out_sto_a.c_str(), &opts, nullptr, nullptr, nullptr) == FDIT_LORA_OK,
+    EXPECT(fdit_lora_fold_convrot(base_p.string().c_str(), lpaths, lstrs, 2,
+                                  out_sto_a.string().c_str(), &opts, nullptr, nullptr, nullptr) == FDIT_LORA_OK,
            "sto run A");
     opts.num_threads = 4;
-    EXPECT(fdit_lora_fold_convrot(base_p.c_str(), lpaths, lstrs, 2,
-                                  out_sto_b.c_str(), &opts, nullptr, nullptr, nullptr) == FDIT_LORA_OK,
+    EXPECT(fdit_lora_fold_convrot(base_p.string().c_str(), lpaths, lstrs, 2,
+                                  out_sto_b.string().c_str(), &opts, nullptr, nullptr, nullptr) == FDIT_LORA_OK,
            "sto run B");
     opts.seed = 42u;
-    EXPECT(fdit_lora_fold_convrot(base_p.c_str(), lpaths, lstrs, 2,
-                                  out_sto_c.c_str(), &opts, nullptr, nullptr, nullptr) == FDIT_LORA_OK,
+    EXPECT(fdit_lora_fold_convrot(base_p.string().c_str(), lpaths, lstrs, 2,
+                                  out_sto_c.string().c_str(), &opts, nullptr, nullptr, nullptr) == FDIT_LORA_OK,
            "sto run C");
 
     fdit::MappedFile ma, mb, mc;
-    EXPECT(ma.open_ro(out_sto_a.c_str()) && mb.open_ro(out_sto_b.c_str()) && mc.open_ro(out_sto_c.c_str()),
+    EXPECT(ma.open_ro(out_sto_a.string().c_str()) &&
+           mb.open_ro(out_sto_b.string().c_str()) &&
+           mc.open_ro(out_sto_c.string().c_str()),
            "open sto outputs");
     EXPECT(ma.size == mb.size && std::memcmp(ma.data, mb.data, ma.size) == 0,
            "stochastic rounding not deterministic across thread counts (1 vs 4)!");
@@ -624,35 +637,40 @@ static bool test_negative_and_zero_leak(const fs::path& dir, bool has_gpu) {
     fs::path base_p = dir / "syn_base.safetensors";
     fs::path l1_p = dir / "syn_l1.safetensors";
     fs::path out_p = dir / "neg_out.safetensors";
-    const char* lp_ok[1] = {l1_p.c_str()};
+    const std::string base_s = base_p.string();
+    const std::string l1_s = l1_p.string();
+    const std::string out_s = out_p.string();
+    const char* lp_ok[1] = {l1_s.c_str()};
     float s_ok[1] = {0.5f};
     FditLoraFoldStats st{};
 
     size_t vram_free_0 = has_gpu ? query_vram_free() : 0;
 
     /* Invalid args */
-    EXPECT(fdit_lora_fold_convrot(nullptr, lp_ok, s_ok, 1, out_p.c_str(), nullptr, nullptr, nullptr, &st)
+    EXPECT(fdit_lora_fold_convrot(nullptr, lp_ok, s_ok, 1, out_s.c_str(), nullptr, nullptr, nullptr, &st)
            == FDIT_LORA_ERR_INVALID_ARG, "null base");
-    EXPECT(fdit_lora_fold_convrot(base_p.c_str(), lp_ok, s_ok, 0, out_p.c_str(), nullptr, nullptr, nullptr, &st)
+    EXPECT(fdit_lora_fold_convrot(base_s.c_str(), lp_ok, s_ok, 0, out_s.c_str(), nullptr, nullptr, nullptr, &st)
            == FDIT_LORA_ERR_INVALID_ARG, "zero count");
     float s_nan[1] = {std::nanf("")};
-    EXPECT(fdit_lora_fold_convrot(base_p.c_str(), lp_ok, s_nan, 1, out_p.c_str(), nullptr, nullptr, nullptr, &st)
+    EXPECT(fdit_lora_fold_convrot(base_s.c_str(), lp_ok, s_nan, 1, out_s.c_str(), nullptr, nullptr, nullptr, &st)
            == FDIT_LORA_ERR_INVALID_ARG, "nan strength");
-    EXPECT(fdit_lora_fold_convrot(base_p.c_str(), lp_ok, s_ok, 1, base_p.c_str(), nullptr, nullptr, nullptr, &st)
+    EXPECT(fdit_lora_fold_convrot(base_s.c_str(), lp_ok, s_ok, 1, base_s.c_str(), nullptr, nullptr, nullptr, &st)
            == FDIT_LORA_ERR_INVALID_ARG, "overwrite base");
+    EXPECT(fdit_lora_fold_convrot(base_s.c_str(), lp_ok, s_ok, 1, l1_s.c_str(), nullptr, nullptr, nullptr, &st)
+           == FDIT_LORA_ERR_INVALID_ARG, "overwrite lora_paths[0]");
     FditLoraFoldOptions bad_opt{};
     fdit_lora_fold_options_default(&bad_opt);
     bad_opt.rounding_mode = 99;
-    EXPECT(fdit_lora_fold_convrot(base_p.c_str(), lp_ok, s_ok, 1, out_p.c_str(), &bad_opt, nullptr, nullptr, &st)
+    EXPECT(fdit_lora_fold_convrot(base_s.c_str(), lp_ok, s_ok, 1, out_s.c_str(), &bad_opt, nullptr, nullptr, &st)
            == FDIT_LORA_ERR_INVALID_ARG, "bad rounding mode");
 
     /* Missing files */
-    EXPECT(fdit_lora_fold_convrot((dir / "nope.safetensors").c_str(), lp_ok, s_ok, 1,
-                                  out_p.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_IO,
+    EXPECT(fdit_lora_fold_convrot((dir / "nope.safetensors").string().c_str(), lp_ok, s_ok, 1,
+                                  out_s.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_IO,
            "missing base");
     const char* lp_miss[1] = {"/nonexistent_fdit_dir/nope.safetensors"};
-    EXPECT(fdit_lora_fold_convrot(base_p.c_str(), lp_miss, s_ok, 1,
-                                  out_p.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_IO,
+    EXPECT(fdit_lora_fold_convrot(base_s.c_str(), lp_miss, s_ok, 1,
+                                  out_s.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_IO,
            "missing lora");
 
     /* Corrupt / truncated safetensors header */
@@ -663,13 +681,66 @@ static bool test_negative_and_zero_leak(const fs::path& dir, bool has_gpu) {
         f.write(reinterpret_cast<const char*>(&bad_len), 8);
         f.write("{bad", 4);
     }
-    const char* lp_cor[1] = {corrupt_p.c_str()};
-    EXPECT(fdit_lora_fold_convrot(corrupt_p.c_str(), lp_ok, s_ok, 1,
-                                  out_p.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_PARSE,
+    const std::string corrupt_s = corrupt_p.string();
+    const char* lp_cor[1] = {corrupt_s.c_str()};
+    EXPECT(fdit_lora_fold_convrot(corrupt_s.c_str(), lp_ok, s_ok, 1,
+                                  out_s.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_PARSE,
            "corrupt base");
-    EXPECT(fdit_lora_fold_convrot(base_p.c_str(), lp_cor, s_ok, 1,
-                                  out_p.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_PARSE,
+    EXPECT(fdit_lora_fold_convrot(base_s.c_str(), lp_cor, s_ok, 1,
+                                  out_s.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_PARSE,
            "corrupt lora");
+
+    /* Overlapping data_offsets zip-bomb guard (both base and LoRA) + valid zero-byte [0, 0] tensor */
+    auto write_raw_st = [](const fs::path& dst, const std::string& hdr_json, size_t payload_bytes) {
+        std::ofstream f(dst, std::ios::binary | std::ios::trunc);
+        uint64_t hlen = static_cast<uint64_t>(hdr_json.size());
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hdr_json.data(), static_cast<std::streamsize>(hdr_json.size()));
+        std::vector<char> zeros(payload_bytes, 0);
+        if (!zeros.empty()) f.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+        return f.good();
+    };
+    fs::path overlap_base_p = dir / "overlap_base.safetensors";
+    EXPECT(write_raw_st(overlap_base_p,
+                        "{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]},"
+                        "\"b\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[8,24]}}",
+                        24u),
+           "write overlap_base");
+    EXPECT(fdit_lora_fold_convrot(overlap_base_p.string().c_str(), lp_ok, s_ok, 1,
+                                  out_s.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_PARSE,
+           "overlapping base data_offsets rejected");
+    int32_t ov_m = 0, ov_u = 0;
+    EXPECT(fdit_lora_fold_dry_run(overlap_base_p.string().c_str(), lp_ok, s_ok, 1,
+                                  &ov_m, &ov_u, nullptr, 0) == FDIT_LORA_ERR_PARSE,
+           "dry_run overlapping base rejected");
+
+    fs::path overlap_lora_p = dir / "overlap_lora.safetensors";
+    EXPECT(write_raw_st(overlap_lora_p,
+                        "{\"img_in.lora_A.weight\":{\"dtype\":\"F32\",\"shape\":[1,4],\"data_offsets\":[0,16]},"
+                        "\"img_in.lora_B.weight\":{\"dtype\":\"F32\",\"shape\":[4,1],\"data_offsets\":[0,16]}}",
+                        16u),
+           "write overlap_lora");
+    const std::string overlap_lora_s = overlap_lora_p.string();
+    const char* lp_ov[1] = {overlap_lora_s.c_str()};
+    EXPECT(fdit_lora_fold_convrot(base_s.c_str(), lp_ov, s_ok, 1,
+                                  out_s.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_PARSE,
+           "overlapping lora data_offsets rejected");
+
+    /* Valid zero-byte [0, 0] tensor sharing start offset with non-empty [0, 16] tensor (sorted after by name). */
+    fs::path zerob_base_p = dir / "zerobyte_base.safetensors";
+    EXPECT(write_raw_st(zerob_base_p,
+                        "{\"a_nonempty\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]},"
+                        "\"z_empty\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0]}}",
+                        16u),
+           "write zerobyte_base");
+    FditLoraFoldOptions zb_opt{};
+    fdit_lora_fold_options_default(&zb_opt);
+    zb_opt.force_cpu = 1;
+    zb_opt.allow_unmapped = 1;
+    EXPECT(fdit_lora_fold_convrot(zerob_base_p.string().c_str(), lp_ok, s_ok, 1,
+                                  out_s.c_str(), &zb_opt, nullptr, nullptr, &st) == FDIT_LORA_OK,
+           "zero-byte [0,0] tensor should stay valid: %s", st.error_msg);
+    fs::remove(out_p);
 
     /* Unmapped LoRA key (fail-closed by default, allowed when allow_unmapped=1) */
     fs::path unmap_p = dir / "unmap_lora.safetensors";
@@ -677,16 +748,17 @@ static bool test_negative_and_zero_leak(const fs::path& dir, bool has_gpu) {
         make_f32("double_blocks.99.ghost.lora_A.weight", {4, 256}, std::vector<float>(1024, 0.0f)),
         make_f32("double_blocks.99.ghost.lora_B.weight", {256, 4}, std::vector<float>(1024, 0.0f)),
     }), "write unmap_lora");
-    const char* lp_unm[1] = {unmap_p.c_str()};
-    EXPECT(fdit_lora_fold_convrot(base_p.c_str(), lp_unm, s_ok, 1,
-                                  out_p.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_UNMAPPED,
+    const std::string unmap_s = unmap_p.string();
+    const char* lp_unm[1] = {unmap_s.c_str()};
+    EXPECT(fdit_lora_fold_convrot(base_s.c_str(), lp_unm, s_ok, 1,
+                                  out_s.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_UNMAPPED,
            "unmapped fail-closed");
     EXPECT(st.unmapped_count == 1 && st.error_msg[0] != '\0', "unmapped count/msg");
     FditLoraFoldOptions allow_opt{};
     fdit_lora_fold_options_default(&allow_opt);
     allow_opt.allow_unmapped = 1;
-    EXPECT(fdit_lora_fold_convrot(base_p.c_str(), lp_unm, s_ok, 1,
-                                  out_p.c_str(), &allow_opt, nullptr, nullptr, &st) == FDIT_LORA_OK,
+    EXPECT(fdit_lora_fold_convrot(base_s.c_str(), lp_unm, s_ok, 1,
+                                  out_s.c_str(), &allow_opt, nullptr, nullptr, &st) == FDIT_LORA_OK,
            "unmapped allow: %s", st.error_msg);
     EXPECT(st.mapped_count == 0 && st.unmapped_count == 1, "allow counts");
     fs::remove(out_p);
@@ -697,9 +769,10 @@ static bool test_negative_and_zero_leak(const fs::path& dir, bool has_gpu) {
         make_f32("img_in.lora_A.weight", {4, 128}, std::vector<float>(512, 0.0f)),
         make_f32("img_in.lora_B.weight", {24, 4}, std::vector<float>(96, 0.0f)),
     }), "write badshape");
-    const char* lp_bs[1] = {badshape_p.c_str()};
-    EXPECT(fdit_lora_fold_convrot(base_p.c_str(), lp_bs, s_ok, 1,
-                                  out_p.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_SHAPE,
+    const std::string badshape_s = badshape_p.string();
+    const char* lp_bs[1] = {badshape_s.c_str()};
+    EXPECT(fdit_lora_fold_convrot(base_s.c_str(), lp_bs, s_ok, 1,
+                                  out_s.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_SHAPE,
            "shape mismatch");
 
     /* Missing paired up weight */
@@ -707,9 +780,10 @@ static bool test_negative_and_zero_leak(const fs::path& dir, bool has_gpu) {
     EXPECT(write_safetensors(nopair_p, {
         make_f32("img_in.lora_down.weight", {4, 256}, std::vector<float>(1024, 0.0f)),
     }), "write nopair");
-    const char* lp_np[1] = {nopair_p.c_str()};
-    EXPECT(fdit_lora_fold_convrot(base_p.c_str(), lp_np, s_ok, 1,
-                                  out_p.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_PARSE,
+    const std::string nopair_s = nopair_p.string();
+    const char* lp_np[1] = {nopair_s.c_str()};
+    EXPECT(fdit_lora_fold_convrot(base_s.c_str(), lp_np, s_ok, 1,
+                                  out_s.c_str(), nullptr, nullptr, nullptr, &st) == FDIT_LORA_ERR_PARSE,
            "missing up pair");
 
     /* Read-only directory target + non-existent parent directory */
@@ -717,14 +791,14 @@ static bool test_negative_and_zero_leak(const fs::path& dir, bool has_gpu) {
     fs::create_directories(ro_dir);
     fs::permissions(ro_dir, fs::perms::owner_read | fs::perms::owner_exec, fs::perm_options::replace);
     fs::path ro_out = ro_dir / "out.safetensors";
-    int32_t rc_ro = fdit_lora_fold_convrot(base_p.c_str(), lp_ok, s_ok, 1,
-                                           ro_out.c_str(), nullptr, nullptr, nullptr, &st);
+    int32_t rc_ro = fdit_lora_fold_convrot(base_s.c_str(), lp_ok, s_ok, 1,
+                                           ro_out.string().c_str(), nullptr, nullptr, nullptr, &st);
     fs::permissions(ro_dir, fs::perms::owner_all, fs::perm_options::replace);
     EXPECT(rc_ro == FDIT_LORA_ERR_IO, "read-only dir should fail IO, got %d", rc_ro);
     EXPECT(!fs::exists(ro_out), "ro_out must not exist");
 
-    int32_t rc_nodir = fdit_lora_fold_convrot(base_p.c_str(), lp_ok, s_ok, 1,
-                                              (dir / "no_such_subdir" / "x.safetensors").c_str(),
+    int32_t rc_nodir = fdit_lora_fold_convrot(base_s.c_str(), lp_ok, s_ok, 1,
+                                              (dir / "no_such_subdir" / "x.safetensors").string().c_str(),
                                               nullptr, nullptr, nullptr, &st);
     EXPECT(rc_nodir == FDIT_LORA_ERR_IO, "missing parent dir should fail IO");
 
@@ -966,17 +1040,20 @@ static bool test_live_klein9b(const std::string& keep_dx_path) {
 
 int main(int argc, char** argv) {
     bool run_live = false;
+    bool force_cpu_only = false;
     std::string keep_dx;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--live") == 0) {
             run_live = true;
+        } else if (std::strcmp(argv[i], "--cpu") == 0) {
+            force_cpu_only = true;
         } else if (std::strcmp(argv[i], "--keep-dx") == 0 && i + 1 < argc) {
             keep_dx = argv[++i];
         }
     }
 
     int dev_cnt = 0;
-    bool has_gpu = (cudaGetDeviceCount(&dev_cnt) == cudaSuccess && dev_cnt > 0);
+    bool has_gpu = !force_cpu_only && (cudaGetDeviceCount(&dev_cnt) == cudaSuccess && dev_cnt > 0);
     if (has_gpu) {
         /* Prime primary CUDA context once so leak check measures folder allocations cleanly. */
         (void)cudaFree(nullptr);
