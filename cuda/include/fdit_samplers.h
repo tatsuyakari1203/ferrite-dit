@@ -333,6 +333,93 @@ FDIT_API int32_t fdit_rf_renoise_f32(
     int64_t n,
     cudaStream_t stream);
 
+/* ---- 5. FM-36 E1-v2c Slice 1: LanPaint-RF (arXiv:2502.03491) + SARG guidance ---- */
+
+/* LanPaint-RF inner-loop config (pure C11). Ranges are enforced by
+ * fdit_lanpaint_plan_step (negative return on violation). */
+typedef struct FditLanPaintConfig {
+    int32_t num_inner_steps; /* [0..64], default 3 */
+    double  step_size;       /* [0, 2], default 0.20 (inner OU step h) */
+    double  friction;        /* (0, 1000], default 15.0 (FLD friction G) */
+    double  lambda;          /* [-1, 32], default 5.0 (BiG weight; <= 0 disables BiG) */
+    double  beta;            /* [0, 4], default 1.0 (y-system step ratio h_y = beta*h) */
+    double  sigma_min;       /* (0, 1], default 0.20 */
+    double  sigma_max;       /* [sigma_min, 1], default 0.92 */
+    double  noise_scale;     /* [0, 2], default 1.0 */
+    double  big_score_clip;  /* default 3.0 (BiG push clip scale; <= 0 disables clipping) */
+} FditLanPaintConfig;
+
+/* FP64 planner output for one LanPaint-RF inner step. Phi_* are the exact
+ * exponential-integrator transition matrices (x-system at h, y-system at
+ * h_y = beta*h) and L_* their cancellation-free Cholesky factors of
+ * I_2 - Phi*Phi^T (unit diffusion), so ||Phi*Phi^T + L*L^T - I||_max ~ 0.
+ * active == 0 is a strict 0-ULP bypass (NULL v_ptr/y0/q_in/q_out allowed) and
+ * carries num_inner_steps == 0. big_dev_max == big_score_clip * sigma.
+ * lock_known_zero_ulp == 1 (beta == 0) enables strict bitwise mask locking. */
+typedef struct FditLanPaintStepPlan {
+    double sigma, one_minus_sigma;
+    double lambda_eff, noise_scale, big_dev_max;
+    double phi00_x, phi01_x, phi10_x, phi11_x;
+    double l00_x, l10_x, l11_x;
+    double phi00_y, phi01_y, phi10_y, phi11_y;
+    double l00_y, l10_y, l11_y;
+    int32_t active, num_inner_steps, lock_known_zero_ulp;
+} FditLanPaintStepPlan;
+
+FDIT_API void fdit_lanpaint_default_config(FditLanPaintConfig* out_cfg);
+
+/* Plans one inner step at flow sigma in [cfg->sigma_min, cfg->sigma_max].
+ * Returns 0 on success, -1 on NULL, -2 on invalid config/sigma/coefficients,
+ * -99 on unexpected exception. */
+FDIT_API int32_t fdit_lanpaint_plan_step(
+    const FditLanPaintConfig* cfg,
+    double sigma,
+    FditLanPaintStepPlan* out_plan);
+
+/* One LanPaint-RF inner step over n = channels * mask_hw latent elements.
+ * z_in/q_in may alias z_out/q_out exactly (in-place); partial overlaps rejected.
+ * v_ptr is FP32 or BF16 (v_is_bf16). mask_lat_f32 [mask_hw] broadcasts over
+ * channels; where lock_known_zero_ulp && (m <= 0 || !isfinite(m)) the element
+ * is a strict 0-ULP bitwise copy of z_in/q_in. In the blend path m == 1 selects
+ * the x-system and m == 0 the BiG y-system (no mask => y-system). y0_f32 may be
+ * NULL when lambda_eff <= 0 (BiG disabled). reset_momentum != 0 zeroes q.
+ * Box-Muller noise via Philox4x32-10 (zero noise VRAM, graph-capture safe). */
+FDIT_API int32_t fdit_lanpaint_inner_step_f32(
+    const FditLanPaintStepPlan* plan,
+    const float* z_in_f32,
+    const float* q_in_f32,
+    const void* v_ptr,
+    int32_t v_is_bf16,
+    const float* y0_f32,
+    const float* mask_lat_f32,
+    int32_t mask_hw,
+    int32_t channels,
+    int32_t reset_momentum,
+    uint64_t seed,
+    uint64_t subsequence,
+    float* z_out_f32,
+    float* q_out_f32,
+    void* z_next_bf16,
+    int64_t n,
+    cudaStream_t stream);
+
+/* SARG guidance: v_out = v_base + rm_guidance_scale * m * clip(v_aas - v_base, +/-diff_clip).
+ * Where rm_guidance_scale == 0 or (m <= 0 || !isfinite(m)) the element is a raw
+ * bit-copy of v_base. spatial_mask_f32 [mask_hw] broadcasts over channels. */
+FDIT_API int32_t fdit_guidance_sarg_f32(
+    const void* v_base_ptr,
+    const void* v_aas_ptr,
+    int32_t v_is_bf16,
+    float rm_guidance_scale,
+    float diff_clip,
+    const float* spatial_mask_f32,
+    int32_t mask_hw,
+    int32_t channels,
+    float* v_out_f32,
+    void* v_out_bf16,
+    int64_t n,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

@@ -866,6 +866,286 @@ static bool validate_sampler_config(const FditSamplerConfig& c) {
     return true;
 }
 
+/* ---- FM-36 E1-v2c Slice 1: LanPaint-RF (arXiv:2502.03491) planner + kernels ---- */
+
+static bool validate_lanpaint_config(const FditLanPaintConfig& c) {
+    if (c.num_inner_steps < 0 || c.num_inner_steps > 64) return false;
+    if (!std::isfinite(c.step_size) || c.step_size < 0.0 || c.step_size > 2.0) return false;
+    if (!std::isfinite(c.friction) || c.friction <= 0.0 || c.friction > 1000.0) return false;
+    if (!std::isfinite(c.lambda) || c.lambda < -1.0 || c.lambda > 32.0) return false;
+    if (!std::isfinite(c.beta) || c.beta < 0.0 || c.beta > 4.0) return false;
+    if (!std::isfinite(c.sigma_min) || c.sigma_min <= 0.0 || c.sigma_min > 1.0) return false;
+    if (!std::isfinite(c.sigma_max) || c.sigma_max < c.sigma_min || c.sigma_max > 1.0) return false;
+    if (!std::isfinite(c.noise_scale) || c.noise_scale < 0.0 || c.noise_scale > 2.0) return false;
+    /* big_score_clip <= 0 is legal: the kernel treats bdmax <= 0 as "unclipped BiG". */
+    if (!std::isfinite(c.big_score_clip)) return false;
+    return true;
+}
+
+static inline bool lanpaint_plan_fit_f32(const FditLanPaintStepPlan& p) {
+    return fits_f32(p.sigma) && fits_f32(p.one_minus_sigma) && fits_f32(p.lambda_eff) &&
+           fits_f32(p.noise_scale) && fits_f32(p.big_dev_max) &&
+           fits_f32(p.phi00_x) && fits_f32(p.phi01_x) && fits_f32(p.phi10_x) && fits_f32(p.phi11_x) &&
+           fits_f32(p.l00_x) && fits_f32(p.l10_x) && fits_f32(p.l11_x) &&
+           fits_f32(p.phi00_y) && fits_f32(p.phi01_y) && fits_f32(p.phi10_y) && fits_f32(p.phi11_y) &&
+           fits_f32(p.l00_y) && fits_f32(p.l10_y) && fits_f32(p.l11_y);
+}
+
+/* Exact exponential-integrator OU system for the canonical unit-mass FLD
+ * (dz = sqrt(G)*p*dtau, dp = -G*p*dtau + sqrt(G)*(C-z)*dtau + sqrt(2G)*sigma*dW).
+ * Phi = exp(A*h) with A = [[0, s], [-s, -G]] written as alpha*I + as*A; L is the
+ * cancellation-free Cholesky of I_2 - Phi*Phi^T (unit diffusion), so that
+ * ||Phi*Phi^T + L*L^T - I||_max ~ 0 holds by construction. */
+struct LanPaintOdu {
+    double phi00, phi01, phi10, phi11;
+    double l00, l10, l11;
+};
+
+static bool lanpaint_ou_system(double G, double h, LanPaintOdu& out) {
+    /* Non-positive step: Phi == I and Q == I_2 - Phi*Phi^T == 0, so L == 0. */
+    if (!(h > 0.0)) {
+        out.phi00 = 1.0; out.phi01 = 0.0; out.phi10 = 0.0; out.phi11 = 1.0;
+        out.l00 = 0.0; out.l10 = 0.0; out.l11 = 0.0;
+        return true;
+    }
+    const double Delta = 0.25 * G * G - G;
+    const double s = std::sqrt(G);
+    double alpha = 0.0, as = 0.0;
+    /* Critical band widened to 1e-9 so G ~ 4 stays on one smooth branch: the old
+     * 1e-12 band flipped branches at |Delta| ~ 1e-11 and left a ~2.7e-12 residual
+     * in ||Phi*Phi^T + L*L^T - I|| near the critical friction. */
+    if (Delta > 1e-9) {
+        /* Overdamped: rationalized mu1 avoids cancellation for large G. */
+        const double kappa = std::sqrt(Delta);
+        const double mu1 = -G / (0.5 * G + kappa);
+        const double mu2 = -(0.5 * G + kappa);
+        const double d = mu1 - mu2;
+        const double E1 = std::exp(mu1 * h);
+        const double E2 = std::exp(mu2 * h);
+        as = (std::fabs(d * h) < 1e-5) ? (E2 * std::expm1(d * h) / d) : ((E1 - E2) / d);
+        /* Trace identity: trace(Phi) = E1 + E2 and Phi = alpha*I + as*A with
+         * trace(A) = -G give 2*alpha - G*as = E1 + E2, hence alpha = 0.5*(E1+E2) +
+         * 0.5*G*as is exact and cancellation-free as d -> 0 (G -> 4 critical). */
+        alpha = 0.5 * (E1 + E2) + 0.5 * G * as;
+    } else if (Delta < -1e-9) {
+        /* Underdamped: e0*sin(omega*h)/omega with Taylor guard for tiny omega*h. */
+        const double omega = std::sqrt(-Delta);
+        const double e0 = std::exp(-0.5 * G * h);
+        const double th = omega * h;
+        as = (th < 1e-5) ? (e0 * h * (1.0 - th * th / 6.0)) : (e0 * std::sin(th) / omega);
+        alpha = e0 * std::cos(th) + 0.5 * G * as;
+    } else {
+        /* Critical (|Delta| <= 1e-9): nilpotent Taylor in dh2 = Delta*h*h. */
+        const double dh2 = Delta * h * h;
+        const double e0 = std::exp(-0.5 * G * h);
+        as = e0 * h * (1.0 + dh2 / 6.0);
+        alpha = e0 * (1.0 + dh2 / 2.0 + 0.5 * G * h * (1.0 + dh2 / 6.0));
+    }
+    out.phi00 = alpha;
+    out.phi01 = s * as;
+    out.phi10 = -s * as;
+    out.phi11 = alpha - G * as;
+    /* Cholesky of Q = I_2 - Phi*Phi^T (cancellation-free via expm1). */
+    const double one_m_det = -std::expm1(-G * h);
+    const double q00 = std::max(0.0, one_m_det - G * as * out.phi00);
+    const double q11 = std::max(0.0, one_m_det + G * as * out.phi11);
+    const double q01 = G * s * as * as;
+    out.l00 = std::sqrt(q00);
+    const double s11 = std::sqrt(q11);
+    /* Clamp l10 into [-s11, s11] so q11 - l10^2 >= 0 keeps l11 real even when
+     * rounding pushes q01/l00 slightly outside the Cholesky cone. */
+    const double l10_raw = (out.l00 > 1e-15) ? (q01 / out.l00) : 0.0;
+    out.l10 = std::min(s11, std::max(-s11, l10_raw));
+    out.l11 = std::sqrt(std::max(0.0, q11 - out.l10 * out.l10));
+    return std::isfinite(out.phi00) && std::isfinite(out.phi01) && std::isfinite(out.phi10) &&
+           std::isfinite(out.phi11) && std::isfinite(out.l00) && std::isfinite(out.l10) &&
+           std::isfinite(out.l11);
+}
+
+template <bool kHasMask, bool kBf16V, bool kBypass>
+static __global__ void lp_inner_step_kernel(
+    const float* z_in,
+    const float* q_in,
+    const void* v_ptr,
+    const float* y0,
+    const float* mask,
+    int32_t mask_hw,
+    float phix00, float phix01, float phix10, float phix11,
+    float chx00, float chx10, float chx11,
+    float phiy00, float phiy01, float phiy10, float phiy11,
+    float chy00, float chy10, float chy11,
+    float sigma_f, float oms_f, float lam_f, float ns_f, float bdmax_f,
+    int32_t reset_mom, int32_t lock_flag,
+    uint64_t seed, uint64_t subseq,
+    float* z_out,
+    float* q_out,
+    uint16_t* z_next_bf16,
+    int64_t n)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const uint2 key = make_uint2(static_cast<uint32_t>(seed),
+                                 static_cast<uint32_t>(seed >> 32));
+    const uint32_t sub_lo = static_cast<uint32_t>(subseq);
+    const uint32_t sub_hi = static_cast<uint32_t>(subseq >> 32);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        if constexpr (kBypass) {
+            /* Strict 0-ULP bypass: raw bit-copy of z_in (NULL q/v/y0 allowed). */
+            z_out[i] = __uint_as_float(__float_as_uint(z_in[i]));
+            /* reset_mom zeroes q_out even with NULL q_in; otherwise strict copy. */
+            if (reset_mom != 0) {
+                if (q_out != nullptr) q_out[i] = 0.0f;
+            } else if (q_in != nullptr && q_out != nullptr) {
+                q_out[i] = q_in[i];
+            }
+            if (z_next_bf16 != nullptr) z_next_bf16[i] = st_f32_bf16(z_in[i]);
+            continue;
+        }
+        const float zi_raw = z_in[i];
+        const float zi = finite_or_zero(zi_raw);
+        const float qi_raw = (q_in != nullptr) ? q_in[i] : 0.0f;
+        const float qi = (reset_mom != 0) ? 0.0f : finite_or_zero(qi_raw);
+        float v;
+        if constexpr (kBf16V) {
+            v = ld_bf16_f32(static_cast<const uint16_t*>(v_ptr) + i);
+        } else {
+            v = static_cast<const float*>(v_ptr)[i];
+        }
+        v = finite_or_zero(v);
+        float m_raw = 1.0f;
+        if constexpr (kHasMask) m_raw = mask[i % static_cast<int64_t>(mask_hw)];
+
+        /* Box-Muller pairs via Philox4x32-10 (zero noise VRAM). The Langevin
+         * noise scales with the flow sigma (FLD sqrt(2G)*sigma*dW) times the
+         * config noise_scale: nm = noise_scale * sigma. */
+        const uint4 r = philox4x32_10(
+            make_uint4(static_cast<uint32_t>(i), static_cast<uint32_t>(i >> 32), sub_lo, sub_hi), key);
+        const float u1 = u32_to_u01_open(r.x);
+        const float u2 = (static_cast<float>(r.y) + 0.5f) * 2.3283064365386963e-10f;
+        const float rad = sqrtf(fmaxf(0.0f, -2.0f * __logf(u1)));
+        float sn, cs;
+        __sincosf(kTwoPiF * u2, &sn, &cs);
+        const float xi1 = rad * cs;
+        const float xi2 = rad * sn;
+        /* Stage Y reuses the SAME (xi1, xi2) pair: the soft-mask blend keeps the
+         * Langevin variance at sigma^2 instead of doubling it per stage. */
+        const float nm = ns_f * sigma_f;
+
+        /* BiG score: z0_hat = z - sigma*v; C_x = (1-sigma)*z0_hat and the y-target
+         * C_y = (1-sigma)*y + bp. The BiG push bp is consumed ONLY when lambda_eff > 0
+         * and is CLIPPED only when big_dev_max > 0, so big_score_clip <= 0 means
+         * "unclipped BiG" (BiG still active). NULL y0 falls back to yi == z0h. */
+        const float z0h = zi - sigma_f * v;
+        const float cx = oms_f * z0h;
+        /* y0 may be NULL (mask == NULL path): yi falls back to z0h so cy == cx. */
+        const float yi = (y0 != nullptr) ? finite_or_zero(y0[i]) : z0h;
+        float bp = 0.0f;
+        float cy;
+        if (lam_f <= -1.0f) {
+            /* BiG disabled: the y-system collapses onto the x-system (C_y == C_x). */
+            cy = cx;
+        } else {
+            bp = lam_f * oms_f * (yi - z0h);
+            /* Clip ONLY when both the BiG weight and the clip scale are positive. */
+            if (lam_f > 0.0f && bdmax_f > 0.0f) bp = fminf(fmaxf(bp, -bdmax_f), bdmax_f);
+            cy = fmaf(oms_f, yi, bp);
+        }
+
+        /* Stage X (step h): OU transition of (z,q) toward C_x from the ORIGINAL
+         * state. The momentum equilibrium drift is -phi10*C (the stationary
+         * point of the centered system is (z,p) = (C, 0)). */
+        const float zx = phix00 * zi + phix01 * qi + chx00 * nm * xi1 + (1.0f - phix00) * cx;
+        const float qx = phix10 * zi + phix11 * qi + (chx10 * xi1 + chx11 * xi2) * nm - phix10 * cx;
+
+        if (kHasMask && (lock_flag != 0)) {
+            /* beta == 0 lock mode: known/masked-out elements are strict 0-ULP
+             * bitwise copies of the inputs; unlocked elements run the base
+             * x-system only (no BiG painting). */
+            if (!(m_raw > 0.0f) || !isfinite(m_raw)) {
+                /* Raw uint32 bit-copies of z_in/q_in (strict 0-ULP lock). */
+                z_out[i] = __uint_as_float(__float_as_uint(zi_raw));
+                /* reset_momentum is a global override: locked elements keep the strict
+                 * 0-ULP z copy but their momentum is zeroed like every other element. */
+                q_out[i] = (reset_mom != 0) ? 0.0f : __uint_as_float(__float_as_uint(qi_raw));
+                if (z_next_bf16 != nullptr) z_next_bf16[i] = st_f32_bf16(zi_raw);
+            } else {
+                z_out[i] = zx;
+                q_out[i] = qx;
+                if (z_next_bf16 != nullptr) z_next_bf16[i] = st_f32_bf16(zx);
+            }
+            continue;
+        }
+
+        /* Stage Y (step h_y = beta*h): parallel BiG-corrected transition toward
+         * C_y from the SAME original state (never chained onto Stage X), reusing
+         * the single (xi1, xi2) Box-Muller pair. */
+        const float zy = phiy00 * zi + phiy01 * qi + chy00 * nm * xi1 + (1.0f - phiy00) * cy;
+        const float qy = phiy10 * zi + phiy11 * qi + (chy10 * xi1 + chy11 * xi2) * nm - phiy10 * cy;
+
+        /* Mask-modulated blend (polarity fixed): w = 1 - clamp(finite_or_zero(m), 0, 1);
+         * m == 1 (painted/unlocked) -> w == 0 -> pure x-system, m == 0 (known) ->
+         * w == 1 -> full BiG y-system. No mask => w == 0 (pure x-system, yi == z0h). */
+        float w = 0.0f;
+        if constexpr (kHasMask) {
+            const float mc = finite_or_zero(m_raw);
+            w = 1.0f - fminf(fmaxf(mc, 0.0f), 1.0f);
+        }
+        const float zo = fmaf(w, zy - zx, zx);
+        const float qo = fmaf(w, qy - qx, qx);
+        z_out[i] = zo;
+        q_out[i] = qo;
+        if (z_next_bf16 != nullptr) z_next_bf16[i] = st_f32_bf16(zo);
+    }
+}
+
+template <bool kHasMask, bool kBf16V, bool kApply>
+static __global__ void sarg_guidance_kernel(
+    const void* v_base,
+    const void* v_aas,
+    const float* mask,
+    int32_t mask_hw,
+    float rmgs,
+    float diff_clip,
+    float* v_out_f32,
+    uint16_t* v_out_bf16,
+    int64_t n)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        float m = 1.0f;
+        if constexpr (kHasMask) m = mask[i % static_cast<int64_t>(mask_hw)];
+        const bool lockm = (!(m > 0.0f) || !isfinite(m));
+        if (!kApply || lockm) {
+            /* Raw bit-copy of v_base (rm_guidance_scale == 0 or m <= 0 / non-finite). */
+            float vb;
+            if constexpr (kBf16V) {
+                vb = ld_bf16_f32(static_cast<const uint16_t*>(v_base) + i);
+                if (v_out_f32 != nullptr) v_out_f32[i] = vb;
+                if (v_out_bf16 != nullptr) v_out_bf16[i] = static_cast<const uint16_t*>(v_base)[i];
+            } else {
+                vb = static_cast<const float*>(v_base)[i];
+                if (v_out_f32 != nullptr) v_out_f32[i] = vb;
+                if (v_out_bf16 != nullptr) v_out_bf16[i] = st_f32_bf16(vb);
+            }
+            continue;
+        }
+        float va, vb;
+        if constexpr (kBf16V) {
+            vb = ld_bf16_f32(static_cast<const uint16_t*>(v_base) + i);
+            va = ld_bf16_f32(static_cast<const uint16_t*>(v_aas) + i);
+        } else {
+            vb = static_cast<const float*>(v_base)[i];
+            va = static_cast<const float*>(v_aas)[i];
+        }
+        /* Clamp the guidance mask to [0, 1]; diff_clip <= 0 disables clipping. */
+        const float wc = fminf(fmaxf(finite_or_zero(m), 0.0f), 1.0f);
+        const float d_raw = va - vb;
+        const float d = (diff_clip > 0.0f) ? fminf(fmaxf(d_raw, -diff_clip), diff_clip) : d_raw;
+        const float res = fmaf(rmgs * wc, d, vb);
+        if (v_out_f32 != nullptr) v_out_f32[i] = res;
+        if (v_out_bf16 != nullptr) v_out_bf16[i] = st_f32_bf16(res);
+    }
+}
+
 } /* anonymous namespace */
 
 struct fdit_sampler_state {
@@ -2085,6 +2365,316 @@ FDIT_API int32_t fdit_rf_renoise_f32(
         } else {
             p2_rf_renoise_kernel<false><<<g, 256, 0, stream>>>(
                 x0_f32, eps_f32, w0, w1, nullptr, 0, out_xt_f32, ob, n);
+        }
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+    } catch (...) {
+        return -99;
+    }
+}
+
+/* ---- FM-36 E1-v2c Slice 1: LanPaint-RF + SARG exports ---- */
+
+FDIT_API void fdit_lanpaint_default_config(FditLanPaintConfig* out_cfg) {
+    if (!out_cfg) return;
+    try {
+        out_cfg->num_inner_steps = 3;
+        out_cfg->step_size       = 0.20;
+        out_cfg->friction        = 15.0;
+        out_cfg->lambda          = 5.0;
+        out_cfg->beta            = 1.0;
+        out_cfg->sigma_min       = 0.20;
+        out_cfg->sigma_max       = 0.92;
+        out_cfg->noise_scale     = 1.0;
+        out_cfg->big_score_clip  = 3.0;
+    } catch (...) {
+        /* POD field assignment cannot throw; guard kept for API uniformity. */
+    }
+}
+
+FDIT_API int32_t fdit_lanpaint_plan_step(
+    const FditLanPaintConfig* cfg,
+    double sigma,
+    FditLanPaintStepPlan* out_plan)
+{
+    if (!cfg || !out_plan) return -1;
+    if (!validate_lanpaint_config(*cfg)) return -2;
+    if (!std::isfinite(sigma)) return -2;
+    if (sigma < 0.0 || sigma > 1.0) return -2; /* flow sigma lives in [0, 1] */
+    try {
+        FditLanPaintStepPlan p{};
+        p.sigma           = sigma;
+        p.one_minus_sigma = 1.0 - sigma;
+        p.lambda_eff      = cfg->lambda; /* raw: kernel gates the BiG push on lambda > 0 */
+        p.noise_scale     = cfg->noise_scale;
+        p.big_dev_max     = cfg->big_score_clip * sigma; /* clip scale rides flow sigma */
+
+        LanPaintOdu ox{}, oy{};
+        if (!lanpaint_ou_system(cfg->friction, cfg->step_size, ox)) return -2;
+        if (!lanpaint_ou_system(cfg->friction, cfg->beta * cfg->step_size, oy)) return -2;
+
+        p.phi00_x = ox.phi00; p.phi01_x = ox.phi01; p.phi10_x = ox.phi10; p.phi11_x = ox.phi11;
+        p.l00_x   = ox.l00;   p.l10_x   = ox.l10;   p.l11_x   = ox.l11;
+        p.phi00_y = oy.phi00; p.phi01_y = oy.phi01; p.phi10_y = oy.phi10; p.phi11_y = oy.phi11;
+        p.l00_y   = oy.l00;   p.l10_y   = oy.l10;   p.l11_y   = oy.l11;
+
+        /* active == 0 bypass: zero inner steps, zero step size (no-op OU step),
+         * or sigma outside the [sigma_min, sigma_max] painting window. */
+        const bool in_window = (sigma >= cfg->sigma_min) && (sigma <= cfg->sigma_max);
+        p.active               = (in_window && cfg->num_inner_steps > 0 && cfg->step_size > 0.0) ? 1 : 0;
+        /* Inactive plans carry zero inner steps (bypass is a strict no-op). */
+        p.num_inner_steps      = (p.active == 1) ? cfg->num_inner_steps : 0;
+        p.lock_known_zero_ulp  = (cfg->beta == 0.0) ? 1 : 0;
+
+        if (!lanpaint_plan_fit_f32(p)) return -2;
+        *out_plan = p;
+        return 0;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_lanpaint_inner_step_f32(
+    const FditLanPaintStepPlan* plan,
+    const float* z_in_f32,
+    const float* q_in_f32,
+    const void* v_ptr,
+    int32_t v_is_bf16,
+    const float* y0_f32,
+    const float* mask_lat_f32,
+    int32_t mask_hw,
+    int32_t channels,
+    int32_t reset_momentum,
+    uint64_t seed,
+    uint64_t subsequence,
+    float* z_out_f32,
+    float* q_out_f32,
+    void* z_next_bf16,
+    int64_t n,
+    cudaStream_t stream)
+{
+    if (!plan || !z_in_f32 || !z_out_f32) return -1;
+    if ((v_is_bf16 != 0) && (v_is_bf16 != 1)) return -2;
+    if ((reset_momentum != 0) && (reset_momentum != 1)) return -2;
+    if (channels < 1 || mask_hw < 0) return -2;
+    if (mask_lat_f32 != nullptr) {
+        if (mask_hw < 1) return -2;
+        /* Shape contract: n == channels * mask_hw latent elements. */
+        if (n != 0 && n != static_cast<int64_t>(channels) * static_cast<int64_t>(mask_hw)) return -2;
+    }
+    if (n < 0) return -2;
+    if (!is_aligned(z_in_f32, 4u) || !is_aligned(q_in_f32, 4u) ||
+        !is_aligned(z_out_f32, 4u) || !is_aligned(q_out_f32, 4u) ||
+        !is_aligned(v_ptr, v_is_bf16 ? 2u : 4u) ||
+        !is_aligned(y0_f32, 4u) || !is_aligned(mask_lat_f32, 4u) ||
+        !is_aligned(z_next_bf16, 2u)) return -2;
+    if ((plan->active != 0) && (plan->active != 1)) return -2;
+    if (plan->num_inner_steps < 0 || plan->num_inner_steps > 64) return -2;
+    if ((plan->active == 1) && (plan->num_inner_steps < 1)) return -2;
+    if ((plan->lock_known_zero_ulp != 0) && (plan->lock_known_zero_ulp != 1)) return -2;
+    if (!lanpaint_plan_fit_f32(*plan)) return -2;
+
+    const bool bypass = (plan->active == 0);
+    if (!bypass && (!q_in_f32 || !v_ptr || !q_out_f32)) return -1;
+    /* y0 is required iff BiG can consume it: an active step with a latent mask present
+     * and lambda_eff > -1 (lam <= -1 collapses C_y onto C_x, so y0 is unused). */
+    if (!bypass && (mask_lat_f32 != nullptr) && (plan->lambda_eff > -1.0) && !y0_f32) return -1;
+    if (n == 0) return 0;
+
+    size_t f32_b = 0, v_b = 0, bf16_b = 0, mb = 0;
+    if (!check_n_bytes(n, sizeof(float), f32_b)) return -2;
+    if (!check_n_bytes(n, v_is_bf16 ? sizeof(uint16_t) : sizeof(float), v_b)) return -2;
+    if (z_next_bf16 != nullptr && !check_n_bytes(n, sizeof(uint16_t), bf16_b)) return -2;
+
+    /* Exact in-place aliasing allowed for z_in/z_out and q_in/q_out; all other
+     * cross-buffer overlaps rejected. */
+    if (partial_overlap(z_in_f32, z_out_f32, f32_b)) return -2;
+    if (partial_overlap(q_in_f32, q_out_f32, f32_b)) return -2;
+    if (q_out_f32 != nullptr) {
+        if (ptr_ranges_overlap(q_out_f32, f32_b, z_out_f32, f32_b)) return -2;
+        if (ptr_ranges_overlap(q_out_f32, f32_b, z_in_f32, f32_b)) return -2;
+        if (ptr_ranges_overlap(q_out_f32, f32_b, v_ptr, v_b)) return -2;
+    }
+    if (ptr_ranges_overlap(v_ptr, v_b, z_out_f32, f32_b)) return -2;
+    if (z_next_bf16 != nullptr && ptr_ranges_overlap(v_ptr, v_b, z_next_bf16, bf16_b)) return -2;
+    /* bypass still reads q_in and writes z_out/q_out/z_next_bf16: checks apply unconditionally. */
+    if (ptr_ranges_overlap(q_in_f32, f32_b, z_out_f32, f32_b)) return -2;
+    if (!bypass) {
+        if (ptr_ranges_overlap(y0_f32, f32_b, z_out_f32, f32_b)) return -2;
+        if (ptr_ranges_overlap(y0_f32, f32_b, q_out_f32, f32_b)) return -2;
+    }
+    if (mask_lat_f32 != nullptr) {
+        mb = static_cast<size_t>(mask_hw) * sizeof(float);
+        if (ptr_ranges_overlap(mask_lat_f32, mb, z_out_f32, f32_b)) return -2;
+        if (!bypass && ptr_ranges_overlap(mask_lat_f32, mb, q_out_f32, f32_b)) return -2;
+    }
+    if (z_next_bf16 != nullptr) {
+        if (ptr_ranges_overlap(z_next_bf16, bf16_b, z_out_f32, f32_b)) return -2;
+        if (ptr_ranges_overlap(z_next_bf16, bf16_b, q_out_f32, f32_b)) return -2;
+        if (ptr_ranges_overlap(z_next_bf16, bf16_b, z_in_f32, f32_b)) return -2;
+        if (ptr_ranges_overlap(z_next_bf16, bf16_b, q_in_f32, f32_b)) return -2;
+    }
+
+    try {
+        const uint32_t g = grid1d(n);
+        uint16_t* zb = static_cast<uint16_t*>(z_next_bf16);
+        const float s_f  = static_cast<float>(plan->sigma);
+        const float oms  = static_cast<float>(plan->one_minus_sigma);
+        const float lam  = static_cast<float>(plan->lambda_eff);
+        const float nsf  = static_cast<float>(plan->noise_scale);
+        const float bdm  = static_cast<float>(plan->big_dev_max);
+        const float a00  = static_cast<float>(plan->phi00_x);
+        const float a01  = static_cast<float>(plan->phi01_x);
+        const float a10  = static_cast<float>(plan->phi10_x);
+        const float a11  = static_cast<float>(plan->phi11_x);
+        const float c00  = static_cast<float>(plan->l00_x);
+        const float c10  = static_cast<float>(plan->l10_x);
+        const float c11  = static_cast<float>(plan->l11_x);
+        const float b00  = static_cast<float>(plan->phi00_y);
+        const float b01  = static_cast<float>(plan->phi01_y);
+        const float b10  = static_cast<float>(plan->phi10_y);
+        const float b11  = static_cast<float>(plan->phi11_y);
+        const float d00  = static_cast<float>(plan->l00_y);
+        const float d10  = static_cast<float>(plan->l10_y);
+        const float d11  = static_cast<float>(plan->l11_y);
+        const int32_t rm = reset_momentum;
+        const int32_t lf = plan->lock_known_zero_ulp;
+        if (bypass) {
+            lp_inner_step_kernel<false, false, true><<<g, 256, 0, stream>>>(
+                z_in_f32, q_in_f32, v_ptr, y0_f32, mask_lat_f32, mask_hw,
+                a00, a01, a10, a11, c00, c10, c11, b00, b01, b10, b11, d00, d10, d11,
+                s_f, oms, lam, nsf, bdm, rm, lf, seed, subsequence, z_out_f32, q_out_f32, zb, n);
+        } else if (v_is_bf16) {
+            if (mask_lat_f32 != nullptr) {
+                lp_inner_step_kernel<true, true, false><<<g, 256, 0, stream>>>(
+                    z_in_f32, q_in_f32, v_ptr, y0_f32, mask_lat_f32, mask_hw,
+                    a00, a01, a10, a11, c00, c10, c11, b00, b01, b10, b11, d00, d10, d11,
+                    s_f, oms, lam, nsf, bdm, rm, lf, seed, subsequence, z_out_f32, q_out_f32, zb, n);
+            } else {
+                lp_inner_step_kernel<false, true, false><<<g, 256, 0, stream>>>(
+                    z_in_f32, q_in_f32, v_ptr, y0_f32, mask_lat_f32, mask_hw,
+                    a00, a01, a10, a11, c00, c10, c11, b00, b01, b10, b11, d00, d10, d11,
+                    s_f, oms, lam, nsf, bdm, rm, lf, seed, subsequence, z_out_f32, q_out_f32, zb, n);
+            }
+        } else {
+            if (mask_lat_f32 != nullptr) {
+                lp_inner_step_kernel<true, false, false><<<g, 256, 0, stream>>>(
+                    z_in_f32, q_in_f32, v_ptr, y0_f32, mask_lat_f32, mask_hw,
+                    a00, a01, a10, a11, c00, c10, c11, b00, b01, b10, b11, d00, d10, d11,
+                    s_f, oms, lam, nsf, bdm, rm, lf, seed, subsequence, z_out_f32, q_out_f32, zb, n);
+            } else {
+                lp_inner_step_kernel<false, false, false><<<g, 256, 0, stream>>>(
+                    z_in_f32, q_in_f32, v_ptr, y0_f32, mask_lat_f32, mask_hw,
+                    a00, a01, a10, a11, c00, c10, c11, b00, b01, b10, b11, d00, d10, d11,
+                    s_f, oms, lam, nsf, bdm, rm, lf, seed, subsequence, z_out_f32, q_out_f32, zb, n);
+            }
+        }
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_guidance_sarg_f32(
+    const void* v_base_ptr,
+    const void* v_aas_ptr,
+    int32_t v_is_bf16,
+    float rm_guidance_scale,
+    float diff_clip,
+    const float* spatial_mask_f32,
+    int32_t mask_hw,
+    int32_t channels,
+    float* v_out_f32,
+    void* v_out_bf16,
+    int64_t n,
+    cudaStream_t stream)
+{
+    if (!v_base_ptr || !v_aas_ptr) return -1;
+    if (!v_out_f32 && !v_out_bf16) return -1; /* at least one output buffer */
+    if ((v_is_bf16 != 0) && (v_is_bf16 != 1)) return -2;
+    if (!std::isfinite(rm_guidance_scale)) return -2;
+    if (!std::isfinite(diff_clip)) return -2; /* diff_clip <= 0 disables clipping */
+    if (channels < 1 || mask_hw < 0) return -2;
+    if (spatial_mask_f32 != nullptr) {
+        if (mask_hw < 1) return -2;
+        if (n != 0 && n != static_cast<int64_t>(channels) * static_cast<int64_t>(mask_hw)) return -2;
+    }
+    if (n < 0) return -2;
+    if (!is_aligned(v_base_ptr, v_is_bf16 ? 2u : 4u) ||
+        !is_aligned(v_aas_ptr, v_is_bf16 ? 2u : 4u) ||
+        !is_aligned(v_out_f32, 4u) || !is_aligned(v_out_bf16, 2u) ||
+        !is_aligned(spatial_mask_f32, 4u)) return -2;
+    if (n == 0) return 0;
+
+    size_t base_b = 0, aas_b = 0, out_b = 0, bf16_b = 0, mb = 0;
+    if (!check_n_bytes(n, v_is_bf16 ? sizeof(uint16_t) : sizeof(float), base_b)) return -2;
+    if (!check_n_bytes(n, v_is_bf16 ? sizeof(uint16_t) : sizeof(float), aas_b)) return -2;
+    if (!check_n_bytes(n, sizeof(float), out_b)) return -2;
+    if (v_out_bf16 != nullptr && !check_n_bytes(n, sizeof(uint16_t), bf16_b)) return -2;
+
+    /* In-place aliasing is safe only when read/write element widths match. A BF16 input
+     * (2B) feeding an FP32 output (4B) at the same base would let 4B writes clobber later
+     * 2B reads (and vice versa), so that combination is rejected; all other cross-buffer
+     * overlaps are rejected by true byte span. */
+    if (v_out_f32 != nullptr) {
+        if (v_base_ptr == v_out_f32) {
+            if (v_is_bf16) return -2; /* 2B read vs 4B write at same base */
+        } else if (ptr_ranges_overlap(v_base_ptr, base_b, v_out_f32, out_b)) {
+            return -2;
+        }
+        if (ptr_ranges_overlap(v_aas_ptr, aas_b, v_out_f32, out_b)) return -2;
+    }
+    if (v_out_bf16 != nullptr) {
+        if (v_base_ptr == v_out_bf16) {
+            if (!v_is_bf16) return -2; /* 4B read vs 2B write at same base */
+        } else if (ptr_ranges_overlap(v_base_ptr, base_b, v_out_bf16, bf16_b)) {
+            return -2;
+        }
+        if (ptr_ranges_overlap(v_aas_ptr, aas_b, v_out_bf16, bf16_b)) return -2;
+    }
+    if (v_out_f32 != nullptr && v_out_bf16 != nullptr &&
+        ptr_ranges_overlap(v_out_f32, out_b, v_out_bf16, bf16_b)) return -2;
+    if (spatial_mask_f32 != nullptr) {
+        mb = static_cast<size_t>(mask_hw) * sizeof(float);
+        if (v_out_f32 != nullptr && ptr_ranges_overlap(spatial_mask_f32, mb, v_out_f32, out_b)) return -2;
+        if (v_out_bf16 != nullptr && ptr_ranges_overlap(spatial_mask_f32, mb, v_out_bf16, bf16_b)) return -2;
+    }
+
+    try {
+        const uint32_t g = grid1d(n);
+        uint16_t* ob = static_cast<uint16_t*>(v_out_bf16);
+        const bool apply = (rm_guidance_scale != 0.0f);
+        if (apply) {
+            if (v_is_bf16) {
+                if (spatial_mask_f32 != nullptr) {
+                    sarg_guidance_kernel<true, true, true><<<g, 256, 0, stream>>>(
+                        v_base_ptr, v_aas_ptr, spatial_mask_f32, mask_hw,
+                        rm_guidance_scale, diff_clip, v_out_f32, ob, n);
+                } else {
+                    sarg_guidance_kernel<false, true, true><<<g, 256, 0, stream>>>(
+                        v_base_ptr, v_aas_ptr, nullptr, 0,
+                        rm_guidance_scale, diff_clip, v_out_f32, ob, n);
+                }
+            } else {
+                if (spatial_mask_f32 != nullptr) {
+                    sarg_guidance_kernel<true, false, true><<<g, 256, 0, stream>>>(
+                        v_base_ptr, v_aas_ptr, spatial_mask_f32, mask_hw,
+                        rm_guidance_scale, diff_clip, v_out_f32, ob, n);
+                } else {
+                    sarg_guidance_kernel<false, false, true><<<g, 256, 0, stream>>>(
+                        v_base_ptr, v_aas_ptr, nullptr, 0,
+                        rm_guidance_scale, diff_clip, v_out_f32, ob, n);
+                }
+            }
+        } else {
+            if (v_is_bf16) {
+                sarg_guidance_kernel<false, true, false><<<g, 256, 0, stream>>>(
+                    v_base_ptr, v_aas_ptr, nullptr, 0,
+                    rm_guidance_scale, diff_clip, v_out_f32, ob, n);
+            } else {
+                sarg_guidance_kernel<false, false, false><<<g, 256, 0, stream>>>(
+                    v_base_ptr, v_aas_ptr, nullptr, 0,
+                    rm_guidance_scale, diff_clip, v_out_f32, ob, n);
+            }
         }
         return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
     } catch (...) {
