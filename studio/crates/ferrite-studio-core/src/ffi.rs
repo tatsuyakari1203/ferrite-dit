@@ -197,7 +197,7 @@ pub type FditVaeEmitRowsFn = Option<
 pub type FditLoraProgressCb =
     Option<unsafe extern "C" fn(done: c_int, total: c_int, key: *const c_char, user: *mut c_void)>;
 
-// ---- Exact #[repr(C)] structs mirroring all 4 public headers ----
+// ---- Exact #[repr(C)] structs mirroring all 8 public headers ----
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -1710,7 +1710,7 @@ pub struct AlphaMattingSymbols {
         unsafe extern "C" fn(*const c_void, *mut u16, i32, i32, i32, CudaStream) -> i32,
 }
 
-/// Complete runtime export names across the 4 headers for diagnostics and probe reporting.
+/// Complete runtime export names across the 8 headers for diagnostics and probe reporting.
 pub const CORE_KERNEL_EXPORTS: &[&str] = &[
     "fdit_fwht256_f32",
     "fdit_convrot_quant_i8_bf16",
@@ -2087,7 +2087,6 @@ unsafe fn probe_alpha_matting(lib: &Library) -> Option<AlphaMattingSymbols> {
 /// Field drop order note: all resolved function pointers are raw `Copy` pointers invalidated when
 /// `_library` drops; this struct never hands out references outliving `&self`.
 pub struct DynamicEngine {
-    _library: Option<Library>,
     core_dit: Option<CoreDitSymbols>,
     qwen3_te: Option<Qwen3TeSymbols>,
     vae_ext: Option<VaeExtSymbols>,
@@ -2098,6 +2097,7 @@ pub struct DynamicEngine {
     edit_ops: Option<EditOpsSymbols>,
     alpha_matting: Option<AlphaMattingSymbols>,
     caps: EngineCapabilities,
+    _library: Option<Library>,
 }
 
 // SAFETY: `Library` and resolved function pointers are immutable after construction; all stateful

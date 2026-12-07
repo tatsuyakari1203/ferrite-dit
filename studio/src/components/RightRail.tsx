@@ -839,13 +839,14 @@ function SliderRow({
   unit = '',
   onChange,
 }: SliderRowProps) {
-  const pct = max > min ? ((value - min) / (max - min)) * 100 : 0;
+  const safeVal = Number.isFinite(value) ? value : min;
+  const pct = Math.min(100, Math.max(0, max > min ? ((safeVal - min) / (max - min)) * 100 : 0));
   return (
     <div className="slider-block" title={hint}>
       <div className="slider-head">
         <span className="slider-label">{label}</span>
         <span className="slider-val mono-num">
-          {value.toFixed(decimals)}
+          {safeVal.toFixed(decimals)}
           {unit}
         </span>
       </div>
@@ -855,7 +856,7 @@ function SliderRow({
         min={min}
         max={max}
         step={step}
-        value={value}
+        value={safeVal}
         style={{
           background: `linear-gradient(to right, var(--accent) 0%, var(--accent) ${pct.toFixed(1)}%, rgba(255,255,255,0.12) ${pct.toFixed(1)}%, rgba(255,255,255,0.12) 100%)`,
         }}

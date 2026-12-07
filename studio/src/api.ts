@@ -318,6 +318,7 @@ export async function generateShotApi(recipe: FerriteRecipe): Promise<GenerateRe
     const t = Math.min(1, Math.max(0, recipe.sliders.texture / 100));
     const a = Math.min(1, Math.max(0, recipe.sliders.atmosphere / 100));
     const g = Math.min(1, Math.max(0, recipe.sliders.film_grade / 100));
+    const popStrength = Number.isFinite(recipe.pop_strength) ? recipe.pop_strength : 0;
     return {
       id: `offline-${Date.now().toString(36)}`,
       engine_mode: 'offline',
@@ -342,11 +343,9 @@ export async function generateShotApi(recipe: FerriteRecipe): Promise<GenerateRe
         film_stock_label: recipe.film_stock,
         beauty_preset: recipe.beauty_preset,
         optical_preset: recipe.optical_preset,
-        enable_3dpop: recipe.optical_preset !== 'v41_legacy' && recipe.pop_strength > 0,
+        enable_3dpop: recipe.optical_preset !== 'v41_legacy' && popStrength > 0,
         pop_strength:
-          recipe.optical_preset === 'v41_legacy'
-            ? 0
-            : Math.min(1.5, Math.max(0, recipe.pop_strength)),
+          recipe.optical_preset === 'v41_legacy' ? 0 : Math.min(1.5, Math.max(0, popStrength)),
         pop_k_b3: recipe.optical_preset === 'v42_leica_pop' ? 0.4719 : 0.2866,
         pop_k_b4: recipe.optical_preset === 'v42_leica_pop' ? 0.1239 : 0.0681,
         pop_toe_s: recipe.optical_preset === 'v42_leica_pop' ? 0.0891 : 0.0781,

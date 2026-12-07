@@ -38,6 +38,14 @@ function randomSeed(): number {
   return Math.floor(Math.random() * 2_147_483_647);
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function pickFiniteNumber(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
 const INITIAL_CAPS: EngineCapabilities = {
   engine_mode: 'offline',
   library_path: null,
@@ -322,7 +330,7 @@ export function App() {
         if (cls.kind === 'recipe') {
           try {
             const raw: unknown = JSON.parse(await file.text());
-            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            if (!isPlainObject(raw)) {
               throw new Error('recipe root must be a JSON object');
             }
             const parsed = raw as Partial<FerriteRecipe>;
@@ -336,29 +344,74 @@ export function App() {
               throw new Error('refs must be an array');
             }
             const defaults = createDefaultRecipe();
-            setRecipe({
+            const parsedSliders: Record<string, unknown> = isPlainObject(parsed.sliders)
+              ? parsed.sliders
+              : {};
+            const parsedAdvanced: Record<string, unknown> = isPlainObject(parsed.advanced)
+              ? parsed.advanced
+              : {};
+            const parsedMatting: Record<string, unknown> = isPlainObject(
+              parsedAdvanced.matting,
+            )
+              ? parsedAdvanced.matting
+              : {};
+            const next: FerriteRecipe = {
               ...defaults,
               ...parsed,
+              schema_version: pickFiniteNumber(parsed.schema_version, defaults.schema_version),
+              seed: pickFiniteNumber(parsed.seed, defaults.seed),
+              width: pickFiniteNumber(parsed.width, defaults.width),
+              height: pickFiniteNumber(parsed.height, defaults.height),
+              steps: pickFiniteNumber(parsed.steps, defaults.steps),
+              denoise: pickFiniteNumber(parsed.denoise, defaults.denoise),
+              pop_strength: pickFiniteNumber(parsed.pop_strength, defaults.pop_strength),
               loras: Array.isArray(parsed.loras) ? parsed.loras : defaults.loras,
               refs: Array.isArray(parsed.refs) ? parsed.refs : defaults.refs,
               sliders: {
                 ...defaults.sliders,
-                ...(parsed.sliders && typeof parsed.sliders === 'object' ? parsed.sliders : {}),
+                ...parsedSliders,
+                texture: pickFiniteNumber(parsedSliders.texture, defaults.sliders.texture),
+                atmosphere: pickFiniteNumber(
+                  parsedSliders.atmosphere,
+                  defaults.sliders.atmosphere,
+                ),
+                film_grade: pickFiniteNumber(parsedSliders.film_grade, defaults.sliders.film_grade),
               },
               advanced: {
                 ...defaults.advanced,
-                ...(parsed.advanced && typeof parsed.advanced === 'object' ? parsed.advanced : {}),
+                ...parsedAdvanced,
+                untwist: pickFiniteNumber(parsedAdvanced.untwist, defaults.advanced.untwist),
+                detail_daemon: pickFiniteNumber(
+                  parsedAdvanced.detail_daemon,
+                  defaults.advanced.detail_daemon,
+                ),
+                noise_color_strength: pickFiniteNumber(
+                  parsedAdvanced.noise_color_strength,
+                  defaults.advanced.noise_color_strength,
+                ),
                 matting: {
                   ...defaults.advanced.matting,
-                  ...(parsed.advanced &&
-                  typeof parsed.advanced === 'object' &&
-                  parsed.advanced.matting &&
-                  typeof parsed.advanced.matting === 'object'
-                    ? parsed.advanced.matting
-                    : {}),
+                  ...parsedMatting,
+                  guided_radius: pickFiniteNumber(
+                    parsedMatting.guided_radius,
+                    defaults.advanced.matting.guided_radius,
+                  ),
+                  guided_eps: pickFiniteNumber(
+                    parsedMatting.guided_eps,
+                    defaults.advanced.matting.guided_eps,
+                  ),
                 },
               },
-            });
+            };
+            if (isDistilledFourStep(next.steps)) {
+              next.advanced = {
+                ...next.advanced,
+                sampler:
+                  next.advanced.sampler === 'res_2s' ? 'euler' : next.advanced.sampler,
+                guidance: 'standard',
+              };
+            }
+            setRecipe(next);
             summary.push(`Restored recipe ${file.name}`);
           } catch (err) {
             summary.push(
