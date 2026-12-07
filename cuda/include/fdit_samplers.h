@@ -341,7 +341,7 @@ typedef struct FditLanPaintConfig {
     int32_t num_inner_steps; /* [0..64], default 3 */
     double  step_size;       /* [0, 2], default 0.20 (inner OU step h) */
     double  friction;        /* (0, 1000], default 15.0 (FLD friction G) */
-    double  lambda;          /* [-1, 32], default 5.0 (BiG weight; <= 0 disables BiG) */
+    double  lambda;          /* [-1, 32], default 5.0 (BiG weight; <= -1 disables BiG, 0 is pure RePaint) */
     double  beta;            /* [0, 4], default 1.0 (y-system step ratio h_y = beta*h) */
     double  sigma_min;       /* (0, 1], default 0.20 */
     double  sigma_max;       /* [sigma_min, 1], default 0.92 */
@@ -381,8 +381,12 @@ FDIT_API int32_t fdit_lanpaint_plan_step(
  * v_ptr is FP32 or BF16 (v_is_bf16). mask_lat_f32 [mask_hw] broadcasts over
  * channels; where lock_known_zero_ulp && (m <= 0 || !isfinite(m)) the element
  * is a strict 0-ULP bitwise copy of z_in/q_in. In the blend path m == 1 selects
- * the x-system and m == 0 the BiG y-system (no mask => y-system). y0_f32 may be
- * NULL when lambda_eff <= 0 (BiG disabled). reset_momentum != 0 zeroes q.
+ * the x-system and m == 0 the BiG y-system; mask_lat_f32 == NULL is a pure
+ * x-system (w == 0.0, no BiG y-system). y0_f32 is required (non-NULL) iff
+ * !bypass && mask_lat_f32 != NULL && plan->lambda_eff > -1.0: lambda == -1.0
+ * sets C_y == C_x (disables BiG, ignores y0), lambda == 0.0 is pure RePaint
+ * (C_y = (1-sigma)*y0), and lambda > 0.0 applies the BiG push clamped to
+ * [-big_dev_max, +big_dev_max] when big_dev_max > 0. reset_momentum != 0 zeroes q.
  * Box-Muller noise via Philox4x32-10 (zero noise VRAM, graph-capture safe). */
 FDIT_API int32_t fdit_lanpaint_inner_step_f32(
     const FditLanPaintStepPlan* plan,
