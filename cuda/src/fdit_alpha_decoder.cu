@@ -10,7 +10,7 @@
  *        zero mid-pass cudaStreamSynchronize, [0,0,0] B leak on destroy!)
  *      - Vectorized uint4 (8x FP16) 3x3 NHWC im2col & direct zero-copy 1x1 conv GEMM
  *      - Single-read Welford/Chan deterministic NHWC GroupNorm (+ fused SiLU, zero atomicAdd)
- *      - Tiled SMEM coalesced online-softmax cross-attention (d=32 fast path + generic fallback)
+ *      - Tiled cuBLASLt FP16 Tensor Core FP32-softmax cross-attention (+ SMEM d=32/generic fallback)
  *   2. Fast Multi-Level Foreground Estimation (Germer et al. 2020, arXiv:2006.14970):
  *      - Exact cancellation-free 2x2 closed-form update:
  *          res = (I - a*Fbar - om*Bbar) / (a^2 + om^2 + s),  F = Fbar + a*res,  B = Bbar + om*res
@@ -19,7 +19,8 @@
  *      - Strictly linear RGB when input_is_srgb=1; 0-ULP lossless solid interior & alpha
  *      - Optional caller workspace for zero-malloc async / CUDA-Graph capture
  *   3. Fast Color Guided Filter (He et al. 2013):
- *      - Exact 3x3 RGB covariance + Cramer's rule inverse via O(1) FP64 sliding-window box filter
+ *      - Exact 3x3 RGB covariance + Cramer's rule inverse via O(1) pure-FP32 Knuth TwoSum (~48-bit)
+ *        separable box filters (zero 1:64 FP64 instructions)
  *   4. Standalone GPU RGBA utilities (premul, unpremul, upgraded MLFE defringe, checkerboard,
  *      straight-alpha RGBA8/RGBA16 packers).
  *
@@ -1982,18 +1983,20 @@ static cudaError_t hgemm_nt_rm_cached(
             cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
             cudaDataType_t btype = CUDA_R_16F;
             const void* bp = static_cast<const void*>(bias_f16);
-            if (cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi)) == CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &btype, sizeof(btype)) == CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bp, sizeof(bp)) == CUBLAS_STATUS_SUCCESS) {
-                cublasLtMatmulHeuristicResult_t res{};
-                int returned = 0;
-                if (cublasLtMatmulAlgoGetHeuristic(
-                        dec->lt, plan.desc, plan.layB, plan.layA, plan.layC, plan.layC, pref, 1, &res, &returned) == CUBLAS_STATUS_SUCCESS &&
-                    returned > 0) {
-                    plan.algo = res.algo;
-                    plan.has_algo = true;
-                    plan.has_bias = true;
-                } else {
+            if (cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi)) == CUBLAS_STATUS_SUCCESS) {
+                if (cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &btype, sizeof(btype)) == CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bp, sizeof(bp)) == CUBLAS_STATUS_SUCCESS) {
+                    cublasLtMatmulHeuristicResult_t res{};
+                    int returned = 0;
+                    if (cublasLtMatmulAlgoGetHeuristic(
+                            dec->lt, plan.desc, plan.layB, plan.layA, plan.layC, plan.layC, pref, 1, &res, &returned) == CUBLAS_STATUS_SUCCESS &&
+                        returned > 0) {
+                        plan.algo = res.algo;
+                        plan.has_algo = true;
+                        plan.has_bias = true;
+                    }
+                }
+                if (!plan.has_bias) {
                     cublasLtEpilogue_t def_epi = CUBLASLT_EPILOGUE_DEFAULT;
                     (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &def_epi, sizeof(def_epi));
                 }
@@ -2016,7 +2019,12 @@ static cudaError_t hgemm_nt_rm_cached(
             plan.destroy();
             return cudaErrorNotSupported;
         }
-        it = dec->lt_cache.emplace(key, plan).first;
+        try {
+            it = dec->lt_cache.emplace(key, plan).first;
+        } catch (...) {
+            plan.destroy();
+            throw;
+        }
     }
     CachedLtPlan& p = it->second;
     if (p.has_bias) {
@@ -2575,6 +2583,10 @@ FDIT_API int32_t fdit_alpha_decoder_run_from_taps_f32(
         if (!taps->taps_are_device && dec->s_tap_stage.ensure(max_tap_elems * sizeof(float)) != cudaSuccess)
             return -3;
 
+        /* Quiesce async kernels / H2D DMAs on ANY early error return or exception before caller
+         * frees host taps or calls fdit_alpha_decoder_destroy(dec). */
+        StreamSyncGuard sync_guard(stream);
+
         auto load_tap_nhwc = [&](const float* ptr, int32_t c, int32_t h, int32_t w,
                                  __half* dst_nhwc) -> cudaError_t {
             const int32_t hw = h * w;
@@ -2740,7 +2752,7 @@ FDIT_API int32_t fdit_alpha_decoder_run_from_taps_f32(
         if (out_score_f32 != nullptr) {
             cudaMemcpyKind kind = out_is_device ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
             if (cudaMemcpyAsync(out_score_f32, ds, out_bytes, kind, stream) != cudaSuccess) {
-                (void)cudaStreamSynchronize(stream); return -10;
+                return -10;
             }
         }
         if (out_alpha_f32 != nullptr) {
@@ -2749,10 +2761,11 @@ FDIT_API int32_t fdit_alpha_decoder_run_from_taps_f32(
             ad_ea_score_to_alpha_f32_kernel<<<ga, 256, 0, stream>>>(ds, da, static_cast<int64_t>(full_px));
             if (!out_is_device) {
                 if (cudaMemcpyAsync(out_alpha_f32, da, out_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
-                    (void)cudaStreamSynchronize(stream); return -10;
+                    return -10;
                 }
             }
         }
+        sync_guard.disarm();
         if (cudaStreamSynchronize(stream) != cudaSuccess) return -10;
         dec->info.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return 0;

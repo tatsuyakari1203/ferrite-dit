@@ -89,7 +89,10 @@ FDIT_API int32_t fdit_alpha_decoder_get_info(
  * Produces [base_h * 8, base_w * 8] FP32 physical alpha in [0, 1] via Endpoint-Aware mapping
  * sin^2((pi/2) * clamp((score + 1) / 2, 0, 1)). Either out_alpha_f32 or out_score_f32 may be NULL
  * (at least one must be non-NULL).
- * NOTE: Requires latent produced with matching t2rgba/i2rgba transformer LoRA! */
+ * NOTE: Requires latent produced with matching t2rgba/i2rgba transformer LoRA!
+ * THREAD SAFETY: Single-threaded per fdit_alpha_decoder_t handle (reuses the persistent scratch
+ * arena and updates cached cuBLASLt descriptor bias pointers). Use distinct handles for
+ * concurrent calls across threads or streams. */
 FDIT_API int32_t fdit_alpha_decoder_run_from_taps_f32(
     fdit_alpha_decoder_t* dec,
     const FditAlphaVaeTaps* taps,
