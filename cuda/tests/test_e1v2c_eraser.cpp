@@ -119,10 +119,10 @@ static void run_engine_suite(const char* label, const char* ckpt_path) {
     const int32_t txt_len = 8;
     std::vector<__nv_bfloat16> h_x(n_tok * 256u), h_txt(static_cast<size_t>(txt_len) * static_cast<size_t>(est.txt_in_dim)),
         h_out(n_tok * 256u), h_neg(static_cast<size_t>(4) * static_cast<size_t>(est.txt_in_dim));
-    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = __float2bfloat16(static_cast<float>((i % 7) - 3) * 0.125f);
-    for (size_t i = 0; i < h_txt.size(); ++i) h_txt[i] = __float2bfloat16(static_cast<float>((i % 5) - 2) * 0.25f);
+    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = __float2bfloat16(static_cast<float>(static_cast<int>(i % 7) - 3) * 0.125f);
+    for (size_t i = 0; i < h_txt.size(); ++i) h_txt[i] = __float2bfloat16(static_cast<float>(static_cast<int>(i % 5) - 2) * 0.25f);
     for (size_t i = 0; i < h_out.size(); ++i) h_out[i] = __float2bfloat16(0.0f);
-    for (size_t i = 0; i < h_neg.size(); ++i) h_neg[i] = __float2bfloat16(static_cast<float>((i % 3) - 1) * 0.5f);
+    for (size_t i = 0; i < h_neg.size(); ++i) h_neg[i] = __float2bfloat16(static_cast<float>(static_cast<int>(i % 3) - 1) * 0.5f);
     void *d_x = nullptr, *d_txt = nullptr, *d_out = nullptr, *d_neg = nullptr;
     bool bufs_ok = (cudaMalloc(&d_x, h_x.size() * sizeof(__nv_bfloat16)) == cudaSuccess) &&
                    (cudaMalloc(&d_txt, h_txt.size() * sizeof(__nv_bfloat16)) == cudaSuccess) &&
