@@ -28,6 +28,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -42,12 +43,13 @@ namespace {
 int g_checks = 0;
 int g_fails  = 0;
 
-#define EXPECT(cond, fmt, ...)                                                      \
+#define EXPECT(cond, ...)                                                           \
     do {                                                                            \
         ++g_checks;                                                                 \
         if (!(cond)) {                                                              \
-            std::fprintf(stderr, "[FAIL] %s:%d: " fmt "\n", __FILE__, __LINE__,     \
-                         ##__VA_ARGS__);                                            \
+            std::fprintf(stderr, "[FAIL] %s:%d: ", __FILE__, __LINE__);             \
+            std::fprintf(stderr, __VA_ARGS__);                                      \
+            std::fputc('\n', stderr);                                               \
             ++g_fails;                                                              \
         }                                                                           \
     } while (0)
@@ -523,7 +525,7 @@ void test_affine_mask_bf16_and_graph() {
                                                dn, 0.12f, dm, HW, C, dob_g, N, stream);
     CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
     EXPECT(grc == 0, "graph capture rc=%d", grc);
-    CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, 0));
     CUDA_CHECK(cudaGraphLaunch(gexec, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     cudaGraphExecDestroy(gexec);
@@ -787,9 +789,318 @@ void test_noise_and_renoise() {
     std::printf("  [PASS] Philox4x32-10 white/pink/pyramid + RF renoise 0-ULP mask lock\n");
 }
 
-/* ---- 8. 3-Cycle [0, 0, 0] B VRAM Leak Gate ---- */
+/* ---- 8. Cold-Eyes P1 / P2 Edge-Case & Hardening Regressions ---- */
+void test_p1_regressions() {
+    std::printf("[TEST 8] Cold-Eyes P1/P2 edge-case regressions...\n");
+
+    /* [P1-2] INT32_MAX max_out_len DoS clamp + all-zero full_sigmas rejection */
+    {
+        const double full_d[5] = {1.0, 0.75, 0.5, 0.25, 0.0};
+        const float  full_f[5] = {1.0f, 0.75f, 0.5f, 0.25f, 0.0f};
+        double out_d[8] = {};
+        float  out_f[8] = {};
+        int32_t ns = -1;
+        EXPECT(fdit_slice_sigmas_denoise_f64(full_d, 4, 0.5, 0.0, out_d, INT_MAX, &ns) == 0 && ns == 2,
+               "slice f64 INT_MAX failed ns=%d", ns);
+        EXPECT(fdit_slice_sigmas_denoise_f32(full_f, 4, 0.5f, 0.0f, out_f, INT_MAX, &ns) == 0 && ns == 2,
+               "slice f32 INT_MAX failed ns=%d", ns);
+        /* Still returns -4 when caller buffer is genuinely too small. */
+        EXPECT(fdit_slice_sigmas_denoise_f64(full_d, 4, 1.0, 0.0, out_d, 3, &ns) == -4,
+               "slice f64 small max_out_len must return -4");
+        EXPECT(fdit_slice_sigmas_denoise_f32(full_f, 4, 1.0f, 0.0f, out_f, 3, &ns) == -4,
+               "slice f32 small max_out_len must return -4");
+        const double z_d[3] = {0.0, 0.0, 0.0};
+        const float  z_f[3] = {0.0f, 0.0f, 0.0f};
+        EXPECT(fdit_slice_sigmas_denoise_f64(z_d, 2, 1.0, 0.5, out_d, 8, &ns) == -2,
+               "slice f64 all-zero sigma_start must return -2");
+        EXPECT(fdit_slice_sigmas_denoise_f64(z_d, 2, 0.5, 0.0, out_d, 8, &ns) == -2,
+               "slice f64 all-zero denoise must return -2");
+        EXPECT(fdit_slice_sigmas_denoise_f32(z_f, 2, 1.0f, 0.5f, out_f, 8, &ns) == -2,
+               "slice f32 all-zero sigma_start must return -2");
+    }
+
+    /* [P1-5] LINEAR_QUADRATIC y'(T) <= 0 rejection */
+    {
+        FditSchedParams p{};
+        fdit_sched_default_params(&p);
+        p.steps = 10;
+        p.lq_linear_steps = 5;
+        p.apply_flux_shift = 0;
+        double s[11] = {};
+        p.lq_threshold = 0.70; /* >= 2*5/(10+5) = 0.6667 */
+        EXPECT(fdit_build_sigmas_f64(FDIT_SCHED_LINEAR_QUADRATIC, &p, s) == -2,
+               "LQ theta=0.70 must return -2");
+        p.lq_threshold = (2.0 * 5.0) / 15.0; /* exact boundary */
+        EXPECT(fdit_build_sigmas_f64(FDIT_SCHED_LINEAR_QUADRATIC, &p, s) == -2,
+               "LQ boundary theta=2L/(T+L) must return -2");
+        p.lq_threshold = 0.60; /* valid, strictly monotonic */
+        EXPECT(fdit_build_sigmas_f64(FDIT_SCHED_LINEAR_QUADRATIC, &p, s) == 0,
+               "LQ theta=0.60 should succeed");
+        bool mono = true;
+        for (int i = 0; i < 10; ++i) {
+            if (!(s[i] > s[i + 1])) mono = false;
+        }
+        EXPECT(mono, "LQ theta=0.60 not strictly monotonic");
+    }
+
+    /* [P2] beta_ppf extreme overflow -> NaN, KL_OPTIMAL T=1 shift, |mu| > 30 rejection */
+    {
+        EXPECT(std::isnan(fdit_beta_ppf_f64(0.5, 1e305, 1e305)),
+               "beta_ppf(0.5, 1e305, 1e305) must return NaN");
+        EXPECT(std::isnan(fdit_beta_ppf_f64(0.8, 1e305, 1e305)),
+               "beta_ppf(0.8, 1e305, 1e305) must return NaN");
+        EXPECT(std::isnan(fdit_beta_ppf_f64(0.5, 1e308, 1e308)),
+               "beta_ppf(0.5, 1e308, 1e308) must return NaN");
+
+        FditSchedParams p{};
+        fdit_sched_default_params(&p);
+        p.steps = 1;
+        p.denoise = 0.5;
+        p.apply_flux_shift = 1;
+        double skl[2] = {}, sf2[2] = {};
+        EXPECT(fdit_build_sigmas_f64(FDIT_SCHED_KL_OPTIMAL, &p, skl) == 0, "KL T=1 shift failed");
+        EXPECT(fdit_build_sigmas_f64(FDIT_SCHED_FLUX2, &p, sf2) == 0, "FLUX2 T=1 shift failed");
+        EXPECT(skl[0] > 0.5 && std::fabs(skl[0] - sf2[0]) < 1e-14 && skl[1] == 0.0,
+               "KL T=1 shift mismatch: %.12f vs %.12f", skl[0], sf2[0]);
+
+        p.steps = 4;
+        p.denoise = 1.0;
+        double smu[5] = {};
+        p.mu_delta = 35.0;
+        EXPECT(fdit_build_sigmas_f64(FDIT_SCHED_FLUX2, &p, smu) == -2, "mu > 30 must return -2");
+        p.mu_delta = -35.0;
+        EXPECT(fdit_build_sigmas_f64(FDIT_SCHED_FLUX2, &p, smu) == -2, "mu < -30 must return -2");
+    }
+
+    /* [P1-4] Extreme solver coefficients & ER-SDE quadrature underflow fallback */
+    {
+        FditSamplerConfig cfg{};
+        FditSamplerStepPlan pl{};
+        const double sig3[4] = {1.0, 0.7, 0.4, 0.0};
+
+        fdit_sampler_default_config(&cfg);
+        cfg.sampler_type = FDIT_SAMPLER_RES_2S;
+        cfg.res2s_c2 = 1e-9;
+        EXPECT(fdit_sampler_plan_step(&cfg, sig3, 3, 0, 1, &pl) == -2,
+               "RES_2S c2=1e-9 must return -2");
+        cfg.res2s_c2 = 1e-6;
+        EXPECT(fdit_sampler_plan_step(&cfg, sig3, 3, 0, 1, &pl) == 0 &&
+               std::isfinite(static_cast<float>(pl.c_d0)) &&
+               std::isfinite(static_cast<float>(pl.c_d1)),
+               "RES_2S c2=1e-6 should succeed with finite FP32 coeffs");
+        cfg.res2s_c2 = 1.0;
+        EXPECT(fdit_sampler_plan_step(&cfg, sig3, 3, 0, 1, &pl) == 0,
+               "RES_2S c2=1.0 (Heun) should succeed");
+
+        fdit_sampler_default_config(&cfg);
+        cfg.sampler_type = FDIT_SAMPLER_GRAD_EST;
+        cfg.ge_gamma = 1e40;
+        EXPECT(fdit_sampler_plan_step(&cfg, sig3, 3, 1, 0, &pl) == -2,
+               "GRAD_EST gamma=1e40 must return -2 (FP32 overflow)");
+
+        fdit_sampler_default_config(&cfg);
+        cfg.sampler_type = FDIT_SAMPLER_ER_SDE;
+        cfg.er_sde_max_stage = 3;
+        cfg.er_sde_stop_sigma = 0.0;
+        /* Tiny sigmas whose 1 / noise_scaler(lp) overflows FP64 -> must fall back cleanly to stage 1. */
+        const double tiny_er[5] = {1.0, 0.5, 1e-307, 1e-308, 0.0};
+        const int32_t erc = fdit_sampler_plan_step(&cfg, tiny_er, 4, 2, 0, &pl);
+        EXPECT(erc == 0 && pl.er_sde_stage == 1 &&
+               std::isfinite(static_cast<float>(pl.c_x)) &&
+               std::isfinite(static_cast<float>(pl.c_d0)) &&
+               pl.c_d1 == 0.0 && pl.c_d2 == 0.0 &&
+               std::isfinite(static_cast<float>(pl.c_n)),
+               "ER_SDE subnormal fallback bad rc=%d stage=%d", erc, pl.er_sde_stage);
+
+        cfg.er_sde_s_noise = 1e45;
+        EXPECT(fdit_sampler_plan_step(&cfg, sig3, 3, 0, 0, &pl) == -2,
+               "ER_SDE s_noise=1e45 must return -2 (FP32 overflow)");
+    }
+
+    /* [P1-3] Pointer alignment + [P1-4] GPU APG/CFG-Zero* +-3e38f & c_x==0 * +-Inf + [P2] WHITE color_alpha */
+    {
+        constexpr int64_t N = 256;
+        uint8_t* raw = nullptr;
+        CUDA_CHECK(cudaMalloc(&raw, 4096));
+        float* a = reinterpret_cast<float*>(raw + 0);
+        float* b = reinterpret_cast<float*>(raw + 1024);
+        float* c = reinterpret_cast<float*>(raw + 2048);
+        float* m = reinterpret_cast<float*>(raw + 3072);
+        const float* mis_f32 = reinterpret_cast<const float*>(raw + 2);
+        float*       mis_out = reinterpret_cast<float*>(raw + 2050);
+        const void*  mis_bf16 = static_cast<const void*>(raw + 1);
+        void*        mis_bf16_out = static_cast<void*>(raw + 3073);
+
+        EXPECT(fdit_vel_to_x0_f32(mis_f32, b, 0, 0.5f, c, 16, nullptr) == -2, "vel_to_x0 mis f32");
+        EXPECT(fdit_vel_to_x0_f32(a, mis_bf16, 1, 0.5f, c, 16, nullptr) == -2, "vel_to_x0 mis bf16");
+        EXPECT(fdit_vel_to_x0_f32(a, mis_f32, 0, 0.5f, c, 16, nullptr) == -2, "vel_to_x0 mis v f32");
+        EXPECT(fdit_sampler_affine_step_f32(mis_f32, c, 1.0f, b, 0, 1.0f,
+                   nullptr, 0.0f, nullptr, 0.0f, nullptr, 0.0f,
+                   nullptr, 0, 0, nullptr, 16, nullptr) == -2, "affine mis x_in");
+        EXPECT(fdit_sampler_affine_step_f32(a, c, 1.0f, mis_bf16, 1, 1.0f,
+                   nullptr, 0.0f, nullptr, 0.0f, nullptr, 0.0f,
+                   nullptr, 0, 0, nullptr, 16, nullptr) == -2, "affine mis d0 bf16");
+        EXPECT(fdit_sampler_affine_step_f32(a, c, 1.0f, b, 0, 1.0f,
+                   nullptr, 0.0f, nullptr, 0.0f, nullptr, 0.0f,
+                   nullptr, 0, 0, mis_bf16_out, 16, nullptr) == -2, "affine mis x_next_bf16");
+        EXPECT(fdit_guidance_cfg_zero_star_f32(mis_f32, b, c, 16, 4.0f, 0, 1e-8f,
+                   nullptr, 0, nullptr, nullptr) == -2, "cfg_zero mis vc");
+        EXPECT(fdit_guidance_apg_f32(a, b, nullptr, mis_out, 16, 4.0f, 0.0f, 10.0f, 0.1f,
+                   nullptr, 0, nullptr) == -2, "apg mis v_out");
+        EXPECT(fdit_guidance_fresca_dog_f32(a, mis_f32, c, 1, 4, 4, 4.0f, 0.9f, 1.2f,
+                   nullptr, 0, nullptr) == -2, "fresca mis vu");
+        EXPECT(fdit_noise_init_rf_f32(mis_out, 1, 4, 4, 1ULL, 0ULL,
+                   FDIT_NOISE_WHITE, 0.0f, nullptr) == -2, "noise mis out");
+        EXPECT(fdit_rf_renoise_f32(a, b, 0.5f, nullptr, 0, 0, c, mis_bf16_out, 16, nullptr) == -2,
+               "renoise mis bf16");
+        EXPECT(fdit_rf_renoise_f32(mis_f32, b, 0.5f, nullptr, 0, 0, c, nullptr, 16, nullptr) == -2,
+               "renoise mis x0");
+
+        /* fdit_sampler_step misaligned pointer check */
+        FditSamplerConfig scfg{};
+        fdit_sampler_default_config(&scfg);
+        fdit_sampler_state_t* st = nullptr;
+        EXPECT(fdit_sampler_state_create(&scfg, 16, &st) == 0 && st != nullptr, "state create 16");
+        const double ss[2] = {1.0, 0.0};
+        EXPECT(fdit_sampler_step(st, ss, 1, 0, 0, mis_out, b, 0, nullptr,
+                   nullptr, 0, 0, nullptr, nullptr, nullptr) == -2, "sampler_step mis x");
+        EXPECT(fdit_sampler_step(st, ss, 1, 0, 0, a, mis_bf16, 1, nullptr,
+                   nullptr, 0, 0, nullptr, nullptr, nullptr) == -2, "sampler_step mis v bf16");
+        fdit_sampler_state_destroy(st);
+
+        /* [P2] WHITE ignores color_alpha (matching header doc) */
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        EXPECT(fdit_noise_init_rf_f32(a, 1, 16, 16, 7ULL, 0ULL, FDIT_NOISE_WHITE, 999.0f, nullptr) == 0,
+               "WHITE color_alpha=999 must succeed");
+        EXPECT(fdit_noise_init_rf_f32(a, 1, 16, 16, 7ULL, 0ULL, FDIT_NOISE_WHITE, qnan, nullptr) == 0,
+               "WHITE color_alpha=NaN must succeed");
+
+        /* [P1-4] smp_affine_step_kernel c_x == 0 * (+Inf / -Inf / NaN) -> exact finite c_d0 * d0 */
+        const float pinf = std::numeric_limits<float>::infinity();
+        std::vector<float> hx(N), hd0(N, 2.5f), hm(N, 1.0f), hout(N);
+        for (int64_t i = 0; i < N; ++i) {
+            hx[i] = (i % 4 == 0) ? pinf : (i % 4 == 1) ? -pinf : (i % 4 == 2) ? qnan : 3.0f;
+        }
+        CUDA_CHECK(cudaMemcpy(a, hx.data(), N * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(b, hd0.data(), N * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(m, hm.data(), N * 4, cudaMemcpyHostToDevice));
+        EXPECT(fdit_sampler_affine_step_f32(a, c, 0.0f, b, 0, 1.5f,
+                   nullptr, 0.0f, nullptr, 0.0f, nullptr, 0.0f,
+                   nullptr, 0, 0, nullptr, N, nullptr) == 0, "affine c_x=0 unmasked");
+        CUDA_CHECK(cudaMemcpy(hout.data(), c, N * 4, cudaMemcpyDeviceToHost));
+        int bad_zero = 0;
+        for (int64_t i = 0; i < N; ++i) {
+            if (!std::isfinite(hout[i]) || hout[i] != 3.75f) ++bad_zero;
+        }
+        EXPECT(bad_zero == 0, "affine c_x=0 unmasked had %d bad elems", bad_zero);
+
+        EXPECT(fdit_sampler_affine_step_f32(a, c, 0.0f, b, 0, 1.5f,
+                   nullptr, 0.0f, nullptr, 0.0f, nullptr, 0.0f,
+                   m, static_cast<int32_t>(N), 1, nullptr, N, nullptr) == 0, "affine c_x=0 masked");
+        CUDA_CHECK(cudaMemcpy(hout.data(), c, N * 4, cudaMemcpyDeviceToHost));
+        bad_zero = 0;
+        for (int64_t i = 0; i < N; ++i) {
+            if (!std::isfinite(hout[i]) || hout[i] != 3.75f) ++bad_zero;
+        }
+        EXPECT(bad_zero == 0, "affine c_x=0 masked had %d bad elems", bad_zero);
+
+        /* rf_renoise sigma == 1.0f (w0 == 0) with x0 = +-Inf/NaN -> exact finite eps */
+        EXPECT(fdit_rf_renoise_f32(a, b, 1.0f, nullptr, 0, 0, c, nullptr, N, nullptr) == 0,
+               "renoise sigma=1");
+        CUDA_CHECK(cudaMemcpy(hout.data(), c, N * 4, cudaMemcpyDeviceToHost));
+        bad_zero = 0;
+        for (int64_t i = 0; i < N; ++i) {
+            if (!std::isfinite(hout[i]) || hout[i] != 2.5f) ++bad_zero;
+        }
+        EXPECT(bad_zero == 0, "renoise sigma=1 had %d bad elems", bad_zero);
+
+        /* [P1-4] APG & CFG-Zero* with +-3e38f inputs (both mom==nullptr & mom!=nullptr) -> 0 NaNs */
+        std::vector<float> hvc(N), hvu(N), hmom(N, 0.0f);
+        for (int64_t i = 0; i < N; ++i) {
+            hvc[i] = (i & 1) ? 3.0e38f : -3.0e38f;
+            hvu[i] = (i & 1) ? -3.0e38f : 3.0e38f;
+        }
+        CUDA_CHECK(cudaMemcpy(a, hvc.data(), N * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(b, hvu.data(), N * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(m, hmom.data(), N * 4, cudaMemcpyHostToDevice));
+
+        for (float gs : {1.0f, 4.0f, 10.0f}) {
+            EXPECT(fdit_guidance_apg_f32(a, b, nullptr, c, N, gs, 0.0f, 0.0f, 0.0f,
+                       nullptr, 0, nullptr) == 0, "apg 3e38 no-mom gs=%.1f", gs);
+            CUDA_CHECK(cudaMemcpy(hout.data(), c, N * 4, cudaMemcpyDeviceToHost));
+            int nans = 0;
+            for (float v : hout) if (std::isnan(v)) ++nans;
+            EXPECT(nans == 0, "apg 3e38 no-mom gs=%.1f nans=%d", gs, nans);
+
+            EXPECT(fdit_guidance_apg_f32(a, b, m, c, N, gs, 0.5f, 10.0f, 0.1f,
+                       nullptr, 0, nullptr) == 0, "apg 3e38 mom gs=%.1f", gs);
+            CUDA_CHECK(cudaMemcpy(hout.data(), c, N * 4, cudaMemcpyDeviceToHost));
+            nans = 0;
+            for (float v : hout) if (std::isnan(v)) ++nans;
+            EXPECT(nans == 0, "apg 3e38 mom gs=%.1f nans=%d", gs, nans);
+
+            float s_star = qnan;
+            EXPECT(fdit_guidance_cfg_zero_star_f32(a, b, c, N, gs, 0, 1e-8f,
+                       nullptr, 0, &s_star, nullptr) == 0, "cfg_zero 3e38 gs=%.1f", gs);
+            CUDA_CHECK(cudaMemcpy(hout.data(), c, N * 4, cudaMemcpyDeviceToHost));
+            nans = 0;
+            for (float v : hout) if (std::isnan(v)) ++nans;
+            EXPECT(nans == 0 && std::isfinite(s_star),
+                   "cfg_zero 3e38 gs=%.1f nans=%d s_star=%.3e", gs, nans, s_star);
+        }
+
+        /* [P1-4] CFG-Zero* & APG FP64->FP32 finalize overflow (|s_star| > FLT_MAX -> clamped to 0, 0 NaN) */
+        {
+            std::vector<float> hbig(N, 1.0e38f), htiny(N, 1.0f);
+            CUDA_CHECK(cudaMemcpy(a, hbig.data(), N * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(b, htiny.data(), N * 4, cudaMemcpyHostToDevice));
+            /* td = N * 1e38, tq = N -> s = 1e38 (fits). With htiny = 1e-10f, td = N*1e28, tq = N*1e-20, s = 1e48 > FLT_MAX! */
+            std::fill(htiny.begin(), htiny.end(), 1.0e-10f);
+            CUDA_CHECK(cudaMemcpy(b, htiny.data(), N * 4, cudaMemcpyHostToDevice));
+            float s_star = qnan;
+            EXPECT(fdit_guidance_cfg_zero_star_f32(a, b, c, N, 4.0f, 0, 1e-30f,
+                       nullptr, 0, &s_star, nullptr) == 0, "cfg_zero s_star overflow");
+            CUDA_CHECK(cudaMemcpy(hout.data(), c, N * 4, cudaMemcpyDeviceToHost));
+            int nans = 0;
+            for (float v : hout) if (std::isnan(v)) ++nans;
+            EXPECT(s_star == 0.0f && nans == 0,
+                   "cfg_zero s_star overflow expected 0 got %.3e nans=%d", s_star, nans);
+
+            /* APG vc tiny (1e-10f), vu huge (1e38f) -> proj = <d, vc>/||vc||^2 ~ -1e48 -> |vc_coeff| > FLT_MAX -> 0! */
+            EXPECT(fdit_guidance_apg_f32(b, a, nullptr, c, N, 4.0f, 0.0f, 0.0f, 0.0f,
+                       nullptr, 0, nullptr) == 0, "apg vc_coeff overflow");
+            CUDA_CHECK(cudaMemcpy(hout.data(), c, N * 4, cudaMemcpyDeviceToHost));
+            nans = 0;
+            for (float v : hout) if (std::isnan(v)) ++nans;
+            EXPECT(nans == 0, "apg vc_coeff overflow nans=%d", nans);
+        }
+
+        /* [P2] In-place aliasing check for APG, CFG-Zero*, FreSca (v_out == v_cond) */
+        for (int64_t i = 0; i < N; ++i) {
+            hvc[i] = 0.25f * std::sin(static_cast<float>(i));
+            hvu[i] = 0.15f * std::cos(static_cast<float>(i));
+        }
+        CUDA_CHECK(cudaMemcpy(a, hvc.data(), N * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(b, hvu.data(), N * 4, cudaMemcpyHostToDevice));
+        std::vector<float> href(N);
+        EXPECT(fdit_guidance_fresca_dog_f32(a, b, c, 4, 8, 8, 3.5f, 0.8f, 1.3f,
+                   nullptr, 0, nullptr) == 0, "fresca oop");
+        CUDA_CHECK(cudaMemcpy(href.data(), c, N * 4, cudaMemcpyDeviceToHost));
+        EXPECT(fdit_guidance_fresca_dog_f32(a, b, a, 4, 8, 8, 3.5f, 0.8f, 1.3f,
+                   nullptr, 0, nullptr) == 0, "fresca inplace");
+        CUDA_CHECK(cudaMemcpy(hout.data(), a, N * 4, cudaMemcpyDeviceToHost));
+        int ip_diff = 0;
+        for (int64_t i = 0; i < N; ++i) if (f32_bits(href[i]) != f32_bits(hout[i])) ++ip_diff;
+        EXPECT(ip_diff == 0, "fresca inplace diffs=%d", ip_diff);
+
+        cudaFree(raw);
+    }
+    std::printf("  [PASS] All Cold-Eyes P1/P2 edge-case regressions verified\n");
+}
+
+/* ---- 9. 3-Cycle [0, 0, 0] B VRAM Leak Gate ---- */
 void test_vram_leak_3cycles() {
-    std::printf("[TEST 8] 3-cycle VRAM leak gate...\n");
+    std::printf("[TEST 9] 3-cycle VRAM leak gate...\n");
     const int32_t C = 32, H = 64, W = 64;
     const int64_t N = static_cast<int64_t>(C) * H * W;
 
@@ -855,6 +1166,7 @@ int main() {
     test_affine_mask_bf16_and_graph();
     test_guidance();
     test_noise_and_renoise();
+    test_p1_regressions();
     test_vram_leak_3cycles();
 
     if (g_fails == 0) {
