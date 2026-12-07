@@ -267,31 +267,19 @@ struct BlockPacker {
         out_off = off;
         return true;
     }
-    bool finalize_win_deferred(fdit::PinnedHostBlock& out, std::vector<WinHostRead>& reads) const {
-        if (total > SIZE_MAX - 255u) return false;
-        size_t alloc_sz = (total + 255u) & ~size_t(255u);
-        if (alloc_sz <= 256u) return false;
-        if (out.alloc(alloc_sz) != cudaSuccess) return false;
-        uint8_t* dst = static_cast<uint8_t*>(out.ptr);
-        memset(dst, 0, 256u);
-        for (const auto& s : slices) {
-            if (s.len > 0u) reads.push_back(WinHostRead{s.file_off, dst + s.off, s.len});
-        }
-        return true;
-    }
 #endif
-    bool finalize(fdit::PinnedHostBlock& out) const {
-        if (total > SIZE_MAX - 255u) return false;
-        size_t alloc_sz = (total + 255u) & ~size_t(255u);
-        if (alloc_sz <= 256u) return false;
-        if (out.alloc(alloc_sz) != cudaSuccess) return false;
-        uint8_t* dst = static_cast<uint8_t*>(out.ptr);
-        memset(dst, 0, 256u);
-        for (const auto& s : slices) {
-            memcpy(dst + s.off, s.src, s.len);
-        }
-        return true;
+    size_t aligned_bytes() const {
+        if (total > SIZE_MAX - 255u) return 0u;
+        return (total + 255u) & ~size_t(255u);
     }
+};
+
+/* W-5: Deferred streamed block recipe collected across all streamed blocks so a single
+ * contiguous PinnedHostArena slab can be allocated and sliced once (Windows + Linux). */
+struct PendingStreamBlock {
+    fdit::PinnedHostBlock* dst_block = nullptr;
+    std::vector<BlockPacker::Slice> slices;
+    size_t alloc_bytes = 0u;
 };
 
 static size_t staged_ptr_to_off(const void* p) {
@@ -524,6 +512,25 @@ struct WeightArena {
 
     explicit WeightArena(std::vector<void*>& s) : slabs(s) {}
 
+#ifdef _WIN32
+    /* W-1: Pre-allocate 1 exact-size resident VRAM slab on Windows WDDM so ~20 cudaMalloc/cudaFree
+     * VidMm round-trips collapse to 1. Falls back cleanly to 256 MiB slabs on OOM. */
+    bool reserve_single_slab(size_t exact_bytes) {
+        if (exact_bytes == 0u || !open_slabs.empty() || !slabs.empty()) return false;
+        if (exact_bytes > SIZE_MAX - 255u) return false;
+        const size_t aligned_cap = (exact_bytes + 255u) & ~size_t(255u);
+        void* d = nullptr;
+        if (cudaMalloc(&d, aligned_cap) != cudaSuccess) {
+            (void)cudaGetLastError(); /* clear sticky OOM before multi-slab fallback */
+            return false;
+        }
+        slabs.push_back(d);
+        allocated_total += aligned_cap;
+        open_slabs.push_back(Slab{static_cast<uint8_t*>(d), 0u, aligned_cap});
+        return true;
+    }
+#endif
+
     void* alloc(size_t nbytes) {
         /* 256-byte alignment for cuBLASLt NVFP4/INT8/BF16 TMA / 16B vector loads! */
         if (nbytes > SIZE_MAX - 255u) return nullptr; /* overflow guard on align-up */
@@ -568,6 +575,200 @@ struct WeightArena {
         return nullptr;
     }
 };
+
+#ifdef _WIN32
+/*
+ * W-1: Thread-safe process-wide reusable pinned staging ring keyed by CUDA device id.
+ * Eliminates repeated 4x16 MiB cudaHostAlloc/cudaFreeHost VidMm stalls across reloads
+ * (ComfyUI / batch / server). Each slot includes +2*4096 B headroom for W-2 sector-aligned
+ * direct I/O. Opt-out: FDIT_NO_PIN_CACHE=1.
+ *
+ * Teardown safety: heap-allocated immortal singleton (never destroyed by a C++ static
+ * destructor during DllMain(DLL_PROCESS_DETACH)); cleanup is registered once via std::atexit
+ * (runs while CUDA runtime is still alive and tolerates cudaErrorCudartUnloading).
+ */
+struct WinStagingRing {
+    std::vector<uint8_t*> bufs;
+    std::vector<cudaEvent_t> evs;
+    size_t slot_payload_sz = 0u;
+    size_t slot_alloc_sz = 0u;
+    bool pinned = false;
+    bool from_pool = false;
+    int dev_id = -1;
+};
+
+struct WinStagingPool {
+    static constexpr size_t kAlignHeadroom = 2u * 4096u;
+
+    std::mutex mu;
+    bool in_use = false;
+    bool shutting_down = false;
+    bool atexit_registered = false;
+    int dev_id = -1;
+    size_t slot_payload_sz = 0u;
+    size_t slot_alloc_sz = 0u;
+    std::vector<uint8_t*> bufs;
+    std::vector<cudaEvent_t> evs;
+
+    static WinStagingPool& instance() {
+        static WinStagingPool* p = new WinStagingPool();
+        return *p;
+    }
+
+    static void free_pinned_vectors(std::vector<uint8_t*>& vbufs, std::vector<cudaEvent_t>& vevs, int target_dev) {
+        if (vbufs.empty() && vevs.empty()) return;
+        int prev_dev = -1;
+        const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        bool switched = false;
+        if (target_dev >= 0 && (!had_prev || prev_dev != target_dev)) {
+            cudaError_t es = cudaSetDevice(target_dev);
+            if (es == cudaErrorCudartUnloading || es == cudaErrorInitializationError) {
+                vevs.clear();
+                vbufs.clear();
+                return;
+            }
+            switched = (es == cudaSuccess);
+        }
+        for (auto& e : vevs) {
+            if (e) {
+                cudaError_t ce = cudaEventDestroy(e);
+                e = nullptr;
+                if (ce == cudaErrorCudartUnloading) break;
+            }
+        }
+        vevs.clear();
+        for (auto& b : vbufs) {
+            if (b) {
+                cudaError_t ce = cudaFreeHost(b);
+                b = nullptr;
+                if (ce == cudaErrorCudartUnloading) break;
+            }
+        }
+        vbufs.clear();
+        if (switched && had_prev && prev_dev >= 0) {
+            (void)cudaSetDevice(prev_dev);
+        }
+        (void)cudaGetLastError();
+    }
+
+    static bool alloc_pinned_vectors(size_t ns, size_t alloc_sz,
+                                     std::vector<uint8_t*>& vbufs, std::vector<cudaEvent_t>& vevs) {
+        vbufs.assign(ns, nullptr);
+        vevs.assign(ns, nullptr);
+        for (size_t s = 0; s < ns; ++s) {
+            void* p = nullptr;
+            if (cudaHostAlloc(&p, alloc_sz, cudaHostAllocDefault) != cudaSuccess ||
+                cudaEventCreateWithFlags(&vevs[s], cudaEventDisableTiming) != cudaSuccess) {
+                if (p) (void)cudaFreeHost(p);
+                (void)cudaGetLastError();
+                free_pinned_vectors(vbufs, vevs, -1);
+                return false;
+            }
+            vbufs[s] = static_cast<uint8_t*>(p);
+        }
+        return true;
+    }
+
+    static void atexit_cleanup() {
+        WinStagingPool& pool = instance();
+        std::unique_lock<std::mutex> lk(pool.mu, std::try_to_lock);
+        if (!lk.owns_lock()) return;
+        pool.shutting_down = true;
+        if (pool.in_use) return;
+        free_pinned_vectors(pool.bufs, pool.evs, pool.dev_id);
+        pool.dev_id = -1;
+        pool.slot_payload_sz = 0u;
+        pool.slot_alloc_sz = 0u;
+    }
+
+    bool checkout(int cur_dev, size_t want_slots, size_t want_payload_sz, WinStagingRing& out, bool& out_oom) {
+        out_oom = false;
+        std::lock_guard<std::mutex> lk(mu);
+        if (in_use || shutting_down) return false;
+        const size_t want_alloc_sz = want_payload_sz + kAlignHeadroom;
+        if (!bufs.empty() && dev_id == cur_dev &&
+            bufs.size() >= want_slots && evs.size() >= want_slots &&
+            slot_alloc_sz >= want_alloc_sz && slot_payload_sz >= want_payload_sz) {
+            in_use = true;
+            out.bufs.assign(bufs.begin(), bufs.begin() + static_cast<ptrdiff_t>(want_slots));
+            out.evs.assign(evs.begin(), evs.begin() + static_cast<ptrdiff_t>(want_slots));
+            out.slot_payload_sz = want_payload_sz;
+            out.slot_alloc_sz = slot_alloc_sz;
+            out.pinned = true;
+            out.from_pool = true;
+            out.dev_id = cur_dev;
+            return true;
+        }
+        if (!bufs.empty() || !evs.empty()) {
+            free_pinned_vectors(bufs, evs, dev_id);
+            dev_id = -1;
+            slot_payload_sz = 0u;
+            slot_alloc_sz = 0u;
+        }
+        if (!alloc_pinned_vectors(want_slots, want_alloc_sz, bufs, evs)) {
+            out_oom = true;
+            return false;
+        }
+        if (!atexit_registered) {
+            atexit_registered = true;
+            (void)std::atexit(&WinStagingPool::atexit_cleanup);
+        }
+        dev_id = cur_dev;
+        slot_payload_sz = want_payload_sz;
+        slot_alloc_sz = want_alloc_sz;
+        in_use = true;
+        out.bufs = bufs;
+        out.evs = evs;
+        out.slot_payload_sz = want_payload_sz;
+        out.slot_alloc_sz = want_alloc_sz;
+        out.pinned = true;
+        out.from_pool = true;
+        out.dev_id = cur_dev;
+        return true;
+    }
+
+    void checkin(WinStagingRing& ring) {
+        if (!ring.from_pool) return;
+        std::lock_guard<std::mutex> lk(mu);
+        ring.bufs.clear();
+        ring.evs.clear();
+        ring.from_pool = false;
+        ring.pinned = false;
+        in_use = false;
+        if (shutting_down) {
+            free_pinned_vectors(bufs, evs, dev_id);
+            dev_id = -1;
+            slot_payload_sz = 0u;
+            slot_alloc_sz = 0u;
+        }
+    }
+};
+
+struct WinStagingRingGuard {
+    WinStagingRing ring;
+    cudaStream_t st = nullptr;
+
+    void release() {
+        if (ring.pinned) (void)cudaStreamSynchronize(st);
+        if (ring.from_pool) {
+            WinStagingPool::instance().checkin(ring);
+        } else {
+            if (ring.pinned) {
+                WinStagingPool::free_pinned_vectors(ring.bufs, ring.evs, -1);
+            } else {
+                for (auto& b : ring.bufs) { delete[] b; b = nullptr; }
+                ring.bufs.clear();
+                ring.evs.clear();
+            }
+            ring.pinned = false;
+        }
+        ring.slot_payload_sz = 0u;
+        ring.slot_alloc_sz = 0u;
+    }
+
+    ~WinStagingRingGuard() { release(); }
+};
+#endif
 
 } /* namespace */
 
@@ -619,10 +820,11 @@ struct FditFlux3Engine {
     std::vector<Flux2SingleBlockW> f2_single_blocks;
 
     /* Async double-buffered PCIe block streaming (FDIT_STREAM_BLOCKS=1|2 or FDIT_RESIDENT_BLOCKS=N).
-     * Pinned vectors declared BEFORE streamer so streamer always drains H2D before host free! */
+     * Arena & pinned vectors declared BEFORE streamer so streamer always drains H2D before host free! */
     int32_t resident_early = 0;  /* early / double blocks kept in VRAM */
     int32_t resident_single = 0; /* single blocks kept in VRAM */
     bool stream_sync_mode = false;
+    fdit::PinnedHostArena stream_host_arena;
     std::vector<Flux3BlockOff> img_streamed;
     std::vector<Flux3BlockOff> txt_streamed;
     std::vector<Flux3BlockOff> single_streamed;
@@ -1962,16 +2164,146 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
         /* K-10b fix1: cap final slab by remaining hint; force 64 MiB slabs when streaming. */
         arena.stream_active = (stream_mode != 0);
         arena.total_hint = (stream_mode != 0) ? 0 : (file_size > data_base ? static_cast<size_t>(file_size - data_base) : 0);
-        auto finalize_packer = [&](const BlockPacker& pk, fdit::PinnedHostBlock& out) -> bool {
-#ifdef _WIN32
-            if (use_win_pread) return pk.finalize_win_deferred(out, win_host_reads);
-#endif
-            return pk.finalize(out);
-        };
-        size_t max_stream_blk_bytes = 0u;
-        BlockPacker packer;
 
         const bool is_flux2 = (hdr.find("double_stream_modulation_img.lin.weight") != hdr.end());
+
+#ifdef _WIN32
+        /* W-1: Pre-compute exact 256-byte-aligned resident VRAM bytes for loaded model tensors
+         * (excluding 4-byte *.tscale_nvfp4 CPU scalars and unused checkpoint tensors such as
+         * image_cond / comfy_quant) and reserve 1 contiguous VRAM slab on Windows WDDM. */
+        if (!no_weight_arena && !arena.stream_active && env_res_single < 0 &&
+            !env_flag_enabled("FDIT_NO_SINGLE_SLAB")) {
+            const uint64_t payload_bytes = (file_size > data_base) ? static_cast<uint64_t>(file_size - data_base) : 0ULL;
+            uint64_t raw_sum = 0ULL;
+            size_t exact_bytes = 0u;
+            auto add_exact_key = [&](const std::string& key) -> bool {
+                auto it = hdr.find(key);
+                if (it == hdr.end()) return false;
+                const uint64_t nb = it->second.end - it->second.begin;
+                if (nb > payload_bytes || raw_sum > payload_bytes - nb) return false;
+                raw_sum += nb;
+                if (nb > static_cast<uint64_t>(SIZE_MAX - 255u)) return false;
+                const size_t aln = (nb == 0ULL) ? 256u : ((static_cast<size_t>(nb) + 255u) & ~size_t(255u));
+                if (aln > SIZE_MAX - exact_bytes) return false;
+                exact_bytes += aln;
+                return true;
+            };
+            auto add_exact_opt = [&](const std::string& key) -> bool {
+                return (hdr.find(key) == hdr.end()) ? true : add_exact_key(key);
+            };
+            auto add_exact_i8 = [&](const std::string& stem) -> bool {
+                if (hdr.find(stem + ".qdata_nvfp4") != hdr.end()) {
+                    if (fdit_nvfp4_is_supported() == 0) return false;
+                    return add_exact_key(stem + ".qdata_nvfp4") &&
+                           add_exact_key(stem + ".bscale_nvfp4") &&
+                           add_exact_opt(stem + ".smooth_inv");
+                }
+                if (hdr.find(stem + ".weight_s_rel") != hdr.end() &&
+                    hdr.find(stem + ".weight_s_channel") != hdr.end()) {
+                    return add_exact_key(stem + ".weight") &&
+                           add_exact_key(stem + ".weight_s_rel") &&
+                           add_exact_key(stem + ".weight_s_channel") &&
+                           add_exact_opt(stem + ".weight_codebook");
+                }
+                return add_exact_key(stem + ".weight") && add_exact_key(stem + ".weight_scale");
+            };
+
+            bool ok_exact = (payload_bytes > 0ULL);
+            if (ok_exact && is_flux2) {
+                ok_exact =
+                    add_exact_key("img_in.weight") &&
+                    add_exact_key("txt_in.weight") &&
+                    add_exact_key("time_in.in_layer.weight") &&
+                    add_exact_key("time_in.out_layer.weight") &&
+                    add_exact_key("double_stream_modulation_img.lin.weight") &&
+                    add_exact_key("double_stream_modulation_txt.lin.weight") &&
+                    add_exact_key("single_stream_modulation.lin.weight") &&
+                    add_exact_key("final_layer.adaLN_modulation.1.weight") &&
+                    add_exact_key("final_layer.linear.weight") &&
+                    (hdr.find("guidance_in.in_layer.weight") == hdr.end() ||
+                     (add_exact_key("guidance_in.in_layer.weight") &&
+                      add_exact_key("guidance_in.out_layer.weight")));
+                auto has_lin_pre = [&](const std::string& stem) -> bool {
+                    return hdr.find(stem + ".weight") != hdr.end() || hdr.find(stem + ".qdata_nvfp4") != hdr.end();
+                };
+                int32_t nd_pre = 0, ns_pre = 0;
+                while (nd_pre < 128 && has_lin_pre("double_blocks." + std::to_string(nd_pre) + ".img_attn.proj")) ++nd_pre;
+                while (ns_pre < 128 && has_lin_pre("single_blocks." + std::to_string(ns_pre) + ".linear1")) ++ns_pre;
+                ok_exact = ok_exact && (nd_pre > 0) && (ns_pre > 0);
+                for (int i = 0; ok_exact && i < nd_pre; ++i) {
+                    const std::string p = "double_blocks." + std::to_string(i);
+                    ok_exact =
+                        add_exact_i8(p + ".img_attn.qkv") && add_exact_i8(p + ".img_attn.proj") &&
+                        add_exact_i8(p + ".img_mlp.0") && add_exact_i8(p + ".img_mlp.2") &&
+                        add_exact_i8(p + ".txt_attn.qkv") && add_exact_i8(p + ".txt_attn.proj") &&
+                        add_exact_i8(p + ".txt_mlp.0") && add_exact_i8(p + ".txt_mlp.2") &&
+                        add_exact_key(p + ".img_attn.norm.query_norm.scale") &&
+                        add_exact_key(p + ".img_attn.norm.key_norm.scale") &&
+                        add_exact_key(p + ".txt_attn.norm.query_norm.scale") &&
+                        add_exact_key(p + ".txt_attn.norm.key_norm.scale");
+                }
+                for (int i = 0; ok_exact && i < ns_pre; ++i) {
+                    const std::string p = "single_blocks." + std::to_string(i);
+                    ok_exact =
+                        add_exact_i8(p + ".linear1") && add_exact_i8(p + ".linear2") &&
+                        add_exact_key(p + ".norm.query_norm.scale") &&
+                        add_exact_key(p + ".norm.key_norm.scale");
+                }
+            } else if (ok_exact) {
+                ok_exact =
+                    add_exact_key("emb_in.image.weight") &&
+                    add_exact_key("txt_in.weight") &&
+                    add_exact_key("time_in.in_layer.weight") &&
+                    add_exact_key("time_in.out_layer.weight") &&
+                    add_exact_key("early_stream_modulations.image.lin.weight") &&
+                    add_exact_key("early_stream_modulations.txt.lin.weight") &&
+                    add_exact_key("single_stream_modulations.image.lin.weight") &&
+                    add_exact_key("single_stream_modulations.txt.lin.weight") &&
+                    add_exact_key("final_layer.image.adaLN_modulation.1.weight") &&
+                    add_exact_key("final_layer.image.linear.weight") &&
+                    (hdr.find("ref_time_in.in_layer.weight") == hdr.end() ||
+                     (add_exact_key("ref_time_in.in_layer.weight") &&
+                      add_exact_key("ref_time_in.out_layer.weight")));
+                auto add_f3_blk = [&](const std::string& p) -> bool {
+                    return add_exact_i8(p + ".qkv") && add_exact_i8(p + ".mlp_in") &&
+                           add_exact_i8(p + ".attn_out") && add_exact_i8(p + ".mlp_out") &&
+                           add_exact_key(p + ".norm.query_norm.scale") &&
+                           add_exact_key(p + ".norm.key_norm.scale");
+                };
+                for (int i = 0; ok_exact && i < eng->depth_early; ++i) {
+                    ok_exact = add_f3_blk("content_mode_blocks.image." + std::to_string(i)) &&
+                               add_f3_blk("txt_mode_blocks." + std::to_string(i));
+                }
+                for (int i = 0; ok_exact && i < eng->depth_single; ++i) {
+                    ok_exact = add_f3_blk("single_blocks." + std::to_string(i));
+                }
+            }
+            if (ok_exact && exact_bytes > 0u) {
+                arena.total_hint = exact_bytes;
+                (void)arena.reserve_single_slab(exact_bytes);
+            }
+        }
+#endif
+
+        /* W-5: Collect streamed block recipes first, then allocate 1 contiguous PinnedHostArena slab. */
+        std::vector<PendingStreamBlock> pending_stream_blocks;
+        size_t total_stream_bytes = 0u;
+        size_t max_stream_blk_bytes = 0u;
+        auto queue_stream_block = [&](BlockPacker& pk, fdit::PinnedHostBlock& out) -> bool {
+            const size_t alloc_sz = pk.aligned_bytes();
+            if (alloc_sz <= 256u) return false;
+            if (alloc_sz > SIZE_MAX - total_stream_bytes) return false;
+            total_stream_bytes += alloc_sz;
+            if (alloc_sz > max_stream_blk_bytes) max_stream_blk_bytes = alloc_sz;
+            PendingStreamBlock pb;
+            pb.dst_block = &out;
+            pb.slices = std::move(pk.slices);
+            pb.alloc_bytes = alloc_sz;
+            pending_stream_blocks.push_back(std::move(pb));
+            return true;
+        };
+        BlockPacker packer;
+
         if (is_flux2) {
             eng->arch = FDIT_ARCH_FLUX2;
             if (!load_bf16("img_in.weight", eng->emb_in_img)) { delete eng; return -6; }
@@ -2063,8 +2395,7 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                     off.txt_q_norm = staged_ptr_to_off(db.txt_q_norm);
                     off.txt_k_norm = staged_ptr_to_off(db.txt_k_norm);
                     off.pinned.reset(new (std::nothrow) fdit::PinnedHostBlock());
-                    if (!off.pinned || !finalize_packer(packer, *off.pinned)) { delete eng; return -5; }
-                    if (off.pinned->bytes > max_stream_blk_bytes) max_stream_blk_bytes = off.pinned->bytes;
+                    if (!off.pinned || !queue_stream_block(packer, *off.pinned)) { delete eng; return -5; }
                     eng->f2_double_streamed.push_back(std::move(off));
                 }
             }
@@ -2091,8 +2422,7 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                     off.q_norm = staged_ptr_to_off(qn);
                     off.k_norm = staged_ptr_to_off(kn);
                     off.pinned.reset(new (std::nothrow) fdit::PinnedHostBlock());
-                    if (!off.pinned || !finalize_packer(packer, *off.pinned)) { delete eng; return -5; }
-                    if (off.pinned->bytes > max_stream_blk_bytes) max_stream_blk_bytes = off.pinned->bytes;
+                    if (!off.pinned || !queue_stream_block(packer, *off.pinned)) { delete eng; return -5; }
                     eng->f2_single_streamed.push_back(std::move(off));
                 } else {
                     auto& sb = eng->f2_single_blocks[static_cast<size_t>(i)];
@@ -2199,8 +2529,7 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                 off.k_norm_scale = staged_ptr_to_off(tmp.k_norm_scale);
                 off.shared_in_nvfp4_smooth = tmp.shared_in_nvfp4_smooth;
                 off.pinned.reset(new (std::nothrow) fdit::PinnedHostBlock());
-                if (!off.pinned || !finalize_packer(packer, *off.pinned)) return -5;
-                if (off.pinned->bytes > max_stream_blk_bytes) max_stream_blk_bytes = off.pinned->bytes;
+                if (!off.pinned || !queue_stream_block(packer, *off.pinned)) return -5;
                 dst_vec.push_back(std::move(off));
                 return 0;
             };
@@ -2240,6 +2569,33 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             }
             eng->mlp_h = expected_mlp_h;
             if (eng->mlp_h <= 0 || (eng->mlp_h % 256) != 0) { delete eng; return -9; }
+        }
+
+        /* W-5: Materialize all streamed blocks inside 1 contiguous PinnedHostArena slab
+         * (with chunked/per-block OOM fallback). Works identically on Windows and Linux. */
+        if (!pending_stream_blocks.empty()) {
+            (void)eng->stream_host_arena.reserve_single(total_stream_bytes);
+            size_t rem_bytes = total_stream_bytes;
+            for (const auto& pb : pending_stream_blocks) {
+                void* slice_p = eng->stream_host_arena.alloc_slice(pb.alloc_bytes, rem_bytes);
+                if (!slice_p) { delete eng; return -5; }
+                rem_bytes = (rem_bytes > pb.alloc_bytes) ? (rem_bytes - pb.alloc_bytes) : 0u;
+                pb.dst_block->assign_slice(slice_p, pb.alloc_bytes);
+                uint8_t* dst = static_cast<uint8_t*>(slice_p);
+                memset(dst, 0, 256u);
+#ifdef _WIN32
+                if (use_win_pread) {
+                    for (const auto& s : pb.slices) {
+                        if (s.len > 0u) win_host_reads.push_back(WinHostRead{s.file_off, dst + s.off, s.len});
+                    }
+                    continue;
+                }
+#endif
+                for (const auto& s : pb.slices) {
+                    if (s.len > 0u) memcpy(dst + s.off, s.src, s.len);
+                }
+            }
+            pending_stream_blocks.clear();
         }
 
         if (max_stream_blk_bytes > 0u) {
@@ -2328,66 +2684,95 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                 if (!io_ok.load()) { delete eng; return -5; }
             }
 
-            /* 2. Resident GPU weight uploads via multi-threaded ReadFile -> pinned staging ring. */
+            /* 2. Resident GPU weight uploads via multi-threaded ReadFile (or opt-in direct
+             *    unbuffered overlapped NVMe IOCP) -> process-wide WinStagingPool pinned ring. */
             if (!win_dev_uploads.empty()) {
+                win_rf.close_main_handle(); /* keep only wpath/size; zero cached handles open during direct I/O */
                 std::sort(win_dev_uploads.begin(), win_dev_uploads.end(),
                           [](const WinDevUpload& a, const WinDevUpload& b) { return a.file_off < b.file_off; });
                 const size_t n_hw = std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency()));
                 size_t n_slots = std::min<size_t>(4u, n_hw);
                 size_t slot_sz = 16u << 20;
 
-                struct StagingRing {
-                    std::vector<uint8_t*> bufs;
-                    std::vector<cudaEvent_t> evs;
-                    bool pinned = false;
-                    cudaStream_t st = nullptr;
-                    void cleanup() {
-                        if (st) (void)cudaStreamSynchronize(st);
-                        for (auto& e : evs) { if (e) { cudaEventDestroy(e); e = nullptr; } }
-                        evs.clear();
-                        for (auto& b : bufs) {
-                            if (!b) continue;
-                            if (pinned) cudaFreeHost(b);
-                            else delete[] b;
-                            b = nullptr;
-                        }
-                        bufs.clear();
-                    }
-                    ~StagingRing() { cleanup(); }
-                } ring;
-                ring.st = eng->upload_stream;
+                WinStagingRingGuard ring_guard;
+                ring_guard.st = eng->upload_stream;
 
-                auto try_alloc_pinned = [&](size_t ns, size_t sz) -> bool {
-                    ring.cleanup();
-                    ring.pinned = true;
-                    ring.bufs.assign(ns, nullptr);
-                    ring.evs.assign(ns, nullptr);
-                    for (size_t s = 0; s < ns; ++s) {
-                        void* p = nullptr;
-                        if (cudaHostAlloc(&p, sz, cudaHostAllocDefault) != cudaSuccess ||
-                            cudaEventCreateWithFlags(&ring.evs[s], cudaEventDisableTiming) != cudaSuccess) {
-                            (void)cudaGetLastError();
-                            ring.cleanup();
+                const bool allow_pin_cache = !env_flag_enabled("FDIT_NO_PIN_CACHE");
+                bool pool_oom = false;
+                bool got_ring = false;
+                if (allow_pin_cache) {
+                    got_ring = WinStagingPool::instance().checkout(cur_dev, n_slots, slot_sz, ring_guard.ring, pool_oom);
+                }
+                if (!got_ring) {
+                    auto try_temp_pinned = [&](size_t ns, size_t payload_sz) -> bool {
+                        ring_guard.release();
+                        const size_t alloc_sz = payload_sz + WinStagingPool::kAlignHeadroom;
+                        if (!WinStagingPool::alloc_pinned_vectors(ns, alloc_sz, ring_guard.ring.bufs, ring_guard.ring.evs)) {
                             return false;
                         }
-                        ring.bufs[s] = static_cast<uint8_t*>(p);
+                        ring_guard.ring.slot_payload_sz = payload_sz;
+                        ring_guard.ring.slot_alloc_sz = alloc_sz;
+                        ring_guard.ring.pinned = true;
+                        ring_guard.ring.from_pool = false;
+                        ring_guard.ring.dev_id = cur_dev;
+                        return true;
+                    };
+                    bool ok_temp = (!pool_oom) ? try_temp_pinned(n_slots, slot_sz) : false;
+                    if (!ok_temp) {
+                        slot_sz = 4u << 20;
+                        n_slots = std::min<size_t>(2u, n_slots);
+                        ok_temp = try_temp_pinned(n_slots, slot_sz);
                     }
-                    return true;
-                };
-                if (!try_alloc_pinned(n_slots, slot_sz)) {
-                    slot_sz = 4u << 20;
-                    n_slots = std::min<size_t>(2u, n_slots);
-                    if (!try_alloc_pinned(n_slots, slot_sz)) {
+                    if (!ok_temp) {
                         /* Ultra-low host RAM fallback: single pageable staging buffer. */
-                        ring.pinned = false;
+                        ring_guard.release();
                         n_slots = 1u;
                         slot_sz = 4u << 20;
-                        ring.bufs.push_back(new (std::nothrow) uint8_t[slot_sz]);
-                        if (!ring.bufs[0]) { delete eng; return -5; }
+                        uint8_t* p = new (std::nothrow) uint8_t[slot_sz];
+                        if (!p) { delete eng; return -5; }
+                        ring_guard.ring.bufs.push_back(p);
+                        ring_guard.ring.slot_payload_sz = slot_sz;
+                        ring_guard.ring.slot_alloc_sz = slot_sz;
+                        ring_guard.ring.pinned = false;
+                        ring_guard.ring.from_pool = false;
+                    }
+                }
+                WinStagingRing& ring = ring_guard.ring;
+
+                /* W-2: Opt-in unbuffered overlapped NVMe direct I/O (FDIT_WIN_DIRECT_IO=1).
+                 * Requires power-of-two sector <= 4096, 4 KB-aligned pinned slots with +2*4096 headroom,
+                 * and valid direct handles; cleanly falls back to buffered WinFileReader otherwise. */
+                constexpr size_t kDirectAln = 4096u;
+                bool use_direct_io = false;
+                std::vector<fdit::WinDirectWorker> direct_workers;
+                if (env_flag_enabled("FDIT_WIN_DIRECT_IO") && ring.pinned &&
+                    ring.slot_alloc_sz >= slot_sz + 2u * kDirectAln &&
+                    (slot_sz & (kDirectAln - 1u)) == 0u) {
+                    const size_t vol_sec = win_rf.query_sector_size();
+                    bool bufs_aligned = (vol_sec > 0u && vol_sec <= kDirectAln && (vol_sec & (vol_sec - 1u)) == 0u);
+                    for (size_t s = 0; bufs_aligned && s < ring.bufs.size(); ++s) {
+                        if ((reinterpret_cast<uintptr_t>(ring.bufs[s]) & (kDirectAln - 1u)) != 0u) {
+                            bufs_aligned = false;
+                        }
+                    }
+                    if (bufs_aligned) {
+                        direct_workers.resize(n_slots);
+                        bool all_open = true;
+                        for (size_t s = 0; s < n_slots; ++s) {
+                            if (!direct_workers[s].open(win_rf)) {
+                                all_open = false;
+                                break;
+                            }
+                        }
+                        if (all_open) {
+                            use_direct_io = true;
+                        } else {
+                            direct_workers.clear();
+                        }
                     }
                 }
 
-                struct FileRead { uint64_t f_off; size_t pin_off; size_t len; };
+                struct FileRead { uint64_t f_off; size_t pin_off; size_t len; size_t min_needed; };
                 struct H2dOp { size_t pin_off; uint8_t* dst; size_t len; };
                 struct Batch { std::vector<FileRead> reads; std::vector<H2dOp> h2ds; size_t bytes = 0; };
                 struct Chunk { uint64_t f_off; uint8_t* dst; size_t len; };
@@ -2403,83 +2788,145 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                     }
                 }
                 std::vector<Batch> batches;
-                for (size_t i = 0; i < chunks.size();) {
-                    Batch b;
-                    while (i < chunks.size() && b.bytes + chunks[i].len <= slot_sz) {
-                        uint64_t f0 = chunks[i].f_off;
-                        size_t flen = chunks[i].len;
-                        size_t j = i + 1;
-                        while (j < chunks.size() && b.bytes + flen + chunks[j].len <= slot_sz &&
-                               chunks[j].f_off == f0 + flen) {
-                            flen += chunks[j].len;
-                            ++j;
-                        }
-                        b.reads.push_back(FileRead{f0, b.bytes, flen});
-                        size_t poff = b.bytes;
-                        for (size_t k = i; k < j; ++k) {
-                            b.h2ds.push_back(H2dOp{poff, chunks[k].dst, chunks[k].len});
-                            poff += chunks[k].len;
-                        }
-                        b.bytes += flen;
-                        i = j;
-                    }
-                    batches.push_back(std::move(b));
-                }
-
-                const size_t n_thr = std::min<size_t>(n_slots, batches.size());
-                std::atomic<size_t> next_b{0};
-                std::mutex gpu_mu;
-                auto uworker = [&](size_t slot) {
-                    if (cudaSetDevice(cur_dev) != cudaSuccess) { io_ok.store(false); return; }
-                    HANDLE wh = win_rf.open_worker_handle();
-                    if (wh == INVALID_HANDLE_VALUE) { io_ok.store(false); return; }
-                    bool in_flight = false;
-                    for (;;) {
-                        const size_t bi = next_b.fetch_add(1u, std::memory_order_relaxed);
-                        if (bi >= batches.size() || !io_ok.load(std::memory_order_relaxed)) break;
-                        if (in_flight && ring.pinned) {
-                            if (cudaEventSynchronize(ring.evs[slot]) != cudaSuccess) { io_ok.store(false); break; }
-                        }
-                        const Batch& b = batches[bi];
-                        bool r_ok = true;
-                        for (const auto& r : b.reads) {
-                            if (!fdit::WinFileReader::pread_handle(wh, r.f_off, ring.bufs[slot] + r.pin_off, r.len)) {
-                                r_ok = false;
+                if (use_direct_io) {
+                    const size_t aln_mask = kDirectAln - 1u;
+                    const size_t max_gap = 2u * kDirectAln;
+                    const size_t cap = ring.slot_alloc_sz;
+                    for (size_t i = 0; i < chunks.size();) {
+                        Batch b;
+                        while (i < chunks.size()) {
+                            const uint64_t f0 = chunks[i].f_off;
+                            const uint64_t f0_aln = f0 & ~static_cast<uint64_t>(aln_mask);
+                            const size_t lead = static_cast<size_t>(f0 - f0_aln);
+                            size_t span_len = chunks[i].len;
+                            size_t rlen_aln = (lead + span_len + aln_mask) & ~aln_mask;
+                            if (b.bytes + rlen_aln > cap) {
+                                if (b.bytes == 0u) { io_ok.store(false); break; }
                                 break;
                             }
-                        }
-                        if (!r_ok) { io_ok.store(false); break; }
-                        {
-                            std::lock_guard<std::mutex> lk(gpu_mu);
-                            if (!io_ok.load(std::memory_order_relaxed)) break;
-                            for (const auto& op : b.h2ds) {
-                                cudaError_t ce = ring.pinned
-                                    ? cudaMemcpyAsync(op.dst, ring.bufs[slot] + op.pin_off, op.len, cudaMemcpyHostToDevice, eng->upload_stream)
-                                    : cudaMemcpy(op.dst, ring.bufs[slot] + op.pin_off, op.len, cudaMemcpyHostToDevice);
-                                if (ce != cudaSuccess) { io_ok.store(false); break; }
+                            size_t j = i + 1u;
+                            while (j < chunks.size()) {
+                                const uint64_t cur_end = f0 + static_cast<uint64_t>(span_len);
+                                if (chunks[j].f_off < cur_end) break;
+                                const uint64_t gap = chunks[j].f_off - cur_end;
+                                if (gap > static_cast<uint64_t>(max_gap)) break;
+                                const size_t cand_span = span_len + static_cast<size_t>(gap) + chunks[j].len;
+                                const size_t cand_rlen = (lead + cand_span + aln_mask) & ~aln_mask;
+                                if (b.bytes + cand_rlen > cap) break;
+                                span_len = cand_span;
+                                rlen_aln = cand_rlen;
+                                ++j;
                             }
-                            if (io_ok.load(std::memory_order_relaxed) && ring.pinned) {
-                                if (cudaEventRecord(ring.evs[slot], eng->upload_stream) != cudaSuccess) {
-                                    io_ok.store(false);
-                                    break;
-                                }
-                                /* Kick WDDM command queue immediately so PCIe DMA overlaps ReadFile. */
-                                (void)cudaStreamQuery(eng->upload_stream);
+                            const size_t pin_aln = b.bytes;
+                            b.reads.push_back(FileRead{f0_aln, pin_aln, rlen_aln, lead + span_len});
+                            for (size_t k = i; k < j; ++k) {
+                                const size_t poff = pin_aln + static_cast<size_t>(chunks[k].f_off - f0_aln);
+                                b.h2ds.push_back(H2dOp{poff, chunks[k].dst, chunks[k].len});
                             }
+                            b.bytes += rlen_aln;
+                            i = j;
                         }
-                        in_flight = true;
+                        if (!io_ok.load()) break;
+                        batches.push_back(std::move(b));
                     }
-                    CloseHandle(wh);
-                };
-                std::vector<std::thread> uthrs;
-                uthrs.reserve(n_thr);
-                try {
-                    for (size_t t = 0; t < n_thr; ++t) uthrs.emplace_back(uworker, t);
-                } catch (...) {
-                    io_ok.store(false);
+                } else {
+                    for (size_t i = 0; i < chunks.size();) {
+                        Batch b;
+                        while (i < chunks.size() && b.bytes + chunks[i].len <= slot_sz) {
+                            uint64_t f0 = chunks[i].f_off;
+                            size_t flen = chunks[i].len;
+                            size_t j = i + 1;
+                            while (j < chunks.size() && b.bytes + flen + chunks[j].len <= slot_sz &&
+                                   chunks[j].f_off == f0 + flen) {
+                                flen += chunks[j].len;
+                                ++j;
+                            }
+                            b.reads.push_back(FileRead{f0, b.bytes, flen, flen});
+                            size_t poff = b.bytes;
+                            for (size_t k = i; k < j; ++k) {
+                                b.h2ds.push_back(H2dOp{poff, chunks[k].dst, chunks[k].len});
+                                poff += chunks[k].len;
+                            }
+                            b.bytes += flen;
+                            i = j;
+                        }
+                        batches.push_back(std::move(b));
+                    }
                 }
-                for (auto& t : uthrs) t.join();
-                ring.cleanup();
+
+                if (io_ok.load() && !batches.empty()) {
+                    const size_t n_thr = std::min<size_t>(n_slots, batches.size());
+                    std::atomic<size_t> next_b{0};
+                    std::mutex gpu_mu;
+                    auto uworker = [&](size_t slot) {
+                        if (cudaSetDevice(cur_dev) != cudaSuccess) { io_ok.store(false); return; }
+                        HANDLE wh = INVALID_HANDLE_VALUE;
+                        if (!use_direct_io) {
+                            wh = win_rf.open_worker_handle();
+                            if (wh == INVALID_HANDLE_VALUE) { io_ok.store(false); return; }
+                        }
+                        std::vector<fdit::WinDirectReadOp> dops;
+                        bool in_flight = false;
+                        for (;;) {
+                            const size_t bi = next_b.fetch_add(1u, std::memory_order_relaxed);
+                            if (bi >= batches.size() || !io_ok.load(std::memory_order_relaxed)) break;
+                            if (in_flight && ring.pinned) {
+                                if (cudaEventSynchronize(ring.evs[slot]) != cudaSuccess) { io_ok.store(false); break; }
+                            }
+                            const Batch& b = batches[bi];
+                            bool r_ok = true;
+                            if (use_direct_io) {
+                                dops.clear();
+                                dops.reserve(b.reads.size());
+                                for (const auto& r : b.reads) {
+                                    dops.push_back(fdit::WinDirectReadOp{
+                                        r.f_off, ring.bufs[slot] + r.pin_off, r.len, r.min_needed
+                                    });
+                                }
+                                r_ok = direct_workers[slot].read_ops(
+                                    dops.data(), dops.size(), static_cast<uint64_t>(win_rf.size), kDirectAln);
+                            } else {
+                                for (const auto& r : b.reads) {
+                                    if (!fdit::WinFileReader::pread_handle(wh, r.f_off, ring.bufs[slot] + r.pin_off, r.len)) {
+                                        r_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!r_ok) { io_ok.store(false); break; }
+                            {
+                                std::lock_guard<std::mutex> lk(gpu_mu);
+                                if (!io_ok.load(std::memory_order_relaxed)) break;
+                                for (const auto& op : b.h2ds) {
+                                    cudaError_t ce = ring.pinned
+                                        ? cudaMemcpyAsync(op.dst, ring.bufs[slot] + op.pin_off, op.len, cudaMemcpyHostToDevice, eng->upload_stream)
+                                        : cudaMemcpy(op.dst, ring.bufs[slot] + op.pin_off, op.len, cudaMemcpyHostToDevice);
+                                    if (ce != cudaSuccess) { io_ok.store(false); break; }
+                                }
+                                if (io_ok.load(std::memory_order_relaxed) && ring.pinned) {
+                                    if (cudaEventRecord(ring.evs[slot], eng->upload_stream) != cudaSuccess) {
+                                        io_ok.store(false);
+                                        break;
+                                    }
+                                    /* Kick WDDM command queue immediately so PCIe DMA overlaps ReadFile. */
+                                    (void)cudaStreamQuery(eng->upload_stream);
+                                }
+                            }
+                            in_flight = true;
+                        }
+                        if (wh != INVALID_HANDLE_VALUE) CloseHandle(wh);
+                    };
+                    std::vector<std::thread> uthrs;
+                    uthrs.reserve(n_thr);
+                    try {
+                        for (size_t t = 0; t < n_thr; ++t) uthrs.emplace_back(uworker, t);
+                    } catch (...) {
+                        io_ok.store(false);
+                    }
+                    for (auto& t : uthrs) t.join();
+                }
+                direct_workers.clear();
+                ring_guard.release();
                 if (!io_ok.load()) { delete eng; return -5; }
             }
             win_rf.close_file();

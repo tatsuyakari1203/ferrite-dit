@@ -13,25 +13,42 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <vector>
+
 namespace fdit {
 
 struct PinnedHostBlock {
     void* ptr = nullptr;
     size_t bytes = 0;
+    bool owns_ptr = true;
 
     cudaError_t alloc(size_t n_bytes) {
         free();
         if (n_bytes == 0) return cudaErrorInvalidValue;
         cudaError_t e = cudaHostAlloc(&ptr, n_bytes, cudaHostAllocPortable);
-        if (e == cudaSuccess) bytes = n_bytes;
+        if (e == cudaSuccess) {
+            bytes = n_bytes;
+            owns_ptr = true;
+        }
         return e;
+    }
+
+    /* W-5: Bind to a non-owning 256-byte-aligned slice inside a PinnedHostArena slab. */
+    void assign_slice(void* p, size_t n_bytes) {
+        free();
+        ptr = p;
+        bytes = (p != nullptr) ? n_bytes : 0u;
+        owns_ptr = false;
     }
 
     void free() {
         if (ptr) {
-            cudaFreeHost(ptr);
+            if (owns_ptr) {
+                cudaFreeHost(ptr);
+            }
             ptr = nullptr;
             bytes = 0;
+            owns_ptr = true;
         }
     }
 
@@ -39,6 +56,90 @@ struct PinnedHostBlock {
     ~PinnedHostBlock() { free(); }
     PinnedHostBlock(const PinnedHostBlock&) = delete;
     PinnedHostBlock& operator=(const PinnedHostBlock&) = delete;
+};
+
+/*
+ * W-5: Single-slab contiguous pinned host arena for streamed DiT blocks (FDIT_STREAM_BLOCKS=1/2).
+ * Collapses 38-43 separate cudaHostAlloc/cudaFreeHost VidMm round-trips into 1 contiguous
+ * cudaHostAllocPortable slab, falling back automatically to chunked/per-block slabs on OOM.
+ * Declare BEFORE DoubleBufBlockStreamer on the owning engine so H2D DMA always drains first.
+ */
+class PinnedHostArena {
+public:
+    bool reserve_single(size_t total_bytes) {
+        if (total_bytes == 0u || total_bytes > (SIZE_MAX - 255u)) return false;
+        const size_t aligned_cap = (total_bytes + 255u) & ~size_t(255u);
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, aligned_cap, cudaHostAllocPortable) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        slabs_.push_back(p);
+        cur_base_ = static_cast<uint8_t*>(p);
+        cur_used_ = 0u;
+        cur_cap_ = aligned_cap;
+        return true;
+    }
+
+    void* alloc_slice(size_t n_bytes, size_t remaining_hint = 0u) {
+        if (n_bytes == 0u || n_bytes > (SIZE_MAX - 255u)) return nullptr;
+        const size_t aligned = (n_bytes + 255u) & ~size_t(255u);
+        if (cur_base_ && cur_used_ + aligned <= cur_cap_) {
+            void* out = cur_base_ + cur_used_;
+            cur_used_ += aligned;
+            return out;
+        }
+        static constexpr size_t kFallbackChunkBytes = 512ULL << 20;
+        size_t chunk_sz = aligned;
+        if (remaining_hint > aligned) {
+            const size_t hint_aln = (remaining_hint <= (SIZE_MAX - 255u))
+                ? ((remaining_hint + 255u) & ~size_t(255u))
+                : aligned;
+            const size_t capped = (hint_aln < kFallbackChunkBytes) ? hint_aln : kFallbackChunkBytes;
+            if (capped > aligned) chunk_sz = capped;
+        }
+        void* p = nullptr;
+        if (chunk_sz > aligned && cudaHostAlloc(&p, chunk_sz, cudaHostAllocPortable) == cudaSuccess) {
+            slabs_.push_back(p);
+            cur_base_ = static_cast<uint8_t*>(p);
+            cur_used_ = aligned;
+            cur_cap_ = chunk_sz;
+            return p;
+        }
+        if (chunk_sz > aligned) (void)cudaGetLastError();
+        if (cudaHostAlloc(&p, aligned, cudaHostAllocPortable) == cudaSuccess) {
+            slabs_.push_back(p);
+            cur_base_ = static_cast<uint8_t*>(p);
+            cur_used_ = aligned;
+            cur_cap_ = aligned;
+            return p;
+        }
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+
+    void free_all() {
+        for (void* p : slabs_) {
+            if (p) (void)cudaFreeHost(p);
+        }
+        slabs_.clear();
+        cur_base_ = nullptr;
+        cur_used_ = 0u;
+        cur_cap_ = 0u;
+    }
+
+    size_t slab_count() const { return slabs_.size(); }
+
+    PinnedHostArena() = default;
+    ~PinnedHostArena() { free_all(); }
+    PinnedHostArena(const PinnedHostArena&) = delete;
+    PinnedHostArena& operator=(const PinnedHostArena&) = delete;
+
+private:
+    std::vector<void*> slabs_;
+    uint8_t* cur_base_ = nullptr;
+    size_t cur_used_ = 0u;
+    size_t cur_cap_ = 0u;
 };
 
 class DoubleBufBlockStreamer {
