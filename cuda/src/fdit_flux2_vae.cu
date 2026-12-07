@@ -194,13 +194,14 @@ static inline bool vae_no_wino_u4() {
     return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
 
-/* W-4: Per-tile CUDA Graph cache toggle. FDIT_VAE_CUDA_GRAPH: "0"->off, "1"->on, unset->on.
- * Tile 0 always warms algo_cache eagerly (0 overhead on 1-shot 1K decode); tile 1 captures
- * and tiles 2..N replay (accelerates 4K tiled decodes & repeated 1K batch decodes on WDDM). */
-static inline bool vae_use_cuda_graph() {
+/* W-4: Per-tile CUDA Graph cache toggle. FDIT_VAE_CUDA_GRAPH: "0"->off, "1"->on (all tiles),
+ * unset->auto (ON for multi-tile 2K/4K decodes where 25-49 tiles amortize capture for -115 ms net gain;
+ * OFF for single-tile 1K decodes to avoid ~35 ms capture overhead on image #2). */
+static inline bool vae_use_cuda_graph(bool multi_tile) {
     const char* e = std::getenv("FDIT_VAE_CUDA_GRAPH");
     if (e != nullptr && e[0] == '0' && e[1] == '\0') return false;
-    return true;
+    if (e != nullptr && e[0] == '1' && e[1] == '\0') return true;
+    return multi_tile;
 }
 
 static inline uint32_t vae_float_bits(float f) {
@@ -5240,9 +5241,9 @@ struct FditFlux2Vae {
      * so no external cross-stream cudaStreamWaitEvent is ever captured inside a reusable graph. */
     cudaError_t decode_tile_graphed(
         int32_t th, int32_t tw, int32_t gn_mode, float gn_alpha, bool need_rgb,
-        cudaStream_t stream, uint8_t* opt_rgb8_out = nullptr)
+        cudaStream_t stream, uint8_t* opt_rgb8_out = nullptr, bool multi_tile = true)
     {
-        if (!vae_use_cuda_graph()) {
+        if (!vae_use_cuda_graph(multi_tile)) {
             return decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, stream, opt_rgb8_out, nullptr);
         }
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusActive;
@@ -5909,7 +5910,7 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
         if (do_sync_gn) {
             cudaError_t e = upload_sub(0, 0, sh, sw, ph, pw);
             if (e != cudaSuccess) return -10;
-            e = vae->decode_tile_graphed(ph, pw, /*gn_mode=*/1, gn_blend_alpha, /*need_rgb=*/false, stream);
+            e = vae->decode_tile_graphed(ph, pw, /*gn_mode=*/1, gn_blend_alpha, /*need_rgb=*/false, stream, nullptr, /*multi_tile=*/false);
             if (e != cudaSuccess) return -11;
             gn_mode = 2;
         }
@@ -5929,7 +5930,7 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
             if (e != cudaSuccess) return -12;
             /* K-7: single-tile on-GPU rgb8 pack into d_rgb_tile (np*3*4 B >= np*3 B): zero extra VRAM. */
             uint8_t* d_rgb8 = reinterpret_cast<uint8_t*>(vae->d_rgb_tile);
-            e = vae->decode_tile_graphed(lat_h, lat_w, 0, 0.0f, true, stream, d_rgb8);
+            e = vae->decode_tile_graphed(lat_h, lat_w, 0, 0.0f, true, stream, d_rgb8, /*multi_tile=*/false);
             if (e != cudaSuccess) return -13;
             size_t np = static_cast<size_t>(out_h) * out_w;
             e = cudaMemcpyAsync(out_rgb8_host, d_rgb8, np * 3u, cudaMemcpyDeviceToHost, stream);
@@ -6034,14 +6035,14 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
 
                     cudaError_t e = upload_sub(y0, x0, 1, 1, th, tw);
                     if (e != cudaSuccess) return -20;
-                    if (vae_use_cuda_graph()) {
+                    if (vae_use_cuda_graph(/*multi_tile=*/true)) {
                         /* W-4: hoist prior tile's D2H wait OUTSIDE graph capture so no external
                          * cross-stream cudaStreamWaitEvent is ever captured inside a reusable graph. */
                         if (has_prev_d2h) {
                             e = cudaStreamWaitEvent(stream, prev_d2h_ev, 0);
                             if (e != cudaSuccess) return -21;
                         }
-                        e = vae->decode_tile_graphed(th, tw, gn_mode, gn_blend_alpha, true, stream, nullptr);
+                        e = vae->decode_tile_graphed(th, tw, gn_mode, gn_blend_alpha, true, stream, nullptr, /*multi_tile=*/true);
                     } else {
                         e = vae->decode_tile(th, tw, gn_mode, gn_blend_alpha, true, stream, nullptr,
                                              has_prev_d2h ? prev_d2h_ev : nullptr);
