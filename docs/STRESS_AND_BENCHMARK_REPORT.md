@@ -197,8 +197,11 @@ Diverse real prompts (`Qwen3-VL-4B` pre-encoded `[1, 80, 20480]` BF16), covering
 | Alpine Brutalist Museum | `INT8` (4 st, W-4 multi-tile VAE graph) | `1920×1088` | `3×2` | `667.7` | `6,680.7` | `2,071.8` | `9,590.8` | `5,828.0` | `1×` | `61B566DB19C8` |
 | Tourbillon Watch Macro (`2K`) | `W4A8` (`LOW_VRAM=1` W-6, 4 st) | `2048×2048` | `3×3` | **`448.1`** | `17,643.6` | `3,277.0` | `21,526.5` | **`4,818.0`** | `1×` | `4192A523EAE4` |
 | Tourbillon Watch Macro (`2K`) | `INT8` (**`STREAM_BLOCKS=2` W-5**, 4 st) | `2048×2048` | `3×3` | `1,331.3` | `18,062.8` | `3,270.8` | `23,104.0` | **`2,486.0`** | `1×` | `BA04C38A30BA` |
+| Editorial Studio Portrait (`FLUX.3 SD`) | `INT8` (`--attn sage`, `CUDA_GRAPH=1`, 4 st) | `832×1216` | `1×2` | `637.5` | **`2,591.6`** | `884.0` | **`4,285.1`** | `5,430.0` | `1×` | — |
+| Editorial Studio Portrait (**`FLUX.2 9B`**) | `INT8` (`STREAM_BLOCKS=1`, `--flux2-shift`, 4 st) | `832×1216` | `1×2` | `1,826.2` | **`4,985.9`** | `667.4` | **`8,077.9`** | **`5,488.0`** | `1×` | — |
+| Watercolor Manga (**`FLUX.2 9B`**) | `INT8` (`STREAM_BLOCKS=1`, `--flux2-shift`, 4 st) | `1024×1024` | `1×1` | `2,099.9` | **`5,129.5`** | `345.6` | **`8,213.0`** | **`5,498.0`** | `1×` | — |
 
-*Highlight: On `T2I-6b`, `FDIT_STREAM_BLOCKS=2` (`W-5 PinnedHostArena`) renders a native **`2048×2048` (`16,384` tokens)** image from a **`5.43 GiB` INT8 checkpoint** inside just **`2,486.0 MiB`** DiT VRAM delta (`< 2.5 GiB`) on Windows WDDM without swapping.*
+*Highlight: On `T2I-6b`, `FDIT_STREAM_BLOCKS=2` (`W-5 PinnedHostArena`) renders a native **`2048×2048` (`16,384` tokens)** image from a **`5.43 GiB` INT8 checkpoint** inside just **`2,486.0 MiB`** DiT VRAM delta (`< 2.5 GiB`) on Windows WDDM without swapping; `FLUX.2 [klein] 9B INT8` (`9.44 GB` file) runs natively with `FDIT_STREAM_BLOCKS=1` in **`5,488 MiB`** delta (`~5.0 s` DiT), matching Linux `FLUX.2 9B` portrait & anime visual fidelity.*
 
 ### 6.2 Multi-Prompt Windows I2I Matrix (`--init-latent --denoise`, Auto `flux3-shift`)
 
@@ -238,15 +241,17 @@ Decoded from a real `[1, 128, 256, 256]` BF16 latent (`--vae-sync-gn 1`, `2×` i
 
 Direct parity audit on Windows against stock ComfyUI PyTorch (`flux3_image_klein_sd_bf16.safetensors` `11.09 GB` & `flux3_image_klein_sd_int8_convrot.safetensors` `5.43 GiB`, identical `seed=42` noise & `[1, 80, 20480]` Qwen3-VL-4B prompt):
 
-| Verification Benchmark (`1024×1024`, 4 steps, `flow_map=1`) | Metric vs Oracle | Result |
+| Verification Benchmark (`4` steps, `flow_map=1`) | Metric vs Oracle | Result |
 |---|---|---|
-| Single-step velocity parity (`t=1.0 → 0.9541`, `--attn bf16` / `--attn sage`) | Step-0 Cosine vs PyTorch `INT8` | **`0.999624`** / **`0.999285`** |
+| Text Encoder `qwen3vl_4b_int8_convrot` vs `qwen3vl_4b_bf16` (`8.27 GB`) | Cosine / `rel_frob` (4 prompts) | **`1.000`** / `0.0064` |
+| Single-step velocity parity (`1024²` &amp; non-square `832×1216`, `768×1344`, `1344×768`) | Step-0 Cosine vs PyTorch `INT8` | **`0.9995–0.9998`** |
 | `flow_map=1` `reuse_txt=True` vs `reuse_txt=False` (`d_txt_in_cache`) | Max abs latent diff (4 steps) | **`0.00000000`** *(0-ULP)* |
 | Standalone C++ zero-cuDNN VAE vs PyTorch VAE (identical latent) | Output RGB8 PSNR | **`53.98 dB`** |
-| Stock PyTorch `INT8` (`shift=1.93586`) vs PyTorch `BF16` (`11.09 GB`) | 4-step RGB8 PSNR | `24.32 dB` *(baseline)* |
-| **Ferrite-DiT C++ `INT8` (`--flux3-shift`, `--attn bf16`) vs PyTorch `BF16`** | 4-step RGB8 PSNR | **`25.81 dB`** *(beats PT `INT8`!)* |
-| **Ferrite-DiT C++ `INT8` (`--flux3-shift`, `--prog-sparge`) vs PyTorch `BF16`** | 4-step RGB8 PSNR | **`23.50 dB`** (`24.09 dB` vs PT `INT8`) |
-| Ferrite-DiT C++ `W4A8` (`--flux3-shift`, 4-bit) vs PyTorch `BF16` | 4-step RGB8 PSNR | **`21.43 dB`** |
+| Close-Up Portrait (`832×1216`): Ferrite-DiT `INT8` vs PyTorch `BF16` (`10.34 GB` + `BF16` TE) | 4-step RGB8 PSNR | **`32.91 dB`** (`31.15 dB` vs unmodified `KSampler`) |
+| Typography (`1024²`): Stock PyTorch `INT8` (`shift=1.93586`) vs PyTorch `BF16` | 4-step RGB8 PSNR | `24.32 dB` *(baseline)* |
+| **Typography (`1024²`): Ferrite-DiT `INT8` (`--flux3-shift`, `--attn bf16`) vs PyTorch `BF16`** | 4-step RGB8 PSNR | **`25.81 dB`** *(beats PT `INT8`!)* |
+| **Typography (`1024²`): Ferrite-DiT `INT8` (`--flux3-shift`, `--prog-sparge`) vs PyTorch `BF16`** | 4-step RGB8 PSNR | **`23.50 dB`** (`24.09 dB` vs PT `INT8`) |
+| Typography (`1024²`): Ferrite-DiT `W4A8` (`--flux3-shift`, 4-bit) vs PyTorch `BF16` | 4-step RGB8 PSNR | **`21.43 dB`** |
 | Unshifted linear sigmas (`--shift 0`, `[1.0, 0.75, 0.50, 0.25, 0.0]`) vs PyTorch `BF16` | 4-step RGB8 PSNR | `18.01 dB` *(`-7.8 dB` drop — why auto `flux3-shift` is required for `flow_map=1`!)* |
 
 ---
