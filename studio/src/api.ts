@@ -12,6 +12,7 @@ import {
   LoraDryRunResponse,
   LoraFoldResponse,
   ModelDescriptor,
+  OpticalPreset,
 } from './types';
 
 interface TauriGlobal {
@@ -46,6 +47,10 @@ const OFFLINE_CAPS: EngineCapabilities = {
   vae_ext: false,
   darkroom_fx: false,
   lora_fold: false,
+  optical_v4: false,
+  samplers: false,
+  edit_ops: false,
+  alpha_matting: false,
   nvfp4_hw_supported: null,
   resolved_core_kernels: 0,
   total_core_kernels: 34,
@@ -336,6 +341,15 @@ export async function generateShotApi(recipe: FerriteRecipe): Promise<GenerateRe
         film_stock_id: 0,
         film_stock_label: recipe.film_stock,
         beauty_preset: recipe.beauty_preset,
+        optical_preset: recipe.optical_preset,
+        enable_3dpop: recipe.optical_preset !== 'v41_legacy' && recipe.pop_strength > 0,
+        pop_strength:
+          recipe.optical_preset === 'v41_legacy'
+            ? 0
+            : Math.min(1.5, Math.max(0, recipe.pop_strength)),
+        pop_k_b3: recipe.optical_preset === 'v42_leica_pop' ? 0.4719 : 0.2866,
+        pop_k_b4: recipe.optical_preset === 'v42_leica_pop' ? 0.1239 : 0.0681,
+        pop_toe_s: recipe.optical_preset === 'v42_leica_pop' ? 0.0891 : 0.0781,
         lut_active: recipe.lut_cube !== null,
         engine_mode: 'offline',
         elapsed_ms: null,
@@ -358,9 +372,19 @@ export async function darkroomPreviewApi(
   sliders: DarkroomSliders,
   film_stock: FilmStock,
   beauty_preset: BeautyPreset,
+  optical_preset: OpticalPreset,
+  pop_strength: number,
   lut_cube: string | null,
 ): Promise<DarkroomParamsDto | null> {
-  const req = { sliders, film_stock, beauty_preset, lut_cube, lut_strength: 1.0 };
+  const req = {
+    sliders,
+    film_stock,
+    beauty_preset,
+    optical_preset,
+    pop_strength,
+    lut_cube,
+    lut_strength: 1.0,
+  };
   const tauri = getTauri();
   if (tauri?.core) {
     try {

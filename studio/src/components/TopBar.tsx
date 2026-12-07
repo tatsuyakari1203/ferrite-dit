@@ -3,6 +3,7 @@ import {
   EngineCapabilities,
   ExportFormat,
   FerriteRecipe,
+  isMiniMaxH3BelowMin,
   ModelDescriptor,
   RESOLUTION_PRESETS,
   StudioMode,
@@ -60,6 +61,7 @@ export function TopBar({
     RESOLUTION_PRESETS.find((p) => p.width === recipe.width && p.height === recipe.height)?.id ??
     'custom';
 
+  const h3BelowMin = isMiniMaxH3BelowMin(recipe);
   const online = capabilities.engine_mode === 'cuda';
 
   return (
@@ -124,12 +126,17 @@ export function TopBar({
             value={currentResKey}
             onChange={(e) => {
               const found = RESOLUTION_PRESETS.find((p) => p.id === e.target.value);
-              if (found) onResolutionChange(found.width, found.height, found.enableDype);
+              if (found) {
+                const useDype = recipe.model === 'minimax-h3' ? false : found.enableDype;
+                onResolutionChange(found.width, found.height, useDype);
+              }
             }}
           >
             {RESOLUTION_PRESETS.map((p) => (
               <option key={p.id} value={p.id}>
-                {p.shortLabel} ({p.width}×{p.height})
+                {recipe.model === 'minimax-h3' && p.id === '2k-dype'
+                  ? `4 MP Native (${p.width}×${p.height})`
+                  : `${p.shortLabel} (${p.width}×${p.height})`}
               </option>
             ))}
             {currentResKey === 'custom' && (
@@ -139,6 +146,18 @@ export function TopBar({
             )}
           </select>
         </label>
+
+        {h3BelowMin && (
+          <button
+            type="button"
+            className="res-warn-pill mono-num"
+            onClick={() => onResolutionChange(2048, 2048, false)}
+            title="MiniMax H3 is calibrated for 2048×2048 (4 MP) or larger. Below 4 MP (e.g. 1 MP) detail appears soft — click to switch to 2048×2048."
+            aria-label="Resolution below MiniMax H3 4 MP recommended minimum; click to reset to 2048 by 2048"
+          >
+            &lt;4 MP · Soft
+          </button>
+        )}
 
         <div className="popover-anchor" ref={engineRef}>
           <button
@@ -167,10 +186,14 @@ export function TopBar({
               </p>
               <div className="cap-grid mono-num">
                 <CapRow label="Core DiT + VAE" ok={capabilities.core_dit} />
-                <CapRow label="Qwen3 TE (S0-a)" ok={capabilities.qwen3_te} />
-                <CapRow label="VAE Ext / 8K (S0-b)" ok={capabilities.vae_ext} />
-                <CapRow label="Darkroom FX / EXR (S1-a)" ok={capabilities.darkroom_fx} />
-                <CapRow label="ConvRot LoRA Fold (S0-c)" ok={capabilities.lora_fold} />
+                <CapRow label="Qwen3 Text Encoder" ok={capabilities.qwen3_te} />
+                <CapRow label="Tiled VAE / 8K" ok={capabilities.vae_ext} />
+                <CapRow label="Darkroom FX / EXR" ok={capabilities.darkroom_fx} />
+                <CapRow label="Optical V4.2 / Despike" ok={capabilities.optical_v4} />
+                <CapRow label="Samplers & Guidance" ok={capabilities.samplers} />
+                <CapRow label="Seamless Edit Ops" ok={capabilities.edit_ops} />
+                <CapRow label="Alpha & Edge Defringe" ok={capabilities.alpha_matting} />
+                <CapRow label="LoRA ConvRot Fold" ok={capabilities.lora_fold} />
                 <CapRow
                   label="Blackwell NVFP4 HW"
                   ok={capabilities.nvfp4_hw_supported === true}

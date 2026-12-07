@@ -614,6 +614,21 @@ mod tests {
         assert_eq!(c, 200);
         assert_eq!(fx["engine_mode"], "offline");
         assert_eq!(fx["film_stock_id"], 1);
+        assert_eq!(fx["optical_preset"], "v42_balanced");
+        assert_eq!(fx["enable_3dpop"], true);
+        assert_eq!(fx["pop_strength"], 1.0);
+
+        let fx_legacy_body = json!({
+            "sliders": {"texture": 50.0, "atmosphere": 25.0, "film_grade": 60.0},
+            "film_stock": "agx_neutral",
+            "optical_preset": "v41_legacy",
+            "pop_strength": 1.4
+        })
+        .to_string();
+        let (c, fx_leg) = http_req(addr, "POST", "/api/darkroom/preview", Some(&fx_legacy_body));
+        assert_eq!(c, 200);
+        assert_eq!(fx_leg["enable_3dpop"], false);
+        assert_eq!(fx_leg["pop_strength"], 0.0);
 
         // 404 check
         let (c, _) = http_req(addr, "GET", "/api/nope", None);

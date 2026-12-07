@@ -11,12 +11,21 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ffi::{
+    FDIT_EDIT_BLEND_MULTIBAND, FDIT_EDIT_BLEND_POISSON, FDIT_NOISE_PINK, FDIT_NOISE_WHITE,
+    FDIT_OPT_PRESET_V41_LEGACY, FDIT_OPT_PRESET_V42_BALANCED, FDIT_OPT_PRESET_V42_LEICA_POP,
+    FDIT_OUTPAINT_PAD_GRAY_808080, FDIT_OUTPAINT_PAD_HARMONIC, FDIT_OUTPAINT_PAD_MIRROR_BLUR,
+    FDIT_SAMPLER_DPMPP_2M, FDIT_SAMPLER_ER_SDE, FDIT_SAMPLER_EULER, FDIT_SAMPLER_GRAD_EST,
+    FDIT_SAMPLER_RES_2M, FDIT_SAMPLER_RES_2S, FDIT_SCHED_BETA, FDIT_SCHED_BETA57,
+    FDIT_SCHED_BONG_TANGENT, FDIT_SCHED_FLUX2, FDIT_SCHED_KL_OPTIMAL, FDIT_SCHED_LINEAR_QUADRATIC,
     FDIT_STOCK_AGX_NEUTRAL, FDIT_STOCK_PORTRA_400, FDIT_STOCK_PROVIA_100F, FDIT_STOCK_TRIX_400,
     FDIT_STOCK_VISION3_250D, FDIT_STOCK_VISION3_500T,
 };
 
 /// Current `.ferrite.json` camera recipe schema version.
 pub const RECIPE_SCHEMA_VERSION: u32 = 1;
+
+/// Official minimum pixel count for MiniMax H3 (`2048 × 2048` = 4 MP = 4,096 latent tokens).
+pub const MINIMAX_H3_MIN_PIXELS: u64 = 2048 * 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +98,244 @@ pub enum ColorFixMode {
     Lab,
     Wavelet,
     Adain,
+}
+
+/// V4.1 / V4.2 3D-Pop optical depth preset (`FditOpticalPreset`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OpticalPreset {
+    #[default]
+    #[serde(rename = "v42_balanced")]
+    V42Balanced,
+    #[serde(rename = "v42_leica_pop")]
+    V42LeicaPop,
+    #[serde(rename = "v41_legacy")]
+    V41Legacy,
+}
+
+impl OpticalPreset {
+    pub const fn to_c_enum(self) -> i32 {
+        match self {
+            Self::V42Balanced => FDIT_OPT_PRESET_V42_BALANCED,
+            Self::V42LeicaPop => FDIT_OPT_PRESET_V42_LEICA_POP,
+            Self::V41Legacy => FDIT_OPT_PRESET_V41_LEGACY,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::V42Balanced => "V4.2 Balanced",
+            Self::V42LeicaPop => "V4.2 Leica Pop",
+            Self::V41Legacy => "V4.1 Legacy",
+        }
+    }
+}
+
+/// Unified flow-matching ODE/SDE sampler (`FditSamplerType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SamplerKind {
+    #[default]
+    #[serde(rename = "euler")]
+    Euler,
+    #[serde(rename = "res_2m")]
+    Res2m,
+    #[serde(rename = "res_2s")]
+    Res2s,
+    #[serde(rename = "er_sde")]
+    ErSde,
+    #[serde(rename = "grad_est")]
+    GradEst,
+    #[serde(rename = "dpmpp_2m")]
+    Dpmpp2m,
+}
+
+impl SamplerKind {
+    pub const fn to_c_enum(self) -> i32 {
+        match self {
+            Self::Euler => FDIT_SAMPLER_EULER,
+            Self::Res2m => FDIT_SAMPLER_RES_2M,
+            Self::Res2s => FDIT_SAMPLER_RES_2S,
+            Self::ErSde => FDIT_SAMPLER_ER_SDE,
+            Self::GradEst => FDIT_SAMPLER_GRAD_EST,
+            Self::Dpmpp2m => FDIT_SAMPLER_DPMPP_2M,
+        }
+    }
+
+    /// `RES-2S` uses 2 NFE/step explicit midpoint RK and is disabled on 4-step distilled runs.
+    pub const fn is_distilled_compatible(self) -> bool {
+        !matches!(self, Self::Res2s)
+    }
+}
+
+/// Sigma schedule curve (`FditSchedulerType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SchedulerKind {
+    #[default]
+    #[serde(rename = "flux2")]
+    Flux2,
+    #[serde(rename = "beta57")]
+    Beta57,
+    #[serde(rename = "beta")]
+    Beta,
+    #[serde(rename = "bong_tangent")]
+    BongTangent,
+    #[serde(rename = "linear_quadratic")]
+    LinearQuadratic,
+    #[serde(rename = "kl_optimal")]
+    KlOptimal,
+}
+
+impl SchedulerKind {
+    pub const fn to_c_enum(self) -> i32 {
+        match self {
+            Self::Flux2 => FDIT_SCHED_FLUX2,
+            Self::Beta57 => FDIT_SCHED_BETA57,
+            Self::Beta => FDIT_SCHED_BETA,
+            Self::BongTangent => FDIT_SCHED_BONG_TANGENT,
+            Self::LinearQuadratic => FDIT_SCHED_LINEAR_QUADRATIC,
+            Self::KlOptimal => FDIT_SCHED_KL_OPTIMAL,
+        }
+    }
+}
+
+/// Training-free guidance operator for multi-step undistilled Base/Dev models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GuidanceMode {
+    #[default]
+    #[serde(rename = "standard")]
+    Standard,
+    #[serde(rename = "cfg_zero_star")]
+    CfgZeroStar,
+    #[serde(rename = "apg")]
+    Apg,
+    #[serde(rename = "fresca")]
+    Fresca,
+}
+
+impl GuidanceMode {
+    /// Multi-pass CFG variants (`CFG-Zero*`, `APG`, `FreSca`) are disabled on 4-step distilled models.
+    pub const fn is_distilled_compatible(self) -> bool {
+        matches!(self, Self::Standard)
+    }
+}
+
+/// Initial latent noise spectrum (`FditNoiseColorMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum NoiseColorMode {
+    #[default]
+    #[serde(rename = "white")]
+    White,
+    #[serde(rename = "pink")]
+    Pink,
+}
+
+impl NoiseColorMode {
+    pub const fn to_c_enum(self) -> i32 {
+        match self {
+            Self::White => FDIT_NOISE_WHITE,
+            Self::Pink => FDIT_NOISE_PINK,
+        }
+    }
+}
+
+/// Active Expand / Inpaint sub-task (selects recommended default seam blend mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EditTaskMode {
+    #[default]
+    #[serde(rename = "outpaint")]
+    Outpaint,
+    #[serde(rename = "object_removal")]
+    ObjectRemoval,
+}
+
+impl EditTaskMode {
+    /// Default seamless composer blend mode: `MG Poisson` for outpaint, `Multi-Band` for object removal.
+    pub const fn default_blend_mode(self) -> EditBlendMode {
+        match self {
+            Self::Outpaint => EditBlendMode::Poisson,
+            Self::ObjectRemoval => EditBlendMode::Multiband,
+        }
+    }
+}
+
+/// Seamless optical composer blend mode (`FDIT_EDIT_BLEND_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EditBlendMode {
+    #[serde(rename = "multiband")]
+    Multiband,
+    #[default]
+    #[serde(rename = "poisson")]
+    Poisson,
+}
+
+impl EditBlendMode {
+    pub const fn to_c_enum(self) -> i32 {
+        match self {
+            Self::Multiband => FDIT_EDIT_BLEND_MULTIBAND,
+            Self::Poisson => FDIT_EDIT_BLEND_POISSON,
+        }
+    }
+}
+
+/// Outpaint canvas padding fill mode (`FDIT_OUTPAINT_PAD_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OutpaintPadMode {
+    #[default]
+    #[serde(rename = "gray_808080")]
+    Gray808080,
+    #[serde(rename = "harmonic")]
+    Harmonic,
+    #[serde(rename = "mirror_blur")]
+    MirrorBlur,
+}
+
+impl OutpaintPadMode {
+    pub const fn to_c_enum(self) -> i32 {
+        match self {
+            Self::Gray808080 => FDIT_OUTPAINT_PAD_GRAY_808080,
+            Self::Harmonic => FDIT_OUTPAINT_PAD_HARMONIC,
+            Self::MirrorBlur => FDIT_OUTPAINT_PAD_MIRROR_BLUR,
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_guided_radius() -> u32 {
+    10
+}
+
+const fn default_guided_eps() -> f32 {
+    0.0004
+}
+
+pub const fn default_pop_strength() -> f32 {
+    1.0
+}
+
+/// Transparent RGBA edge cleanup settings (Germer MLFE v2 color defringe + He Guided Filter).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MattingSettings {
+    #[serde(default = "default_true")]
+    pub defringe_mlfe: bool,
+    #[serde(default = "default_true")]
+    pub guided_refine: bool,
+    #[serde(default = "default_guided_radius")]
+    pub guided_radius: u32,
+    #[serde(default = "default_guided_eps")]
+    pub guided_eps: f32,
+}
+
+impl Default for MattingSettings {
+    fn default() -> Self {
+        Self {
+            defringe_mlfe: true,
+            guided_refine: true,
+            guided_radius: default_guided_radius(),
+            guided_eps: default_guided_eps(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -167,6 +414,25 @@ pub struct AdvancedSettings {
     pub vram_mode: VramMode,
     #[serde(default)]
     pub color_fix: ColorFixMode,
+    #[serde(default)]
+    pub sampler: SamplerKind,
+    #[serde(default)]
+    pub scheduler: SchedulerKind,
+    #[serde(default)]
+    pub guidance: GuidanceMode,
+    #[serde(default)]
+    pub noise_color: NoiseColorMode,
+    /// Multi-scale `1/f` pink noise blend weight in `[0.0, 0.20]` (0.0 when white).
+    #[serde(default)]
+    pub noise_color_strength: f32,
+    #[serde(default)]
+    pub edit_task: EditTaskMode,
+    #[serde(default)]
+    pub edit_blend: EditBlendMode,
+    #[serde(default)]
+    pub outpaint_pad: OutpaintPadMode,
+    #[serde(default)]
+    pub matting: MattingSettings,
 }
 
 impl Default for AdvancedSettings {
@@ -179,6 +445,15 @@ impl Default for AdvancedSettings {
             alpha_rgba: false,
             vram_mode: VramMode::Auto,
             color_fix: ColorFixMode::Lab,
+            sampler: SamplerKind::Euler,
+            scheduler: SchedulerKind::Flux2,
+            guidance: GuidanceMode::Standard,
+            noise_color: NoiseColorMode::White,
+            noise_color_strength: 0.0,
+            edit_task: EditTaskMode::Outpaint,
+            edit_blend: EditBlendMode::Poisson,
+            outpaint_pad: OutpaintPadMode::Gray808080,
+            matting: MattingSettings::default(),
         }
     }
 }
@@ -210,6 +485,11 @@ pub struct FerriteRecipe {
     #[serde(default)]
     pub beauty_preset: BeautyPreset,
     #[serde(default)]
+    pub optical_preset: OpticalPreset,
+    /// V4.2 3D-Pop master strength slider (`[0.0, 1.5]`, default `1.0`). Ignored on `v41_legacy`.
+    #[serde(default = "default_pop_strength")]
+    pub pop_strength: f32,
+    #[serde(default)]
     pub lut_cube: Option<String>,
     #[serde(default)]
     pub advanced: AdvancedSettings,
@@ -234,6 +514,8 @@ impl Default for FerriteRecipe {
             sliders: DarkroomSliders::default(),
             film_stock: FilmStock::AgxNeutral,
             beauty_preset: BeautyPreset::EditorialBeauty,
+            optical_preset: OpticalPreset::V42Balanced,
+            pop_strength: default_pop_strength(),
             lut_cube: None,
             advanced: AdvancedSettings::default(),
         }
@@ -299,6 +581,31 @@ impl FerriteRecipe {
                 "detail_daemon must be finite".into(),
             ));
         }
+        if !self.pop_strength.is_finite() || !(0.0..=1.5).contains(&self.pop_strength) {
+            return Err(RecipeError::InvalidField(
+                "pop_strength must be in [0.0, 1.5]".into(),
+            ));
+        }
+        if !self.advanced.noise_color_strength.is_finite()
+            || !(0.0..=0.20).contains(&self.advanced.noise_color_strength)
+        {
+            return Err(RecipeError::InvalidField(
+                "advanced.noise_color_strength must be in [0.0, 0.20]".into(),
+            ));
+        }
+        if !(1..=64).contains(&self.advanced.matting.guided_radius) {
+            return Err(RecipeError::InvalidField(
+                "advanced.matting.guided_radius must be in [1, 64]".into(),
+            ));
+        }
+        if !self.advanced.matting.guided_eps.is_finite()
+            || self.advanced.matting.guided_eps <= 0.0
+            || self.advanced.matting.guided_eps > 1.0
+        {
+            return Err(RecipeError::InvalidField(
+                "advanced.matting.guided_eps must be in (0.0, 1.0]".into(),
+            ));
+        }
         for (idx, lora) in self.loras.iter().enumerate() {
             if !lora.strength.is_finite() {
                 return Err(RecipeError::InvalidField(format!(
@@ -314,6 +621,36 @@ impl FerriteRecipe {
             }
         }
         Ok(())
+    }
+
+    /// True when running a fast `T <= 4` distilled schedule where `RES-2S` and multi-pass
+    /// guidance (`CFG-Zero*`, `APG`, `FreSca`) must be disabled.
+    pub const fn is_distilled_four_step(&self) -> bool {
+        self.steps <= 4
+    }
+
+    /// Resolve effective sampler (falls back `RES-2S -> Euler` on `T <= 4` distilled runs).
+    pub const fn effective_sampler(&self) -> SamplerKind {
+        if self.is_distilled_four_step() && !self.advanced.sampler.is_distilled_compatible() {
+            SamplerKind::Euler
+        } else {
+            self.advanced.sampler
+        }
+    }
+
+    /// Resolve effective guidance (falls back to `Standard` on `T <= 4` distilled runs).
+    pub const fn effective_guidance(&self) -> GuidanceMode {
+        if self.is_distilled_four_step() && !self.advanced.guidance.is_distilled_compatible() {
+            GuidanceMode::Standard
+        } else {
+            self.advanced.guidance
+        }
+    }
+
+    /// True if MiniMax H3 is configured below its official `2048 × 2048` (4 MP) minimum.
+    pub fn minimax_h3_below_min_resolution(&self) -> bool {
+        self.model == "minimax-h3"
+            && (self.width as u64).saturating_mul(self.height as u64) < MINIMAX_H3_MIN_PIXELS
     }
 
     pub fn to_json_pretty(&self) -> Result<String, RecipeError> {
@@ -814,5 +1151,152 @@ mod tests {
         let err = FerriteRecipe::load_from_file(&big).unwrap_err();
         assert!(err.to_string().contains("4 MiB"), "unexpected err: {err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_v1_recipe_json_deserializes_with_w2e_defaults() {
+        let legacy = r#"{
+            "schema_version": 1,
+            "model": "klein-4b",
+            "quant": "nvfp4",
+            "prompt": "editorial portrait",
+            "seed": 42,
+            "width": 1024,
+            "height": 1024,
+            "steps": 4,
+            "denoise": 1.0
+        }"#;
+        let r = FerriteRecipe::from_json_str(legacy).expect("legacy recipe must load");
+        assert_eq!(r.optical_preset, OpticalPreset::V42Balanced);
+        assert_eq!(r.pop_strength, 1.0);
+        assert_eq!(r.advanced.sampler, SamplerKind::Euler);
+        assert_eq!(r.advanced.scheduler, SchedulerKind::Flux2);
+        assert_eq!(r.advanced.guidance, GuidanceMode::Standard);
+        assert_eq!(r.advanced.noise_color, NoiseColorMode::White);
+        assert_eq!(r.advanced.noise_color_strength, 0.0);
+        assert_eq!(r.advanced.edit_task, EditTaskMode::Outpaint);
+        assert_eq!(r.advanced.edit_blend, EditBlendMode::Poisson);
+        assert_eq!(r.advanced.outpaint_pad, OutpaintPadMode::Gray808080);
+        assert!(r.advanced.matting.defringe_mlfe);
+        assert!(r.advanced.matting.guided_refine);
+        assert_eq!(r.advanced.matting.guided_radius, 10);
+        assert!((r.advanced.matting.guided_eps - 0.0004).abs() < 1e-7);
+    }
+
+    #[test]
+    fn w2e_validation_distilled_guard_and_enum_c_mappings() {
+        // Explicit serde names match TypeScript union literals verbatim.
+        assert_eq!(
+            serde_json::to_string(&SamplerKind::Res2m).unwrap(),
+            "\"res_2m\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SamplerKind::Res2s).unwrap(),
+            "\"res_2s\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SamplerKind::Dpmpp2m).unwrap(),
+            "\"dpmpp_2m\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SchedulerKind::Beta57).unwrap(),
+            "\"beta57\""
+        );
+        assert_eq!(
+            serde_json::to_string(&OpticalPreset::V42Balanced).unwrap(),
+            "\"v42_balanced\""
+        );
+        assert_eq!(
+            serde_json::to_string(&OutpaintPadMode::Gray808080).unwrap(),
+            "\"gray_808080\""
+        );
+
+        // Default blend modes: MG Poisson for outpaint, Multi-Band for object removal.
+        assert_eq!(
+            EditTaskMode::Outpaint.default_blend_mode(),
+            EditBlendMode::Poisson
+        );
+        assert_eq!(
+            EditTaskMode::ObjectRemoval.default_blend_mode(),
+            EditBlendMode::Multiband
+        );
+
+        // T=4 distilled guard falls back RES-2S -> Euler and CFG-Zero*/APG -> Standard.
+        let mut r = FerriteRecipe {
+            steps: 4,
+            ..FerriteRecipe::default()
+        };
+        r.advanced.sampler = SamplerKind::Res2s;
+        r.advanced.guidance = GuidanceMode::CfgZeroStar;
+        assert_eq!(r.effective_sampler(), SamplerKind::Euler);
+        assert_eq!(r.effective_guidance(), GuidanceMode::Standard);
+
+        r.steps = 20;
+        assert_eq!(r.effective_sampler(), SamplerKind::Res2s);
+        assert_eq!(r.effective_guidance(), GuidanceMode::CfgZeroStar);
+
+        // MiniMax H3 4 MP soft warning predicate.
+        let mut h3 = FerriteRecipe {
+            model: "minimax-h3".into(),
+            width: 1024,
+            height: 1024,
+            ..FerriteRecipe::default()
+        };
+        assert!(h3.minimax_h3_below_min_resolution());
+        h3.width = 2048;
+        h3.height = 2048;
+        assert!(!h3.minimax_h3_below_min_resolution());
+
+        // Range validation rejects out-of-bounds / NaN inputs.
+        let mut bad_pop = FerriteRecipe {
+            pop_strength: 1.8,
+            ..FerriteRecipe::default()
+        };
+        assert!(bad_pop.validate().is_err());
+        bad_pop.pop_strength = f32::NAN;
+        assert!(bad_pop.validate().is_err());
+
+        let mut bad_pink = FerriteRecipe::default();
+        bad_pink.advanced.noise_color_strength = 0.25;
+        assert!(bad_pink.validate().is_err());
+
+        let mut bad_rad = FerriteRecipe::default();
+        bad_rad.advanced.matting.guided_radius = 0;
+        assert!(bad_rad.validate().is_err());
+
+        let mut bad_eps = FerriteRecipe::default();
+        bad_eps.advanced.matting.guided_eps = 0.0;
+        assert!(bad_eps.validate().is_err());
+
+        // C enum mappings match headers.
+        assert_eq!(
+            OpticalPreset::V42Balanced.to_c_enum(),
+            FDIT_OPT_PRESET_V42_BALANCED
+        );
+        assert_eq!(
+            OpticalPreset::V42LeicaPop.to_c_enum(),
+            FDIT_OPT_PRESET_V42_LEICA_POP
+        );
+        assert_eq!(
+            OpticalPreset::V41Legacy.to_c_enum(),
+            FDIT_OPT_PRESET_V41_LEGACY
+        );
+        assert_eq!(EditBlendMode::Poisson.to_c_enum(), FDIT_EDIT_BLEND_POISSON);
+        assert_eq!(
+            EditBlendMode::Multiband.to_c_enum(),
+            FDIT_EDIT_BLEND_MULTIBAND
+        );
+        assert_eq!(
+            OutpaintPadMode::Gray808080.to_c_enum(),
+            FDIT_OUTPAINT_PAD_GRAY_808080
+        );
+        assert_eq!(
+            OutpaintPadMode::Harmonic.to_c_enum(),
+            FDIT_OUTPAINT_PAD_HARMONIC
+        );
+        assert_eq!(
+            OutpaintPadMode::MirrorBlur.to_c_enum(),
+            FDIT_OUTPAINT_PAD_MIRROR_BLUR
+        );
     }
 }

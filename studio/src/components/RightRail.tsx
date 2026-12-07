@@ -3,10 +3,26 @@ import {
   BeautyPreset,
   ColorFixMode,
   DarkroomSliders,
+  defaultBlendForTask,
+  EditBlendMode,
+  EditTaskMode,
   EngineCapabilities,
   FerriteRecipe,
   FILM_STOCKS,
   FilmStock,
+  GUIDANCE_OPTIONS,
+  GuidanceMode,
+  isDistilledFourStep,
+  MattingSettings,
+  NoiseColorMode,
+  OPTICAL_PRESETS,
+  OpticalPreset,
+  OUTPAINT_PAD_OPTIONS,
+  OutpaintPadMode,
+  SAMPLER_OPTIONS,
+  SamplerKind,
+  SCHEDULER_OPTIONS,
+  SchedulerKind,
   VramMode,
 } from '../types';
 
@@ -78,6 +94,7 @@ export function RightRail({
 }: RightRailProps) {
   const [trayOpen, setTrayOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [mattingOpen, setMattingOpen] = useState(false);
 
   const showTrayExpanded =
     recipe.mode === 'edit_ref' || trayOpen || recipe.refs.length > 0 || recipe.loras.length > 0;
@@ -86,7 +103,28 @@ export function RightRail({
     recipe.sliders.atmosphere !== 30 ||
     recipe.sliders.film_grade !== 35;
 
-  const isFourStepDistilled = recipe.steps <= 8;
+  const isFourStepDistilled = isDistilledFourStep(recipe.steps);
+  const isDetailClamped = recipe.steps <= 8;
+  const isLegacyOptical = recipe.optical_preset === 'v41_legacy';
+  const updateMatting = (patch: Partial<MattingSettings>) =>
+    onUpdateAdvanced({ matting: { ...recipe.advanced.matting, ...patch } });
+
+  const handleEditTaskChange = (edit_task: EditTaskMode) => {
+    onUpdateAdvanced({
+      edit_task,
+      edit_blend: defaultBlendForTask(edit_task),
+    });
+  };
+
+  const handleNoiseColorChange = (noise_color: NoiseColorMode) => {
+    const nextStrength =
+      noise_color === 'pink'
+        ? recipe.advanced.noise_color_strength > 0
+          ? recipe.advanced.noise_color_strength
+          : 0.1
+        : 0.0;
+    onUpdateAdvanced({ noise_color, noise_color_strength: nextStrength });
+  };
 
   return (
     <aside className="right-rail" aria-label="Darkroom Controls">
@@ -238,21 +276,47 @@ export function RightRail({
               Clear
             </button>
           </div>
-          <div className="ratio-row mono-num">
-            {EXPAND_RATIOS.map((r) => {
-              const active = recipe.width === r.w && recipe.height === r.h;
-              return (
-                <button
-                  key={r.label}
-                  type="button"
-                  className={`seg-btn ${active ? 'is-active' : ''}`}
-                  onClick={() => onExpandRatio(r.w, r.h)}
-                >
-                  {r.label}
-                </button>
-              );
-            })}
+          <div className="seg-group" role="radiogroup" aria-label="Edit Task">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={recipe.advanced.edit_task === 'outpaint'}
+              className={`seg-btn ${recipe.advanced.edit_task === 'outpaint' ? 'is-active' : ''}`}
+              title="Extend frame borders (defaults to MG Poisson blending)"
+              onClick={() => handleEditTaskChange('outpaint')}
+            >
+              Expand
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={recipe.advanced.edit_task === 'object_removal'}
+              className={`seg-btn ${recipe.advanced.edit_task === 'object_removal' ? 'is-active' : ''}`}
+              title="Erase painted object cleanly (defaults to Multi-Band blending)"
+              onClick={() => handleEditTaskChange('object_removal')}
+            >
+              Remove Object
+            </button>
           </div>
+
+          {recipe.advanced.edit_task === 'outpaint' && (
+            <div className="ratio-row mono-num" style={{ marginTop: 8 }}>
+              {EXPAND_RATIOS.map((r) => {
+                const active = recipe.width === r.w && recipe.height === r.h;
+                return (
+                  <button
+                    key={r.label}
+                    type="button"
+                    className={`seg-btn ${active ? 'is-active' : ''}`}
+                    onClick={() => onExpandRatio(r.w, r.h)}
+                  >
+                    {r.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <div className="seg-group" style={{ marginTop: 8 }}>
             <button
               type="button"
@@ -287,6 +351,57 @@ export function RightRail({
             step={5}
             onChange={onMaskFeather}
           />
+
+          <div className="rail-subgroup">
+            <div className="slider-head">
+              <span className="slider-label">Seam Blend</span>
+              <span className="rail-sub">
+                {recipe.advanced.edit_task === 'outpaint' ? 'MG Poisson rec.' : 'Multi-Band rec.'}
+              </span>
+            </div>
+            <div className="seg-group" role="radiogroup" aria-label="Seam Blend Mode">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={recipe.advanced.edit_blend === 'poisson'}
+                className={`seg-btn ${recipe.advanced.edit_blend === 'poisson' ? 'is-active' : ''}`}
+                title="Smooth gradient-domain illumination matching — ideal for sky & canvas expand"
+                onClick={() => onUpdateAdvanced({ edit_blend: 'poisson' as EditBlendMode })}
+              >
+                MG Poisson
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={recipe.advanced.edit_blend === 'multiband'}
+                className={`seg-btn ${recipe.advanced.edit_blend === 'multiband' ? 'is-active' : ''}`}
+                title="Frequency-separated seamless pyramid — ideal for localized object removal"
+                onClick={() => onUpdateAdvanced({ edit_blend: 'multiband' as EditBlendMode })}
+              >
+                Multi-Band
+              </button>
+            </div>
+
+            {recipe.advanced.edit_task === 'outpaint' && (
+              <div className="field-pair" style={{ marginTop: 8 }}>
+                <span className="slider-label">Border Fill</span>
+                <select
+                  className="rail-select is-compact"
+                  aria-label="Outpaint Border Fill"
+                  value={recipe.advanced.outpaint_pad}
+                  onChange={(e) =>
+                    onUpdateAdvanced({ outpaint_pad: e.target.value as OutpaintPadMode })
+                  }
+                >
+                  {OUTPAINT_PAD_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id} title={opt.tip}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
         </section>
       )}
 
@@ -399,6 +514,51 @@ export function RightRail({
         </div>
       </section>
 
+      {/* 5b. Optical Depth — V4.2 3D-Pop */}
+      <section className="rail-section">
+        <div className="rail-section-head">
+          <span className="rail-title">3D-Pop Finish</span>
+          {!isLegacyOptical && recipe.pop_strength !== 1.0 && (
+            <button
+              type="button"
+              className="link-reset"
+              onClick={() => onUpdateRecipe({ pop_strength: 1.0 })}
+            >
+              Reset
+            </button>
+          )}
+        </div>
+        <div className="seg-group" role="radiogroup" aria-label="Optical Finish Preset">
+          {OPTICAL_PRESETS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              role="radio"
+              aria-checked={recipe.optical_preset === opt.id}
+              className={`seg-btn ${recipe.optical_preset === opt.id ? 'is-active' : ''}`}
+              title={opt.tip}
+              onClick={() => onUpdateRecipe({ optical_preset: opt.id as OpticalPreset })}
+            >
+              {opt.shortLabel}
+            </button>
+          ))}
+        </div>
+        {isLegacyOptical ? (
+          <div className="rail-hint">Neutral V4.1 finish · 3D-Pop bypassed</div>
+        ) : (
+          <SliderRow
+            label="3D-Pop Strength"
+            hint="Mid-tone sculptural relief with gentle shadow anchor and skin protection"
+            value={recipe.pop_strength}
+            min={0.0}
+            max={1.5}
+            step={0.05}
+            decimals={2}
+            onChange={(v) => onUpdateRecipe({ pop_strength: v })}
+          />
+        )}
+      </section>
+
       {/* 6. Collapsed Advanced Accordion */}
       <section className="rail-section rail-section-last">
         <button
@@ -431,32 +591,197 @@ export function RightRail({
               onChange={(v) => onUpdateRecipe({ denoise: v })}
             />
             <SliderRow
-              label="Detail Daemon δ"
-              hint={isFourStepDistilled ? 'Clamped ±0.04 on 4-step' : 'Full Base/Dev range'}
+              label="Detail Tuning"
+              hint={isDetailClamped ? 'Safe ±0.04 range on fast models' : 'Full multi-step detail range'}
               value={recipe.advanced.detail_daemon}
-              min={isFourStepDistilled ? -0.04 : -0.12}
-              max={isFourStepDistilled ? 0.04 : 0.12}
+              min={isDetailClamped ? -0.04 : -0.12}
+              max={isDetailClamped ? 0.04 : 0.12}
               step={0.005}
               decimals={3}
               onChange={(v) => onUpdateAdvanced({ detail_daemon: v })}
             />
 
+            <div className="rail-subgroup">
+              <div className="rail-sublabel">Sampling & Noise</div>
+              <div className="field-pair">
+                <span className="slider-label">Sampler</span>
+                <select
+                  className="rail-select is-compact"
+                  aria-label="Sampler"
+                  value={
+                    isFourStepDistilled && recipe.advanced.sampler === 'res_2s'
+                      ? 'euler'
+                      : recipe.advanced.sampler
+                  }
+                  onChange={(e) => onUpdateAdvanced({ sampler: e.target.value as SamplerKind })}
+                >
+                  {SAMPLER_OPTIONS.map((opt) => {
+                    const blocked = Boolean(opt.requiresMultiStep && isFourStepDistilled);
+                    return (
+                      <option key={opt.id} value={opt.id} disabled={blocked} title={opt.tip}>
+                        {blocked ? `${opt.label} (>4 steps)` : opt.label}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div className="field-pair">
+                <span className="slider-label">Schedule</span>
+                <select
+                  className="rail-select is-compact"
+                  aria-label="Scheduler"
+                  value={recipe.advanced.scheduler}
+                  onChange={(e) => onUpdateAdvanced({ scheduler: e.target.value as SchedulerKind })}
+                >
+                  {SCHEDULER_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {isFourStepDistilled ? (
+                <div className="rail-hint">
+                  4-step fast mode · CFG-Zero*, APG &amp; RES-2S available above 4 steps
+                </div>
+              ) : (
+                <div className="field-pair">
+                  <span className="slider-label">Guidance</span>
+                  <select
+                    className="rail-select is-compact"
+                    aria-label="Guidance Mode"
+                    value={recipe.advanced.guidance}
+                    onChange={(e) => onUpdateAdvanced({ guidance: e.target.value as GuidanceMode })}
+                  >
+                    {GUIDANCE_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id} title={opt.tip}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="field-pair" style={{ marginTop: 6 }}>
+                <span className="slider-label">Initial Noise</span>
+                <div
+                  className="seg-group seg-compact"
+                  role="radiogroup"
+                  aria-label="Initial Noise Spectrum"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={recipe.advanced.noise_color === 'white'}
+                    className={`seg-btn ${recipe.advanced.noise_color === 'white' ? 'is-active' : ''}`}
+                    title="Standard isotropic Gaussian noise"
+                    onClick={() => handleNoiseColorChange('white')}
+                  >
+                    White
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={recipe.advanced.noise_color === 'pink'}
+                    className={`seg-btn ${recipe.advanced.noise_color === 'pink' ? 'is-active' : ''}`}
+                    title="Subtle 1/f multi-scale noise for richer broad tonal depth"
+                    onClick={() => handleNoiseColorChange('pink')}
+                  >
+                    Pink
+                  </button>
+                </div>
+              </div>
+
+              {recipe.advanced.noise_color === 'pink' && (
+                <SliderRow
+                  label="Pink Noise Blend"
+                  hint="Balanced 1/f multi-scale noise weight (0.00–0.20)"
+                  value={recipe.advanced.noise_color_strength}
+                  min={0.0}
+                  max={0.2}
+                  step={0.01}
+                  decimals={2}
+                  onChange={(v) => onUpdateAdvanced({ noise_color_strength: v })}
+                />
+              )}
+            </div>
+
             <div className="toggle-list">
               <ToggleRow
-                label="DyPE 2K LUT"
+                label="2K High-Res LUT"
                 checked={recipe.advanced.dype}
                 onChange={(dype) => onUpdateAdvanced({ dype })}
               />
               <ToggleRow
-                label="Circular PBR Tile"
+                label="Seamless Tile"
                 checked={recipe.advanced.circular_pbr}
                 onChange={(circular_pbr) => onUpdateAdvanced({ circular_pbr })}
               />
               <ToggleRow
-                label="RGBA Alpha Output"
+                label="Transparent RGBA"
                 checked={recipe.advanced.alpha_rgba}
-                onChange={(alpha_rgba) => onUpdateAdvanced({ alpha_rgba })}
+                onChange={(alpha_rgba) => {
+                  onUpdateAdvanced({ alpha_rgba });
+                  if (alpha_rgba) setMattingOpen(false);
+                }}
               />
+              {recipe.advanced.alpha_rgba && (
+                <div className="matting-block">
+                  <button
+                    type="button"
+                    className="rail-accordion-head matting-head"
+                    onClick={() => setMattingOpen((v) => !v)}
+                    aria-expanded={mattingOpen}
+                  >
+                    <span className="rail-sublabel" style={{ marginBottom: 0 }}>
+                      Edge Cleanup
+                    </span>
+                    <span className="rail-chevron">{mattingOpen ? '−' : '+'}</span>
+                  </button>
+                  {mattingOpen && (
+                    <div className="matting-body">
+                      <ToggleRow
+                        label="Color Defringe"
+                        hint="Removes background tint halo from hair, fur & glass (Germer MLFE v2)"
+                        checked={recipe.advanced.matting.defringe_mlfe}
+                        onChange={(defringe_mlfe) => updateMatting({ defringe_mlfe })}
+                      />
+                      <ToggleRow
+                        label="Hair Edge Refine"
+                        hint="Snaps soft cutout mask onto fine strands (He Guided Filter)"
+                        checked={recipe.advanced.matting.guided_refine}
+                        onChange={(guided_refine) => updateMatting({ guided_refine })}
+                      />
+                      {recipe.advanced.matting.guided_refine && (
+                        <>
+                          <SliderRow
+                            label="Edge Radius"
+                            hint="Guided filter search window in pixels (default 10 px)"
+                            value={recipe.advanced.matting.guided_radius}
+                            unit="px"
+                            min={1}
+                            max={32}
+                            step={1}
+                            onChange={(guided_radius) => updateMatting({ guided_radius })}
+                          />
+                          <SliderRow
+                            label="Edge Softness"
+                            hint="Guided filter epsilon — lower snaps finer hair strands"
+                            value={recipe.advanced.matting.guided_eps}
+                            min={0.0001}
+                            max={0.005}
+                            step={0.0001}
+                            decimals={4}
+                            onChange={(guided_eps) => updateMatting({ guided_eps })}
+                          />
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="field-pair">
@@ -468,12 +793,12 @@ export function RightRail({
               >
                 <option value="auto">Auto</option>
                 <option value="resident">Resident</option>
-                <option value="stream">Stream (&lt;350 MiB TE)</option>
+                <option value="stream">Stream (&lt;350 MiB)</option>
               </select>
             </div>
 
             <div className="field-pair">
-              <span className="slider-label">SeedVR2 Color Fix</span>
+              <span className="slider-label">Upscale Color Match</span>
               <select
                 className="rail-select is-compact"
                 value={recipe.advanced.color_fix}
@@ -542,15 +867,17 @@ function SliderRow({
 
 function ToggleRow({
   label,
+  hint,
   checked,
   onChange,
 }: {
   label: string;
+  hint?: string;
   checked: boolean;
   onChange: (v: boolean) => void;
 }) {
   return (
-    <label className="toggle-row">
+    <label className="toggle-row" title={hint}>
       <span className="slider-label">{label}</span>
       <input
         type="checkbox"

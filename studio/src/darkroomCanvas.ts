@@ -1,27 +1,35 @@
-import { BeautyPreset, DarkroomSliders, FilmStock } from './types';
+import { BeautyPreset, DarkroomSliders, FilmStock, OpticalPreset } from './types';
 
 /**
  * Compute lightweight real-time CSS preview filter representing the 3 primary Darkroom sliders
- * (`Texture`, `Atmosphere`, `Film Grade`) + `Film Stock` + `Beauty Preset` for dropped/loaded
- * images in the Before / After Split-Wipe viewer when running in preview/offline mode.
- * Live GPU linear Oklab 3-band Post-FX runs in `fdit_darkroom_apply_f16` when `ferrite_dit.dll`
- * is attached.
+ * (`Texture`, `Atmosphere`, `Film Grade`) + `Film Stock` + `Beauty Preset` + `V4.2 3D-Pop`
+ * for dropped/loaded images in the Before / After Split-Wipe viewer when running in
+ * preview/offline mode. Live GPU linear Oklab optical restoration runs in `libferrite_dit`
+ * when attached.
  */
 export function buildDarkroomCssFilter(
   sliders: DarkroomSliders,
   stock: FilmStock,
   beauty: BeautyPreset,
+  opticalPreset: OpticalPreset = 'v42_balanced',
+  popStrength = 1.0,
 ): { filter: string; grainOpacity: number; halationOpacity: number; tintColor: string } {
   const t = Math.min(1, Math.max(0, sliders.texture / 100));
   const a = Math.min(1, Math.max(0, sliders.atmosphere / 100));
   const g = Math.min(1, Math.max(0, sliders.film_grade / 100));
+  const pop =
+    opticalPreset === 'v41_legacy' || !Number.isFinite(popStrength)
+      ? 0
+      : Math.min(1.5, Math.max(0, popStrength));
+  const popGain =
+    opticalPreset === 'v42_leica_pop' ? 0.085 : opticalPreset === 'v42_balanced' ? 0.048 : 0;
 
   const beautyContrast = beauty === 'raw_macro' ? 0.06 : beauty === 'editorial_beauty' ? -0.02 : 0;
-  let contrast = 1 + t * 0.1 + beautyContrast - a * 0.04;
+  let contrast = 1 + t * 0.1 + beautyContrast - a * 0.04 + pop * popGain;
   let saturate = 1;
   let sepia = 0;
   let hue = 0;
-  let brightness = 1 + a * 0.03;
+  let brightness = 1 + a * 0.03 - pop * popGain * 0.12;
   let tintColor = 'transparent';
 
   switch (stock) {

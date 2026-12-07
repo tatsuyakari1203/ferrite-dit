@@ -21,8 +21,8 @@ use thiserror::Error;
 use crate::ffi::{DynamicEngine, EngineCapabilities, EngineMode, FditLoraFoldOptions};
 use crate::prompt_cache::{DEFAULT_PROMPT_CACHE_BYTES, PromptCacheStats, PromptEmbeddingCache};
 use crate::recipe::{
-    BeautyPreset, ClassifiedFile, DarkroomSliders, FerriteRecipe, FilmStock, RecipeError,
-    classify_dropped_file,
+    BeautyPreset, ClassifiedFile, DarkroomSliders, FerriteRecipe, FilmStock, MINIMAX_H3_MIN_PIXELS,
+    OpticalPreset, RecipeError, classify_dropped_file, default_pop_strength,
 };
 use crate::tokenizer::{PromptTemplate, TokenizerBridge, TokenizerMode};
 
@@ -36,10 +36,21 @@ pub struct ModelDescriptor {
     pub license: String,
     pub default_quant: String,
     pub default_steps: u32,
+    #[serde(default = "default_model_dim")]
+    pub default_width: u32,
+    #[serde(default = "default_model_dim")]
+    pub default_height: u32,
+    /// Optional official minimum pixel count (e.g. `2048 * 2048` = 4 MP for MiniMax H3).
+    #[serde(default)]
+    pub min_recommended_px: Option<u64>,
     pub arch: String,
     pub supports_kv_ref: bool,
     pub local_path: Option<String>,
     pub registered: bool,
+}
+
+const fn default_model_dim() -> u32 {
+    1024
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +73,10 @@ pub struct DarkroomPreviewRequest {
     pub film_stock: FilmStock,
     #[serde(default)]
     pub beauty_preset: BeautyPreset,
+    #[serde(default)]
+    pub optical_preset: OpticalPreset,
+    #[serde(default = "default_pop_strength")]
+    pub pop_strength: f32,
     #[serde(default)]
     pub lut_cube: Option<String>,
     #[serde(default = "default_lut_strength")]
@@ -89,6 +104,12 @@ pub struct DarkroomParamsDto {
     pub film_stock_id: i32,
     pub film_stock_label: String,
     pub beauty_preset: BeautyPreset,
+    pub optical_preset: OpticalPreset,
+    pub enable_3dpop: bool,
+    pub pop_strength: f32,
+    pub pop_k_b3: f32,
+    pub pop_k_b4: f32,
+    pub pop_toe_s: f32,
     pub lut_active: bool,
     pub engine_mode: EngineMode,
     /// `None` in offline mode (never fakes GPU kernel timing).
@@ -238,6 +259,9 @@ fn builtin_models() -> Vec<ModelDescriptor> {
             license: "Apache-2.0".into(),
             default_quant: "nvfp4".into(),
             default_steps: 4,
+            default_width: 1024,
+            default_height: 1024,
+            min_recommended_px: None,
             arch: "flux2".into(),
             supports_kv_ref: true,
             local_path: None,
@@ -249,6 +273,9 @@ fn builtin_models() -> Vec<ModelDescriptor> {
             license: "FLUX.2 Non-Commercial".into(),
             default_quant: "nvfp4".into(),
             default_steps: 4,
+            default_width: 1024,
+            default_height: 1024,
+            min_recommended_px: None,
             arch: "flux2".into(),
             supports_kv_ref: true,
             local_path: None,
@@ -260,6 +287,9 @@ fn builtin_models() -> Vec<ModelDescriptor> {
             license: "FLUX.3".into(),
             default_quant: "nvfp4".into(),
             default_steps: 4,
+            default_width: 1024,
+            default_height: 1024,
+            min_recommended_px: None,
             arch: "flux3".into(),
             supports_kv_ref: false,
             local_path: None,
@@ -271,6 +301,9 @@ fn builtin_models() -> Vec<ModelDescriptor> {
             license: "FLUX.2 Non-Commercial".into(),
             default_quant: "w4a8".into(),
             default_steps: 20,
+            default_width: 1024,
+            default_height: 1024,
+            min_recommended_px: None,
             arch: "flux2".into(),
             supports_kv_ref: true,
             local_path: None,
@@ -282,6 +315,9 @@ fn builtin_models() -> Vec<ModelDescriptor> {
             license: "Apache-2.0".into(),
             default_quant: "convrot_int8".into(),
             default_steps: 1,
+            default_width: 1024,
+            default_height: 1024,
+            min_recommended_px: None,
             arch: "seedvr2".into(),
             supports_kv_ref: false,
             local_path: None,
@@ -289,10 +325,13 @@ fn builtin_models() -> Vec<ModelDescriptor> {
         },
         ModelDescriptor {
             id: "minimax-h3".into(),
-            label: "MiniMax H3".into(),
+            label: "MiniMax H3 · 4 MP".into(),
             license: "Community".into(),
             default_quant: "w4a8".into(),
             default_steps: 6,
+            default_width: 2048,
+            default_height: 2048,
+            min_recommended_px: Some(MINIMAX_H3_MIN_PIXELS),
             arch: "h3".into(),
             supports_kv_ref: false,
             local_path: None,
@@ -355,6 +394,9 @@ impl StudioService {
                 license: "Local".into(),
                 default_quant: "auto".into(),
                 default_steps: 4,
+                default_width: 1024,
+                default_height: 1024,
+                min_recommended_px: None,
                 arch: "flux2".into(),
                 supports_kv_ref: true,
                 local_path: Some(path),
@@ -396,6 +438,8 @@ impl StudioService {
             req.sliders,
             req.film_stock,
             req.beauty_preset,
+            req.optical_preset,
+            req.pop_strength,
             req.lut_cube.is_some() && req.lut_strength > 0.0,
         )
     }
@@ -414,6 +458,8 @@ impl StudioService {
             recipe.sliders,
             recipe.film_stock,
             recipe.beauty_preset,
+            recipe.optical_preset,
+            recipe.pop_strength,
             recipe.lut_cube.is_some(),
         );
 
@@ -648,10 +694,18 @@ fn build_darkroom_dto(
     sliders: DarkroomSliders,
     film_stock: FilmStock,
     beauty_preset: BeautyPreset,
+    optical_preset: OpticalPreset,
+    pop_strength: f32,
     lut_active: bool,
 ) -> DarkroomParamsDto {
     let (t, a, g) = sliders.normalized();
     let mut p = engine.darkroom_params_from_studio(t, a, g, film_stock.to_c_enum());
+    let clamped_pop = if pop_strength.is_finite() {
+        pop_strength.clamp(0.0, 1.5)
+    } else {
+        default_pop_strength()
+    };
+    let opt = engine.optical_v4_config(optical_preset.to_c_enum(), clamped_pop);
     // Apply editorial skin preset calibration transparently on top of the 3 primary sliders.
     match beauty_preset {
         BeautyPreset::EditorialBeauty => {
@@ -680,6 +734,12 @@ fn build_darkroom_dto(
         film_stock_id: film_stock.to_c_enum(),
         film_stock_label: film_stock.label().into(),
         beauty_preset,
+        optical_preset,
+        enable_3dpop: opt.enable_3dpop != 0,
+        pop_strength: opt.pop_strength,
+        pop_k_b3: opt.pop_k_b3,
+        pop_k_b4: opt.pop_k_b4,
+        pop_toe_s: opt.pop_toe_s,
         lut_active,
         engine_mode: engine.capabilities().engine_mode,
         elapsed_ms: None,
@@ -727,6 +787,8 @@ mod tests {
             sliders,
             film_stock: FilmStock::Portra400,
             beauty_preset: BeautyPreset::EditorialBeauty,
+            optical_preset: OpticalPreset::V42Balanced,
+            pop_strength: 1.0,
             lut_cube: None,
             lut_strength: 0.0,
         });
@@ -734,11 +796,31 @@ mod tests {
             sliders,
             film_stock: FilmStock::Portra400,
             beauty_preset: BeautyPreset::RawMacro,
+            optical_preset: OpticalPreset::V42LeicaPop,
+            pop_strength: 1.25,
+            lut_cube: None,
+            lut_strength: 0.0,
+        });
+        let legacy = svc.darkroom_preview(&DarkroomPreviewRequest {
+            sliders,
+            film_stock: FilmStock::Portra400,
+            beauty_preset: BeautyPreset::Neutral,
+            optical_preset: OpticalPreset::V41Legacy,
+            pop_strength: 1.5,
             lut_cube: None,
             lut_strength: 0.0,
         });
         assert!(ed.mid_atten > raw.mid_atten);
         assert!(raw.high_boost > ed.high_boost);
         assert!(ed.elapsed_ms.is_none());
+        assert!(ed.enable_3dpop);
+        assert!(raw.pop_k_b3 > ed.pop_k_b3);
+        assert!(!legacy.enable_3dpop);
+        assert_eq!(legacy.pop_strength, 0.0);
+
+        let models = svc.list_models();
+        let h3 = models.iter().find(|m| m.id == "minimax-h3").expect("h3");
+        assert_eq!((h3.default_width, h3.default_height), (2048, 2048));
+        assert_eq!(h3.min_recommended_px, Some(2048 * 2048));
     }
 }

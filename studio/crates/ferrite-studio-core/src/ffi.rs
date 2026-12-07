@@ -1,10 +1,14 @@
 //! Exact 1:1 C ABI bindings and dynamic `libloading` loader for `ferrite_dit.dll` / `libferrite_dit.so`.
 //!
 //! Headers mirrored verbatim:
-//! - `cuda/include/ferrite_dit_api.h` (57 exports incl. `fdit_qwen3_te_*`)
+//! - `cuda/include/ferrite_dit_api.h` (core DiT, VAE & `fdit_qwen3_te_*`)
 //! - `cuda/include/fdit_vae_ext.h` (8 exports: encoder, `hann_f16`, `strip_stream`, `hann_rgb8_ext`)
 //! - `cuda/include/fdit_darkroom_fx.h` (23 exports: 3-slider Darkroom Post-FX, 6 stocks, `.cube`, OpenEXR v2, rubric)
 //! - `cuda/include/fdit_lora_fold.h` (4 exports: `options_default`, `parse_spec`, `dry_run`, `fold_convrot`)
+//! - `cuda/include/fdit_optical_v4.h` (19 exports: V4.1/V4.2 3D-Pop optical chain, VAE firefly despiker, TPDF dither, SeedVR2 optical knobs, optical rubric)
+//! - `cuda/include/fdit_samplers.h` (19 exports: unified RF samplers, FP64 schedulers, CFG-Zero*/APG/FreSca guidance, Philox white/pink noise init)
+//! - `cuda/include/fdit_edit_ops.h` (15 exports: FLUX.3 `image_cond`, ROI planner, outpaint pad modes, E1-v2b 5-stage seamless optical composer, seam rubric)
+//! - `cuda/include/fdit_alpha_decoder.h` (16 exports: AlphaAnything RGBA decoder, E1-c Germer MLFE v2 foreground unmixing, He Guided Filter refine, RGBA packers)
 //!
 //! Optional extension groups are resolved individually via capability flags (`EngineCapabilities`),
 //! so partial DLL builds degrade gracefully without crashing.
@@ -72,6 +76,61 @@ pub const FDIT_LORA_ERR_SHAPE: i32 = -5;
 pub const FDIT_LORA_ERR_CUDA: i32 = -6;
 pub const FDIT_LORA_ERR_OOM: i32 = -7;
 
+// ---- Constants from fdit_optical_v4.h ----
+pub const FDIT_OPT_OK: i32 = 0;
+pub const FDIT_OPT_ERR_ARG: i32 = -1;
+pub const FDIT_OPT_ERR_CUDA: i32 = -2;
+pub const FDIT_OPT_ERR_OOM: i32 = -3;
+pub const FDIT_OPT_ERR_INTERNAL: i32 = -4;
+
+pub const FDIT_DESPIKE_ISOLATED_8N: i32 = 0;
+pub const FDIT_DESPIKE_STAGE0_V4: i32 = 1;
+
+pub const FDIT_DITHER_TPDF_PHILOX: i32 = 0;
+pub const FDIT_DITHER_TPDF_IGN: i32 = 1;
+pub const FDIT_DITHER_NONE: i32 = 2;
+
+pub const FDIT_OPT_PRESET_V3_FAST: i32 = 0;
+pub const FDIT_OPT_PRESET_V41_SUPERSAMPLE: i32 = 1;
+pub const FDIT_OPT_PRESET_V42_BALANCED: i32 = 1;
+pub const FDIT_OPT_PRESET_V42_LEICA_POP: i32 = 2;
+pub const FDIT_OPT_PRESET_V41_LEGACY: i32 = 3;
+
+pub const FDIT_SKIN_OFF: i32 = 0;
+pub const FDIT_SKIN_AUTO_WB: i32 = 1;
+pub const FDIT_SKIN_FACE_ROI: i32 = 2;
+
+// ---- Constants from fdit_samplers.h ----
+pub const FDIT_GUIDANCE_SCRATCH_BYTES: usize = 8192;
+
+pub const FDIT_SAMPLER_EULER: i32 = 0;
+pub const FDIT_SAMPLER_RES_2M: i32 = 1;
+pub const FDIT_SAMPLER_RES_2S: i32 = 2;
+pub const FDIT_SAMPLER_ER_SDE: i32 = 3;
+pub const FDIT_SAMPLER_GRAD_EST: i32 = 4;
+pub const FDIT_SAMPLER_DPMPP_2M: i32 = 5;
+
+pub const FDIT_SCHED_FLUX2: i32 = 0;
+pub const FDIT_SCHED_BETA57: i32 = 1;
+pub const FDIT_SCHED_BETA: i32 = 2;
+pub const FDIT_SCHED_BONG_TANGENT: i32 = 3;
+pub const FDIT_SCHED_LINEAR_QUADRATIC: i32 = 4;
+pub const FDIT_SCHED_KL_OPTIMAL: i32 = 5;
+
+pub const FDIT_NOISE_WHITE: i32 = 0;
+pub const FDIT_NOISE_PINK: i32 = 1;
+pub const FDIT_NOISE_PYRAMID: i32 = 2;
+
+// ---- Constants from fdit_edit_ops.h ----
+pub const FDIT_OUTPAINT_PAD_MIRROR_BLUR: i32 = 0;
+pub const FDIT_OUTPAINT_PAD_SOLID: i32 = 1;
+pub const FDIT_OUTPAINT_PAD_EDGE_HOLD: i32 = 2;
+pub const FDIT_OUTPAINT_PAD_GRAY_808080: i32 = 3;
+pub const FDIT_OUTPAINT_PAD_HARMONIC: i32 = 4;
+
+pub const FDIT_EDIT_BLEND_MULTIBAND: i32 = 0;
+pub const FDIT_EDIT_BLEND_POISSON: i32 = 1;
+
 // ---- Opaque C handles ----
 #[repr(C)]
 pub struct FditFlux3Engine {
@@ -90,6 +149,26 @@ pub struct FditQwen3Te {
 
 #[repr(C)]
 pub struct FditExrStream {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct FditSamplerState {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct FditAlphaDecoder {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct FditSeedVr2UpscaleParams {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct FditSeedVr2UpscaleStats {
     _private: [u8; 0],
 }
 
@@ -394,6 +473,544 @@ impl FditLoraFoldStats {
     }
 }
 
+// ---- Exact #[repr(C)] structs mirroring fdit_optical_v4.h ----
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditVaeDespikeConfig {
+    pub mode: i32,
+    pub input_is_linear: i32,
+    pub dgr_thresh: f32,
+    pub dgb_thresh: f32,
+    pub emerald_cos_min: f32,
+    pub emerald_vec_min: f32,
+    pub enable_oklab_impulse: i32,
+    pub oklab_ab_thresh: f32,
+    pub oklab_l_thresh: f32,
+    pub lip_guard_a: f32,
+    pub neighbor_spread_max: f32,
+    pub accent_chroma_tol: f32,
+    pub lin_emerald_thresh: f32,
+}
+
+impl Default for FditVaeDespikeConfig {
+    fn default() -> Self {
+        Self {
+            mode: FDIT_DESPIKE_ISOLATED_8N,
+            input_is_linear: 0,
+            dgr_thresh: 14.0 / 255.0,
+            dgb_thresh: 6.0 / 255.0,
+            emerald_cos_min: 0.72,
+            emerald_vec_min: 0.055,
+            enable_oklab_impulse: 0,
+            oklab_ab_thresh: 0.018,
+            oklab_l_thresh: 0.055,
+            lip_guard_a: 0.058,
+            neighbor_spread_max: 0.0,
+            accent_chroma_tol: 0.025,
+            lin_emerald_thresh: 0.04,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditSeedvr2OptConfig {
+    pub input_noise_scale: f32,
+    pub latent_noise_scale: f32,
+    pub latent_soft_knee_sigma: f32,
+    pub latent_soft_knee_width: f32,
+    pub resize_ar_strength: f32,
+    pub resize_linear_light: i32,
+}
+
+impl Default for FditSeedvr2OptConfig {
+    fn default() -> Self {
+        Self {
+            input_noise_scale: 0.0,
+            latent_noise_scale: 0.0,
+            latent_soft_knee_sigma: 0.0,
+            latent_soft_knee_width: 1.0,
+            resize_ar_strength: 0.85,
+            resize_linear_light: 1,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditFaceRoi {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub weight: f32,
+    pub is_box: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditOpticalV4Config {
+    pub input_is_srgb: i32,
+    pub output_as_srgb: i32,
+    pub x_offset: i32,
+    pub y_offset: i32,
+
+    pub enable_despike: i32,
+    pub despike_dgr_thresh: f32,
+    pub despike_dgb_thresh: f32,
+
+    pub st_sigma_d: f32,
+    pub st_sigma_i: f32,
+    pub coh_e_lo: f32,
+    pub coh_e_hi: f32,
+    pub edge_e_lo: f32,
+    pub edge_e_hi: f32,
+    pub corner_lam2_lo: f32,
+    pub corner_lam2_hi: f32,
+    pub corner_ratio_lo: f32,
+    pub corner_ratio_hi: f32,
+    pub weave_ortho_lo: f32,
+    pub weave_ortho_hi: f32,
+
+    pub enable_chroma_filter: i32,
+    pub guided_radius: i32,
+    pub guided_eps: f32,
+    pub chroma_lock_sigma: f32,
+    pub chroma_moire_strength: f32,
+    pub chroma_moire_floor: f32,
+    pub chroma_accent_protect: f32,
+
+    pub enable_wavelet_denoise: i32,
+    pub d2_sigma_mult: f32,
+    pub d2_thresh_cap: f32,
+    pub subject_d2_gain: f32,
+    pub subject_d2_cap: f32,
+    pub skin_d2_gain: f32,
+    pub skin_d3_gain: f32,
+    pub skin_d1_gain: f32,
+    pub bokeh_d2_max: f32,
+    pub d1_bokeh_gain: f32,
+    pub subject_d3_gain: f32,
+    pub bokeh_d3_max: f32,
+
+    pub skin_mode: i32,
+    pub skin_wb_strength: f32,
+    pub skin_area_cap: f32,
+    pub face_rois: *const FditFaceRoi,
+    pub num_face_rois: i32,
+
+    pub mks_ar_strength: f32,
+    pub mks_ar_overshoot: f32,
+
+    pub enable_rl: i32,
+    pub rl_iters: i32,
+    pub rl_sigma: f32,
+    pub rl_noise_lo_mult: f32,
+    pub rl_noise_hi_mult: f32,
+    pub rl_halo_cap: f32,
+    pub rl_halo_span_frac: f32,
+    pub rl_strength: f32,
+
+    pub enable_bayer_noise: i32,
+    pub noise_sigma_0: f32,
+    pub noise_gamma: f32,
+    pub noise_read_floor: f32,
+    pub noise_gain_r: f32,
+    pub noise_gain_g: f32,
+    pub noise_gain_b: f32,
+    pub noise_luma_frac: f32,
+    pub noise_bokeh_mult: f32,
+    pub noise_skin_mult: f32,
+    pub noise_seed: u32,
+
+    pub highlight_shoulder_enable: i32,
+    pub highlight_shoulder_knee: f32,
+
+    pub enable_3dpop: i32,
+    pub pop_strength: f32,
+    pub pop_k_b3: f32,
+    pub pop_k_b4: f32,
+    pub pop_toe_s: f32,
+    pub pop_halo_cap: f32,
+    pub pop_skin_mult: f32,
+}
+
+impl Default for FditOpticalV4Config {
+    fn default() -> Self {
+        Self::from_preset_cpu(FDIT_OPT_PRESET_V42_BALANCED)
+    }
+}
+
+impl FditOpticalV4Config {
+    /// Deterministic CPU fallback mirror of `fdit_optical_v4_default_config(cfg, preset)`.
+    pub fn from_preset_cpu(preset: i32) -> Self {
+        let is_v3 = preset == FDIT_OPT_PRESET_V3_FAST;
+        let is_leica = preset == FDIT_OPT_PRESET_V42_LEICA_POP;
+        let is_legacy = preset == FDIT_OPT_PRESET_V41_LEGACY;
+        Self {
+            input_is_srgb: 0,
+            output_as_srgb: 0,
+            x_offset: 0,
+            y_offset: 0,
+            enable_despike: 1,
+            despike_dgr_thresh: 14.0 / 255.0,
+            despike_dgb_thresh: 6.0 / 255.0,
+            st_sigma_d: 0.7,
+            st_sigma_i: 1.6,
+            coh_e_lo: 0.008,
+            coh_e_hi: 0.026,
+            edge_e_lo: 0.022,
+            edge_e_hi: 0.052,
+            corner_lam2_lo: 0.0022,
+            corner_lam2_hi: 0.0075,
+            corner_ratio_lo: 0.28,
+            corner_ratio_hi: 0.55,
+            weave_ortho_lo: 1.35,
+            weave_ortho_hi: 2.40,
+            enable_chroma_filter: 1,
+            guided_radius: 3,
+            guided_eps: 0.0018,
+            chroma_lock_sigma: 9.0,
+            chroma_moire_strength: 0.85,
+            chroma_moire_floor: 0.60,
+            chroma_accent_protect: 1.0,
+            enable_wavelet_denoise: 1,
+            d2_sigma_mult: 1.15,
+            d2_thresh_cap: 0.045,
+            subject_d2_gain: 0.55,
+            subject_d2_cap: 0.55,
+            skin_d2_gain: 0.24,
+            skin_d3_gain: 0.18,
+            skin_d1_gain: 0.0,
+            bokeh_d2_max: 0.95,
+            d1_bokeh_gain: 0.08,
+            subject_d3_gain: 0.35,
+            bokeh_d3_max: 0.95,
+            skin_mode: FDIT_SKIN_AUTO_WB,
+            skin_wb_strength: 0.85,
+            skin_area_cap: 0.32,
+            face_rois: std::ptr::null(),
+            num_face_rois: 0,
+            mks_ar_strength: 1.0,
+            mks_ar_overshoot: 0.014,
+            enable_rl: 1,
+            rl_iters: 2,
+            rl_sigma: if is_v3 { 0.58 } else { 0.45 },
+            rl_noise_lo_mult: 2.0,
+            rl_noise_hi_mult: 5.0,
+            rl_halo_cap: 0.028,
+            rl_halo_span_frac: 0.14,
+            rl_strength: 1.0,
+            enable_bayer_noise: 1,
+            noise_sigma_0: 0.0068,
+            noise_gamma: 0.62,
+            noise_read_floor: 0.004,
+            noise_gain_r: 1.05,
+            noise_gain_g: 0.70,
+            noise_gain_b: 1.25,
+            noise_luma_frac: 0.92,
+            noise_bokeh_mult: 0.75,
+            noise_skin_mult: 1.10,
+            noise_seed: 101,
+            highlight_shoulder_enable: 1,
+            highlight_shoulder_knee: 0.90,
+            enable_3dpop: i32::from(!is_legacy),
+            pop_strength: if is_legacy { 0.0 } else { 1.0 },
+            pop_k_b3: if is_leica { 0.4719 } else { 0.2866 },
+            pop_k_b4: if is_leica { 0.1239 } else { 0.0681 },
+            pop_toe_s: if is_leica { 0.0891 } else { 0.0781 },
+            pop_halo_cap: if is_leica { 0.048 } else { 0.040 },
+            pop_skin_mult: 0.25,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct FditOpticalRubric {
+    pub firefly_cnt: i64,
+    pub moire_ab_std: f64,
+    pub flat_rms: f64,
+    pub clump_fine_ratio: f64,
+    pub ac1_h: f64,
+    pub ac1_v: f64,
+    pub esf_10_90_p20_px: f64,
+    pub esf_10_90_med_px: f64,
+    pub nyquist_pct: f64,
+    pub weave_hf_energy: f64,
+    pub skin_mask_frac: f64,
+    pub halo_overshoot_p90: f64,
+    pub clip_hi_frac: f64,
+    pub esf_edge_count: i32,
+}
+
+// ---- Exact #[repr(C)] structs mirroring fdit_samplers.h ----
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditSchedParams {
+    pub steps: i32,
+    pub lat_h: i32,
+    pub lat_w: i32,
+    pub apply_flux_shift: i32,
+    pub denoise: f64,
+    pub mu_delta: f64,
+    pub beta_alpha: f64,
+    pub beta_beta: f64,
+    pub tan_slope: f64,
+    pub tan_pivot: f64,
+    pub tan_two_stage: i32,
+    pub tan_middle: f64,
+    pub tan_middle_sigma: f64,
+    pub tan_slope2: f64,
+    pub tan_pivot2: f64,
+    pub lq_threshold: f64,
+    pub lq_linear_steps: i32,
+    pub sigma_min: f64,
+    pub sigma_max: f64,
+}
+
+impl Default for FditSchedParams {
+    fn default() -> Self {
+        Self {
+            steps: 20,
+            lat_h: 64,
+            lat_w: 64,
+            apply_flux_shift: -1,
+            denoise: 1.0,
+            mu_delta: 0.0,
+            beta_alpha: 0.6,
+            beta_beta: 0.6,
+            tan_slope: 0.35,
+            tan_pivot: 0.55,
+            tan_two_stage: 0,
+            tan_middle: 0.5,
+            tan_middle_sigma: 0.0,
+            tan_slope2: 0.35,
+            tan_pivot2: 0.55,
+            lq_threshold: 0.025,
+            lq_linear_steps: 0,
+            sigma_min: 0.01,
+            sigma_max: 1.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditSamplerConfig {
+    pub sampler_type: i32,
+    pub res2m_bootstrap_2s: i32,
+    pub res2s_c2: f64,
+    pub er_sde_max_stage: i32,
+    pub er_sde_s_noise: f64,
+    pub er_sde_stop_sigma: f64,
+    pub ge_gamma: f64,
+}
+
+impl Default for FditSamplerConfig {
+    fn default() -> Self {
+        Self {
+            sampler_type: FDIT_SAMPLER_EULER,
+            res2m_bootstrap_2s: 0,
+            res2s_c2: 0.5,
+            er_sde_max_stage: 3,
+            er_sde_s_noise: 1.0,
+            er_sde_stop_sigma: 0.15,
+            ge_gamma: 1.75,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditSamplerStepPlan {
+    pub c_x: f64,
+    pub c_d0: f64,
+    pub c_d1: f64,
+    pub c_d2: f64,
+    pub c_n: f64,
+    pub sigma_eval: f64,
+    pub sigma_mid: f64,
+    pub sigma_next: f64,
+    pub is_velocity_space: i32,
+    pub needs_second_stage: i32,
+    pub is_midpoint_stage: i32,
+    pub uses_noise: i32,
+    pub er_sde_stage: i32,
+}
+
+// ---- Exact #[repr(C)] structs mirroring fdit_edit_ops.h ----
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditEditRoi {
+    pub has_mask: i32,
+    pub crop_x: i32,
+    pub crop_y: i32,
+    pub crop_w: i32,
+    pub crop_h: i32,
+    pub work_w: i32,
+    pub work_h: i32,
+    pub mask_x0: i32,
+    pub mask_y0: i32,
+    pub mask_x1: i32,
+    pub mask_y1: i32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditEditComposeConfig {
+    pub blend_mode: i32,
+    pub input_is_srgb: i32,
+    pub enable_color_match: i32,
+    pub color_ring_px: i32,
+    pub color_decay_px: f32,
+    pub color_gain_min: f32,
+    pub color_gain_max: f32,
+    pub enable_dp_seam: i32,
+    pub seam_band_px: i32,
+    pub seam_grad_weight: f32,
+    pub hf_feather_px: f32,
+    pub mf_feather_px: f32,
+    pub lf_feather_px: f32,
+    pub num_levels: i32,
+    pub poisson_gamma_max: f32,
+    pub poisson_vcycles: i32,
+    pub poisson_mixed_grad: i32,
+    pub enable_grain_match: i32,
+    pub grain_flat_grad_thr: f32,
+    pub grain_seed: u32,
+    pub pad_l: i32,
+    pub pad_r: i32,
+    pub pad_t: i32,
+    pub pad_b: i32,
+}
+
+impl Default for FditEditComposeConfig {
+    fn default() -> Self {
+        Self {
+            blend_mode: FDIT_EDIT_BLEND_MULTIBAND,
+            input_is_srgb: 1,
+            enable_color_match: 1,
+            color_ring_px: 32,
+            color_decay_px: 256.0,
+            color_gain_min: 0.70,
+            color_gain_max: 1.45,
+            enable_dp_seam: 1,
+            seam_band_px: 24,
+            seam_grad_weight: 2.0,
+            hf_feather_px: 6.0,
+            mf_feather_px: 18.0,
+            lf_feather_px: 64.0,
+            num_levels: 0,
+            poisson_gamma_max: 0.015,
+            poisson_vcycles: 2,
+            poisson_mixed_grad: 0,
+            enable_grain_match: 1,
+            grain_flat_grad_thr: 0.025,
+            grain_seed: 101,
+            pad_l: -1,
+            pad_r: -1,
+            pad_t: -1,
+            pad_b: -1,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct FditEditSeamMetrics {
+    pub sgr: f32,
+    pub delta_e_mean: f32,
+    pub delta_e_p90: f32,
+    pub hf_ratio: f32,
+    pub eac_cos: f32,
+    pub ncc_mirror: f32,
+    pub color_gain_l: f32,
+    pub color_shift_l: f32,
+    pub color_shift_a: f32,
+    pub color_shift_b: f32,
+    pub grain_added_sigma: f32,
+    pub zero_ulp_diffs: u64,
+}
+
+// ---- Exact #[repr(C)] structs mirroring fdit_alpha_decoder.h ----
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditAlphaDecoderInfo {
+    pub stage_channels: [i32; 5],
+    pub rgb_conv_in_ch: i32,
+    pub injection_rank: i32,
+    pub res_blocks_per_stage: i32,
+    pub head_channels: i32,
+    pub attention_heads: i32,
+    pub num_tensors_loaded: i32,
+    pub injection_alpha: f32,
+    pub stage_gates: [f32; 5],
+    pub weights_vram_bytes: usize,
+    pub load_ms: f64,
+    pub decode_ms: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditAlphaVaeTaps {
+    pub rgb_conv_in: *const f32,
+    pub rgb_mid: [*const f32; 2],
+    pub rgb_up0: [*const f32; 3],
+    pub rgb_up1: [*const f32; 3],
+    pub rgb_up2: [*const f32; 3],
+    pub rgb_up3: [*const f32; 3],
+    pub taps_are_device: i32,
+}
+
+impl Default for FditAlphaVaeTaps {
+    fn default() -> Self {
+        Self {
+            rgb_conv_in: std::ptr::null(),
+            rgb_mid: [std::ptr::null(); 2],
+            rgb_up0: [std::ptr::null(); 3],
+            rgb_up1: [std::ptr::null(); 3],
+            rgb_up2: [std::ptr::null(); 3],
+            rgb_up3: [std::ptr::null(); 3],
+            taps_are_device: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditForegroundMlConfig {
+    pub input_is_srgb: i32,
+    pub reg_eps: f32,
+    pub grad_weight: f32,
+    pub solid_thresh: f32,
+    pub n_small_iters: i32,
+    pub n_big_iters: i32,
+    pub small_size: i32,
+    pub sor_omega: f32,
+}
+
+impl Default for FditForegroundMlConfig {
+    fn default() -> Self {
+        Self {
+            input_is_srgb: 1,
+            reg_eps: 1e-5,
+            grad_weight: 1.0,
+            solid_thresh: 0.999,
+            n_small_iters: 16,
+            n_big_iters: 2,
+            small_size: 32,
+            sor_omega: 1.0,
+        }
+    }
+}
+
 /// Convert a NUL-terminated `c_char` fixed buffer to UTF-8 safely (even if unterminated).
 pub fn c_buf_to_string(buf: &[c_char]) -> String {
     let bytes: Vec<u8> = buf
@@ -689,6 +1306,410 @@ pub struct LoraFoldSymbols {
     ) -> i32,
 }
 
+#[derive(Clone, Copy)]
+pub struct OpticalV4Symbols {
+    pub vae_despike_default_config: unsafe extern "C" fn(*mut FditVaeDespikeConfig),
+    pub vae_despike_ws_bytes: unsafe extern "C" fn(i32, i32, i32) -> usize,
+    pub vae_despike_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditVaeDespikeConfig,
+        *mut c_void,
+        usize,
+        *mut u64,
+        CudaStream,
+    ) -> i32,
+    pub flux2_vae_set_despike:
+        unsafe extern "C" fn(*mut FditFlux2Vae, i32, *const FditVaeDespikeConfig) -> i32,
+    pub flux2_vae_get_despike: unsafe extern "C" fn(*const FditFlux2Vae) -> i32,
+    pub quantize_rgb_f32_to_u8_tpdf: unsafe extern "C" fn(
+        *const f32,
+        *mut u8,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        u32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub seedvr2_opt_default_config: unsafe extern "C" fn(*mut FditSeedvr2OptConfig),
+    pub seedvr2_set_default_opt_config: unsafe extern "C" fn(*const FditSeedvr2OptConfig) -> i32,
+    pub seedvr2_get_default_opt_config: unsafe extern "C" fn(*mut FditSeedvr2OptConfig) -> i32,
+    pub seedvr2_resolve_upscale_knobs:
+        unsafe extern "C" fn(*const FditSeedVr2UpscaleParams, *mut f32, *mut f32) -> i32,
+    pub seedvr2_upscale_rgb8_opt: unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *const u8,
+        i32,
+        i32,
+        *const FditSeedVr2UpscaleParams,
+        *const FditSeedvr2OptConfig,
+        *mut u8,
+        *mut FditSeedVr2UpscaleStats,
+        CudaStream,
+    ) -> i32,
+    pub seedvr2_resize_mitchell_rgb8_to_f32:
+        unsafe extern "C" fn(*const u8, i32, i32, *mut f32, i32, i32, f32, i32) -> i32,
+    pub seedvr2_latent_soft_knee_f32:
+        unsafe extern "C" fn(*mut f32, i32, i32, i32, f32, f32, i32, CudaStream) -> i32,
+    pub default_config: unsafe extern "C" fn(*mut FditOpticalV4Config, i32),
+    pub resize_mks2021_ws_bytes: unsafe extern "C" fn(i32, i32, i32, i32) -> usize,
+    pub resize_mks2021_linear_f32: unsafe extern "C" fn(
+        *const f32,
+        i32,
+        i32,
+        *mut f32,
+        i32,
+        i32,
+        f32,
+        f32,
+        *mut c_void,
+        usize,
+        CudaStream,
+    ) -> i32,
+    pub ws_bytes: unsafe extern "C" fn(i32, i32, i32, i32) -> usize,
+    pub apply_f32: unsafe extern "C" fn(
+        *const f32,
+        i32,
+        i32,
+        *const f32,
+        i32,
+        i32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditOpticalV4Config,
+        *mut c_void,
+        usize,
+        CudaStream,
+    ) -> i32,
+    pub rubric_eval_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        i32,
+        i32,
+        i32,
+        *const i32,
+        i32,
+        *const FditFaceRoi,
+        i32,
+        *mut FditOpticalRubric,
+    ) -> i32,
+}
+
+#[derive(Clone, Copy)]
+pub struct SamplersSymbols {
+    pub beta_ppf_f64: unsafe extern "C" fn(f64, f64, f64) -> f64,
+    pub sched_default_params: unsafe extern "C" fn(*mut FditSchedParams),
+    pub build_sigmas_f64: unsafe extern "C" fn(i32, *const FditSchedParams, *mut f64) -> i32,
+    pub build_sigmas_f32: unsafe extern "C" fn(i32, *const FditSchedParams, *mut f32) -> i32,
+    pub slice_sigmas_denoise_f64:
+        unsafe extern "C" fn(*const f64, i32, f64, f64, *mut f64, i32, *mut i32) -> i32,
+    pub slice_sigmas_denoise_f32:
+        unsafe extern "C" fn(*const f32, i32, f32, f32, *mut f32, i32, *mut i32) -> i32,
+    pub sampler_default_config: unsafe extern "C" fn(*mut FditSamplerConfig),
+    pub sampler_plan_step: unsafe extern "C" fn(
+        *const FditSamplerConfig,
+        *const f64,
+        i32,
+        i32,
+        i32,
+        *mut FditSamplerStepPlan,
+    ) -> i32,
+    pub vel_to_x0_f32:
+        unsafe extern "C" fn(*const f32, *const c_void, i32, f32, *mut f32, i64, CudaStream) -> i32,
+    pub sampler_affine_step_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        f32,
+        *const c_void,
+        i32,
+        f32,
+        *const f32,
+        f32,
+        *const f32,
+        f32,
+        *const f32,
+        f32,
+        *const f32,
+        i32,
+        i32,
+        *mut c_void,
+        i64,
+        CudaStream,
+    ) -> i32,
+    pub sampler_state_create:
+        unsafe extern "C" fn(*const FditSamplerConfig, i64, *mut *mut FditSamplerState) -> i32,
+    pub sampler_state_reset: unsafe extern "C" fn(*mut FditSamplerState) -> i32,
+    pub sampler_state_destroy: unsafe extern "C" fn(*mut FditSamplerState),
+    pub sampler_step: unsafe extern "C" fn(
+        *mut FditSamplerState,
+        *const f64,
+        i32,
+        i32,
+        i32,
+        *mut f32,
+        *const c_void,
+        i32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *mut f32,
+        *mut c_void,
+        CudaStream,
+    ) -> i32,
+    pub guidance_cfg_zero_star_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *mut f32,
+        i64,
+        f32,
+        i32,
+        f32,
+        *mut c_void,
+        usize,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    pub guidance_apg_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        i64,
+        f32,
+        f32,
+        f32,
+        f32,
+        *mut c_void,
+        usize,
+        CudaStream,
+    ) -> i32,
+    pub guidance_fresca_dog_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        i32,
+        f32,
+        f32,
+        f32,
+        *mut c_void,
+        usize,
+        CudaStream,
+    ) -> i32,
+    pub noise_init_rf_f32:
+        unsafe extern "C" fn(*mut f32, i32, i32, i32, u64, u64, i32, f32, CudaStream) -> i32,
+    pub rf_renoise_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        f32,
+        *const f32,
+        i32,
+        i32,
+        *mut f32,
+        *mut c_void,
+        i64,
+        CudaStream,
+    ) -> i32,
+}
+
+#[derive(Clone, Copy)]
+pub struct EditOpsSymbols {
+    pub flux3_has_image_cond: unsafe extern "C" fn(*const FditFlux3Engine) -> i32,
+    pub flux3_set_ref_latents: unsafe extern "C" fn(
+        *mut FditFlux3Engine,
+        *const *const c_void,
+        *const i32,
+        *const i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub flux3_clear_ref_latents: unsafe extern "C" fn(*mut FditFlux3Engine),
+    pub plan_inpaint_roi:
+        unsafe extern "C" fn(i32, i32, *const f32, f32, i32, f32, i32, *mut FditEditRoi) -> i32,
+    pub crop_resize_f16: unsafe extern "C" fn(
+        *const c_void,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *mut c_void,
+        i32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub feather_mask_f32:
+        unsafe extern "C" fn(*const f32, *mut f32, i32, i32, i32, f32, CudaStream) -> i32,
+    pub prepare_outpaint_f16: unsafe extern "C" fn(
+        *const c_void,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        f32,
+        f32,
+        f32,
+        f32,
+        f32,
+        *mut c_void,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    pub laplacian_scratch_bytes: unsafe extern "C" fn(i32, i32, i32) -> usize,
+    pub laplacian_blend_f16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *const f32,
+        *mut c_void,
+        i32,
+        i32,
+        i32,
+        *mut c_void,
+        usize,
+        CudaStream,
+    ) -> i32,
+    pub paste_roi_blend_f16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *const f32,
+        *mut c_void,
+        i32,
+        i32,
+        *const FditEditRoi,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub compose_default_config: unsafe extern "C" fn(*mut FditEditComposeConfig),
+    pub compose_scratch_bytes:
+        unsafe extern "C" fn(i32, i32, *const FditEditComposeConfig) -> usize,
+    pub compose_seamless_f16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *const f32,
+        *mut c_void,
+        i32,
+        i32,
+        *const FditEditComposeConfig,
+        *mut c_void,
+        usize,
+        *mut FditEditSeamMetrics,
+        CudaStream,
+    ) -> i32,
+    pub soft_inpaint_step_f32_bf16: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        f32,
+        f32,
+        f32,
+        *mut f32,
+        *mut c_void,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub eval_seam_metrics_f16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *mut FditEditSeamMetrics,
+        CudaStream,
+    ) -> i32,
+}
+
+#[derive(Clone, Copy)]
+pub struct AlphaMattingSymbols {
+    pub decoder_create:
+        unsafe extern "C" fn(*const c_char, f32, i32, *mut *mut FditAlphaDecoder) -> i32,
+    pub decoder_get_info:
+        unsafe extern "C" fn(*const FditAlphaDecoder, *mut FditAlphaDecoderInfo) -> i32,
+    pub decoder_run_from_taps_f32: unsafe extern "C" fn(
+        *mut FditAlphaDecoder,
+        *const FditAlphaVaeTaps,
+        i32,
+        i32,
+        *mut f32,
+        *mut f32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub decoder_ea_score_to_alpha_f32:
+        unsafe extern "C" fn(*const f32, *mut f32, i64, CudaStream) -> i32,
+    pub decoder_destroy: unsafe extern "C" fn(*mut FditAlphaDecoder),
+    pub foreground_ml_default_config: unsafe extern "C" fn(*mut FditForegroundMlConfig),
+    pub estimate_foreground_ml_ws_bytes: unsafe extern "C" fn(i32, i32) -> usize,
+    pub estimate_foreground_ml_f16: unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        i32,
+        i32,
+        *const FditForegroundMlConfig,
+        *mut c_void,
+        usize,
+        CudaStream,
+    ) -> i32,
+    pub guided_refine_ws_bytes: unsafe extern "C" fn(i32, i32) -> usize,
+    pub guided_refine_f32: unsafe extern "C" fn(
+        *const c_void,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        f32,
+        i32,
+        *mut c_void,
+        usize,
+        CudaStream,
+    ) -> i32,
+    pub premultiply_f16:
+        unsafe extern "C" fn(*const c_void, *const f32, *mut c_void, i32, i32, CudaStream) -> i32,
+    pub unpremultiply_f16:
+        unsafe extern "C" fn(*const c_void, *mut c_void, i32, i32, f32, CudaStream) -> i32,
+    pub defringe_f16:
+        unsafe extern "C" fn(*const c_void, *mut c_void, i32, i32, f32, i32, CudaStream) -> i32,
+    pub checkerboard_f16: unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        i32,
+        i32,
+        i32,
+        f32,
+        f32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub pack_rgba8_from_f16:
+        unsafe extern "C" fn(*const c_void, *mut u8, i32, i32, i32, i32, CudaStream) -> i32,
+    pub pack_rgba16_from_f16:
+        unsafe extern "C" fn(*const c_void, *mut u16, i32, i32, i32, CudaStream) -> i32,
+}
+
 /// Complete runtime export names across the 4 headers for diagnostics and probe reporting.
 pub const CORE_KERNEL_EXPORTS: &[&str] = &[
     "fdit_fwht256_f32",
@@ -747,6 +1768,14 @@ pub struct EngineCapabilities {
     pub vae_ext: bool,
     pub darkroom_fx: bool,
     pub lora_fold: bool,
+    #[serde(default)]
+    pub optical_v4: bool,
+    #[serde(default)]
+    pub samplers: bool,
+    #[serde(default)]
+    pub edit_ops: bool,
+    #[serde(default)]
+    pub alpha_matting: bool,
     pub nvfp4_hw_supported: Option<bool>,
     pub resolved_core_kernels: usize,
     pub total_core_kernels: usize,
@@ -765,6 +1794,10 @@ impl EngineCapabilities {
             vae_ext: false,
             darkroom_fx: false,
             lora_fold: false,
+            optical_v4: false,
+            samplers: false,
+            edit_ops: false,
+            alpha_matting: false,
             nvfp4_hw_supported: None,
             resolved_core_kernels: 0,
             total_core_kernels: CORE_KERNEL_EXPORTS.len(),
@@ -934,6 +1967,121 @@ unsafe fn probe_lora_fold(lib: &Library) -> Option<LoraFoldSymbols> {
     }
 }
 
+unsafe fn probe_optical_v4(lib: &Library) -> Option<OpticalV4Symbols> {
+    unsafe {
+        Some(OpticalV4Symbols {
+            vae_despike_default_config: load_sym(lib, b"fdit_vae_despike_default_config\0")?,
+            vae_despike_ws_bytes: load_sym(lib, b"fdit_vae_despike_ws_bytes\0")?,
+            vae_despike_rgb_f32: load_sym(lib, b"fdit_vae_despike_rgb_f32\0")?,
+            flux2_vae_set_despike: load_sym(lib, b"fdit_flux2_vae_set_despike\0")?,
+            flux2_vae_get_despike: load_sym(lib, b"fdit_flux2_vae_get_despike\0")?,
+            quantize_rgb_f32_to_u8_tpdf: load_sym(lib, b"fdit_quantize_rgb_f32_to_u8_tpdf\0")?,
+            seedvr2_opt_default_config: load_sym(lib, b"fdit_seedvr2_opt_default_config\0")?,
+            seedvr2_set_default_opt_config: load_sym(
+                lib,
+                b"fdit_seedvr2_set_default_opt_config\0",
+            )?,
+            seedvr2_get_default_opt_config: load_sym(
+                lib,
+                b"fdit_seedvr2_get_default_opt_config\0",
+            )?,
+            seedvr2_resolve_upscale_knobs: load_sym(lib, b"fdit_seedvr2_resolve_upscale_knobs\0")?,
+            seedvr2_upscale_rgb8_opt: load_sym(lib, b"fdit_seedvr2_upscale_rgb8_opt\0")?,
+            seedvr2_resize_mitchell_rgb8_to_f32: load_sym(
+                lib,
+                b"fdit_seedvr2_resize_mitchell_rgb8_to_f32\0",
+            )?,
+            seedvr2_latent_soft_knee_f32: load_sym(lib, b"fdit_seedvr2_latent_soft_knee_f32\0")?,
+            default_config: load_sym(lib, b"fdit_optical_v4_default_config\0")?,
+            resize_mks2021_ws_bytes: load_sym(lib, b"fdit_resize_mks2021_ws_bytes\0")?,
+            resize_mks2021_linear_f32: load_sym(lib, b"fdit_resize_mks2021_linear_f32\0")?,
+            ws_bytes: load_sym(lib, b"fdit_darkroom_optical_v4_ws_bytes\0")?,
+            apply_f32: load_sym(lib, b"fdit_darkroom_optical_v4_f32\0")?,
+            rubric_eval_rgb_f32: load_sym(lib, b"fdit_optical_rubric_eval_rgb_f32\0")?,
+        })
+    }
+}
+
+unsafe fn probe_samplers(lib: &Library) -> Option<SamplersSymbols> {
+    unsafe {
+        Some(SamplersSymbols {
+            beta_ppf_f64: load_sym(lib, b"fdit_beta_ppf_f64\0")?,
+            sched_default_params: load_sym(lib, b"fdit_sched_default_params\0")?,
+            build_sigmas_f64: load_sym(lib, b"fdit_build_sigmas_f64\0")?,
+            build_sigmas_f32: load_sym(lib, b"fdit_build_sigmas_f32\0")?,
+            slice_sigmas_denoise_f64: load_sym(lib, b"fdit_slice_sigmas_denoise_f64\0")?,
+            slice_sigmas_denoise_f32: load_sym(lib, b"fdit_slice_sigmas_denoise_f32\0")?,
+            sampler_default_config: load_sym(lib, b"fdit_sampler_default_config\0")?,
+            sampler_plan_step: load_sym(lib, b"fdit_sampler_plan_step\0")?,
+            vel_to_x0_f32: load_sym(lib, b"fdit_vel_to_x0_f32\0")?,
+            sampler_affine_step_f32: load_sym(lib, b"fdit_sampler_affine_step_f32\0")?,
+            sampler_state_create: load_sym(lib, b"fdit_sampler_state_create\0")?,
+            sampler_state_reset: load_sym(lib, b"fdit_sampler_state_reset\0")?,
+            sampler_state_destroy: load_sym(lib, b"fdit_sampler_state_destroy\0")?,
+            sampler_step: load_sym(lib, b"fdit_sampler_step\0")?,
+            guidance_cfg_zero_star_f32: load_sym(lib, b"fdit_guidance_cfg_zero_star_f32\0")?,
+            guidance_apg_f32: load_sym(lib, b"fdit_guidance_apg_f32\0")?,
+            guidance_fresca_dog_f32: load_sym(lib, b"fdit_guidance_fresca_dog_f32\0")?,
+            noise_init_rf_f32: load_sym(lib, b"fdit_noise_init_rf_f32\0")?,
+            rf_renoise_f32: load_sym(lib, b"fdit_rf_renoise_f32\0")?,
+        })
+    }
+}
+
+unsafe fn probe_edit_ops(lib: &Library) -> Option<EditOpsSymbols> {
+    unsafe {
+        Some(EditOpsSymbols {
+            flux3_has_image_cond: load_sym(lib, b"fdit_flux3_has_image_cond\0")?,
+            flux3_set_ref_latents: load_sym(lib, b"fdit_flux3_set_ref_latents\0")?,
+            flux3_clear_ref_latents: load_sym(lib, b"fdit_flux3_clear_ref_latents\0")?,
+            plan_inpaint_roi: load_sym(lib, b"fdit_edit_plan_inpaint_roi\0")?,
+            crop_resize_f16: load_sym(lib, b"fdit_edit_crop_resize_f16\0")?,
+            feather_mask_f32: load_sym(lib, b"fdit_edit_feather_mask_f32\0")?,
+            prepare_outpaint_f16: load_sym(lib, b"fdit_edit_prepare_outpaint_f16\0")?,
+            laplacian_scratch_bytes: load_sym(lib, b"fdit_edit_laplacian_scratch_bytes\0")?,
+            laplacian_blend_f16: load_sym(lib, b"fdit_edit_laplacian_blend_f16\0")?,
+            paste_roi_blend_f16: load_sym(lib, b"fdit_edit_paste_roi_blend_f16\0")?,
+            compose_default_config: load_sym(lib, b"fdit_edit_compose_default_config\0")?,
+            compose_scratch_bytes: load_sym(lib, b"fdit_edit_compose_scratch_bytes\0")?,
+            compose_seamless_f16: load_sym(lib, b"fdit_edit_compose_seamless_f16\0")?,
+            soft_inpaint_step_f32_bf16: load_sym(lib, b"fdit_edit_soft_inpaint_step_f32_bf16\0")?,
+            eval_seam_metrics_f16: load_sym(lib, b"fdit_edit_eval_seam_metrics_f16\0")?,
+        })
+    }
+}
+
+unsafe fn probe_alpha_matting(lib: &Library) -> Option<AlphaMattingSymbols> {
+    unsafe {
+        Some(AlphaMattingSymbols {
+            decoder_create: load_sym(lib, b"fdit_alpha_decoder_create\0")?,
+            decoder_get_info: load_sym(lib, b"fdit_alpha_decoder_get_info\0")?,
+            decoder_run_from_taps_f32: load_sym(lib, b"fdit_alpha_decoder_run_from_taps_f32\0")?,
+            decoder_ea_score_to_alpha_f32: load_sym(
+                lib,
+                b"fdit_alpha_decoder_ea_score_to_alpha_f32\0",
+            )?,
+            decoder_destroy: load_sym(lib, b"fdit_alpha_decoder_destroy\0")?,
+            foreground_ml_default_config: load_sym(
+                lib,
+                b"fdit_alpha_foreground_ml_default_config\0",
+            )?,
+            estimate_foreground_ml_ws_bytes: load_sym(
+                lib,
+                b"fdit_alpha_estimate_foreground_ml_ws_bytes\0",
+            )?,
+            estimate_foreground_ml_f16: load_sym(lib, b"fdit_alpha_estimate_foreground_ml_f16\0")?,
+            guided_refine_ws_bytes: load_sym(lib, b"fdit_alpha_guided_refine_ws_bytes\0")?,
+            guided_refine_f32: load_sym(lib, b"fdit_alpha_guided_refine_f32\0")?,
+            premultiply_f16: load_sym(lib, b"fdit_alpha_premultiply_f16\0")?,
+            unpremultiply_f16: load_sym(lib, b"fdit_alpha_unpremultiply_f16\0")?,
+            defringe_f16: load_sym(lib, b"fdit_alpha_defringe_f16\0")?,
+            checkerboard_f16: load_sym(lib, b"fdit_alpha_checkerboard_f16\0")?,
+            pack_rgba8_from_f16: load_sym(lib, b"fdit_alpha_pack_rgba8_from_f16\0")?,
+            pack_rgba16_from_f16: load_sym(lib, b"fdit_alpha_pack_rgba16_from_f16\0")?,
+        })
+    }
+}
+
 /// Dynamically loaded `ferrite_dit` shared library with graceful optional extension probing.
 ///
 /// Field drop order note: all resolved function pointers are raw `Copy` pointers invalidated when
@@ -945,6 +2093,10 @@ pub struct DynamicEngine {
     vae_ext: Option<VaeExtSymbols>,
     darkroom_fx: Option<DarkroomFxSymbols>,
     lora_fold: Option<LoraFoldSymbols>,
+    optical_v4: Option<OpticalV4Symbols>,
+    samplers: Option<SamplersSymbols>,
+    edit_ops: Option<EditOpsSymbols>,
+    alpha_matting: Option<AlphaMattingSymbols>,
     caps: EngineCapabilities,
 }
 
@@ -969,6 +2121,10 @@ impl DynamicEngine {
             vae_ext: None,
             darkroom_fx: None,
             lora_fold: None,
+            optical_v4: None,
+            samplers: None,
+            edit_ops: None,
+            alpha_matting: None,
             caps: EngineCapabilities::offline(Vec::new(), Some(reason.into())),
         }
     }
@@ -995,13 +2151,28 @@ impl DynamicEngine {
             // SAFETY: Loading a platform shared library matching the Ferrite-DiT C ABI.
             match unsafe { Library::new(path) } {
                 Ok(lib) => {
-                    // SAFETY: Signatures match the 4 public headers verified by ABI layout tests.
-                    let (core_dit, qwen3_te, vae_ext, darkroom_fx, lora_fold, resolved_kernels) = unsafe {
+                    // SAFETY: Signatures match the public headers verified by ABI layout tests.
+                    let (
+                        core_dit,
+                        qwen3_te,
+                        vae_ext,
+                        darkroom_fx,
+                        lora_fold,
+                        optical_v4,
+                        samplers,
+                        edit_ops,
+                        alpha_matting,
+                        resolved_kernels,
+                    ) = unsafe {
                         let c = probe_core_dit(&lib);
                         let te = probe_qwen3_te(&lib);
                         let ve = probe_vae_ext(&lib);
                         let fx = probe_darkroom_fx(&lib);
                         let lf = probe_lora_fold(&lib);
+                        let ov4 = probe_optical_v4(&lib);
+                        let smp = probe_samplers(&lib);
+                        let eo = probe_edit_ops(&lib);
+                        let am = probe_alpha_matting(&lib);
                         let rk = CORE_KERNEL_EXPORTS
                             .iter()
                             .filter(|sym| {
@@ -1010,7 +2181,7 @@ impl DynamicEngine {
                                 lib.get::<*const c_void>(&buf).is_ok()
                             })
                             .count();
-                        (c, te, ve, fx, lf, rk)
+                        (c, te, ve, fx, lf, ov4, smp, eo, am, rk)
                     };
                     // Avoid invoking CUDA device queries if core_dit failed to resolve.
                     let nvfp4_hw = core_dit.map(|c| {
@@ -1021,7 +2192,11 @@ impl DynamicEngine {
                         || qwen3_te.is_some()
                         || vae_ext.is_some()
                         || darkroom_fx.is_some()
-                        || lora_fold.is_some();
+                        || lora_fold.is_some()
+                        || optical_v4.is_some()
+                        || samplers.is_some()
+                        || edit_ops.is_some()
+                        || alpha_matting.is_some();
                     let caps = EngineCapabilities {
                         engine_mode: if any_group {
                             EngineMode::Cuda
@@ -1040,6 +2215,10 @@ impl DynamicEngine {
                         vae_ext: vae_ext.is_some(),
                         darkroom_fx: darkroom_fx.is_some(),
                         lora_fold: lora_fold.is_some(),
+                        optical_v4: optical_v4.is_some(),
+                        samplers: samplers.is_some(),
+                        edit_ops: edit_ops.is_some(),
+                        alpha_matting: alpha_matting.is_some(),
                         nvfp4_hw_supported: nvfp4_hw,
                         resolved_core_kernels: resolved_kernels,
                         total_core_kernels: CORE_KERNEL_EXPORTS.len(),
@@ -1052,6 +2231,10 @@ impl DynamicEngine {
                         vae_ext,
                         darkroom_fx,
                         lora_fold,
+                        optical_v4,
+                        samplers,
+                        edit_ops,
+                        alpha_matting,
                         caps,
                     };
                 }
@@ -1074,6 +2257,10 @@ impl DynamicEngine {
             vae_ext: None,
             darkroom_fx: None,
             lora_fold: None,
+            optical_v4: None,
+            samplers: None,
+            edit_ops: None,
+            alpha_matting: None,
             caps: EngineCapabilities::offline(searched, Some(msg)),
         }
     }
@@ -1126,6 +2313,140 @@ impl DynamicEngine {
         self.lora_fold
             .as_ref()
             .ok_or(FfiError::MissingCapability("lora_fold"))
+    }
+
+    pub fn optical_v4(&self) -> Result<&OpticalV4Symbols, FfiError> {
+        self.require_lib()?;
+        self.optical_v4
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("optical_v4"))
+    }
+
+    pub fn samplers(&self) -> Result<&SamplersSymbols, FfiError> {
+        self.require_lib()?;
+        self.samplers
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("samplers"))
+    }
+
+    pub fn edit_ops(&self) -> Result<&EditOpsSymbols, FfiError> {
+        self.require_lib()?;
+        self.edit_ops
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("edit_ops"))
+    }
+
+    pub fn alpha_matting(&self) -> Result<&AlphaMattingSymbols, FfiError> {
+        self.require_lib()?;
+        self.alpha_matting
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("alpha_matting"))
+    }
+
+    /// Resolve default `FditOpticalV4Config` for `preset` using live C ABI when attached,
+    /// falling back to the exact deterministic CPU mirror offline.
+    pub fn optical_v4_default_config(&self, preset: i32) -> FditOpticalV4Config {
+        if let Some(ov4) = &self.optical_v4 {
+            let mut cfg = FditOpticalV4Config::default();
+            // SAFETY: Pure CPU struct initializer accepting valid non-null stack pointer.
+            unsafe { (ov4.default_config)(&mut cfg, preset) };
+            cfg
+        } else {
+            FditOpticalV4Config::from_preset_cpu(preset)
+        }
+    }
+
+    /// Build calibrated `FditOpticalV4Config` honoring `V41_LEGACY` (exact 0-ULP V4.1 bypass)
+    /// and clamping finite `pop_strength` into `[0.0, 2.0]`.
+    pub fn optical_v4_config(&self, preset: i32, pop_strength: f32) -> FditOpticalV4Config {
+        let mut cfg = self.optical_v4_default_config(preset);
+        if preset == FDIT_OPT_PRESET_V41_LEGACY {
+            cfg.enable_3dpop = 0;
+            cfg.pop_strength = 0.0;
+        } else {
+            let s = if pop_strength.is_finite() {
+                pop_strength.clamp(0.0, 2.0)
+            } else {
+                1.0
+            };
+            cfg.pop_strength = s;
+            cfg.enable_3dpop = i32::from(s > 0.0);
+        }
+        cfg
+    }
+
+    /// Resolve default `FditSchedParams` via live C ABI when loaded, else exact CPU mirror.
+    pub fn sched_default_params(&self) -> FditSchedParams {
+        if let Some(smp) = &self.samplers {
+            let mut p = FditSchedParams::default();
+            // SAFETY: Pure CPU struct initializer accepting valid non-null stack pointer.
+            unsafe { (smp.sched_default_params)(&mut p) };
+            p
+        } else {
+            FditSchedParams::default()
+        }
+    }
+
+    /// Resolve default `FditSamplerConfig` via live C ABI when loaded, else exact CPU mirror.
+    pub fn sampler_default_config(&self) -> FditSamplerConfig {
+        if let Some(smp) = &self.samplers {
+            let mut c = FditSamplerConfig::default();
+            // SAFETY: Pure CPU struct initializer accepting valid non-null stack pointer.
+            unsafe { (smp.sampler_default_config)(&mut c) };
+            c
+        } else {
+            FditSamplerConfig::default()
+        }
+    }
+
+    /// Build decreasing FP64 sigma schedule (`steps + 1` values ending in `0.0`) via C ABI.
+    pub fn build_sigmas_f64(
+        &self,
+        scheduler_type: i32,
+        params: &FditSchedParams,
+    ) -> Result<Vec<f64>, FfiError> {
+        let smp = self.samplers()?;
+        if !(1..=4096).contains(&params.steps) {
+            return Err(FfiError::InvalidArgument(
+                "scheduler steps must be in [1, 4096]",
+            ));
+        }
+        let mut sigmas = vec![0.0_f64; (params.steps as usize) + 1];
+        // SAFETY: `sigmas` has length `params.steps + 1` matching `fdit_build_sigmas_f64` contract.
+        let rc = unsafe { (smp.build_sigmas_f64)(scheduler_type, params, sigmas.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(FfiError::CallFailed {
+                func: "fdit_build_sigmas_f64",
+                code: rc,
+                detail: String::new(),
+            });
+        }
+        Ok(sigmas)
+    }
+
+    /// Resolve default `FditEditComposeConfig` via live C ABI when loaded, else exact CPU mirror.
+    pub fn edit_compose_default_config(&self) -> FditEditComposeConfig {
+        if let Some(eo) = &self.edit_ops {
+            let mut cfg = FditEditComposeConfig::default();
+            // SAFETY: Pure CPU struct initializer accepting valid non-null stack pointer.
+            unsafe { (eo.compose_default_config)(&mut cfg) };
+            cfg
+        } else {
+            FditEditComposeConfig::default()
+        }
+    }
+
+    /// Resolve default `FditForegroundMlConfig` (Germer 2020 MLFE v2) via live C ABI when loaded,
+    /// else exact CPU mirror.
+    pub fn alpha_foreground_ml_default_config(&self) -> FditForegroundMlConfig {
+        if let Some(am) = &self.alpha_matting {
+            let mut cfg = FditForegroundMlConfig::default();
+            // SAFETY: Pure CPU struct initializer accepting valid non-null stack pointer.
+            unsafe { (am.foreground_ml_default_config)(&mut cfg) };
+            cfg
+        } else {
+            FditForegroundMlConfig::default()
+        }
     }
 
     fn require_lib(&self) -> Result<(), FfiError> {
@@ -1379,6 +2700,149 @@ mod tests {
         assert_eq!(offset_of!(FditLoraFoldStats, out_size_bytes), 56);
         assert_eq!(offset_of!(FditLoraFoldStats, peak_vram_bytes), 64);
         assert_eq!(offset_of!(FditLoraFoldStats, error_msg), 72);
+
+        // ---- fdit_optical_v4.h ----
+        assert_eq!(size_of::<FditVaeDespikeConfig>(), 52);
+        assert_eq!(align_of::<FditVaeDespikeConfig>(), 4);
+        assert_eq!(offset_of!(FditVaeDespikeConfig, mode), 0);
+        assert_eq!(offset_of!(FditVaeDespikeConfig, dgr_thresh), 8);
+        assert_eq!(offset_of!(FditVaeDespikeConfig, enable_oklab_impulse), 24);
+        assert_eq!(offset_of!(FditVaeDespikeConfig, lin_emerald_thresh), 48);
+
+        assert_eq!(size_of::<FditSeedvr2OptConfig>(), 24);
+        assert_eq!(align_of::<FditSeedvr2OptConfig>(), 4);
+        assert_eq!(offset_of!(FditSeedvr2OptConfig, input_noise_scale), 0);
+        assert_eq!(offset_of!(FditSeedvr2OptConfig, resize_linear_light), 20);
+
+        assert_eq!(size_of::<FditFaceRoi>(), 24);
+        assert_eq!(align_of::<FditFaceRoi>(), 4);
+        assert_eq!(offset_of!(FditFaceRoi, x0), 0);
+        assert_eq!(offset_of!(FditFaceRoi, weight), 16);
+        assert_eq!(offset_of!(FditFaceRoi, is_box), 20);
+
+        assert_eq!(size_of::<FditOpticalV4Config>(), 304);
+        assert_eq!(align_of::<FditOpticalV4Config>(), 8);
+        assert_eq!(offset_of!(FditOpticalV4Config, input_is_srgb), 0);
+        assert_eq!(offset_of!(FditOpticalV4Config, enable_despike), 16);
+        assert_eq!(offset_of!(FditOpticalV4Config, st_sigma_d), 28);
+        assert_eq!(offset_of!(FditOpticalV4Config, enable_chroma_filter), 76);
+        assert_eq!(offset_of!(FditOpticalV4Config, enable_wavelet_denoise), 104);
+        assert_eq!(offset_of!(FditOpticalV4Config, skin_mode), 152);
+        assert_eq!(offset_of!(FditOpticalV4Config, skin_area_cap), 160);
+        assert_eq!(offset_of!(FditOpticalV4Config, face_rois), 168);
+        assert_eq!(offset_of!(FditOpticalV4Config, num_face_rois), 176);
+        assert_eq!(offset_of!(FditOpticalV4Config, mks_ar_strength), 180);
+        assert_eq!(offset_of!(FditOpticalV4Config, enable_rl), 188);
+        assert_eq!(offset_of!(FditOpticalV4Config, enable_bayer_noise), 220);
+        assert_eq!(offset_of!(FditOpticalV4Config, noise_seed), 260);
+        assert_eq!(
+            offset_of!(FditOpticalV4Config, highlight_shoulder_enable),
+            264
+        );
+        assert_eq!(
+            offset_of!(FditOpticalV4Config, highlight_shoulder_knee),
+            268
+        );
+        assert_eq!(offset_of!(FditOpticalV4Config, enable_3dpop), 272);
+        assert_eq!(offset_of!(FditOpticalV4Config, pop_strength), 276);
+        assert_eq!(offset_of!(FditOpticalV4Config, pop_k_b3), 280);
+        assert_eq!(offset_of!(FditOpticalV4Config, pop_k_b4), 284);
+        assert_eq!(offset_of!(FditOpticalV4Config, pop_toe_s), 288);
+        assert_eq!(offset_of!(FditOpticalV4Config, pop_halo_cap), 292);
+        assert_eq!(offset_of!(FditOpticalV4Config, pop_skin_mult), 296);
+
+        assert_eq!(size_of::<FditOpticalRubric>(), 112);
+        assert_eq!(align_of::<FditOpticalRubric>(), 8);
+        assert_eq!(offset_of!(FditOpticalRubric, firefly_cnt), 0);
+        assert_eq!(offset_of!(FditOpticalRubric, moire_ab_std), 8);
+        assert_eq!(offset_of!(FditOpticalRubric, clip_hi_frac), 96);
+        assert_eq!(offset_of!(FditOpticalRubric, esf_edge_count), 104);
+
+        // ---- fdit_edit_ops.h ----
+        assert_eq!(size_of::<FditEditRoi>(), 52);
+        assert_eq!(align_of::<FditEditRoi>(), 4);
+        assert_eq!(offset_of!(FditEditRoi, has_mask), 0);
+        assert_eq!(offset_of!(FditEditRoi, mask_x0), 28);
+        assert_eq!(offset_of!(FditEditRoi, scale_x), 44);
+        assert_eq!(offset_of!(FditEditRoi, scale_y), 48);
+
+        assert_eq!(size_of::<FditEditComposeConfig>(), 96);
+        assert_eq!(align_of::<FditEditComposeConfig>(), 4);
+        assert_eq!(offset_of!(FditEditComposeConfig, blend_mode), 0);
+        assert_eq!(offset_of!(FditEditComposeConfig, color_decay_px), 16);
+        assert_eq!(offset_of!(FditEditComposeConfig, enable_dp_seam), 28);
+        assert_eq!(offset_of!(FditEditComposeConfig, hf_feather_px), 40);
+        assert_eq!(offset_of!(FditEditComposeConfig, num_levels), 52);
+        assert_eq!(offset_of!(FditEditComposeConfig, poisson_gamma_max), 56);
+        assert_eq!(offset_of!(FditEditComposeConfig, enable_grain_match), 68);
+        assert_eq!(offset_of!(FditEditComposeConfig, grain_seed), 76);
+        assert_eq!(offset_of!(FditEditComposeConfig, pad_l), 80);
+        assert_eq!(offset_of!(FditEditComposeConfig, pad_b), 92);
+
+        assert_eq!(size_of::<FditEditSeamMetrics>(), 56);
+        assert_eq!(align_of::<FditEditSeamMetrics>(), 8);
+        assert_eq!(offset_of!(FditEditSeamMetrics, sgr), 0);
+        assert_eq!(offset_of!(FditEditSeamMetrics, grain_added_sigma), 40);
+        assert_eq!(offset_of!(FditEditSeamMetrics, zero_ulp_diffs), 48);
+
+        // ---- fdit_alpha_decoder.h ----
+        assert_eq!(size_of::<FditAlphaDecoderInfo>(), 96);
+        assert_eq!(align_of::<FditAlphaDecoderInfo>(), 8);
+        assert_eq!(offset_of!(FditAlphaDecoderInfo, stage_channels), 0);
+        assert_eq!(offset_of!(FditAlphaDecoderInfo, injection_alpha), 44);
+        assert_eq!(offset_of!(FditAlphaDecoderInfo, stage_gates), 48);
+        assert_eq!(offset_of!(FditAlphaDecoderInfo, weights_vram_bytes), 72);
+        assert_eq!(offset_of!(FditAlphaDecoderInfo, load_ms), 80);
+        assert_eq!(offset_of!(FditAlphaDecoderInfo, decode_ms), 88);
+
+        assert_eq!(size_of::<FditAlphaVaeTaps>(), 128);
+        assert_eq!(align_of::<FditAlphaVaeTaps>(), 8);
+        assert_eq!(offset_of!(FditAlphaVaeTaps, rgb_conv_in), 0);
+        assert_eq!(offset_of!(FditAlphaVaeTaps, rgb_mid), 8);
+        assert_eq!(offset_of!(FditAlphaVaeTaps, rgb_up0), 24);
+        assert_eq!(offset_of!(FditAlphaVaeTaps, rgb_up1), 48);
+        assert_eq!(offset_of!(FditAlphaVaeTaps, rgb_up2), 72);
+        assert_eq!(offset_of!(FditAlphaVaeTaps, rgb_up3), 96);
+        assert_eq!(offset_of!(FditAlphaVaeTaps, taps_are_device), 120);
+
+        assert_eq!(size_of::<FditForegroundMlConfig>(), 32);
+        assert_eq!(align_of::<FditForegroundMlConfig>(), 4);
+        assert_eq!(offset_of!(FditForegroundMlConfig, input_is_srgb), 0);
+        assert_eq!(offset_of!(FditForegroundMlConfig, reg_eps), 4);
+        assert_eq!(offset_of!(FditForegroundMlConfig, solid_thresh), 12);
+        assert_eq!(offset_of!(FditForegroundMlConfig, n_small_iters), 16);
+        assert_eq!(offset_of!(FditForegroundMlConfig, sor_omega), 28);
+
+        // ---- fdit_samplers.h ----
+        assert_eq!(size_of::<FditSchedParams>(), 136);
+        assert_eq!(align_of::<FditSchedParams>(), 8);
+        assert_eq!(offset_of!(FditSchedParams, steps), 0);
+        assert_eq!(offset_of!(FditSchedParams, apply_flux_shift), 12);
+        assert_eq!(offset_of!(FditSchedParams, denoise), 16);
+        assert_eq!(offset_of!(FditSchedParams, tan_pivot), 56);
+        assert_eq!(offset_of!(FditSchedParams, tan_two_stage), 64);
+        assert_eq!(offset_of!(FditSchedParams, tan_middle), 72);
+        assert_eq!(offset_of!(FditSchedParams, lq_threshold), 104);
+        assert_eq!(offset_of!(FditSchedParams, lq_linear_steps), 112);
+        assert_eq!(offset_of!(FditSchedParams, sigma_min), 120);
+        assert_eq!(offset_of!(FditSchedParams, sigma_max), 128);
+
+        assert_eq!(size_of::<FditSamplerConfig>(), 48);
+        assert_eq!(align_of::<FditSamplerConfig>(), 8);
+        assert_eq!(offset_of!(FditSamplerConfig, sampler_type), 0);
+        assert_eq!(offset_of!(FditSamplerConfig, res2m_bootstrap_2s), 4);
+        assert_eq!(offset_of!(FditSamplerConfig, res2s_c2), 8);
+        assert_eq!(offset_of!(FditSamplerConfig, er_sde_max_stage), 16);
+        assert_eq!(offset_of!(FditSamplerConfig, er_sde_s_noise), 24);
+        assert_eq!(offset_of!(FditSamplerConfig, er_sde_stop_sigma), 32);
+        assert_eq!(offset_of!(FditSamplerConfig, ge_gamma), 40);
+
+        assert_eq!(size_of::<FditSamplerStepPlan>(), 88);
+        assert_eq!(align_of::<FditSamplerStepPlan>(), 8);
+        assert_eq!(offset_of!(FditSamplerStepPlan, c_x), 0);
+        assert_eq!(offset_of!(FditSamplerStepPlan, sigma_next), 56);
+        assert_eq!(offset_of!(FditSamplerStepPlan, is_velocity_space), 64);
+        assert_eq!(offset_of!(FditSamplerStepPlan, er_sde_stage), 80);
     }
 
     #[test]
@@ -1395,10 +2859,75 @@ mod tests {
         assert!(!caps.vae_ext);
         assert!(!caps.darkroom_fx);
         assert!(!caps.lora_fold);
+        assert!(!caps.optical_v4);
+        assert!(!caps.samplers);
+        assert!(!caps.edit_ops);
+        assert!(!caps.alpha_matting);
         assert!(caps.nvfp4_hw_supported.is_none());
         assert_eq!(caps.resolved_core_kernels, 0);
         assert_eq!(caps.total_core_kernels, 34);
         assert!(matches!(eng.lora_fold(), Err(FfiError::Offline(_))));
+        assert!(matches!(eng.optical_v4(), Err(FfiError::Offline(_))));
+        assert!(matches!(eng.samplers(), Err(FfiError::Offline(_))));
+        assert!(matches!(eng.edit_ops(), Err(FfiError::Offline(_))));
+        assert!(matches!(eng.alpha_matting(), Err(FfiError::Offline(_))));
+    }
+
+    #[test]
+    fn optical_v4_cpu_defaults_match_calibrated_presets() {
+        let eng = DynamicEngine::offline("unit test");
+
+        let bal = eng.optical_v4_config(FDIT_OPT_PRESET_V42_BALANCED, 1.0);
+        assert_eq!(bal.enable_3dpop, 1);
+        assert_eq!(bal.pop_strength, 1.0);
+        assert!((bal.pop_k_b3 - 0.2866).abs() < 1e-6);
+        assert!((bal.pop_k_b4 - 0.0681).abs() < 1e-6);
+        assert!((bal.pop_toe_s - 0.0781).abs() < 1e-6);
+        assert!((bal.pop_halo_cap - 0.040).abs() < 1e-6);
+        assert!((bal.pop_skin_mult - 0.25).abs() < 1e-6);
+        assert!(bal.face_rois.is_null());
+
+        let leica = eng.optical_v4_config(FDIT_OPT_PRESET_V42_LEICA_POP, 1.25);
+        assert_eq!(leica.enable_3dpop, 1);
+        assert_eq!(leica.pop_strength, 1.25);
+        assert!((leica.pop_k_b3 - 0.4719).abs() < 1e-6);
+        assert!((leica.pop_k_b4 - 0.1239).abs() < 1e-6);
+        assert!((leica.pop_toe_s - 0.0891).abs() < 1e-6);
+        assert!((leica.pop_halo_cap - 0.048).abs() < 1e-6);
+
+        // V4.1 Legacy must force exact 0-ULP bypass regardless of slider input.
+        let legacy = eng.optical_v4_config(FDIT_OPT_PRESET_V41_LEGACY, 1.5);
+        assert_eq!(legacy.enable_3dpop, 0);
+        assert_eq!(legacy.pop_strength, 0.0);
+
+        // Zero pop_strength disables 3D-Pop cleanly; non-finite falls back to 1.0.
+        let zero = eng.optical_v4_config(FDIT_OPT_PRESET_V42_BALANCED, 0.0);
+        assert_eq!(zero.enable_3dpop, 0);
+        assert_eq!(zero.pop_strength, 0.0);
+        let nan_cfg = eng.optical_v4_config(FDIT_OPT_PRESET_V42_BALANCED, f32::NAN);
+        assert_eq!(nan_cfg.enable_3dpop, 1);
+        assert_eq!(nan_cfg.pop_strength, 1.0);
+        let hi_cfg = eng.optical_v4_config(FDIT_OPT_PRESET_V42_BALANCED, 9.0);
+        assert_eq!(hi_cfg.pop_strength, 2.0);
+
+        // Edit compose + MLFE v2 + sampler/sched CPU defaults match C headers.
+        let ec = eng.edit_compose_default_config();
+        assert_eq!(ec.blend_mode, FDIT_EDIT_BLEND_MULTIBAND);
+        assert_eq!(ec.poisson_vcycles, 2);
+        assert_eq!(ec.pad_l, -1);
+
+        let mlfe = eng.alpha_foreground_ml_default_config();
+        assert_eq!(mlfe.input_is_srgb, 1);
+        assert!((mlfe.reg_eps - 1e-5).abs() < 1e-9);
+        assert!((mlfe.solid_thresh - 0.999).abs() < 1e-6);
+        assert_eq!(mlfe.n_small_iters, 16);
+
+        let sp = eng.sched_default_params();
+        assert_eq!(sp.steps, 20);
+        assert_eq!(sp.apply_flux_shift, -1);
+        let sc = eng.sampler_default_config();
+        assert_eq!(sc.sampler_type, FDIT_SAMPLER_EULER);
+        assert_eq!(sc.er_sde_max_stage, 3);
     }
 
     #[test]

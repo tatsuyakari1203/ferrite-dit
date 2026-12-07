@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { buildDarkroomCssFilter } from '../darkroomCanvas';
-import { EngineMode, FerriteRecipe, FILM_STOCKS } from '../types';
+import {
+  EngineMode,
+  FerriteRecipe,
+  FILM_STOCKS,
+  isMiniMaxH3BelowMin,
+  OPTICAL_PRESETS,
+} from '../types';
 
 interface DarkroomCanvasProps {
   recipe: FerriteRecipe;
@@ -51,8 +57,17 @@ export function DarkroomCanvas({
   const gradedSrc = afterUrl ?? beforeUrl;
   const inpaintActive = recipe.mode === 'expand_inpaint' && hasImage;
 
-  const fx = buildDarkroomCssFilter(recipe.sliders, recipe.film_stock, recipe.beauty_preset);
+  const fx = buildDarkroomCssFilter(
+    recipe.sliders,
+    recipe.film_stock,
+    recipe.beauty_preset,
+    recipe.optical_preset,
+    recipe.pop_strength,
+  );
   const stockLabel = FILM_STOCKS.find((s) => s.id === recipe.film_stock)?.label ?? recipe.film_stock;
+  const opticalLabel =
+    OPTICAL_PRESETS.find((o) => o.id === recipe.optical_preset)?.label ?? recipe.optical_preset;
+  const h3BelowMin = isMiniMaxH3BelowMin(recipe);
 
   // Clear mask when signaled from RightRail contextual bar.
   useEffect(() => {
@@ -368,10 +383,11 @@ export function DarkroomCanvas({
       {showHud && (
         <div className="exif-hud mono-num">
           <div>
-            {recipe.width}×{recipe.height} · {recipe.steps}st · {recipe.quant.toUpperCase()}
+            {recipe.width}×{recipe.height}
+            {h3BelowMin ? ' (<4 MP soft)' : ''} · {recipe.steps}st · {recipe.quant.toUpperCase()}
           </div>
           <div>
-            seed {recipe.seed} · {stockLabel}
+            seed {recipe.seed} · {stockLabel} · {opticalLabel}
             {recipe.lut_cube ? ' + .cube' : ''}
           </div>
           <div>

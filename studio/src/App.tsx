@@ -29,6 +29,7 @@ import {
   ExportFormat,
   FerriteRecipe,
   HistoryShot,
+  isDistilledFourStep,
   ModelDescriptor,
   StudioMode,
 } from './types';
@@ -47,6 +48,10 @@ const INITIAL_CAPS: EngineCapabilities = {
   vae_ext: false,
   darkroom_fx: false,
   lora_fold: false,
+  optical_v4: false,
+  samplers: false,
+  edit_ops: false,
+  alpha_matting: false,
   nvfp4_hw_supported: null,
   resolved_core_kernels: 0,
   total_core_kernels: 34,
@@ -149,18 +154,27 @@ export function App() {
     };
   }, []);
 
-  // Debounced Darkroom preview call when sliders / film stock / skin preset move.
+  // Debounced Darkroom preview call when sliders / film stock / skin / 3D-Pop preset move.
   useEffect(() => {
     const id = window.setTimeout(() => {
       void darkroomPreviewApi(
         recipe.sliders,
         recipe.film_stock,
         recipe.beauty_preset,
+        recipe.optical_preset,
+        recipe.pop_strength,
         recipe.lut_cube,
       ).catch(() => {});
     }, 60);
     return () => window.clearTimeout(id);
-  }, [recipe.sliders, recipe.film_stock, recipe.beauty_preset, recipe.lut_cube]);
+  }, [
+    recipe.sliders,
+    recipe.film_stock,
+    recipe.beauty_preset,
+    recipe.optical_preset,
+    recipe.pop_strength,
+    recipe.lut_cube,
+  ]);
 
   // Apply classified file paths (from Tauri native drop events where real OS paths are provided).
   const ingestOsPaths = useCallback(
@@ -334,6 +348,15 @@ export function App() {
               advanced: {
                 ...defaults.advanced,
                 ...(parsed.advanced && typeof parsed.advanced === 'object' ? parsed.advanced : {}),
+                matting: {
+                  ...defaults.advanced.matting,
+                  ...(parsed.advanced &&
+                  typeof parsed.advanced === 'object' &&
+                  parsed.advanced.matting &&
+                  typeof parsed.advanced.matting === 'object'
+                    ? parsed.advanced.matting
+                    : {}),
+                },
               },
             });
             summary.push(`Restored recipe ${file.name}`);
@@ -481,12 +504,29 @@ export function App() {
 
   const handleModelChange = (modelId: string) => {
     const found = models.find((m) => m.id === modelId);
-    setRecipe((prev) => ({
-      ...prev,
-      model: modelId,
-      quant: found?.default_quant ?? prev.quant,
-      steps: found?.default_steps ?? prev.steps,
-    }));
+    setRecipe((prev) => {
+      const nextSteps = found?.default_steps ?? prev.steps;
+      const distilled = isDistilledFourStep(nextSteps);
+      const minPx = found?.min_recommended_px ?? null;
+      const needsMinBump = minPx !== null && prev.width * prev.height < minPx;
+      const nextWidth = needsMinBump ? (found?.default_width ?? 2048) : prev.width;
+      const nextHeight = needsMinBump ? (found?.default_height ?? 2048) : prev.height;
+      return {
+        ...prev,
+        model: modelId,
+        quant: found?.default_quant ?? prev.quant,
+        steps: nextSteps,
+        width: nextWidth,
+        height: nextHeight,
+        advanced: {
+          ...prev.advanced,
+          dype: modelId === 'minimax-h3' ? false : prev.advanced.dype,
+          sampler:
+            distilled && prev.advanced.sampler === 'res_2s' ? 'euler' : prev.advanced.sampler,
+          guidance: distilled ? 'standard' : prev.advanced.guidance,
+        },
+      };
+    });
   };
 
   const handleShoot = async () => {
@@ -539,6 +579,8 @@ export function App() {
         recipe.sliders,
         recipe.film_stock,
         recipe.beauty_preset,
+        recipe.optical_preset,
+        recipe.pop_strength,
       );
       const blob = await renderGradedImageBlob(src, filter, format);
       const ext = format === 'png8' ? 'png' : 'jpg';
@@ -714,7 +756,20 @@ export function App() {
           }
           onLoraDryRun={() => void handleLoraDryRun()}
           onLoraFold={() => void handleLoraFold()}
-          onUpdateRecipe={(patch) => setRecipe((prev) => ({ ...prev, ...patch }))}
+          onUpdateRecipe={(patch) =>
+            setRecipe((prev) => {
+              const next = { ...prev, ...patch };
+              if (patch.steps !== undefined && isDistilledFourStep(patch.steps)) {
+                next.advanced = {
+                  ...next.advanced,
+                  sampler:
+                    next.advanced.sampler === 'res_2s' ? 'euler' : next.advanced.sampler,
+                  guidance: 'standard',
+                };
+              }
+              return next;
+            })
+          }
           onUpdateAdvanced={(patch) =>
             setRecipe((prev) => ({ ...prev, advanced: { ...prev.advanced, ...patch } }))
           }
