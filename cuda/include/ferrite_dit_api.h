@@ -5,14 +5,16 @@
 #include <stdint.h>
 #include <cuda_runtime.h>
 
-#ifdef _WIN32
-  #ifdef FERRITE_DIT_BUILD_DLL
-    #define FDIT_API __declspec(dllexport)
+#ifndef FDIT_API
+  #ifdef _WIN32
+    #ifdef FERRITE_DIT_BUILD_DLL
+      #define FDIT_API __declspec(dllexport)
+    #else
+      #define FDIT_API __declspec(dllimport)
+    #endif
   #else
-    #define FDIT_API __declspec(dllimport)
+    #define FDIT_API __attribute__((visibility("default")))
   #endif
-#else
-  #define FDIT_API __attribute__((visibility("default")))
 #endif
 
 #ifdef __cplusplus
@@ -618,5 +620,10 @@ FDIT_API void fdit_qwen3_te_destroy(fdit_qwen3_te_t* te);
 #ifdef __cplusplus
 }
 #endif
+
+/* Extension public headers (also safe to include standalone in any order). */
+#include "fdit_vae_ext.h"
+#include "fdit_darkroom_fx.h"
+#include "fdit_lora_fold.h"
 
 #endif /* FERRITE_DIT_API_H */

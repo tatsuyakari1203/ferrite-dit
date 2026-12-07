@@ -1,14 +1,14 @@
-# Windows 10/11 Native Build Script (MSVC 2022 + CUDA 12.x/13.x Toolkit, CMake >= 3.22)
-# Builds dual-arch sm_86 (RTX 3060 8/12GB) + sm_120 (RTX 5060 Ti 16GB):
-#   - ferrite_dit.dll  (includes FLUX.2/3 engine + INT8/W6A8/W4A8/NVFP4 + Sage/Sol/Sparge +
-#                       async pinned-ring streaming + CudaGraph + FBC + zero-cuDNN Hann Tiled BF16 VAE)
+# Windows 10/11 Native Build Script (MSVC 2022 + CUDA >= 12.8 Toolkit, CMake >= 3.22)
+# Builds triple-arch sm_86 (Ampere) + sm_89 (Ada) + sm_120 (Blackwell):
+#   - ferrite_dit.dll  (includes FLUX.2/3 engine + INT8/W6A8/W4A8/NVFP4 + Sage/Sol/Sparge + Qwen3 TE +
+#                       zero-cuDNN Hann Tiled BF16 VAE enc/dec + Darkroom Post-FX/EXR + ConvRot LoRA folder)
 #   - ferrite_dit_cli.exe (standalone zero-Python E2E DiT + VAE -> PNG/PPM CLI)
 #   - test_fwht256.exe    (bit-exact FWHT-256 + memory bandwidth unit test)
 param(
     [string]$Archs = "86;89;120",
     [string]$BuildDir = "build-win",
     [string]$Config = "Release",
-    [int]$ExpectedExports = 64
+    [int]$ExpectedExports = 99
 )
 
 $ErrorActionPreference = "Stop"

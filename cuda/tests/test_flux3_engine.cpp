@@ -24,14 +24,54 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <windows.h>
+#endif
+
+static FILE* cli_fopen(const std::string& path, const char* mode) {
+#ifdef _WIN32
+    int wp_len = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    int wm_len = MultiByteToWideChar(CP_UTF8, 0, mode, -1, nullptr, 0);
+    if (wp_len <= 0 || wm_len <= 0) return nullptr;
+    std::vector<wchar_t> wp(static_cast<size_t>(wp_len));
+    std::vector<wchar_t> wm(static_cast<size_t>(wm_len));
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wp.data(), wp_len);
+    MultiByteToWideChar(CP_UTF8, 0, mode, -1, wm.data(), wm_len);
+    return _wfopen(wp.data(), wm.data());
+#else
+    return fopen(path.c_str(), mode);
+#endif
+}
+
+static bool cli_fseek64(FILE* f, int64_t off, int origin) {
+#ifdef _WIN32
+    return _fseeki64(f, off, origin) == 0;
+#else
+    return fseeko(f, static_cast<off_t>(off), origin) == 0;
+#endif
+}
+
+static int64_t cli_ftell64(FILE* f) {
+#ifdef _WIN32
+    return static_cast<int64_t>(_ftelli64(f));
+#else
+    return static_cast<int64_t>(ftello(f));
+#endif
+}
 
 static bool read_bin(const std::string& path, std::vector<uint8_t>& buf) {
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = cli_fopen(path, "rb");
     if (!f) return false;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
-    long sz = ftell(f);
-    if (sz <= 0) { fclose(f); return false; }
-    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return false; }
+    if (!cli_fseek64(f, 0, SEEK_END)) { fclose(f); return false; }
+    int64_t sz = cli_ftell64(f);
+    if (sz <= 0 || static_cast<uint64_t>(sz) > static_cast<uint64_t>(SIZE_MAX)) { fclose(f); return false; }
+    if (!cli_fseek64(f, 0, SEEK_SET)) { fclose(f); return false; }
     buf.resize(static_cast<size_t>(sz));
     size_t got = fread(buf.data(), 1, buf.size(), f);
     fclose(f);
@@ -39,7 +79,7 @@ static bool read_bin(const std::string& path, std::vector<uint8_t>& buf) {
 }
 
 static bool write_bin(const std::string& path, const void* data, size_t nbytes) {
-    FILE* f = fopen(path.c_str(), "wb");
+    FILE* f = cli_fopen(path, "wb");
     if (!f) return false;
     size_t put = fwrite(data, 1, nbytes, f);
     int rc = fclose(f);
@@ -47,7 +87,7 @@ static bool write_bin(const std::string& path, const void* data, size_t nbytes) 
 }
 
 static bool write_ppm_rgb8(const std::string& path, const uint8_t* rgb, int32_t w, int32_t h) {
-    FILE* f = fopen(path.c_str(), "wb");
+    FILE* f = cli_fopen(path, "wb");
     if (!f) return false;
     fprintf(f, "P6\n%d %d\n255\n", w, h);
     size_t nb = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
@@ -250,7 +290,7 @@ struct Adler32Acc {
 
 static bool write_png_rgb8(const std::string& path, const uint8_t* rgb, int32_t w, int32_t h) {
     if (w <= 0 || h <= 0) return false;
-    FILE* f = fopen(path.c_str(), "wb");
+    FILE* f = cli_fopen(path, "wb");
     if (!f) return false;
     static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
     fwrite(sig, 1, 8, f);
@@ -770,7 +810,7 @@ int main(int argc, char** argv) {
         preload_thr = std::thread([&]() {
             try {
                 if (!dump_dir.empty()) {
-                    FILE* mf = fopen((dump_dir + "/meta.txt").c_str(), "r");
+                    FILE* mf = cli_fopen(dump_dir + "/meta.txt", "r");
                     if (!mf || fscanf(mf, "%d %d %d %f %f", &pre_lat_h, &pre_lat_w, &pre_txt_len, &pre_timestep, &pre_next_sigma) < 4) {
                         preload_err = "Failed to read " + dump_dir + "/meta.txt";
                         if (mf) fclose(mf);

@@ -43,7 +43,7 @@
   #ifndef NOMINMAX
     #define NOMINMAX
   #endif
-  #include <windows.h> /* MoveFileExA / MOVEFILE_REPLACE_EXISTING for atomic cache rename. */
+  #include <windows.h> /* MoveFileExW / MultiByteToWideChar for UTF-8 atomic cache I/O. */
 #endif
 #include <string>
 #include <unordered_map>
@@ -1225,18 +1225,64 @@ static uint64_t nvfp4_algo_sig(const cublasLtMatmulAlgo_t& a) {
     return h;
 }
 
+#ifdef _WIN32
+static std::wstring nvfp4_utf8_to_wide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int wl = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    if (wl <= 1) return std::wstring();
+    std::wstring w(static_cast<size_t>(wl - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], wl);
+    return w;
+}
+static std::string nvfp4_wide_to_utf8(const wchar_t* ws) {
+    if (!ws || !*ws) return std::string();
+    int ul = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (ul <= 1) return std::string();
+    std::string u(static_cast<size_t>(ul - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, &u[0], ul, nullptr, nullptr);
+    return u;
+}
+#endif
+
+static FILE* nvfp4_fopen_utf8(const std::string& path, const char* mode) {
+#ifdef _WIN32
+    std::wstring wp = nvfp4_utf8_to_wide(path);
+    std::wstring wm = nvfp4_utf8_to_wide(mode);
+    if (wp.empty() || wm.empty()) return nullptr;
+    return _wfopen(wp.c_str(), wm.c_str());
+#else
+    return fopen(path.c_str(), mode);
+#endif
+}
+
+static void nvfp4_remove_utf8(const std::string& path) {
+#ifdef _WIN32
+    std::wstring wp = nvfp4_utf8_to_wide(path);
+    if (!wp.empty()) _wremove(wp.c_str());
+#else
+    remove(path.c_str());
+#endif
+}
+
 static std::string nvfp4_cache_path() {
+#ifdef _WIN32
+    const wchar_t* wenv = _wgetenv(L"FDIT_NVFP4_ALGO_CACHE");
+    if (wenv) {
+        std::string s = nvfp4_wide_to_utf8(wenv);
+        if (s.empty() || s == "0" || s == "off") return std::string(); /* explicit disable */
+        return s;
+    }
+    const wchar_t* wla = _wgetenv(L"LOCALAPPDATA");
+    std::string la = nvfp4_wide_to_utf8(wla);
+    if (la.empty()) return std::string();
+    return la + "\\ferrite-dit\\nvfp4_lt_v1.txt";
+#else
     const char* env = std::getenv("FDIT_NVFP4_ALGO_CACHE");
     if (env) {
         std::string s(env);
         if (s.empty() || s == "0" || s == "off") return std::string(); /* explicit disable */
         return s;
     }
-#ifdef _WIN32
-    const char* la = std::getenv("LOCALAPPDATA");
-    if (!la || !*la) return std::string();
-    return std::string(la) + "\\ferrite-dit\\nvfp4_lt_v1.txt";
-#else
     const char* xdg = std::getenv("XDG_CACHE_HOME");
     const char* home = std::getenv("HOME");
     std::string base = (xdg && *xdg) ? std::string(xdg)
@@ -1251,7 +1297,8 @@ static void nvfp4_mkdir_parents(const std::string& p) {
         if (p[i] == '/' || p[i] == '\\') {
             std::string d = p.substr(0, i);
 #ifdef _WIN32
-            _mkdir(d.c_str());
+            std::wstring wd = nvfp4_utf8_to_wide(d);
+            if (!wd.empty()) _wmkdir(wd.c_str());
 #else
             mkdir(d.c_str(), 0755);
 #endif
@@ -1270,7 +1317,7 @@ static bool nvfp4_disk_load(const std::string& key, int& out_idx, uint64_t& out_
     const std::string path = nvfp4_cache_path();
     if (path.empty()) return false;
     std::lock_guard<std::mutex> lk(g_disk_mu);
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = nvfp4_fopen_utf8(path, "rb");
     if (!f) return false;
     char line[512], k[256];
     long idx = 0; unsigned long long sig = 0;
@@ -1287,7 +1334,10 @@ static bool nvfp4_disk_load(const std::string& key, int& out_idx, uint64_t& out_
 
 static bool nvfp4_atomic_rename(const std::string& tmp, const std::string& dst) {
 #ifdef _WIN32
-    return MoveFileExA(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    std::wstring wt = nvfp4_utf8_to_wide(tmp);
+    std::wstring wd = nvfp4_utf8_to_wide(dst);
+    if (wt.empty() || wd.empty()) return false;
+    return MoveFileExW(wt.c_str(), wd.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
 #else
     return rename(tmp.c_str(), dst.c_str()) == 0;
 #endif
@@ -1302,7 +1352,7 @@ static void nvfp4_disk_save(const std::string& key, int idx, uint64_t sig) {
     /* Load existing valid entries (cap 4096), drop any stale line for this key. */
     std::vector<std::string> lines;
     {
-        FILE* f = fopen(path.c_str(), "rb");
+        FILE* f = nvfp4_fopen_utf8(path, "rb");
         if (f) {
             char line[512]; int count = 0;
             while (fgets(line, sizeof(line), f) && ++count <= 4096) {
@@ -1328,13 +1378,13 @@ static void nvfp4_disk_save(const std::string& key, int idx, uint64_t sig) {
     pid = static_cast<int>(getpid());
 #endif
     const std::string tmp = path + ".tmp." + std::to_string(pid);
-    FILE* out = fopen(tmp.c_str(), "wb");
+    FILE* out = nvfp4_fopen_utf8(tmp, "wb");
     if (!out) return;
     bool ok = true;
     for (const std::string& s : lines) { if (fprintf(out, "%s", s.c_str()) < 0) { ok = false; break; } }
     int ff = fflush(out); int fc = fclose(out); if (ff != 0 || fc != 0) ok = false;
     if (ok && nvfp4_atomic_rename(tmp, path)) return;
-    remove(tmp.c_str()); /* clean up temp file on failure */
+    nvfp4_remove_utf8(tmp); /* clean up temp file on failure */
 }
 #endif
 
