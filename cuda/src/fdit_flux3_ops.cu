@@ -502,6 +502,327 @@ flash_attn_mma_qkv_bf16_kernel(
     }
 }
 
+/* ===== FM-36 E1-v2c Slice 2: Attentive Eraser (AAS+SS, arXiv:2412.12974) FA2 MMA kernel.
+ * Mirrors flash_attn_mma_qkv_bf16_kernel 100% (same register-resident online softmax & O
+ * accumulation, same mma fragment layout) and adds a per-key-column additive logit bias
+ * tagged from the sanitized latent mask (FM-36 P1-1: the soft [0,1] mask weight is
+ * PRESERVED as a continuous tag -- never hard-binarized at 0.5):
+ *   s_kmask[j]: target img keys -> soft weight w_j in [0,1]; aligned ref[0] keys -> 2 + w_j;
+ *               text keys -> -1.0f; neutral / OOB -> -2.0f.
+ * Query rows: target img -> soft weight qm in [0,1]; txt / ref rows -> qm = -1.0f (untouched).
+ * kFgOnly == true  (bg_to_fg_bias == 0): fast tile early-exit via __syncthreads_or(has_fg)
+ *   and writes ONLY qm > 0 rows (+ their out_lse_log2 when nag_on) after the standard
+ *   run_attn, so every bg/txt/ref row stays 0-ULP bit-exact.
+ * kFgOnly == false (bg_to_fg_bias > 0): replaces run_attn in 1 exact BF16 MMA pass.
+ * SMEM = s_k/s_v (34,816 B) + s_kmask[64] (256 B) = 35,072 B < 48 KiB, STACK:0 LOCAL:0.
+ * Finite suppress_bias <= 80.0f guarantees zero NaN even on an all-ones mask. */
+static __device__ __forceinline__ float eraser_soft_w(
+    const float* __restrict__ d_mask, int32_t mi, int32_t mask_len)
+{
+    return (mi >= 0 && mi < mask_len) ? fminf(fmaxf(d_mask[mi], 0.0f), 1.0f) : 0.0f;
+}
+
+static __device__ __forceinline__ float eraser_ktag(
+    int32_t j, int32_t N_kv, const float* __restrict__ d_mask, int32_t mask_len,
+    int32_t n_img, int32_t q_img_off, int32_t t_lo, int32_t t_hi,
+    int32_t r0_lo, int32_t r0_hi)
+{
+    if (j >= N_kv) return -2.0f;                                /* OOB / kv-ref cache -> neutral */
+    if (j >= q_img_off && j < q_img_off + n_img)                /* target image keys */
+        return eraser_soft_w(d_mask, j - q_img_off, mask_len);
+    if (j >= r0_lo && j < r0_hi)                                /* aligned ref[0] keys */
+        return 2.0f + eraser_soft_w(d_mask, j - r0_lo, mask_len);
+    if (j >= t_lo && j < t_hi) return -1.0f;                    /* text keys */
+    return -2.0f;                                               /* other refs / neutral */
+}
+
+static __device__ __forceinline__ float eraser_qtag(
+    int32_t i, const float* __restrict__ d_mask, int32_t mask_len, int32_t n_img, int32_t q_img_off)
+{
+    if (i >= q_img_off && i < q_img_off + n_img)
+        return eraser_soft_w(d_mask, i - q_img_off, mask_len);
+    return -1.0f;                                               /* txt / ref queries untouched */
+}
+
+/* FM-36 P0-3: scores live in the log2 domain (exp2f softmax), so every natural-log bias must be
+ * scaled by log2(e) to act as an exact e^b weight ratio. FM-36 P0-4: txt_suppress_bias only
+ * fires on FOREGROUND queries (qm > 0); bg/txt/ref queries stay untouched on text keys.
+ * FM-36 hop-2 P0: TRUE ERASURE POLARITY (AAS+SS) -- erased-region (fg, qm > 0) queries must
+ * AVOID the erased object: suppress_bias DECREMENTES foreground/object keys while
+ * activate_bias INCREMENTES background keys, so attention flows from the erased region into
+ * the surrounding background instead of locking the object in. FM-36 P1-1: both tags are the
+ * continuous soft mask weight w in [0,1], so the AAS decrement scales by the key's erasure
+ * weight wk and the SS activation by (1 - wk). FM-36 P0-2: ss_scale is a TEMPERATURE on the
+ * fg pre-softmax logits (scaled by 1/(1+ss_scale) in the kernel), NOT a divisor on act_bias. */
+static __device__ __forceinline__ float eraser_bias(
+    float qm, float kt, float sup_bias, float act_ss, float bg2fg_bias, float txt_sup_bias)
+{
+    constexpr float kEraserLog2E = 1.4426950408889634f;
+    if (qm < 0.0f) return 0.0f;                                 /* non-target query rows */
+    if (kt == -2.0f) return 0.0f;                               /* neutral / OOB columns */
+    if (kt == -1.0f) return (qm > 0.0f) ? (-txt_sup_bias * kEraserLog2E) : 0.0f; /* fg query -> text key */
+    const float wk = (kt >= 2.0f) ? (kt - 2.0f) : kt;           /* erased-object weight of the key in [0,1] */
+    /* FM-36 hop-6 P1-1b: AAS decrement + SS activation COMBINED into one continuous function of
+     * wk -- the old `if (wk > 0.0f)` split jumped at wk=0+ (bias -> 0 vs act_ss) and made the
+     * (1 - wk) SS term dead for every partial key. Now bias(wk) = -sup*wk + act*(1-wk) is exact
+     * at wk=0 (pure activation) and wk=1 (pure suppression), and stays live in between. */
+    if (qm > 0.0f)
+        return (-sup_bias * wk + act_ss * (1.0f - wk)) * kEraserLog2E;
+    return -bg2fg_bias * wk * kEraserLog2E;                     /* bg2fg>0 full-pass rows (qm == 0) */
+}
+
+template <bool kFgOnly>
+__global__ void __launch_bounds__(128, 2)
+flash_attn_mma_eraser_qkv_bf16_kernel(
+    const __nv_bfloat16* __restrict__ qkv,
+    __nv_bfloat16* __restrict__ out,
+    int32_t N,
+    int32_t num_heads,
+    const __nv_bfloat16* __restrict__ kv_ref,
+    int32_t N_ref,
+    float* __restrict__ out_lse_log2,
+    const float* __restrict__ d_mask,
+    int32_t mask_len,
+    int32_t n_img,
+    int32_t q_img_off,
+    int32_t t_lo,
+    int32_t t_hi,
+    int32_t r0_lo,
+    int32_t r0_hi,
+    float sup_bias,
+    float act_bias,
+    float ss_scale,
+    float bg2fg_bias,
+    float txt_sup_bias)
+{
+    const int32_t q_blk = blockIdx.x;
+    const int32_t head  = blockIdx.y;
+    const int32_t tid   = threadIdx.x;
+    const int32_t warp  = tid >> 5;
+    const int32_t lane  = tid & 31;
+    const int32_t g     = lane >> 2;        /* 0..7 */
+    const int32_t t     = (lane & 3) << 1;  /* 0, 2, 4, 6 */
+
+    const int32_t Hdim = num_heads * kFA_D;
+    const int32_t stride_qkv = 3 * Hdim;
+    const int32_t q_row0 = q_blk * kFA_Br;
+    /* Multiply in log2 domain so we can use fast hardware exp2f! (1/sqrt(128) * log2(e)) */
+    const float scale_log2 = 0.08838834764831844f * 1.4426950408889634f;
+
+    __shared__ __align__(16) __nv_bfloat16 s_k[kFA_Bc][kFA_LD];
+    __shared__ __align__(16) __nv_bfloat16 s_v[kFA_Bc][kFA_LD];
+    __shared__ float s_kmask[kFA_Bc];   /* +256 B -> 35,072 B total < 48 KiB */
+
+    /* 1. Stage Q [64, 128] once through s_k, then keep Q permanently in 32 registers/thread! */
+    for (int i = tid; i < (kFA_Br * kFA_D) / 8; i += 128) {
+        int r = i >> 4;
+        int c = (i & 15) << 3;
+        int gr = q_row0 + r;
+        uint4 qv = (gr < N)
+            ? *reinterpret_cast<const uint4*>(qkv + static_cast<int64_t>(gr) * stride_qkv + head * kFA_D + c)
+            : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&s_k[r][c]) = qv;
+    }
+    __syncthreads();
+
+    uint32_t q_reg[8][4];
+    const int wr0 = warp * 16 + g;
+    const int wr1 = wr0 + 8;
+    const int32_t gr0 = q_row0 + wr0;
+    const int32_t gr1 = q_row0 + wr1;
+    /* FM-36: query tags + fg-only tile early exit (uniform across the block!). */
+    const float qm0 = eraser_qtag(gr0, d_mask, mask_len, n_img, q_img_off);
+    const float qm1 = eraser_qtag(gr1, d_mask, mask_len, n_img, q_img_off);
+    const bool has_fg = __syncthreads_or((qm0 > 0.0f) || (qm1 > 0.0f));
+    if constexpr (kFgOnly) {
+        if (!has_fg) return;   /* tile holds no fg queries -> rows already 0-ULP exact */
+    }
+    /* FM-36 P0-2: SS is a TEMPERATURE on the fg pre-softmax logits -- scale them by
+     * 1/(1+ss_scale) instead of dividing act_bias by it. */
+    const float ss_temp = 1.0f / (1.0f + ss_scale);
+    #pragma unroll
+    for (int kd = 0; kd < 8; ++kd) {
+        int c0 = kd * 16 + t;
+        q_reg[kd][0] = load_bf16x2_u32(&s_k[wr0][c0]);
+        q_reg[kd][1] = load_bf16x2_u32(&s_k[wr1][c0]);
+        q_reg[kd][2] = load_bf16x2_u32(&s_k[wr0][c0 + 8]);
+        q_reg[kd][3] = load_bf16x2_u32(&s_k[wr1][c0 + 8]);
+    }
+    __syncthreads();
+
+    /* 2. Output accumulator O[16, 128] = 16 tiles of m16n8 (64 floats) in registers! */
+    float o_reg[16][4];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        o_reg[j][0] = 0.0f; o_reg[j][1] = 0.0f; o_reg[j][2] = 0.0f; o_reg[j][3] = 0.0f;
+    }
+    float m0 = -1e30f, m1 = -1e30f;
+    float l0 = 0.0f,   l1 = 0.0f;
+
+    const int32_t N_kv = N + N_ref;
+    const int32_t num_ktiles = (N_kv + kFA_Bc - 1) / kFA_Bc;
+    for (int32_t kt = 0; kt < num_ktiles; ++kt) {
+        const int32_t k_row0 = kt * kFA_Bc;
+        /* Coalesced 16-byte loads of K[64,128] and V[64,128] */
+        for (int i = tid; i < (kFA_Bc * kFA_D) / 8; i += 128) {
+            int r = i >> 4;
+            int c = (i & 15) << 3;
+            int gr = k_row0 + r;
+            uint4 kv = make_uint4(0, 0, 0, 0);
+            uint4 vv = make_uint4(0, 0, 0, 0);
+            if (gr < N) {
+                int64_t off = static_cast<int64_t>(gr) * stride_qkv + head * kFA_D + c;
+                kv = *reinterpret_cast<const uint4*>(qkv + off + Hdim);
+                vv = *reinterpret_cast<const uint4*>(qkv + off + 2 * Hdim);
+            } else if (gr < N_kv) {
+                int64_t roff = static_cast<int64_t>(gr - N) * (2 * Hdim) + head * kFA_D + c;
+                kv = *reinterpret_cast<const uint4*>(kv_ref + roff);
+                vv = *reinterpret_cast<const uint4*>(kv_ref + roff + Hdim);
+            }
+            *reinterpret_cast<uint4*>(&s_k[r][c]) = kv;
+            *reinterpret_cast<uint4*>(&s_v[r][c]) = vv;
+        }
+        /* FM-36: tag this key tile's columns (covered by the sync below). */
+        if (tid < kFA_Bc) {
+            s_kmask[tid] = eraser_ktag(
+                k_row0 + tid, N_kv, d_mask, mask_len, n_img, q_img_off, t_lo, t_hi, r0_lo, r0_hi);
+        }
+        __syncthreads();
+
+        /* S[16, 64] = Q[16, 128] @ K^T[128, 64] = 8 tiles of m16n8 in registers! */
+        float s_reg[8][4];
+        #pragma unroll
+        for (int jb = 0; jb < 8; ++jb) {
+            s_reg[jb][0] = 0.0f; s_reg[jb][1] = 0.0f; s_reg[jb][2] = 0.0f; s_reg[jb][3] = 0.0f;
+            int kr = jb * 8 + g;
+            #pragma unroll
+            for (int kd = 0; kd < 8; ++kd) {
+                int kc = kd * 16 + t;
+                uint32_t kb[2];
+                kb[0] = load_bf16x2_u32(&s_k[kr][kc]);
+                kb[1] = load_bf16x2_u32(&s_k[kr][kc + 8]);
+                mma_m16n8k16_bf16(s_reg[jb], q_reg[kd], kb, s_reg[jb]);
+            }
+        }
+
+        /* Mask out-of-bounds key columns, apply the FM-36 AAS+SS bias, and find the row max. */
+        float rm0 = -1e30f, rm1 = -1e30f;
+        #pragma unroll
+        for (int jb = 0; jb < 8; ++jb) {
+            int c_a = k_row0 + jb * 8 + t;
+            int c_b = c_a + 1;
+            float v0a = (c_a < N_kv) ? (s_reg[jb][0] * scale_log2) : -INFINITY;
+            float v0b = (c_b < N_kv) ? (s_reg[jb][1] * scale_log2) : -INFINITY;
+            float v1a = (c_a < N_kv) ? (s_reg[jb][2] * scale_log2) : -INFINITY;
+            float v1b = (c_b < N_kv) ? (s_reg[jb][3] * scale_log2) : -INFINITY;
+            /* FM-36 additive bias: exact identity (skipped entirely) when every bias is 0. */
+            if (sup_bias != 0.0f || act_bias != 0.0f || ss_scale != 0.0f ||
+                bg2fg_bias != 0.0f || txt_sup_bias != 0.0f) {
+                const float ta = s_kmask[jb * 8 + t];
+                const float tb = s_kmask[jb * 8 + t + 1];
+                /* FM-36 P0-2: temperature-scale the fg pre-softmax logits BEFORE any bias. */
+                if (qm0 > 0.0f) { v0a *= ss_temp; v0b *= ss_temp; }
+                if (qm1 > 0.0f) { v1a *= ss_temp; v1b *= ss_temp; }
+                v0a += eraser_bias(qm0, ta, sup_bias, act_bias, bg2fg_bias, txt_sup_bias);
+                v0b += eraser_bias(qm0, tb, sup_bias, act_bias, bg2fg_bias, txt_sup_bias);
+                v1a += eraser_bias(qm1, ta, sup_bias, act_bias, bg2fg_bias, txt_sup_bias);
+                v1b += eraser_bias(qm1, tb, sup_bias, act_bias, bg2fg_bias, txt_sup_bias);
+            }
+            s_reg[jb][0] = v0a; s_reg[jb][1] = v0b; s_reg[jb][2] = v1a; s_reg[jb][3] = v1b;
+            rm0 = fmaxf(rm0, fmaxf(v0a, v0b));
+            rm1 = fmaxf(rm1, fmaxf(v1a, v1b));
+        }
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+        float m0_new = fmaxf(m0, rm0);
+        float m1_new = fmaxf(m1, rm1);
+        float a0 = (kt > 0) ? exp2f(m0 - m0_new) : 0.0f;
+        float a1 = (kt > 0) ? exp2f(m1 - m1_new) : 0.0f;
+        m0 = m0_new;
+        m1 = m1_new;
+
+        /* Rescale O accumulator 100% IN REGISTERS (0 SMEM traffic!!) */
+        if (kt > 0) {
+            #pragma unroll
+            for (int od = 0; od < 16; ++od) {
+                o_reg[od][0] *= a0; o_reg[od][1] *= a0;
+                o_reg[od][2] *= a1; o_reg[od][3] *= a1;
+            }
+        }
+
+        /* Compute P = exp2(S - m_new), rowsum, and pack P directly into m16n8k16 A fragments! */
+        float ps0 = 0.0f, ps1 = 0.0f;
+        uint32_t p_reg[4][4];
+        #pragma unroll
+        for (int kp = 0; kp < 4; ++kp) {
+            int j0 = kp * 2;
+            int j1 = j0 + 1;
+            float p00 = isfinite(s_reg[j0][0]) ? exp2f(s_reg[j0][0] - m0) : 0.0f;
+            float p01 = isfinite(s_reg[j0][1]) ? exp2f(s_reg[j0][1] - m0) : 0.0f;
+            float p10 = isfinite(s_reg[j0][2]) ? exp2f(s_reg[j0][2] - m1) : 0.0f;
+            float p11 = isfinite(s_reg[j0][3]) ? exp2f(s_reg[j0][3] - m1) : 0.0f;
+            float q00 = isfinite(s_reg[j1][0]) ? exp2f(s_reg[j1][0] - m0) : 0.0f;
+            float q01 = isfinite(s_reg[j1][1]) ? exp2f(s_reg[j1][1] - m0) : 0.0f;
+            float q10 = isfinite(s_reg[j1][2]) ? exp2f(s_reg[j1][2] - m1) : 0.0f;
+            float q11 = isfinite(s_reg[j1][3]) ? exp2f(s_reg[j1][3] - m1) : 0.0f;
+            ps0 += (p00 + p01) + (q00 + q01);
+            ps1 += (p10 + p11) + (q10 + q11);
+            p_reg[kp][0] = pack_bf16x2_u32(p00, p01);
+            p_reg[kp][1] = pack_bf16x2_u32(p10, p11);
+            p_reg[kp][2] = pack_bf16x2_u32(q00, q01);
+            p_reg[kp][3] = pack_bf16x2_u32(q10, q11);
+        }
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
+        l0 = l0 * a0 + ps0;
+        l1 = l1 * a1 + ps1;
+
+        /* O[16, 128] += P[16, 64] @ V[64, 128] via native mma.sync.m16n8k16! */
+        #pragma unroll
+        for (int kp = 0; kp < 4; ++kp) {
+            int vr = kp * 16 + t;
+            #pragma unroll
+            for (int od = 0; od < 16; ++od) {
+                int vc = od * 8 + g;
+                uint32_t vb[2];
+                vb[0] = pack_two_bf16(s_v[vr][vc],     s_v[vr + 1][vc]);
+                vb[1] = pack_two_bf16(s_v[vr + 8][vc], s_v[vr + 9][vc]);
+                mma_m16n8k16_bf16(o_reg[od], p_reg[kp], vb, o_reg[od]);
+            }
+        }
+        __syncthreads();
+    }
+
+    /* 3. Normalize by 1/l and store BF16x2 directly to global memory (0 SMEM epilogue!).
+     * kFgOnly: ONLY qm > 0 rows are written (+ their lse) -> bg/txt/ref stay 0-ULP exact. */
+    const float inv_l0 = 1.0f / fmaxf(l0, 1e-30f);
+    const float inv_l1 = 1.0f / fmaxf(l1, 1e-30f);
+    if constexpr (!kFgOnly) { (void)has_fg; }
+    if (out_lse_log2 != nullptr && (lane & 3) == 0) {
+        if (gr0 < N && (!kFgOnly || qm0 > 0))
+            out_lse_log2[static_cast<int64_t>(gr0) * num_heads + head] = m0 + log2f(fmaxf(l0, 1e-30f));
+        if (gr1 < N && (!kFgOnly || qm1 > 0))
+            out_lse_log2[static_cast<int64_t>(gr1) * num_heads + head] = m1 + log2f(fmaxf(l1, 1e-30f));
+    }
+    #pragma unroll
+    for (int od = 0; od < 16; ++od) {
+        int col = head * kFA_D + od * 8 + t;
+        if (gr0 < N && (!kFgOnly || qm0 > 0)) {
+            uint32_t u0 = pack_bf16x2_u32(o_reg[od][0] * inv_l0, o_reg[od][1] * inv_l0);
+            memcpy(out + static_cast<int64_t>(gr0) * Hdim + col, &u0, sizeof(u0));
+        }
+        if (gr1 < N && (!kFgOnly || qm1 > 0)) {
+            uint32_t u1 = pack_bf16x2_u32(o_reg[od][2] * inv_l1, o_reg[od][3] * inv_l1);
+            memcpy(out + static_cast<int64_t>(gr1) * Hdim + col, &u1, sizeof(u1));
+        }
+    }
+}
+
 /* Phase L-1a: vectorized slice copy qkv[t, Hdim..3*Hdim) -> kv_out[t, 0..2*Hdim) in BF16. */
 __global__ void extract_kv_from_qkv_bf16_vec8_kernel(
     const __nv_bfloat16* __restrict__ qkv,
@@ -1388,6 +1709,89 @@ cudaError_t flash_attn_qkv_kvcache_bf16(
             N_q, num_heads,
             static_cast<const __nv_bfloat16*>(kv_ref_bf16),
             N_ref);
+    }
+    return cudaGetLastError();
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+/* FM-36 E1-v2c Slice 2: Attentive Eraser (AAS+SS) FA2 launcher.
+ * kFgOnly == (bg_to_fg_bias == 0.0f): fast tile early-exit writing ONLY qm > 0 rows
+ * (run after the standard run_attn so bg/txt/ref rows stay 0-ULP bit-exact);
+ * kFgOnly == false replaces run_attn in 1 exact BF16 MMA pass.
+ * Layout: key columns [q_img_off, q_img_off+n_img) are target-image tokens tagged from
+ * d_mask; [r0_lo, r0_hi) is the aligned ref[0] region (2+m_j); [t_lo, t_hi) is text (-1);
+ * everything else / OOB is neutral (-2). Query rows follow the same q_img_off mapping. */
+cudaError_t flash_attn_eraser_qkv_bf16(
+    const void* qkv_bf16,
+    const void* kv_ref_bf16,
+    void* out_bf16,
+    int32_t N_q,
+    int32_t N_ref,
+    int32_t num_heads,
+    const float* d_mask,
+    int32_t mask_len,
+    int32_t n_img,
+    int32_t q_img_off,
+    int32_t t_lo,
+    int32_t t_hi,
+    int32_t r0_lo,
+    int32_t r0_hi,
+    float sup_bias,
+    float act_bias,
+    float ss_scale,
+    float bg_to_fg_bias,
+    float txt_suppress_bias,
+    cudaStream_t stream,
+    float* out_lse_log2)
+{
+    if (!qkv_bf16 || !out_bf16 || !d_mask || N_q <= 0 || N_ref < 0 ||
+        num_heads <= 0 || num_heads > 65535 || n_img < 0 || q_img_off < 0 ||
+        t_lo < 0 || t_hi < t_lo || r0_lo < 0 || r0_hi < r0_lo)
+        return cudaErrorInvalidValue;
+    /* FM-36 P1-2: mask_len bounds EVERY d_mask read (target img keys, aligned ref[0] keys and
+     * target img queries); layout ranges must fit the query/key space; N_q + N_ref is computed
+     * in int32 inside the kernel, so guard the int64 sum against INT32_MAX overflow. */
+    if (mask_len < 0 || n_img > mask_len || q_img_off + n_img > N_q || t_hi > N_q ||
+        r0_hi > N_q + N_ref || (r0_hi - r0_lo) > mask_len ||
+        static_cast<int64_t>(N_q) + static_cast<int64_t>(N_ref) > INT32_MAX)
+        return cudaErrorInvalidValue;
+    if (!std::isfinite(sup_bias) || sup_bias < 0.0f || sup_bias > 80.0f ||
+        !std::isfinite(act_bias) || act_bias < 0.0f || act_bias > 40.0f ||
+        !std::isfinite(ss_scale) || ss_scale < 0.0f || ss_scale > 10.0f ||
+        !std::isfinite(bg_to_fg_bias) || bg_to_fg_bias < 0.0f || bg_to_fg_bias > 80.0f ||
+        !std::isfinite(txt_suppress_bias) || txt_suppress_bias < 0.0f || txt_suppress_bias > 80.0f)
+        return cudaErrorInvalidValue;
+    if ((reinterpret_cast<uintptr_t>(qkv_bf16) & 15u) != 0u)
+        return cudaErrorMisalignedAddress;
+    if ((reinterpret_cast<uintptr_t>(d_mask) & 3u) != 0u)
+        return cudaErrorMisalignedAddress;
+    if (out_lse_log2 != nullptr && (reinterpret_cast<uintptr_t>(out_lse_log2) & 3u) != 0u)
+        return cudaErrorMisalignedAddress;
+    if (N_ref > 0 && kv_ref_bf16 == nullptr)
+        return cudaErrorInvalidValue;
+    if (N_ref > 0 && (reinterpret_cast<uintptr_t>(kv_ref_bf16) & 15u) != 0u)
+        return cudaErrorMisalignedAddress;
+    dim3 grid(static_cast<uint32_t>((N_q + kFA_Br - 1) / kFA_Br), static_cast<uint32_t>(num_heads));
+    if (bg_to_fg_bias == 0.0f) {
+        flash_attn_mma_eraser_qkv_bf16_kernel<true><<<grid, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(qkv_bf16),
+            static_cast<__nv_bfloat16*>(out_bf16),
+            N_q, num_heads,
+            static_cast<const __nv_bfloat16*>(kv_ref_bf16),
+            N_ref, out_lse_log2, d_mask, mask_len,
+            n_img, q_img_off, t_lo, t_hi, r0_lo, r0_hi,
+            sup_bias, act_bias, ss_scale, bg_to_fg_bias, txt_suppress_bias);
+    } else {
+        flash_attn_mma_eraser_qkv_bf16_kernel<false><<<grid, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(qkv_bf16),
+            static_cast<__nv_bfloat16*>(out_bf16),
+            N_q, num_heads,
+            static_cast<const __nv_bfloat16*>(kv_ref_bf16),
+            N_ref, out_lse_log2, d_mask, mask_len,
+            n_img, q_img_off, t_lo, t_hi, r0_lo, r0_hi,
+            sup_bias, act_bias, ss_scale, bg_to_fg_bias, txt_suppress_bias);
     }
     return cudaGetLastError();
 }

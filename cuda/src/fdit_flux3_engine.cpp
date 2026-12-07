@@ -103,6 +103,15 @@ FDIT_DETAIL_HIDDEN cudaError_t flash_attn_qkv_kvcache_bf16(
     const void* qkv_bf16, const void* kv_ref_bf16, void* out_bf16,
     int32_t N_q, int32_t N_ref, int32_t num_heads, cudaStream_t stream,
     float* out_lse_log2 = nullptr);
+/* FM-36 E1-v2c S2: Attentive Eraser (AAS+SS) FA2 launcher (kFgOnly fast path or full pass). */
+FDIT_DETAIL_HIDDEN cudaError_t flash_attn_eraser_qkv_bf16(
+    const void* qkv_bf16, const void* kv_ref_bf16, void* out_bf16,
+    int32_t N_q, int32_t N_ref, int32_t num_heads,
+    const float* d_mask, int32_t mask_len, int32_t n_img, int32_t q_img_off,
+    int32_t t_lo, int32_t t_hi, int32_t r0_lo, int32_t r0_hi,
+    float sup_bias, float act_bias, float ss_scale,
+    float bg_to_fg_bias, float txt_suppress_bias, cudaStream_t stream,
+    float* out_lse_log2 = nullptr);
 FDIT_DETAIL_HIDDEN cudaError_t extract_kv_from_qkv_bf16(
     const void* qkv_bf16, void* kv_out_bf16, int32_t N, int32_t Hdim, cudaStream_t stream);
 FDIT_DETAIL_HIDDEN cudaError_t extract_kv_from_qkv_untwist_bf16(
@@ -517,13 +526,16 @@ struct StepGraphKey {
     uint64_t nag_gen = 0;
     int32_t concept_active = 0;
     uint64_t concept_gen = 0;
+    int32_t eraser_active = 0;   /* FM-36 E1-v2c S2: eraser step-active toggle */
+    uint64_t eraser_gen = 0;     /* FM-36 E1-v2c S2: eraser config generation */
     bool operator==(const StepGraphKey& o) const {
         return lat_h == o.lat_h && lat_w == o.lat_w && txt_len == o.txt_len &&
                attn_mode == o.attn_mode && sol_tau_bits == o.sol_tau_bits &&
                sparge_sim_bits == o.sparge_sim_bits && keep_boundary == o.keep_boundary &&
                nv_1pass == o.nv_1pass && ref_n_tok == o.ref_n_tok && ref_kv_gen == o.ref_kv_gen &&
                dype_active == o.dype_active && nag_active == o.nag_active && nag_gen == o.nag_gen &&
-               concept_active == o.concept_active && concept_gen == o.concept_gen;
+               concept_active == o.concept_active && concept_gen == o.concept_gen &&
+               eraser_active == o.eraser_active && eraser_gen == o.eraser_gen;
     }
 };
 
@@ -938,6 +950,7 @@ struct FditFlux3Engine {
         h_f3_ref_pos.clear();
         f3_ref_n_tok = 0;
         f3_ref_states_valid = false;
+        f3_ref0_h = 0; f3_ref0_w = 0; f3_ref0_tok = 0;   /* FM-36: ref[0] dims cleared */
         ++f3_ref_gen;
         cached_pos_r = -1;
         nv_ts_valid = false;
@@ -1073,6 +1086,75 @@ struct FditFlux3Engine {
         concept_accum_taps = 0;
         concept_total_weight = 0.0;
         if (was_enabled) ++concept_gen;
+    }
+
+    /* FM-36 E1-v2c Slice 2: Attentive Eraser (AAS+SS, arXiv:2412.12974) state.
+     * Single immutable d_eraser_mask [lat_h*lat_w] f32 (0 B VRAM & exact 0-ULP bypass when off!). */
+    bool      eraser_enabled = false;
+    bool      eraser_active = false;          /* set_active(0|1) O(1) toggle */
+    bool      eraser_bypass = false;          /* fg_tokens == 0 -> auto 0-ULP bypass */
+    FditAttentiveEraserConfig eraser_cfg{};
+    float*    d_eraser_mask = nullptr;        /* immutable sanitized latent mask (0 B when disabled) */
+    int32_t   eraser_lat_h = 0, eraser_lat_w = 0;
+    int32_t   eraser_fg_tokens = 0;
+    uint64_t  eraser_eff_mask = 0ULL;
+    uint64_t  eraser_early_mask = 0ULL;
+    int32_t   eraser_applied_steps = 0;
+    int32_t   eraser_applied_blocks = 0;
+    int32_t   eraser_ref_aligned_last = 0;
+    uint64_t  eraser_gen = 0;
+    /* per-forward scratch (set by fdit_flux3_forward, consumed by run_attn) */
+    bool      eraser_step_on = false;         /* this step inside [t_min, t_max] & active */
+    bool      eraser_attn_fire = false;       /* current block is tapped -> bias attention */
+    bool      eraser_ref_aligned_now = false;
+    int32_t   eraser_fire_cnt = 0;
+    int32_t   eraser_taps_per_step = 0;      /* tapped layers per step (CUDA Graph replay stats) */
+    bool      eraser_graph_replay = false;   /* last body ran via cudaGraphLaunch -> use taps, not fire_cnt */
+    int32_t   eraser_n_img = 0, eraser_q_img_off = 0;
+    int32_t   eraser_t_lo = 0, eraser_t_hi = 0;
+    int32_t   eraser_r0_lo = 0, eraser_r0_hi = 0;
+    /* ref[0] latent dims for suppress_ref alignment checks */
+    int32_t   f3_ref0_h = 0, f3_ref0_w = 0, f3_ref0_tok = 0;
+    int32_t   ref0_h = 0, ref0_w = 0, ref0_tok = 0;
+
+    bool eraser_should_record_step(float t) const {
+        return eraser_enabled && eraser_active && !eraser_bypass && d_eraser_mask != nullptr &&
+               std::isfinite(t) && t >= eraser_cfg.t_min && t <= eraser_cfg.t_max;
+    }
+
+    bool eraser_ref_aligned() const {
+        if (eraser_cfg.suppress_ref == FDIT_ERASER_REF_FORCE_FIRST) return true;
+        if (eraser_cfg.suppress_ref != FDIT_ERASER_REF_AUTO_ALIGNED) return false;
+        const int32_t rh = (arch == FDIT_ARCH_FLUX3) ? f3_ref0_h : ref0_h;
+        const int32_t rw = (arch == FDIT_ARCH_FLUX3) ? f3_ref0_w : ref0_w;
+        return rh > 0 && rw > 0 && rh == eraser_lat_h && rw == eraser_lat_w;
+    }
+
+    void eraser_set_layout(int32_t n_img_q, int32_t q_off, int32_t tlo, int32_t thi,
+                           int32_t r0lo, int32_t r0hi) {
+        eraser_n_img = n_img_q; eraser_q_img_off = q_off;
+        eraser_t_lo = tlo; eraser_t_hi = thi; eraser_r0_lo = r0lo; eraser_r0_hi = r0hi;
+    }
+
+    bool eraser_e_tap(uint64_t mask, int32_t idx) const {
+        return eraser_step_on && idx >= 0 && idx < 64 && ((mask >> idx) & 1ULL) != 0ULL;
+    }
+
+    void clear_eraser() {
+        const bool was = eraser_enabled || d_eraser_mask != nullptr;
+        if (was) invalidate_graph();
+        if (d_eraser_mask) { (void)cudaFree(d_eraser_mask); d_eraser_mask = nullptr; }
+        eraser_enabled = false;
+        eraser_active = false;
+        eraser_bypass = false;
+        eraser_cfg = FditAttentiveEraserConfig{};
+        eraser_lat_h = 0; eraser_lat_w = 0; eraser_fg_tokens = 0;
+        eraser_eff_mask = 0ULL; eraser_early_mask = 0ULL;
+        eraser_applied_steps = 0; eraser_applied_blocks = 0; eraser_ref_aligned_last = 0;
+        eraser_step_on = false; eraser_attn_fire = false; eraser_ref_aligned_now = false;
+        eraser_fire_cnt = 0; eraser_taps_per_step = 0; eraser_graph_replay = false;
+        eraser_set_layout(0, 0, 0, 0, 0, 0);
+        if (was) ++eraser_gen;
     }
 
     bool ensure_concept_accum(int32_t lat_h, int32_t lat_w, cudaStream_t st) {
@@ -1468,6 +1550,7 @@ struct FditFlux3Engine {
         ref_num_blocks = 0;
         ref_blk_bytes = 0;
         ref_kv_offloaded = false;
+        ref0_h = 0; ref0_w = 0; ref0_tok = 0;   /* FM-36: ref[0] dims cleared with the KV bank */
         ++ref_kv_gen;
         fbc_valid = false;
         fbc_consec = 0;
@@ -1861,7 +1944,7 @@ struct FditFlux3Engine {
         return f2_can_fuse_1pass_in(blk) || f2_can_fuse_bf16_in(blk);
     }
 
-    cudaError_t run_attn(const void* qkv_bf16, void* out_bf16, int32_t M, bool is_boundary_block,
+    cudaError_t run_attn_base(const void* qkv_bf16, void* out_bf16, int32_t M, bool is_boundary_block,
                          cudaStream_t stream, bool prestats = false,
                          const void* kv_ref = nullptr, int32_t n_ref = 0,
                          float* out_lse_log2 = nullptr) {
@@ -1918,6 +2001,41 @@ struct FditFlux3Engine {
                 out_lse_log2, stream);
         }
         return fdit_sage_attn_qkv_bf16(qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, use_sol, sol_tau, stream);
+    }
+
+    /* FM-36 E1-v2c Slice 2: Attentive Eraser attention dispatcher.
+     * bg_to_fg_bias > 0  -> 1 exact BF16 MMA pass replacing run_attn entirely (all rows change).
+     * bg_to_fg_bias == 0 -> standard run_attn first (every row 0-ULP exact), then the kFgOnly
+     *   eraser kernel overwrites ONLY qm > 0 rows (+ their lse when nag_on). */
+    cudaError_t run_attn(const void* qkv_bf16, void* out_bf16, int32_t M, bool is_boundary_block,
+                         cudaStream_t stream, bool prestats = false,
+                         const void* kv_ref = nullptr, int32_t n_ref = 0,
+                         float* out_lse_log2 = nullptr) {
+        const bool eraser_on = eraser_attn_fire && attn_cb == nullptr &&
+                               attn_mode == FDIT_ATTN_BF16_FA2 && d_eraser_mask != nullptr && !eraser_bypass;
+        if (!eraser_on) return run_attn_base(qkv_bf16, out_bf16, M, is_boundary_block, stream, prestats, kv_ref, n_ref, out_lse_log2);
+        if (eraser_cfg.bg_to_fg_bias != 0.0f) {
+            const cudaError_t ee = fdit_detail::flash_attn_eraser_qkv_bf16(
+                qkv_bf16, kv_ref, out_bf16, M, n_ref, num_heads,
+                d_eraser_mask, eraser_lat_h * eraser_lat_w, eraser_n_img, eraser_q_img_off,
+                eraser_t_lo, eraser_t_hi,
+                eraser_r0_lo, eraser_r0_hi,
+                eraser_cfg.suppress_bias, eraser_cfg.activate_bias, eraser_cfg.ss_scale,
+                eraser_cfg.bg_to_fg_bias, eraser_cfg.txt_suppress_bias, stream, out_lse_log2);
+            if (ee == cudaSuccess) ++eraser_fire_cnt;
+            return ee;
+        }
+        cudaError_t se = run_attn_base(qkv_bf16, out_bf16, M, is_boundary_block, stream, prestats, kv_ref, n_ref, out_lse_log2);
+        if (se != cudaSuccess) return se;
+        const cudaError_t ee = fdit_detail::flash_attn_eraser_qkv_bf16(
+            qkv_bf16, kv_ref, out_bf16, M, n_ref, num_heads,
+            d_eraser_mask, eraser_lat_h * eraser_lat_w, eraser_n_img, eraser_q_img_off,
+            eraser_t_lo, eraser_t_hi,
+            eraser_r0_lo, eraser_r0_hi,
+            eraser_cfg.suppress_bias, eraser_cfg.activate_bias, eraser_cfg.ss_scale,
+            eraser_cfg.bg_to_fg_bias, eraser_cfg.txt_suppress_bias, stream, out_lse_log2);
+        if (ee == cudaSuccess) ++eraser_fire_cnt;
+        return ee;
     }
 
     /* FLUX.2 DoubleStreamBlock ([txt, img] joint attention, theta=2000, SwiGLU, global modulations). */
@@ -2611,6 +2729,7 @@ struct FditFlux3Engine {
         clear_f3_refs();
         clear_nag();
         clear_concept();
+        clear_eraser();
         free_dype();
         img_streamed.clear();
         img_cond_streamed.clear();
@@ -3445,6 +3564,17 @@ FDIT_API int32_t fdit_flux3_forward(
             }
         }
         const bool concept_step_active = eng->concept_should_record_step(timestep_f32);
+        /* FM-36 E1-v2c S2: Attentive Eraser step gate + per-forward scratch reset. Reset BEFORE
+         * any early return so a stale eraser_attn_fire can never leak into the next forward. */
+        const bool eraser_step_active = eng->eraser_should_record_step(timestep_f32);
+        eng->eraser_step_on = eraser_step_active;
+        eng->eraser_fire_cnt = 0;
+        eng->eraser_attn_fire = false;
+        eng->eraser_graph_replay = false;
+        if (eraser_step_active) eng->eraser_ref_aligned_now = eng->eraser_ref_aligned();
+        /* FM-36 P0-1: fail closed (-7) when the step's latent dims differ from the bound mask.
+         * The eraser kernel indexes d_mask with [0, lat_h*lat_w) -> a mismatch would be OOB. */
+        if (eraser_step_active && (lat_h != eng->eraser_lat_h || lat_w != eng->eraser_lat_w)) return -7;
         int32_t req_txt_scr = (eng->arch == FDIT_ARCH_FLUX2 && eng->nag_enabled && eng->nag_n_neg > txt_len)
                                   ? eng->nag_n_neg : txt_len;
         if (concept_step_active && eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED &&
@@ -3490,7 +3620,7 @@ FDIT_API int32_t fdit_flux3_forward(
         /* Execute a heavy step body either eagerly or via 1-step opt-in CUDA Graph (FDIT_CUDA_GRAPH=1).
          * Note: d_patch_tmp holds pre-transposed x_in on entry and pre-transposed output on exit,
          * so the captured graph is pointer-invariant to caller x_in/out allocations (0 B extra VRAM!). */
-        const bool want_fbc = (eng->fbc_thr > 0.0f) && (eng->depth_single > 1) && !concept_step_active;
+        const bool want_fbc = (eng->fbc_thr > 0.0f) && (eng->depth_single > 1) && !concept_step_active && !eraser_step_active;
         const bool want_nv_1pass = (eng->nvfp4_count > 0) && env_flag_enabled("FDIT_NVFP4_1PASS");
         const bool want_graph = env_flag_enabled("FDIT_CUDA_GRAPH") &&
             eng->attn_cb == nullptr && !eng->has_streamed_blocks() && !want_fbc && !eng->ref_kv_offloaded;
@@ -3507,8 +3637,35 @@ FDIT_API int32_t fdit_flux3_forward(
             (eng->arch == FDIT_ARCH_FLUX2 && eng->nag_enabled) ? 1 : 0,
             (eng->arch == FDIT_ARCH_FLUX2) ? eng->nag_gen : 0ULL,
             concept_step_active ? 1 : 0,
-            concept_step_active ? eng->concept_gen : 0ULL
+            concept_step_active ? eng->concept_gen : 0ULL,
+            eraser_step_active ? 1 : 0,
+            eraser_step_active ? eng->eraser_gen : 0ULL
         };
+        /* FM-36: joint attention layout for the eraser kernel (target img queries/keys, text keys,
+         * aligned ref[0] keys). Early block groups override this right before their loops. */
+        if (eraser_step_active) {
+            if (eng->arch == FDIT_ARCH_FLUX3) {
+                /* Clamp ref[0] tokens to the mask length so FORCE_FIRST can never read OOB. */
+                const int32_t r0t = std::min(eng->f3_ref0_tok, n_img);
+                const int32_t r0u = eng->eraser_ref_aligned() ? r0t : 0;
+                eng->eraser_set_layout(n_img, 0, n_img + f3_n_ref, n_tot, n_img, n_img + r0u);
+            } else {
+                /* FLUX.2: joint [txt, img]; ref KV-cache keys live at columns [n_tot, n_tot+n_ref).
+                 * Tag the first ref0_tok of them as aligned ref[0] only when ref[0] is actually
+                 * aligned (FORCE_FIRST, or AUTO_ALIGNED with matching latent dims), clamped to the
+                 * ref cache length so the tag range can never exceed [n_tot, n_tot+n_ref). */
+                int32_t r0lo = 0, r0hi = 0;
+                if (eng->ref_n_tok > 0 && eng->eraser_ref_aligned()) {
+                    r0lo = n_tot;
+                    /* FM-36 P0-1: the kernel indexes d_mask[j - r0_lo] over [r0_lo, r0_hi), so the
+                     * tag width must never exceed the mask length (n_img == lat_h*lat_w on an
+                     * eraser step; dims are fail-closed -7 otherwise). Clamp ref0_tok by BOTH the
+                     * ref cache length and n_img so FORCE_FIRST on a larger ref[0] cannot OOB. */
+                    r0hi = n_tot + std::min(eng->ref0_tok, std::min(eng->ref_n_tok, n_img));
+                }
+                eng->eraser_set_layout(n_img, txt_len, 0, txt_len, r0lo, r0hi);
+            }
+        }
         if (eng->cached_pos_h != lat_h || eng->cached_pos_w != lat_w || eng->cached_pos_t != txt_len ||
             (eng->arch == FDIT_ARCH_FLUX3 && (eng->cached_pos_r != f3_n_ref || eng->cached_pos_rgen != eng->f3_ref_gen))) {
             eng->nv_ts_valid = false;
@@ -3636,6 +3793,9 @@ FDIT_API int32_t fdit_flux3_forward(
             }
             cudaError_t el = cudaGraphLaunch(eng->step_graph, gstream);
             if (el != cudaSuccess) return -205;
+            /* FM-36 hop-6 P1-4: record that this step's kernels replayed from the graph -- the
+             * host-side fire counter stays 0 on replay, so stats fall back to eraser_taps_per_step. */
+            eng->eraser_graph_replay = true;
             if (stream == nullptr) {
                 if (cudaEventRecord(eng->graph_sync_ev, gstream) != cudaSuccess ||
                     cudaStreamWaitEvent(nullptr, eng->graph_sync_ev, 0) != cudaSuccess) return -204;
@@ -3647,7 +3807,7 @@ FDIT_API int32_t fdit_flux3_forward(
         auto run_f3_block_stream_seq = [&](
             const std::vector<Flux3BlockOff>& offs, int32_t base_idx, int32_t total_depth, bool boundary_ends,
             void* x_buf, int32_t M, int32_t span0, const void* m0, const void* m1, const float* pos_d,
-            cudaStream_t st, int32_t err_base) -> int32_t
+            cudaStream_t st, int32_t err_base, uint64_t early_mask = 0ULL) -> int32_t
         {
             const int32_t n_st = static_cast<int32_t>(offs.size());
             if (n_st <= 0) return 0;
@@ -3667,6 +3827,7 @@ FDIT_API int32_t fdit_flux3_forward(
                 Flux3BlockW tmp = offs[static_cast<size_t>(si)].rebase(static_cast<uint8_t*>(dev_p));
                 const int32_t gi = base_idx + si;
                 const bool is_bnd = boundary_ends ? (gi < 2 || gi >= total_depth - 2) : true;
+                eng->eraser_attn_fire = eng->eraser_e_tap(early_mask, gi);
                 se = eng->run_block(tmp, x_buf, M, span0, m0, m1, pos_d, is_bnd, st);
                 if (se != cudaSuccess) return err_base - gi;
                 se = eng->streamer.release(cur, st);
@@ -3809,6 +3970,7 @@ FDIT_API int32_t fdit_flux3_forward(
                         be = eng->kv_acquire_dev(i, st, &kv_p);
                         if (be != cudaSuccess) return -40 - i;
                     }
+                    eng->eraser_attn_fire = eng->eraser_e_tap(eng->eraser_eff_mask, i);
                     be = eng->run_f2_double_block(eng->f2_double_blocks[static_cast<size_t>(i)], txt_len, n_img, i < 2, st, kv_p, n_ref, (n_dst == 0 && i == n_dres - 1));
                     if (be != cudaSuccess) return -40 - i;
                     if (concept_step_active) {
@@ -3851,6 +4013,7 @@ FDIT_API int32_t fdit_flux3_forward(
                             be = eng->kv_acquire_dev(gi, st, &kv_p);
                             if (be != cudaSuccess) return -40 - gi;
                         }
+                        eng->eraser_attn_fire = eng->eraser_e_tap(eng->eraser_eff_mask, gi);
                         be = eng->run_f2_double_block(tmp, txt_len, n_img, gi < 2, st, kv_p, n_ref, (si == n_dst - 1));
                         if (be != cudaSuccess) return -40 - gi;
                         if (concept_step_active) {
@@ -3913,9 +4076,12 @@ FDIT_API int32_t fdit_flux3_forward(
                     const int32_t f2_li = kv_sbase + i;
                     const bool c_tap = concept_step_active && (f2_li < 64) && (((eng->concept_eff_mask >> f2_li) & 1ULL) != 0ULL);
                     const bool c_det = concept_step_active && (eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED) && (f2_li <= eng->concept_max_tap);
+                    const bool e_tap = eng->eraser_e_tap(eng->eraser_eff_mask, f2_li);
+                    const bool fk_attn = c_tap || e_tap;
+                    eng->eraser_attn_fire = e_tap;
                     bool defer_out = !c_det && !(fbc_active && i == 0) && (i + 1 < n_sres) && eng->f2_can_fuse_in(eng->f2_single_blocks[i + 1]);
                     be = eng->run_f2_single_block(eng->f2_single_blocks[static_cast<size_t>(i)], n_tot, is_bnd, st,
-                                                  prev_deferred_f2, defer_out, kv_p, n_ref, c_tap);
+                                                  prev_deferred_f2, defer_out, kv_p, n_ref, fk_attn);
                     if (be != cudaSuccess) return -100 - i;
                     if (c_tap || c_det) {
                         be = eng->run_f2_single_concept_hook(
@@ -3972,7 +4138,10 @@ FDIT_API int32_t fdit_flux3_forward(
                         const int32_t f2_li = kv_sbase + gi;
                         const bool c_tap = concept_step_active && (f2_li < 64) && (((eng->concept_eff_mask >> f2_li) & 1ULL) != 0ULL);
                         const bool c_det = concept_step_active && (eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED) && (f2_li <= eng->concept_max_tap);
-                        be = eng->run_f2_single_block(tmp, n_tot, is_bnd, st, false, false, kv_p, n_ref, c_tap);
+                        const bool e_tap = eng->eraser_e_tap(eng->eraser_eff_mask, f2_li);
+                        const bool fk_attn = c_tap || e_tap;
+                        eng->eraser_attn_fire = e_tap;
+                        be = eng->run_f2_single_block(tmp, n_tot, is_bnd, st, false, false, kv_p, n_ref, fk_attn);
                         if (be != cudaSuccess) return -100 - gi;
                         if (c_tap || c_det) {
                             be = eng->run_f2_single_concept_hook(
@@ -4045,6 +4214,16 @@ FDIT_API int32_t fdit_flux3_forward(
             e = cudaStreamSynchronize(stream);
             sync_guard.active = false;
             if (e != cudaSuccess) return -204;
+            /* FM-36: eraser stats AFTER the stream drains and OUTSIDE body_fn.
+             * FM-36 hop-6 P1-4: on CUDA Graph replay the host fire counter never increments,
+             * so fall back to the precomputed taps-per-step to keep stats from freezing. */
+            if (eraser_step_active) {
+                const int32_t fired = eng->eraser_graph_replay ? eng->eraser_taps_per_step
+                                                               : eng->eraser_fire_cnt;
+                if (fired > 0) ++eng->eraser_applied_steps;
+                eng->eraser_applied_blocks += fired;
+                eng->eraser_ref_aligned_last = eng->eraser_ref_aligned_now ? 1 : 0;
+            }
             if (concept_step_active) {
                 eng->concept_accum_steps += 1;
                 eng->concept_accum_taps += eng->concept_taps_per_step;
@@ -4126,7 +4305,9 @@ FDIT_API int32_t fdit_flux3_forward(
             if (e != cudaSuccess) return -18;
             e = eng->compute_mod(eng->d_vec_zero, eng->early_mod_txt, eng->d_mod_et, stream);
             if (e != cudaSuccess) return -19;
+            if (eraser_step_active) eng->eraser_set_layout(0, 0, 0, txt_len, 0, 0);
             for (size_t i = 0; i < eng->txt_blocks.size(); ++i) {
+                eng->eraser_attn_fire = eng->eraser_e_tap(eng->eraser_early_mask, static_cast<int32_t>(i));
                 e = eng->run_block(eng->txt_blocks[i], eng->d_txt_states,
                                    txt_len, txt_len, eng->d_mod_et, nullptr, eng->d_pos_txt, true, stream);
                 if (e != cudaSuccess) return -20 - static_cast<int32_t>(i);
@@ -4134,7 +4315,8 @@ FDIT_API int32_t fdit_flux3_forward(
             if (!eng->txt_streamed.empty()) {
                 int32_t trc = run_f3_block_stream_seq(
                     eng->txt_streamed, static_cast<int32_t>(eng->txt_blocks.size()), eng->depth_early, false,
-                    eng->d_txt_states, txt_len, txt_len, eng->d_mod_et, nullptr, eng->d_pos_txt, stream, -20);
+                    eng->d_txt_states, txt_len, txt_len, eng->d_mod_et, nullptr, eng->d_pos_txt, stream, -20,
+                    eng->eraser_early_mask);
                 if (trc != 0) return trc;
             }
             eng->txt_cache_valid = !eng->flow_map;
@@ -4148,7 +4330,13 @@ FDIT_API int32_t fdit_flux3_forward(
             if (e != cudaSuccess) return -60;
             e = eng->compute_mod(eng->d_vec_zero, eng->early_mod_img_cond, eng->d_mod_ec, stream);
             if (e != cudaSuccess) return -61;
+            if (eraser_step_active) {
+                const int32_t r0t = std::min(eng->f3_ref0_tok, n_img);
+                const int32_t r0u = eng->eraser_ref_aligned() ? r0t : 0;
+                eng->eraser_set_layout(0, f3_n_ref, 0, 0, 0, r0u);
+            }
             for (size_t i = 0; i < eng->img_cond_blocks.size(); ++i) {
+                eng->eraser_attn_fire = eng->eraser_e_tap(eng->eraser_early_mask, static_cast<int32_t>(i));
                 e = eng->run_block(eng->img_cond_blocks[i], eng->d_f3_ref_states,
                                    f3_n_ref, f3_n_ref, eng->d_mod_ec, nullptr, eng->d_f3_ref_pos, true, stream);
                 if (e != cudaSuccess) return -62 - static_cast<int32_t>(i);
@@ -4156,11 +4344,16 @@ FDIT_API int32_t fdit_flux3_forward(
             if (!eng->img_cond_streamed.empty()) {
                 int32_t rrc = run_f3_block_stream_seq(
                     eng->img_cond_streamed, static_cast<int32_t>(eng->img_cond_blocks.size()), eng->depth_early, false,
-                    eng->d_f3_ref_states, f3_n_ref, f3_n_ref, eng->d_mod_ec, nullptr, eng->d_f3_ref_pos, stream, -62);
+                    eng->d_f3_ref_states, f3_n_ref, f3_n_ref, eng->d_mod_ec, nullptr, eng->d_f3_ref_pos, stream, -62,
+                    eng->eraser_early_mask);
                 if (rrc != 0) return rrc;
             }
             eng->f3_ref_states_valid = !eng->flow_map;
         }
+        /* FM-36 hop-6 P1-3: clear any stale per-block fire flag left by the preceding txt/ref
+         * early-block loops so the detached ConceptAttention slice can never inherit an eraser
+         * tap (which would bias its attention and break the -72 error contract). */
+        eng->eraser_attn_fire = false;
         if (concept_step_active && eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED &&
             (eng->flow_map || !eng->concept_states_cache_valid)) {
             FditFlux3Engine::Nv1PassSuppress sup{eng};
@@ -4231,6 +4424,7 @@ FDIT_API int32_t fdit_flux3_forward(
             const int32_t n_sst  = static_cast<int32_t>(eng->single_streamed.size());
             bool s0_prefetched = false;
 
+            if (eraser_step_active) eng->eraser_set_layout(n_img, 0, 0, 0, 0, 0);
             bool prev_deferred = false;
             for (int32_t i = 0; i < n_ires; ++i) {
                 if (!eng->stream_sync_mode && n_ist == 0 && n_sres == 0 && n_sst > 0 && i == n_ires - 1) {
@@ -4240,6 +4434,7 @@ FDIT_API int32_t fdit_flux3_forward(
                     s0_prefetched = true;
                 }
                 bool defer_out = (i + 1 < n_ires) && eng->f3_can_fuse_in(eng->img_blocks[i + 1]);
+                eng->eraser_attn_fire = eng->eraser_e_tap(eng->eraser_early_mask, i);
                 be = eng->run_block(eng->img_blocks[static_cast<size_t>(i)], eng->d_img_tok,
                                     n_img, n_img, eng->d_mod_ei, nullptr, eng->d_pos_joint, true, st,
                                     prev_deferred, defer_out);
@@ -4249,8 +4444,17 @@ FDIT_API int32_t fdit_flux3_forward(
             if (n_ist > 0) {
                 int32_t irc = run_f3_block_stream_seq(
                     eng->img_streamed, n_ires, eng->depth_early, false,
-                    eng->d_img_tok, n_img, n_img, eng->d_mod_ei, nullptr, eng->d_pos_joint, st, -40);
+                    eng->d_img_tok, n_img, n_img, eng->d_mod_ei, nullptr, eng->d_pos_joint, st, -40,
+                    eng->eraser_early_mask);
                 if (irc != 0) return irc;
+            }
+            /* FM-36 P0-2: re-establish the JOINT layout right before single_blocks so the early
+             * txt/img_cond groups can never leave a stale layout behind (txt_suppress_bias &
+             * suppress_ref would otherwise be dead on every F3 single block). */
+            if (eraser_step_active) {
+                const int32_t r0t = std::min(eng->f3_ref0_tok, n_img);
+                const int32_t r0u = eng->eraser_ref_aligned_now ? r0t : 0;
+                eng->eraser_set_layout(n_img, 0, n_img + f3_n_ref, n_tot, n_img, n_img + r0u);
             }
 
             /* 7. Concatenate [image, (image_cond), txt] -> d_x_joint */
@@ -4285,16 +4489,20 @@ FDIT_API int32_t fdit_flux3_forward(
                 bool is_bnd = (i < 2 || i >= eng->depth_single - 2);
                 const bool c_tap = concept_step_active && (i < 64) && (((eng->concept_eff_mask >> i) & 1ULL) != 0ULL);
                 const bool c_det = concept_step_active && (eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED) && (i <= eng->concept_max_tap);
+                /* FM-36: eraser taps force the attention path to stay unfused (force_keep_attn). */
+                const bool e_tap = eng->eraser_e_tap(eng->eraser_eff_mask, i);
+                const bool fk_attn = c_tap || e_tap;
+                eng->eraser_attn_fire = e_tap;
                 bool defer_out = !c_det && (f3_n_ref == 0) && !(fbc_active && i == 0) && (i + 1 < n_sres) &&
                                  eng->f3_can_fuse_in(eng->single_blocks[i + 1]);
                 if (f3_n_ref > 0) {
                     be = eng->run_block(eng->single_blocks[static_cast<size_t>(i)], eng->d_x_joint,
                                         n_tot, n_img, eng->d_mod_si, eng->d_mod_sc, eng->d_pos_joint, is_bnd, st,
-                                        false, false, f3_n_ref, eng->d_mod_st, c_tap);
+                                        false, false, f3_n_ref, eng->d_mod_st, fk_attn);
                 } else {
                     be = eng->run_block(eng->single_blocks[static_cast<size_t>(i)], eng->d_x_joint,
                                         n_tot, n_img, eng->d_mod_si, eng->d_mod_st, eng->d_pos_joint, is_bnd, st,
-                                        prev_deferred_s, defer_out, 0, nullptr, c_tap);
+                                        prev_deferred_s, defer_out, 0, nullptr, fk_attn);
                 }
                 if (be != cudaSuccess) return -100 - i;
                 if (c_tap || c_det) {
@@ -4332,12 +4540,15 @@ FDIT_API int32_t fdit_flux3_forward(
                     bool is_bnd = (gi < 2 || gi >= eng->depth_single - 2);
                     const bool c_tap = concept_step_active && (gi < 64) && (((eng->concept_eff_mask >> gi) & 1ULL) != 0ULL);
                     const bool c_det = concept_step_active && (eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED) && (gi <= eng->concept_max_tap);
+                    const bool e_tap = eng->eraser_e_tap(eng->eraser_eff_mask, gi);
+                    const bool fk_attn = c_tap || e_tap;
+                    eng->eraser_attn_fire = e_tap;
                     if (f3_n_ref > 0) {
                         be = eng->run_block(tmp, eng->d_x_joint, n_tot, n_img, eng->d_mod_si, eng->d_mod_sc,
-                                            eng->d_pos_joint, is_bnd, st, false, false, f3_n_ref, eng->d_mod_st, c_tap);
+                                            eng->d_pos_joint, is_bnd, st, false, false, f3_n_ref, eng->d_mod_st, fk_attn);
                     } else {
                         be = eng->run_block(tmp, eng->d_x_joint, n_tot, n_img, eng->d_mod_si, eng->d_mod_st,
-                                            eng->d_pos_joint, is_bnd, st, false, false, 0, nullptr, c_tap);
+                                            eng->d_pos_joint, is_bnd, st, false, false, 0, nullptr, fk_attn);
                     }
                     if (be != cudaSuccess) return -100 - gi;
                     if (c_tap || c_det) {
@@ -4405,6 +4616,21 @@ FDIT_API int32_t fdit_flux3_forward(
         e = cudaStreamSynchronize(stream);
         sync_guard.active = false;
         if (e != cudaSuccess) return -204;
+        /* FM-36: eraser stats AFTER the stream drains and OUTSIDE body_fn.
+         * FM-36 hop-6 P1-4: on CUDA Graph replay the host fire counter never increments,
+         * so fall back to the precomputed taps-per-step to keep stats from freezing. */
+        if (eraser_step_active) {
+            const int32_t fired = eng->eraser_graph_replay ? eng->eraser_taps_per_step
+                                                           : eng->eraser_fire_cnt;
+            if (fired > 0) ++eng->eraser_applied_steps;
+            eng->eraser_applied_blocks += fired;
+            eng->eraser_ref_aligned_last = eng->eraser_ref_aligned_now ? 1 : 0;
+            /* FM-36 P1-3: reset the per-block fire flag AFTER the body drains so no stale
+             * eraser_attn_fire can survive into a later forward (belt-and-suspenders with the
+             * start-of-forward reset; covers early-return paths that skip it). */
+            eng->eraser_attn_fire = false;
+            eng->eraser_step_on = false;
+        }
         if (concept_step_active) {
             eng->concept_accum_steps += 1;
             eng->concept_accum_taps += eng->concept_taps_per_step;
@@ -4506,6 +4732,8 @@ FDIT_API int32_t fdit_flux3_set_ref_latents(
             const int32_t rh = ref_h[i];
             const int32_t rw = ref_w[i];
             const int32_t hw = rh * rw;
+            /* FM-36: track ref[0] latent dims for eraser suppress_ref alignment checks. */
+            if (i == 0) { engine->f3_ref0_h = rh; engine->f3_ref0_w = rw; engine->f3_ref0_tok = hw; }
             const void* src_dev = ref_latents_bf16[i];
             if (is_device_ptr == 0) {
                 const size_t nb = static_cast<size_t>(hw) * static_cast<size_t>(engine->in_ch) * 2u;
@@ -4649,6 +4877,8 @@ FDIT_API int32_t fdit_flux2_set_ref_latents(
             const float axis0 = scale * static_cast<float>(ri + 1);
             const int32_t rh = ref_h[ri], rw = ref_w[ri];
             const int32_t rhw = rh * rw;
+            /* FM-36: track ref[0] latent dims for eraser suppress_ref alignment checks. */
+            if (ri == 0) { engine->ref0_h = rh; engine->ref0_w = rw; engine->ref0_tok = rhw; }
             for (int32_t r = 0; r < rh; ++r) {
                 for (int32_t c = 0; c < rw; ++c) {
                     h_pos[pos_cursor + 0u] = axis0;
@@ -5012,6 +5242,8 @@ FDIT_API int32_t fdit_flux2_load_ref_kv(FditFlux3Engine* engine, const char* pat
         engine->ref_kv_offloaded = use_offload;
         engine->ref_saved_beta = hdr.untwist_beta;
         engine->ref_saved_hf_frac = hdr.untwist_hf_frac;
+        /* FM-36: .fditkv bank carries no per-ref latent dims -> zero ref[0] dims. */
+        engine->ref0_h = 0; engine->ref0_w = 0; engine->ref0_tok = hdr.ref_tokens;
         ++engine->ref_kv_gen;
         engine->invalidate_graph();
         engine->nv_ts_valid = false;
@@ -5559,6 +5791,239 @@ FDIT_API int32_t fdit_flux3_concept_get_maps_f32(
     } catch (...) {
         return -99;
     }
+}
+
+/* ===== FM-36 E1-v2c Slice 2: Attentive Eraser (AAS+SS, arXiv:2412.12974) C ABI ===== */
+
+FDIT_API void fdit_eraser_default_config(FditAttentiveEraserConfig* out_cfg) {
+    if (!out_cfg) return;
+    out_cfg->suppress_bias     = 12.0f;
+    out_cfg->activate_bias     = 1.5f;
+    out_cfg->ss_scale          = 0.35f;
+    out_cfg->bg_to_fg_bias     = 0.0f;
+    out_cfg->txt_suppress_bias = 0.0f;
+    out_cfg->suppress_ref      = FDIT_ERASER_REF_AUTO_ALIGNED;
+    out_cfg->mask_threshold    = 0.0f;
+    out_cfg->t_min             = 0.25f;
+    out_cfg->t_max             = 1.0f;
+    out_cfg->layer_mask        = 0ULL;
+    out_cfg->early_layer_mask  = 0ULL;
+}
+
+FDIT_API int32_t fdit_flux3_eraser_enable(
+    FditFlux3Engine* engine,
+    const FditAttentiveEraserConfig* cfg,
+    const float* mask_lat_f32,
+    int32_t lat_h,
+    int32_t lat_w,
+    int32_t is_device_ptr,
+    cudaStream_t stream)
+{
+    if (!engine || !cfg || !mask_lat_f32) return -1;
+    if (lat_h <= 0 || lat_w <= 0 || lat_h > 1024 || lat_w > 1024) return -7;
+    if (!std::isfinite(cfg->suppress_bias)     || cfg->suppress_bias     < 0.0f || cfg->suppress_bias     > 80.0f) return -2;
+    if (!std::isfinite(cfg->activate_bias)     || cfg->activate_bias     < 0.0f || cfg->activate_bias     > 40.0f) return -2;
+    if (!std::isfinite(cfg->ss_scale)          || cfg->ss_scale          < 0.0f || cfg->ss_scale          > 10.0f) return -2;
+    if (!std::isfinite(cfg->bg_to_fg_bias)     || cfg->bg_to_fg_bias     < 0.0f || cfg->bg_to_fg_bias     > 80.0f) return -2;
+    if (!std::isfinite(cfg->txt_suppress_bias) || cfg->txt_suppress_bias < 0.0f || cfg->txt_suppress_bias > 80.0f) return -2;
+    if (!std::isfinite(cfg->mask_threshold)    || cfg->mask_threshold    < 0.0f || cfg->mask_threshold    > 1.0f) return -2;
+    if (!std::isfinite(cfg->t_min) || !std::isfinite(cfg->t_max) ||
+        cfg->t_min < 0.0f || cfg->t_max < 0.0f || cfg->t_min > cfg->t_max) return -2;
+    if (cfg->suppress_ref != FDIT_ERASER_REF_OFF && cfg->suppress_ref != FDIT_ERASER_REF_AUTO_ALIGNED &&
+        cfg->suppress_ref != FDIT_ERASER_REF_FORCE_FIRST) return -2;
+    /* bg_to_fg_bias > 0 replaces run_attn entirely -> incompatible with a custom attn callback. */
+    if (cfg->bg_to_fg_bias > 0.0f && engine->attn_cb != nullptr) return -8;
+
+    const int32_t total_layers = (engine->arch == FDIT_ARCH_FLUX3)
+                                     ? engine->depth_single
+                                     : (engine->depth_early + engine->depth_single);
+    if (total_layers <= 0) return -2;
+    const uint64_t valid_bits = (total_layers >= 64)
+                                    ? ~uint64_t(0)
+                                    : ((uint64_t(1) << total_layers) - uint64_t(1));
+    if ((cfg->layer_mask & ~valid_bits) != 0ULL) return -2;
+    if (cfg->early_layer_mask != 0ULL) {
+        if (engine->arch != FDIT_ARCH_FLUX3) return -2;   /* early mask is F3-only */
+        const uint64_t early_valid = (engine->depth_early >= 64)
+                                         ? ~uint64_t(0)
+                                         : ((engine->depth_early > 0)
+                                                ? ((uint64_t(1) << engine->depth_early) - uint64_t(1))
+                                                : 0ULL);
+        if ((cfg->early_layer_mask & ~early_valid) != 0ULL) return -2;
+    }
+
+    const size_t n_tok = static_cast<size_t>(lat_h) * static_cast<size_t>(lat_w);
+
+    /* Resolve effective block masks (auto when layer_mask == 0). */
+    uint64_t eff_mask = cfg->layer_mask;
+    if (eff_mask == 0ULL) {
+        if (engine->arch == FDIT_ARCH_FLUX3) {
+            for (int32_t b = 4; b <= 23 && b < total_layers; ++b) eff_mask |= (uint64_t(1) << b);
+        } else {
+            for (int32_t b = 2; b < engine->depth_early && b < total_layers; ++b) eff_mask |= (uint64_t(1) << b);
+            const int32_t s_hi = (3 * engine->depth_single) / 4;
+            for (int32_t b = 0; b < s_hi; ++b) {
+                const int32_t li = engine->depth_early + b;
+                if (li < total_layers) eff_mask |= (uint64_t(1) << li);
+            }
+        }
+        if (eff_mask == 0ULL) {
+            const int32_t mid = (total_layers / 2 < 64) ? (total_layers / 2) : 63;
+            eff_mask = (uint64_t(1) << mid);
+        }
+    }
+    bool any_tap = false;
+    for (int32_t b = 0; b < 64; ++b) if ((eff_mask >> b) & 1ULL) { any_tap = true; break; }
+    if (!any_tap) return -2;
+
+    try {
+        if (engine->lt_warmup_thread.joinable()) engine->lt_warmup_thread.join();
+
+        /* FM-36 P1-1/P1-4: HOST soft-mask sanitize (!isfinite||<=0 -> 0, >=1 -> 1) then
+         * THRESHOLD-AWARE binarization: an explicit mask_threshold > 0 doubles as the fg boundary
+         * (v >= thr -> fg, so soft masks like 0.25 are never dead). FM-36 hop-5 P1-1: when
+         * mask_threshold == 0 the continuous soft [0,1] weight is PRESERVED (never hard-binarized
+         * at 0.5) so the kernel can weight AAS/SS biases by the soft mask. The whole soft-mask
+         * decision happens on the host BEFORE upload, so device and host pointers take the
+         * identical path. h_mask is declared BEFORE TempEraserBuf &
+         * StreamSyncGuard so reverse destruction drains `stream` first on any early return or
+         * exception (strong failure guarantee: 0 B leaked, prior state kept). */
+        std::vector<float> h_mask(n_tok);
+        if (is_device_ptr != 0) {
+            if (cudaMemcpyAsync(h_mask.data(), mask_lat_f32, n_tok * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream) != cudaSuccess) return -99;
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return -99;
+        } else {
+            memcpy(h_mask.data(), mask_lat_f32, n_tok * sizeof(float));
+        }
+        const bool soft_thr = (cfg->mask_threshold > 0.0f);
+        int32_t fg_tokens = 0;
+        for (size_t i = 0; i < n_tok; ++i) {
+            float v = h_mask[i];
+            if (!std::isfinite(v) || v <= 0.0f) v = 0.0f;
+            else if (v >= 1.0f) v = 1.0f;
+            v = soft_thr ? ((v >= cfg->mask_threshold) ? 1.0f : 0.0f)
+                         : v;   /* thr == 0: preserve the continuous soft [0,1] weight (P1-1) */
+            h_mask[i] = v;
+            /* FM-36 hop-6 P1-1a: count ANY positive soft weight (v > 0), never v > 0.5 -- with
+             * mask_threshold == 0 a mask of all values in (0, 0.5] must still be foreground,
+             * otherwise eraser_bypass would silently swallow a live soft mask. */
+            if (v > 0.0f) ++fg_tokens;
+        }
+
+        struct TempEraserBuf {
+            float* mask = nullptr;
+            bool   committed = false;
+            ~TempEraserBuf() {
+                if (committed) return;
+                if (mask) { (void)cudaFree(mask); mask = nullptr; }
+            }
+        } tmp;
+        struct StreamSyncGuard {
+            cudaStream_t s;
+            bool armed = false;
+            ~StreamSyncGuard() { if (armed) (void)cudaStreamSynchronize(s); }
+        } sg{stream, false};
+
+        if (is_device_ptr != 0) {
+            /* Overlap check against every scratch buffer the eraser kernel may touch. */
+            const size_t mb = n_tok * sizeof(float);
+            const size_t h_b = static_cast<size_t>(engine->H) * 2u;
+            size_t h3_b = 0u;
+            if (!concept_safe_mul(h_b, 3u, h3_b)) return -2;
+            const size_t cap_tok_sz = static_cast<size_t>(engine->cap_tok > 0 ? engine->cap_tok : 0);
+            const size_t cap_img_sz = static_cast<size_t>(engine->cap_img > 0 ? engine->cap_img : 0);
+            if (concept_ptr_overlap(mask_lat_f32, mb, engine->d_qkv, cap_tok_sz * h3_b) ||
+                concept_ptr_overlap(mask_lat_f32, mb, engine->d_attn, cap_tok_sz * h_b) ||
+                concept_ptr_overlap(mask_lat_f32, mb, engine->d_out, cap_tok_sz * h_b) ||
+                concept_ptr_overlap(mask_lat_f32, mb, engine->d_mlp, cap_tok_sz * static_cast<size_t>(engine->mlp_h) * 4u) ||
+                concept_ptr_overlap(mask_lat_f32, mb, engine->d_x_joint, cap_tok_sz * h_b) ||
+                concept_ptr_overlap(mask_lat_f32, mb, engine->d_img_tok, cap_img_sz * h_b)) {
+                return -2;
+            }
+        }
+
+        if (cudaMalloc(&tmp.mask, n_tok * sizeof(float)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -99;
+        }
+        sg.armed = true;
+        if (cudaMemcpyAsync(tmp.mask, h_mask.data(), n_tok * sizeof(float),
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -99;
+        }
+        tmp.committed = true;
+
+        /* Commit: free the prior immutable mask and bind the new one. */
+        if (engine->d_eraser_mask) { (void)cudaFree(engine->d_eraser_mask); engine->d_eraser_mask = nullptr; }
+        engine->d_eraser_mask = tmp.mask;
+        engine->eraser_enabled = true;
+        engine->eraser_active  = true;
+        engine->eraser_bypass  = (fg_tokens == 0);
+        engine->eraser_cfg     = *cfg;
+        engine->eraser_lat_h   = lat_h;
+        engine->eraser_lat_w   = lat_w;
+        engine->eraser_fg_tokens = fg_tokens;
+        /* FM-36 hop-6 P1-4: precompute tapped layers per step so CUDA Graph replay (where the
+         * host fire counter stays 0) can still advance applied_steps/applied_blocks. */
+        {
+            int32_t taps_cnt = 0;
+            for (int32_t b = 0; b < 64; ++b) if ((eff_mask >> b) & 1ULL) ++taps_cnt;
+            if (engine->arch == FDIT_ARCH_FLUX3 && cfg->early_layer_mask != 0ULL) {
+                for (int32_t b = 0; b < 64; ++b) if ((cfg->early_layer_mask >> b) & 1ULL) ++taps_cnt;
+            }
+            engine->eraser_taps_per_step = taps_cnt;
+        }
+        engine->eraser_eff_mask   = eff_mask;
+        engine->eraser_early_mask = cfg->early_layer_mask;
+        engine->eraser_applied_steps = 0;
+        engine->eraser_applied_blocks = 0;
+        engine->eraser_ref_aligned_last = 0;
+        engine->invalidate_graph();
+        ++engine->eraser_gen;
+        return 0;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_flux3_eraser_set_active(FditFlux3Engine* engine, int32_t active) {
+    if (!engine) return -1;
+    if (!engine->eraser_enabled || engine->d_eraser_mask == nullptr) return -3;
+    engine->eraser_active = (active != 0);
+    engine->invalidate_graph();
+    ++engine->eraser_gen;
+    return 0;
+}
+
+FDIT_API void fdit_flux3_eraser_clear(FditFlux3Engine* engine) {
+    if (!engine) return;
+    try {
+        engine->clear_eraser();
+    } catch (...) {
+    }
+}
+
+FDIT_API int32_t fdit_flux3_eraser_get_stats(FditFlux3Engine* engine, FditAttentiveEraserStats* out_stats) {
+    /* FM-36 P0-3: distinct NULL contracts -- -1 for a NULL engine, -2 for a NULL out_stats. */
+    if (!engine) return -1;
+    if (!out_stats) return -2;
+    out_stats->enabled              = engine->eraser_enabled ? 1 : 0;
+    out_stats->active               = (engine->eraser_enabled && engine->eraser_active) ? 1 : 0;
+    out_stats->lat_h                = engine->eraser_lat_h;
+    out_stats->lat_w                = engine->eraser_lat_w;
+    out_stats->fg_tokens            = engine->eraser_fg_tokens;
+    out_stats->applied_steps        = engine->eraser_applied_steps;
+    out_stats->applied_blocks       = engine->eraser_applied_blocks;
+    out_stats->ref_aligned_last     = engine->eraser_ref_aligned_last;
+    out_stats->effective_mask       = engine->eraser_eff_mask;
+    out_stats->effective_early_mask = engine->eraser_early_mask;
+    out_stats->extra_vram_bytes     = engine->d_eraser_mask
+                                         ? static_cast<size_t>(engine->eraser_lat_h) *
+                                           static_cast<size_t>(engine->eraser_lat_w) * sizeof(float)
+                                         : 0u;
+    return 0;
 }
 
 FDIT_API void fdit_flux3_destroy(FditFlux3Engine* engine) {

@@ -307,6 +307,72 @@ FDIT_API int32_t fdit_edit_eval_seam_metrics_f16(
     FditEditSeamMetrics* out_metrics,
     cudaStream_t stream);
 
+/* ===== FM-36 E1-v2c Slice 2: Attentive Eraser (AAS+SS), arXiv:2412.12974 =====
+ * Zero-pollution additive attention-logit biasing on FLUX.2 / FLUX.3 engines.
+ * 0 B VRAM & exact 0-ULP bypass when disabled or when the latent mask is all-zero. */
+
+#define FDIT_ERASER_REF_OFF          0  /* ref[0] keys stay neutral (no special tag) */
+#define FDIT_ERASER_REF_AUTO_ALIGNED 1  /* tag ref[0] as aligned iff ref0 latent dims == target latent dims */
+#define FDIT_ERASER_REF_FORCE_FIRST  2  /* always tag the first ref image tokens as aligned ref[0] */
+
+typedef struct FditAttentiveEraserConfig {
+    float    suppress_bias;      /* [0, 80]  AAS logit decrement on FOREGROUND (erased-object) keys for fg queries (default 12.0f) */
+    float    activate_bias;      /* [0, 40]  logit increment on BACKGROUND keys for fg queries (default 1.5f) */
+    float    ss_scale;           /* [0, 10]  SS temperature divisor: act_bias is scaled by 1/(1+ss_scale) (default 0.35f) */
+    float    bg_to_fg_bias;      /* [0, 80]  bg-query -> fg-key decrement (>0 forces full-pass kernel; default 0.0f) */
+    float    txt_suppress_bias;  /* [0, 80]  fg-query -> text-key decrement       (default 0.0f) */
+    int32_t  suppress_ref;       /* FDIT_ERASER_REF_{OFF,AUTO_ALIGNED,FORCE_FIRST} (default AUTO_ALIGNED) */
+    float    mask_threshold;     /* [0, 1]   sanitize threshold: values < thr -> 0; thr > 0 also binarizes fg at >= thr (default 0.0f = hard 0.5 midpoint) */
+    float    t_min;              /* inclusive min timestep window (default 0.25f) */
+    float    t_max;              /* inclusive max timestep window (default 1.0f) */
+    uint64_t layer_mask;         /* 0 = auto: F3 single blocks 4..23;
+                                   *   F2 double blocks 2..D-1 + single blocks 0..(3*S/4 - 1) */
+    uint64_t early_layer_mask;   /* F3-only early (txt/img_cond/img) block mask (default 0 = off) */
+} FditAttentiveEraserConfig;
+
+typedef struct FditAttentiveEraserStats {
+    int32_t  enabled;             /* 1 if an eraser mask is bound, else 0 */
+    int32_t  active;              /* 1 if set_active(1) toggle is on */
+    int32_t  lat_h;               /* bound latent mask height (0 when disabled) */
+    int32_t  lat_w;               /* bound latent mask width  (0 when disabled) */
+    int32_t  fg_tokens;           /* sanitized foreground token count (0 -> auto 0-ULP bypass) */
+    int32_t  applied_steps;       /* forward steps that ran >= 1 eraser-biased attention block */
+    int32_t  applied_blocks;      /* total eraser-biased attention block launches since enable */
+    int32_t  ref_aligned_last;    /* 1 if the last applied step treated ref[0] as spatially aligned */
+    uint64_t effective_mask;      /* resolved tapped block bitmask */
+    uint64_t effective_early_mask;/* resolved early block bitmask (F3 only; 0 otherwise) */
+    size_t   extra_vram_bytes;    /* exact VRAM for d_eraser_mask (0 B when disabled!) */
+} FditAttentiveEraserStats;
+
+/* Populate calibrated production defaults (suppress=12.0, activate=1.5, ss=0.35,
+ * bg_to_fg=0.0, txt_suppress=0.0, suppress_ref=AUTO_ALIGNED, threshold=0.0,
+ * t in [0.25, 1.0], layer_mask=auto, early_layer_mask=0). Safe on NULL. */
+FDIT_API void fdit_eraser_default_config(FditAttentiveEraserConfig* out_cfg);
+
+/* Bind (or rebind) an immutable sanitized latent mask [lat_h*lat_w] f32 on the engine.
+ * mask_lat_f32 is host when is_device_ptr == 0, device when != 0.
+ * Fail-closed codes: -1 null args, -2 invalid cfg / mask bits / buffer overlap,
+ * -7 bad latent dims (also returned by fdit_flux3_forward when a step's latent dims differ
+ * from the bound mask), -8 bg_to_fg_bias > 0 with a custom attn callback,
+ * -99 allocation/exception. Prior state is preserved on any failure (0 B leaked). */
+FDIT_API int32_t fdit_flux3_eraser_enable(
+    struct FditFlux3Engine* engine,
+    const FditAttentiveEraserConfig* cfg,
+    const float* mask_lat_f32,
+    int32_t lat_h,
+    int32_t lat_w,
+    int32_t is_device_ptr,
+    cudaStream_t stream);
+
+/* O(1) pause/resume toggle (no reallocation, no re-sanitize). -3 when no mask is bound. */
+FDIT_API int32_t fdit_flux3_eraser_set_active(struct FditFlux3Engine* engine, int32_t active);
+
+/* Free all eraser VRAM and reset every counter (exact 0 B afterwards). Safe on NULL. */
+FDIT_API void fdit_flux3_eraser_clear(struct FditFlux3Engine* engine);
+
+/* Copy current stats into out_stats. -1 null engine, -2 null out_stats. */
+FDIT_API int32_t fdit_flux3_eraser_get_stats(struct FditFlux3Engine* engine, FditAttentiveEraserStats* out_stats);
+
 #ifdef __cplusplus
 }
 #endif
