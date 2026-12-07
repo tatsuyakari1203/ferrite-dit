@@ -1096,7 +1096,8 @@ sage_attn_int8_kernel(
     float sol_tau,
     float k_sim_thr,
     const uint8_t* __restrict__ q_meta = nullptr,
-    SageNvfp4Out nv_out = {})
+    SageNvfp4Out nv_out = {},
+    const float* __restrict__ d_sol_tau = nullptr)
 {
     extern __shared__ uint8_t smem_raw[];
     constexpr int kBufs = 1; /* K-15a: both dense & SOL use 1-stage zero-SMEM staggered pipeline. */
@@ -1277,7 +1278,8 @@ sage_attn_int8_kernel(
         }
         float mean_p = sum_p / static_cast<float>(n_kt);
         float var_p = fmaxf(sum_p2 / static_cast<float>(n_kt) - mean_p * mean_p, 1e-6f);
-        sol_thr = mean_p + sol_tau * sqrtf(var_p);
+        const float eff_tau = (d_sol_tau != nullptr) ? __ldg(d_sol_tau) : sol_tau;
+        sol_thr = mean_p + eff_tau * sqrtf(var_p);
     }
     __syncthreads(); /* All warps done reading Q from smem_raw before K/V cp.async overwrites it! */
 
@@ -1726,14 +1728,16 @@ static cudaError_t launch_sage_attn_impl(
     cudaStream_t stream,
     bool skip_k_mean = false,
     bool emit_nvfp4 = false,
-    SageNvfp4Out nv_out = {})
+    SageNvfp4Out nv_out = {},
+    const float* d_sol_tau = nullptr)
 {
     if (!qkv_bf16 || !out_bf16 || !workspace || qkv_bf16 == out_bf16 ||
         N <= 0 || N > 1048576 || num_heads <= 0 || num_heads > 65535)
         return cudaErrorInvalidValue;
     if ((reinterpret_cast<uintptr_t>(qkv_bf16) & 7u) != 0u ||
         (reinterpret_cast<uintptr_t>(out_bf16) & 3u) != 0u ||
-        (reinterpret_cast<uintptr_t>(workspace) & 15u) != 0u)
+        (reinterpret_cast<uintptr_t>(workspace) & 15u) != 0u ||
+        (d_sol_tau != nullptr && (reinterpret_cast<uintptr_t>(d_sol_tau) & 3u) != 0u))
         return cudaErrorMisalignedAddress;
     if (enable_sol && (!isfinite(sol_tau) || !isfinite(k_sim_thr) || k_sim_thr < 0.0f || k_sim_thr > 1.0f))
         return cudaErrorInvalidValue;
@@ -1797,23 +1801,24 @@ static cudaError_t launch_sage_attn_impl(
                 sage_attn_int8_kernel<true, true, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
                     qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
                     static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
-                    q_meta, nv_out);
+                    q_meta, nv_out, d_sol_tau);
             } else {
                 sage_attn_int8_kernel<true, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
                     qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
                     static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
-                    q_meta);
+                    q_meta, SageNvfp4Out{}, d_sol_tau);
             }
         } else {
             if (emit_nvfp4) {
                 sage_attn_int8_kernel<true, false, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
                     qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
                     static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
-                    nullptr, nv_out);
+                    nullptr, nv_out, d_sol_tau);
             } else {
                 sage_attn_int8_kernel<true, false><<<g_attn, 256, kSmemSolBytes, stream>>>(
                     qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
-                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr);
+                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
+                    nullptr, SageNvfp4Out{}, d_sol_tau);
             }
         }
     } else {
@@ -1994,10 +1999,21 @@ FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_sage_stats_bf16(
 FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_prestats_bf16(
     const void* qkv_bf16, void* out_bf16, void* workspace, size_t workspace_bytes,
     int32_t N, int32_t num_heads, int32_t enable_sol, float sol_tau, float k_sim_thr,
-    cudaStream_t stream)
+    cudaStream_t stream, const float* d_sol_tau = nullptr)
 {
     return launch_sage_attn_impl(qkv_bf16, out_bf16, workspace, workspace_bytes, N, num_heads,
-                                 enable_sol, sol_tau, k_sim_thr, stream, /*skip_k_mean=*/true);
+                                 enable_sol, sol_tau, k_sim_thr, stream, /*skip_k_mean=*/true,
+                                 /*emit_nvfp4=*/false, SageNvfp4Out{}, d_sol_tau);
+}
+
+FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_devtau_bf16(
+    const void* qkv_bf16, void* out_bf16, void* workspace, size_t workspace_bytes,
+    int32_t N, int32_t num_heads, int32_t enable_sol, float sol_tau, float k_sim_thr,
+    const float* d_sol_tau, cudaStream_t stream)
+{
+    return launch_sage_attn_impl(qkv_bf16, out_bf16, workspace, workspace_bytes, N, num_heads,
+                                 enable_sol, sol_tau, k_sim_thr, stream, /*skip_k_mean=*/false,
+                                 /*emit_nvfp4=*/false, SageNvfp4Out{}, d_sol_tau);
 }
 
 FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_nvfp4_bf16(
@@ -2009,7 +2025,8 @@ FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_nvfp4_bf16(
     int32_t N, int32_t num_heads,
     int32_t enable_sol, float sol_tau, float k_sim_thr,
     bool skip_k_mean,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const float* d_sol_tau = nullptr)
 {
     if (!q_out_u8 || !bs_out_u8 || !d_tscale_f32 || !qkv_bf16 || !workspace)
         return cudaErrorInvalidValue;
@@ -2032,7 +2049,7 @@ FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_nvfp4_bf16(
     nv_out.out_ng  = out_ng;
     return launch_sage_attn_impl(qkv_bf16, q_out_u8, workspace, workspace_bytes, N, num_heads,
                                  enable_sol, sol_tau, k_sim_thr, stream, skip_k_mean,
-                                 /*emit_nvfp4=*/true, nv_out);
+                                 /*emit_nvfp4=*/true, nv_out, d_sol_tau);
 }
 
 } /* namespace fdit_detail */

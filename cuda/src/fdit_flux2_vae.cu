@@ -194,6 +194,40 @@ static inline bool vae_no_wino_u4() {
     return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
 
+/* W-4: Per-tile CUDA Graph cache toggle. FDIT_VAE_CUDA_GRAPH: "0"->off, "1"->on, unset->on.
+ * Tile 0 always warms algo_cache eagerly (0 overhead on 1-shot 1K decode); tile 1 captures
+ * and tiles 2..N replay (accelerates 4K tiled decodes & repeated 1K batch decodes on WDDM). */
+static inline bool vae_use_cuda_graph() {
+    const char* e = std::getenv("FDIT_VAE_CUDA_GRAPH");
+    if (e != nullptr && e[0] == '0' && e[1] == '\0') return false;
+    return true;
+}
+
+static inline uint32_t vae_float_bits(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static inline uint32_t vae_graph_env_sig(int32_t cc_major, int32_t cc_minor) {
+    uint32_t cm = 0u;
+    if (const char* s = std::getenv("FDIT_VAE_CONV_MODE")) {
+        if (strcmp(s, "igemm") == 0)       cm = 1u;
+        else if (strcmp(s, "wino") == 0)   cm = 2u;
+        else if (strcmp(s, "im2col") == 0) cm = 3u;
+    }
+    uint32_t slab_mb = static_cast<uint32_t>(vae_wino_slab_512_mb()) & 0xFFu;
+    return cm
+        | (vae_use_wino_fp16(cc_major, cc_minor) ? (1u << 2) : 0u)
+        | (vae_use_mid_fp16(cc_major, cc_minor)  ? (1u << 3) : 0u)
+        | (vae_no_wino_u2()     ? (1u << 4) : 0u)
+        | (vae_no_wino_u4()     ? (1u << 5) : 0u)
+        | (vae_no_tail_slab()   ? (1u << 6) : 0u)
+        | (vae_no_inplace_up()  ? (1u << 7) : 0u)
+        | (vae_no_fused_gn()    ? (1u << 8) : 0u)
+        | (slab_mb << 16);
+}
+
 /* [128, th, tw] NCHW BF16 -> (z * bn_std + bn_mean) -> unpatchify 2x2 -> [2*th, 2*tw, 32] NHWC BF16.
  * Matches ComfyUI: rearrange("... (c pi pj) i j -> ... c (i pi) (j pj)", pi=2, pj=2). */
 __global__ void vae_bn_unpatchify_kernel(
@@ -3315,6 +3349,69 @@ struct FditFlux2Vae {
      * first line and on the happy path of fdit_flux2_vae_create before load_ms is recorded). */
     std::thread lt_warmup_thread;
     std::unordered_map<VaeGemmKey, VaeCachedAlgo, VaeGemmHash> algo_cache;
+    uint64_t algo_cache_clears = 0;
+
+    /* W-4: Per-tile CUDA Graph cache (max 8 entries, LRU eviction; destroyed in free_scratch / dtor). */
+    static constexpr int kTileGraphCacheSize = 8;
+    struct TileGraphKey {
+        int32_t th = 0;
+        int32_t tw = 0;
+        int32_t gn_mode = 0;
+        uint32_t gn_alpha_bits = 0;
+        int32_t need_rgb = 0;
+        int32_t has_rgb8_out = 0;
+        uintptr_t rgb8_out_ptr = 0;
+        uint32_t env_sig = 0;
+        bool operator==(const TileGraphKey& o) const {
+            return th == o.th && tw == o.tw && gn_mode == o.gn_mode &&
+                   gn_alpha_bits == o.gn_alpha_bits && need_rgb == o.need_rgb &&
+                   has_rgb8_out == o.has_rgb8_out && rgb8_out_ptr == o.rgb8_out_ptr &&
+                   env_sig == o.env_sig;
+        }
+    };
+    struct TileGraphEntry {
+        bool occupied = false;
+        TileGraphKey key{};
+        bool warmed = false;
+        bool capture_failed = false;
+        cudaGraphExec_t exec = nullptr;
+        uint64_t last_use = 0;
+    };
+    TileGraphEntry tile_graphs[kTileGraphCacheSize]{};
+    uint64_t tile_graph_lru = 0;
+    cudaStream_t graph_stream = nullptr;
+    cudaEvent_t  graph_sync_ev = nullptr;
+
+    void free_tile_graphs() {
+        bool any_exec = false;
+        for (int i = 0; i < kTileGraphCacheSize; ++i) {
+            if (tile_graphs[i].exec) { any_exec = true; break; }
+        }
+        if (any_exec && graph_stream) {
+            (void)cudaStreamSynchronize(graph_stream);
+        }
+        for (int i = 0; i < kTileGraphCacheSize; ++i) {
+            if (tile_graphs[i].exec) {
+                (void)cudaGraphExecDestroy(tile_graphs[i].exec);
+                tile_graphs[i].exec = nullptr;
+            }
+            tile_graphs[i].occupied = false;
+            tile_graphs[i].warmed = false;
+            tile_graphs[i].capture_failed = false;
+            tile_graphs[i].last_use = 0;
+            tile_graphs[i].key = TileGraphKey{};
+        }
+        tile_graph_lru = 0;
+        if (graph_stream) {
+            (void)cudaStreamSynchronize(graph_stream);
+            (void)cudaStreamDestroy(graph_stream);
+            graph_stream = nullptr;
+        }
+        if (graph_sync_ev) {
+            (void)cudaEventDestroy(graph_sync_ev);
+            graph_sync_ev = nullptr;
+        }
+    }
 
     std::vector<void*> weight_allocs;
     size_t weights_bytes = 0;
@@ -3418,6 +3515,7 @@ struct FditFlux2Vae {
     }
 
     void free_scratch() {
+        free_tile_graphs(); /* W-4: destroy cached tile graphs before freeing/reallocating scratch ptrs */
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         cf(d_buf_a); cf(d_buf_b); cf(d_im2col); cf(d_z_tile); cf(d_rgb_tile);
         cap_pix = 0; cap_z_elems = 0; im2col_bytes = 0; scratch_bytes = 0;
@@ -3548,6 +3646,7 @@ struct FditFlux2Vae {
     void cleanup_algo_cache() {
         for (auto& kv : algo_cache) destroy_cached_algo(kv.second);
         algo_cache.clear();
+        ++algo_cache_clears;
     }
 
     /* Row-major D[M, N] = X[M, K] @ W[N, K]^T (pv_mode==false) or X[M, K] @ V[K, N] (pv_mode==true).
@@ -5136,6 +5235,146 @@ struct FditFlux2Vae {
                            nullptr, /*out_rgb_f32=*/true, d_rgb_tile, stream, opt_rgb8_out);
     }
 
+    /* W-4: Per-tile CUDA Graph capture & replay wrapper around decode_tile().
+     * Caller MUST wait on any prior tile's external D2H event on `stream` BEFORE calling this
+     * so no external cross-stream cudaStreamWaitEvent is ever captured inside a reusable graph. */
+    cudaError_t decode_tile_graphed(
+        int32_t th, int32_t tw, int32_t gn_mode, float gn_alpha, bool need_rgb,
+        cudaStream_t stream, uint8_t* opt_rgb8_out = nullptr)
+    {
+        if (!vae_use_cuda_graph()) {
+            return decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, stream, opt_rgb8_out, nullptr);
+        }
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusActive;
+        if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+            return decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, stream, opt_rgb8_out, nullptr);
+        }
+
+        const TileGraphKey key{
+            th, tw, gn_mode, vae_float_bits(gn_alpha),
+            need_rgb ? 1 : 0,
+            (opt_rgb8_out != nullptr) ? 1 : 0,
+            reinterpret_cast<uintptr_t>(opt_rgb8_out),
+            vae_graph_env_sig(cc_major, cc_minor)
+        };
+
+        int slot_idx = -1;
+        for (int i = 0; i < kTileGraphCacheSize; ++i) {
+            if (tile_graphs[i].occupied && tile_graphs[i].key == key) {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx < 0) {
+            for (int i = 0; i < kTileGraphCacheSize; ++i) {
+                if (!tile_graphs[i].occupied) { slot_idx = i; break; }
+            }
+            if (slot_idx < 0) {
+                slot_idx = 0;
+                for (int i = 1; i < kTileGraphCacheSize; ++i) {
+                    if (tile_graphs[i].last_use < tile_graphs[slot_idx].last_use) slot_idx = i;
+                }
+                if (tile_graphs[slot_idx].exec) {
+                    if (graph_stream) (void)cudaStreamSynchronize(graph_stream);
+                    (void)cudaStreamSynchronize(stream);
+                    (void)cudaGraphExecDestroy(tile_graphs[slot_idx].exec);
+                    tile_graphs[slot_idx].exec = nullptr;
+                }
+            }
+            TileGraphEntry& fresh = tile_graphs[slot_idx];
+            fresh.occupied = true;
+            fresh.key = key;
+            fresh.warmed = false;
+            fresh.capture_failed = false;
+            fresh.exec = nullptr;
+        }
+        TileGraphEntry& entry = tile_graphs[slot_idx];
+        entry.last_use = ++tile_graph_lru;
+
+        /* Tile 0 (cold key) or failed capture: run eagerly on caller stream (0 overhead on 1-shot 1K). */
+        if (!entry.warmed || entry.capture_failed) {
+            const uint64_t clears_before = algo_cache_clears;
+            cudaError_t er = decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, stream, opt_rgb8_out, nullptr);
+            clear_gn_stat();
+            if (er == cudaSuccess && !entry.capture_failed && algo_cache_clears == clears_before) {
+                entry.warmed = true;
+            }
+            return er;
+        }
+
+        /* Legacy default stream (nullptr) cannot be captured: hand off to reusable non-blocking stream. */
+        cudaStream_t gstream = stream;
+        if (gstream == nullptr) {
+            if (!graph_stream) {
+                if (cudaStreamCreateWithFlags(&graph_stream, cudaStreamNonBlocking) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, stream, opt_rgb8_out, nullptr);
+                }
+            }
+            if (!graph_sync_ev) {
+                if (cudaEventCreateWithFlags(&graph_sync_ev, cudaEventDisableTiming) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, stream, opt_rgb8_out, nullptr);
+                }
+            }
+            if (cudaEventRecord(graph_sync_ev, nullptr) != cudaSuccess ||
+                cudaStreamWaitEvent(graph_stream, graph_sync_ev, 0) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, stream, opt_rgb8_out, nullptr);
+            }
+            gstream = graph_stream;
+        }
+
+        if (!entry.exec) {
+            cudaError_t eb = cudaStreamBeginCapture(gstream, cudaStreamCaptureModeThreadLocal);
+            if (eb == cudaSuccess) {
+                cudaError_t drc = decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, gstream, opt_rgb8_out, nullptr);
+                clear_gn_stat();
+                cudaGraph_t raw_g = nullptr;
+                cudaError_t ee = cudaStreamEndCapture(gstream, &raw_g);
+                if (drc == cudaSuccess && ee == cudaSuccess && raw_g != nullptr) {
+                    cudaError_t ei = cudaGraphInstantiate(&entry.exec, raw_g, 0);
+                    (void)cudaGraphDestroy(raw_g);
+                    if (ei != cudaSuccess) {
+                        entry.exec = nullptr;
+                        entry.capture_failed = true;
+                        (void)cudaGetLastError();
+                    }
+                } else {
+                    if (raw_g) (void)cudaGraphDestroy(raw_g);
+                    entry.capture_failed = true;
+                    (void)cudaGetLastError();
+                }
+            } else {
+                entry.capture_failed = true;
+                (void)cudaGetLastError();
+            }
+            if (!entry.exec) {
+                cudaError_t er = decode_tile(th, tw, gn_mode, gn_alpha, need_rgb, gstream, opt_rgb8_out, nullptr);
+                clear_gn_stat();
+                if (stream == nullptr && er == cudaSuccess) {
+                    cudaError_t es = cudaEventRecord(graph_sync_ev, gstream);
+                    if (es != cudaSuccess) return es;
+                    es = cudaStreamWaitEvent(nullptr, graph_sync_ev, 0);
+                    if (es != cudaSuccess) return es;
+                }
+                return er;
+            }
+        }
+
+        clear_gn_stat();
+        pending_rgb_ev = nullptr;
+        cudaError_t el = cudaGraphLaunch(entry.exec, gstream);
+        if (el != cudaSuccess) return el;
+        if (stream == nullptr) {
+            cudaError_t es = cudaEventRecord(graph_sync_ev, gstream);
+            if (es != cudaSuccess) return es;
+            es = cudaStreamWaitEvent(nullptr, graph_sync_ev, 0);
+            if (es != cudaSuccess) return es;
+        }
+        return cudaSuccess;
+    }
+
     ~FditFlux2Vae() {
         /* K-14c: VERY FIRST LINE - join the warmup thread before touching lt/lt_ws (0 B leak). */
         if (lt_warmup_thread.joinable()) lt_warmup_thread.join();
@@ -5670,7 +5909,7 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
         if (do_sync_gn) {
             cudaError_t e = upload_sub(0, 0, sh, sw, ph, pw);
             if (e != cudaSuccess) return -10;
-            e = vae->decode_tile(ph, pw, /*gn_mode=*/1, gn_blend_alpha, /*need_rgb=*/false, stream);
+            e = vae->decode_tile_graphed(ph, pw, /*gn_mode=*/1, gn_blend_alpha, /*need_rgb=*/false, stream);
             if (e != cudaSuccess) return -11;
             gn_mode = 2;
         }
@@ -5690,7 +5929,7 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
             if (e != cudaSuccess) return -12;
             /* K-7: single-tile on-GPU rgb8 pack into d_rgb_tile (np*3*4 B >= np*3 B): zero extra VRAM. */
             uint8_t* d_rgb8 = reinterpret_cast<uint8_t*>(vae->d_rgb_tile);
-            e = vae->decode_tile(lat_h, lat_w, 0, 0.0f, true, stream, d_rgb8);
+            e = vae->decode_tile_graphed(lat_h, lat_w, 0, 0.0f, true, stream, d_rgb8);
             if (e != cudaSuccess) return -13;
             size_t np = static_cast<size_t>(out_h) * out_w;
             e = cudaMemcpyAsync(out_rgb8_host, d_rgb8, np * 3u, cudaMemcpyDeviceToHost, stream);
@@ -5795,8 +6034,18 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
 
                     cudaError_t e = upload_sub(y0, x0, 1, 1, th, tw);
                     if (e != cudaSuccess) return -20;
-                    e = vae->decode_tile(th, tw, gn_mode, gn_blend_alpha, true, stream, nullptr,
-                                         has_prev_d2h ? prev_d2h_ev : nullptr);
+                    if (vae_use_cuda_graph()) {
+                        /* W-4: hoist prior tile's D2H wait OUTSIDE graph capture so no external
+                         * cross-stream cudaStreamWaitEvent is ever captured inside a reusable graph. */
+                        if (has_prev_d2h) {
+                            e = cudaStreamWaitEvent(stream, prev_d2h_ev, 0);
+                            if (e != cudaSuccess) return -21;
+                        }
+                        e = vae->decode_tile_graphed(th, tw, gn_mode, gn_blend_alpha, true, stream, nullptr);
+                    } else {
+                        e = vae->decode_tile(th, tw, gn_mode, gn_blend_alpha, true, stream, nullptr,
+                                             has_prev_d2h ? prev_d2h_ev : nullptr);
+                    }
                     if (e != cudaSuccess) return -21;
 
                     size_t tnp = static_cast<size_t>(pth) * ptw;

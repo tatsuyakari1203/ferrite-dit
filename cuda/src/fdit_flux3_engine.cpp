@@ -53,7 +53,11 @@ FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_sage_stats_bf16(
 FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_prestats_bf16(
     const void* qkv_bf16, void* out_bf16, void* workspace, size_t workspace_bytes,
     int32_t N, int32_t num_heads, int32_t enable_sol, float sol_tau, float k_sim_thr,
-    cudaStream_t stream);
+    cudaStream_t stream, const float* d_sol_tau = nullptr);
+FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_devtau_bf16(
+    const void* qkv_bf16, void* out_bf16, void* workspace, size_t workspace_bytes,
+    int32_t N, int32_t num_heads, int32_t enable_sol, float sol_tau, float k_sim_thr,
+    const float* d_sol_tau, cudaStream_t stream);
 /* K-22b: fused SageAttention + NVFP4 1-pass quant epilogue (defined in fdit_sage_attn.cu). */
 FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_nvfp4_bf16(
     const void* qkv_bf16,
@@ -64,7 +68,8 @@ FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_nvfp4_bf16(
     int32_t N, int32_t num_heads,
     int32_t enable_sol, float sol_tau, float k_sim_thr,
     bool skip_k_mean,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* d_sol_tau = nullptr);
 FDIT_DETAIL_HIDDEN void vae_mark_lt_warmed(int dev_id);
 FDIT_DETAIL_HIDDEN cudaError_t gated_res_adaln_nvfp4_quant_1pass_bf16(
     __nv_bfloat16* x, const __nv_bfloat16* out,
@@ -469,14 +474,19 @@ struct Flux2SingleOff {
 struct StepGraphKey {
     int32_t lat_h = 0, lat_w = 0, txt_len = 0;
     int32_t attn_mode = -1;
-    uint32_t sol_tau_bits = 0, sparge_sim_bits = 0;
+    uint32_t sparge_sim_bits = 0;
     int32_t keep_boundary = 0;
     int32_t nv_1pass = 0;
+    uint32_t fuse_flags = 0;
     bool operator==(const StepGraphKey& o) const {
         return lat_h == o.lat_h && lat_w == o.lat_w && txt_len == o.txt_len &&
-               attn_mode == o.attn_mode && sol_tau_bits == o.sol_tau_bits &&
+               attn_mode == o.attn_mode &&
                sparge_sim_bits == o.sparge_sim_bits && keep_boundary == o.keep_boundary &&
-               nv_1pass == o.nv_1pass;
+               nv_1pass == o.nv_1pass && fuse_flags == o.fuse_flags;
+    }
+    bool same_shape_and_nv(const StepGraphKey& o) const {
+        return lat_h == o.lat_h && lat_w == o.lat_w && txt_len == o.txt_len &&
+               nv_1pass == o.nv_1pass && fuse_flags == o.fuse_flags;
     }
 };
 
@@ -837,24 +847,93 @@ struct FditFlux3Engine {
                !f2_double_streamed.empty() || !f2_single_streamed.empty();
     }
 
-    /* Optional 1-step CUDA Graph capture cache (FDIT_CUDA_GRAPH=1; zero extra VRAM!). */
-    cudaGraphExec_t step_graph = nullptr;
-    StepGraphKey graph_key{};
+    /* Optional 2-slot LRU CUDA Graph capture cache (FDIT_CUDA_GRAPH=1; sol_tau-invariant via d_sol_tau!).
+     * Holding 2 entries keeps Step 0 (dense) and Steps 1..N-1 (sparse --prog-ramp/--prog-sparge)
+     * resident simultaneously across multi-image batches without evicting each other. */
+    static constexpr int kGraphCacheSize = 2;
+    struct StepGraphEntry {
+        bool occupied = false;
+        StepGraphKey key{};
+        cudaGraphExec_t exec = nullptr;
+        bool warmed = false;
+        bool capture_failed = false;
+        uint64_t last_use = 0;
+    };
+    StepGraphEntry graph_cache[kGraphCacheSize]{};
+    uint64_t graph_lru_clock = 0;
     cudaStream_t graph_internal_stream = nullptr;
     cudaEvent_t  graph_sync_ev = nullptr;
-    bool graph_warmed = false;
-    bool graph_capture_failed = false;
+
+    StepGraphEntry* find_graph_slot(const StepGraphKey& k) {
+        for (int i = 0; i < kGraphCacheSize; ++i) {
+            if (graph_cache[i].occupied && graph_cache[i].key == k) return &graph_cache[i];
+        }
+        return nullptr;
+    }
+
+    bool is_shape_warmed(const StepGraphKey& k) const {
+        for (int i = 0; i < kGraphCacheSize; ++i) {
+            if (graph_cache[i].occupied && graph_cache[i].warmed &&
+                graph_cache[i].key.same_shape_and_nv(k)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    StepGraphEntry& acquire_graph_slot(const StepGraphKey& k) {
+        if (StepGraphEntry* hit = find_graph_slot(k)) {
+            hit->last_use = ++graph_lru_clock;
+            return *hit;
+        }
+        const bool shape_warm = is_shape_warmed(k);
+        int victim = -1;
+        for (int i = 0; i < kGraphCacheSize; ++i) {
+            if (!graph_cache[i].occupied) { victim = i; break; }
+        }
+        if (victim < 0) {
+            victim = 0;
+            for (int i = 1; i < kGraphCacheSize; ++i) {
+                if (graph_cache[i].last_use < graph_cache[victim].last_use) victim = i;
+            }
+            if (graph_cache[victim].exec) {
+                if (graph_internal_stream) (void)cudaStreamSynchronize(graph_internal_stream);
+                (void)cudaGraphExecDestroy(graph_cache[victim].exec);
+                graph_cache[victim].exec = nullptr;
+            }
+        }
+        StepGraphEntry& slot = graph_cache[victim];
+        slot.occupied = true;
+        slot.key = k;
+        slot.exec = nullptr;
+        slot.warmed = shape_warm;
+        slot.capture_failed = false;
+        slot.last_use = ++graph_lru_clock;
+        return slot;
+    }
 
     void invalidate_graph() {
-        if (step_graph) {
+        bool any_exec = false;
+        for (int i = 0; i < kGraphCacheSize; ++i) {
+            if (graph_cache[i].exec) { any_exec = true; break; }
+        }
+        if (any_exec && graph_internal_stream) {
             /* #460 P2-1: forward() and SyncOnEarlyExit already synchronize caller streams before returning,
              * so never sync a stored caller stream handle that the caller may have destroyed! */
-            if (graph_internal_stream) (void)cudaStreamSynchronize(graph_internal_stream);
-            (void)cudaGraphExecDestroy(step_graph);
-            step_graph = nullptr;
+            (void)cudaStreamSynchronize(graph_internal_stream);
         }
-        graph_warmed = false;
-        graph_capture_failed = false;
+        for (int i = 0; i < kGraphCacheSize; ++i) {
+            if (graph_cache[i].exec) {
+                (void)cudaGraphExecDestroy(graph_cache[i].exec);
+                graph_cache[i].exec = nullptr;
+            }
+            graph_cache[i].occupied = false;
+            graph_cache[i].warmed = false;
+            graph_cache[i].capture_failed = false;
+            graph_cache[i].last_use = 0;
+            graph_cache[i].key = StepGraphKey{};
+        }
+        graph_lru_clock = 0;
     }
 
     /* Reusable ScratchArena (grown monotonically up to needed max tokens) */
@@ -927,6 +1006,9 @@ struct FditFlux3Engine {
     /* Small fixed modulation scratch (~1 MiB); 3 separate d_temb slots avoid NonBlocking stream race (#282 P1-1)! */
     void* d_temb[3] = {nullptr, nullptr, nullptr}; /* BF16 [256] x 3 */
     __nv_bfloat16* h_temb_pinned[3] = {nullptr, nullptr, nullptr};
+    float* d_sol_tau = nullptr;        /* W-3: 4-byte device scalar updated async per step for tau-invariant CUDA Graphs */
+    float* h_sol_tau_pinned = nullptr; /* W-3: 4-byte pinned host staging (pageable malloc fallback) */
+    bool   h_sol_tau_is_pinned = false;
     void* d_vec_tmp = nullptr;      /* BF16 [H] */
     void* d_vec_img = nullptr;      /* BF16 [H] */
     void* d_vec_zero = nullptr;     /* BF16 [H] */
@@ -1292,18 +1374,19 @@ struct FditFlux3Engine {
             /* K-16a: fused rope kernel already wrote partial_k_mean/partial_v_max into d_sage_ws. */
             if (attn_mode == FDIT_ATTN_SAGE_INT8_SPARGE && !(sol_keep_boundary && is_boundary_block)) {
                 return fdit_detail::sage_attn_qkv_prestats_bf16(
-                    qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, 1, sol_tau, sparge_k_sim, stream);
+                    qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, 1, sol_tau, sparge_k_sim, stream, d_sol_tau);
             }
             int32_t use_sol = (attn_mode == FDIT_ATTN_SAGE_INT8_SOL && !(sol_keep_boundary && is_boundary_block)) ? 1 : 0;
             return fdit_detail::sage_attn_qkv_prestats_bf16(
-                qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, use_sol, sol_tau, 0.0f, stream);
+                qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, use_sol, sol_tau, 0.0f, stream, d_sol_tau);
         }
         if (attn_mode == FDIT_ATTN_SAGE_INT8_SPARGE && !(sol_keep_boundary && is_boundary_block)) {
-            return fdit_sage_attn_qkv_sparge_bf16(
-                qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, sol_tau, sparge_k_sim, stream);
+            return fdit_detail::sage_attn_qkv_devtau_bf16(
+                qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, 1, sol_tau, sparge_k_sim, d_sol_tau, stream);
         }
         int32_t use_sol = (attn_mode == FDIT_ATTN_SAGE_INT8_SOL && !(sol_keep_boundary && is_boundary_block)) ? 1 : 0;
-        return fdit_sage_attn_qkv_bf16(qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, use_sol, sol_tau, stream);
+        return fdit_detail::sage_attn_qkv_devtau_bf16(
+            qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, use_sol, sol_tau, 0.0f, d_sol_tau, stream);
     }
 
     /* FLUX.2 DoubleStreamBlock ([txt, img] joint attention, theta=2000, SwiGLU, global modulations). */
@@ -1480,7 +1563,7 @@ struct FditFlux3Engine {
             const int32_t out_ng = (H + mlp_h) >> 4;
             e = fdit_detail::sage_attn_qkv_nvfp4_bf16(
                 d_qkv, d_xq, d_nv_bs, blk.lin2.smooth_inv, ts_p, out_ng,
-                d_sage_ws, sage_ws_bytes, n_tot, num_heads, use_sol, sol_tau, k_sim_thr, prestats, stream);
+                d_sage_ws, sage_ws_bytes, n_tot, num_heads, use_sol, sol_tau, k_sim_thr, prestats, stream, d_sol_tau);
             if (e != cudaSuccess) return e;
             e = fdit_detail::swiglu_nvfp4_quant_1pass_coloff_bf16(
                 d_mlp, blk.lin2.smooth_inv, ts_p, d_xq, d_nv_bs, n_tot, H, mlp_h, stream);
@@ -1668,7 +1751,7 @@ struct FditFlux3Engine {
             const float* ts_p = d_nv_layer_ts + blk.attn_out.nv_slot;
             e = fdit_detail::sage_attn_qkv_nvfp4_bf16(
                 d_qkv, d_xq, d_nv_bs, blk.attn_out.smooth_inv, ts_p, H >> 4,
-                d_sage_ws, sage_ws_bytes, M, num_heads, use_sol, sol_tau, k_sim_thr, prestats, stream);
+                d_sage_ws, sage_ws_bytes, M, num_heads, use_sol, sol_tau, k_sim_thr, prestats, stream, d_sol_tau);
             if (e != cudaSuccess) return e;
             /* 5. attn_out -> d_out (d_xq/d_nv_bs already written by the fused epilogue). */
             e = run_nvfp4_gemm(blk.attn_out, nullptr, d_out, M, stream, ts_p);
@@ -1761,6 +1844,13 @@ struct FditFlux3Engine {
         for (int i = 0; i < 3; ++i) {
             cf(d_temb[i]);
             if (h_temb_pinned[i]) { cudaFreeHost(h_temb_pinned[i]); h_temb_pinned[i] = nullptr; }
+        }
+        cf(d_sol_tau);
+        if (h_sol_tau_pinned) {
+            if (h_sol_tau_is_pinned) cudaFreeHost(h_sol_tau_pinned);
+            else std::free(h_sol_tau_pinned);
+            h_sol_tau_pinned = nullptr;
+            h_sol_tau_is_pinned = false;
         }
         cf(d_w_unpack);
         cf(d_vec_tmp); cf(d_vec_img); cf(d_vec_zero); cf(d_vec_tgt);
@@ -2631,6 +2721,21 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                   (cudaHostAlloc(&hp, 256 * sizeof(__nv_bfloat16), cudaHostAllocPortable) == cudaSuccess);
             if (sok) eng->h_temb_pinned[i] = static_cast<__nv_bfloat16*>(hp);
         }
+        if (sok) {
+            sok = (cudaMalloc(&eng->d_sol_tau, sizeof(float)) == cudaSuccess);
+            if (sok) {
+                void* hp_tau = nullptr;
+                if (cudaHostAlloc(&hp_tau, sizeof(float), cudaHostAllocPortable) == cudaSuccess) {
+                    eng->h_sol_tau_pinned = static_cast<float*>(hp_tau);
+                    eng->h_sol_tau_is_pinned = true;
+                } else {
+                    (void)cudaGetLastError();
+                    eng->h_sol_tau_pinned = static_cast<float*>(std::malloc(sizeof(float)));
+                    eng->h_sol_tau_is_pinned = false;
+                    if (!eng->h_sol_tau_pinned) sok = false;
+                }
+            }
+        }
         sok = sok &&
             cudaMalloc(&eng->d_vec_tmp, hb) == cudaSuccess &&
             cudaMalloc(&eng->d_vec_img, hb) == cudaSuccess &&
@@ -2973,8 +3078,10 @@ FDIT_API void fdit_flux3_set_attn_mode(FditFlux3Engine* engine, int32_t mode, fl
     }
     bool kb = (keep_boundary != 0);
     float new_tau = isfinite(sol_tau) ? sol_tau : engine->sol_tau;
-    if (engine->attn_mode != mode || float_bits(engine->sol_tau) != float_bits(new_tau) ||
-        engine->sol_keep_boundary != kb) {
+    /* W-3: sol_tau is read from device scalar d_sol_tau, and attn_mode is keyed in the 2-entry
+     * graph_cache[2] (so Step 0 dense and Steps 1..N-1 sparse coexist without eviction). Only
+     * boundary-mode changes require flushing the cache. */
+    if (engine->sol_keep_boundary != kb) {
         engine->invalidate_graph();
     }
     engine->attn_mode = mode;
@@ -3107,10 +3214,14 @@ FDIT_API int32_t fdit_flux3_forward(
         cudaStreamCaptureStatus outer_cap = cudaStreamCaptureStatusActive;
         const bool outer_capturing = (cudaStreamIsCapturing(stream, &outer_cap) == cudaSuccess &&
                                       outer_cap != cudaStreamCaptureStatusNone);
+        const uint32_t cur_fuse_flags =
+            (FditFlux3Engine::no_fuse_res_adaln() ? 1u : 0u) |
+            (FditFlux3Engine::no_fuse_attn_nvfp4() ? 2u : 0u) |
+            (env_flag_enabled("FDIT_NO_FUSE_SAGE_Q") ? 4u : 0u);
         const StepGraphKey cur_gkey{
             lat_h, lat_w, txt_len, eng->attn_mode,
-            float_bits(eng->sol_tau), float_bits(eng->sparge_k_sim),
-            eng->sol_keep_boundary ? 1 : 0, want_nv_1pass ? 1 : 0
+            float_bits(eng->sparge_k_sim),
+            eng->sol_keep_boundary ? 1 : 0, want_nv_1pass ? 1 : 0, cur_fuse_flags
         };
         if (eng->cached_pos_h != lat_h || eng->cached_pos_w != lat_w || eng->cached_pos_t != txt_len) {
             eng->nv_ts_valid = false;
@@ -3157,15 +3268,12 @@ FDIT_API int32_t fdit_flux3_forward(
         };
         eng->nv_1pass_active = false;
         eng->nv_1pass_record = false;
-        if (want_graph && !(cur_gkey == eng->graph_key)) {
-            eng->invalidate_graph();
-        }
         auto run_body_with_optional_graph = [&](bool can_use_graph, auto&& body_fn) -> int32_t {
             if (!want_graph || !can_use_graph || outer_capturing) {
                 int32_t rc = body_fn(stream);
                 if (rc == 0 && want_graph && !outer_capturing) {
-                    eng->graph_key = cur_gkey;
-                    eng->graph_warmed = true;
+                    FditFlux3Engine::StepGraphEntry& slot = eng->acquire_graph_slot(cur_gkey);
+                    slot.warmed = true;
                 }
                 return rc;
             }
@@ -3189,11 +3297,11 @@ FDIT_API int32_t fdit_flux3_forward(
                 gstream = eng->graph_internal_stream;
                 sync_guard.s = gstream;
             }
-            if (!eng->graph_warmed || eng->graph_capture_failed) {
+            FditFlux3Engine::StepGraphEntry& slot = eng->acquire_graph_slot(cur_gkey);
+            if (!slot.warmed || slot.capture_failed) {
                 int32_t rc = body_fn(gstream);
                 if (rc == 0) {
-                    eng->graph_key = cur_gkey;
-                    eng->graph_warmed = true;
+                    slot.warmed = true;
                 }
                 if (stream == nullptr && rc == 0) {
                     if (cudaEventRecord(eng->graph_sync_ev, gstream) != cudaSuccess ||
@@ -3202,30 +3310,30 @@ FDIT_API int32_t fdit_flux3_forward(
                 }
                 return rc;
             }
-            if (!eng->step_graph) {
+            if (!slot.exec) {
                 cudaError_t eb = cudaStreamBeginCapture(gstream, cudaStreamCaptureModeThreadLocal);
                 if (eb == cudaSuccess) {
                     int32_t brc = body_fn(gstream);
                     cudaGraph_t raw_g = nullptr;
                     cudaError_t ee = cudaStreamEndCapture(gstream, &raw_g);
                     if (brc == 0 && ee == cudaSuccess && raw_g != nullptr) {
-                        cudaError_t ei = cudaGraphInstantiate(&eng->step_graph, raw_g, 0);
+                        cudaError_t ei = cudaGraphInstantiate(&slot.exec, raw_g, 0);
                         (void)cudaGraphDestroy(raw_g);
                         if (ei != cudaSuccess) {
-                            eng->step_graph = nullptr;
-                            eng->graph_capture_failed = true;
+                            slot.exec = nullptr;
+                            slot.capture_failed = true;
                             (void)cudaGetLastError();
                         }
                     } else {
                         if (raw_g) (void)cudaGraphDestroy(raw_g);
-                        eng->graph_capture_failed = true;
+                        slot.capture_failed = true;
                         (void)cudaGetLastError();
                     }
                 } else {
-                    eng->graph_capture_failed = true;
+                    slot.capture_failed = true;
                     (void)cudaGetLastError();
                 }
-                if (!eng->step_graph) {
+                if (!slot.exec) {
                     int32_t rc = body_fn(gstream);
                     if (stream == nullptr && rc == 0) {
                         if (cudaEventRecord(eng->graph_sync_ev, gstream) != cudaSuccess ||
@@ -3234,9 +3342,8 @@ FDIT_API int32_t fdit_flux3_forward(
                     }
                     return rc;
                 }
-                eng->graph_key = cur_gkey;
             }
-            cudaError_t el = cudaGraphLaunch(eng->step_graph, gstream);
+            cudaError_t el = cudaGraphLaunch(slot.exec, gstream);
             if (el != cudaSuccess) return -205;
             if (stream == nullptr) {
                 if (cudaEventRecord(eng->graph_sync_ev, gstream) != cudaSuccess ||
@@ -3286,6 +3393,16 @@ FDIT_API int32_t fdit_flux3_forward(
 
         auto t0 = std::chrono::steady_clock::now();
         cudaError_t e = cudaSuccess;
+
+        /* W-3: Upload per-step sol_tau into 4-byte device scalar outside CUDA Graph capture so
+         * progressive sparsity ramps (--prog-ramp / --prog-sparge) replay the same captured graph! */
+        sync_guard.active = true;
+        if (eng->d_sol_tau && eng->h_sol_tau_pinned) {
+            *eng->h_sol_tau_pinned = eng->sol_tau;
+            e = cudaMemcpyAsync(eng->d_sol_tau, eng->h_sol_tau_pinned, sizeof(float),
+                                cudaMemcpyHostToDevice, stream);
+            if (e != cudaSuccess) return -10;
+        }
 
         if (eng->arch == FDIT_ARCH_FLUX2) {
             /* ---- FLUX.2 (Klein 4B / Klein 9B / Dev): [txt, img] order, theta=2000, scale=1.0 ---- */
