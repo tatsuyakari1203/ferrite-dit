@@ -471,6 +471,31 @@ static void test_bloom_halation_and_stocks() {
         CHECK(r.skin_delta_e_mean <= 2.5, "stock %d default skin dE=%.2f > 2.5", static_cast<int>(st), r.skin_delta_e_mean);
     }
 
+    /* [FM-36] Verify SDR white-point normalization (1.0 linear -> 1.0 AgX/Provia/Tri-X, >=0.95 tinted)
+     * and default strip_halo_rows == 112 (>= 96 for 1/16-res hl16 bloom). */
+    {
+        fdit_darkroom_params_t pdef = fdit_darkroom_default_params();
+        CHECK(pdef.strip_halo_rows == 112, "default strip_halo_rows expected 112, got %d", pdef.strip_halo_rows);
+        std::vector<float> hwhite(npix * 3u, 1.0f);
+        CK_CUDA(cudaMemcpy(din, hwhite.data(), hwhite.size() * 4u, cudaMemcpyHostToDevice), "white h2d");
+        for (int s = 0; s < FDIT_STOCK_COUNT; ++s) {
+            fdit_darkroom_params_t pw = fdit_darkroom_identity_params();
+            pw.film_stock = s;
+            pw.film_grade = 1.0f;
+            pw.output_is_srgb = 1;
+            pw.clamp_output = 1;
+            CK_CUDA(fdit_darkroom_apply_f32(din, dout, nullptr, W, H, 0, 0, H, &pw, dws, wsb, nullptr), "white stock");
+            CK_CUDA(cudaMemcpy(hout.data(), dout, 12u, cudaMemcpyDeviceToHost), "white d2h");
+            const float mx = std::max(hout[0], std::max(hout[1], hout[2]));
+            CHECK(mx >= 0.999f && mx <= 1.0001f, "stock %d SDR sRGB white(1.0) max=%.5f (expected 1.000 = 255/255!)", s, mx);
+            if (s == FDIT_STOCK_AGX_NEUTRAL) {
+                CHECK(std::fabs(hout[0] - 1.0f) < 1e-4f && std::fabs(hout[1] - 1.0f) < 1e-4f &&
+                      std::fabs(hout[2] - 1.0f) < 1e-4f,
+                      "AgX Neutral white(1.0) got (%.5f,%.5f,%.5f)", hout[0], hout[1], hout[2]);
+            }
+        }
+    }
+
     std::printf("[PASS] bloom/halation & 6 stocks: bloom_r=%.3f hal_dRGB=(%.3f,%.3f,%.3f)\n",
                 bloom_ring_r, dR, dG, dB);
     cudaFree(din); cudaFree(dout); cudaFree(dws);
@@ -538,6 +563,29 @@ static void test_cube_lut3d() {
                 fe = std::max(fe, std::fabs(hout[i * 3 + 0] - er));
             }
             CHECK(fe < 1e-5f, "fused LUT max_err=%.3e", fe);
+
+            /* [FM-36] Verify .cube 3D LUT runs in sRGB when output_is_srgb == 1 (after linear_to_srgb!). */
+            fdit_darkroom_params_t ps = fdit_darkroom_identity_params();
+            ps.output_is_srgb = 1;
+            ps.clamp_output = 0;
+            ps.lut = &lut;
+            ps.lut_strength = 1.0f;
+            std::vector<float> hlin01(npix * 3u);
+            for (size_t i = 0; i < npix * 3u; ++i) hlin01[i] = 0.05f + 0.85f * (static_cast<float>(i % 97u) / 96.0f);
+            CK_CUDA(cudaMemcpy(din, hlin01.data(), hlin01.size() * 4u, cudaMemcpyHostToDevice), "srgb lut h2d");
+            CK_CUDA(fdit_darkroom_apply_f32(din, dout, nullptr, W, H, 0, 0, H, &ps, nullptr, 0, nullptr), "srgb lut");
+            CK_CUDA(cudaMemcpy(hout.data(), dout, hout.size() * 4u, cudaMemcpyDeviceToHost), "srgb lut d2h");
+            auto l2s = [](float c) -> float {
+                return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+            };
+            float se = 0.0f;
+            for (size_t i = 0; i < npix; ++i) {
+                float sr = l2s(hlin01[i * 3 + 0]), sg = l2s(hlin01[i * 3 + 1]), sb = l2s(hlin01[i * 3 + 2]);
+                float er = mat[0][0] * sr + mat[0][1] * sg + mat[0][2] * sb + bias[0];
+                se = std::max(se, std::fabs(hout[i * 3 + 0] - er));
+            }
+            CHECK(se < 1e-4f, "sRGB .cube LUT max_err=%.3e (expected LUT applied AFTER linear_to_srgb)", se);
+            CK_CUDA(cudaMemcpy(din, hin.data(), hin.size() * 4u, cudaMemcpyHostToDevice), "restore hin");
         }
         fdit_lut3d_free(&lut);
         std::remove(path);

@@ -1404,16 +1404,18 @@ static int32_t decode_internal(
                 const int32_t emit_w = pw - x_ov_next;
                 float* tile = h_tile_batch.data() + static_cast<size_t>(bi) * tile_elems;
 
-                /* 1) Vertical blend against previous row's already-horizontally-blended bottom strip. */
+                /* 1) Vertical blend against previous row's already-horizontally-blended bottom strip.
+                 * [FM-36] C1 half-sample Hann ramp eliminates the C0 linear-ramp d2y seam kink (+12.9..17.3%). */
                 if (i > 0u && y_ov_prev > 0) {
                     const int32_t be = std::min(ph, y_ov_prev);
                     const float inv_be = 1.0f / static_cast<float>(be);
+                    constexpr float kHannPi = 3.14159265358979323846f;
                     for (int32_t c = 0; c < 3; ++c) {
                         const float* sp_c = strip.data() + static_cast<size_t>(c) *
                                             static_cast<size_t>(y_ov_prev) * static_cast<size_t>(W);
                         float* tp_c = tile + static_cast<size_t>(c) * tile_plane;
                         for (int32_t y = 0; y < be; ++y) {
-                            const float wb = static_cast<float>(y) * inv_be;
+                            const float wb = 0.5f * (1.0f - std::cos(kHannPi * (static_cast<float>(y) + 0.5f) * inv_be));
                             const float wa = 1.0f - wb;
                             const float* sr = sp_c + static_cast<size_t>(y_ov_prev - be + y) *
                                               static_cast<size_t>(W) + static_cast<size_t>(x_pos);
@@ -1429,6 +1431,7 @@ static int32_t decode_internal(
                 if (j > 0u && x_ov_prev > 0) {
                     const int32_t be = std::min(pw, x_ov_prev);
                     const float inv_be = 1.0f / static_cast<float>(be);
+                    constexpr float kHannPi = 3.14159265358979323846f;
                     for (int32_t c = 0; c < 3; ++c) {
                         const float* lp_c = left_tail.data() + static_cast<size_t>(c) *
                                             static_cast<size_t>(ph) * static_cast<size_t>(x_ov_prev);
@@ -1438,7 +1441,7 @@ static int32_t decode_internal(
                                               static_cast<size_t>(x_ov_prev - be);
                             float* tr = tp_c + static_cast<size_t>(y) * static_cast<size_t>(pw);
                             for (int32_t x = 0; x < be; ++x) {
-                                const float wb = static_cast<float>(x) * inv_be;
+                                const float wb = 0.5f * (1.0f - std::cos(kHannPi * (static_cast<float>(x) + 0.5f) * inv_be));
                                 const float wa = 1.0f - wb;
                                 tr[x] = lr[x] * wa + tr[x] * wb;
                             }

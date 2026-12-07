@@ -652,6 +652,7 @@ static void test_p7_weave_vs_bokeh() {
     FditOpticalV4Config cfg{};
     fdit_optical_v4_default_config(&cfg, FDIT_OPT_PRESET_V3_FAST);
     cfg.enable_rl = 0;
+    cfg.enable_3dpop = 0;
     cfg.enable_bayer_noise = 0;
     cfg.highlight_shoulder_enable = 0;
     chk(fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_out.f32(), W, H, &cfg, d_ws.p, wsb, nullptr) == FDIT_OPT_OK,
@@ -900,6 +901,7 @@ static void test_p7_rl_deconv() {
     cfg.enable_despike = 0;
     cfg.enable_wavelet_denoise = 0;
     cfg.enable_chroma_filter = 0;
+    cfg.enable_3dpop = 0;
     cfg.enable_bayer_noise = 0;
     cfg.highlight_shoulder_enable = 0;
     cfg.skin_mode = FDIT_SKIN_OFF;
@@ -970,6 +972,7 @@ static void test_p7_small_accent_chroma() {
     FditOpticalV4Config cfg{};
     fdit_optical_v4_default_config(&cfg, FDIT_OPT_PRESET_V3_FAST);
     cfg.enable_rl = 0;
+    cfg.enable_3dpop = 0;
     cfg.enable_bayer_noise = 0;
     cfg.highlight_shoulder_enable = 0;
     chk(fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, d_ref.f32(), W, H, d_out.f32(), W, H, &cfg, nullptr, 0, nullptr) == FDIT_OPT_OK,
@@ -1008,7 +1011,7 @@ static void test_p7_noise_and_rubric() {
     FditOpticalV4Config cfg{};
     fdit_optical_v4_default_config(&cfg, FDIT_OPT_PRESET_V3_FAST);
     cfg.enable_despike = 0; cfg.enable_wavelet_denoise = 0;
-    cfg.enable_chroma_filter = 0; cfg.enable_rl = 0; cfg.highlight_shoulder_enable = 0;
+    cfg.enable_chroma_filter = 0; cfg.enable_rl = 0; cfg.enable_3dpop = 0; cfg.highlight_shoulder_enable = 0;
     cfg.noise_bokeh_mult = 1.0f; /* isolate focused bright cheek amplitude */
     chk(fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_out.f32(), W, H, &cfg, nullptr, 0, nullptr) == FDIT_OPT_OK,
         "bayer noise run ok");
@@ -1054,6 +1057,308 @@ static void test_p7_noise_and_rubric() {
                 static_cast<long long>(r_leaf.firefly_cnt), static_cast<long long>(r_ff.firefly_cnt));
     chk(r_leaf.firefly_cnt == 0 && r_ff.firefly_cnt == 10,
         "rubric firefly_cnt: 0 FP on vivid 8x8 emerald leaf, exact 10 on isolated spikes");
+}
+
+/* ---- 11b. V4.2 3D-Pop Presets, 0-ULP V4.1 Neutrality, Full-Res FP64 Parity & Guards ---- */
+static void host_blur_2d_exact(const std::vector<double>& src, std::vector<double>& dst, int W, int H, double sigma) {
+    const int rad = std::max(1, static_cast<int>(std::ceil(4.0 * sigma)));
+    std::vector<double> k(static_cast<size_t>(rad + 1));
+    double sum = 1.0; k[0] = 1.0;
+    for (int i = 1; i <= rad; ++i) {
+        k[static_cast<size_t>(i)] = std::exp(-0.5 * static_cast<double>(i * i) / (sigma * sigma));
+        sum += 2.0 * k[static_cast<size_t>(i)];
+    }
+    for (double& v : k) v /= sum;
+    std::vector<double> tmp(src.size());
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            double a = k[0] * src[static_cast<size_t>(y * W + x)];
+            for (int i = 1; i <= rad; ++i) {
+                a += k[static_cast<size_t>(i)] * (
+                    src[static_cast<size_t>(y * W + std::max(x - i, 0))] +
+                    src[static_cast<size_t>(y * W + std::min(x + i, W - 1))]);
+            }
+            tmp[static_cast<size_t>(y * W + x)] = a;
+        }
+    }
+    dst.resize(src.size());
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            double a = k[0] * tmp[static_cast<size_t>(y * W + x)];
+            for (int i = 1; i <= rad; ++i) {
+                a += k[static_cast<size_t>(i)] * (
+                    tmp[static_cast<size_t>(std::max(y - i, 0) * W + x)] +
+                    tmp[static_cast<size_t>(std::min(y + i, H - 1) * W + x)]);
+            }
+            dst[static_cast<size_t>(y * W + x)] = a;
+        }
+    }
+}
+
+static void host_v42_ref_fp64(
+    const std::vector<float>& lin_in, std::vector<float>& lin_out,
+    int W, int H, double k_b3, double k_b4, double toe_s, double halo_cap,
+    const std::vector<double>* skin_w, double skin_mult)
+{
+    const size_t n = static_cast<size_t>(W) * static_cast<size_t>(H);
+    std::vector<double> L(n), a(n), b(n);
+    for (size_t i = 0; i < n; ++i) {
+        const double r = std::min(std::max(static_cast<double>(lin_in[i*3+0]), 0.0), 1.0);
+        const double g = std::min(std::max(static_cast<double>(lin_in[i*3+1]), 0.0), 1.0);
+        const double bl = std::min(std::max(static_cast<double>(lin_in[i*3+2]), 0.0), 1.0);
+        const double lc = std::cbrt(std::max(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * bl, 0.0));
+        const double mc = std::cbrt(std::max(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * bl, 0.0));
+        const double sc = std::cbrt(std::max(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * bl, 0.0));
+        L[i] = 0.2104542553 * lc + 0.7936177850 * mc - 0.0040720468 * sc;
+        a[i] = 1.9779984951 * lc - 2.4285922050 * mc + 0.4505937099 * sc;
+        b[i] = 0.0259040371 * lc + 0.7827717662 * mc - 0.8086757660 * sc;
+    }
+    auto sstep = [](double lo, double hi, double x) {
+        const double t = std::min(std::max((x - lo) / std::max(hi - lo, 1e-12), 0.0), 1.0);
+        return t * t * (3.0 - 2.0 * t);
+    };
+    std::vector<double> g1, hf(n), hf_env, Ls, gxx(n, 0.0), gyy(n, 0.0), gxy(n, 0.0), Jxx, Jyy, Jxy, g2, g4, g8;
+    host_blur_2d_exact(L, g1, W, H, 1.0);
+    for (size_t i = 0; i < n; ++i) hf[i] = std::fabs(L[i] - g1[i]);
+    host_blur_2d_exact(hf, hf_env, W, H, 7.0);
+    host_blur_2d_exact(L, Ls, W, H, 0.9);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t i = static_cast<size_t>(y * W + x);
+            const double gx = (x > 0 && x + 1 < W) ? 0.5 * (Ls[i + 1] - Ls[i - 1]) : 0.0;
+            const double gy = (y > 0 && y + 1 < H) ? 0.5 * (Ls[i + W] - Ls[i - W]) : 0.0;
+            gxx[i] = gx * gx; gyy[i] = gy * gy; gxy[i] = gx * gy;
+        }
+    }
+    host_blur_2d_exact(gxx, Jxx, W, H, 2.5);
+    host_blur_2d_exact(gyy, Jyy, W, H, 2.5);
+    host_blur_2d_exact(gxy, Jxy, W, H, 2.5);
+    host_blur_2d_exact(L, g2, W, H, 2.0);
+    host_blur_2d_exact(L, g4, W, H, 4.0);
+    host_blur_2d_exact(L, g8, W, H, 8.0);
+
+    lin_out.resize(n * 3u);
+    auto ok2lin_raw = [](double Lv, double av, double bv, double& rr, double& gg, double& bb) {
+        const double l_ = Lv + 0.3963377774 * av + 0.2158037573 * bv;
+        const double m_ = Lv - 0.1055613458 * av - 0.0638541728 * bv;
+        const double s_ = Lv - 0.0894841775 * av - 1.2914855480 * bv;
+        const double l = l_*l_*l_, m = m_*m_*m_, s = s_*s_*s_;
+        rr =  4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+        gg = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+        bb = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    };
+    for (size_t i = 0; i < n; ++i) {
+        const double mf = sstep(0.0028, 0.0095, hf_env[i]);
+        const double tr = Jxx[i] + Jyy[i];
+        const double df = Jxx[i] - Jyy[i];
+        const double disc = std::sqrt(std::max(df * df + 4.0 * Jxy[i] * Jxy[i], 0.0));
+        const double lam2 = std::max(0.5 * (tr - disc), 0.0);
+        const double E = std::sqrt(std::max(tr, 0.0));
+        const double coh = disc / (tr + 1e-8);
+        const double m_e = sstep(0.0035, 0.015, E);
+        const double m_tc = std::max(coh, sstep(0.0018, 0.007, std::sqrt(lam2)));
+        const double m_st = m_e * (0.35 + 0.65 * m_tc);
+        const double m_ah = 1.0 - 0.68 * sstep(0.065, 0.155, E);
+        const double ws = skin_w ? (*skin_w)[i] : 0.0;
+        const double gs = 1.0 - (1.0 - skin_mult) * ws;
+        const double mt = sstep(0.03, 0.14, L[i]) * (1.0 - sstep(0.84, 0.95, L[i]));
+        const double gate = mf * m_st * m_ah * gs * mt;
+        const double raw_dl = gate * (k_b3 * (g2[i] - g4[i]) + k_b4 * (g4[i] - g8[i]));
+        const double dl = halo_cap * std::tanh(raw_dl / std::max(halo_cap, 1e-5));
+        const double L1 = std::min(std::max(L[i] + dl, 0.0), 1.0);
+        const double L2 = std::min(std::max(L1 - toe_s * L1 * std::pow(1.0 - L1, 2.4), 0.0), 1.0);
+        const double cr = (L[i] > 1e-4) ? std::min(std::max(L2 / std::max(L[i], 1e-4), 0.92), 1.04) : 1.0;
+        double rr, gg, bb;
+        const double a1 = a[i] * cr, b1 = b[i] * cr;
+        ok2lin_raw(L2, a1, b1, rr, gg, bb);
+        if (rr < 0.0 || gg < 0.0 || bb < 0.0 || rr > 1.0 || gg > 1.0 || bb > 1.0) {
+            double lo = 0.0, hi = 1.0;
+            for (int bi = 0; bi < 12; ++bi) {
+                const double mid = 0.5 * (lo + hi);
+                double rm, gm, bm;
+                ok2lin_raw(L2, a1 * mid, b1 * mid, rm, gm, bm);
+                if (rm >= 0.0 && gm >= 0.0 && bm >= 0.0 && rm <= 1.0 && gm <= 1.0 && bm <= 1.0) lo = mid;
+                else hi = mid;
+            }
+            ok2lin_raw(L2, a1 * lo, b1 * lo, rr, gg, bb);
+        }
+        lin_out[i*3+0] = static_cast<float>(std::min(std::max(rr, 0.0), 1.0));
+        lin_out[i*3+1] = static_cast<float>(std::min(std::max(gg, 0.0), 1.0));
+        lin_out[i*3+2] = static_cast<float>(std::min(std::max(bb, 0.0), 1.0));
+    }
+}
+
+static void test_v42_3dpop() {
+    std::printf("\n=== [11b] V4.2 3D-Pop Presets, 0-ULP V4.1 Bypass & Full-Res FP64 Parity ===\n");
+    FditOpticalV4Config c_bal{}, c_lei{}, c_leg{};
+    fdit_optical_v4_default_config(&c_bal, FDIT_OPT_PRESET_V42_BALANCED);
+    fdit_optical_v4_default_config(&c_lei, FDIT_OPT_PRESET_V42_LEICA_POP);
+    fdit_optical_v4_default_config(&c_leg, FDIT_OPT_PRESET_V41_LEGACY);
+    chk(c_bal.enable_3dpop == 1 && c_bal.pop_strength == 1.0f &&
+        std::fabs(c_bal.pop_k_b3 - 0.2866f) < 1e-6f && std::fabs(c_bal.pop_k_b4 - 0.0681f) < 1e-6f &&
+        std::fabs(c_bal.pop_toe_s - 0.0781f) < 1e-6f && std::fabs(c_bal.pop_halo_cap - 0.040f) < 1e-6f &&
+        std::fabs(c_bal.pop_skin_mult - 0.25f) < 1e-6f,
+        "V4.2-balanced baked as default (k3=0.2866, k4=0.0681, toe=0.0781, cap=0.040, skin=0.25)");
+    chk(c_lei.enable_3dpop == 1 && c_lei.pop_strength == 1.0f &&
+        std::fabs(c_lei.pop_k_b3 - 0.4719f) < 1e-6f && std::fabs(c_lei.pop_k_b4 - 0.1239f) < 1e-6f &&
+        std::fabs(c_lei.pop_toe_s - 0.0891f) < 1e-6f && std::fabs(c_lei.pop_halo_cap - 0.048f) < 1e-6f,
+        "V4.2-leica-pop preset matches calibrated gains (k3=0.4719, k4=0.1239, toe=0.0891, cap=0.048)");
+    chk(c_leg.enable_3dpop == 0 && c_leg.pop_strength == 0.0f,
+        "V41_LEGACY preset disables 3D-Pop cleanly");
+
+    /* Rich synthetic scene: left half = smooth bokeh gradient, right half = multi-scale 3D texture + vivid stripe */
+    const int W = 160, H = 128;
+    const size_t n = static_cast<size_t>(W * H), n3 = n * 3u;
+    std::vector<float> scene(n3);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t i = static_cast<size_t>(y * W + x);
+            double L = 0.25 + 0.50 * (static_cast<double>(y) / H);
+            double av = 0.015, bv = 0.025;
+            if (x >= W / 2) {
+                /* Multi-band coherent folds (period ~12px, ~24px) + crisp fine edge (period ~3px) */
+                L += 0.075 * std::sin(2.0 * 3.14159265 * x / 12.0 + 0.3 * std::sin(y / 14.0))
+                   + 0.045 * std::cos(2.0 * 3.14159265 * (x + y) / 24.0)
+                   + 0.022 * std::sin(2.0 * 3.14159265 * x / 3.0);
+                if (y >= 40 && y < 70 && x >= 110 && x < 140) { av = 0.14; bv = 0.09; }
+            }
+            L = std::min(std::max(L, 0.05), 0.92);
+            float rr, gg, bb;
+            oklab_to_lin(static_cast<float>(L), static_cast<float>(av), static_cast<float>(bv), rr, gg, bb);
+            scene[i*3+0] = rr; scene[i*3+1] = gg; scene[i*3+2] = bb;
+        }
+    }
+    DevBuf d_in, d_o1, d_o2, d_o3;
+    chk(d_in.alloc(n3 * 4u) && d_o1.alloc(n3 * 4u) && d_o2.alloc(n3 * 4u) && d_o3.alloc(n3 * 4u),
+        "alloc V4.2 test bufs");
+    cudaMemcpy(d_in.p, scene.data(), n3 * 4u, cudaMemcpyHostToDevice);
+
+    /* Guard rejection: NaN / negative / out-of-range V4.2 config fields */
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    int bad_rej = 0;
+    {
+        FditOpticalV4Config t = c_bal; t.pop_strength = qnan;
+        if (fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_o1.f32(), W, H, &t, nullptr, 0, nullptr) == FDIT_OPT_ERR_ARG) ++bad_rej;
+        t = c_bal; t.pop_strength = -0.1f;
+        if (fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_o1.f32(), W, H, &t, nullptr, 0, nullptr) == FDIT_OPT_ERR_ARG) ++bad_rej;
+        t = c_bal; t.pop_strength = 2.5f;
+        if (fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_o1.f32(), W, H, &t, nullptr, 0, nullptr) == FDIT_OPT_ERR_ARG) ++bad_rej;
+        t = c_bal; t.pop_k_b3 = pinf;
+        if (fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_o1.f32(), W, H, &t, nullptr, 0, nullptr) == FDIT_OPT_ERR_ARG) ++bad_rej;
+        t = c_bal; t.pop_toe_s = 0.8f;
+        if (fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_o1.f32(), W, H, &t, nullptr, 0, nullptr) == FDIT_OPT_ERR_ARG) ++bad_rej;
+        t = c_bal; t.pop_skin_mult = 1.2f;
+        if (fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_o1.f32(), W, H, &t, nullptr, 0, nullptr) == FDIT_OPT_ERR_ARG) ++bad_rej;
+        t = c_bal; t.pop_halo_cap = -0.01f;
+        if (fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_o1.f32(), W, H, &t, nullptr, 0, nullptr) == FDIT_OPT_ERR_ARG) ++bad_rej;
+    }
+    chk(bad_rej == 7, "V4.2 config rejects NaN/Inf/negative/out-of-range pop_* fields (7/7)");
+
+    /* 0-ULP bit-exact V4.1 neutrality: V41_LEGACY == enable_3dpop=0 == pop_strength=0.0f
+     * (use FDIT_SKIN_OFF to avoid non-associative parallel FP32 atomicAdd rounding in AUTO_WB grey-world). */
+    FditOpticalV4Config c_leg_d = c_leg; c_leg_d.skin_mode = FDIT_SKIN_OFF;
+    FditOpticalV4Config c_s0 = c_bal; c_s0.pop_strength = 0.0f; c_s0.skin_mode = FDIT_SKIN_OFF;
+    FditOpticalV4Config c_e0 = c_lei; c_e0.enable_3dpop = 0;    c_e0.skin_mode = FDIT_SKIN_OFF;
+    chk(fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_o1.f32(), W, H, &c_leg_d, nullptr, 0, nullptr) == FDIT_OPT_OK &&
+        fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_o2.f32(), W, H, &c_s0, nullptr, 0, nullptr) == FDIT_OPT_OK &&
+        fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_o3.f32(), W, H, &c_e0, nullptr, 0, nullptr) == FDIT_OPT_OK,
+        "V4.1 legacy / pop_strength=0 / enable_3dpop=0 runs ok");
+    std::vector<float> h1(n3), h2(n3), h3(n3);
+    cudaMemcpy(h1.data(), d_o1.p, n3 * 4u, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h2.data(), d_o2.p, n3 * 4u, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h3.data(), d_o3.p, n3 * 4u, cudaMemcpyDeviceToHost);
+    chk(std::memcmp(h1.data(), h2.data(), n3 * 4u) == 0 && std::memcmp(h1.data(), h3.data(), n3 * 4u) == 0,
+        "V4.2 pop_strength=0.0f & enable_3dpop=0 are 0-ULP bit-exact with V41_LEGACY (memcmp==0)");
+
+    /* Isolated Stage 8b parity vs exact full-res FP64 reference (V4.2-balanced & V4.2-leica-pop) */
+    for (int pi = 0; pi < 2; ++pi) {
+        const char* pname = (pi == 0) ? "V4.2-balanced" : "V4.2-leica-pop";
+        FditOpticalV4Config cp{};
+        fdit_optical_v4_default_config(&cp, pi == 0 ? FDIT_OPT_PRESET_V42_BALANCED : FDIT_OPT_PRESET_V42_LEICA_POP);
+        cp.enable_despike = 0; cp.enable_wavelet_denoise = 0; cp.enable_chroma_filter = 0;
+        cp.enable_rl = 0; cp.enable_bayer_noise = 0; cp.highlight_shoulder_enable = 0;
+        cp.skin_mode = FDIT_SKIN_OFF;
+        chk(fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_o1.f32(), W, H, &cp, nullptr, 0, nullptr) == FDIT_OPT_OK,
+            pi == 0 ? "isolated V4.2-balanced ok" : "isolated V4.2-leica-pop ok");
+        cudaMemcpy(h1.data(), d_o1.p, n3 * 4u, cudaMemcpyDeviceToHost);
+        std::vector<float> href;
+        host_v42_ref_fp64(scene, href, W, H, cp.pop_k_b3, cp.pop_k_b4, cp.pop_toe_s, cp.pop_halo_cap, nullptr, cp.pop_skin_mult);
+        double dot = 0.0, ng = 0.0, nr = 0.0, sum_abs = 0.0, max_abs = 0.0, d_dot = 0.0, d_ng = 0.0, d_nr = 0.0;
+        int bad_oob = 0;
+        for (size_t i = 0; i < n3; ++i) {
+            const double gv = h1[i], rv = href[i], iv = scene[i];
+            if (!std::isfinite(gv) || gv < 0.0 || gv > 1.0) ++bad_oob;
+            dot += gv * rv; ng += gv * gv; nr += rv * rv;
+            const double dg = gv - iv, dr = rv - iv;
+            d_dot += dg * dr; d_ng += dg * dg; d_nr += dr * dr;
+            const double ae = std::fabs(gv - rv);
+            sum_abs += ae; max_abs = std::max(max_abs, ae);
+        }
+        const double cos_rgb = dot / std::sqrt(std::max(ng * nr, 1e-30));
+        const double cos_delta = d_dot / std::sqrt(std::max(d_ng * d_nr, 1e-30));
+        std::printf("    %s vs exact FP64 full-res: cos=%.7f delta_cos=%.5f mean_abs=%.5f max_abs=%.5f oob=%d\n",
+                    pname, cos_rgb, cos_delta, sum_abs / n3, max_abs, bad_oob);
+        chk(bad_oob == 0 && cos_rgb >= 0.9999 && cos_delta >= 0.985 && (sum_abs / n3) < 0.0015,
+            pi == 0 ? "V4.2-balanced matches exact FP64 ref (cos>=0.9999, delta_cos>=0.985)"
+                    : "V4.2-leica-pop matches exact FP64 ref (cos>=0.9999, delta_cos>=0.985)");
+    }
+
+    /* Bokeh 0% relief & skin <= 0.25x relief check (toe_s = 0 to isolate pure mid-band dL) */
+    {
+        FditOpticalV4Config cb = c_lei;
+        cb.enable_despike = 0; cb.enable_wavelet_denoise = 0; cb.enable_chroma_filter = 0;
+        cb.enable_rl = 0; cb.enable_bayer_noise = 0; cb.highlight_shoulder_enable = 0;
+        cb.pop_toe_s = 0.0f; cb.skin_mode = FDIT_SKIN_OFF;
+        fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_o1.f32(), W, H, &cb, nullptr, 0, nullptr);
+        cudaMemcpy(h1.data(), d_o1.p, n3 * 4u, cudaMemcpyDeviceToHost);
+        double max_bk_dl = 0.0, sum_tex_off = 0.0;
+        for (int y = 20; y < H - 20; ++y) {
+            for (int x = 10; x < 50; ++x) {
+                const size_t i3 = static_cast<size_t>((y * W + x) * 3);
+                max_bk_dl = std::max(max_bk_dl, static_cast<double>(std::fabs(
+                    lin_to_oklab(h1[i3], h1[i3+1], h1[i3+2]).L -
+                    lin_to_oklab(scene[i3], scene[i3+1], scene[i3+2]).L)));
+            }
+            for (int x = 100; x < 140; ++x) {
+                const size_t i3 = static_cast<size_t>((y * W + x) * 3);
+                sum_tex_off += std::fabs(lin_to_oklab(h1[i3], h1[i3+1], h1[i3+2]).L -
+                                         lin_to_oklab(scene[i3], scene[i3+1], scene[i3+2]).L);
+            }
+        }
+        /* Apply FACE_ROI over textured box [90..150] x [10..118] -> relief must drop to <= 0.26x! */
+        FditFaceRoi roi{90.0f, 10.0f, 150.0f, 118.0f, 1.0f, /*is_box=*/1};
+        cb.skin_mode = FDIT_SKIN_FACE_ROI; cb.face_rois = &roi; cb.num_face_rois = 1;
+        fdit_darkroom_optical_v4_f32(d_in.f32(), W, H, nullptr, 0, 0, d_o2.f32(), W, H, &cb, nullptr, 0, nullptr);
+        cudaMemcpy(h2.data(), d_o2.p, n3 * 4u, cudaMemcpyDeviceToHost);
+        double sum_tex_skin = 0.0;
+        for (int y = 20; y < H - 20; ++y) {
+            for (int x = 100; x < 140; ++x) {
+                const size_t i3 = static_cast<size_t>((y * W + x) * 3);
+                sum_tex_skin += std::fabs(lin_to_oklab(h2[i3], h2[i3+1], h2[i3+2]).L -
+                                          lin_to_oklab(scene[i3], scene[i3+1], scene[i3+2]).L);
+            }
+        }
+        const double skin_ratio = sum_tex_skin / std::max(sum_tex_off, 1e-12);
+        std::printf("    bokeh max|dL|=%.2e | texture skin/off ratio=%.4f (target <= 0.26)\n", max_bk_dl, skin_ratio);
+        chk(max_bk_dl < 1e-6 && sum_tex_off > 1.0 && skin_ratio <= 0.26,
+            "V4.2 delivers exact 0% bokeh relief & <=0.25x skin relief with strong textured pop");
+    }
+
+    /* Odd-size + NaN/Inf pixel safety (37 x 29) */
+    {
+        const int ow = 37, oh = 29;
+        std::vector<float> odd(static_cast<size_t>(ow * oh * 3), 0.35f);
+        odd[0] = qnan; odd[3] = pinf; odd[6] = -pinf;
+        DevBuf di, do_;
+        di.alloc(odd.size() * 4u); do_.alloc(odd.size() * 4u);
+        cudaMemcpy(di.p, odd.data(), odd.size() * 4u, cudaMemcpyHostToDevice);
+        const int32_t rc = fdit_darkroom_optical_v4_f32(di.f32(), ow, oh, nullptr, 0, 0, do_.f32(), ow, oh, &c_lei, nullptr, 0, nullptr);
+        cudaMemcpy(odd.data(), do_.p, odd.size() * 4u, cudaMemcpyDeviceToHost);
+        bool all_ok = (rc == FDIT_OPT_OK);
+        for (float v : odd) if (!std::isfinite(v) || v < 0.0f || v > 1.0f) all_ok = false;
+        chk(all_ok, "V4.2 odd-size 37x29 + NaN/+-Inf pixel input -> 100% finite in [0,1]");
+    }
 }
 
 /* ---- 12. CUDA-Graph Capture + [0,0,0] B VRAM Leak + Real 6 MP Perf Benchmark ---- */
@@ -1158,15 +1463,34 @@ static void test_graph_leak_and_bench() {
         bench("P7 MKS2021 (2880x4144 -> 2048x2944)", 10, [&]() {
             fdit_resize_mks2021_linear_f32(d_s.f32(), WS, HS, d_6.f32(), W6, H6, 1.0f, 0.014f, d_ws.p, ws_v4, stream);
         });
-        FditOpticalV4Config cv3{}, cv4{};
+        FditOpticalV4Config cv3{}, cv4{}, cv4_leg{};
         fdit_optical_v4_default_config(&cv3, FDIT_OPT_PRESET_V3_FAST);
-        fdit_optical_v4_default_config(&cv4, FDIT_OPT_PRESET_V41_SUPERSAMPLE);
-        bench("P7 V3 1x optical chain (2048x2944 6MP)", 5, [&]() {
+        fdit_optical_v4_default_config(&cv4, FDIT_OPT_PRESET_V42_BALANCED);
+        fdit_optical_v4_default_config(&cv4_leg, FDIT_OPT_PRESET_V41_LEGACY);
+        bench("P7 V3+V4.2 1x chain (2048x2944 6MP)", 5, [&]() {
             fdit_darkroom_optical_v4_f32(d_6.f32(), W6, H6, nullptr, 0, 0, d_6.f32(), W6, H6, &cv3, d_ws.p, ws_v4, stream);
         });
-        bench("P7 V4.1 1.4x chain (2880x4144->6MP)", 5, [&]() {
+        auto bench_ret = [&](const char* label, int iters, auto fn) -> float {
+            fn(); cudaStreamSynchronize(stream);
+            cudaEvent_t ev0, ev1; cudaEventCreate(&ev0); cudaEventCreate(&ev1);
+            cudaEventRecord(ev0, stream);
+            for (int i = 0; i < iters; ++i) fn();
+            cudaEventRecord(ev1, stream); cudaEventSynchronize(ev1);
+            float ms = 0.0f; cudaEventElapsedTime(&ms, ev0, ev1);
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+            const float avg = ms / static_cast<float>(iters);
+            std::printf("    %-42s : %.3f ms\n", label, avg);
+            return avg;
+        };
+        const float ms_v41 = bench_ret("P7 V4.1 legacy 1.4x (2880x4144->6MP)", 8, [&]() {
+            fdit_darkroom_optical_v4_f32(d_s.f32(), WS, HS, nullptr, 0, 0, d_6.f32(), W6, H6, &cv4_leg, d_ws.p, ws_v4, stream);
+        });
+        const float ms_v42 = bench_ret("P7 V4.2-balanced 1.4x (2880x4144->6MP)", 8, [&]() {
             fdit_darkroom_optical_v4_f32(d_s.f32(), WS, HS, nullptr, 0, 0, d_6.f32(), W6, H6, &cv4, d_ws.p, ws_v4, stream);
         });
+        const float v42_delta = ms_v42 - ms_v41;
+        std::printf("    %-42s : %+.3f ms (target <= 0.800 ms)\n", "V4.2 3D-Pop incremental overhead @ 6MP", v42_delta);
+        chk(v42_delta <= 0.80f, "V4.2 3D-Pop incremental overhead @ 6MP <= 0.80 ms");
     } else {
         std::printf("    [SKIP] insufficient VRAM for 12MP->6MP bench\n");
     }
@@ -1198,6 +1522,7 @@ int main() {
     test_p7_rl_deconv();
     test_p7_small_accent_chroma();
     test_p7_noise_and_rubric();
+    test_v42_3dpop();
     test_graph_leak_and_bench();
 
     std::printf("\n========================================\n");

@@ -280,7 +280,7 @@ fn builtin_models() -> Vec<ModelDescriptor> {
             id: "seedvr2-7b-sharp".into(),
             label: "SeedVR2 7B-sharp".into(),
             license: "Apache-2.0".into(),
-            default_quant: "nvfp4".into(),
+            default_quant: "convrot_int8".into(),
             default_steps: 1,
             arch: "seedvr2".into(),
             supports_kv_ref: false,

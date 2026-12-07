@@ -232,7 +232,7 @@ export const DEFAULT_MODELS: ModelDescriptor[] = [
   { id: 'klein-9b-kv', label: 'Klein 9B KV', license: 'FLUX.2 Non-Commercial', default_quant: 'nvfp4', default_steps: 4, arch: 'flux2', supports_kv_ref: true, local_path: null, registered: false },
   { id: 'flux3', label: 'FLUX.3', license: 'FLUX.3', default_quant: 'nvfp4', default_steps: 4, arch: 'flux3', supports_kv_ref: false, local_path: null, registered: false },
   { id: 'dev-32b', label: 'Dev 32B', license: 'FLUX.2 Non-Commercial', default_quant: 'w4a8', default_steps: 20, arch: 'flux2', supports_kv_ref: true, local_path: null, registered: false },
-  { id: 'seedvr2-7b-sharp', label: 'SeedVR2 7B-sharp', license: 'Apache-2.0', default_quant: 'nvfp4', default_steps: 1, arch: 'seedvr2', supports_kv_ref: false, local_path: null, registered: false },
+  { id: 'seedvr2-7b-sharp', label: 'SeedVR2 7B-sharp', license: 'Apache-2.0', default_quant: 'convrot_int8', default_steps: 1, arch: 'seedvr2', supports_kv_ref: false, local_path: null, registered: false },
   { id: 'minimax-h3', label: 'MiniMax H3', license: 'Community', default_quant: 'w4a8', default_steps: 6, arch: 'h3', supports_kv_ref: false, local_path: null, registered: false },
 ];
 

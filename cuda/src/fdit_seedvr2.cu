@@ -2744,7 +2744,7 @@ FDIT_API void fdit_seedvr2_upscale_default_params(FditSeedVr2UpscaleParams* para
     memset(params, 0, sizeof(*params));
     params->seed = 42ULL;
     params->noise_scale = 1.0f;
-    params->color_fix = FDIT_SVR2_COLOR_LAB;
+    params->color_fix = FDIT_SVR2_COLOR_WAVELET; /* [FM-36] Fast GPU wavelet (~45ms vs ~1.3s CPU LAB) */
     params->lab_lum_weight = 0.8f;
     params->residency_mode = FDIT_SVR2_MODE_AUTO;
     params->attn_mode = FDIT_SVR2_ATTN_FA2;

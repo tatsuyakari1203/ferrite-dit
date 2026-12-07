@@ -99,7 +99,8 @@ FDIT_DETAIL_HIDDEN cudaError_t swiglu_nvfp4_quant_1pass_coloff_bf16(
 /* Phase L-1a: Rectangular FLUX.2 multi-reference KV-cache attention & [K,V] extractor. */
 FDIT_DETAIL_HIDDEN cudaError_t flash_attn_qkv_kvcache_bf16(
     const void* qkv_bf16, const void* kv_ref_bf16, void* out_bf16,
-    int32_t N_q, int32_t N_ref, int32_t num_heads, cudaStream_t stream);
+    int32_t N_q, int32_t N_ref, int32_t num_heads, cudaStream_t stream,
+    float* out_lse_log2 = nullptr);
 FDIT_DETAIL_HIDDEN cudaError_t extract_kv_from_qkv_bf16(
     const void* qkv_bf16, void* kv_out_bf16, int32_t N, int32_t Hdim, cudaStream_t stream);
 FDIT_DETAIL_HIDDEN cudaError_t extract_kv_from_qkv_untwist_bf16(
@@ -113,12 +114,20 @@ FDIT_DETAIL_HIDDEN cudaError_t nag_apply_cross_attn_bf16(
     const void* qkv_img_bf16, const void* qkv_pos_bf16, const void* qkv_neg_bf16,
     void* tmp_pos_bf16, void* attn_img_bf16,
     int32_t N_img, int32_t N_pos, int32_t N_neg, int32_t num_heads,
-    float nag_scale, float nag_tau, float nag_alpha, cudaStream_t stream);
+    float nag_scale, float nag_tau, float nag_alpha, cudaStream_t stream,
+    float* lse_pos_f32 = nullptr, const float* lse_joint_f32 = nullptr);
 FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_kvcache_bf16(
     const void* qkv_bf16, const void* kv_ref_bf16, void* out_bf16,
     void* workspace, size_t workspace_bytes,
     int32_t N_q, int32_t N_ref, int32_t num_heads,
-    int32_t enable_sol, float sol_tau, float k_sim_thr, cudaStream_t stream);
+    int32_t enable_sol, float sol_tau, float k_sim_thr, cudaStream_t stream,
+    float* out_lse_log2 = nullptr);
+FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_lse_bf16(
+    const void* qkv_bf16, void* out_bf16,
+    void* workspace, size_t workspace_bytes,
+    int32_t N, int32_t num_heads,
+    int32_t enable_sol, float sol_tau, float k_sim_thr,
+    float* out_lse_log2, cudaStream_t stream);
 } /* namespace fdit_detail */
 
 namespace {
@@ -928,12 +937,22 @@ struct FditFlux3Engine {
         const double lt_d = log(static_cast<double>(theta));
         const double sy = (lat_h > dype_base_h) ? (static_cast<double>(lat_h) / static_cast<double>(dype_base_h)) : 1.0;
         const double sx = (lat_w > dype_base_w) ? (static_cast<double>(lat_w) / static_cast<double>(dype_base_w)) : 1.0;
-        /* Seat 2 R2 rule: reset kappa=1.0 (native RoPE) for t <= dype_reset_t (default 0.35)! */
+        /* Seat 2 R2 rule + [FM-36] unshifted progress inversion:
+         * On FLUX.2 shifted schedules (seq > 4096), high-res shift stretches final-step sigma well above
+         * dype_reset_t=0.35 (e.g. 4-step 1920x1088 has s=3 sigma=0.6768 -> never reset!).
+         * Invert flux2_shift mu = 0.00016927*seq + 0.45666666 to recover unshifted u = 1 - s/N in [0,1]. */
+        double t_eff = static_cast<double>(t_cur);
+        const double seq_d = static_cast<double>(lat_h) * static_cast<double>(lat_w);
+        if (arch == FDIT_ARCH_FLUX2 && t_eff > 0.0 && t_eff < 1.0 && seq_d > 4096.0) {
+            const double mu = 0.00016927 * seq_d + 0.45666666;
+            const double emu = exp(mu);
+            t_eff = t_eff / (t_eff + emu * (1.0 - t_eff));
+        }
         double mt = 0.0;
-        if (t_cur > dype_reset_t && (sy > 1.0 || sx > 1.0)) {
+        if (t_eff > static_cast<double>(dype_reset_t) && (sy > 1.0 || sx > 1.0)) {
             double denom = 1.0 - static_cast<double>(dype_reset_t);
             if (denom < 1.0e-4) denom = 1.0e-4;
-            double u = (static_cast<double>(t_cur) - static_cast<double>(dype_reset_t)) / denom;
+            double u = (t_eff - static_cast<double>(dype_reset_t)) / denom;
             if (u < 0.0) u = 0.0;
             if (u > 1.0) u = 1.0;
             mt = static_cast<double>(dype_strength) * pow(u, static_cast<double>(dype_exponent));
@@ -954,7 +973,8 @@ struct FditFlux3Engine {
             if (ramp < 0.0) ramp = 0.0;
             if (ramp > 1.0) ramp = 1.0;
             double om_yarn = om * (ramp + (1.0 - ramp) / s_ax);
-            return static_cast<float>(om * (1.0 - mt) + om_yarn * mt);
+            const double ratio = om_yarn / om;
+            return static_cast<float>((ratio > 0.0) ? (om * pow(ratio, mt)) : (om * (1.0 - mt) + om_yarn * mt));
         };
         for (int j = 0; j < 16; ++j) {
             double om = exp(-lt_d * (static_cast<double>(j) / 16.0));
@@ -967,7 +987,7 @@ struct FditFlux3Engine {
     }
 
     /* Phase S1-b: NAG (Normalized Attention Guidance) — lazy-allocated ONLY when enabled (0 B off!). */
-    static constexpr int32_t kNagMaxTok = 128;
+    static constexpr int32_t kNagMaxTok = 512;
     bool     nag_enabled = false;
     int32_t  nag_n_neg = 0;
     int32_t  nag_pos_active = 0; /* <=0 -> min(n_txt, 128) */
@@ -1466,11 +1486,13 @@ struct FditFlux3Engine {
 
     cudaError_t run_attn(const void* qkv_bf16, void* out_bf16, int32_t M, bool is_boundary_block,
                          cudaStream_t stream, bool prestats = false,
-                         const void* kv_ref = nullptr, int32_t n_ref = 0) {
+                         const void* kv_ref = nullptr, int32_t n_ref = 0,
+                         float* out_lse_log2 = nullptr) {
         if (kv_ref != nullptr && n_ref > 0) {
             if (attn_cb) return cudaErrorNotSupported;
             if (attn_mode == FDIT_ATTN_BF16_FA2) {
-                return fdit_detail::flash_attn_qkv_kvcache_bf16(qkv_bf16, kv_ref, out_bf16, M, n_ref, num_heads, stream);
+                return fdit_detail::flash_attn_qkv_kvcache_bf16(
+                    qkv_bf16, kv_ref, out_bf16, M, n_ref, num_heads, stream, out_lse_log2);
             }
             int32_t use_sol = 0;
             float k_sim_thr = 0.0f;
@@ -1481,15 +1503,19 @@ struct FditFlux3Engine {
             }
             return fdit_detail::sage_attn_qkv_kvcache_bf16(
                 qkv_bf16, kv_ref, out_bf16, d_sage_ws, sage_ws_bytes, M, n_ref, num_heads,
-                use_sol, sol_tau, k_sim_thr, stream);
+                use_sol, sol_tau, k_sim_thr, stream, out_lse_log2);
         }
         if (attn_cb) {
             return attn_cb(qkv_bf16, out_bf16, M, num_heads, stream, attn_ctx);
         }
         if (attn_mode == FDIT_ATTN_BF16_FA2) {
+            if (out_lse_log2 != nullptr) {
+                return fdit_detail::flash_attn_qkv_kvcache_bf16(
+                    qkv_bf16, nullptr, out_bf16, M, 0, num_heads, stream, out_lse_log2);
+            }
             return fdit_flash_attn_qkv_bf16(qkv_bf16, out_bf16, M, num_heads, stream);
         }
-        if (prestats) {
+        if (prestats && out_lse_log2 == nullptr) {
             /* K-16a: fused rope kernel already wrote partial_k_mean/partial_v_max into d_sage_ws. */
             if (attn_mode == FDIT_ATTN_SAGE_INT8_SPARGE && !(sol_keep_boundary && is_boundary_block)) {
                 return fdit_detail::sage_attn_qkv_prestats_bf16(
@@ -1500,10 +1526,20 @@ struct FditFlux3Engine {
                 qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, use_sol, sol_tau, 0.0f, stream);
         }
         if (attn_mode == FDIT_ATTN_SAGE_INT8_SPARGE && !(sol_keep_boundary && is_boundary_block)) {
+            if (out_lse_log2 != nullptr) {
+                return fdit_detail::sage_attn_qkv_lse_bf16(
+                    qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, 1, sol_tau, sparge_k_sim,
+                    out_lse_log2, stream);
+            }
             return fdit_sage_attn_qkv_sparge_bf16(
                 qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, sol_tau, sparge_k_sim, stream);
         }
         int32_t use_sol = (attn_mode == FDIT_ATTN_SAGE_INT8_SOL && !(sol_keep_boundary && is_boundary_block)) ? 1 : 0;
+        if (out_lse_log2 != nullptr) {
+            return fdit_detail::sage_attn_qkv_lse_bf16(
+                qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, use_sol, sol_tau, 0.0f,
+                out_lse_log2, stream);
+        }
         return fdit_sage_attn_qkv_bf16(qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, use_sol, sol_tau, stream);
     }
 
@@ -1531,6 +1567,14 @@ struct FditFlux3Engine {
         /* 2. Per-stream QKNorm + 4-axis RoPE (theta=2000) [+ K-16a fused SageAttn k_mean/v_max stats] */
         const float* d_lut = dype_enabled ? d_rope_lut48 : nullptr;
         const bool nag_on = nag_enabled && nag_n_neg > 0 && nag_scale > 1.0f && d_nag_txt_states != nullptr;
+        /* [FM-36] Reuse dead d_mlp buffer (0 B extra VRAM!) to hold joint/pos base-2 LSE for w_txt weighting. */
+        float* nag_lse_joint = nullptr;
+        float* nag_lse_pos = nullptr;
+        if (nag_on && attn_cb == nullptr && d_mlp != nullptr) {
+            const size_t joint_b = (static_cast<size_t>(n_tot) * static_cast<size_t>(num_heads) * sizeof(float) + 255u) & ~size_t(255u);
+            nag_lse_joint = static_cast<float*>(d_mlp);
+            nag_lse_pos = reinterpret_cast<float*>(static_cast<uint8_t*>(d_mlp) + joint_b);
+        }
         if (kv_ref == nullptr && !nag_on && can_fuse_rope_kmean()) {
             e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
                 d_qkv, blk.txt_q_norm, blk.txt_k_norm, blk.img_q_norm, blk.img_k_norm,
@@ -1542,7 +1586,7 @@ struct FditFlux3Engine {
             if (e != cudaSuccess) return e;
             e = fdit_detail::qknorm_rope_4d_qkv_lut_bf16(qkv_img, blk.img_q_norm, blk.img_k_norm, d_pos_joint + static_cast<size_t>(n_txt) * 4u, d_lut, n_img, num_heads, kQkEps, kTheta, stream);
             if (e != cudaSuccess) return e;
-            e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream, /*prestats=*/false, kv_ref, n_ref);
+            e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream, /*prestats=*/false, kv_ref, n_ref, nag_lse_joint);
         }
         if (e != cudaSuccess) return e;
 
@@ -1552,7 +1596,8 @@ struct FditFlux3Engine {
             const bool saved_1p_rec = nv_1pass_record;
             nv_1pass_active = false;
             nv_1pass_record = false;
-            const int32_t nn = nag_n_neg;
+            /* Clamp nn <= n_tot so tiny test grids never overflow d_out / d_mlp workspace rows. */
+            const int32_t nn = (nag_n_neg < n_tot) ? nag_n_neg : n_tot;
             const int32_t np = (nag_pos_active > 0 && nag_pos_active <= n_txt)
                                    ? ((nag_pos_active < kNagMaxTok) ? nag_pos_active : kNagMaxTok)
                                    : ((n_txt < kNagMaxTok) ? n_txt : kNagMaxTok);
@@ -1562,9 +1607,13 @@ struct FditFlux3Engine {
             }
             if (e == cudaSuccess) {
                 uint8_t* attn_img_mut = static_cast<uint8_t*>(d_attn) + static_cast<size_t>(n_txt) * hb;
+                const float* lse_img_joint = nag_lse_joint
+                    ? (nag_lse_joint + static_cast<size_t>(n_txt) * static_cast<size_t>(num_heads))
+                    : nullptr;
                 e = fdit_detail::nag_apply_cross_attn_bf16(
                     qkv_img, d_qkv, d_nag_qkv, d_out, attn_img_mut,
-                    n_img, np, nn, num_heads, nag_scale, nag_tau, nag_alpha, stream);
+                    n_img, np, nn, num_heads, nag_scale, nag_tau, nag_alpha, stream,
+                    nag_lse_pos, lse_img_joint);
             }
             /* Advance negative text stream through txt self-attn + txt_proj + txt_mlp (skip last double block!). */
             if (!is_last_double) {

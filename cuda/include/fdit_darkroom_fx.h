@@ -79,7 +79,7 @@ typedef struct fdit_darkroom_params {
     float halation_strength;  /* [0, 1.5] Red-layer spectral emulsion halation intensity */
     float halation_threshold; /* Linear luminance threshold for halation (typical 0.80) */
 
-    /* Film Stock & Optional 3D LUT */
+    /* Film Stock & Optional 3D LUT (applied in sRGB when output_is_srgb=1, linear when 0) */
     int32_t             film_stock;   /* fdit_film_stock_t (0..5) */
     const fdit_lut3d_t* lut;          /* Optional GPU-uploaded 3D LUT (NULL = none) */
     float               lut_strength; /* [0, 1] blend weight for 3D LUT */
@@ -88,7 +88,7 @@ typedef struct fdit_darkroom_params {
     int32_t input_is_srgb;    /* 1 = decode sRGB->Linear on input; 0 = already Linear */
     int32_t output_is_srgb;   /* 1 = encode Linear->sRGB on output; 0 = output Linear (EXR) */
     int32_t clamp_output;     /* 1 = clamp output to [0, 1]; 0 = preserve HDR highlights */
-    int32_t strip_halo_rows;  /* Overlap halo for strip mode (default 64, recommended >= 48) */
+    int32_t strip_halo_rows;  /* Overlap halo for strip mode (default 112, >= 96 for hl16 bloom) */
 } fdit_darkroom_params_t;
 
 /* Default calibrated params (AgX Neutral, texture=0.35, atmosphere=0.30, film_grade=0.35, linear I/O). */

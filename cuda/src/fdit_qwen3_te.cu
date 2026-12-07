@@ -262,6 +262,7 @@ static inline size_t dtype_elem_bytes(const std::string& dtype) {
 struct ComfyQuantMeta {
     std::string format;
     bool convrot = false;
+    bool full_precision_mm = false;
     int32_t convrot_groupsize = 256;
     int32_t group_size = 16;
 };
@@ -287,6 +288,16 @@ static inline ComfyQuantMeta parse_comfy_quant_json(const uint8_t* ptr, size_t l
                 cur.pos += 4;
             } else if (cur.pos + 5 <= cur.len && memcmp(cur.s + cur.pos, "false", 5) == 0) {
                 m.convrot = false;
+                cur.pos += 5;
+            } else {
+                if (!cur.skip_value()) break;
+            }
+        } else if (k == "full_precision_matrix_mult") {
+            if (cur.pos + 4 <= cur.len && memcmp(cur.s + cur.pos, "true", 4) == 0) {
+                m.full_precision_mm = true;
+                cur.pos += 4;
+            } else if (cur.pos + 5 <= cur.len && memcmp(cur.s + cur.pos, "false", 5) == 0) {
+                m.full_precision_mm = false;
                 cur.pos += 5;
             } else {
                 if (!cur.skip_value()) break;
@@ -1341,7 +1352,8 @@ struct LinearSpec {
     bool hi_first = false;            /* ComfyUI NVFP4: even elem in high nibble -> swap on load */
     bool convrot = false;             /* INT8 / W4A8 Regular FWHT-256 */
     bool has_row_scale = false;       /* FP8 / INT8 per-row F32 [N] scale */
-    bool has_inv_smooth = false;      /* Ferrite SmoothQuant BF16 [K] */
+    bool has_inv_smooth = false;      /* Ferrite SmoothQuant or ComfyUI AWQ pre_quant_scale BF16 [K] */
+    bool full_precision_mm = false;   /* ComfyUI comfy_quant full_precision_matrix_mult -> auto W4A16 */
     bool has_codebook = false;        /* W4A8 F32 [16] */
     bool has_bias = false;            /* optional BF16 [N] */
     float scalar_scale = 1.0f;        /* FP8 scalar weight_scale or NVFP4 weight_scale_2 */
@@ -1581,12 +1593,29 @@ static bool parse_linear_spec(
         }
         spec.fmt = FDIT_TE_DTYPE_NVFP4;
         spec.hi_first = true; /* comfy_kitchen packs even elem in high nibble! */
+        spec.full_precision_mm = cq.full_precision_mm;
         spec.k_w = kw;
         spec.k_s = k_bs;
         spec.bytes_w = tensor_bytes(*wi);
         spec.bytes_s = exp_bs;
         spec.off_w = alloc_off(spec.bytes_w);
         spec.off_s = alloc_off(spec.bytes_s);
+        /* [W2-A] ComfyUI NVFP4 AWQ pre_quant_scale (same input * scale convention as inv_smooth). */
+        const std::string k_pqs = stem + ".pre_quant_scale";
+        const std::string k_is  = stem + ".inv_smooth";
+        const auto* isi = find_tensor(te, k_pqs);
+        const std::string* chosen_k = &k_pqs;
+        if (!isi) {
+            isi = find_tensor(te, k_is);
+            chosen_k = &k_is;
+        }
+        if (isi) {
+            if (tensor_numel(*isi) != exp_K || !is_f16_bf16_f32(isi->dtype)) return false;
+            spec.has_inv_smooth = true;
+            spec.k_inv_smooth = *chosen_k;
+            spec.bytes_inv_smooth = static_cast<size_t>(exp_K) * 2u;
+            spec.off_inv_smooth = alloc_off(spec.bytes_inv_smooth);
+        }
         return true;
     }
 
@@ -1822,7 +1851,17 @@ static void account_linear_stats(fdit_qwen3_te* te, const LinearSpec& s) {
 static void resolve_nvfp4_mode_and_stats(fdit_qwen3_te* te) {
     const char* w4a16_env = getenv("FDIT_TE_NVFP4_W4A16");
     const char* w4a4_env  = getenv("FDIT_TE_NVFP4_W4A4");
-    bool use_w4a16 = (te->info.active_mode == FDIT_TE_MODE_STREAM);
+    bool any_full_prec_mm = false;
+    for (const LayerSpec& ls : te->layers) {
+        if (ls.q_proj.full_precision_mm || ls.k_proj.full_precision_mm ||
+            ls.v_proj.full_precision_mm || ls.o_proj.full_precision_mm ||
+            ls.gate_proj.full_precision_mm || ls.up_proj.full_precision_mm ||
+            ls.down_proj.full_precision_mm) {
+            any_full_prec_mm = true;
+            break;
+        }
+    }
+    bool use_w4a16 = (te->info.active_mode == FDIT_TE_MODE_STREAM) || any_full_prec_mm;
     if (w4a4_env && w4a4_env[0] == '1' && w4a4_env[1] == '\0') use_w4a16 = false;
     if (w4a16_env && w4a16_env[0] == '0' && w4a16_env[1] == '\0') use_w4a16 = false;
     if (w4a16_env && w4a16_env[0] == '1' && w4a16_env[1] == '\0') use_w4a16 = true;
@@ -2469,7 +2508,9 @@ FDIT_API int32_t fdit_qwen3_te_create(
     te->info.embed_convrot     = te->embed.convrot ? 1 : 0;
     /* Smart STREAM auto-W4A16 is resolved in load_gpu_resources() once active_mode settles. */
     te->info.native_nvfp4_hw   = 0;
-    te->info.rope_theta        = env_f32_or("FDIT_TE_ROPE_THETA", 1000000.0f);
+    const bool is_vl = (find_tensor(te.get(), "visual.patch_embed.proj.weight") != nullptr) ||
+                       (find_tensor(te.get(), "model.visual.patch_embed.proj.weight") != nullptr);
+    te->info.rope_theta        = env_f32_or("FDIT_TE_ROPE_THETA", is_vl ? 5000000.0f : 1000000.0f);
     te->info.rms_norm_eps      = env_f32_or("FDIT_TE_RMS_EPS", 1e-6f);
 
     /* Early-exit truncation: ONLY parse & lay out layers 0..num_active-1! */

@@ -292,7 +292,7 @@ static __device__ __forceinline__ uint32_t pack_two_bf16(__nv_bfloat16 a, __nv_b
     return static_cast<uint32_t>(ua) | (static_cast<uint32_t>(ub) << 16);
 }
 
-template <bool kHasRef = false>
+template <bool kHasRef = false, bool kEmitLse = false>
 __global__ void __launch_bounds__(128, 2)
 flash_attn_mma_qkv_bf16_kernel(
     const __nv_bfloat16* __restrict__ qkv,
@@ -300,7 +300,8 @@ flash_attn_mma_qkv_bf16_kernel(
     int32_t N,
     int32_t num_heads,
     const __nv_bfloat16* __restrict__ kv_ref = nullptr,
-    int32_t N_ref = 0)
+    int32_t N_ref = 0,
+    float* __restrict__ out_lse_log2 = nullptr)
 {
     const int32_t q_blk = blockIdx.x;
     const int32_t head  = blockIdx.y;
@@ -481,6 +482,12 @@ flash_attn_mma_qkv_bf16_kernel(
     const float inv_l1 = 1.0f / fmaxf(l1, 1e-30f);
     const int32_t gr0 = q_row0 + wr0;
     const int32_t gr1 = q_row0 + wr1;
+    if constexpr (kEmitLse) {
+        if ((lane & 3) == 0 && out_lse_log2 != nullptr) {
+            if (gr0 < N) out_lse_log2[static_cast<int64_t>(gr0) * num_heads + head] = m0 + log2f(fmaxf(l0, 1e-30f));
+            if (gr1 < N) out_lse_log2[static_cast<int64_t>(gr1) * num_heads + head] = m1 + log2f(fmaxf(l1, 1e-30f));
+        }
+    }
     #pragma unroll
     for (int od = 0; od < 16; ++od) {
         int col = head * kFA_D + od * 8 + t;
@@ -581,6 +588,8 @@ nag_cross_attn_mma_bf16_kernel(
     const __nv_bfloat16* __restrict__ qkv_kv,   /* [N_kv,  3*H], reads K=[H..2H), V=[2H..3H) */
     __nv_bfloat16* __restrict__ tmp_pos,        /* [N_img, H]: write when !kApply, read when kApply */
     __nv_bfloat16* __restrict__ attn_img,       /* [N_img, H]: in-place update when kApply */
+    float* __restrict__ lse_pos,                /* [N_img, num_heads] log2 LSE of Z_pos (optional) */
+    const float* __restrict__ lse_joint,        /* [N_img, num_heads] log2 LSE of Z_joint (optional) */
     int32_t N_img,
     int32_t N_kv,
     int32_t num_heads,
@@ -750,7 +759,11 @@ nag_cross_attn_mma_bf16_kernel(
     const int32_t gr1 = q_row0 + wr1;
 
     if constexpr (!kApply) {
-        (void)attn_img; (void)phi; (void)tau; (void)alpha;
+        (void)attn_img; (void)lse_joint; (void)phi; (void)tau; (void)alpha;
+        if ((lane & 3) == 0 && lse_pos != nullptr) {
+            if (gr0 < N_img) lse_pos[static_cast<int64_t>(gr0) * num_heads + head] = m0 + log2f(fmaxf(l0, 1e-30f));
+            if (gr1 < N_img) lse_pos[static_cast<int64_t>(gr1) * num_heads + head] = m1 + log2f(fmaxf(l1, 1e-30f));
+        }
         #pragma unroll
         for (int od = 0; od < 16; ++od) {
             int col = head * kFA_D + od * 8 + t;
@@ -810,6 +823,32 @@ nag_cross_attn_mma_bf16_kernel(
         const float lim1 = tau * np1;
         const float sc0 = (ok0 && isfinite(lim0) && nt0 > lim0 && nt0 > 1e-6f) ? (lim0 / nt0) : 1.0f;
         const float sc1 = (ok1 && isfinite(lim1) && nt1 > lim1 && nt1 > 1e-6f) ? (lim1 / nt1) : 1.0f;
+        /* [FM-36] Exact joint-softmax text-mass weight w_txt = exp2(lse_pos - lse_joint) in [0, 1].
+         * Because Z_joint = w_txt * Z_pos + (1 - w_txt) * Z_img, replacing Z_pos -> (1-alpha)*Z_pos + alpha*Z_hat
+         * yields Z_out = Z_joint + (alpha * w_txt) * (Z_hat - Z_pos), preventing 4-50x over-amplification! */
+        float w_txt0 = 1.0f, w_txt1 = 1.0f;
+        if (lse_pos != nullptr && lse_joint != nullptr) {
+            if (gr0 < N_img) {
+                const int64_t li = static_cast<int64_t>(gr0) * num_heads + head;
+                const float lp = __ldg(&lse_pos[li]);
+                const float lj = __ldg(&lse_joint[li]);
+                const float df = lp - lj;
+                w_txt0 = (isfinite(lp) && isfinite(lj))
+                             ? ((df >= 0.0f) ? 1.0f : ((df < -80.0f) ? 0.0f : exp2f(df)))
+                             : 0.0f;
+            }
+            if (gr1 < N_img) {
+                const int64_t li = static_cast<int64_t>(gr1) * num_heads + head;
+                const float lp = __ldg(&lse_pos[li]);
+                const float lj = __ldg(&lse_joint[li]);
+                const float df = lp - lj;
+                w_txt1 = (isfinite(lp) && isfinite(lj))
+                             ? ((df >= 0.0f) ? 1.0f : ((df < -80.0f) ? 0.0f : exp2f(df)))
+                             : 0.0f;
+            }
+        }
+        const float aw0 = alpha * w_txt0;
+        const float aw1 = alpha * w_txt1;
         #pragma unroll
         for (int od = 0; od < 16; ++od) {
             int col = head * kFA_D + od * 8 + t;
@@ -817,8 +856,8 @@ nag_cross_attn_mma_bf16_kernel(
                 int64_t off = static_cast<int64_t>(gr0) * Hdim + col;
                 float2 zp = unpack2(tmp_pos + off);
                 float2 zj = unpack2(attn_img + off);
-                float y0 = zj.x + alpha * (o_reg[od][0] * sc0 - zp.x);
-                float y1 = zj.y + alpha * (o_reg[od][1] * sc0 - zp.y);
+                float y0 = zj.x + aw0 * (o_reg[od][0] * sc0 - zp.x);
+                float y1 = zj.y + aw0 * (o_reg[od][1] * sc0 - zp.y);
                 uint32_t u0 = pack_bf16x2_u32(y0, y1);
                 memcpy(attn_img + off, &u0, 4);
             }
@@ -826,8 +865,8 @@ nag_cross_attn_mma_bf16_kernel(
                 int64_t off = static_cast<int64_t>(gr1) * Hdim + col;
                 float2 zp = unpack2(tmp_pos + off);
                 float2 zj = unpack2(attn_img + off);
-                float y0 = zj.x + alpha * (o_reg[od][2] * sc1 - zp.x);
-                float y1 = zj.y + alpha * (o_reg[od][3] * sc1 - zp.y);
+                float y0 = zj.x + aw1 * (o_reg[od][2] * sc1 - zp.x);
+                float y1 = zj.y + aw1 * (o_reg[od][3] * sc1 - zp.y);
                 uint32_t u1 = pack_bf16x2_u32(y0, y1);
                 memcpy(attn_img + off, &u1, 4);
             }
@@ -1308,29 +1347,48 @@ cudaError_t flash_attn_qkv_kvcache_bf16(
     int32_t N_q,
     int32_t N_ref,
     int32_t num_heads,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    float* out_lse_log2)
 {
     if (!qkv_bf16 || !out_bf16 || N_q <= 0 || N_ref < 0 || num_heads <= 0 || num_heads > 65535)
         return cudaErrorInvalidValue;
     if ((reinterpret_cast<uintptr_t>(qkv_bf16) & 15u) != 0u)
         return cudaErrorMisalignedAddress;
+    if (out_lse_log2 != nullptr && (reinterpret_cast<uintptr_t>(out_lse_log2) & 3u) != 0u)
+        return cudaErrorMisalignedAddress;
     if (N_ref == 0 || kv_ref_bf16 == nullptr) {
         dim3 grid(static_cast<uint32_t>((N_q + kFA_Br - 1) / kFA_Br), static_cast<uint32_t>(num_heads));
-        flash_attn_mma_qkv_bf16_kernel<false><<<grid, 128, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(qkv_bf16),
-            static_cast<__nv_bfloat16*>(out_bf16),
-            N_q, num_heads);
+        if (out_lse_log2 != nullptr) {
+            flash_attn_mma_qkv_bf16_kernel<false, true><<<grid, 128, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(qkv_bf16),
+                static_cast<__nv_bfloat16*>(out_bf16),
+                N_q, num_heads, nullptr, 0, out_lse_log2);
+        } else {
+            flash_attn_mma_qkv_bf16_kernel<false, false><<<grid, 128, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(qkv_bf16),
+                static_cast<__nv_bfloat16*>(out_bf16),
+                N_q, num_heads);
+        }
         return cudaGetLastError();
     }
     if ((reinterpret_cast<uintptr_t>(kv_ref_bf16) & 15u) != 0u)
         return cudaErrorMisalignedAddress;
     dim3 grid(static_cast<uint32_t>((N_q + kFA_Br - 1) / kFA_Br), static_cast<uint32_t>(num_heads));
-    flash_attn_mma_qkv_bf16_kernel<true><<<grid, 128, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(qkv_bf16),
-        static_cast<__nv_bfloat16*>(out_bf16),
-        N_q, num_heads,
-        static_cast<const __nv_bfloat16*>(kv_ref_bf16),
-        N_ref);
+    if (out_lse_log2 != nullptr) {
+        flash_attn_mma_qkv_bf16_kernel<true, true><<<grid, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(qkv_bf16),
+            static_cast<__nv_bfloat16*>(out_bf16),
+            N_q, num_heads,
+            static_cast<const __nv_bfloat16*>(kv_ref_bf16),
+            N_ref, out_lse_log2);
+    } else {
+        flash_attn_mma_qkv_bf16_kernel<true, false><<<grid, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(qkv_bf16),
+            static_cast<__nv_bfloat16*>(out_bf16),
+            N_q, num_heads,
+            static_cast<const __nv_bfloat16*>(kv_ref_bf16),
+            N_ref);
+    }
     return cudaGetLastError();
 }
 
@@ -1473,9 +1531,13 @@ cudaError_t nag_apply_cross_attn_bf16(
     float nag_scale,
     float nag_tau,
     float nag_alpha,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    float* lse_pos_f32,
+    const float* lse_joint_f32)
 {
     if (!qkv_img_bf16 || !qkv_pos_bf16 || !qkv_neg_bf16 || !tmp_pos_bf16 || !attn_img_bf16)
+        return cudaErrorInvalidValue;
+    if (lse_joint_f32 != nullptr && lse_pos_f32 == nullptr)
         return cudaErrorInvalidValue;
     if (N_img <= 0 || N_pos <= 0 || N_neg <= 0 || num_heads <= 0 || num_heads > 65535)
         return cudaErrorInvalidValue;
@@ -1486,7 +1548,9 @@ cudaError_t nag_apply_cross_attn_bf16(
         ((reinterpret_cast<uintptr_t>(qkv_pos_bf16) & 15u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(qkv_neg_bf16) & 15u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(tmp_pos_bf16) & 15u) != 0u) ||
-        ((reinterpret_cast<uintptr_t>(attn_img_bf16) & 15u) != 0u))
+        ((reinterpret_cast<uintptr_t>(attn_img_bf16) & 15u) != 0u) ||
+        (lse_pos_f32 != nullptr && (reinterpret_cast<uintptr_t>(lse_pos_f32) & 3u) != 0u) ||
+        (lse_joint_f32 != nullptr && (reinterpret_cast<uintptr_t>(lse_joint_f32) & 3u) != 0u))
         return cudaErrorMisalignedAddress;
     const float phi = nag_scale - 1.0f;
     if (phi <= 0.0f || nag_alpha <= 0.0f) return cudaSuccess;
@@ -1496,6 +1560,8 @@ cudaError_t nag_apply_cross_attn_bf16(
         static_cast<const __nv_bfloat16*>(qkv_pos_bf16),
         static_cast<__nv_bfloat16*>(tmp_pos_bf16),
         nullptr,
+        lse_pos_f32,
+        nullptr,
         N_img, N_pos, num_heads, 0.0f, nag_tau, nag_alpha);
     cudaError_t err1 = cudaGetLastError();
     if (err1 != cudaSuccess) return err1;
@@ -1504,6 +1570,8 @@ cudaError_t nag_apply_cross_attn_bf16(
         static_cast<const __nv_bfloat16*>(qkv_neg_bf16),
         static_cast<__nv_bfloat16*>(tmp_pos_bf16),
         static_cast<__nv_bfloat16*>(attn_img_bf16),
+        lse_pos_f32,
+        lse_joint_f32,
         N_img, N_neg, num_heads, phi, nag_tau, nag_alpha);
     return cudaGetLastError();
 }
@@ -2188,18 +2256,29 @@ __global__ void euler_step_masked_kernel(
 {
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
     const float w_src = 1.0f - next_sigma;
+    /* [FM-36] Soft fractional activation for DiffDiffusion on few-step schedules (e.g. T=4):
+     *   dt = next_sigma - cur_sigma <= 0  =>  step_span = -dt = cur_sigma - next_sigma.
+     *   - m <= 0 or next_sigma >= m : 0-ULP locked noisy source x_ref.
+     *   - m >= cur_sigma            : full Euler step x_edit = x + dt * v.
+     *   - next_sigma < m < cur_sigma: smooth linear blend active = (m - next_sigma) / step_span
+     *     (e.g. m=0.01 on final step 0.48->0.0 gets active=2.1% instead of a hard 100% dt=-0.48 cliff!). */
+    const float step_span = fmaxf(-dt, 0.0f);
+    const float cur_sigma = next_sigma + step_span;
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += stride) {
         const int32_t p = static_cast<int32_t>(i % hw);
-        float xv;
+        float active = 1.0f;
         if (diff_mask != nullptr && x_src != nullptr) {
             const float m = diff_mask[p];
-            if (!isfinite(m) || m <= 0.0f || next_sigma > m) {
+            if (!isfinite(m) || m <= 0.0f || next_sigma >= m) {
                 const float xs = __bfloat162float(x_src[i]);
                 const float ns = (noise != nullptr && next_sigma > 0.0f) ? __bfloat162float(noise[i]) : 0.0f;
-                xv = fmaf(next_sigma, ns, w_src * xs);
-                x_f32[i] = xv;
-                if (x_next != nullptr) x_next[i] = __float2bfloat16_rn(xv);
+                const float xv_lock = fmaf(next_sigma, ns, w_src * xs);
+                x_f32[i] = xv_lock;
+                if (x_next != nullptr) x_next[i] = __float2bfloat16_rn(xv_lock);
                 continue;
+            }
+            if (m < cur_sigma && step_span > 1e-6f) {
+                active = fminf(fmaxf((m - next_sigma) / step_span, 0.0f), 1.0f);
             }
         }
         float v = __bfloat162float(vel[i]);
@@ -2208,7 +2287,13 @@ __global__ void euler_step_masked_kernel(
             float vd = __bfloat162float(vel_detail[i]);
             v = fmaf(dm, vd - v, v);
         }
-        xv = fmaf(dt, v, x_f32[i]);
+        float xv = fmaf(dt, v, x_f32[i]);
+        if (active < 1.0f) {
+            const float xs = __bfloat162float(x_src[i]);
+            const float ns = (noise != nullptr && next_sigma > 0.0f) ? __bfloat162float(noise[i]) : 0.0f;
+            const float x_ref = fmaf(next_sigma, ns, w_src * xs);
+            xv = fmaf(active, xv - x_ref, x_ref);
+        }
         x_f32[i] = xv;
         if (x_next != nullptr) x_next[i] = __float2bfloat16_rn(xv);
     }

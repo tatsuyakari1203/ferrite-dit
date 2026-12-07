@@ -68,9 +68,9 @@ extern "C" {
 
 /* ---- Color correction methods (matching comfy.ldm.seedvr.color_fix) ---- */
 #define FDIT_SVR2_COLOR_NONE      0
-#define FDIT_SVR2_COLOR_WAVELET   1  /* 5-level a-trous separable [1,2,1]/4 */
+#define FDIT_SVR2_COLOR_WAVELET   1  /* 5-level a-trous separable [1,2,1]/4 (default, fast GPU) */
 #define FDIT_SVR2_COLOR_ADAIN     2  /* Per-channel biased-var mean/std transfer */
-#define FDIT_SVR2_COLOR_LAB       3  /* Wavelet first + D65 CIELAB quantile match (default) */
+#define FDIT_SVR2_COLOR_LAB       3  /* Wavelet first + D65 CIELAB quantile match (optional CPU) */
 
 /* ---- VAE load flags (allows sequential zero-co-residency!) ---- */
 #define FDIT_SVR2_VAE_LOAD_ENC    1
@@ -266,7 +266,7 @@ typedef struct FditSeedVr2UpscaleParams {
     int32_t target_height;           /* Target height before floor-to-even (<=0 keeps in_h) */
     uint64_t seed;                   /* Deterministic Box-Muller N(0,I) noise seed */
     float noise_scale;               /* <0 defaults to 1.0f (exact 0.0f honored) */
-    int32_t color_fix;               /* FDIT_SVR2_COLOR_* (default LAB=3) */
+    int32_t color_fix;               /* FDIT_SVR2_COLOR_* (default WAVELET=1) */
     float lab_lum_weight;            /* <0 defaults to 0.8f (exact 0.0f honored) */
     int32_t residency_mode;          /* FDIT_SVR2_MODE_* (default AUTO=0) */
     int32_t hybrid_resident_blocks;  /* Used only for MODE_HYBRID */

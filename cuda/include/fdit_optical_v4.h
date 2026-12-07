@@ -205,8 +205,11 @@ FDIT_API int32_t fdit_seedvr2_latent_soft_knee_f32(
  * ============================================================================ */
 
 typedef enum FditOpticalPreset {
-    FDIT_OPT_PRESET_V3_FAST        = 0, /* 1x native fast de-diffusion + damped RL + Bayer shot noise */
-    FDIT_OPT_PRESET_V41_SUPERSAMPLE = 1 /* 1.4x supersample + MKS2021 linear downsample + RL + Bayer noise */
+    FDIT_OPT_PRESET_V3_FAST         = 0, /* 1x native fast de-diffusion + RL + V4.2-balanced 3D-Pop + Bayer noise */
+    FDIT_OPT_PRESET_V41_SUPERSAMPLE = 1, /* 1.4x supersample default (baked with V4.2-balanced 3D-Pop!) */
+    FDIT_OPT_PRESET_V42_BALANCED    = 1, /* Alias for default V4.2-balanced 3D-Pop preset */
+    FDIT_OPT_PRESET_V42_LEICA_POP   = 2, /* 1.4x supersample + stronger Leica-Pop mid-band 3D relief */
+    FDIT_OPT_PRESET_V41_LEGACY      = 3  /* Exact V4.1 bit-neutral (enable_3dpop=0, pop_strength=0.0f) */
 } FditOpticalPreset;
 
 typedef enum FditSkinMode {
@@ -310,6 +313,16 @@ typedef struct FditOpticalV4Config {
     /* Output soft linear highlight shoulder (preserves chromaticity above knee) */
     int32_t highlight_shoulder_enable; /* 1 = enable (default 1), 0 = disable */
     float   highlight_shoulder_knee;   /* Default 0.90f: Y_s = knee + (1-knee)*tanh((Y-knee)/(1-knee)) */
+
+    /* Stage 8b: V4.2 3D-Pop coherence/focus-gated mid-band Oklab L* relief + C^inf shadow toe
+     * (appended after offset 272; set enable_3dpop=0 or pop_strength=0.0f for exact V4.1 0-ULP output!) */
+    int32_t enable_3dpop;              /* 1 = enable (default 1 in V3/V4.2 presets; 0 in V41_LEGACY) */
+    float   pop_strength;              /* Master slider [0.0, 2.0] (0.0f = exact V4.1 bit-neutral!) */
+    float   pop_k_b3;                  /* Mid-band octave b3 (g2-g4, 4-8px) gain (bal=0.2866f, leica=0.4719f) */
+    float   pop_k_b4;                  /* Mid-band octave b4 (g4-g8, 8-16px) gain (bal=0.0681f, leica=0.1239f) */
+    float   pop_toe_s;                 /* C^inf shadow-anchor pull [0, 0.5] (bal=0.0781f, leica=0.0891f) */
+    float   pop_halo_cap;              /* Soft tanh limiter on |dL| (bal=0.040f, leica=0.048f) */
+    float   pop_skin_mult;             /* Skin relief multiplier [0.0, 1.0] (default 0.25f -> <=0.25x!) */
 } FditOpticalV4Config;
 
 typedef struct FditOpticalRubric {

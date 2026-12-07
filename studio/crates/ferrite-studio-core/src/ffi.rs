@@ -301,7 +301,7 @@ impl FditDarkroomParams {
             input_is_srgb: 0,
             output_is_srgb: 1,
             clamp_output: 1,
-            strip_halo_rows: 64,
+            strip_halo_rows: 112,
         }
     }
 }
