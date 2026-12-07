@@ -16,6 +16,7 @@ photos fail loudly with FileNotFoundError -- never a synthetic fallback.
 import argparse
 import ctypes
 import gc
+import hashlib
 import json
 import os
 import sys
@@ -374,7 +375,7 @@ def cmd_encode(out_dir: Path):
 
 # ---------------------------------------------------------------- sampling core
 def sample_image_cond(lib, cudart, ckpt_path, ref_u8, txt_bin, txt_len, steps, seed,
-                      eraser=None, lanpaint=None, sarg=None, stats_out=None):
+                      eraser=None, lanpaint=None, sarg=None, stats_out=None, attn_mode=1):
     """FLUX.3 SD image_cond sampling with optional AAS+SS eraser, LanPaint-RF inner steps, SARG.
 
     eraser:   dict(cfg=FditAttentiveEraserConfig, mask_lat=np.float32[lat_h*lat_w]) or None
@@ -411,7 +412,9 @@ def sample_image_cond(lib, cudart, ckpt_path, ref_u8, txt_bin, txt_len, steps, s
     check_rc("fdit_flux3_create", lib.fdit_flux3_create(ckpt_path.encode(), ctypes.byref(eng)))
     if lib.fdit_flux3_has_image_cond(eng) != 1:
         raise RuntimeError("fdit_flux3_has_image_cond returned != 1")
-    lib.fdit_flux3_set_attn_mode(eng, ctypes.c_int32(1), ctypes.c_float(0.0), ctypes.c_int32(1))
+    # attn_mode: 0=BF16_FA2, 1=SAGE_INT8 (default), 2/3 reserved -- A/B switchable via CLI.
+    lib.fdit_flux3_set_attn_mode(eng, ctypes.c_int32(attn_mode), ctypes.c_float(0.0),
+                                 ctypes.c_int32(1))
 
     d_x_bf16 = cu_alloc(cudart, n_lat * 2)
     d_x_f32 = cu_alloc(cudart, n_lat * 4)
@@ -527,6 +530,22 @@ def sample_image_cond(lib, cudart, ckpt_path, ref_u8, txt_bin, txt_len, steps, s
         lib.fdit_flux3_destroy(eng)
         eng.value = 0
 
+    # Fail-loud eraser check: an enabled eraser that applied nothing is a silent-bypass bug.
+    if eraser is not None and stats_out is not None:
+        bc = stats_out.get("before_clear", {})
+        ac = stats_out.get("after_clear", {})
+        print(f"[eraser] extra_vram_bytes before_clear={bc.get('extra_vram_bytes', 'n/a')} "
+              f"after_clear={ac.get('extra_vram_bytes', 'n/a')}", flush=True)
+        if bc.get("applied_steps", 0) <= 0 or bc.get("applied_blocks", 0) <= 0:
+            raise RuntimeError(
+                "Attentive Eraser enabled but silently bypassed "
+                f"(applied_steps={bc.get('applied_steps')}, "
+                f"applied_blocks={bc.get('applied_blocks')}): " + json.dumps(stats_out))
+        if ac.get("extra_vram_bytes", -1) != 0:
+            raise RuntimeError(
+                f"eraser VRAM not released after clear "
+                f"(after={ac.get('extra_vram_bytes')}): " + json.dumps(stats_out))
+
     # Decode output latent via native Flux2 VAE.
     vae = ctypes.c_void_p(0)
     check_rc("fdit_flux2_vae_create", lib.fdit_flux2_vae_create(F3_VAE.encode(), ctypes.byref(vae)))
@@ -549,6 +568,8 @@ def main():
     ap.add_argument("--out-dir", default=str(OUT_DEFAULT))
     ap.add_argument("--self-check-abi", action="store_true",
                     help="CPU-only ABI verification (no GPU alloc!), then exit 0")
+    ap.add_argument("--attn-mode", type=int, choices=[0, 1, 2, 3], default=1,
+                    help="attention backend: 0=BF16_FA2, 1=SAGE_INT8 (default), 2/3 reserved")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("encode")
     p_luna = sub.add_parser("erase_luna")
@@ -556,9 +577,13 @@ def main():
                         choices=["baseline", "aas_ss", "aas_ss_sarg",
                                  "lanpaint_aas_ss_sarg"],
                         help="run a single variant so each GPU burst stays <=85s")
-    sub.add_parser("inpaint_upload")
-    sub.add_parser("outpaint_cuna")
+    p_upload = sub.add_parser("inpaint_upload")
+    p_cuna = sub.add_parser("outpaint_cuna")
     sub.add_parser("sheets")
+    for sp in (p_luna, p_upload, p_cuna):
+        # Allow `subcmd --attn-mode N` without clobbering the top-level default.
+        sp.add_argument("--attn-mode", type=int, choices=[0, 1, 2, 3],
+                        default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -577,11 +602,11 @@ def main():
     if args.cmd == "encode":
         cmd_encode(out_dir)
     elif args.cmd == "erase_luna":
-        cmd_erase_luna(lib, cudart, out_dir, variant=args.variant)
+        cmd_erase_luna(lib, cudart, out_dir, variant=args.variant, attn_mode=args.attn_mode)
     elif args.cmd == "inpaint_upload":
-        cmd_inpaint_upload(lib, cudart, out_dir)
+        cmd_inpaint_upload(lib, cudart, out_dir, attn_mode=args.attn_mode)
     elif args.cmd == "outpaint_cuna":
-        cmd_outpaint_cuna(lib, cudart, out_dir)
+        cmd_outpaint_cuna(lib, cudart, out_dir, attn_mode=args.attn_mode)
     elif args.cmd == "sheets":
         cmd_sheets(out_dir)
     return 0
@@ -628,7 +653,7 @@ def _luna_mask(lat_h, lat_w):
     return m
 
 
-def cmd_erase_luna(lib, cudart, out_dir: Path, variant=None):
+def cmd_erase_luna(lib, cudart, out_dir: Path, variant=None, attn_mode=1):
     src = _load_photo(PHOTO_LUNA)
     src, _ = mod16_pad_crop(src)
     H, W = src.shape[:2]
@@ -660,7 +685,7 @@ def cmd_erase_luna(lib, cudart, out_dir: Path, variant=None):
         stats = {}
         t0 = time.perf_counter()
         u8 = _sample_and_decode(lib, cudart, F3_SD, src, txt_bin, txt_len, 16, 42,
-                                stats_out=stats, **kw)
+                                stats_out=stats, attn_mode=attn_mode, **kw)
         ms = (time.perf_counter() - t0) * 1e3
         Image.fromarray(u8).save(out_dir / f"e1v2c_luna_{name}.png")
         variants[name] = {"ms": round(ms, 1), **stats}
@@ -676,9 +701,10 @@ def cmd_erase_luna(lib, cudart, out_dir: Path, variant=None):
     stats_path.write_text(json.dumps(merged, indent=2))
 
 
-def cmd_inpaint_upload(lib, cudart, out_dir: Path):
+def cmd_inpaint_upload(lib, cudart, out_dir: Path, attn_mode=1):
     src = _load_photo(PHOTO_UPLOAD)
-    src, _ = mod16_pad_crop(src)
+    orig_h, orig_w = src.shape[:2]      # record BEFORE mod-16 padding (e.g. 1024x700)
+    src, _ = mod16_pad_crop(src)        # e.g. -> 1024x704; crop back after decode
     H, W = src.shape[:2]
     lat_h, lat_w = H // 16, W // 16
     txt_bin, txt_len = _te_bin(out_dir, "upload")
@@ -691,12 +717,15 @@ def cmd_inpaint_upload(lib, cudart, out_dir: Path):
     stats = {}
     u8 = _sample_and_decode(lib, cudart, F3_SD, src, txt_bin, txt_len, 16, 7, stats_out=stats,
                             eraser={"cfg": ecfg, "mask_lat": mask_lat},
-                            sarg={"rm_guidance_scale": 1.0, "diff_clip": 2.0}, lanpaint=lp)
+                            sarg={"rm_guidance_scale": 1.0, "diff_clip": 2.0}, lanpaint=lp,
+                            attn_mode=attn_mode)
+    u8 = u8[:orig_h, :orig_w]           # kill the mod-16 pad strip (no-op if already mod-16)
+    stats["orig_shape"] = [int(orig_h), int(orig_w)]
     Image.fromarray(u8).save(out_dir / "e1v2c_upload_result.png")
     (out_dir / "inpaint_upload_stats.json").write_text(json.dumps(stats, indent=2))
 
 
-def cmd_outpaint_cuna(lib, cudart, out_dir: Path):
+def cmd_outpaint_cuna(lib, cudart, out_dir: Path, attn_mode=1):
     src = _load_photo(PHOTO_CUNA_SRC)
     require_file(PHOTO_CUNA_SRC)
     H, W = src.shape[:2]
@@ -716,7 +745,9 @@ def cmd_outpaint_cuna(lib, cudart, out_dir: Path):
         for c in list(range(256 // 16)) + list(range(1280 // 16, lw)):
             mask_lat[r * lw + c] = 1.0
     u8 = _sample_and_decode(lib, cudart, F3_SD, canvas, txt_bin, txt_len, 16, 42,
-                            lanpaint=lp, eraser={"cfg": _default_eraser(lib), "mask_lat": mask_lat})
+                            stats_out={},  # enforce applied_steps>0 & vram==0 assertions
+                            lanpaint=lp, eraser={"cfg": _default_eraser(lib), "mask_lat": mask_lat},
+                            attn_mode=attn_mode)
     Image.fromarray(u8).save(out_dir / "e1v2c_cuna_outpaint_1536x1024.png")
 
 
@@ -729,14 +760,13 @@ def _default_eraser(lib):
 def cmd_sheets(out_dir: Path):
     # CPU-only quantitative metrics + contact sheets (see reference harness conventions).
     metrics = {}
-    for tag in ("luna", "cuna", "upload"):
-        src_p = {"luna": PHOTO_LUNA, "cuna": PHOTO_CUNA_SRC, "upload": PHOTO_UPLOAD}[tag]
-        res_p = out_dir / {"luna": "e1v2c_luna_aas_ss_sarg.png", "cuna": "e1v2c_cuna_outpaint_1536x1024.png",
-                           "upload": "e1v2c_upload_result.png"}[tag]
-        if not res_p.exists():
-            print(f"[sheets] skip {tag}: {res_p} missing", flush=True)
-            continue
-        src = np.asarray(Image.open(require_file(src_p)).convert("RGB")).astype(np.float32) / 255.0
+
+    def sha256_of(p: Path) -> str:
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    def entry_for(tag: str, res_p: Path, src_p: str):
+        src_im = Image.open(require_file(src_p)).convert("RGB")
+        src = np.asarray(src_im).astype(np.float32) / 255.0
         res = np.asarray(Image.open(res_p).convert("RGB")).astype(np.float32) / 255.0
         if tag == "cuna":
             # Compare only the untouched center strip of the outpainted canvas.
@@ -748,8 +778,12 @@ def cmd_sheets(out_dir: Path):
         lab_s = _srgb_to_lab(src)
         lab_r = _srgb_to_lab(res)
         de = np.sqrt(((lab_s - lab_r) ** 2).sum(-1))
-        hf_s = _hf_ratio(src)
-        hf_r = _hf_ratio(res)
+        e = {
+            "dE00_mean": float(de.mean()), "dE00_p90": float(np.percentile(de, 90)),
+            "HF_ratio_src": float(_hf_ratio(src)), "HF_ratio_res": float(_hf_ratio(res)),
+            "sha256": sha256_of(res_p),
+            "orig_shape": [int(src_im.height), int(src_im.width)],
+        }
         # 0-ULP check applies only where the edit mask is zero (untouched pixels).
         keep = np.ones((h, w), dtype=bool)
         if tag in ("luna", "upload"):
@@ -757,15 +791,43 @@ def cmd_sheets(out_dir: Path):
             lm = _luna_mask(lh, lw) if tag == "luna" else _upload_fg_mask(lh, lw)
             keep = np.kron(lm.reshape(lh, lw), np.ones((16, 16))) < 0.5
             keep = keep[:h, :w]
-        metrics[tag] = {
-            "dE00_mean": float(de.mean()), "dE00_p90": float(np.percentile(de, 90)),
-            "HF_ratio_src": float(hf_s), "HF_ratio_res": float(hf_r),
-            "untouched_0ulp": bool(np.array_equal(src[keep], res[keep])),
-        }
+        e["untouched_0ulp"] = bool(np.array_equal(src[keep], res[keep]))
+        return e, res
+
+    # LUNA: per-variant metrics for EVERY variant (not just one entry).
+    base_p = out_dir / "e1v2c_luna_baseline.png"
+    luna_base = (np.asarray(Image.open(base_p).convert("RGB")).astype(np.float32) / 255.0
+                 if base_p.exists() else None)
+    for vname in ("baseline", "aas_ss", "aas_ss_sarg", "lanpaint_aas_ss_sarg"):
+        res_p = out_dir / f"e1v2c_luna_{vname}.png"
+        if not res_p.exists():
+            print(f"[sheets] skip luna_{vname}: {res_p} missing", flush=True)
+            continue
+        e, res = entry_for("luna", res_p, PHOTO_LUNA)
+        if vname == "baseline":
+            e["diff_vs_baseline_mean"] = 0.0 if luna_base is not None else None
+        elif luna_base is not None:
+            bh = min(res.shape[0], luna_base.shape[0])
+            bw = min(res.shape[1], luna_base.shape[1])
+            e["diff_vs_baseline_mean"] = float(
+                np.abs(res[:bh, :bw] - luna_base[:bh, :bw]).mean())
+        else:
+            e["diff_vs_baseline_mean"] = None
+        metrics[f"luna_{vname}"] = e
+
+    # CUNA + upload keep their original entries, now with clear orig_shape labels.
+    for tag, res_name in (("cuna", "e1v2c_cuna_outpaint_1536x1024.png"),
+                          ("upload", "e1v2c_upload_result.png")):
+        res_p = out_dir / res_name
+        if not res_p.exists():
+            print(f"[sheets] skip {tag}: {res_p} missing", flush=True)
+            continue
+        e, _ = entry_for(tag, res_p, {"cuna": PHOTO_CUNA_SRC, "upload": PHOTO_UPLOAD}[tag])
+        metrics[tag] = e
     (out_dir / "e1v2c_metrics.json").write_text(json.dumps(metrics, indent=2))
 
     def sheet(name, panels):
-        gap, hdr, footer = 8, 34, 26  # title pad on top; footer pad under labels
+        gap, hdr, footer = 8, 34, 30  # title pad on top; footer pad under labels (zero clipping)
         pw = max(im.width for _, im, _ in panels)
         ph = max(im.height for _, im, _ in panels)
         s = Image.new("RGB", (pw * len(panels) + gap * (len(panels) + 1),
@@ -779,7 +841,8 @@ def cmd_sheets(out_dir: Path):
         return s
 
     try:
-        panels = []
+        panels = [("Source", Image.open(require_file(PHOTO_LUNA)).convert("RGB"),
+                   (150, 175, 210))]
         for label, p in [("Baseline E1-v2", "e1v2c_luna_baseline.png"),
                          ("AAS+SS", "e1v2c_luna_aas_ss.png"),
                          ("AAS+SS+SARG", "e1v2c_luna_aas_ss_sarg.png"),
@@ -787,7 +850,7 @@ def cmd_sheets(out_dir: Path):
             fp = out_dir / p
             if fp.exists():
                 panels.append((label, Image.open(fp).convert("RGB"), (90, 200, 140)))
-        if panels:
+        if len(panels) > 1:  # skip Source-only sheet
             sheet("E1-v2c CAFE LUNA erase proof", panels).save(out_dir / "e1v2c_cafe_luna_sheet.png")
     except Exception as e:  # noqa: BLE001 - sheets are best-effort after metrics
         print(f"[sheets] luna sheet skipped: {e}", flush=True)
