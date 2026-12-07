@@ -22,6 +22,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <new>
 #include <string>
@@ -36,6 +39,27 @@ constexpr float   kHalfPi     = 1.57079632679489661923f;
 constexpr float   kGnEps      = 1e-5f; /* PyTorch nn.GroupNorm default eps */
 constexpr size_t  kLtWsBytes  = 8u * 1024u * 1024u;
 constexpr int32_t kIm2ColMaxRows = 65536; /* chunk im2col rows so 1024^2 stays compact in VRAM! */
+
+struct StreamSyncGuard {
+    cudaStream_t stream = nullptr;
+    bool active = false;
+    explicit StreamSyncGuard(cudaStream_t s) : stream(s), active(true) {}
+    void disarm() { active = false; }
+    ~StreamSyncGuard() {
+        if (active) (void)cudaStreamSynchronize(stream);
+    }
+    StreamSyncGuard(const StreamSyncGuard&) = delete;
+    StreamSyncGuard& operator=(const StreamSyncGuard&) = delete;
+};
+
+static inline bool ptr_ranges_overlap(const void* a, size_t a_bytes,
+                                      const void* b, size_t b_bytes) {
+    if (!a || !b || a_bytes == 0u || b_bytes == 0u) return false;
+    const std::uintptr_t ua = reinterpret_cast<std::uintptr_t>(a);
+    const std::uintptr_t ub = reinterpret_cast<std::uintptr_t>(b);
+    if (ua <= ub) return (ub - ua) < a_bytes;
+    return (ua - ub) < b_bytes;
+}
 
 struct DevBuf {
     void* ptr = nullptr;
@@ -180,7 +204,7 @@ static __device__ __forceinline__ uint16_t ad_store_f16(float x) {
 
 static __device__ __forceinline__ float ad_linear_to_srgb(float x) {
     x = ad_clamp01(x);
-    return (x <= 0.0031308f) ? (12.92f * x) : (1.055f * __powf(x, 1.0f / 2.4f) - 0.055f);
+    return ad_clamp01((x <= 0.0031308f) ? (12.92f * x) : (1.055f * __powf(x, 1.0f / 2.4f) - 0.055f));
 }
 
 /* ---- AlphaAnything BlockTriangularAlphaDecoder CUDA Kernels (STACK:0 LOCAL:0) ---- */
@@ -240,7 +264,7 @@ __global__ void ad_groupnorm_nchw_f32_kernel(
         const int32_t lc = static_cast<int32_t>(i / HW);
         float v = (xg[i] - mean) * inv_std * gamma[c0 + lc] + beta[c0 + lc];
         if constexpr (kSilu) {
-            v = v / (1.0f + __expf(-v));
+            v = (v < -88.0f) ? 0.0f : (v / (1.0f + __expf(-v)));
         }
         yg[i] = v;
     }
@@ -340,8 +364,8 @@ __global__ void ad_cross_attn_d32_nchw_f32_kernel(
         const float kv = k_nchw[ch_row + ki];
         float dot = ad_warp_sum(qv * kv) * scale;
         float m_new = fmaxf(m_max, dot);
-        float a = isfinite(m_max) ? __expf(m_max - m_new) : 0.0f;
-        float p = __expf(dot - m_new);
+        float a = (isfinite(m_max) && isfinite(m_new)) ? __expf(m_max - m_new) : 0.0f;
+        float p = (isfinite(dot) && isfinite(m_new)) ? __expf(dot - m_new) : 0.0f;
         o_acc = o_acc * a + p * v_nchw[ch_row + ki];
         l_sum = l_sum * a + p;
         m_max = m_new;
@@ -385,7 +409,8 @@ __global__ void ad_cross_attn_generic_nchw_f32_kernel(
             const int64_t r = static_cast<int64_t>(c0 + d) * N;
             acc = fmaf(q_nchw[r + qi], k_nchw[r + ki], acc);
         }
-        float p = __expf(ad_warp_sum(acc) * scale - m_max);
+        const float dot = ad_warp_sum(acc) * scale;
+        float p = (isfinite(dot) && isfinite(m_max)) ? __expf(dot - m_max) : 0.0f;
         l_sum += p;
         for (int32_t d = lane; d < head_dim; d += 32) {
             const int64_t r = static_cast<int64_t>(c0 + d) * N;
@@ -757,11 +782,22 @@ static bool upload_f32(
     fdit_alpha_decoder* dec,
     const fdit::MappedFile& mf, uint64_t data_base,
     const std::unordered_map<std::string, fdit::StTensorInfo>& tmap,
-    const std::string& key, uint64_t exp_numel,
+    const std::string& key, std::initializer_list<int64_t> exp_shape,
     float** out_ptr, float* out_scalar = nullptr)
 {
     auto it = tmap.find(key);
     if (it == tmap.end()) return false;
+    const auto& shape = it->second.shape;
+    if (shape.size() != exp_shape.size()) return false;
+    uint64_t exp_numel = 1ULL;
+    size_t ax = 0;
+    for (int64_t d : exp_shape) {
+        if (d <= 0 || shape[ax] != d) return false;
+        const uint64_t ud = static_cast<uint64_t>(d);
+        if (exp_numel > UINT64_MAX / ud) return false;
+        exp_numel *= ud;
+        ++ax;
+    }
     uint64_t n = 0;
     if (!tensor_bytes_exact(it->second, n) || n != exp_numel) return false;
     std::vector<float> hv;
@@ -769,6 +805,7 @@ static bool upload_f32(
         return false;
     dec->info.num_tensors_loaded++;
     if (out_scalar) {
+        if (hv.size() != 1u) return false;
         *out_scalar = hv[0];
         return true;
     }
@@ -791,20 +828,26 @@ static bool load_gn(
     const std::string& stem, int32_t c, GnW& out)
 {
     out.c = c;
-    return upload_f32(d, mf, db, tm, stem + ".weight", static_cast<uint64_t>(c), &out.w) &&
-           upload_f32(d, mf, db, tm, stem + ".bias",   static_cast<uint64_t>(c), &out.b);
+    return upload_f32(d, mf, db, tm, stem + ".weight", {static_cast<int64_t>(c)}, &out.w) &&
+           upload_f32(d, mf, db, tm, stem + ".bias",   {static_cast<int64_t>(c)}, &out.b);
 }
 
 static bool load_conv(
     fdit_alpha_decoder* d, const fdit::MappedFile& mf, uint64_t db,
     const std::unordered_map<std::string, fdit::StTensorInfo>& tm,
-    const std::string& stem, int32_t co, int32_t ci, int32_t k, bool has_bias, ConvW& out)
+    const std::string& stem, int32_t co, int32_t ci, int32_t k, bool has_bias, bool is_3d, ConvW& out)
 {
     out.co = co; out.ci = ci; out.k = k;
-    const uint64_t wn = static_cast<uint64_t>(co) * static_cast<uint64_t>(ci) * static_cast<uint64_t>(k * k);
-    if (!upload_f32(d, mf, db, tm, stem + ".weight", wn, &out.w)) return false;
+    const bool w_ok = is_3d
+        ? upload_f32(d, mf, db, tm, stem + ".weight",
+                     {static_cast<int64_t>(co), static_cast<int64_t>(ci), 1LL,
+                      static_cast<int64_t>(k), static_cast<int64_t>(k)}, &out.w)
+        : upload_f32(d, mf, db, tm, stem + ".weight",
+                     {static_cast<int64_t>(co), static_cast<int64_t>(ci),
+                      static_cast<int64_t>(k), static_cast<int64_t>(k)}, &out.w);
+    if (!w_ok) return false;
     if (has_bias) {
-        if (!upload_f32(d, mf, db, tm, stem + ".bias", static_cast<uint64_t>(co), &out.b)) return false;
+        if (!upload_f32(d, mf, db, tm, stem + ".bias", {static_cast<int64_t>(co)}, &out.b)) return false;
     }
     return true;
 }
@@ -815,9 +858,9 @@ static bool load_resblk(
     const std::string& stem, int32_t c, ResBlkW& out)
 {
     return load_gn(d, mf, db, tm, stem + ".norm1", c, out.n1) &&
-           load_conv(d, mf, db, tm, stem + ".conv1", c, c, 3, true, out.c1) &&
+           load_conv(d, mf, db, tm, stem + ".conv1", c, c, 3, true, true, out.c1) &&
            load_gn(d, mf, db, tm, stem + ".norm2", c, out.n2) &&
-           load_conv(d, mf, db, tm, stem + ".conv2", c, c, 3, true, out.c2);
+           load_conv(d, mf, db, tm, stem + ".conv2", c, c, 3, true, true, out.c2);
 }
 
 static bool load_locon(
@@ -825,8 +868,8 @@ static bool load_locon(
     const std::unordered_map<std::string, fdit::StTensorInfo>& tm,
     const std::string& stem, int32_t rgb_c, int32_t out_c, int32_t rank, LoConW& out)
 {
-    return load_conv(d, mf, db, tm, stem + ".lora_A", rank, rgb_c, 1, false, out.a) &&
-           load_conv(d, mf, db, tm, stem + ".lora_B", out_c, rank, 3, false, out.b);
+    return load_conv(d, mf, db, tm, stem + ".lora_A", rank, rgb_c, 1, false, true, out.a) &&
+           load_conv(d, mf, db, tm, stem + ".lora_B", out_c, rank, 3, false, true, out.b);
 }
 
 static cudaError_t run_conv_nchw(
@@ -969,9 +1012,9 @@ FDIT_API int32_t fdit_alpha_decoder_create(
         dec->info.injection_alpha = (isfinite(injection_alpha) && injection_alpha > 0.0f)
                                         ? injection_alpha : static_cast<float>(rank);
 
-        if (!load_conv(dec.get(), mf, db, tm, "alpha_init.proj", sc[0], rgb_in, 1, true, dec->init_proj) ||
+        if (!load_conv(dec.get(), mf, db, tm, "alpha_init.proj", sc[0], rgb_in, 1, true, true, dec->init_proj) ||
             !load_gn(dec.get(), mf, db, tm, "alpha_init.norm", sc[0], dec->init_norm) ||
-            !load_conv(dec.get(), mf, db, tm, "alpha_init.spatial", sc[0], sc[0], 3, true, dec->init_spatial))
+            !load_conv(dec.get(), mf, db, tm, "alpha_init.spatial", sc[0], sc[0], 3, true, true, dec->init_spatial))
             return -7;
 
         /* mid_stage */
@@ -981,16 +1024,17 @@ FDIT_API int32_t fdit_alpha_decoder_create(
             if (!load_resblk(dec.get(), mf, db, tm, "mid_stage.blocks." + std::to_string(j),
                              sc[0], dec->mid.blk[j])) return -7;
         }
-        if (!upload_f32(dec.get(), mf, db, tm, "mid_stage.injection_gate", 1ULL, nullptr, &dec->mid.gate))
+        if (!upload_f32(dec.get(), mf, db, tm, "mid_stage.injection_gate", {}, nullptr, &dec->mid.gate) ||
+            !std::isfinite(dec->mid.gate))
             return -7;
         dec->info.stage_gates[0] = dec->mid.gate;
         const std::string cap = "mid_stage.cross_attention.";
         if (!load_gn(dec.get(), mf, db, tm, cap + "alpha_norm", sc[0], dec->mid.ca.a_norm) ||
             !load_gn(dec.get(), mf, db, tm, cap + "rgb_norm", rgb_in, dec->mid.ca.r_norm) ||
-            !load_conv(dec.get(), mf, db, tm, cap + "to_q", sc[0], sc[0], 1, true, dec->mid.ca.q) ||
-            !load_conv(dec.get(), mf, db, tm, cap + "to_k", sc[0], rgb_in, 1, true, dec->mid.ca.k) ||
-            !load_conv(dec.get(), mf, db, tm, cap + "to_v", sc[0], rgb_in, 1, true, dec->mid.ca.v) ||
-            !load_conv(dec.get(), mf, db, tm, cap + "to_out", sc[0], sc[0], 1, true, dec->mid.ca.out))
+            !load_conv(dec.get(), mf, db, tm, cap + "to_q", sc[0], sc[0], 1, true, false, dec->mid.ca.q) ||
+            !load_conv(dec.get(), mf, db, tm, cap + "to_k", sc[0], rgb_in, 1, true, false, dec->mid.ca.k) ||
+            !load_conv(dec.get(), mf, db, tm, cap + "to_v", sc[0], rgb_in, 1, true, false, dec->mid.ca.v) ||
+            !load_conv(dec.get(), mf, db, tm, cap + "to_out", sc[0], sc[0], 1, true, false, dec->mid.ca.out))
             return -7;
 
         /* up_stages[0..3] */
@@ -999,13 +1043,14 @@ FDIT_API int32_t fdit_alpha_decoder_create(
             const std::string sp = "up_stages." + std::to_string(s) + ".";
             const int32_t cin = sc[s], cout = sc[s + 1];
             us.has_trans = (cin != cout);
-            if (us.has_trans && !load_conv(dec.get(), mf, db, tm, sp + "transition", cout, cin, 3, true, us.trans))
+            if (us.has_trans && !load_conv(dec.get(), mf, db, tm, sp + "transition", cout, cin, 3, true, true, us.trans))
                 return -7;
             for (int j = 0; j < 3; ++j) {
                 if (!load_locon(dec.get(), mf, db, tm, sp + "injections." + std::to_string(j),
                                 up_rgb_c[s], cout, rank, us.inj[j])) return -7;
             }
-            if (!upload_f32(dec.get(), mf, db, tm, sp + "injection_gate", 1ULL, nullptr, &us.gate))
+            if (!upload_f32(dec.get(), mf, db, tm, sp + "injection_gate", {}, nullptr, &us.gate) ||
+                !std::isfinite(us.gate))
                 return -7;
             dec->info.stage_gates[s + 1] = us.gate;
             for (int j = 0; j < 2; ++j) {
@@ -1013,15 +1058,16 @@ FDIT_API int32_t fdit_alpha_decoder_create(
                                  cout, us.blk[j])) return -7;
             }
             us.has_up = (tm.find(sp + "upsample.conv.weight") != tm.end());
-            if (us.has_up && !load_conv(dec.get(), mf, db, tm, sp + "upsample.conv", cout, cout, 3, true, us.up_conv))
+            if (us.has_up != (s < 3)) return -7;
+            if (us.has_up && !load_conv(dec.get(), mf, db, tm, sp + "upsample.conv", cout, cout, 3, true, true, us.up_conv))
                 return -7;
         }
 
         /* ea_score_head */
-        if (!load_conv(dec.get(), mf, db, tm, "ea_score_head.input", head_c, sc[4], 3, true, dec->head_in) ||
+        if (!load_conv(dec.get(), mf, db, tm, "ea_score_head.input", head_c, sc[4], 3, true, true, dec->head_in) ||
             !load_resblk(dec.get(), mf, db, tm, "ea_score_head.blocks.0", head_c, dec->head_blk[0]) ||
             !load_resblk(dec.get(), mf, db, tm, "ea_score_head.blocks.1", head_c, dec->head_blk[1]) ||
-            !load_conv(dec.get(), mf, db, tm, "ea_score_head.output", 1, head_c, 3, true, dec->head_out))
+            !load_conv(dec.get(), mf, db, tm, "ea_score_head.output", 1, head_c, 3, true, true, dec->head_out))
             return -7;
 
         dec->info.load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1064,17 +1110,29 @@ FDIT_API int32_t fdit_alpha_decoder_run_from_taps_f32(
         const int32_t H2 = base_h * 4, W2 = base_w * 4;
         const int32_t H3 = base_h * 8, W3 = base_w * 8;
         const size_t full_px = static_cast<size_t>(H3) * static_cast<size_t>(W3);
-        const size_t max_ch = static_cast<size_t>(std::max({sc[0], sc[1], sc[2], sc[3], sc[4], hc}));
+        const size_t out_bytes = full_px * sizeof(float);
+        if (out_alpha_f32 && out_score_f32 &&
+            ptr_ranges_overlap(out_alpha_f32, out_bytes, out_score_f32, out_bytes)) {
+            return -2;
+        }
+        const size_t max_ch = static_cast<size_t>(std::max({sc[0], sc[1], sc[2], sc[3], sc[4], hc, rank}));
+        const size_t max_rgb_ci = static_cast<size_t>(std::max({
+            dec->info.rgb_conv_in_ch,
+            dec->up[0].inj[0].a.ci,
+            dec->up[1].inj[0].a.ci,
+            dec->up[2].inj[0].a.ci,
+            dec->up[3].inj[0].a.ci,
+        }));
 
         /* Scratch buffers sized for largest spatial stage (freed automatically on return -> 0 B leak!). */
         const size_t feat_elems = std::max({
             static_cast<size_t>(sc[0]) * H0 * W0,
             static_cast<size_t>(sc[1]) * H1 * W1,
             static_cast<size_t>(sc[2]) * H2 * W2,
-            static_cast<size_t>(std::max(sc[4], hc)) * full_px,
+            static_cast<size_t>(std::max({sc[3], sc[4], hc})) * full_px,
         });
         const size_t chunk_px = static_cast<size_t>(std::min<int64_t>(kIm2ColMaxRows, static_cast<int64_t>(full_px)));
-        const size_t max_ci_k2 = std::max<size_t>(static_cast<size_t>(dec->info.rgb_conv_in_ch), max_ch * 9u);
+        const size_t max_ci_k2 = std::max<size_t>(max_rgb_ci, max_ch * 9u);
 
         DevBuf d_a, d_b, d_c, d_rank, d_col, d_gemm, d_tap_stage, d_score;
         if (d_a.alloc(feat_elems * sizeof(float)) != cudaSuccess ||
@@ -1083,17 +1141,22 @@ FDIT_API int32_t fdit_alpha_decoder_run_from_taps_f32(
             d_rank.alloc(static_cast<size_t>(rank) * full_px * sizeof(float)) != cudaSuccess ||
             d_col.alloc(max_ci_k2 * chunk_px * sizeof(float)) != cudaSuccess ||
             d_gemm.alloc(max_ch * chunk_px * sizeof(float)) != cudaSuccess ||
-            d_score.alloc(full_px * sizeof(float)) != cudaSuccess) {
+            d_score.alloc(out_bytes) != cudaSuccess) {
             return -3;
         }
 
         const size_t max_tap_elems = std::max({
-            static_cast<size_t>(dec->info.rgb_conv_in_ch) * H1 * W1,
-            static_cast<size_t>(256) * H2 * W2,
-            static_cast<size_t>(128) * full_px,
+            static_cast<size_t>(dec->info.rgb_conv_in_ch) * H0 * W0,
+            static_cast<size_t>(dec->up[0].inj[0].a.ci)   * H0 * W0,
+            static_cast<size_t>(dec->up[1].inj[0].a.ci)   * H1 * W1,
+            static_cast<size_t>(dec->up[2].inj[0].a.ci)   * H2 * W2,
+            static_cast<size_t>(dec->up[3].inj[0].a.ci)   * H3 * W3,
         });
         if (!taps->taps_are_device && d_tap_stage.alloc(max_tap_elems * sizeof(float)) != cudaSuccess)
             return -3;
+
+        /* Declared AFTER all DevBuf locals so destructor drains stream BEFORE cudaFree on any exit. */
+        StreamSyncGuard sync_guard(stream);
 
         auto get_tap = [&](const float* ptr, int32_t c, int32_t h, int32_t w, const float*& out_dev) -> cudaError_t {
             if (taps->taps_are_device) { out_dev = ptr; return cudaSuccess; }
@@ -1130,14 +1193,14 @@ FDIT_API int32_t fdit_alpha_decoder_run_from_taps_f32(
             const int32_t N0 = H0 * W0;
             const int32_t rc = dec->info.rgb_conv_in_ch;
             DevBuf d_q, d_k, d_v, d_rn;
+            StreamSyncGuard ca_sync(stream);
             if (d_q.alloc(static_cast<size_t>(sc[0]) * N0 * sizeof(float)) != cudaSuccess ||
                 d_k.alloc(static_cast<size_t>(sc[0]) * N0 * sizeof(float)) != cudaSuccess ||
                 d_v.alloc(static_cast<size_t>(sc[0]) * N0 * sizeof(float)) != cudaSuccess ||
                 d_rn.alloc(static_cast<size_t>(rc) * N0 * sizeof(float)) != cudaSuccess) {
-                (void)cudaStreamSynchronize(stream);
                 return -3;
             }
-            e = get_tap(taps->rgb_mid[1], rc, H0, W0, tp); if (e != cudaSuccess) { (void)cudaStreamSynchronize(stream); return -10; }
+            e = get_tap(taps->rgb_mid[1], rc, H0, W0, tp); if (e != cudaSuccess) return -10;
             ad_groupnorm_nchw_f32_kernel<false><<<static_cast<uint32_t>(group_count(sc[0])), 256, 0, stream>>>(
                 fa, dec->mid.ca.a_norm.w, dec->mid.ca.a_norm.b, fb, sc[0], N0, group_count(sc[0]), kGnEps);
             ad_groupnorm_nchw_f32_kernel<false><<<static_cast<uint32_t>(group_count(rc)), 256, 0, stream>>>(
@@ -1145,7 +1208,7 @@ FDIT_API int32_t fdit_alpha_decoder_run_from_taps_f32(
             e = run_conv_nchw(dec, dec->mid.ca.q, fb, static_cast<float*>(d_q.ptr), H0, W0, col, gm, 1.0f, false, stream);
             if (e == cudaSuccess) e = run_conv_nchw(dec, dec->mid.ca.k, static_cast<float*>(d_rn.ptr), static_cast<float*>(d_k.ptr), H0, W0, col, gm, 1.0f, false, stream);
             if (e == cudaSuccess) e = run_conv_nchw(dec, dec->mid.ca.v, static_cast<float*>(d_rn.ptr), static_cast<float*>(d_v.ptr), H0, W0, col, gm, 1.0f, false, stream);
-            if (e != cudaSuccess) { (void)cudaStreamSynchronize(stream); return -10; }
+            if (e != cudaSuccess) return -10;
             const int32_t hd = sc[0] / dec->info.attention_heads;
             dim3 cg(static_cast<uint32_t>(N0), static_cast<uint32_t>(dec->info.attention_heads));
             if (hd == 32) {
@@ -1159,6 +1222,7 @@ FDIT_API int32_t fdit_alpha_decoder_run_from_taps_f32(
             }
             e = run_conv_nchw(dec, dec->mid.ca.out, fb, fa, H0, W0, col, gm, 1.0f, true, stream);
             cudaError_t es = cudaStreamSynchronize(stream); /* wait before freeing scoped d_q/d_k/d_v/d_rn */
+            ca_sync.disarm();
             if (e != cudaSuccess || es != cudaSuccess) return -10;
         }
         e = run_resblk_inplace(dec, dec->mid.blk[1], fa, fb, fc, col, gm, H0, W0, stream); if (e != cudaSuccess) return -10;
@@ -1218,7 +1282,11 @@ FDIT_API int32_t fdit_alpha_decoder_run_from_taps_f32(
                 }
             }
         }
-        if (cudaStreamSynchronize(stream) != cudaSuccess) return -10;
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            sync_guard.disarm();
+            return -10;
+        }
+        sync_guard.disarm();
         dec->info.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return 0;
     } catch (...) {
@@ -1232,8 +1300,11 @@ FDIT_API int32_t fdit_alpha_decoder_ea_score_to_alpha_f32(
 {
     if (!score_f32 || !alpha_f32 || n < 0) return -1;
     if (n == 0) return 0;
+    if (static_cast<uint64_t>(n) > static_cast<uint64_t>(SIZE_MAX) / sizeof(float)) return -2;
+    const size_t nb = static_cast<size_t>(n) * sizeof(float);
+    if (score_f32 != alpha_f32 && ptr_ranges_overlap(score_f32, nb, alpha_f32, nb)) return -2;
     try {
-        uint32_t g = static_cast<uint32_t>(std::min<int64_t>((n + 255) / 256, 65535));
+        uint32_t g = static_cast<uint32_t>(std::min<int64_t>((n - 1) / 256 + 1, 65535));
         ad_ea_score_to_alpha_f32_kernel<<<g, 256, 0, stream>>>(score_f32, alpha_f32, n);
         return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
     } catch (...) {
@@ -1253,8 +1324,17 @@ FDIT_API int32_t fdit_alpha_premultiply_f16(
 {
     if (!in_f16 || !out_rgba_f16 || width <= 0 || height <= 0 ||
         width > kMaxImgDim || height > kMaxImgDim) return -1;
+    const int64_t n = static_cast<int64_t>(width) * height;
+    const size_t out_b = static_cast<size_t>(n) * 4u * sizeof(uint16_t);
+    if (alpha_f32_opt != nullptr) {
+        const size_t in_b = static_cast<size_t>(n) * 3u * sizeof(uint16_t);
+        const size_t a_b  = static_cast<size_t>(n) * sizeof(float);
+        if (ptr_ranges_overlap(in_f16, in_b, out_rgba_f16, out_b) ||
+            ptr_ranges_overlap(alpha_f32_opt, a_b, out_rgba_f16, out_b)) return -2;
+    } else if (in_f16 != out_rgba_f16 && ptr_ranges_overlap(in_f16, out_b, out_rgba_f16, out_b)) {
+        return -2;
+    }
     try {
-        const int64_t n = static_cast<int64_t>(width) * height;
         uint32_t g = static_cast<uint32_t>(std::min<int64_t>((n + 255) / 256, 65535));
         ad_premultiply_f16_kernel<<<g, 256, 0, stream>>>(
             static_cast<const uint16_t*>(in_f16), alpha_f32_opt,
@@ -1271,9 +1351,12 @@ FDIT_API int32_t fdit_alpha_unpremultiply_f16(
 {
     if (!premul_rgba_f16 || !out_rgba_f16 || width <= 0 || height <= 0 ||
         width > kMaxImgDim || height > kMaxImgDim) return -1;
+    const int64_t n = static_cast<int64_t>(width) * height;
+    const size_t nb = static_cast<size_t>(n) * 4u * sizeof(uint16_t);
+    if (premul_rgba_f16 != out_rgba_f16 && ptr_ranges_overlap(premul_rgba_f16, nb, out_rgba_f16, nb))
+        return -2;
     try {
         const float ev = (isfinite(eps) && eps > 0.0f) ? eps : 1e-4f;
-        const int64_t n = static_cast<int64_t>(width) * height;
         uint32_t g = static_cast<uint32_t>(std::min<int64_t>((n + 255) / 256, 65535));
         ad_unpremultiply_f16_kernel<<<g, 256, 0, stream>>>(
             static_cast<const uint16_t*>(premul_rgba_f16),
@@ -1292,11 +1375,14 @@ FDIT_API int32_t fdit_alpha_defringe_f16(
     if (!rgba_in_f16 || !rgba_out_f16 || width <= 0 || height <= 0 ||
         width > kMaxImgDim || height > kMaxImgDim) return -1;
     if (iterations < 0 || iterations > 64) return -2;
+    const int64_t n = static_cast<int64_t>(width) * height;
+    const size_t rgba_b = static_cast<size_t>(n) * 4u * sizeof(uint16_t);
+    if (rgba_in_f16 != rgba_out_f16 && ptr_ranges_overlap(rgba_in_f16, rgba_b, rgba_out_f16, rgba_b))
+        return -2;
     try {
-        const int64_t n = static_cast<int64_t>(width) * height;
         if (iterations == 0) {
             if (rgba_in_f16 != rgba_out_f16) {
-                if (cudaMemcpyAsync(rgba_out_f16, rgba_in_f16, static_cast<size_t>(n) * 4u * 2u,
+                if (cudaMemcpyAsync(rgba_out_f16, rgba_in_f16, rgba_b,
                                     cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return -10;
             }
             return 0;
@@ -1343,6 +1429,9 @@ FDIT_API int32_t fdit_alpha_checkerboard_f16(
 {
     if (!rgba_f16 || !out_rgb_f16 || width <= 0 || height <= 0 ||
         width > kMaxImgDim || height > kMaxImgDim) return -1;
+    const size_t n_px = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (ptr_ranges_overlap(rgba_f16, n_px * 4u * sizeof(uint16_t),
+                           out_rgb_f16, n_px * 3u * sizeof(uint16_t))) return -2;
     try {
         const int32_t tp = (tile_px > 0 && tile_px <= 512) ? tile_px : 16;
         const float c0 = isfinite(color0) ? color0 : 0.25f;
@@ -1363,8 +1452,10 @@ FDIT_API int32_t fdit_alpha_pack_rgba8_from_f16(
 {
     if (!rgba_f16 || !out_rgba8 || width <= 0 || height <= 0 ||
         width > kMaxImgDim || height > kMaxImgDim) return -1;
+    const int64_t n = static_cast<int64_t>(width) * height;
+    if (ptr_ranges_overlap(rgba_f16, static_cast<size_t>(n) * 4u * sizeof(uint16_t),
+                           out_rgba8, static_cast<size_t>(n) * 4u * sizeof(uint8_t))) return -2;
     try {
-        const int64_t n = static_cast<int64_t>(width) * height;
         uint32_t g = static_cast<uint32_t>(std::min<int64_t>((n + 255) / 256, 65535));
         ad_pack_rgba8_kernel<<<g, 256, 0, stream>>>(
             static_cast<const uint16_t*>(rgba_f16), out_rgba8, n,
@@ -1381,8 +1472,10 @@ FDIT_API int32_t fdit_alpha_pack_rgba16_from_f16(
 {
     if (!rgba_f16 || !out_rgba16 || width <= 0 || height <= 0 ||
         width > kMaxImgDim || height > kMaxImgDim) return -1;
+    const int64_t n = static_cast<int64_t>(width) * height;
+    const size_t nb = static_cast<size_t>(n) * 4u * sizeof(uint16_t);
+    if (rgba_f16 != out_rgba16 && ptr_ranges_overlap(rgba_f16, nb, out_rgba16, nb)) return -2;
     try {
-        const int64_t n = static_cast<int64_t>(width) * height;
         uint32_t g = static_cast<uint32_t>(std::min<int64_t>((n + 255) / 256, 65535));
         ad_pack_rgba16_kernel<<<g, 256, 0, stream>>>(
             static_cast<const uint16_t*>(rgba_f16), out_rgba16, n, is_premul ? 1 : 0);

@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <string>
@@ -703,7 +704,8 @@ void test_alpha_decoder_ckpt(const std::string& ckpt_path) {
     std::printf("[TEST] fdit_alpha_decoder (real ckpt: %s)...\n", ckpt_path.c_str());
 
     // Truncated file reject test (no SIGSEGV!)
-    std::string trunc_path = "/tmp/fdit_e1_trunc_test.safetensors";
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const std::string trunc_path = (tmp_dir / "fdit_e1_trunc_test.safetensors").string();
     {
         std::ifstream ifs(ckpt_path, std::ios::binary);
         std::vector<char> buf(4096);
@@ -717,7 +719,8 @@ void test_alpha_decoder_ckpt(const std::string& ckpt_path) {
     CHECK_COND(bad_rc < 0 && bad_dec == nullptr, "truncated safetensors should fail cleanly: rc=%d", bad_rc);
 
     // Non-existent path
-    bad_rc = fdit_alpha_decoder_create("/tmp/fdit_e1_does_not_exist_999.safetensors", 0.0f, 0, &bad_dec);
+    const std::string missing_path = (tmp_dir / "fdit_e1_does_not_exist_999.safetensors").string();
+    bad_rc = fdit_alpha_decoder_create(missing_path.c_str(), 0.0f, 0, &bad_dec);
     CHECK_COND(bad_rc < 0 && bad_dec == nullptr, "missing file should fail cleanly: rc=%d", bad_rc);
 
     // Load real 47.45 MB WLuLi/AlphaAnything checkpoint

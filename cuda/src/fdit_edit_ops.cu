@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <new>
 #include <vector>
 
@@ -118,11 +119,10 @@ static bool build_pyr_plan(int32_t w, int32_t h, int32_t req_levels, PyrPlan& p)
 
 static __device__ __forceinline__ int32_t reflect101(int32_t i, int32_t n) {
     if (n <= 1) return 0;
-    while (i < 0 || i >= n) {
-        if (i < 0) i = -i;
-        if (i >= n) i = 2 * n - 2 - i;
-    }
-    return i;
+    const int32_t p = 2 * (n - 1);
+    int32_t r = i % p;
+    if (r < 0) r += p;
+    return (r < n) ? r : (p - r);
 }
 
 static __device__ __forceinline__ float clamp_f16_safe(float x, float fallback = 0.0f) {
@@ -554,7 +554,7 @@ __global__ void edit_pyr_finalize_f16_kernel(
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n_px; i += stride) {
         const float rm = raw_mask[i];
         const int64_t o = i * 3LL;
-        if (!(rm > 0.0f) || isnan(rm)) {
+        if (!isfinite(rm) || !(rm > 0.0f)) {
             out_u16[o + 0] = base_u16[o + 0];
             out_u16[o + 1] = base_u16[o + 1];
             out_u16[o + 2] = base_u16[o + 2];
@@ -691,8 +691,12 @@ FDIT_API int32_t fdit_edit_plan_inpaint_roi(
         /* Compute aspect-preserving working resolution around target_res^2, aligned to align_px. */
         const double aspect = static_cast<double>(cw) / static_cast<double>(ch);
         const double area = static_cast<double>(tgt) * static_cast<double>(tgt);
-        int32_t ww = align_up_i(std::max(align, static_cast<int32_t>(llround(sqrt(area * aspect)))));
-        int32_t wh = align_up_i(std::max(align, static_cast<int32_t>(llround(sqrt(area / aspect)))));
+        const int32_t max_aligned = std::max(align, align_dn_i(kMaxImgDim));
+        const double max_d = static_cast<double>(max_aligned);
+        int32_t ww = align_up_i(std::max(align, static_cast<int32_t>(llround(std::min(sqrt(area * aspect), max_d)))));
+        int32_t wh = align_up_i(std::max(align, static_cast<int32_t>(llround(std::min(sqrt(area / aspect), max_d)))));
+        ww = std::min(ww, max_aligned);
+        wh = std::min(wh, max_aligned);
 
         out_roi->crop_x = cx;
         out_roi->crop_y = cy;
@@ -720,7 +724,8 @@ FDIT_API int32_t fdit_edit_crop_resize_f16(
         src_w > kMaxImgDim || src_h > kMaxImgDim || dst_w > kMaxImgDim || dst_h > kMaxImgDim) return -2;
     if (channels != 1 && channels != 3 && channels != 4) return -2;
     if (crop_x < 0 || crop_y < 0 || crop_w <= 0 || crop_h <= 0 ||
-        crop_x + crop_w > src_w || crop_y + crop_h > src_h) return -2;
+        crop_x > src_w || crop_w > src_w - crop_x ||
+        crop_y > src_h || crop_h > src_h - crop_y) return -2;
     if (src_f16 == dst_f16) return -2;
     try {
         edit_crop_resize_f16_kernel<<<grid2d(dst_w, dst_h), dim3(16, 16), 0, stream>>>(
@@ -745,7 +750,9 @@ FDIT_API int32_t fdit_edit_feather_mask_f32(
     if (dilate_px < 0 || dilate_px > 256 || !isfinite(feather_px) || feather_px < 0.0f) return -2;
     try {
         const int64_t n_px = static_cast<int64_t>(width) * height;
-        const int32_t g_rad = (feather_px > 0.25f) ? std::min(128, static_cast<int32_t>(ceilf(feather_px * 1.2f))) : 0;
+        const int32_t g_rad = (feather_px > 0.25f)
+            ? std::min(128, static_cast<int32_t>(ceilf(fminf(fminf(feather_px, 128.0f) * 1.2f, 128.0f))))
+            : 0;
         if (dilate_px == 0 && g_rad == 0) {
             uint32_t g = static_cast<uint32_t>(std::min<int64_t>((n_px + 255) / 256, 65535));
             edit_mask_sanitize_kernel<<<g, 256, 0, stream>>>(mask_in_f32, mask_out_f32, n_px);
@@ -820,7 +827,7 @@ FDIT_API int32_t fdit_edit_prepare_outpaint_f16(
         const bool has_pad = (pad_l > 0 || pad_r > 0 || pad_t > 0 || pad_b > 0);
         if (has_pad && pad_mode != FDIT_OUTPAINT_PAD_SOLID) {
             const float br = (isfinite(blur_radius_px) && blur_radius_px > 0.0f) ? blur_radius_px : 16.0f;
-            const int32_t rad = std::min(64, std::max(1, static_cast<int32_t>(ceilf(br))));
+            const int32_t rad = std::min(64, std::max(1, static_cast<int32_t>(ceilf(fminf(br, 64.0f)))));
             const float sig = fmaxf(br / 2.2f, 0.5f);
             const float inv_2s2 = 1.0f / (2.0f * sig * sig);
             const int64_t n_px = static_cast<int64_t>(out_w) * out_h;
@@ -868,6 +875,7 @@ FDIT_API int32_t fdit_edit_laplacian_blend_f16(
         bool own_ws = false;
         if (scratch_dev != nullptr) {
             if (scratch_bytes < p.total_bytes) return -2;
+            if ((reinterpret_cast<std::uintptr_t>(scratch_dev) & 3u) != 0u) return -2;
             ws = static_cast<uint8_t*>(scratch_dev);
         } else {
             if (owned.alloc(p.total_bytes) != cudaSuccess) return -3;
@@ -954,14 +962,19 @@ FDIT_API int32_t fdit_edit_paste_roi_blend_f16(
     if (img_w <= 0 || img_h <= 0 || img_w > kMaxImgDim || img_h > kMaxImgDim) return -2;
     try {
         const size_t full_bytes = static_cast<size_t>(img_w) * static_cast<size_t>(img_h) * 3u * 2u;
-        if (out_rgb_f16 != base_rgb_f16) {
-            if (cudaMemcpyAsync(out_rgb_f16, base_rgb_f16, full_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
-                return -10;
+        if (roi->has_mask == 0) {
+            if (out_rgb_f16 != base_rgb_f16) {
+                if (cudaMemcpyAsync(out_rgb_f16, base_rgb_f16, full_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+                    return -10;
+            }
+            return 0;
         }
-        if (roi->has_mask == 0) return 0;
+        /* Validate ROI and pyramid scratch size BEFORE mutating out_rgb_f16! */
         if (roi->crop_x < 0 || roi->crop_y < 0 || roi->crop_w <= 0 || roi->crop_h <= 0 ||
-            roi->crop_x + roi->crop_w > img_w || roi->crop_y + roi->crop_h > img_h ||
-            roi->work_w <= 0 || roi->work_h <= 0) {
+            roi->crop_x > img_w || roi->crop_w > img_w - roi->crop_x ||
+            roi->crop_y > img_h || roi->crop_h > img_h - roi->crop_y ||
+            roi->work_w <= 0 || roi->work_h <= 0 ||
+            roi->work_w > kMaxImgDim || roi->work_h > kMaxImgDim) {
             return -2;
         }
         const size_t roi_px = static_cast<size_t>(roi->crop_w) * static_cast<size_t>(roi->crop_h);
@@ -976,6 +989,10 @@ FDIT_API int32_t fdit_edit_paste_roi_blend_f16(
             d_mask_roi.alloc(roi_px * sizeof(float)) != cudaSuccess ||
             d_pyr.alloc(pyr_b) != cudaSuccess) {
             return -3;
+        }
+        if (out_rgb_f16 != base_rgb_f16) {
+            if (cudaMemcpyAsync(out_rgb_f16, base_rgb_f16, full_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+                return -10;
         }
 
         int32_t rc = fdit_edit_crop_resize_f16(
