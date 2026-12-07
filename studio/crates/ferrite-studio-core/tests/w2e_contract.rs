@@ -4,18 +4,18 @@
 //! layout math (`std::mem`), deterministic CPU preset mirrors, serde round-trips,
 //! and fail-closed recipe validation.
 
+use ferrite_studio_core::StudioService;
 use ferrite_studio_core::ffi::{
-    DynamicEngine, FditAlphaDecoderInfo, FditAlphaVaeTaps, FditEditComposeConfig, FditEditRoi,
-    FditEditSeamMetrics, FditFaceRoi, FditForegroundMlConfig, FditOpticalRubric,
-    FditOpticalV4Config, FditSamplerConfig, FditSamplerStepPlan, FditSchedParams,
-    FditSeedvr2OptConfig, FditVaeDespikeConfig, FDIT_OPT_PRESET_V3_FAST,
-    FDIT_OPT_PRESET_V41_LEGACY, FDIT_OPT_PRESET_V42_BALANCED, FDIT_OPT_PRESET_V42_LEICA_POP,
+    DynamicEngine, FDIT_OPT_PRESET_V3_FAST, FDIT_OPT_PRESET_V41_LEGACY,
+    FDIT_OPT_PRESET_V42_BALANCED, FDIT_OPT_PRESET_V42_LEICA_POP, FditAlphaDecoderInfo,
+    FditAlphaVaeTaps, FditEditComposeConfig, FditEditRoi, FditEditSeamMetrics, FditFaceRoi,
+    FditForegroundMlConfig, FditOpticalRubric, FditOpticalV4Config, FditSamplerConfig,
+    FditSamplerStepPlan, FditSchedParams, FditSeedvr2OptConfig, FditVaeDespikeConfig,
 };
 use ferrite_studio_core::recipe::{
-    FerriteRecipe, GuidanceMode, OpticalPreset, OutpaintPadMode, SamplerKind, SchedulerKind,
-    MINIMAX_H3_MIN_PIXELS,
+    FerriteRecipe, GuidanceMode, MINIMAX_H3_MIN_PIXELS, OpticalPreset, OutpaintPadMode,
+    SamplerKind, SchedulerKind,
 };
-use ferrite_studio_core::StudioService;
 
 // ---------------------------------------------------------------------------
 // 1. #[repr(C)] layout contract for all 14 W2-E structs.
