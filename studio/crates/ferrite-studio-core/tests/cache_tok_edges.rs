@@ -389,6 +389,7 @@ fn fuzz_500_ops_deterministic_conservation() {
 
     // Final consistency: hits + misses equals total gets, entries fit both caps.
     let s = cache.stats();
+    assert!(inserts > 0, "fuzz loop never exercised the insert path");
     assert_eq!(s.hits + s.misses, gets);
     assert!(s.used_bytes <= MAX_BYTES);
     assert!(s.entries <= MAX_ENTRIES);
