@@ -317,7 +317,8 @@ __global__ void qknorm_rope_4d_qkv_sage_stats_kernel(
     const float* __restrict__ pos4,
     float* __restrict__ partial_k_mean, uint32_t* __restrict__ partial_v_max,
     int32_t n_txt, int32_t N, int32_t num_heads, float eps, float inv_N, int32_t n_chunks,
-    SageRopeOmegaLut lut)
+    SageRopeOmegaLut lut,
+    const float* __restrict__ d_omega_lut48 = nullptr)
 {
     int32_t head = blockIdx.y;
     int32_t w = threadIdx.x >> 5;   /* warp 0..1 */
@@ -341,8 +342,15 @@ __global__ void qknorm_rope_4d_qkv_sage_stats_kernel(
     int32_t axis = lane >> 3;          /* 0..3 */
     int32_t pair0 = (lane & 7) * 2;    /* 0,2,...,14 */
     int32_t pair1 = pair0 + 1;         /* 1,3,...,15 */
-    float om0 = sage_rope_omega_at(lut, pair0);
-    float om1 = sage_rope_omega_at(lut, pair1);
+    float om0, om1;
+    if (d_omega_lut48 != nullptr) {
+        int32_t ro = (axis == 1) ? 16 : ((axis == 2) ? 32 : 0);
+        om0 = d_omega_lut48[ro + pair0];
+        om1 = d_omega_lut48[ro + pair1];
+    } else {
+        om0 = sage_rope_omega_at(lut, pair0);
+        om1 = sage_rope_omega_at(lut, pair1);
+    }
     int32_t Hdim = num_heads * kSG_D;
     int64_t stride = static_cast<int64_t>(3) * Hdim;
     int64_t q_col = static_cast<int64_t>(head) * kSG_D + lane * 4;
@@ -463,7 +471,8 @@ static __host__ __device__ __forceinline__ size_t align256(size_t x) { return (x
  * (first 128 B of each token-head's 256 B Q slot). Zero-atomic left/right q_summary slots handle
  * Q-tile boundary splits cleanly (since t1-t0 >= 128 whenever n_chunks > 1, at most 2 chunks touch
  * any 128-token Q-tile). ---- */
-__global__ void __launch_bounds__(64, 14)
+template <bool kUseDevLut, int kMinBlks = kUseDevLut ? 12 : 14>
+__global__ void __launch_bounds__(64, kMinBlks)
 qknorm_rope_4d_qkv_sage_stats_q_kernel(
     __nv_bfloat16* __restrict__ qkv,
     const __nv_bfloat16* __restrict__ txt_q_scale, const __nv_bfloat16* __restrict__ txt_k_scale,
@@ -472,7 +481,8 @@ qknorm_rope_4d_qkv_sage_stats_q_kernel(
     float* __restrict__ partial_k_mean, uint32_t* __restrict__ partial_v_max,
     uint8_t* __restrict__ q_meta, int32_t write_qsum,
     int32_t n_txt, int32_t N, int32_t num_heads, float eps, float inv_N, int32_t n_chunks,
-    SageRopeOmegaLut lut)
+    SageRopeOmegaLut lut,
+    const float* __restrict__ d_omega_lut48)
 {
     int32_t head = blockIdx.y;
     int32_t w = threadIdx.x >> 5;
@@ -504,8 +514,17 @@ qknorm_rope_4d_qkv_sage_stats_q_kernel(
     float qm0 = 0.0f, qm1 = 0.0f, qm2 = 0.0f, qm3 = 0.0f;
 
     auto run_span = [&](int32_t ta, int32_t tb, uint2 sqraw, uint2 skraw) {
-        const float om0 = sage_rope_omega_at(lut, pair0);
-        const float om1 = sage_rope_omega_at(lut, pair0 + 1);
+        float om0, om1;
+        if constexpr (kUseDevLut) {
+            (void)lut;
+            const int32_t ro = (axis == 1) ? 16 : ((axis == 2) ? 32 : 0);
+            om0 = __ldg(&d_omega_lut48[ro + pair0]);
+            om1 = __ldg(&d_omega_lut48[ro + pair0 + 1]);
+        } else {
+            (void)d_omega_lut48;
+            om0 = sage_rope_omega_at(lut, pair0);
+            om1 = sage_rope_omega_at(lut, pair0 + 1);
+        }
         const float scale_log2 = 0.08838834764831844f * 1.4426950408889634f;
         const int64_t h_base = static_cast<int64_t>(head) * N_pad;
         for (int32_t t = ta; t < tb; ++t) {
@@ -2142,7 +2161,8 @@ FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_sage_stats_bf16(
     void* sage_ws, size_t sage_ws_bytes,
     int32_t n_txt, int32_t N, int32_t num_heads,
     float eps, float theta,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const float* d_omega_lut48 = nullptr)
 {
     if (!qkv_bf16 || !pos4_f32 || !sage_ws) return cudaErrorInvalidValue;
     if (n_txt < 0 || n_txt > N) return cudaErrorInvalidValue;
@@ -2189,15 +2209,27 @@ FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_sage_stats_bf16(
     float inv_N = 1.0f / static_cast<float>(N);
     dim3 grid(static_cast<uint32_t>((n_chunks + 1) / 2), static_cast<uint32_t>(num_heads));
     if (!sage_no_fuse_q() && ((reinterpret_cast<uintptr_t>(qkv_bf16) & 15u) == 0u)) {
-        qknorm_rope_4d_qkv_sage_stats_q_kernel<<<grid, 64, 0, stream>>>(
-            static_cast<__nv_bfloat16*>(qkv_bf16),
-            static_cast<const __nv_bfloat16*>(txt_q_scale),
-            static_cast<const __nv_bfloat16*>(txt_k_scale),
-            static_cast<const __nv_bfloat16*>(img_q_scale),
-            static_cast<const __nv_bfloat16*>(img_k_scale),
-            pos4_f32, partial_k_mean, partial_v_max,
-            q_meta, write_qsum,
-            n_txt, N, num_heads, eps, inv_N, n_chunks, lut);
+        if (d_omega_lut48 != nullptr) {
+            qknorm_rope_4d_qkv_sage_stats_q_kernel<true><<<grid, 64, 0, stream>>>(
+                static_cast<__nv_bfloat16*>(qkv_bf16),
+                static_cast<const __nv_bfloat16*>(txt_q_scale),
+                static_cast<const __nv_bfloat16*>(txt_k_scale),
+                static_cast<const __nv_bfloat16*>(img_q_scale),
+                static_cast<const __nv_bfloat16*>(img_k_scale),
+                pos4_f32, partial_k_mean, partial_v_max,
+                q_meta, write_qsum,
+                n_txt, N, num_heads, eps, inv_N, n_chunks, lut, d_omega_lut48);
+        } else {
+            qknorm_rope_4d_qkv_sage_stats_q_kernel<false><<<grid, 64, 0, stream>>>(
+                static_cast<__nv_bfloat16*>(qkv_bf16),
+                static_cast<const __nv_bfloat16*>(txt_q_scale),
+                static_cast<const __nv_bfloat16*>(txt_k_scale),
+                static_cast<const __nv_bfloat16*>(img_q_scale),
+                static_cast<const __nv_bfloat16*>(img_k_scale),
+                pos4_f32, partial_k_mean, partial_v_max,
+                q_meta, write_qsum,
+                n_txt, N, num_heads, eps, inv_N, n_chunks, lut, nullptr);
+        }
     } else {
         qknorm_rope_4d_qkv_sage_stats_kernel<<<grid, 64, 0, stream>>>(
             static_cast<__nv_bfloat16*>(qkv_bf16),
@@ -2206,7 +2238,7 @@ FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_sage_stats_bf16(
             static_cast<const __nv_bfloat16*>(img_q_scale),
             static_cast<const __nv_bfloat16*>(img_k_scale),
             pos4_f32, partial_k_mean, partial_v_max,
-            n_txt, N, num_heads, eps, inv_N, n_chunks, lut);
+            n_txt, N, num_heads, eps, inv_N, n_chunks, lut, d_omega_lut48);
     }
     return cudaGetLastError();
 }

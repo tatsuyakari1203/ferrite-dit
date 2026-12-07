@@ -397,6 +397,64 @@ FDIT_API int32_t fdit_flux2_set_ref_latents(
 /* Release all cached reference KV buffers (device + pinned host) and return to normal T2I/I2I. */
 FDIT_API void fdit_flux2_clear_ref_kv(FditFlux3Engine* engine);
 
+/* Phase S1-b: Enable/disable DyPE dynamic spectral 2D-RoPE (arXiv:2510.20766) for native 1.5K-2K.
+ * Updates a fixed 192 B device LUT before cudaGraphLaunch (0.00 ms overhead, 0 CUDA-Graph recapture!).
+ *   - enable: 0 = OFF (bit-exact default), 1 = ON.
+ *   - base_lat_h / base_lat_w: anchor latent grid (<= 0 -> 64x64 = 1024x1024 px).
+ *   - strength: blend in [0, 2] (<= 0 -> 1.0); exponent: time decay (<= 0 -> 2.0).
+ *   - reset_t: resets kappa=1.0 (native RoPE) for timestep <= reset_t (<= 0 -> 0.35). */
+FDIT_API void fdit_flux3_set_dype(
+    FditFlux3Engine* engine,
+    int32_t enable,
+    int32_t base_lat_h,
+    int32_t base_lat_w,
+    float strength,
+    float exponent,
+    float reset_t);
+
+/* Phase S1-b: Configure Untwist RoPE (arXiv:2602.05013) applied to reference K spatial axes (y,x)
+ * during subsequent fdit_flux2_set_ref_latents() calls (runs BEFORE storage / smoothing).
+ *   - beta: 0.0 = exact layout lock (default, bit-exact Phase L-1a), 1.0 = full 2D spatial untwist.
+ *   - high_freq_frac: fraction of highest spatial RoPE frequency bands in (0, 1] (<= 0 -> 1.0). */
+FDIT_API void fdit_flux2_set_ref_untwist(
+    FditFlux3Engine* engine,
+    float beta,
+    float high_freq_frac);
+
+/* Phase S1-b: Persistent cross-shot .fditkv KV-cache bank (atomic .tmp -> rename, mmap reload).
+ * Saves/loads flat per-block [N_ref, 2*H] BF16 slices with versioned header, arch_hash & checksum.
+ * Returns 0 on success, negative on error. */
+FDIT_API int32_t fdit_flux2_save_ref_kv(
+    const FditFlux3Engine* engine,
+    const char* path);
+
+FDIT_API int32_t fdit_flux2_load_ref_kv(
+    FditFlux3Engine* engine,
+    const char* path,
+    cudaStream_t stream);
+
+/* Phase S1-b: Normalized Attention Guidance (NAG, arXiv:2505.21179) — native 4-step negative prompt
+ * via a separate lightweight N_neg <= 128 micro-FA2 cross-attention pass (0 overhead when OFF;
+ * zero bloat on SageAttention inner MMA registers!).
+ *   - neg_txt_bf16: [1, neg_len, txt_in_dim] BF16 (host if is_device_ptr==0, else device).
+ *     Pass NULL, neg_len==0, or nag_scale<=1.0f to disable & free NAG buffers.
+ *   - nag_scale: guidance scale (> 1.0f, e.g. 5.0..11.0; 1.0 = identity).
+ *   - nag_tau:   per-head L1 norm-ratio clamp (<= 0 -> 2.5f).
+ *   - nag_alpha: convex blend weight in (0, 1] (<= 0 -> 0.20f).
+ *   - pos_active_len: active non-pad token count in positive prompt (<= 0 -> min(txt_len, 128)). */
+FDIT_API int32_t fdit_flux2_set_nag(
+    FditFlux3Engine* engine,
+    const void* neg_txt_bf16,
+    int32_t neg_len,
+    int32_t is_device_ptr,
+    float nag_scale,
+    float nag_tau,
+    float nag_alpha,
+    int32_t pos_active_len,
+    cudaStream_t stream);
+
+FDIT_API void fdit_flux2_clear_nag(FditFlux3Engine* engine);
+
 FDIT_API void fdit_flux3_destroy(FditFlux3Engine* engine);
 
 /* ---- Phase G Standalone Zero-Python Hann Tiled BF16 FLUX.2/FLUX.3 VAE Decoder ---- */
@@ -447,6 +505,25 @@ FDIT_API void    fdit_flux2_vae_destroy(FditFlux2Vae* vae);
 FDIT_API int fdit_euler_step_f32_bf16(float* x_f32, const void* vel_bf16,
                                       void* x_next_bf16, float dt,
                                       int64_t n, cudaStream_t stream);
+
+/* Phase S1-b: Masked GPU Euler step supporting Differential Diffusion (per-pixel sigma_start[hw]
+ * in [0,1]: keeps x_t = (1-next_sigma)*x_src + next_sigma*noise while next_sigma > mask[p] or
+ * mask[p] <= 0) and optional spatially-masked Detail Daemon velocity blend (vel + dm*(vel_d-vel)).
+ * All optional pointers may be NULL. Capture-safe, NCHW layout [channels, hw]. */
+FDIT_API int fdit_euler_step_masked_f32_bf16(
+    float* x_f32,
+    const void* vel_bf16,
+    const void* vel_detail_bf16,   /* nullable */
+    const float* detail_mask_f32,  /* nullable [hw] device F32 */
+    const void* x_src_bf16,        /* nullable [channels, hw] clean source latent */
+    const void* noise_bf16,        /* nullable [channels, hw] initial unit noise eps */
+    const float* diff_mask_f32,    /* nullable [hw] device F32 sigma_start in [0, 1] */
+    void* x_next_bf16,             /* nullable [channels, hw] */
+    float dt,
+    float next_sigma,
+    int32_t channels,
+    int32_t hw,
+    cudaStream_t stream);
 
 /* ---- Phase S0-a Native Zero-Python Qwen3 / Llama Dense Transformer Text Encoder ---- */
 

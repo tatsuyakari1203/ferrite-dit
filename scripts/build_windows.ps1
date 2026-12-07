@@ -5,10 +5,10 @@
 #   - ferrite_dit_cli.exe (standalone zero-Python E2E DiT + VAE -> PNG/PPM CLI)
 #   - test_fwht256.exe    (bit-exact FWHT-256 + memory bandwidth unit test)
 param(
-    [string]$Archs = "86;120",
+    [string]$Archs = "86;89;120",
     [string]$BuildDir = "build-win",
     [string]$Config = "Release",
-    [int]$ExpectedExports = 57
+    [int]$ExpectedExports = 64
 )
 
 $ErrorActionPreference = "Stop"

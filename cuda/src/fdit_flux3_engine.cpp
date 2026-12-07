@@ -29,6 +29,9 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+  #include <process.h>
+#endif
 
 /* K-16a: internal C++ helpers defined in fdit_sage_attn.cu (namespace fdit_detail, hidden
  * visibility — NOT part of the 50 FDIT_API fdit_* exports). */
@@ -47,7 +50,8 @@ FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_sage_stats_bf16(
     void* sage_ws, size_t sage_ws_bytes,
     int32_t n_txt, int32_t N, int32_t num_heads,
     float eps, float theta,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const float* d_omega_lut48 = nullptr);
 FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_prestats_bf16(
     const void* qkv_bf16, void* out_bf16, void* workspace, size_t workspace_bytes,
     int32_t N, int32_t num_heads, int32_t enable_sol, float sol_tau, float k_sim_thr,
@@ -96,6 +100,18 @@ FDIT_DETAIL_HIDDEN cudaError_t flash_attn_qkv_kvcache_bf16(
     int32_t N_q, int32_t N_ref, int32_t num_heads, cudaStream_t stream);
 FDIT_DETAIL_HIDDEN cudaError_t extract_kv_from_qkv_bf16(
     const void* qkv_bf16, void* kv_out_bf16, int32_t N, int32_t Hdim, cudaStream_t stream);
+FDIT_DETAIL_HIDDEN cudaError_t extract_kv_from_qkv_untwist_bf16(
+    const void* qkv_bf16, const float* pos4_f32, void* kv_out_bf16,
+    int32_t N, int32_t num_heads, float theta, float beta, float high_freq_frac, cudaStream_t stream);
+FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_lut_bf16(
+    void* qkv_bf16, const void* q_scale_bf16, const void* k_scale_bf16,
+    const float* pos4_f32, const float* d_omega_lut48,
+    int32_t N, int32_t num_heads, float eps, float theta, cudaStream_t stream);
+FDIT_DETAIL_HIDDEN cudaError_t nag_apply_cross_attn_bf16(
+    const void* qkv_img_bf16, const void* qkv_pos_bf16, const void* qkv_neg_bf16,
+    void* tmp_pos_bf16, void* attn_img_bf16,
+    int32_t N_img, int32_t N_pos, int32_t N_neg, int32_t num_heads,
+    float nag_scale, float nag_tau, float nag_alpha, cudaStream_t stream);
 FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_kvcache_bf16(
     const void* qkv_bf16, const void* kv_ref_bf16, void* out_bf16,
     void* workspace, size_t workspace_bytes,
@@ -460,13 +476,129 @@ struct StepGraphKey {
     int32_t nv_1pass = 0;
     int32_t ref_n_tok = 0;
     uint64_t ref_kv_gen = 0;
+    int32_t dype_active = 0;
+    int32_t nag_active = 0;
+    uint64_t nag_gen = 0;
     bool operator==(const StepGraphKey& o) const {
         return lat_h == o.lat_h && lat_w == o.lat_w && txt_len == o.txt_len &&
                attn_mode == o.attn_mode && sol_tau_bits == o.sol_tau_bits &&
                sparge_sim_bits == o.sparge_sim_bits && keep_boundary == o.keep_boundary &&
-               nv_1pass == o.nv_1pass && ref_n_tok == o.ref_n_tok && ref_kv_gen == o.ref_kv_gen;
+               nv_1pass == o.nv_1pass && ref_n_tok == o.ref_n_tok && ref_kv_gen == o.ref_kv_gen &&
+               dype_active == o.dype_active && nag_active == o.nag_active && nag_gen == o.nag_gen;
     }
 };
+
+/* Phase S1-b: Persistent cross-shot .fditkv KV-cache bank header (256-byte aligned payload). */
+static constexpr uint32_t kFditKvVersion = 1u;
+static constexpr uint32_t kFditKvHdrBytes = 256u;
+struct FditKvFileHeader {
+    char     magic[8];          /* "FDITKV01" */
+    uint32_t version;           /* 1 */
+    uint32_t header_bytes;      /* 256 */
+    uint64_t arch_hash;
+    int32_t  num_blocks;
+    int32_t  num_heads;
+    int32_t  head_dim;
+    int32_t  ref_tokens;
+    float    untwist_beta;
+    float    untwist_hf_frac;
+    uint64_t ref_blk_bytes;
+    uint64_t payload_checksum;
+};
+static_assert(sizeof(FditKvFileHeader) <= kFditKvHdrBytes, "FditKvFileHeader exceeds 256 bytes");
+
+/* Fast 4-lane unrolled 64-bit streaming hash (~20 GB/s) for .fditkv integrity checks. */
+struct FastHash64 {
+    uint64_t h0 = 0x9E3779B97F4A7C15ULL;
+    uint64_t h1 = 0xBF58476D1CE4E5B9ULL;
+    uint64_t h2 = 0x94D049BB133111EBULL;
+    uint64_t h3 = 0x517CC1B727220A95ULL;
+    static inline uint64_t mix(uint64_t h, uint64_t v) {
+        h ^= v;
+        h *= 0x100000001B3ULL;
+        return (h << 31) | (h >> 33);
+    }
+    void update(const void* data, size_t n) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        size_t i = 0;
+        const size_t n32 = n & ~size_t(31u);
+        for (; i < n32; i += 32u) {
+            uint64_t w0, w1, w2, w3;
+            memcpy(&w0, p + i + 0,  8);
+            memcpy(&w1, p + i + 8,  8);
+            memcpy(&w2, p + i + 16, 8);
+            memcpy(&w3, p + i + 24, 8);
+            h0 = mix(h0, w0);
+            h1 = mix(h1, w1);
+            h2 = mix(h2, w2);
+            h3 = mix(h3, w3);
+        }
+        for (; i + 8u <= n; i += 8u) {
+            uint64_t w;
+            memcpy(&w, p + i, 8);
+            h0 = mix(h0, w);
+        }
+        if (i < n) {
+            uint64_t tail = 0;
+            memcpy(&tail, p + i, n - i);
+            h1 = mix(h1, tail ^ (static_cast<uint64_t>(n - i) << 56));
+        }
+    }
+    uint64_t finalize() const {
+        uint64_t r = mix(h0 ^ h1, h2 ^ h3);
+        r ^= r >> 30; r *= 0xBF58476D1CE4E5B9ULL;
+        r ^= r >> 27; r *= 0x94D049BB133111EBULL;
+        return r ^ (r >> 31);
+    }
+};
+
+static inline uint64_t compute_kv_arch_hash(
+    int32_t arch, int32_t H, int32_t num_heads, int32_t depth_early, int32_t depth_single)
+{
+    uint64_t vals[6] = {
+        static_cast<uint64_t>(arch), static_cast<uint64_t>(H),
+        static_cast<uint64_t>(num_heads), 128ULL,
+        static_cast<uint64_t>(depth_early), static_cast<uint64_t>(depth_single)
+    };
+    FastHash64 fh;
+    fh.update(vals, sizeof(vals));
+    return fh.finalize();
+}
+
+static inline bool atomic_rename_file(const std::string& tmp_path, const char* dst_path) {
+#ifdef _WIN32
+    int wl1 = MultiByteToWideChar(CP_UTF8, 0, tmp_path.c_str(), -1, nullptr, 0);
+    int wl2 = MultiByteToWideChar(CP_UTF8, 0, dst_path, -1, nullptr, 0);
+    if (wl1 <= 0 || wl2 <= 0) return false;
+    std::vector<wchar_t> wt(static_cast<size_t>(wl1)), wd(static_cast<size_t>(wl2));
+    MultiByteToWideChar(CP_UTF8, 0, tmp_path.c_str(), -1, wt.data(), wl1);
+    MultiByteToWideChar(CP_UTF8, 0, dst_path, -1, wd.data(), wl2);
+    return MoveFileExW(wt.data(), wd.data(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    return ::rename(tmp_path.c_str(), dst_path) == 0;
+#endif
+}
+
+static inline void remove_file_quiet(const std::string& path) {
+#ifdef _WIN32
+    int wl = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (wl > 0) {
+        std::vector<wchar_t> w(static_cast<size_t>(wl));
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), wl);
+        (void)DeleteFileW(w.data());
+    }
+#else
+    (void)::unlink(path.c_str());
+#endif
+}
+
+static inline unsigned long current_pid_ul() {
+#ifdef _WIN32
+    return static_cast<unsigned long>(_getpid());
+#else
+    return static_cast<unsigned long>(::getpid());
+#endif
+}
 
 static void build_timestep_emb_bf16(float t, __nv_bfloat16 out[256]) {
     const float ts = t * 1000.0f;
@@ -727,12 +859,173 @@ struct FditFlux3Engine {
     size_t   ref_blk_bytes = 0;
     bool     ref_kv_offloaded = false;
     uint64_t ref_kv_gen = 0;
+    /* Phase S1-b: Untwist RoPE config (default beta=0.0 -> bit-exact L-1a!) */
+    float    ref_untwist_beta = 0.0f;
+    float    ref_untwist_hf_frac = 1.0f;
+    float    ref_saved_beta = 0.0f;
+    float    ref_saved_hf_frac = 1.0f;
     std::vector<void*> d_ref_kv;
     std::vector<void*> h_ref_kv_pinned;
     void*        d_ref_kv_stage[2] = {nullptr, nullptr};
     cudaStream_t kv_h2d_stream = nullptr;
     cudaEvent_t  kv_ready_ev[2] = {nullptr, nullptr};
     cudaEvent_t  kv_done_ev[2]  = {nullptr, nullptr};
+
+    /* Phase S1-b: DyPE dynamic spectral 2D-RoPE (192 B device LUT, 0 CUDA-Graph recapture!). */
+    bool     dype_enabled = false;
+    int32_t  dype_base_h = 64;
+    int32_t  dype_base_w = 64;
+    float    dype_strength = 1.0f;
+    float    dype_exponent = 2.0f;
+    float    dype_reset_t = 0.35f;
+    float*   d_rope_lut48 = nullptr;       /* lazy 192 B [base[16], y[16], x[16]] (0 B when off!) */
+    float*   h_rope_lut48_pin = nullptr;   /* lazy 192 B pinned host staging for async H2D */
+
+    void free_dype() {
+        if (d_rope_lut48)     { cudaFree(d_rope_lut48);         d_rope_lut48 = nullptr; }
+        if (h_rope_lut48_pin) { cudaFreeHost(h_rope_lut48_pin); h_rope_lut48_pin = nullptr; }
+    }
+
+    cudaError_t update_dype_lut_async(int32_t lat_h, int32_t lat_w, float t_cur, float theta, cudaStream_t st) {
+        if (!dype_enabled) return cudaSuccess;
+        if (!d_rope_lut48) {
+            cudaError_t e = cudaMalloc(&d_rope_lut48, 48u * sizeof(float));
+            if (e != cudaSuccess) return e;
+        }
+        if (!h_rope_lut48_pin) {
+            cudaError_t e = cudaMallocHost(&h_rope_lut48_pin, 48u * sizeof(float));
+            if (e != cudaSuccess) return e;
+        }
+        const double lt_d = log(static_cast<double>(theta));
+        const double sy = (lat_h > dype_base_h) ? (static_cast<double>(lat_h) / static_cast<double>(dype_base_h)) : 1.0;
+        const double sx = (lat_w > dype_base_w) ? (static_cast<double>(lat_w) / static_cast<double>(dype_base_w)) : 1.0;
+        /* Seat 2 R2 rule: reset kappa=1.0 (native RoPE) for t <= dype_reset_t (default 0.35)! */
+        double mt = 0.0;
+        if (t_cur > dype_reset_t && (sy > 1.0 || sx > 1.0)) {
+            double denom = 1.0 - static_cast<double>(dype_reset_t);
+            if (denom < 1.0e-4) denom = 1.0e-4;
+            double u = (static_cast<double>(t_cur) - static_cast<double>(dype_reset_t)) / denom;
+            if (u < 0.0) u = 0.0;
+            if (u > 1.0) u = 1.0;
+            mt = static_cast<double>(dype_strength) * pow(u, static_cast<double>(dype_exponent));
+            if (mt > 1.0) mt = 1.0;
+            if (mt < 0.0) mt = 0.0;
+        }
+        /* YaRN smooth spectral ramp tuned for 2D latent grids (n_rot = base_res * omega / (2*pi)):
+         * alpha_low=0.25 (wavelength 4*base -> full 1/s interpolation),
+         * beta_high=8.0  (wavelength base/8 -> native crisp high-freq edges/pores). */
+        constexpr double kTwoPi = 6.28318530717958647692;
+        constexpr double kAlphaLow = 0.25;
+        constexpr double kBetaHigh = 8.0;
+        const double pos_scale = (arch == FDIT_ARCH_FLUX3) ? 0.5 : 1.0;
+        auto yarn_axis = [&](double om, double s_ax, int32_t base_r) -> float {
+            if (mt <= 0.0 || s_ax <= 1.0) return static_cast<float>(om);
+            double n_rot = (static_cast<double>(base_r) * pos_scale) * om / kTwoPi;
+            double ramp = (n_rot - kAlphaLow) / (kBetaHigh - kAlphaLow);
+            if (ramp < 0.0) ramp = 0.0;
+            if (ramp > 1.0) ramp = 1.0;
+            double om_yarn = om * (ramp + (1.0 - ramp) / s_ax);
+            return static_cast<float>(om * (1.0 - mt) + om_yarn * mt);
+        };
+        for (int j = 0; j < 16; ++j) {
+            double om = exp(-lt_d * (static_cast<double>(j) / 16.0));
+            h_rope_lut48_pin[j]      = static_cast<float>(om);
+            h_rope_lut48_pin[16 + j] = yarn_axis(om, sy, dype_base_h);
+            h_rope_lut48_pin[32 + j] = yarn_axis(om, sx, dype_base_w);
+        }
+        return cudaMemcpyAsync(d_rope_lut48, h_rope_lut48_pin, 48u * sizeof(float),
+                               cudaMemcpyHostToDevice, st);
+    }
+
+    /* Phase S1-b: NAG (Normalized Attention Guidance) — lazy-allocated ONLY when enabled (0 B off!). */
+    static constexpr int32_t kNagMaxTok = 128;
+    bool     nag_enabled = false;
+    int32_t  nag_n_neg = 0;
+    int32_t  nag_pos_active = 0; /* <=0 -> min(n_txt, 128) */
+    float    nag_scale = 1.0f;
+    float    nag_tau = 2.5f;
+    float    nag_alpha = 0.35f;
+    uint64_t nag_gen = 0;
+    void*    d_nag_txt_cache = nullptr;  /* BF16 [kNagMaxTok, H] */
+    void*    d_nag_txt_states = nullptr; /* BF16 [kNagMaxTok, H] */
+    void*    d_nag_qkv = nullptr;        /* BF16 [kNagMaxTok, 3*H] */
+    void*    d_nag_attn = nullptr;       /* BF16 [kNagMaxTok, H] */
+    float*   d_nag_pos = nullptr;        /* F32  [kNagMaxTok, 4] */
+
+    void clear_nag() {
+        invalidate_graph();
+        if (d_nag_txt_cache)  { cudaFree(d_nag_txt_cache);  d_nag_txt_cache = nullptr; }
+        if (d_nag_txt_states) { cudaFree(d_nag_txt_states); d_nag_txt_states = nullptr; }
+        if (d_nag_qkv)        { cudaFree(d_nag_qkv);        d_nag_qkv = nullptr; }
+        if (d_nag_attn)       { cudaFree(d_nag_attn);       d_nag_attn = nullptr; }
+        if (d_nag_pos)        { cudaFree(d_nag_pos);        d_nag_pos = nullptr; }
+        nag_enabled = false;
+        nag_n_neg = 0;
+        nag_pos_active = 0;
+        nag_scale = 1.0f;
+        ++nag_gen;
+        fbc_valid = false;
+        fbc_consec = 0;
+    }
+
+    bool alloc_ref_kv_storage(int32_t tot_blks, size_t blk_bytes, bool& out_offload) {
+        const size_t total_kv_bytes = blk_bytes * static_cast<size_t>(tot_blks);
+        int offload_mode = -1;
+        if (const char* ov = std::getenv("FDIT_KV_HOST_OFFLOAD")) {
+            if (ov[0] == '1' && ov[1] == '\0') offload_mode = 1;
+            else if (ov[0] == '0' && ov[1] == '\0') offload_mode = 0;
+        }
+        bool use_offload = false;
+        if (offload_mode == 1) {
+            use_offload = true;
+        } else if (offload_mode == -1) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                const size_t headroom = 1536ULL << 20;
+                use_offload = (free_b < total_kv_bytes + headroom);
+            }
+        }
+        auto alloc_res = [&]() -> bool {
+            d_ref_kv.assign(static_cast<size_t>(tot_blks), nullptr);
+            for (int32_t b = 0; b < tot_blks; ++b) {
+                if (cudaMalloc(&d_ref_kv[static_cast<size_t>(b)], blk_bytes) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    for (void* p : d_ref_kv) { if (p) cudaFree(p); }
+                    d_ref_kv.clear();
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto alloc_off = [&]() -> bool {
+            if (cudaStreamCreateWithFlags(&kv_h2d_stream, cudaStreamNonBlocking) != cudaSuccess) return false;
+            for (int s = 0; s < 2; ++s) {
+                if (cudaEventCreateWithFlags(&kv_ready_ev[s], cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&kv_done_ev[s], cudaEventDisableTiming) != cudaSuccess ||
+                    cudaMalloc(&d_ref_kv_stage[s], blk_bytes) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return false;
+                }
+            }
+            h_ref_kv_pinned.assign(static_cast<size_t>(tot_blks), nullptr);
+            for (int32_t b = 0; b < tot_blks; ++b) {
+                if (cudaMallocHost(&h_ref_kv_pinned[static_cast<size_t>(b)], blk_bytes) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!use_offload) {
+            if (!alloc_res()) {
+                if (offload_mode == 0) return false;
+                use_offload = true;
+            }
+        }
+        if (use_offload && !alloc_off()) return false;
+        out_offload = use_offload;
+        return true;
+    }
 
     void clear_ref_kv() {
         invalidate_graph();
@@ -1188,7 +1481,7 @@ struct FditFlux3Engine {
     /* FLUX.2 DoubleStreamBlock ([txt, img] joint attention, theta=2000, SwiGLU, global modulations). */
     cudaError_t run_f2_double_block(
         const Flux2DoubleBlockW& blk, int32_t n_txt, int32_t n_img, bool is_boundary_block, cudaStream_t stream,
-        const void* kv_ref = nullptr, int32_t n_ref = 0)
+        const void* kv_ref = nullptr, int32_t n_ref = 0, bool is_last_double = false)
     {
         constexpr float kQkEps = 1.1920929e-7f; /* torch.finfo(torch.float32).eps (layers.py:119) */
         constexpr float kTheta = 2000.0f;
@@ -1207,20 +1500,56 @@ struct FditFlux3Engine {
         if (e != cudaSuccess) return e;
 
         /* 2. Per-stream QKNorm + 4-axis RoPE (theta=2000) [+ K-16a fused SageAttn k_mean/v_max stats] */
-        if (kv_ref == nullptr && can_fuse_rope_kmean()) {
+        const float* d_lut = dype_enabled ? d_rope_lut48 : nullptr;
+        const bool nag_on = nag_enabled && nag_n_neg > 0 && nag_scale > 1.0f && d_nag_txt_states != nullptr;
+        if (kv_ref == nullptr && !nag_on && can_fuse_rope_kmean()) {
             e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
                 d_qkv, blk.txt_q_norm, blk.txt_k_norm, blk.img_q_norm, blk.img_k_norm,
-                d_pos_joint, d_sage_ws, sage_ws_bytes, n_txt, n_tot, num_heads, kQkEps, kTheta, stream);
+                d_pos_joint, d_sage_ws, sage_ws_bytes, n_txt, n_tot, num_heads, kQkEps, kTheta, stream, d_lut);
             if (e != cudaSuccess) return e;
             e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream, /*prestats=*/true);
         } else {
-            e = fdit_qknorm_rope_4d_qkv_bf16(d_qkv, blk.txt_q_norm, blk.txt_k_norm, d_pos_joint, n_txt, num_heads, kQkEps, kTheta, stream);
+            e = fdit_detail::qknorm_rope_4d_qkv_lut_bf16(d_qkv, blk.txt_q_norm, blk.txt_k_norm, d_pos_joint, d_lut, n_txt, num_heads, kQkEps, kTheta, stream);
             if (e != cudaSuccess) return e;
-            e = fdit_qknorm_rope_4d_qkv_bf16(qkv_img, blk.img_q_norm, blk.img_k_norm, d_pos_joint + static_cast<size_t>(n_txt) * 4u, n_img, num_heads, kQkEps, kTheta, stream);
+            e = fdit_detail::qknorm_rope_4d_qkv_lut_bf16(qkv_img, blk.img_q_norm, blk.img_k_norm, d_pos_joint + static_cast<size_t>(n_txt) * 4u, d_lut, n_img, num_heads, kQkEps, kTheta, stream);
             if (e != cudaSuccess) return e;
             e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream, /*prestats=*/false, kv_ref, n_ref);
         }
         if (e != cudaSuccess) return e;
+
+        /* 3. Phase S1-b: Optional NAG micro-FA2 cross-attention guidance (d_out & d_mlp are dead here!). */
+        if (nag_on) {
+            const bool saved_1p_act = nv_1pass_active;
+            const bool saved_1p_rec = nv_1pass_record;
+            nv_1pass_active = false;
+            nv_1pass_record = false;
+            const int32_t nn = nag_n_neg;
+            const int32_t np = (nag_pos_active > 0 && nag_pos_active <= n_txt)
+                                   ? ((nag_pos_active < kNagMaxTok) ? nag_pos_active : kNagMaxTok)
+                                   : ((n_txt < kNagMaxTok) ? n_txt : kNagMaxTok);
+            e = run_adaln_linear_bf16(d_nag_txt_states, tm + hb, tm, d_out, blk.txt_qkv, nullptr, d_nag_qkv, nn, stream);
+            if (e == cudaSuccess) {
+                e = fdit_qknorm_rope_4d_qkv_bf16(d_nag_qkv, blk.txt_q_norm, blk.txt_k_norm, d_nag_pos, nn, num_heads, kQkEps, kTheta, stream);
+            }
+            if (e == cudaSuccess) {
+                uint8_t* attn_img_mut = static_cast<uint8_t*>(d_attn) + static_cast<size_t>(n_txt) * hb;
+                e = fdit_detail::nag_apply_cross_attn_bf16(
+                    qkv_img, d_qkv, d_nag_qkv, d_out, attn_img_mut,
+                    n_img, np, nn, num_heads, nag_scale, nag_tau, nag_alpha, stream);
+            }
+            /* Advance negative text stream through txt self-attn + txt_proj + txt_mlp (skip last double block!). */
+            if (!is_last_double) {
+                if (e == cudaSuccess) e = fdit_flash_attn_qkv_bf16(d_nag_qkv, d_nag_attn, nn, num_heads, stream);
+                if (e == cudaSuccess) e = run_quant_linear_bf16(d_nag_attn, blk.txt_proj, nullptr, d_out, nn, stream);
+                if (e == cudaSuccess) e = fdit_gated_residual_add_bf16(d_nag_txt_states, d_out, tm + 2u * hb, nn, H, stream);
+                if (e == cudaSuccess) e = run_adaln_linear_bf16(d_nag_txt_states, tm + 4u * hb, tm + 3u * hb, d_out, blk.txt_mlp0, nullptr, d_mlp, nn, stream);
+                if (e == cudaSuccess) e = run_swiglu_linear_bf16(d_mlp, blk.txt_mlp2, nullptr, d_out, nn, stream);
+                if (e == cudaSuccess) e = fdit_gated_residual_add_bf16(d_nag_txt_states, d_out, tm + 5u * hb, nn, H, stream);
+            }
+            nv_1pass_active = saved_1p_act;
+            nv_1pass_record = saved_1p_rec;
+            if (e != cudaSuccess) return e;
+        }
 
         /* 4. Image proj + MLP (SwiGLU) */
         e = run_quant_linear_bf16(attn_img, blk.img_proj, nullptr, d_out, n_img, stream);
@@ -1342,14 +1671,15 @@ struct FditFlux3Engine {
             blk.lin2.kind == QuantKind::kNvfp4 &&
             blk.lin2.nv_slot >= 0 && blk.lin2.nv_slot < nvfp4_count &&
             (H & 63) == 0 && (mlp_h & 63) == 0 && ((H >> 4) == num_heads * 8);
+        const float* d_lut = dype_enabled ? d_rope_lut48 : nullptr;
         if (fuse_f2_attn_fp4) {
             const bool prestats = can_fuse_rope_kmean();
             if (prestats) {
                 e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
                     d_qkv, nullptr, nullptr, blk.q_norm, blk.k_norm,
-                    d_pos_joint, d_sage_ws, sage_ws_bytes, 0, n_tot, num_heads, kQkEps, kTheta, stream);
+                    d_pos_joint, d_sage_ws, sage_ws_bytes, 0, n_tot, num_heads, kQkEps, kTheta, stream, d_lut);
             } else {
-                e = fdit_qknorm_rope_4d_qkv_bf16(d_qkv, blk.q_norm, blk.k_norm, d_pos_joint, n_tot, num_heads, kQkEps, kTheta, stream);
+                e = fdit_detail::qknorm_rope_4d_qkv_lut_bf16(d_qkv, blk.q_norm, blk.k_norm, d_pos_joint, d_lut, n_tot, num_heads, kQkEps, kTheta, stream);
             }
             if (e != cudaSuccess) return e;
             int32_t use_sol = 0; float k_sim_thr = 0.0f;
@@ -1373,11 +1703,11 @@ struct FditFlux3Engine {
             if (kv_ref == nullptr && can_fuse_rope_kmean()) {
                 e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
                     d_qkv, nullptr, nullptr, blk.q_norm, blk.k_norm,
-                    d_pos_joint, d_sage_ws, sage_ws_bytes, 0, n_tot, num_heads, kQkEps, kTheta, stream);
+                    d_pos_joint, d_sage_ws, sage_ws_bytes, 0, n_tot, num_heads, kQkEps, kTheta, stream, d_lut);
                 if (e != cudaSuccess) return e;
                 e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream, /*prestats=*/true);
             } else {
-                e = fdit_qknorm_rope_4d_qkv_bf16(d_qkv, blk.q_norm, blk.k_norm, d_pos_joint, n_tot, num_heads, kQkEps, kTheta, stream);
+                e = fdit_detail::qknorm_rope_4d_qkv_lut_bf16(d_qkv, blk.q_norm, blk.k_norm, d_pos_joint, d_lut, n_tot, num_heads, kQkEps, kTheta, stream);
                 if (e != cudaSuccess) return e;
                 e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream, /*prestats=*/false, kv_ref, n_ref);
             }
@@ -1436,7 +1766,8 @@ struct FditFlux3Engine {
         } else {
             dst_kv = d_ref_kv[static_cast<size_t>(blk_idx)];
         }
-        e = fdit_detail::extract_kv_from_qkv_bf16(d_qkv, dst_kv, n_ref, H, stream);
+        e = fdit_detail::extract_kv_from_qkv_untwist_bf16(
+            d_qkv, d_pos_joint, dst_kv, n_ref, num_heads, kTheta, ref_untwist_beta, ref_untwist_hf_frac, stream);
         if (e != cudaSuccess) return e;
         if (ref_kv_offloaded) {
             const int s = blk_idx & 1;
@@ -1514,7 +1845,8 @@ struct FditFlux3Engine {
         } else {
             dst_kv = d_ref_kv[static_cast<size_t>(blk_idx)];
         }
-        e = fdit_detail::extract_kv_from_qkv_bf16(d_qkv, dst_kv, n_ref, H, stream);
+        e = fdit_detail::extract_kv_from_qkv_untwist_bf16(
+            d_qkv, d_pos_joint, dst_kv, n_ref, num_heads, kTheta, ref_untwist_beta, ref_untwist_hf_frac, stream);
         if (e != cudaSuccess) return e;
         if (ref_kv_offloaded) {
             const int s = blk_idx & 1;
@@ -1664,15 +1996,16 @@ struct FditFlux3Engine {
             blk.attn_out.kind == QuantKind::kNvfp4 &&
             blk.attn_out.nv_slot >= 0 && blk.attn_out.nv_slot < nvfp4_count &&
             (H & 63) == 0 && ((H >> 4) == num_heads * 8);
+        const float* d_lut = dype_enabled ? d_rope_lut48 : nullptr;
         if (fuse_attn_fp4) {
             const bool prestats = can_fuse_rope_kmean();
             if (prestats) {
                 e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
                     d_qkv, nullptr, nullptr, blk.q_norm_scale, blk.k_norm_scale,
-                    pos4_d, d_sage_ws, sage_ws_bytes, 0, M, num_heads, 1e-6f, 10000.0f, stream);
+                    pos4_d, d_sage_ws, sage_ws_bytes, 0, M, num_heads, 1e-6f, 10000.0f, stream, d_lut);
             } else {
-                e = fdit_qknorm_rope_4d_qkv_bf16(
-                    d_qkv, blk.q_norm_scale, blk.k_norm_scale, pos4_d, M, num_heads, 1e-6f, 10000.0f, stream);
+                e = fdit_detail::qknorm_rope_4d_qkv_lut_bf16(
+                    d_qkv, blk.q_norm_scale, blk.k_norm_scale, pos4_d, d_lut, M, num_heads, 1e-6f, 10000.0f, stream);
             }
             if (e != cudaSuccess) return e;
             /* use_sol / k_sim_thr identical to run_attn (works for both prestats true & false). */
@@ -1694,12 +2027,12 @@ struct FditFlux3Engine {
             if (can_fuse_rope_kmean()) {
                 e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
                     d_qkv, nullptr, nullptr, blk.q_norm_scale, blk.k_norm_scale,
-                    pos4_d, d_sage_ws, sage_ws_bytes, 0, M, num_heads, 1e-6f, 10000.0f, stream);
+                    pos4_d, d_sage_ws, sage_ws_bytes, 0, M, num_heads, 1e-6f, 10000.0f, stream, d_lut);
                 if (e != cudaSuccess) return e;
                 e = run_attn(d_qkv, d_attn, M, is_boundary_block, stream, /*prestats=*/true);
             } else {
-                e = fdit_qknorm_rope_4d_qkv_bf16(
-                    d_qkv, blk.q_norm_scale, blk.k_norm_scale, pos4_d, M, num_heads, 1e-6f, 10000.0f, stream);
+                e = fdit_detail::qknorm_rope_4d_qkv_lut_bf16(
+                    d_qkv, blk.q_norm_scale, blk.k_norm_scale, pos4_d, d_lut, M, num_heads, 1e-6f, 10000.0f, stream);
                 if (e != cudaSuccess) return e;
                 e = run_attn(d_qkv, d_attn, M, is_boundary_block, stream);
             }
@@ -1769,6 +2102,8 @@ struct FditFlux3Engine {
         }
         streamer.destroy(); /* Drains h2d_stream_ before pinned host blocks are released! */
         clear_ref_kv();
+        clear_nag();
+        free_dype();
         img_streamed.clear();
         txt_streamed.clear();
         single_streamed.clear();
@@ -2569,7 +2904,9 @@ FDIT_API int32_t fdit_flux3_forward(
     int32_t n_tot = n_img + txt_len;
 
     try {
-        if (!eng->ensure_scratch(n_img, txt_len)) return -3;
+        const int32_t req_txt_scr = (eng->arch == FDIT_ARCH_FLUX2 && eng->nag_enabled && eng->nag_n_neg > txt_len)
+                                        ? eng->nag_n_neg : txt_len;
+        if (!eng->ensure_scratch(n_img, req_txt_scr)) return -3;
         if (eng->arch == FDIT_ARCH_FLUX2 && eng->ref_n_tok > 0) {
             if (n_tot + eng->ref_n_tok > 1048576) return -2;
             if (!eng->ensure_sage_ws(n_tot + eng->ref_n_tok)) return -3;
@@ -2617,7 +2954,10 @@ FDIT_API int32_t fdit_flux3_forward(
             float_bits(eng->sol_tau), float_bits(eng->sparge_k_sim),
             eng->sol_keep_boundary ? 1 : 0, want_nv_1pass ? 1 : 0,
             (eng->arch == FDIT_ARCH_FLUX2) ? eng->ref_n_tok : 0,
-            (eng->arch == FDIT_ARCH_FLUX2) ? eng->ref_kv_gen : 0ULL
+            (eng->arch == FDIT_ARCH_FLUX2) ? eng->ref_kv_gen : 0ULL,
+            eng->dype_enabled ? 1 : 0,
+            (eng->arch == FDIT_ARCH_FLUX2 && eng->nag_enabled) ? 1 : 0,
+            (eng->arch == FDIT_ARCH_FLUX2) ? eng->nag_gen : 0ULL
         };
         if (eng->cached_pos_h != lat_h || eng->cached_pos_w != lat_w || eng->cached_pos_t != txt_len) {
             eng->nv_ts_valid = false;
@@ -2851,12 +3191,23 @@ FDIT_API int32_t fdit_flux3_forward(
                 eng->last_txt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tt0).count();
             }
 
+            if (eng->dype_enabled) {
+                /* Update 192 B device LUT BEFORE optional CUDA Graph replay (zero recapture!). */
+                e = eng->update_dype_lut_async(lat_h, lat_w, timestep_f32, 2000.0f, stream);
+                if (e != cudaSuccess) return -14;
+            }
+
             e = fdit_transpose_2d_bf16(x_in_bf16, eng->d_patch_tmp, eng->in_ch, n_img, stream);
             if (e != cudaSuccess) return -30;
 
             auto f2_body = [&](cudaStream_t st) -> int32_t {
                 cudaError_t be = cudaMemcpyAsync(eng->d_txt_states, eng->d_txt_in_cache, txt_bytes, cudaMemcpyDeviceToDevice, st);
                 if (be != cudaSuccess) return -19;
+                if (eng->nag_enabled && eng->nag_n_neg > 0 && eng->d_nag_txt_cache && eng->d_nag_txt_states) {
+                    const size_t nb = static_cast<size_t>(eng->nag_n_neg) * static_cast<size_t>(eng->H) * 2u;
+                    be = cudaMemcpyAsync(eng->d_nag_txt_states, eng->d_nag_txt_cache, nb, cudaMemcpyDeviceToDevice, st);
+                    if (be != cudaSuccess) return -19;
+                }
                 be = fdit_bf16_gemm_bf16(eng->lt, eng->d_patch_tmp, eng->emb_in_img.w, eng->d_img_tok,
                                          eng->lt_ws, eng->lt_ws_bytes, n_img, eng->H, eng->in_ch, st);
                 if (be != cudaSuccess) return -31;
@@ -2893,7 +3244,7 @@ FDIT_API int32_t fdit_flux3_forward(
                         be = eng->kv_acquire_dev(i, st, &kv_p);
                         if (be != cudaSuccess) return -40 - i;
                     }
-                    be = eng->run_f2_double_block(eng->f2_double_blocks[static_cast<size_t>(i)], txt_len, n_img, i < 2, st, kv_p, n_ref);
+                    be = eng->run_f2_double_block(eng->f2_double_blocks[static_cast<size_t>(i)], txt_len, n_img, i < 2, st, kv_p, n_ref, (n_dst == 0 && i == n_dres - 1));
                     if (be != cudaSuccess) return -40 - i;
                     if (n_ref > 0) {
                         be = eng->kv_release_dev(i, st);
@@ -3109,6 +3460,11 @@ FDIT_API int32_t fdit_flux3_forward(
             e = fdit_add_bf16(eng->d_vec_img, eng->d_vec_tgt, eng->d_vec_img, eng->H, stream);
             if (e != cudaSuccess) return -13;
             e = fdit_add_bf16(eng->d_vec_zero, eng->d_vec_tgt, eng->d_vec_zero, eng->H, stream);
+            if (e != cudaSuccess) return -14;
+        }
+
+        if (eng->dype_enabled) {
+            e = eng->update_dype_lut_async(lat_h, lat_w, timestep_f32, 10000.0f, stream);
             if (e != cudaSuccess) return -14;
         }
 
@@ -3381,64 +3737,8 @@ FDIT_API int32_t fdit_flux2_set_ref_latents(
         if (!engine->ensure_scratch(req_img, req_txt)) return -4;
 
         const size_t blk_bytes = static_cast<size_t>(n_ref) * static_cast<size_t>(2 * engine->H) * 2u;
-        const size_t total_kv_bytes = blk_bytes * static_cast<size_t>(tot_blks);
-
-        /* Decide GPU-resident vs double-buffered pinned-host KV offload (FDIT_KV_HOST_OFFLOAD=0|1|auto). */
-        int offload_mode = -1; /* auto */
-        if (const char* ov = std::getenv("FDIT_KV_HOST_OFFLOAD")) {
-            if (ov[0] == '1' && ov[1] == '\0') offload_mode = 1;
-            else if (ov[0] == '0' && ov[1] == '\0') offload_mode = 0;
-        }
         bool use_offload = false;
-        if (offload_mode == 1) {
-            use_offload = true;
-        } else if (offload_mode == -1) {
-            size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                const size_t headroom = 1536ULL << 20; /* reserve 1.5 GiB for generation scratch & VAE */
-                use_offload = (free_b < total_kv_bytes + headroom);
-            }
-        }
-
-        auto alloc_resident = [&]() -> bool {
-            engine->d_ref_kv.assign(static_cast<size_t>(tot_blks), nullptr);
-            for (int32_t b = 0; b < tot_blks; ++b) {
-                if (cudaMalloc(&engine->d_ref_kv[static_cast<size_t>(b)], blk_bytes) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                    for (void* p : engine->d_ref_kv) { if (p) cudaFree(p); }
-                    engine->d_ref_kv.clear();
-                    return false;
-                }
-            }
-            return true;
-        };
-        auto alloc_offloaded = [&]() -> bool {
-            if (cudaStreamCreateWithFlags(&engine->kv_h2d_stream, cudaStreamNonBlocking) != cudaSuccess) return false;
-            for (int s = 0; s < 2; ++s) {
-                if (cudaEventCreateWithFlags(&engine->kv_ready_ev[s], cudaEventDisableTiming) != cudaSuccess ||
-                    cudaEventCreateWithFlags(&engine->kv_done_ev[s], cudaEventDisableTiming) != cudaSuccess ||
-                    cudaMalloc(&engine->d_ref_kv_stage[s], blk_bytes) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                    return false;
-                }
-            }
-            engine->h_ref_kv_pinned.assign(static_cast<size_t>(tot_blks), nullptr);
-            for (int32_t b = 0; b < tot_blks; ++b) {
-                if (cudaMallocHost(&engine->h_ref_kv_pinned[static_cast<size_t>(b)], blk_bytes) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                    return false;
-                }
-            }
-            return true;
-        };
-
-        if (!use_offload) {
-            if (!alloc_resident()) {
-                if (offload_mode == 0) { engine->clear_ref_kv(); return -5; }
-                use_offload = true; /* auto OOM fallback to pinned-host offload */
-            }
-        }
-        if (use_offload && !alloc_offloaded()) {
+        if (!engine->alloc_ref_kv_storage(tot_blks, blk_bytes, use_offload)) {
             engine->clear_ref_kv();
             return -5;
         }
@@ -3446,6 +3746,8 @@ FDIT_API int32_t fdit_flux2_set_ref_latents(
         engine->ref_num_blocks = tot_blks;
         engine->ref_blk_bytes = blk_bytes;
         engine->ref_kv_offloaded = use_offload;
+        engine->ref_saved_beta = engine->ref_untwist_beta;
+        engine->ref_saved_hf_frac = engine->ref_untwist_hf_frac;
 
         /* Save & restore 1-pass NVFP4 flags so ref prefill never pollutes Step-0 calibration. */
         struct PrefillGuard {
@@ -3621,6 +3923,310 @@ FDIT_API int32_t fdit_flux2_set_ref_latents(
         return 0;
     } catch (...) {
         engine->clear_ref_kv();
+        return -99;
+    }
+}
+
+FDIT_API void fdit_flux3_set_dype(
+    FditFlux3Engine* engine,
+    int32_t enable,
+    int32_t base_lat_h,
+    int32_t base_lat_w,
+    float strength,
+    float exponent,
+    float reset_t)
+{
+    if (!engine) return;
+    const bool en = (enable != 0);
+    if (engine->dype_enabled != en) {
+        engine->invalidate_graph();
+    }
+    engine->dype_enabled = en;
+    if (!en) {
+        engine->free_dype();
+        return;
+    }
+    engine->dype_base_h   = (base_lat_h > 0 && base_lat_h <= 1024) ? base_lat_h : 64;
+    engine->dype_base_w   = (base_lat_w > 0 && base_lat_w <= 1024) ? base_lat_w : 64;
+    engine->dype_strength = (isfinite(strength) && strength > 0.0f) ? ((strength > 2.0f) ? 2.0f : strength) : 1.0f;
+    engine->dype_exponent = (isfinite(exponent) && exponent > 0.0f) ? ((exponent > 8.0f) ? 8.0f : exponent) : 2.0f;
+    engine->dype_reset_t  = (isfinite(reset_t) && reset_t > 0.0f && reset_t < 1.0f) ? reset_t : 0.35f;
+}
+
+FDIT_API void fdit_flux2_set_ref_untwist(
+    FditFlux3Engine* engine,
+    float beta,
+    float high_freq_frac)
+{
+    if (!engine) return;
+    if (!isfinite(beta) || beta <= 0.0f) {
+        engine->ref_untwist_beta = 0.0f;
+    } else if (beta > 1.0f) {
+        engine->ref_untwist_beta = 1.0f;
+    } else {
+        engine->ref_untwist_beta = beta;
+    }
+    if (!isfinite(high_freq_frac) || high_freq_frac <= 0.0f || high_freq_frac > 1.0f) {
+        engine->ref_untwist_hf_frac = 1.0f;
+    } else {
+        engine->ref_untwist_hf_frac = high_freq_frac;
+    }
+}
+
+FDIT_API int32_t fdit_flux2_save_ref_kv(const FditFlux3Engine* engine, const char* path) {
+    if (!engine || !path || !path[0]) return -1;
+    if (engine->arch != FDIT_ARCH_FLUX2 || engine->ref_n_tok <= 0 ||
+        engine->ref_num_blocks <= 0 || engine->ref_blk_bytes == 0) {
+        return -2;
+    }
+    try {
+        std::string tmp_path = std::string(path) + ".tmp." + std::to_string(current_pid_ul());
+        FILE* fp = fopen(tmp_path.c_str(), "wb");
+        if (!fp) return -3;
+        struct FileGuard {
+            FILE* f = nullptr;
+            std::string tp;
+            bool keep = false;
+            ~FileGuard() {
+                if (f) { fclose(f); f = nullptr; }
+                if (!keep && !tp.empty()) remove_file_quiet(tp);
+            }
+        } fg{fp, tmp_path, false};
+
+        uint8_t pad_hdr[kFditKvHdrBytes];
+        memset(pad_hdr, 0, sizeof(pad_hdr));
+        if (fwrite(pad_hdr, 1, sizeof(pad_hdr), fp) != sizeof(pad_hdr)) return -4;
+
+        FastHash64 fh;
+        std::vector<uint8_t> hstage;
+        if (!engine->ref_kv_offloaded) {
+            hstage.resize(engine->ref_blk_bytes);
+        }
+        constexpr size_t kChunk = 64u * 1024u * 1024u;
+        for (int32_t b = 0; b < engine->ref_num_blocks; ++b) {
+            const uint8_t* src = nullptr;
+            if (engine->ref_kv_offloaded) {
+                src = static_cast<const uint8_t*>(engine->h_ref_kv_pinned[static_cast<size_t>(b)]);
+            } else {
+                if (cudaMemcpy(hstage.data(), engine->d_ref_kv[static_cast<size_t>(b)],
+                               engine->ref_blk_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    return -5;
+                }
+                src = hstage.data();
+            }
+            if (!src) return -5;
+            fh.update(src, engine->ref_blk_bytes);
+            size_t written = 0;
+            while (written < engine->ref_blk_bytes) {
+                size_t step = engine->ref_blk_bytes - written;
+                if (step > kChunk) step = kChunk;
+                if (fwrite(src + written, 1, step, fp) != step) return -4;
+                written += step;
+            }
+        }
+
+        FditKvFileHeader hdr{};
+        memcpy(hdr.magic, "FDITKV01", 8);
+        hdr.version          = kFditKvVersion;
+        hdr.header_bytes     = kFditKvHdrBytes;
+        hdr.arch_hash        = compute_kv_arch_hash(
+            engine->arch, engine->H, engine->num_heads, engine->depth_early, engine->depth_single);
+        hdr.num_blocks       = engine->ref_num_blocks;
+        hdr.num_heads        = engine->num_heads;
+        hdr.head_dim         = 128;
+        hdr.ref_tokens       = engine->ref_n_tok;
+        hdr.untwist_beta     = engine->ref_saved_beta;
+        hdr.untwist_hf_frac  = engine->ref_saved_hf_frac;
+        hdr.ref_blk_bytes    = static_cast<uint64_t>(engine->ref_blk_bytes);
+        hdr.payload_checksum = fh.finalize();
+        memcpy(pad_hdr, &hdr, sizeof(hdr));
+        if (fseek(fp, 0, SEEK_SET) != 0) return -4;
+        if (fwrite(pad_hdr, 1, sizeof(pad_hdr), fp) != sizeof(pad_hdr)) return -4;
+        if (fflush(fp) != 0) return -4;
+        if (fclose(fp) != 0) { fg.f = nullptr; return -4; }
+        fg.f = nullptr;
+
+        if (!atomic_rename_file(tmp_path, path)) return -6;
+        fg.keep = true;
+        return 0;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_flux2_load_ref_kv(FditFlux3Engine* engine, const char* path, cudaStream_t stream) {
+    if (!engine || !path || !path[0]) return -1;
+    if (engine->arch != FDIT_ARCH_FLUX2) return -2;
+    try {
+        MappedFile mf;
+        if (!mf.open_ro(path)) return -3;
+        if (mf.size < kFditKvHdrBytes) return -4;
+
+        FditKvFileHeader hdr{};
+        memcpy(&hdr, mf.data, sizeof(hdr));
+        if (memcmp(hdr.magic, "FDITKV01", 8) != 0 ||
+            hdr.version != kFditKvVersion ||
+            hdr.header_bytes != kFditKvHdrBytes) {
+            return -4;
+        }
+        const uint64_t exp_hash = compute_kv_arch_hash(
+            engine->arch, engine->H, engine->num_heads, engine->depth_early, engine->depth_single);
+        const int32_t tot_blks = static_cast<int32_t>(
+            engine->f2_double_blocks.size() + engine->f2_double_streamed.size() +
+            engine->f2_single_blocks.size() + engine->f2_single_streamed.size());
+        if (hdr.arch_hash != exp_hash || hdr.num_blocks != tot_blks ||
+            hdr.num_heads != engine->num_heads || hdr.head_dim != 128 ||
+            hdr.ref_tokens <= 0 || hdr.ref_tokens > 262144) {
+            return -5;
+        }
+        const uint64_t exp_blk = static_cast<uint64_t>(hdr.ref_tokens) * static_cast<uint64_t>(2 * engine->H) * 2ULL;
+        if (hdr.ref_blk_bytes != exp_blk) return -5;
+        if (exp_blk > (UINT64_MAX - kFditKvHdrBytes) / static_cast<uint64_t>(tot_blks)) return -5;
+        const uint64_t exp_size = static_cast<uint64_t>(kFditKvHdrBytes) + exp_blk * static_cast<uint64_t>(tot_blks);
+        if (static_cast<uint64_t>(mf.size) != exp_size) return -6;
+
+        if (engine->lt_warmup_thread.joinable()) engine->lt_warmup_thread.join();
+        engine->clear_ref_kv();
+
+        const size_t blk_bytes = static_cast<size_t>(exp_blk);
+        bool use_offload = false;
+        if (!engine->alloc_ref_kv_storage(tot_blks, blk_bytes, use_offload)) {
+            engine->clear_ref_kv();
+            return -7;
+        }
+
+        FastHash64 fh;
+        const uint8_t* payload = mf.data + kFditKvHdrBytes;
+        for (int32_t b = 0; b < tot_blks; ++b) {
+            const uint8_t* src = payload + static_cast<size_t>(b) * blk_bytes;
+            fh.update(src, blk_bytes);
+            if (use_offload) {
+                memcpy(engine->h_ref_kv_pinned[static_cast<size_t>(b)], src, blk_bytes);
+            } else {
+                if (cudaMemcpyAsync(engine->d_ref_kv[static_cast<size_t>(b)], src, blk_bytes,
+                                    cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                    (void)cudaStreamSynchronize(stream);
+                    engine->clear_ref_kv();
+                    return -9;
+                }
+            }
+        }
+        if (!use_offload) {
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                engine->clear_ref_kv();
+                return -9;
+            }
+        }
+        if (fh.finalize() != hdr.payload_checksum) {
+            engine->clear_ref_kv();
+            return -8;
+        }
+
+        engine->ref_n_tok = hdr.ref_tokens;
+        engine->ref_num_blocks = tot_blks;
+        engine->ref_blk_bytes = blk_bytes;
+        engine->ref_kv_offloaded = use_offload;
+        engine->ref_saved_beta = hdr.untwist_beta;
+        engine->ref_saved_hf_frac = hdr.untwist_hf_frac;
+        ++engine->ref_kv_gen;
+        engine->invalidate_graph();
+        engine->nv_ts_valid = false;
+        engine->fbc_valid = false;
+        engine->fbc_consec = 0;
+        return 0;
+    } catch (...) {
+        engine->clear_ref_kv();
+        return -99;
+    }
+}
+
+FDIT_API void fdit_flux2_clear_nag(FditFlux3Engine* engine) {
+    if (!engine) return;
+    engine->clear_nag();
+}
+
+FDIT_API int32_t fdit_flux2_set_nag(
+    FditFlux3Engine* engine,
+    const void* neg_txt_bf16,
+    int32_t neg_len,
+    int32_t is_device_ptr,
+    float nag_scale,
+    float nag_tau,
+    float nag_alpha,
+    int32_t pos_active_len,
+    cudaStream_t stream)
+{
+    if (!engine) return -1;
+    if (engine->arch != FDIT_ARCH_FLUX2) return -2;
+    if (!neg_txt_bf16 || neg_len <= 0 || !isfinite(nag_scale) || nag_scale <= 1.0f) {
+        engine->clear_nag();
+        return 0;
+    }
+    try {
+        if (engine->lt_warmup_thread.joinable()) engine->lt_warmup_thread.join();
+        const int32_t nn = (neg_len < FditFlux3Engine::kNagMaxTok) ? neg_len : FditFlux3Engine::kNagMaxTok;
+        const size_t hb = static_cast<size_t>(engine->H) * 2u;
+        const size_t cap = static_cast<size_t>(FditFlux3Engine::kNagMaxTok);
+
+        if (!engine->d_nag_txt_cache) {
+            if (cudaMalloc(&engine->d_nag_txt_cache,  cap * hb) != cudaSuccess ||
+                cudaMalloc(&engine->d_nag_txt_states, cap * hb) != cudaSuccess ||
+                cudaMalloc(&engine->d_nag_qkv,        cap * 3u * hb) != cudaSuccess ||
+                cudaMalloc(&engine->d_nag_attn,       cap * hb) != cudaSuccess ||
+                cudaMalloc(&engine->d_nag_pos,        cap * 4u * sizeof(float)) != cudaSuccess) {
+                (void)cudaGetLastError();
+                engine->clear_nag();
+                return -3;
+            }
+            std::vector<float> hpos(cap * 4u, 0.0f);
+            for (int32_t t = 0; t < FditFlux3Engine::kNagMaxTok; ++t) {
+                hpos[static_cast<size_t>(t) * 4u + 3u] = static_cast<float>(t);
+            }
+            if (cudaMemcpy(engine->d_nag_pos, hpos.data(), hpos.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                engine->clear_nag();
+                return -3;
+            }
+        }
+
+        const void* dev_in = neg_txt_bf16;
+        void* tmp_in = nullptr;
+        const size_t in_bytes = static_cast<size_t>(nn) * static_cast<size_t>(engine->txt_in_dim) * 2u;
+        if (is_device_ptr == 0) {
+            if (cudaMalloc(&tmp_in, in_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                engine->clear_nag();
+                return -4;
+            }
+            if (cudaMemcpyAsync(tmp_in, neg_txt_bf16, in_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                cudaFree(tmp_in);
+                engine->clear_nag();
+                return -4;
+            }
+            dev_in = tmp_in;
+        }
+        cudaError_t e = fdit_bf16_gemm_bf16(
+            engine->lt, dev_in, engine->txt_in.w, engine->d_nag_txt_cache,
+            engine->lt_ws, engine->lt_ws_bytes, nn, engine->H, engine->txt_in_dim, stream);
+        cudaError_t es = cudaStreamSynchronize(stream);
+        if (tmp_in) cudaFree(tmp_in);
+        if (e != cudaSuccess || es != cudaSuccess) {
+            engine->clear_nag();
+            return -5;
+        }
+
+        engine->nag_enabled = true;
+        engine->nag_n_neg = nn;
+        engine->nag_pos_active = (pos_active_len > 0) ? pos_active_len : 0;
+        engine->nag_scale = nag_scale;
+        engine->nag_tau   = (isfinite(nag_tau) && nag_tau > 0.0f) ? nag_tau : 2.5f;
+        engine->nag_alpha = (isfinite(nag_alpha) && nag_alpha > 0.0f) ? ((nag_alpha > 1.0f) ? 1.0f : nag_alpha) : 0.20f;
+        ++engine->nag_gen;
+        engine->invalidate_graph();
+        engine->fbc_valid = false;
+        engine->fbc_consec = 0;
+        return 0;
+    } catch (...) {
+        engine->clear_nag();
         return -99;
     }
 }

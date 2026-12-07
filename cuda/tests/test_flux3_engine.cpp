@@ -498,12 +498,20 @@ static bool parse_u8_csv_or_bin(const std::string& arg, std::vector<uint8_t>& ou
 int main(int argc, char** argv) {
     std::string ckpt, dump_dir, vae_path, noise_bin, init_lat_bin, txt_bin, latent_bin, save_lat, out_ppm, out_png;
     std::string te_model, te_mode_str = "auto", prompt_ids_arg, prompt_mask_arg, te_layers_arg, te_out_bin;
+    std::string save_ref_kv, load_ref_kv, neg_cond_bin, neg_ids_arg, neg_mask_arg, diff_mask_bin, detail_mask_bin;
     std::string attn_str = "sage";
     float sol_tau = 0.50f;
     float sparge_sim = 0.55f;
     float fbc_thr = 0.0f;
     float denoise = 1.0f;
     float guidance = -1.0f;
+    bool dype_on = false;
+    int32_t dype_base_h = 64, dype_base_w = 64;
+    float dype_strength = 1.0f, dype_exp = 2.0f, dype_reset = 0.35f;
+    float untwist_beta = 0.0f, untwist_hf = 1.0f;
+    float detail_amount = 0.0f;
+    float nag_scale = 0.0f, nag_tau = 2.5f, nag_alpha = 0.20f;
+    int32_t neg_len_cap = 0, nag_pos_len = 0;
     int32_t fbc_max = 1;
     int32_t sol_keep_boundary = 1;
     int32_t lat_h = 64, lat_w = 64, txt_len = 77, steps = 4;
@@ -541,6 +549,27 @@ int main(int argc, char** argv) {
             euler_mode = true;
         }
         else if (a == "--ref-scale" && i + 1 < argc) ref_scale = static_cast<float>(atof(argv[++i]));
+        else if (a == "--dype") dype_on = true;
+        else if (a == "--dype-base" && i + 2 < argc) { dype_base_h = atoi(argv[++i]); dype_base_w = atoi(argv[++i]); dype_on = true; }
+        else if (a == "--dype-strength" && i + 1 < argc) { dype_strength = static_cast<float>(atof(argv[++i])); dype_on = true; }
+        else if (a == "--dype-exp" && i + 1 < argc) { dype_exp = static_cast<float>(atof(argv[++i])); dype_on = true; }
+        else if (a == "--dype-reset" && i + 1 < argc) { dype_reset = static_cast<float>(atof(argv[++i])); dype_on = true; }
+        else if (a == "--untwist" && i + 1 < argc) untwist_beta = static_cast<float>(atof(argv[++i]));
+        else if (a == "--untwist-hf" && i + 1 < argc) untwist_hf = static_cast<float>(atof(argv[++i]));
+        else if (a == "--save-ref-kv" && i + 1 < argc) save_ref_kv = argv[++i];
+        else if (a == "--load-ref-kv" && i + 1 < argc) { load_ref_kv = argv[++i]; euler_mode = true; }
+        else if (a == "--detail-daemon") { if (detail_amount == 0.0f) detail_amount = 0.03f; }
+        else if (a == "--detail-amount" && i + 1 < argc) detail_amount = static_cast<float>(atof(argv[++i]));
+        else if (a == "--detail-mask" && i + 1 < argc) detail_mask_bin = argv[++i];
+        else if (a == "--neg-cond" && i + 1 < argc) neg_cond_bin = argv[++i];
+        else if (a == "--neg-ids" && i + 1 < argc) neg_ids_arg = argv[++i];
+        else if (a == "--neg-mask" && i + 1 < argc) neg_mask_arg = argv[++i];
+        else if (a == "--neg-len" && i + 1 < argc) neg_len_cap = atoi(argv[++i]);
+        else if (a == "--nag-scale" && i + 1 < argc) nag_scale = static_cast<float>(atof(argv[++i]));
+        else if (a == "--nag-tau" && i + 1 < argc) nag_tau = static_cast<float>(atof(argv[++i]));
+        else if (a == "--nag-alpha" && i + 1 < argc) nag_alpha = static_cast<float>(atof(argv[++i]));
+        else if (a == "--nag-pos-len" && i + 1 < argc) nag_pos_len = atoi(argv[++i]);
+        else if (a == "--diff-mask" && i + 1 < argc) { diff_mask_bin = argv[++i]; euler_mode = true; }
         else if (a == "--denoise" && i + 1 < argc) denoise = static_cast<float>(atof(argv[++i]));
         else if (a == "--guidance" && i + 1 < argc) guidance = static_cast<float>(atof(argv[++i]));
         else if (a == "--txt-bin" && i + 1 < argc) txt_bin = argv[++i];
@@ -586,6 +615,11 @@ int main(int argc, char** argv) {
                 "    [--euler] [--flux2-shift] [--prog-ramp|--prog-sparge] [--fbc-thr 0.0 --fbc-max 1]\n"
                 "    [--noise-bin <x.bin>|--seed 42] [--init-latent <x0.bin> --denoise 0.55] [--guidance 4.0]\n"
                 "    [--ref-latent <ref.bin> <lat_h> <lat_w> ...] [--ref-scale 10.0]\n"
+                "    [--untwist 0.0 --untwist-hf 1.0] [--save-ref-kv <out.fditkv>] [--load-ref-kv <in.fditkv>]\n"
+                "    [--dype [--dype-base 64 64 --dype-strength 1.0 --dype-exp 2.0 --dype-reset 0.35]]\n"
+                "    [--detail-daemon | --detail-amount 0.03] [--detail-mask <hw.f32>]\n"
+                "    [--neg-cond <neg.bin> | --neg-ids <ids.i32|csv>] [--nag-scale 6.0 --nag-tau 2.5 --nag-alpha 0.20]\n"
+                "    [--diff-mask <hw.f32>]\n"
                 "    [--txt-bin <txt.bin> | --te-model <qwen3.safetensors> --prompt-ids <ids.i32|csv>\n"
                 "      [--prompt-mask <mask.u8|csv>] [--te-mode auto|resident|stream] [--te-layers 9,18,27] [--te-out-bin <out.bin>]]\n"
                 "    [--save-latent <lat.bin>]\n"
@@ -822,6 +856,12 @@ int main(int argc, char** argv) {
         fdit_flux3_set_attn_mode(eng, attn_mode, sol_tau, sol_keep_boundary);
         fdit_flux3_set_sparge_sim(eng, sparge_sim);
         if (fbc_thr > 0.0f) fdit_flux3_set_fbc(eng, fbc_thr, fbc_max);
+        if (dype_on) {
+            fdit_flux3_set_dype(eng, 1, dype_base_h, dype_base_w, dype_strength, dype_exp, dype_reset);
+        }
+        if (untwist_beta > 0.0f) {
+            fdit_flux2_set_ref_untwist(eng, untwist_beta, untwist_hf);
+        }
         FditFlux3Stats st{};
         fdit_flux3_get_stats(eng, &st);
         printf("[LOAD] %.1f ms | arch=FLUX.%d | I8=%d W6A8=%d W4A8=%d NVFP4=%d BF16=%d | H=%d heads=%d depth=%d+%d txt_dim=%d flow_map=%d | attn=%s (tau=%.2f bnd=%d) | weights=%.1f MiB\n",
@@ -944,9 +984,79 @@ int main(int argc, char** argv) {
                 cudaMemcpy(hsave.data(), dtxt, txt_bytes, cudaMemcpyDeviceToHost);
                 (void)write_bin(te_out_bin, hsave.data(), hsave.size());
             }
+            if (!neg_ids_arg.empty()) {
+                std::vector<int32_t> npids;
+                std::vector<uint8_t> npmask;
+                if (!parse_i32_csv_or_bin(neg_ids_arg, npids)) {
+                    fprintf(stderr, "Failed to parse --neg-ids '%s'\n", neg_ids_arg.c_str());
+                    fdit_qwen3_te_destroy(te);
+                    cudaStreamDestroy(stream); cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                    fdit_flux3_destroy(eng); return 2;
+                }
+                if (!neg_mask_arg.empty() &&
+                    (!parse_u8_csv_or_bin(neg_mask_arg, npmask) || npmask.size() != npids.size())) {
+                    fprintf(stderr, "Failed to parse --neg-mask '%s'\n", neg_mask_arg.c_str());
+                    fdit_qwen3_te_destroy(te);
+                    cudaStreamDestroy(stream); cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                    fdit_flux3_destroy(eng); return 2;
+                }
+                std::vector<uint8_t> hneg(npids.size() * static_cast<size_t>(st.txt_in_dim) * 2u);
+                trc = fdit_qwen3_te_encode_ids(
+                    te, npids.data(), npmask.empty() ? nullptr : npmask.data(),
+                    static_cast<int32_t>(npids.size()), hneg.data(), /*out_is_device=*/0, stream);
+                if (trc != 0) {
+                    fprintf(stderr, "NAG negative TE encode failed rc=%d\n", trc);
+                    fdit_qwen3_te_destroy(te);
+                    cudaStreamDestroy(stream); cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                    fdit_flux3_destroy(eng); return 1;
+                }
+                int32_t eff_neg = static_cast<int32_t>(npids.size());
+                if (!npmask.empty()) {
+                    int32_t v = 0;
+                    for (uint8_t b : npmask) if (b) ++v;
+                    if (v > 0) eff_neg = v;
+                }
+                if (neg_len_cap > 0 && neg_len_cap < eff_neg) eff_neg = neg_len_cap;
+                if (nag_pos_len <= 0 && !te_pmask.empty()) {
+                    int32_t pv = 0;
+                    for (uint8_t b : te_pmask) if (b) ++pv;
+                    if (pv > 0) nag_pos_len = pv;
+                }
+                const float sc_use = (nag_scale > 1.0f) ? nag_scale : 6.0f;
+                int32_t nrc = fdit_flux2_set_nag(eng, hneg.data(), eff_neg, 0, sc_use, nag_tau, nag_alpha, nag_pos_len, stream);
+                if (nrc != 0) {
+                    fprintf(stderr, "fdit_flux2_set_nag failed rc=%d\n", nrc);
+                    fdit_qwen3_te_destroy(te);
+                    cudaStreamDestroy(stream); cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                    fdit_flux3_destroy(eng); return 1;
+                }
+                printf("[NAG] active (native TE) n_neg=%d n_pos=%d scale=%.2f tau=%.2f alpha=%.2f\n",
+                       eff_neg, nag_pos_len, sc_use, nag_tau, nag_alpha);
+            }
             fdit_qwen3_te_destroy(te);
         } else {
             cudaMemcpyAsync(dtxt, htxt.data(), txt_bytes, cudaMemcpyHostToDevice, stream);
+        }
+
+        if (!neg_cond_bin.empty() && neg_ids_arg.empty()) {
+            std::vector<uint8_t> hneg;
+            const size_t row_b = static_cast<size_t>(st.txt_in_dim) * 2u;
+            if (!read_bin(neg_cond_bin, hneg) || hneg.empty() || (hneg.size() % row_b) != 0) {
+                fprintf(stderr, "Failed to read --neg-cond '%s'\n", neg_cond_bin.c_str());
+                cudaStreamDestroy(stream); cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                fdit_flux3_destroy(eng); return 1;
+            }
+            int32_t eff_neg = static_cast<int32_t>(hneg.size() / row_b);
+            if (neg_len_cap > 0 && neg_len_cap < eff_neg) eff_neg = neg_len_cap;
+            const float sc_use = (nag_scale > 1.0f) ? nag_scale : 6.0f;
+            int32_t nrc = fdit_flux2_set_nag(eng, hneg.data(), eff_neg, 0, sc_use, nag_tau, nag_alpha, nag_pos_len, stream);
+            if (nrc != 0) {
+                fprintf(stderr, "fdit_flux2_set_nag failed rc=%d\n", nrc);
+                cudaStreamDestroy(stream); cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                fdit_flux3_destroy(eng); return 1;
+            }
+            printf("[NAG] active n_neg=%d n_pos=%d scale=%.2f tau=%.2f alpha=%.2f\n",
+                   eff_neg, nag_pos_len, sc_use, nag_tau, nag_alpha);
         }
 
         /* Phase L-1a: Optional FLUX.2 multi-reference causal KV-cache prefill (before VAE preload check!). */
@@ -987,9 +1097,33 @@ int main(int argc, char** argv) {
             }
             size_t fv_kv = 0, tv_kv = 0;
             cudaMemGetInfo(&fv_kv, &tv_kv);
-            printf("[REF KV] refs=%zu tokens=%d scale=%.2f prefill=%.1f ms | vram_used=%.1f MiB\n",
-                   ref_specs.size(), total_ref_tok, ref_scale, kv_ms,
+            printf("[REF KV] refs=%zu tokens=%d scale=%.2f untwist=%.2f(hf=%.2f) prefill=%.1f ms | vram_used=%.1f MiB\n",
+                   ref_specs.size(), total_ref_tok, ref_scale, untwist_beta, untwist_hf, kv_ms,
                    static_cast<double>(tv_kv - fv_kv) / (1024.0 * 1024.0));
+            if (!save_ref_kv.empty()) {
+                auto ts0 = std::chrono::steady_clock::now();
+                int32_t src_kv = fdit_flux2_save_ref_kv(eng, save_ref_kv.c_str());
+                double sm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                if (src_kv != 0) {
+                    fprintf(stderr, "fdit_flux2_save_ref_kv('%s') failed rc=%d\n", save_ref_kv.c_str(), src_kv);
+                    cudaStreamDestroy(stream); cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                    fdit_flux3_destroy(eng); return 1;
+                }
+                printf("[REF KV SAVED] %s (%.1f ms)\n", save_ref_kv.c_str(), sm);
+            }
+        } else if (!load_ref_kv.empty()) {
+            auto tl0 = std::chrono::steady_clock::now();
+            int32_t lrc = fdit_flux2_load_ref_kv(eng, load_ref_kv.c_str(), stream);
+            double lm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+            if (lrc != 0) {
+                fprintf(stderr, "fdit_flux2_load_ref_kv('%s') failed rc=%d\n", load_ref_kv.c_str(), lrc);
+                cudaStreamDestroy(stream); cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                fdit_flux3_destroy(eng); return 1;
+            }
+            size_t fv_kv = 0, tv_kv = 0;
+            cudaMemGetInfo(&fv_kv, &tv_kv);
+            printf("[REF KV LOADED] %s (%.1f ms) | vram_used=%.1f MiB\n",
+                   load_ref_kv.c_str(), lm, static_cast<double>(tv_kv - fv_kv) / (1024.0 * 1024.0));
         }
 
         /* K-17d: overlap VAE weight load (~95 MiB, zero scratch) behind the Euler loop.
@@ -1016,12 +1150,78 @@ int main(int argc, char** argv) {
 
             /* GPU-resident FP32 latent: one H2D before step 0, no per-step PCIe round-trips. */
             float* dx_f32 = nullptr;
+            void *dx_src = nullptr, *dnoise = nullptr, *dout_det = nullptr;
+            float *ddiff_mask = nullptr, *ddet_mask = nullptr;
+            const int32_t hw = lat_h * lat_w;
+            auto free_euler_aux = [&]() {
+                if (dx_f32) cudaFree(dx_f32);
+                if (dx_src) cudaFree(dx_src);
+                if (dnoise) cudaFree(dnoise);
+                if (dout_det) cudaFree(dout_det);
+                if (ddiff_mask) cudaFree(ddiff_mask);
+                if (ddet_mask) cudaFree(ddet_mask);
+            };
             if (cudaMalloc(&dx_f32, x_elems * sizeof(float)) != cudaSuccess) {
                 fprintf(stderr, "cudaMalloc failed for dx_f32\n");
                 cudaStreamDestroy(stream);
                 cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
                 fdit_flux3_destroy(eng);
                 return 1;
+            }
+            if (!diff_mask_bin.empty()) {
+                if (init_lat_bin.empty()) {
+                    fprintf(stderr, "--diff-mask requires --init-latent <x0.bin>\n");
+                    free_euler_aux(); cudaStreamDestroy(stream);
+                    cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                    fdit_flux3_destroy(eng); return 2;
+                }
+                std::vector<uint8_t> hm, hinit, hnoi;
+                const size_t mb = static_cast<size_t>(hw) * sizeof(float);
+                if (!read_bin(diff_mask_bin, hm) || hm.size() != mb ||
+                    !read_bin(init_lat_bin, hinit) || hinit.size() != x_bytes) {
+                    fprintf(stderr, "Failed to read --diff-mask (%zu B) or --init-latent\n", mb);
+                    free_euler_aux(); cudaStreamDestroy(stream);
+                    cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                    fdit_flux3_destroy(eng); return 1;
+                }
+                if (!noise_bin.empty()) {
+                    if (!read_bin(noise_bin, hnoi) || hnoi.size() != x_bytes) {
+                        free_euler_aux(); cudaStreamDestroy(stream);
+                        cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                        fdit_flux3_destroy(eng); return 1;
+                    }
+                } else {
+                    fill_gaussian_bf16(hnoi, x_elems, seed);
+                }
+                if (cudaMalloc(&ddiff_mask, mb) != cudaSuccess ||
+                    cudaMalloc(&dx_src, x_bytes) != cudaSuccess ||
+                    cudaMalloc(&dnoise, x_bytes) != cudaSuccess) {
+                    free_euler_aux(); cudaStreamDestroy(stream);
+                    cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                    fdit_flux3_destroy(eng); return 1;
+                }
+                cudaMemcpyAsync(ddiff_mask, hm.data(), mb, cudaMemcpyHostToDevice, stream);
+                cudaMemcpyAsync(dx_src, hinit.data(), x_bytes, cudaMemcpyHostToDevice, stream);
+                cudaMemcpyAsync(dnoise, hnoi.data(), x_bytes, cudaMemcpyHostToDevice, stream);
+                /* Initialize x_f32 = (1 - sigma0)*x_src + sigma0*eps when diff_mask used at denoise=1.0 too. */
+                if (denoise == 1.0f) {
+                    const __nv_bfloat16* np = reinterpret_cast<const __nv_bfloat16*>(hnoi.data());
+                    for (size_t i = 0; i < x_elems; ++i) x_f32[i] = __bfloat162float(np[i]);
+                    cudaMemcpyAsync(dx, hnoi.data(), x_bytes, cudaMemcpyHostToDevice, stream);
+                }
+            }
+            if (!detail_mask_bin.empty() && detail_amount != 0.0f) {
+                std::vector<uint8_t> hm;
+                const size_t mb = static_cast<size_t>(hw) * sizeof(float);
+                if (!read_bin(detail_mask_bin, hm) || hm.size() != mb ||
+                    cudaMalloc(&ddet_mask, mb) != cudaSuccess ||
+                    cudaMalloc(&dout_det, x_bytes) != cudaSuccess) {
+                    fprintf(stderr, "Failed to read/alloc --detail-mask '%s'\n", detail_mask_bin.c_str());
+                    free_euler_aux(); cudaStreamDestroy(stream);
+                    cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                    fdit_flux3_destroy(eng); return 1;
+                }
+                cudaMemcpyAsync(ddet_mask, hm.data(), mb, cudaMemcpyHostToDevice, stream);
             }
             cudaMemcpyAsync(dx_f32, x_f32.data(), x_elems * sizeof(float), cudaMemcpyHostToDevice, stream);
 
@@ -1035,6 +1235,7 @@ int main(int argc, char** argv) {
                 const double emu = exp(mu);
                 return static_cast<float>(emu / (emu + (1.0 / static_cast<double>(u) - 1.0)));
             };
+            const float max_dd = (steps <= 8) ? 0.04f : 0.08f;
             for (int s = 0; s < steps; ++s) {
                 float u_sig = (denoise == 1.0f)
                     ? (1.0f - static_cast<float>(s) / static_cast<float>(steps))
@@ -1044,6 +1245,19 @@ int main(int argc, char** argv) {
                     : (denoise * (1.0f - static_cast<float>(s + 1) / static_cast<float>(steps)));
                 float sig = shift_sigma(u_sig);
                 float nxt = shift_sigma(u_nxt);
+                /* Clamped Detail Daemon: mid steps only (delta=0 at s==0 and s==steps-1!). */
+                float dd = 0.0f;
+                if (detail_amount != 0.0f && isfinite(detail_amount) && steps >= 3 && s > 0 && s < steps - 1) {
+                    const float bell = sinf(3.14159265f * static_cast<float>(s) / static_cast<float>(steps - 1));
+                    dd = detail_amount * bell;
+                    if (dd > max_dd) dd = max_dd;
+                    if (dd < -max_dd) dd = -max_dd;
+                }
+                float sig_q = sig - dd;
+                if (sig_q < 0.001f) sig_q = 0.001f;
+                if (sig_q > 0.9999f && sig < 1.0f) sig_q = 0.9999f;
+                if (dd == 0.0f) sig_q = sig;
+
                 if (prog_ramp || prog_sparge) {
                     if (s == 0) {
                         fdit_flux3_set_attn_mode(eng, FDIT_ATTN_SAGE_INT8, 0.0f, sol_keep_boundary);
@@ -1058,27 +1272,38 @@ int main(int argc, char** argv) {
                 if (fbc_thr > 0.0f) {
                     fdit_flux3_set_fbc(eng, (s == steps - 1) ? 0.0f : fbc_thr, fbc_max);
                 }
-                rc = fdit_flux3_forward(eng, dx, lat_h, lat_w, sig, nxt,
+                const bool masked_dd = (dd != 0.0f && ddet_mask != nullptr && dout_det != nullptr);
+                rc = fdit_flux3_forward(eng, dx, lat_h, lat_w, masked_dd ? sig : sig_q, nxt,
                                         (s == 0) ? dtxt : nullptr, txt_len, (s > 0) ? 1 : 0, dout, stream);
+                if (rc == 0 && masked_dd) {
+                    rc = fdit_flux3_forward(eng, dx, lat_h, lat_w, sig_q, nxt,
+                                            nullptr, txt_len, 1, dout_det, stream);
+                }
                 if (rc != 0) {
                     fprintf(stderr, "Euler step %d failed rc=%d\n", s, rc);
-                    cudaStreamDestroy(stream);
-                    cudaFree(dx); cudaFree(dtxt); cudaFree(dout); cudaFree(dx_f32);
+                    free_euler_aux(); cudaStreamDestroy(stream);
+                    cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
                     fdit_flux3_destroy(eng);
                     return 1;
                 }
                 float dt = nxt - sig;
-                int erc = fdit_euler_step_f32_bf16(dx_f32, dout, dx, dt, static_cast<int64_t>(x_elems), stream);
+                int erc = (ddiff_mask != nullptr || masked_dd)
+                    ? fdit_euler_step_masked_f32_bf16(
+                          dx_f32, dout, masked_dd ? dout_det : nullptr, masked_dd ? ddet_mask : nullptr,
+                          dx_src, dnoise, ddiff_mask, dx, dt, nxt, 128, hw, stream)
+                    : fdit_euler_step_f32_bf16(dx_f32, dout, dx, dt, static_cast<int64_t>(x_elems), stream);
                 if (erc != 0) {
                     fprintf(stderr, "Euler step %d fused update failed erc=%d\n", s, erc);
-                    cudaStreamDestroy(stream);
-                    cudaFree(dx); cudaFree(dtxt); cudaFree(dout); cudaFree(dx_f32);
+                    free_euler_aux(); cudaStreamDestroy(stream);
+                    cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
                     fdit_flux3_destroy(eng);
                     return 1;
                 }
                 fdit_flux3_get_stats(eng, &st);
-                printf("[EULER %d/%d] sigma=%.4f->%.4f | %.2f ms%s\n",
-                       s + 1, steps, sig, nxt, st.forward_ms,
+                printf("[EULER %d/%d] sigma=%.4f->%.4f%s | %.2f ms%s\n",
+                       s + 1, steps, sig, nxt,
+                       (dd != 0.0f) ? " (dd)" : "",
+                       st.forward_ms,
                        (s == 0) ? " (incl. txt)" : "");
             }
             double dit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dit0).count();
@@ -1089,7 +1314,7 @@ int main(int argc, char** argv) {
             final_lat_host.resize(x_bytes);
             cudaMemcpyAsync(final_lat_host.data(), dx, x_bytes, cudaMemcpyDeviceToHost, stream);
             cudaStreamSynchronize(stream);
-            cudaFree(dx_f32);
+            free_euler_aux();
             if (!save_lat.empty()) {
                 if (!write_bin(save_lat, final_lat_host.data(), final_lat_host.size())) {
                     fprintf(stderr, "Failed to write --save-latent '%s'\n", save_lat.c_str());

@@ -164,7 +164,8 @@ __device__ __forceinline__ float rope_omega_at(const RopeOmegaLut& lut, int32_t 
     }
 }
 
-/* ---- 2. Fused RMSNorm(128, eps) + 4-axis RoPE ([32,32,32,32]) on packed qkv [N, 3*H*128] ---- */
+/* ---- 2. Fused RMSNorm(128, eps) + 4-axis RoPE ([32,32,32,32]) on packed qkv [N, 3*H*128] ----
+ * Optional 192 B device LUT d_omega_lut48 = [base[16], y[16], x[16]] for zero-recapture DyPE! */
 __global__ void qknorm_rope_4d_qkv_kernel(
     __nv_bfloat16* __restrict__ qkv,
     const __nv_bfloat16* __restrict__ q_scale,
@@ -173,7 +174,8 @@ __global__ void qknorm_rope_4d_qkv_kernel(
     int32_t N,
     int32_t num_heads,
     float eps,
-    RopeOmegaLut lut)
+    RopeOmegaLut lut,
+    const float* __restrict__ d_omega_lut48 = nullptr)
 {
     /* 1 warp (32 lanes x 4 floats = 128) handles one (token, head, is_k) vector! */
     int64_t work = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -216,10 +218,15 @@ __global__ void qknorm_rope_4d_qkv_kernel(
     int32_t pair1 = pair0 + 1;         /* 1,3,5,...,15 */
     float p = pos4[static_cast<int64_t>(tok) * 4 + axis];
 
-    /* Precomputed host FP64 omega = 1.0 / (theta ** (2*j / 32)) — ZERO slow GeForce FP64 exp()!
-     * Read via compile-time switch helper -> scalar registers, no local-memory spill. */
-    float om0 = rope_omega_at(lut, pair0);
-    float om1 = rope_omega_at(lut, pair1);
+    float om0, om1;
+    if (d_omega_lut48 != nullptr) {
+        int32_t row_off = (axis == 1) ? 16 : ((axis == 2) ? 32 : 0);
+        om0 = d_omega_lut48[row_off + pair0];
+        om1 = d_omega_lut48[row_off + pair1];
+    } else {
+        om0 = rope_omega_at(lut, pair0);
+        om1 = rope_omega_at(lut, pair1);
+    }
     float sn0, cs0, sn1, cs1;
     __sincosf(p * om0, &sn0, &cs0);
     __sincosf(p * om1, &sn1, &cs1);
@@ -505,6 +512,320 @@ __global__ void extract_kv_from_qkv_bf16_vec8_kernel(
         int32_t row = static_cast<int32_t>(idx / kv_u4);
         int32_t col = static_cast<int32_t>(idx - static_cast<int64_t>(row) * kv_u4);
         dst[idx] = src[static_cast<int64_t>(row) * qkv_u4 + h_u4 + col];
+    }
+}
+
+/* Phase S1-b: Untwist RoPE (arXiv:2602.05013) during ref [K,V] extraction.
+ * Copies V verbatim and applies exact inverse partial 2D rotation (-beta[j] * p_{y,x} * omega[j])
+ * to K spatial axes 1 (Y) and 2 (X) BEFORE KV cache storage / channel smoothing.
+ * neg_beta_om.om[j] stores (-beta[j] * omega[j]) precomputed in host FP64 (STACK:0 LOCAL:0). */
+__global__ void extract_kv_untwist_bf16_kernel(
+    const __nv_bfloat16* __restrict__ qkv,
+    const float* __restrict__ pos4,
+    __nv_bfloat16* __restrict__ kv_out,
+    int32_t N,
+    int32_t num_heads,
+    RopeOmegaLut neg_beta_om)
+{
+    const int64_t work = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int64_t total = static_cast<int64_t>(N) * num_heads;
+    if (work >= total) return;
+
+    const int32_t lane = threadIdx.x & 31;
+    const int32_t head = static_cast<int32_t>(work % num_heads);
+    const int32_t tok  = static_cast<int32_t>(work / num_heads);
+    const int32_t Hdim = num_heads * 128;
+    const int64_t src_k = static_cast<int64_t>(tok) * (3 * Hdim) + Hdim + head * 128 + lane * 4;
+    const int64_t dst_k = static_cast<int64_t>(tok) * (2 * Hdim) + head * 128 + lane * 4;
+
+    /* Copy V verbatim. */
+    *reinterpret_cast<uint2*>(kv_out + dst_k + Hdim) = *reinterpret_cast<const uint2*>(qkv + src_k + Hdim);
+
+    uint2 kraw = *reinterpret_cast<const uint2*>(qkv + src_k);
+    const int32_t axis = lane >> 3; /* 0=ref_idx, 1=y, 2=x, 3=txt */
+    if (axis == 1 || axis == 2) {
+        const int32_t pair0 = (lane & 7) * 2;
+        const float bo0 = rope_omega_at(neg_beta_om, pair0);
+        const float bo1 = rope_omega_at(neg_beta_om, pair0 + 1);
+        if (bo0 != 0.0f || bo1 != 0.0f) {
+            const float p = pos4[static_cast<int64_t>(tok) * 4 + axis];
+            __nv_bfloat162 k0, k1;
+            memcpy(&k0, &kraw.x, 4);
+            memcpy(&k1, &kraw.y, 4);
+            float2 fk0 = __bfloat1622float2(k0);
+            float2 fk1 = __bfloat1622float2(k1);
+            float sn0 = 0.0f, cs0 = 1.0f, sn1 = 0.0f, cs1 = 1.0f;
+            if (bo0 != 0.0f) __sincosf(p * bo0, &sn0, &cs0);
+            if (bo1 != 0.0f) __sincosf(p * bo1, &sn1, &cs1);
+            __nv_bfloat162 o0 = __floats2bfloat162_rn(fk0.x * cs0 - fk0.y * sn0, fk0.x * sn0 + fk0.y * cs0);
+            __nv_bfloat162 o1 = __floats2bfloat162_rn(fk1.x * cs1 - fk1.y * sn1, fk1.x * sn1 + fk1.y * cs1);
+            memcpy(&kraw.x, &o0, 4);
+            memcpy(&kraw.y, &o1, 4);
+        }
+    }
+    *reinterpret_cast<uint2*>(kv_out + dst_k) = kraw;
+}
+
+/* Phase S1-b: Lightweight NAG (Normalized Attention Guidance, arXiv:2505.21179) micro-FA2 kernel.
+ * Separate from fdit_sage_attn.cu so SageAttention's inner MMA registers stay 100% untouched!
+ *   - kApply == false: writes cross-attention Z_pos = softmax(Q_img @ K_kv^T / sqrt(128)) @ V_kv -> tmp_pos.
+ *   - kApply == true:  computes Z_neg against neg K/V, forms Z_tilde = Z_joint + phi*(Z_pos - Z_neg),
+ *                      clamps per-head 128-dim L1 norm ||Z_tilde||_1 <= tau * ||Z_joint||_1 via 2-step
+ *                      quad butterfly (0 SMEM!), blends Z_joint + alpha*(Z_tilde - Z_joint) -> attn_img. */
+template <bool kApply>
+__global__ void __launch_bounds__(128, 2)
+nag_cross_attn_mma_bf16_kernel(
+    const __nv_bfloat16* __restrict__ qkv_img,  /* [N_img, 3*H], reads Q from [0..H) */
+    const __nv_bfloat16* __restrict__ qkv_kv,   /* [N_kv,  3*H], reads K=[H..2H), V=[2H..3H) */
+    __nv_bfloat16* __restrict__ tmp_pos,        /* [N_img, H]: write when !kApply, read when kApply */
+    __nv_bfloat16* __restrict__ attn_img,       /* [N_img, H]: in-place update when kApply */
+    int32_t N_img,
+    int32_t N_kv,
+    int32_t num_heads,
+    float phi,    /* nag_scale - 1.0f */
+    float tau,    /* L1 norm-ratio clamp */
+    float alpha)  /* blend weight in (0, 1] */
+{
+    const int32_t q_blk = static_cast<int32_t>(blockIdx.x);
+    const int32_t head  = static_cast<int32_t>(blockIdx.y);
+    const int32_t tid   = static_cast<int32_t>(threadIdx.x);
+    const int32_t warp  = tid >> 5;
+    const int32_t lane  = tid & 31;
+    const int32_t g     = lane >> 2;
+    const int32_t t     = (lane & 3) << 1;
+
+    const int32_t Hdim = num_heads * kFA_D;
+    const int32_t stride_qkv = 3 * Hdim;
+    const int32_t q_row0 = q_blk * kFA_Br;
+    const float scale_log2 = 0.08838834764831844f * 1.4426950408889634f;
+
+    __shared__ __align__(16) __nv_bfloat16 s_k[kFA_Bc][kFA_LD];
+    __shared__ __align__(16) __nv_bfloat16 s_v[kFA_Bc][kFA_LD];
+
+    for (int i = tid; i < (kFA_Br * kFA_D) / 8; i += 128) {
+        int r = i >> 4;
+        int c = (i & 15) << 3;
+        int gr = q_row0 + r;
+        uint4 qv = (gr < N_img)
+            ? *reinterpret_cast<const uint4*>(qkv_img + static_cast<int64_t>(gr) * stride_qkv + head * kFA_D + c)
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&s_k[r][c]) = qv;
+    }
+    __syncthreads();
+
+    uint32_t q_reg[8][4];
+    const int wr0 = warp * 16 + g;
+    const int wr1 = wr0 + 8;
+    #pragma unroll
+    for (int kd = 0; kd < 8; ++kd) {
+        int c0 = kd * 16 + t;
+        q_reg[kd][0] = load_bf16x2_u32(&s_k[wr0][c0]);
+        q_reg[kd][1] = load_bf16x2_u32(&s_k[wr1][c0]);
+        q_reg[kd][2] = load_bf16x2_u32(&s_k[wr0][c0 + 8]);
+        q_reg[kd][3] = load_bf16x2_u32(&s_k[wr1][c0 + 8]);
+    }
+    __syncthreads();
+
+    float o_reg[16][4];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        o_reg[j][0] = 0.0f; o_reg[j][1] = 0.0f; o_reg[j][2] = 0.0f; o_reg[j][3] = 0.0f;
+    }
+    float m0 = -1e30f, m1 = -1e30f;
+    float l0 = 0.0f,   l1 = 0.0f;
+
+    const int32_t num_ktiles = (N_kv + kFA_Bc - 1) / kFA_Bc;
+    for (int32_t kt = 0; kt < num_ktiles; ++kt) {
+        const int32_t k_row0 = kt * kFA_Bc;
+        for (int i = tid; i < (kFA_Bc * kFA_D) / 8; i += 128) {
+            int r = i >> 4;
+            int c = (i & 15) << 3;
+            int gr = k_row0 + r;
+            uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+            uint4 vv = make_uint4(0u, 0u, 0u, 0u);
+            if (gr < N_kv) {
+                int64_t off = static_cast<int64_t>(gr) * stride_qkv + head * kFA_D + c;
+                kv = *reinterpret_cast<const uint4*>(qkv_kv + off + Hdim);
+                vv = *reinterpret_cast<const uint4*>(qkv_kv + off + 2 * Hdim);
+            }
+            *reinterpret_cast<uint4*>(&s_k[r][c]) = kv;
+            *reinterpret_cast<uint4*>(&s_v[r][c]) = vv;
+        }
+        __syncthreads();
+
+        float s_reg[8][4];
+        #pragma unroll
+        for (int jb = 0; jb < 8; ++jb) {
+            s_reg[jb][0] = 0.0f; s_reg[jb][1] = 0.0f; s_reg[jb][2] = 0.0f; s_reg[jb][3] = 0.0f;
+            int kr = jb * 8 + g;
+            #pragma unroll
+            for (int kd = 0; kd < 8; ++kd) {
+                int kc = kd * 16 + t;
+                uint32_t kb[2];
+                kb[0] = load_bf16x2_u32(&s_k[kr][kc]);
+                kb[1] = load_bf16x2_u32(&s_k[kr][kc + 8]);
+                mma_m16n8k16_bf16(s_reg[jb], q_reg[kd], kb, s_reg[jb]);
+            }
+        }
+
+        float rm0 = -1e30f, rm1 = -1e30f;
+        #pragma unroll
+        for (int jb = 0; jb < 8; ++jb) {
+            int c_a = k_row0 + jb * 8 + t;
+            int c_b = c_a + 1;
+            float v0a = (c_a < N_kv) ? (s_reg[jb][0] * scale_log2) : -INFINITY;
+            float v0b = (c_b < N_kv) ? (s_reg[jb][1] * scale_log2) : -INFINITY;
+            float v1a = (c_a < N_kv) ? (s_reg[jb][2] * scale_log2) : -INFINITY;
+            float v1b = (c_b < N_kv) ? (s_reg[jb][3] * scale_log2) : -INFINITY;
+            s_reg[jb][0] = v0a; s_reg[jb][1] = v0b; s_reg[jb][2] = v1a; s_reg[jb][3] = v1b;
+            rm0 = fmaxf(rm0, fmaxf(v0a, v0b));
+            rm1 = fmaxf(rm1, fmaxf(v1a, v1b));
+        }
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+        float m0_new = fmaxf(m0, rm0);
+        float m1_new = fmaxf(m1, rm1);
+        float a0 = (kt > 0) ? exp2f(m0 - m0_new) : 0.0f;
+        float a1 = (kt > 0) ? exp2f(m1 - m1_new) : 0.0f;
+        m0 = m0_new;
+        m1 = m1_new;
+        if (kt > 0) {
+            #pragma unroll
+            for (int od = 0; od < 16; ++od) {
+                o_reg[od][0] *= a0; o_reg[od][1] *= a0;
+                o_reg[od][2] *= a1; o_reg[od][3] *= a1;
+            }
+        }
+
+        float ps0 = 0.0f, ps1 = 0.0f;
+        uint32_t p_reg[4][4];
+        #pragma unroll
+        for (int kp = 0; kp < 4; ++kp) {
+            int j0 = kp * 2, j1 = j0 + 1;
+            float p00 = isfinite(s_reg[j0][0]) ? exp2f(s_reg[j0][0] - m0) : 0.0f;
+            float p01 = isfinite(s_reg[j0][1]) ? exp2f(s_reg[j0][1] - m0) : 0.0f;
+            float p10 = isfinite(s_reg[j0][2]) ? exp2f(s_reg[j0][2] - m1) : 0.0f;
+            float p11 = isfinite(s_reg[j0][3]) ? exp2f(s_reg[j0][3] - m1) : 0.0f;
+            float q00 = isfinite(s_reg[j1][0]) ? exp2f(s_reg[j1][0] - m0) : 0.0f;
+            float q01 = isfinite(s_reg[j1][1]) ? exp2f(s_reg[j1][1] - m0) : 0.0f;
+            float q10 = isfinite(s_reg[j1][2]) ? exp2f(s_reg[j1][2] - m1) : 0.0f;
+            float q11 = isfinite(s_reg[j1][3]) ? exp2f(s_reg[j1][3] - m1) : 0.0f;
+            ps0 += (p00 + p01) + (q00 + q01);
+            ps1 += (p10 + p11) + (q10 + q11);
+            p_reg[kp][0] = pack_bf16x2_u32(p00, p01);
+            p_reg[kp][1] = pack_bf16x2_u32(p10, p11);
+            p_reg[kp][2] = pack_bf16x2_u32(q00, q01);
+            p_reg[kp][3] = pack_bf16x2_u32(q10, q11);
+        }
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
+        l0 = l0 * a0 + ps0;
+        l1 = l1 * a1 + ps1;
+
+        #pragma unroll
+        for (int kp = 0; kp < 4; ++kp) {
+            int vr = kp * 16 + t;
+            #pragma unroll
+            for (int od = 0; od < 16; ++od) {
+                int vc = od * 8 + g;
+                uint32_t vb[2];
+                vb[0] = pack_two_bf16(s_v[vr][vc],     s_v[vr + 1][vc]);
+                vb[1] = pack_two_bf16(s_v[vr + 8][vc], s_v[vr + 9][vc]);
+                mma_m16n8k16_bf16(o_reg[od], p_reg[kp], vb, o_reg[od]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const float inv_l0 = 1.0f / fmaxf(l0, 1e-30f);
+    const float inv_l1 = 1.0f / fmaxf(l1, 1e-30f);
+    const int32_t gr0 = q_row0 + wr0;
+    const int32_t gr1 = q_row0 + wr1;
+
+    if constexpr (!kApply) {
+        (void)attn_img; (void)phi; (void)tau; (void)alpha;
+        #pragma unroll
+        for (int od = 0; od < 16; ++od) {
+            int col = head * kFA_D + od * 8 + t;
+            if (gr0 < N_img) {
+                uint32_t u0 = pack_bf16x2_u32(o_reg[od][0] * inv_l0, o_reg[od][1] * inv_l0);
+                memcpy(tmp_pos + static_cast<int64_t>(gr0) * Hdim + col, &u0, 4);
+            }
+            if (gr1 < N_img) {
+                uint32_t u1 = pack_bf16x2_u32(o_reg[od][2] * inv_l1, o_reg[od][3] * inv_l1);
+                memcpy(tmp_pos + static_cast<int64_t>(gr1) * Hdim + col, &u1, 4);
+            }
+        }
+    } else {
+        auto unpack2 = [](const __nv_bfloat16* p) -> float2 {
+            uint32_t u;
+            memcpy(&u, p, 4);
+            __nv_bfloat162 h;
+            memcpy(&h, &u, 4);
+            return __bfloat1622float2(h);
+        };
+        /* Exact additive NAG in text cross-attention space (arXiv:2505.21179 Eq. 3-5):
+         *   z_txt_tilde = z_pos + phi * (z_pos - z_neg)
+         *   z_txt_hat   = z_txt_tilde * min(1, tau * ||z_pos||_1 / ||z_txt_tilde||_1)
+         *   z_out       = z_joint + alpha * (z_txt_hat - z_pos)
+         * Crucially NEVER shrinks z_joint (image-to-image self-attention stays 100% intact!). */
+        float np0 = 0.0f, nt0 = 0.0f, np1 = 0.0f, nt1 = 0.0f;
+        #pragma unroll
+        for (int od = 0; od < 16; ++od) {
+            int col = head * kFA_D + od * 8 + t;
+            if (gr0 < N_img) {
+                int64_t off = static_cast<int64_t>(gr0) * Hdim + col;
+                float2 zp = unpack2(tmp_pos + off);
+                float t0 = zp.x + phi * (zp.x - o_reg[od][0] * inv_l0);
+                float t1 = zp.y + phi * (zp.y - o_reg[od][1] * inv_l0);
+                o_reg[od][0] = t0; o_reg[od][1] = t1;
+                np0 += fabsf(zp.x) + fabsf(zp.y);
+                nt0 += fabsf(t0) + fabsf(t1);
+            }
+            if (gr1 < N_img) {
+                int64_t off = static_cast<int64_t>(gr1) * Hdim + col;
+                float2 zp = unpack2(tmp_pos + off);
+                float t0 = zp.x + phi * (zp.x - o_reg[od][2] * inv_l1);
+                float t1 = zp.y + phi * (zp.y - o_reg[od][3] * inv_l1);
+                o_reg[od][2] = t0; o_reg[od][3] = t1;
+                np1 += fabsf(zp.x) + fabsf(zp.y);
+                nt1 += fabsf(t0) + fabsf(t1);
+            }
+        }
+        /* 4-lane quad owns all 128 elements of head vector -> exact per-head L1 norm, 0 SMEM! */
+        np0 += __shfl_xor_sync(0xffffffffu, np0, 1); np0 += __shfl_xor_sync(0xffffffffu, np0, 2);
+        nt0 += __shfl_xor_sync(0xffffffffu, nt0, 1); nt0 += __shfl_xor_sync(0xffffffffu, nt0, 2);
+        np1 += __shfl_xor_sync(0xffffffffu, np1, 1); np1 += __shfl_xor_sync(0xffffffffu, np1, 2);
+        nt1 += __shfl_xor_sync(0xffffffffu, nt1, 1); nt1 += __shfl_xor_sync(0xffffffffu, nt1, 2);
+        const float sc0 = (nt0 > tau * np0 && nt0 > 1e-6f) ? ((tau * np0) / nt0) : 1.0f;
+        const float sc1 = (nt1 > tau * np1 && nt1 > 1e-6f) ? ((tau * np1) / nt1) : 1.0f;
+        #pragma unroll
+        for (int od = 0; od < 16; ++od) {
+            int col = head * kFA_D + od * 8 + t;
+            if (gr0 < N_img) {
+                int64_t off = static_cast<int64_t>(gr0) * Hdim + col;
+                float2 zp = unpack2(tmp_pos + off);
+                float2 zj = unpack2(attn_img + off);
+                float y0 = zj.x + alpha * (o_reg[od][0] * sc0 - zp.x);
+                float y1 = zj.y + alpha * (o_reg[od][1] * sc0 - zp.y);
+                uint32_t u0 = pack_bf16x2_u32(y0, y1);
+                memcpy(attn_img + off, &u0, 4);
+            }
+            if (gr1 < N_img) {
+                int64_t off = static_cast<int64_t>(gr1) * Hdim + col;
+                float2 zp = unpack2(tmp_pos + off);
+                float2 zj = unpack2(attn_img + off);
+                float y0 = zj.x + alpha * (o_reg[od][2] * sc1 - zp.x);
+                float y1 = zj.y + alpha * (o_reg[od][3] * sc1 - zp.y);
+                uint32_t u1 = pack_bf16x2_u32(y0, y1);
+                memcpy(attn_img + off, &u1, 4);
+            }
+        }
     }
 }
 
@@ -1029,6 +1350,149 @@ cudaError_t extract_kv_from_qkv_bf16(
         static_cast<const __nv_bfloat16*>(qkv_bf16),
         static_cast<__nv_bfloat16*>(kv_out_bf16),
         N, Hdim);
+    return cudaGetLastError();
+}
+
+/* Phase S1-b: Untwist RoPE variant (falls back bit-exact to vec8 copy when beta == 0). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+cudaError_t extract_kv_from_qkv_untwist_bf16(
+    const void* qkv_bf16,
+    const float* pos4_f32,
+    void* kv_out_bf16,
+    int32_t N,
+    int32_t num_heads,
+    float theta,
+    float beta,
+    float high_freq_frac,
+    cudaStream_t stream)
+{
+    if (beta <= 0.0f) {
+        return extract_kv_from_qkv_bf16(qkv_bf16, kv_out_bf16, N, num_heads * 128, stream);
+    }
+    if (!qkv_bf16 || !pos4_f32 || !kv_out_bf16 || N <= 0 || num_heads <= 0 ||
+        !isfinite(theta) || !(theta > 0.0f) || !isfinite(beta)) {
+        return cudaErrorInvalidValue;
+    }
+    if (((reinterpret_cast<uintptr_t>(qkv_bf16) & 7u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(kv_out_bf16) & 7u) != 0u)) {
+        return cudaErrorMisalignedAddress;
+    }
+    if (beta > 1.0f) beta = 1.0f;
+    float hf = (high_freq_frac > 0.0f && isfinite(high_freq_frac)) ? high_freq_frac : 1.0f;
+    if (hf > 1.0f) hf = 1.0f;
+    RopeOmegaLut nb{};
+    const double lt_d = log(static_cast<double>(theta));
+    const double cut = static_cast<double>(hf) * 16.0;
+    for (int j = 0; j < 16; ++j) {
+        double om = exp(-lt_d * (static_cast<double>(j) / 16.0));
+        double w = 0.0;
+        if (hf >= 0.9999f) {
+            w = 1.0;
+        } else if (static_cast<double>(j) + 0.5 <= cut) {
+            w = 1.0;
+        } else if (static_cast<double>(j) < cut + 2.0) {
+            /* Smooth 2-band linear taper at the high/low frequency boundary. */
+            w = 1.0 - (static_cast<double>(j) + 0.5 - cut) / 2.5;
+            if (w < 0.0) w = 0.0;
+            if (w > 1.0) w = 1.0;
+        }
+        nb.om[j] = (w > 0.0) ? static_cast<float>(-static_cast<double>(beta) * w * om) : 0.0f;
+    }
+    const int64_t total_warps = static_cast<int64_t>(N) * num_heads;
+    constexpr int wpb = 8;
+    int64_t grid = (total_warps + wpb - 1) / wpb;
+    if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
+    extract_kv_untwist_bf16_kernel<<<static_cast<uint32_t>(grid), wpb * 32, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(qkv_bf16),
+        pos4_f32,
+        static_cast<__nv_bfloat16*>(kv_out_bf16),
+        N, num_heads, nb);
+    return cudaGetLastError();
+}
+
+/* Phase S1-b: DyPE zero-recapture RoPE helper reading 192 B device LUT [base[16], y[16], x[16]]. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+cudaError_t qknorm_rope_4d_qkv_lut_bf16(
+    void* qkv_bf16,
+    const void* q_scale_bf16,
+    const void* k_scale_bf16,
+    const float* pos4_f32,
+    const float* d_omega_lut48,
+    int32_t N,
+    int32_t num_heads,
+    float eps,
+    float theta,
+    cudaStream_t stream)
+{
+    if (!d_omega_lut48) {
+        return fdit_qknorm_rope_4d_qkv_bf16(qkv_bf16, q_scale_bf16, k_scale_bf16, pos4_f32, N, num_heads, eps, theta, stream);
+    }
+    if (!qkv_bf16 || !q_scale_bf16 || !k_scale_bf16 || !pos4_f32) return cudaErrorInvalidValue;
+    if (N <= 0 || num_heads <= 0 || !(eps > 0.0f) || !isfinite(eps)) return cudaErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(qkv_bf16) & 7u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(q_scale_bf16) & 7u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(k_scale_bf16) & 7u) != 0u))
+        return cudaErrorMisalignedAddress;
+    const int64_t total_warps = static_cast<int64_t>(N) * num_heads * 2;
+    constexpr int wpb = 8;
+    const int64_t grid = (total_warps + wpb - 1) / wpb;
+    if (grid > 0x7fffffffLL) return cudaErrorInvalidValue;
+    RopeOmegaLut unused_lut{};
+    qknorm_rope_4d_qkv_kernel<<<static_cast<uint32_t>(grid), wpb * 32, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(qkv_bf16),
+        static_cast<const __nv_bfloat16*>(q_scale_bf16),
+        static_cast<const __nv_bfloat16*>(k_scale_bf16),
+        pos4_f32, N, num_heads, eps, unused_lut, d_omega_lut48);
+    return cudaGetLastError();
+}
+
+/* Phase S1-b: NAG micro-FA2 cross-attention guidance (in-place update on attn_img [N_img, H]). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+cudaError_t nag_apply_cross_attn_bf16(
+    const void* qkv_img_bf16,
+    const void* qkv_pos_bf16,
+    const void* qkv_neg_bf16,
+    void* tmp_pos_bf16,
+    void* attn_img_bf16,
+    int32_t N_img,
+    int32_t N_pos,
+    int32_t N_neg,
+    int32_t num_heads,
+    float nag_scale,
+    float nag_tau,
+    float nag_alpha,
+    cudaStream_t stream)
+{
+    if (!qkv_img_bf16 || !qkv_pos_bf16 || !qkv_neg_bf16 || !tmp_pos_bf16 || !attn_img_bf16)
+        return cudaErrorInvalidValue;
+    if (N_img <= 0 || N_pos <= 0 || N_neg <= 0 || num_heads <= 0) return cudaErrorInvalidValue;
+    if (((reinterpret_cast<uintptr_t>(qkv_img_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(qkv_pos_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(qkv_neg_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(tmp_pos_bf16) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(attn_img_bf16) & 15u) != 0u))
+        return cudaErrorMisalignedAddress;
+    const float phi = nag_scale - 1.0f;
+    if (phi <= 0.0f || nag_alpha <= 0.0f) return cudaSuccess;
+    dim3 grid(static_cast<uint32_t>((N_img + kFA_Br - 1) / kFA_Br), static_cast<uint32_t>(num_heads));
+    nag_cross_attn_mma_bf16_kernel<false><<<grid, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(qkv_img_bf16),
+        static_cast<const __nv_bfloat16*>(qkv_pos_bf16),
+        static_cast<__nv_bfloat16*>(tmp_pos_bf16),
+        nullptr,
+        N_img, N_pos, num_heads, 0.0f, nag_tau, nag_alpha);
+    nag_cross_attn_mma_bf16_kernel<true><<<grid, 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(qkv_img_bf16),
+        static_cast<const __nv_bfloat16*>(qkv_neg_bf16),
+        static_cast<__nv_bfloat16*>(tmp_pos_bf16),
+        static_cast<__nv_bfloat16*>(attn_img_bf16),
+        N_img, N_neg, num_heads, phi, nag_tau, nag_alpha);
     return cudaGetLastError();
 }
 } /* namespace fdit_detail */
@@ -1693,6 +2157,85 @@ FDIT_API int fdit_euler_step_f32_bf16(float* x_f32, const void* vel_bf16,
         grid = (n + 255) / 256; if (grid > 65535) grid = 65535;
         euler_step_scalar_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(x_f32, vel, x_next, dt, n);
     }
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void euler_step_masked_kernel(
+    float* __restrict__ x_f32,
+    const __nv_bfloat16* __restrict__ vel,
+    const __nv_bfloat16* __restrict__ vel_detail,
+    const float* __restrict__ detail_mask,
+    const __nv_bfloat16* __restrict__ x_src,
+    const __nv_bfloat16* __restrict__ noise,
+    const float* __restrict__ diff_mask,
+    __nv_bfloat16* __restrict__ x_next,
+    float dt,
+    float next_sigma,
+    int64_t total,
+    int32_t hw)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const float w_src = 1.0f - next_sigma;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += stride) {
+        const int32_t p = static_cast<int32_t>(i % hw);
+        float xv;
+        if (diff_mask != nullptr && x_src != nullptr) {
+            const float m = diff_mask[p];
+            if (m <= 0.0f || next_sigma > m) {
+                const float xs = __bfloat162float(x_src[i]);
+                const float ns = (noise != nullptr && next_sigma > 0.0f) ? __bfloat162float(noise[i]) : 0.0f;
+                xv = fmaf(next_sigma, ns, w_src * xs);
+                x_f32[i] = xv;
+                if (x_next != nullptr) x_next[i] = __float2bfloat16_rn(xv);
+                continue;
+            }
+        }
+        float v = __bfloat162float(vel[i]);
+        if (vel_detail != nullptr && detail_mask != nullptr) {
+            float dm = fminf(fmaxf(detail_mask[p], 0.0f), 1.0f);
+            float vd = __bfloat162float(vel_detail[i]);
+            v = fmaf(dm, vd - v, v);
+        }
+        xv = fmaf(dt, v, x_f32[i]);
+        x_f32[i] = xv;
+        if (x_next != nullptr) x_next[i] = __float2bfloat16_rn(xv);
+    }
+}
+
+FDIT_API int fdit_euler_step_masked_f32_bf16(
+    float* x_f32,
+    const void* vel_bf16,
+    const void* vel_detail_bf16,
+    const float* detail_mask_f32,
+    const void* x_src_bf16,
+    const void* noise_bf16,
+    const float* diff_mask_f32,
+    void* x_next_bf16,
+    float dt,
+    float next_sigma,
+    int32_t channels,
+    int32_t hw,
+    cudaStream_t stream)
+{
+    if (!x_f32 || !vel_bf16 || channels <= 0 || hw <= 0 || !isfinite(dt) || !isfinite(next_sigma))
+        return -1;
+    if (diff_mask_f32 == nullptr && (vel_detail_bf16 == nullptr || detail_mask_f32 == nullptr)) {
+        return fdit_euler_step_f32_bf16(
+            x_f32, vel_bf16, x_next_bf16, dt, static_cast<int64_t>(channels) * hw, stream);
+    }
+    const int64_t total = static_cast<int64_t>(channels) * hw;
+    int64_t grid = (total + 255) / 256;
+    if (grid > 65535) grid = 65535;
+    euler_step_masked_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
+        x_f32,
+        static_cast<const __nv_bfloat16*>(vel_bf16),
+        static_cast<const __nv_bfloat16*>(vel_detail_bf16),
+        detail_mask_f32,
+        static_cast<const __nv_bfloat16*>(x_src_bf16),
+        static_cast<const __nv_bfloat16*>(noise_bf16),
+        diff_mask_f32,
+        static_cast<__nv_bfloat16*>(x_next_bf16),
+        dt, next_sigma, total, hw);
     return static_cast<int>(cudaGetLastError());
 }
 

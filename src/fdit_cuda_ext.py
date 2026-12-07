@@ -110,6 +110,22 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
     lib.fdit_flux2_set_ref_latents.restype = c_i32
     lib.fdit_flux2_clear_ref_kv.argtypes = [c_vp]
     lib.fdit_flux2_clear_ref_kv.restype = None
+    lib.fdit_flux3_set_dype.argtypes = [c_vp, c_i32, c_i32, c_i32, c_f32, c_f32, c_f32]
+    lib.fdit_flux3_set_dype.restype = None
+    lib.fdit_flux2_set_ref_untwist.argtypes = [c_vp, c_f32, c_f32]
+    lib.fdit_flux2_set_ref_untwist.restype = None
+    lib.fdit_flux2_save_ref_kv.argtypes = [c_vp, ctypes.c_char_p]
+    lib.fdit_flux2_save_ref_kv.restype = c_i32
+    lib.fdit_flux2_load_ref_kv.argtypes = [c_vp, ctypes.c_char_p, c_vp]
+    lib.fdit_flux2_load_ref_kv.restype = c_i32
+    lib.fdit_flux2_set_nag.argtypes = [c_vp, c_vp, c_i32, c_i32, c_f32, c_f32, c_f32, c_i32, c_vp]
+    lib.fdit_flux2_set_nag.restype = c_i32
+    lib.fdit_flux2_clear_nag.argtypes = [c_vp]
+    lib.fdit_flux2_clear_nag.restype = None
+    lib.fdit_euler_step_masked_f32_bf16.argtypes = [
+        c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_f32, c_f32, c_i32, c_i32, c_vp,
+    ]
+    lib.fdit_euler_step_masked_f32_bf16.restype = c_i32
     lib.fdit_flux3_destroy.argtypes = [c_vp]
     lib.fdit_flux3_destroy.restype = None
     lib.fdit_flux2_vae_create.argtypes = [ctypes.c_char_p, ctypes.POINTER(c_vp)]
