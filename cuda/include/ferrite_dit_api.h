@@ -631,5 +631,6 @@ FDIT_API void fdit_qwen3_te_destroy(fdit_qwen3_te_t* te);
 #include "fdit_minimax_h3.h"
 #include "fdit_samplers.h"
 #include "fdit_optical_v4.h"
+#include "fdit_optical_latents.h"
 
 #endif /* FERRITE_DIT_API_H */
