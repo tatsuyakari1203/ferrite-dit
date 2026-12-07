@@ -9,6 +9,7 @@
 //! - `cuda/include/fdit_samplers.h` (19 exports: unified RF samplers, FP64 schedulers, CFG-Zero*/APG/FreSca guidance, Philox white/pink noise init)
 //! - `cuda/include/fdit_edit_ops.h` (15 exports: FLUX.3 `image_cond`, ROI planner, outpaint pad modes, E1-v2b 5-stage seamless optical composer, seam rubric)
 //! - `cuda/include/fdit_alpha_decoder.h` (16 exports: AlphaAnything RGBA decoder, E1-c Germer MLFE v2 foreground unmixing, He Guided Filter refine, RGBA packers)
+//! - `cuda/include/fdit_optical_latents.h` (6 Wave 2-D exports: zero-pollution `FditFlux3Engine` ConceptAttention probe wiring)
 //!
 //! Optional extension groups are resolved individually via capability flags (`EngineCapabilities`),
 //! so partial DLL builds degrade gracefully without crashing.
@@ -131,6 +132,15 @@ pub const FDIT_OUTPAINT_PAD_HARMONIC: i32 = 4;
 pub const FDIT_EDIT_BLEND_MULTIBAND: i32 = 0;
 pub const FDIT_EDIT_BLEND_POISSON: i32 = 1;
 
+// ---- Constants from fdit_optical_latents.h (Wave 2-D ConceptAttention) ----
+pub const FDIT_CONCEPT_MAX_CONCEPTS: i32 = 16;
+pub const FDIT_CONCEPT_MODE_PROMPT_SPANS: i32 = 0;
+pub const FDIT_CONCEPT_MODE_DETACHED: i32 = 1;
+pub const FDIT_CONCEPT_MAX_DETACHED_TOK: i32 = 64;
+pub const FDIT_CONCEPT_NORM_MEAN: i32 = 0;
+pub const FDIT_CONCEPT_NORM_RAW_SUM: i32 = 1;
+pub const FDIT_CONCEPT_NORM_MINMAX: i32 = 2;
+
 // ---- Opaque C handles ----
 #[repr(C)]
 pub struct FditFlux3Engine {
@@ -197,7 +207,7 @@ pub type FditVaeEmitRowsFn = Option<
 pub type FditLoraProgressCb =
     Option<unsafe extern "C" fn(done: c_int, total: c_int, key: *const c_char, user: *mut c_void)>;
 
-// ---- Exact #[repr(C)] structs mirroring all 8 public headers ----
+// ---- Exact #[repr(C)] structs mirroring all 9 public headers ----
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -1710,7 +1720,77 @@ pub struct AlphaMattingSymbols {
         unsafe extern "C" fn(*const c_void, *mut u16, i32, i32, i32, CudaStream) -> i32,
 }
 
-/// Complete runtime export names across the 8 headers for diagnostics and probe reporting.
+// ---- Exact #[repr(C)] structs mirroring fdit_optical_latents.h (Wave 2-D) ----
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditConceptConfig {
+    pub mode: i32,
+    pub num_concepts: i32,
+    pub span_starts: [i32; FDIT_CONCEPT_MAX_CONCEPTS as usize],
+    pub span_ends: [i32; FDIT_CONCEPT_MAX_CONCEPTS as usize],
+    pub layer_mask: u64,
+    pub t_min: f32,
+    pub t_max: f32,
+    pub temperature: f32,
+    pub step_weight: f32,
+    pub cosine_sim: i32,
+}
+
+impl FditConceptConfig {
+    /// Deterministic CPU mirror of `fdit_concept_default_config` (Mode A, auto layer_mask=0,
+    /// t in [0.0, 0.95], temperature=0.07f, step_weight=1.0f, cosine_sim=1).
+    pub fn default_cpu() -> Self {
+        Self {
+            mode: FDIT_CONCEPT_MODE_PROMPT_SPANS,
+            num_concepts: 0,
+            span_starts: [0; FDIT_CONCEPT_MAX_CONCEPTS as usize],
+            span_ends: [0; FDIT_CONCEPT_MAX_CONCEPTS as usize],
+            layer_mask: 0,
+            t_min: 0.0,
+            t_max: 0.95,
+            temperature: 0.07,
+            step_weight: 1.0,
+            cosine_sim: 1,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditConceptStats {
+    pub enabled: i32,
+    pub mode: i32,
+    pub num_concepts: i32,
+    pub lat_h: i32,
+    pub lat_w: i32,
+    pub accum_steps: i32,
+    pub accum_taps: i32,
+    pub total_weight: f32,
+    pub effective_mask: u64,
+    pub extra_vram_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct ConceptAttentionSymbols {
+    pub concept_default_config: unsafe extern "C" fn(*mut FditConceptConfig),
+    pub flux3_concept_enable: unsafe extern "C" fn(
+        *mut FditFlux3Engine,
+        *const FditConceptConfig,
+        *const c_void,
+        i32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub flux3_concept_reset: unsafe extern "C" fn(*mut FditFlux3Engine, CudaStream) -> i32,
+    pub flux3_concept_clear: unsafe extern "C" fn(*mut FditFlux3Engine),
+    pub flux3_concept_get_stats:
+        unsafe extern "C" fn(*const FditFlux3Engine, *mut FditConceptStats) -> i32,
+    pub flux3_concept_get_maps_f32:
+        unsafe extern "C" fn(*const FditFlux3Engine, *mut f32, usize, i32, i32, CudaStream) -> i32,
+}
+
+/// Complete runtime export names across the 9 headers for diagnostics and probe reporting.
 pub const CORE_KERNEL_EXPORTS: &[&str] = &[
     "fdit_fwht256_f32",
     "fdit_convrot_quant_i8_bf16",
@@ -2082,6 +2162,19 @@ unsafe fn probe_alpha_matting(lib: &Library) -> Option<AlphaMattingSymbols> {
     }
 }
 
+unsafe fn probe_concept_attn(lib: &Library) -> Option<ConceptAttentionSymbols> {
+    unsafe {
+        Some(ConceptAttentionSymbols {
+            concept_default_config: load_sym(lib, b"fdit_concept_default_config\0")?,
+            flux3_concept_enable: load_sym(lib, b"fdit_flux3_concept_enable\0")?,
+            flux3_concept_reset: load_sym(lib, b"fdit_flux3_concept_reset\0")?,
+            flux3_concept_clear: load_sym(lib, b"fdit_flux3_concept_clear\0")?,
+            flux3_concept_get_stats: load_sym(lib, b"fdit_flux3_concept_get_stats\0")?,
+            flux3_concept_get_maps_f32: load_sym(lib, b"fdit_flux3_concept_get_maps_f32\0")?,
+        })
+    }
+}
+
 /// Dynamically loaded `ferrite_dit` shared library with graceful optional extension probing.
 ///
 /// Field drop order note: all resolved function pointers are raw `Copy` pointers invalidated when
@@ -2096,6 +2189,7 @@ pub struct DynamicEngine {
     samplers: Option<SamplersSymbols>,
     edit_ops: Option<EditOpsSymbols>,
     alpha_matting: Option<AlphaMattingSymbols>,
+    concept_attn: Option<ConceptAttentionSymbols>,
     caps: EngineCapabilities,
     _library: Option<Library>,
 }
@@ -2125,6 +2219,7 @@ impl DynamicEngine {
             samplers: None,
             edit_ops: None,
             alpha_matting: None,
+            concept_attn: None,
             caps: EngineCapabilities::offline(Vec::new(), Some(reason.into())),
         }
     }
@@ -2162,6 +2257,7 @@ impl DynamicEngine {
                         samplers,
                         edit_ops,
                         alpha_matting,
+                        concept_attn,
                         resolved_kernels,
                     ) = unsafe {
                         let c = probe_core_dit(&lib);
@@ -2173,6 +2269,7 @@ impl DynamicEngine {
                         let smp = probe_samplers(&lib);
                         let eo = probe_edit_ops(&lib);
                         let am = probe_alpha_matting(&lib);
+                        let ca = probe_concept_attn(&lib);
                         let rk = CORE_KERNEL_EXPORTS
                             .iter()
                             .filter(|sym| {
@@ -2181,7 +2278,7 @@ impl DynamicEngine {
                                 lib.get::<*const c_void>(&buf).is_ok()
                             })
                             .count();
-                        (c, te, ve, fx, lf, ov4, smp, eo, am, rk)
+                        (c, te, ve, fx, lf, ov4, smp, eo, am, ca, rk)
                     };
                     // Avoid invoking CUDA device queries if core_dit failed to resolve.
                     let nvfp4_hw = core_dit.map(|c| {
@@ -2235,6 +2332,7 @@ impl DynamicEngine {
                         samplers,
                         edit_ops,
                         alpha_matting,
+                        concept_attn,
                         caps,
                     };
                 }
@@ -2261,6 +2359,7 @@ impl DynamicEngine {
             samplers: None,
             edit_ops: None,
             alpha_matting: None,
+            concept_attn: None,
             caps: EngineCapabilities::offline(searched, Some(msg)),
         }
     }
@@ -2341,6 +2440,10 @@ impl DynamicEngine {
         self.alpha_matting
             .as_ref()
             .ok_or(FfiError::MissingCapability("alpha_matting"))
+    }
+
+    pub fn concept_attn(&self) -> Option<&ConceptAttentionSymbols> {
+        self.concept_attn.as_ref()
     }
 
     /// Resolve default `FditOpticalV4Config` for `preset` using live C ABI when attached,
