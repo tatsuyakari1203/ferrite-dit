@@ -15,6 +15,9 @@
  *   - RTX 5060 Ti median-of-20 latency benchmark: 1K, 2K, 4K, and 8K row-strip (<150 MiB VRAM)
  *   - Optional real-image runner: --real-ppm <in.ppm> <out_dir>
  */
+#ifndef NOMINMAX
+  #define NOMINMAX
+#endif
 #if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
   #define _CRT_SECURE_NO_WARNINGS
 #endif
@@ -25,15 +28,31 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace {
 
 int g_fail = 0;
+
+static std::string temp_path(const char* name) {
+#if defined(_WIN32)
+    const char* dir = std::getenv("TEMP");
+    if (!dir || !dir[0]) dir = std::getenv("TMP");
+    if (!dir || !dir[0]) dir = ".";
+    std::string out(dir);
+    if (!out.empty() && out.back() != '\\' && out.back() != '/') out.push_back('\\');
+    out += name;
+    return out;
+#else
+    return std::string("/tmp/") + name;
+#endif
+}
 
 #define CHECK(cond, ...)                                           \
     do {                                                           \
@@ -482,8 +501,10 @@ static void test_cube_lut3d() {
     CK_CUDA(cudaMemcpy(din, hin.data(), hin.size() * 4u, cudaMemcpyHostToDevice), "lut h2d");
 
     for (int sz : {17, 33, 65}) {
-        char path[128];
-        std::snprintf(path, sizeof(path), "/tmp/fdit_test_lut_%d.cube", sz);
+        char fname[64];
+        std::snprintf(fname, sizeof(fname), "fdit_test_lut_%d.cube", sz);
+        const std::string path_s = temp_path(fname);
+        const char* path = path_s.c_str();
         CHECK(write_affine_cube(path, sz, dmin, dmax, mat, bias), "write cube %d", sz);
         fdit_lut3d_t lut{};
         CHECK(fdit_lut3d_load_cube(path, &lut) == 0, "load cube %d", sz);
@@ -523,12 +544,14 @@ static void test_cube_lut3d() {
     }
 
     /* Error path: 1D LUT rejected */
-    const char* bad_p = "/tmp/fdit_bad_1d.cube";
+    const std::string bad_ps = temp_path("fdit_bad_1d.cube");
+    const char* bad_p = bad_ps.c_str();
     FILE* bf = std::fopen(bad_p, "wb");
     if (bf) { std::fprintf(bf, "LUT_1D_SIZE 16\n0 0 0\n"); std::fclose(bf); }
     fdit_lut3d_t blut{};
     CHECK(fdit_lut3d_load_cube(bad_p, &blut) != 0, "1D cube should fail");
-    CHECK(fdit_lut3d_load_cube("/tmp/nonexistent_fdit.cube", &blut) != 0, "missing cube should fail");
+    const std::string miss_ps = temp_path("nonexistent_fdit.cube");
+    CHECK(fdit_lut3d_load_cube(miss_ps.c_str(), &blut) != 0, "missing cube should fail");
     std::remove(bad_p);
 
     std::printf("[PASS] Adobe .cube 3D LUT (17/33/65, custom domain, tetrahedral max_err < 1e-5)\n");
@@ -557,7 +580,8 @@ static void test_openexr_and_8k_streaming() {
             img[i3 + 2] = fdit_f32_to_f16_bits(0.00001f + 0.5f * ((x ^ y) & 15) / 15.0f);    /* subnormal+B */
         }
     }
-    const char* p1 = "/tmp/fdit_test_small.exr";
+    const std::string p1s = temp_path("fdit_test_small.exr");
+    const char* p1 = p1s.c_str();
     CHECK(fdit_exr_write_f16(p1, img.data(), W, H) == 0, "exr write small");
     FILE* rf = std::fopen(p1, "rb");
     uint8_t mag[8] = {0};
@@ -572,7 +596,8 @@ static void test_openexr_and_8k_streaming() {
     CHECK(std::memcmp(img.data(), back.data(), img.size() * 2u) == 0, "exr bit-exact mismatch");
 
     /* Uneven streaming write matches single-shot byte-for-byte */
-    const char* p2 = "/tmp/fdit_test_stream.exr";
+    const std::string p2s = temp_path("fdit_test_stream.exr");
+    const char* p2 = p2s.c_str();
     fdit_exr_stream_t* st = fdit_exr_stream_open(p2, W, H);
     CHECK(st != nullptr, "exr stream open");
     const int chunks[4] = {13, 1, 50, 27}; /* sums to 91 */
@@ -590,7 +615,8 @@ static void test_openexr_and_8k_streaming() {
 
     /* 8K (7680x4320 = ~199 MiB) streaming write + full 64-bit offset table + row spot-check! */
     const int32_t W8 = 7680, H8 = 4320;
-    const char* p8 = "/tmp/fdit_test_8k.exr";
+    const std::string p8s = temp_path("fdit_test_8k.exr");
+    const char* p8 = p8s.c_str();
     std::vector<uint16_t> row_pat(static_cast<size_t>(W8) * 3u);
     std::vector<uint16_t> row_check(static_cast<size_t>(W8) * 3u);
     auto fill_row = [&](int32_t y, std::vector<uint16_t>& r) {
@@ -705,6 +731,411 @@ static void test_determinism_and_vram_leak() {
           "VRAM leak detected: [%lld, %lld, %lld] B", leaks[0], leaks[1], leaks[2]);
     std::printf("[PASS] determinism (2x memcmp==0) & VRAM leak: [%lld, %lld, %lld] B\n",
                 leaks[0], leaks[1], leaks[2]);
+}
+
+static void test_nan_inf_and_hardening() {
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+
+    /* 1. NaN / +Inf / -Inf HDR pixels (FP32 + FP16) must NEVER cause -65000 black craters or non-finite output */
+    const int32_t W = 64, H = 64;
+    const size_t npix = static_cast<size_t>(W) * static_cast<size_t>(H);
+    const size_t n = npix * 3u;
+    std::vector<float> hin(n, 0.20f), hout(n, 0.0f);
+    std::vector<float> hmask(npix, 1.0f);
+    auto set_px = [&](int32_t x, int32_t y, float r, float g, float b) {
+        size_t i = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+        hin[i + 0] = r; hin[i + 1] = g; hin[i + 2] = b;
+    };
+    set_px(16, 16, qnan, qnan, qnan);
+    set_px(48, 16, pinf, pinf, pinf);
+    set_px(16, 48, ninf, ninf, ninf);
+    set_px(32, 32, qnan, 0.20f, pinf);
+    hmask[static_cast<size_t>(20) * W + 20] = qnan;
+    hmask[static_cast<size_t>(24) * W + 24] = pinf;
+
+    const size_t wsb = fdit_darkroom_ws_bytes(W, H);
+    float *din = nullptr, *dout = nullptr, *dmask = nullptr;
+    void* dws = nullptr;
+    CK_CUDA(cudaMalloc(&din, n * sizeof(float)), "hard in");
+    CK_CUDA(cudaMalloc(&dout, n * sizeof(float)), "hard out");
+    CK_CUDA(cudaMalloc(&dmask, npix * sizeof(float)), "hard mask");
+    CK_CUDA(cudaMalloc(&dws, wsb), "hard ws");
+    CK_CUDA(cudaMemcpy(din, hin.data(), n * sizeof(float), cudaMemcpyHostToDevice), "hard h2d");
+    CK_CUDA(cudaMemcpy(dmask, hmask.data(), npix * sizeof(float), cudaMemcpyHostToDevice), "hard mask h2d");
+
+    for (float fg : {0.5f, 1.0f}) {
+        fdit_darkroom_params_t p = fdit_darkroom_default_params();
+        p.high_boost = 0.25f;
+        p.mid_atten = 0.15f;
+        p.grain_strength = 0.008f;
+        p.bloom_strength = 0.50f;
+        p.bloom_threshold = 0.50f;
+        p.halation_strength = 0.50f;
+        p.halation_threshold = 0.50f;
+        p.film_stock = FDIT_STOCK_PORTRA_400;
+        p.film_grade = fg;
+        p.clamp_output = 0;
+
+        CK_CUDA(fdit_darkroom_apply_f32(din, dout, dmask, W, H, 0, 0, H, &p, dws, wsb, nullptr), "hard f32");
+        CK_CUDA(cudaMemcpy(hout.data(), dout, n * sizeof(float), cudaMemcpyDeviceToHost), "hard d2h");
+
+        size_t nonfin = 0;
+        float global_min = hout[0];
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(hout[i])) ++nonfin;
+            else global_min = std::min(global_min, hout[i]);
+        }
+        CHECK(nonfin == 0u, "fg=%.1f non-finite pixels=%zu", fg, nonfin);
+        CHECK(global_min >= -0.05f, "fg=%.1f black crater detected min=%.3f", fg, global_min);
+
+        float nbr_min = 1e9f;
+        for (int32_t dy = -3; dy <= 3; ++dy) {
+            for (int32_t dx = -3; dx <= 3; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                size_t i = (static_cast<size_t>(16 + dy) * W + static_cast<size_t>(16 + dx)) * 3u;
+                nbr_min = std::min(nbr_min, std::min(hout[i], std::min(hout[i + 1], hout[i + 2])));
+            }
+        }
+        CHECK(nbr_min > 0.10f, "fg=%.1f NaN neighbor crater nbr_min=%.4f", fg, nbr_min);
+
+        if (fg >= 1.0f) {
+            size_t ip = (static_cast<size_t>(16) * W + 48u) * 3u;
+            for (int c = 0; c < 3; ++c) {
+                CHECK(std::isfinite(hout[ip + c]) && hout[ip + c] > 0.50f && hout[ip + c] <= 1.25f,
+                      "+Inf pixel ch%d=%.4f", c, hout[ip + c]);
+            }
+        }
+    }
+
+    /* FP16 NaN / +Inf / -Inf raw bit patterns */
+    {
+        std::vector<uint16_t> h16_in(n, fdit_f32_to_f16_bits(0.20f)), h16_out(n, 0u);
+        const size_t i_nan = (static_cast<size_t>(16) * W + 16u) * 3u;
+        const size_t i_inf = (static_cast<size_t>(48) * W + 16u) * 3u;
+        const size_t i_ninf = (static_cast<size_t>(16) * W + 48u) * 3u;
+        for (int c = 0; c < 3; ++c) {
+            h16_in[i_nan + c] = 0x7E00u;
+            h16_in[i_inf + c] = 0x7C00u;
+            h16_in[i_ninf + c] = 0xFC00u;
+        }
+        uint16_t *d16_in = nullptr, *d16_out = nullptr;
+        CK_CUDA(cudaMalloc(&d16_in, n * sizeof(uint16_t)), "h16 in");
+        CK_CUDA(cudaMalloc(&d16_out, n * sizeof(uint16_t)), "h16 out");
+        CK_CUDA(cudaMemcpy(d16_in, h16_in.data(), n * sizeof(uint16_t), cudaMemcpyHostToDevice), "h16 h2d");
+        fdit_darkroom_params_t p16 = fdit_darkroom_params_from_studio(0.4f, 0.4f, 1.0f, FDIT_STOCK_PORTRA_400);
+        CK_CUDA(fdit_darkroom_apply_f16(d16_in, d16_out, nullptr, W, H, 0, 0, H, &p16, dws, wsb, nullptr), "h16 apply");
+        CK_CUDA(cudaMemcpy(h16_out.data(), d16_out, n * sizeof(uint16_t), cudaMemcpyDeviceToHost), "h16 d2h");
+        size_t bad16 = 0;
+        for (size_t i = 0; i < n; ++i) {
+            float v = fdit_f16_bits_to_f32(h16_out[i]);
+            if (!std::isfinite(v) || v < -0.05f) ++bad16;
+        }
+        CHECK(bad16 == 0u, "FP16 NaN/Inf bad pixels=%zu", bad16);
+        cudaFree(d16_in); cudaFree(d16_out);
+    }
+
+    /* Rubric on NaN/Inf inputs: finite output, zero nth_element UB */
+    {
+        fdit_rubric_result_t rub{};
+        CHECK(fdit_rubric_eval_rgb_f32(hin.data(), hout.data(), hmask.data(), hmask.data(), W, H, 0, &rub) == 0,
+              "rubric nan/inf");
+        CHECK(std::isfinite(rub.skin_delta_e_mean) && std::isfinite(rub.skin_delta_e_p95) &&
+              std::isfinite(rub.mid_var_delta_pct) && std::isfinite(rub.bokeh_var_delta_pct),
+              "rubric nan/inf fields finite");
+    }
+
+    /* 2. NaN / Inf studio & raw sliders */
+    {
+        fdit_darkroom_params_t ps = fdit_darkroom_params_from_studio(qnan, pinf, ninf, FDIT_STOCK_PORTRA_400);
+        CHECK(std::isfinite(ps.high_boost) && std::isfinite(ps.mid_atten) &&
+              std::isfinite(ps.grain_strength) && std::isfinite(ps.bloom_strength) &&
+              std::isfinite(ps.halation_strength) && std::isfinite(ps.film_grade),
+              "studio nan/inf clamped finite");
+        CHECK(ps.high_boost == 0.0f && ps.bloom_strength == 0.0f && ps.film_grade == 0.0f,
+              "studio non-finite defaults to 0");
+
+        fdit_darkroom_params_t pb = fdit_darkroom_identity_params();
+        pb.high_boost = qnan;
+        CHECK(fdit_darkroom_apply_f32(din, dout, nullptr, W, H, 0, 0, H, &pb, dws, wsb, nullptr) == cudaErrorInvalidValue,
+              "nan high_boost rejected");
+        pb = fdit_darkroom_identity_params();
+        pb.bloom_strength = pinf;
+        CHECK(fdit_darkroom_apply_f32(din, dout, nullptr, W, H, 0, 0, H, &pb, dws, wsb, nullptr) == cudaErrorInvalidValue,
+              "inf bloom_strength rejected");
+        pb = fdit_darkroom_identity_params();
+        pb.bloom_threshold = ninf;
+        CHECK(fdit_darkroom_apply_f32(din, dout, nullptr, W, H, 0, 0, H, &pb, dws, wsb, nullptr) == cudaErrorInvalidValue,
+              "-inf bloom_threshold rejected");
+        pb = fdit_darkroom_identity_params();
+        pb.film_grade = qnan;
+        CHECK(fdit_darkroom_apply_f32(din, dout, nullptr, W, H, 0, 0, H, &pb, dws, wsb, nullptr) == cudaErrorInvalidValue,
+              "nan film_grade rejected");
+        pb = fdit_darkroom_identity_params();
+        pb.lut_strength = qnan;
+        CHECK(fdit_darkroom_apply_f32(din, dout, nullptr, W, H, 0, 0, H, &pb, dws, wsb, nullptr) == cudaErrorInvalidValue,
+              "nan lut_strength rejected");
+        CHECK(fdit_darkroom_process_host_striped_f32(hin.data(), hout.data(), nullptr, W, H, 32, &pb, nullptr, nullptr)
+              == cudaErrorInvalidValue, "striped nan slider rejected");
+        CHECK(cudaGetLastError() == cudaSuccess, "no sticky CUDA error after slider rejections");
+    }
+
+    /* 3. Signed int32 overflow, dimension bounds & partial byte-range aliasing */
+    {
+        fdit_darkroom_params_t pi = fdit_darkroom_identity_params();
+        CHECK(fdit_darkroom_ws_bytes(70000, 64) == 0u, "ws_bytes W>65536");
+        CHECK(fdit_darkroom_ws_bytes(64, 70000) == 0u, "ws_bytes H>65536");
+        CHECK(fdit_darkroom_apply_f32(din, dout, nullptr, 70000, 64, 0, 0, 64, &pi, dws, wsb, nullptr)
+              == cudaErrorInvalidValue, "W>65536 rejected");
+        CHECK(fdit_darkroom_apply_f32(din, dout, nullptr, W, H, 0, INT32_MAX, 1, &pi, dws, wsb, nullptr)
+              == cudaErrorInvalidValue, "INT32_MAX out_y_start rejected");
+        CHECK(fdit_darkroom_apply_f32(din, dout, nullptr, W, H, 0, 1, INT32_MAX, &pi, dws, wsb, nullptr)
+              == cudaErrorInvalidValue, "INT32_MAX out_y_count rejected");
+        CHECK(fdit_darkroom_apply_f32(din, din + 3, nullptr, W, H, 0, 0, H, &pi, dws, wsb, nullptr)
+              == cudaErrorInvalidValue, "partial in/out overlap rejected");
+        fdit_darkroom_params_t pf = fdit_darkroom_params_from_studio(0.3f, 0.3f, 0.3f, FDIT_STOCK_AGX_NEUTRAL);
+        CHECK(fdit_darkroom_apply_f32(din, dout, nullptr, W, H, 0, 0, H, &pf, din, wsb, nullptr)
+              == cudaErrorInvalidValue, "ws/in overlap rejected");
+        CHECK(fdit_darkroom_apply_f32(din, dout, dout, W, H, 0, 0, H, &pf, dws, wsb, nullptr)
+              == cudaErrorInvalidValue, "mask/out overlap rejected");
+        /* Exact in-place full-frame remains allowed */
+        CK_CUDA(fdit_darkroom_apply_f32(din, din, nullptr, W, H, 0, 0, H, &pi, nullptr, 0, nullptr),
+                "exact in-place full frame allowed");
+        /* Host striped aliasing rejected */
+        CHECK(fdit_darkroom_process_host_striped_f32(hin.data(), hin.data(), nullptr, W, H, 32, &pi, nullptr, nullptr)
+              == cudaErrorInvalidValue, "host striped in==out rejected");
+        CHECK(cudaGetLastError() == cudaSuccess, "no sticky CUDA error after alias/overflow rejections");
+    }
+
+    /* 4. Hardened .cube parser tests */
+    {
+        auto write_text = [](const std::string& p, const std::string& body) {
+            FILE* f = std::fopen(p.c_str(), "wb");
+            if (!f) return false;
+            bool ok = std::fwrite(body.data(), 1, body.size(), f) == body.size();
+            std::fclose(f);
+            return ok;
+        };
+        const std::string id2 =
+            "0 0 0\n1 0 0\n0 1 0\n1 1 0\n"
+            "0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        fdit_lut3d_t l{};
+
+        /* (a) Duplicate LUT_3D_SIZE rejected */
+        const std::string p_dup = temp_path("fdit_cube_dup.cube");
+        CHECK(write_text(p_dup, "LUT_3D_SIZE 2\nLUT_3D_SIZE 2\n" + id2), "write dup cube");
+        CHECK(fdit_lut3d_load_cube(p_dup.c_str(), &l) != 0, "duplicate LUT_3D_SIZE must fail");
+        std::remove(p_dup.c_str());
+
+        /* (b) Overlong # comment and TITLE (>2000 B) drained safely & succeed */
+        const std::string p_cmt = temp_path("fdit_cube_long_cmt.cube");
+        const std::string long_body =
+            "#" + std::string(2500, 'c') + "\n"
+            "TITLE \"" + std::string(2500, 't') + "\"\n"
+            "LUT_3D_SIZE 2\n" + id2;
+        CHECK(write_text(p_cmt, long_body), "write long cmt cube");
+        CHECK(fdit_lut3d_load_cube(p_cmt.c_str(), &l) == 0 && l.size == 2, "overlong #/TITLE cube must succeed");
+        /* Test NaN strength & subnormal domain guard on uploaded LUT */
+        CK_CUDA(fdit_lut3d_upload(&l, nullptr), "upload tiny cube");
+        CHECK(fdit_lut3d_apply_f32(din, dout, W, H, &l, qnan, nullptr) == cudaErrorInvalidValue,
+              "lut3d nan strength rejected");
+        CHECK(fdit_lut3d_apply_f32(din, din + 3, W, H, &l, 1.0f, nullptr) == cudaErrorInvalidValue,
+              "lut3d partial overlap rejected");
+        l.domain_min[0] = 0.0f; l.domain_max[0] = 1e-42f;
+        CHECK(fdit_lut3d_apply_f32(din, dout, W, H, &l, 1.0f, nullptr) == cudaErrorInvalidValue,
+              "lut3d subnormal domain rejected");
+        fdit_darkroom_params_t pl = fdit_darkroom_identity_params();
+        pl.lut = &l; pl.lut_strength = 1.0f;
+        CHECK(fdit_darkroom_apply_f32(din, dout, nullptr, W, H, 0, 0, H, &pl, nullptr, 0, nullptr)
+              == cudaErrorInvalidValue, "fused lut3d subnormal domain rejected");
+        fdit_lut3d_free(&l);
+        std::remove(p_cmt.c_str());
+
+        /* (c) Overlong data line rejected instead of silently split */
+        const std::string p_ldata = temp_path("fdit_cube_long_data.cube");
+        CHECK(write_text(p_ldata, "LUT_3D_SIZE 2\n" + std::string(1500, ' ') + "0 0 0\n" + id2), "write long data");
+        CHECK(fdit_lut3d_load_cube(p_ldata.c_str(), &l) != 0, "overlong data line must fail");
+        std::remove(p_ldata.c_str());
+
+        /* (d) Extra entry (N^3 + 1) rejected */
+        const std::string p_ext = temp_path("fdit_cube_extra.cube");
+        CHECK(write_text(p_ext, "LUT_3D_SIZE 2\n" + id2 + "0.5 0.5 0.5\n"), "write extra cube");
+        CHECK(fdit_lut3d_load_cube(p_ext.c_str(), &l) != 0, "extra cube entry must fail");
+        std::remove(p_ext.c_str());
+
+        /* (e) Subnormal domain span rejected (1 / span -> Inf) */
+        const std::string p_sub = temp_path("fdit_cube_subnorm.cube");
+        CHECK(write_text(p_sub, "LUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1e-42 1 1\n" + id2), "write subnorm cube");
+        CHECK(fdit_lut3d_load_cube(p_sub.c_str(), &l) != 0, "subnormal domain cube must fail");
+        std::remove(p_sub.c_str());
+
+        /* (f) Non-finite LUT_3D_INPUT_RANGE / DOMAIN_MAX rejected */
+        const std::string p_nfin = temp_path("fdit_cube_nonfin.cube");
+        CHECK(write_text(p_nfin, "LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0 inf\n" + id2), "write inf range cube");
+        CHECK(fdit_lut3d_load_cube(p_nfin.c_str(), &l) != 0, "inf LUT_3D_INPUT_RANGE must fail");
+        CHECK(write_text(p_nfin, "LUT_3D_SIZE 2\nDOMAIN_MAX nan 1 1\n" + id2), "write nan domain cube");
+        CHECK(fdit_lut3d_load_cube(p_nfin.c_str(), &l) != 0, "nan DOMAIN_MAX must fail");
+        std::remove(p_nfin.c_str());
+    }
+
+    /* 5. EXR streaming overflow guard & malformed header rejection */
+    {
+        const std::string p_exr = temp_path("fdit_bad_hdr.exr");
+        std::vector<uint16_t> tiny(4u * 4u * 3u, 0x3C00u);
+        fdit_exr_stream_t* es = fdit_exr_stream_open(p_exr.c_str(), 4, 4);
+        CHECK(es != nullptr, "tiny exr open");
+        CHECK(fdit_exr_stream_write_rows(es, tiny.data(), 1) == 0, "tiny exr row 0");
+        CHECK(fdit_exr_stream_write_rows(es, tiny.data(), INT32_MAX) != 0, "tiny exr INT32_MAX rows rejected");
+        CHECK(fdit_exr_stream_write_rows(es, tiny.data() + 12, 3) == 0, "tiny exr remaining 3 rows");
+        CHECK(fdit_exr_stream_close(es) == 0, "tiny exr close");
+
+        FILE* f = std::fopen(p_exr.c_str(), "rb");
+        std::vector<uint8_t> raw;
+        if (f) {
+            std::fseek(f, 0, SEEK_END);
+            long sz = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            if (sz > 0) {
+                raw.resize(static_cast<size_t>(sz));
+                CHECK(std::fread(raw.data(), 1, raw.size(), f) == raw.size(), "read tiny exr bytes");
+            }
+            std::fclose(f);
+        }
+        auto find_bytes = [](const std::vector<uint8_t>& buf, const char* s) -> size_t {
+            size_t sl = std::strlen(s);
+            for (size_t i = 0; i + sl <= buf.size(); ++i) {
+                if (std::memcmp(buf.data() + i, s, sl) == 0) return i;
+            }
+            return buf.size();
+        };
+        /* Missing displayWindow */
+        size_t pos_dw = find_bytes(raw, "displayWindow");
+        CHECK(pos_dw < raw.size(), "found displayWindow in test EXR");
+        if (pos_dw < raw.size()) {
+            std::vector<uint8_t> mut = raw;
+            mut[pos_dw] = 'x';
+            FILE* mf = std::fopen(p_exr.c_str(), "wb");
+            if (mf) { std::fwrite(mut.data(), 1, mut.size(), mf); std::fclose(mf); }
+            int32_t rw = 0, rh = 0;
+            CHECK(fdit_exr_read_f16(p_exr.c_str(), &rw, &rh, nullptr, 0) != 0, "missing displayWindow rejected");
+        }
+        /* Non-NUL terminated chlist */
+        size_t pos_cl = find_bytes(raw, "chlist");
+        CHECK(pos_cl < raw.size(), "found chlist in test EXR");
+        if (pos_cl < raw.size()) {
+            std::vector<uint8_t> mut = raw;
+            size_t sz_off = pos_cl + 7u; /* "chlist\0" */
+            uint32_t cl_sz = static_cast<uint32_t>(mut[sz_off]) |
+                             (static_cast<uint32_t>(mut[sz_off + 1]) << 8) |
+                             (static_cast<uint32_t>(mut[sz_off + 2]) << 16) |
+                             (static_cast<uint32_t>(mut[sz_off + 3]) << 24);
+            size_t end_nul = sz_off + 4u + cl_sz - 1u;
+            if (end_nul < mut.size()) {
+                mut[end_nul] = 'Z';
+                FILE* mf = std::fopen(p_exr.c_str(), "wb");
+                if (mf) { std::fwrite(mut.data(), 1, mut.size(), mf); std::fclose(mf); }
+                int32_t rw = 0, rh = 0;
+                CHECK(fdit_exr_read_f16(p_exr.c_str(), &rw, &rh, nullptr, 0) != 0, "unterminated chlist rejected");
+            }
+        }
+        std::remove(p_exr.c_str());
+    }
+
+    cudaFree(dws); cudaFree(dmask); cudaFree(dout); cudaFree(din);
+    std::printf("[PASS] hardening regressions (NaN/Inf HDR no-crater, NaN sliders, overflow/alias, .cube, EXR)\n");
+}
+
+static void test_cudagraph_nonblocking() {
+    const int32_t W = 128, H = 96;
+    const size_t n = static_cast<size_t>(W) * static_cast<size_t>(H) * 3u;
+    const size_t bytes = n * sizeof(float);
+    const size_t wsb = fdit_darkroom_ws_bytes(W, H);
+
+    std::vector<float> hin(n), heager(n), hr1(n), hr2(n);
+    Rng rng(1337);
+    for (size_t i = 0; i < n; ++i) hin[i] = 0.02f + 1.4f * rng.uniform();
+
+    const float dmin[3] = {0.0f, 0.0f, 0.0f};
+    const float dmax[3] = {1.5f, 1.5f, 1.5f};
+    const float mat[3][3] = {
+        {0.92f, 0.06f, 0.02f},
+        {0.03f, 0.94f, 0.03f},
+        {0.02f, 0.05f, 0.93f},
+    };
+    const float bias[3] = {0.01f, 0.0f, -0.005f};
+    const std::string lut_p = temp_path("fdit_graph_17.cube");
+    CHECK(write_affine_cube(lut_p.c_str(), 17, dmin, dmax, mat, bias), "write graph cube");
+    fdit_lut3d_t lut{};
+    CHECK(fdit_lut3d_load_cube(lut_p.c_str(), &lut) == 0, "load graph cube");
+    std::remove(lut_p.c_str());
+
+    /* Repeat 3 capture/instantiate/replay/destroy cycles: cycle 0 warms the one-time CUDA
+     * driver graph metadata pool (~2 MiB), cycles 1 & 2 must show strictly 0 B VRAM delta! */
+    long long leaks[3] = {0, 0, 0};
+    for (int cyc = 0; cyc < 3; ++cyc) {
+        size_t f0 = 0, f1 = 0, tot = 0;
+        CK_CUDA(cudaDeviceSynchronize(), "cg pre sync");
+        CK_CUDA(cudaMemGetInfo(&f0, &tot), "cg mem0");
+
+        cudaStream_t st = nullptr;
+        CK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "cg stream");
+        float *din = nullptr, *dout = nullptr;
+        void* dws = nullptr;
+        CK_CUDA(cudaMalloc(&din, bytes), "cg in");
+        CK_CUDA(cudaMalloc(&dout, bytes), "cg out");
+        CK_CUDA(cudaMalloc(&dws, wsb), "cg ws");
+        CK_CUDA(cudaMemcpyAsync(din, hin.data(), bytes, cudaMemcpyHostToDevice, st), "cg h2d");
+        CK_CUDA(fdit_lut3d_upload(&lut, st), "cg lut upload");
+
+        fdit_darkroom_params_t p = fdit_darkroom_params_from_studio(0.45f, 0.35f, 0.50f, FDIT_STOCK_PORTRA_400);
+        p.lut = &lut;
+        p.lut_strength = 0.5f;
+        p.grain_seed = 4242u;
+
+        if (cyc == 0) {
+            /* Eager baseline on non-blocking stream */
+            CK_CUDA(fdit_darkroom_apply_f32(din, dout, nullptr, W, H, 0, 0, H, &p, dws, wsb, st), "cg eager");
+            CK_CUDA(cudaMemcpyAsync(heager.data(), dout, bytes, cudaMemcpyDeviceToHost, st), "cg eager d2h");
+            CK_CUDA(cudaStreamSynchronize(st), "cg eager sync");
+        }
+
+        /* Capture entire multi-kernel pyramid + grain + bloom + halation + stock + LUT graph */
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "cg begin");
+        CK_CUDA(fdit_darkroom_apply_f32(din, dout, nullptr, W, H, 0, 0, H, &p, dws, wsb, st), "cg body");
+        CK_CUDA(cudaStreamEndCapture(st, &graph), "cg end");
+        CK_CUDA(cudaGraphInstantiate(&exec, graph, 0), "cg instantiate");
+
+        CK_CUDA(cudaMemsetAsync(dout, 0x7F, bytes, st), "cg poison 1");
+        CK_CUDA(cudaGraphLaunch(exec, st), "cg launch 1");
+        CK_CUDA(cudaMemcpyAsync(hr1.data(), dout, bytes, cudaMemcpyDeviceToHost, st), "cg d2h 1");
+        CK_CUDA(cudaStreamSynchronize(st), "cg sync 1");
+
+        CK_CUDA(cudaMemsetAsync(dout, 0x33, bytes, st), "cg poison 2");
+        CK_CUDA(cudaGraphLaunch(exec, st), "cg launch 2");
+        CK_CUDA(cudaMemcpyAsync(hr2.data(), dout, bytes, cudaMemcpyDeviceToHost, st), "cg d2h 2");
+        CK_CUDA(cudaStreamSynchronize(st), "cg sync 2");
+
+        CHECK(std::memcmp(hr1.data(), hr2.data(), bytes) == 0, "CUDA Graph replay 1 vs 2 mismatch");
+        CHECK(std::memcmp(hr1.data(), heager.data(), bytes) == 0, "CUDA Graph replay vs eager mismatch");
+
+        CK_CUDA(cudaGraphExecDestroy(exec), "cg exec destroy");
+        CK_CUDA(cudaGraphDestroy(graph), "cg graph destroy");
+        cudaFree(lut.dev_rgba);
+        lut.dev_rgba = nullptr;
+        cudaFree(dws); cudaFree(dout); cudaFree(din);
+        CK_CUDA(cudaStreamDestroy(st), "cg stream destroy");
+        CK_CUDA(cudaDeviceSynchronize(), "cg post sync");
+        CK_CUDA(cudaMemGetInfo(&f1, &tot), "cg mem1");
+        leaks[cyc] = static_cast<long long>(f0) - static_cast<long long>(f1);
+    }
+    fdit_lut3d_free(&lut);
+    CHECK(leaks[1] == 0 && leaks[2] == 0,
+          "CUDA Graph steady-state VRAM leak [%lld, %lld] B", leaks[1], leaks[2]);
+    std::printf("[PASS] CUDA Graph capture (cudaStreamNonBlocking, 2x replay == eager bit-exact, steady leak=[%lld, %lld] B)\n",
+                leaks[1], leaks[2]);
 }
 
 static void bench_resolution(int32_t W, int32_t H, const char* tag, bool use_f16) {
@@ -981,6 +1412,8 @@ int main(int argc, char** argv) {
         test_openexr_and_8k_streaming();
         test_rubric_synthetic_psd();
         test_determinism_and_vram_leak();
+        test_nan_inf_and_hardening();
+        test_cudagraph_nonblocking();
 
         const char* skip_b = std::getenv("FDIT_SKIP_BENCH");
         if (!(skip_b && skip_b[0] == '1')) {

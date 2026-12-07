@@ -8,6 +8,9 @@
 #if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
   #define _CRT_SECURE_NO_WARNINGS
 #endif
+#ifndef NOMINMAX
+  #define NOMINMAX
+#endif
 #if !defined(_WIN32) && !defined(_FILE_OFFSET_BITS)
   #define _FILE_OFFSET_BITS 64
 #endif
@@ -22,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -29,9 +33,34 @@
 
 namespace {
 
+static constexpr int32_t kMaxImageDim = 65536;
+
 /* ---- Portable Host Helpers ---- */
 static inline float clampf_h(float v, float lo, float hi) {
+    if (!std::isfinite(v)) {
+        return (lo > 0.0f) ? lo : ((hi < 0.0f) ? hi : 0.0f);
+    }
     return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+static inline bool ptr_ranges_overlap(const void* a, size_t abytes, const void* b, size_t bbytes) {
+    if (!a || !b || abytes == 0u || bbytes == 0u) return false;
+    const uintptr_t ap = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t bp = reinterpret_cast<uintptr_t>(b);
+    const uintptr_t maxp = std::numeric_limits<uintptr_t>::max();
+    if (abytes > maxp - ap || bbytes > maxp - bp) return true;
+    return (ap < bp + bbytes) && (bp < ap + abytes);
+}
+
+static inline bool valid_lut_domain(const float dmin[3], const float dmax[3]) {
+    for (int c = 0; c < 3; ++c) {
+        if (!std::isfinite(dmin[c]) || !std::isfinite(dmax[c])) return false;
+        const float span = dmax[c] - dmin[c];
+        if (!(span > 0.0f) || !std::isfinite(span)) return false;
+        const float inv = 1.0f / span;
+        if (!std::isfinite(inv)) return false;
+    }
+    return true;
 }
 
 static inline size_t align256(size_t x) {
@@ -59,13 +88,18 @@ static inline int portable_fseek64(FILE* f, uint64_t offset) {
 #endif
 }
 
-static inline uint64_t portable_ftell64(FILE* f) {
+static inline bool portable_ftell64(FILE* f, uint64_t* out_pos) {
+    if (!f || !out_pos) return false;
 #if defined(_WIN32)
     int64_t p = _ftelli64(f);
-    return (p < 0) ? 0u : static_cast<uint64_t>(p);
+    if (p < 0) return false;
+    *out_pos = static_cast<uint64_t>(p);
+    return true;
 #else
     off_t p = ftello(f);
-    return (p < 0) ? 0u : static_cast<uint64_t>(p);
+    if (p < 0) return false;
+    *out_pos = static_cast<uint64_t>(p);
+    return true;
 #endif
 }
 
@@ -127,14 +161,19 @@ static inline float3 rgb_to_oklab_h(float r, float g, float b) {
 }
 
 /* ---- Packed half4 in uint2 (8 bytes, zero aliasing UB) ---- */
+FDIT_DEV float clamp_f16_safe(float x) {
+    /* Guard NaN/Inf explicitly: CUDA fmaxf(NaN, -65000) returns -65000 (black crater!). */
+    return isfinite(x) ? fminf(fmaxf(x, -65000.0f), 65000.0f) : 0.0f;
+}
+
+FDIT_DEV float sanitize_hdr_chan(float x) {
+    if (isfinite(x)) return x;
+    return (x > 0.0f) ? 65000.0f : 0.0f; /* +Inf -> bright finite HDR; NaN/-Inf -> 0 */
+}
+
 FDIT_DEV uint2 pack_h4(float x, float y, float z, float w) {
-    /* Clamp away from FP16 Inf (65504) for safe HDR highlight filtering. */
-    const __half2 h0 = __floats2half2_rn(
-        fminf(fmaxf(x, -65000.0f), 65000.0f),
-        fminf(fmaxf(y, -65000.0f), 65000.0f));
-    const __half2 h1 = __floats2half2_rn(
-        fminf(fmaxf(z, -65000.0f), 65000.0f),
-        fminf(fmaxf(w, -65000.0f), 65000.0f));
+    const __half2 h0 = __floats2half2_rn(clamp_f16_safe(x), clamp_f16_safe(y));
+    const __half2 h1 = __floats2half2_rn(clamp_f16_safe(z), clamp_f16_safe(w));
     uint2 u;
     memcpy(&u.x, &h0, 4);
     memcpy(&u.y, &h1, 4);
@@ -274,6 +313,7 @@ FDIT_DEV float grain_sigma_weber(float L, float sigma0) {
 
 /* ---- Pivoted C1 Filmic Curve (fixes middle gray 0.18 -> low skin delta-E) ---- */
 FDIT_DEV float filmic_channel(float x, float toe, float contrast, float shoulder_start) {
+    if (!isfinite(x)) return (x > 0.0f) ? 1.0f : 0.0f;
     const float xc = fmaxf(x, 0.0f);
     float m;
     if (contrast == 1.0f) {
@@ -284,6 +324,7 @@ FDIT_DEV float filmic_channel(float x, float toe, float contrast, float shoulder
         m = 0.18f * exp2f(contrast * log2f(xc * (1.0f / 0.18f)));
     }
     const float t = (toe > 0.0f) ? (m + toe / (1.0f + 16.0f * m)) : m;
+    if (!isfinite(t)) return 1.0f;
     if (t <= shoulder_start) return t;
     const float d = t - shoulder_start;
     const float h = 1.0f - shoulder_start;
@@ -389,9 +430,12 @@ FDIT_DEV float3 lut3d_tetrahedral(
     float3 inv_span,
     float3 rgb) {
     const float scale = static_cast<float>(N - 1);
-    const float xr = fminf(fmaxf((rgb.x - dmin.x) * inv_span.x, 0.0f), 1.0f) * scale;
-    const float xg = fminf(fmaxf((rgb.y - dmin.y) * inv_span.y, 0.0f), 1.0f) * scale;
-    const float xb = fminf(fmaxf((rgb.z - dmin.z) * inv_span.z, 0.0f), 1.0f) * scale;
+    const float nr = (rgb.x - dmin.x) * inv_span.x;
+    const float ng = (rgb.y - dmin.y) * inv_span.y;
+    const float nb = (rgb.z - dmin.z) * inv_span.z;
+    const float xr = (isfinite(nr) ? fminf(fmaxf(nr, 0.0f), 1.0f) : ((nr > 0.0f) ? 1.0f : 0.0f)) * scale;
+    const float xg = (isfinite(ng) ? fminf(fmaxf(ng, 0.0f), 1.0f) : ((ng > 0.0f) ? 1.0f : 0.0f)) * scale;
+    const float xb = (isfinite(nb) ? fminf(fmaxf(nb, 0.0f), 1.0f) : ((nb > 0.0f) ? 1.0f : 0.0f)) * scale;
 
     const int32_t r0 = min(static_cast<int32_t>(floorf(xr)), N - 2);
     const int32_t g0 = min(static_cast<int32_t>(floorf(xg)), N - 2);
@@ -565,6 +609,9 @@ __global__ static __launch_bounds__(256) void k_prep_ds2(
         #pragma unroll
         for (int ix = 0; ix < 2; ++ix) {
             float3 c = load_rgb(in_rgb, (row + static_cast<size_t>(xs[ix])) * 3u);
+            c.x = sanitize_hdr_chan(c.x);
+            c.y = sanitize_hdr_chan(c.y);
+            c.z = sanitize_hdr_chan(c.z);
             if (input_is_srgb) {
                 c.x = srgb_to_linear_d(c.x);
                 c.y = srgb_to_linear_d(c.y);
@@ -582,7 +629,7 @@ __global__ static __launch_bounds__(256) void k_prep_ds2(
                 const float b = fmaxf(c.z, 0.0f);
                 const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
                 const float ex_b = soft_knee_excess(lum, bloom_thresh, bloom_knee);
-                const float sc_b = (lum > 1e-6f) ? (ex_b / lum) : 0.0f;
+                const float sc_b = !isfinite(lum) ? 1.0f : ((lum > 1e-6f) ? (ex_b / lum) : 0.0f);
                 const float ex_h = soft_knee_excess(lum, hal_thresh, bloom_knee * 0.6f);
                 hl_sum.x += r * sc_b;
                 hl_sum.y += g * sc_b;
@@ -803,15 +850,20 @@ __global__ static __launch_bounds__(256) void k_final_composite(
     const size_t out_pidx = static_cast<size_t>(oy) * static_cast<size_t>(W) + static_cast<size_t>(x);
 
     float3 rgb = load_rgb(in_rgb, in_pidx * 3u);
+    rgb.x = sanitize_hdr_chan(rgb.x);
+    rgb.y = sanitize_hdr_chan(rgb.y);
+    rgb.z = sanitize_hdr_chan(rgb.z);
     if (cfg.input_is_srgb) {
         rgb.x = srgb_to_linear_d(rgb.x);
         rgb.y = srgb_to_linear_d(rgb.y);
         rgb.z = srgb_to_linear_d(rgb.z);
     }
 
-    const float w_mask = mask_f32
-        ? fminf(fmaxf(__ldg(&mask_f32[in_pidx]), 0.0f), 1.0f)
-        : 1.0f;
+    float w_mask = 1.0f;
+    if (mask_f32) {
+        const float rm = __ldg(&mask_f32[in_pidx]);
+        w_mask = isfinite(rm) ? fminf(fmaxf(rm, 0.0f), 1.0f) : 0.0f;
+    }
 
     /* 1. Oklab 3-band linear frequency separation + Fitzpatrick I-VI safe L-only grain. */
     if ((cfg.use_freq_sep || cfg.grain_strength > 0.0f) && w_mask > 0.0f) {
@@ -874,9 +926,13 @@ __global__ static __launch_bounds__(256) void k_final_composite(
     if (cfg.film_grade > 0.0f) {
         const float3 graded = apply_film_stock(rgb, cfg.film_stock);
         const float fg = cfg.film_grade;
-        rgb.x += fg * (graded.x - rgb.x);
-        rgb.y += fg * (graded.y - rgb.y);
-        rgb.z += fg * (graded.z - rgb.z);
+        if (fg >= 1.0f) {
+            rgb = graded;
+        } else {
+            rgb.x += fg * (graded.x - rgb.x);
+            rgb.y += fg * (graded.y - rgb.y);
+            rgb.z += fg * (graded.z - rgb.z);
+        }
     }
 
     /* 4. Optional Adobe .cube 3D LUT (exact tetrahedral interpolation). */
@@ -1014,10 +1070,27 @@ static WsLayout compute_ws_layout(int32_t W, int32_t H) {
 
 template <int R>
 static inline void run_blur_h4(uint2* src, uint2* tmp, int32_t w, int32_t h, cudaStream_t st) {
-    dim3 gh(static_cast<unsigned>((w + 255) / 256), static_cast<unsigned>(h));
+    const uint64_t wu = static_cast<uint64_t>(w);
+    const uint64_t hu = static_cast<uint64_t>(h);
+    dim3 gh(static_cast<unsigned>((wu + 255u) / 256u), static_cast<unsigned>(hu));
     k_blur_h_h4<R><<<gh, 256, 0, st>>>(src, tmp, w, h);
-    dim3 gv(static_cast<unsigned>((w + 31) / 32), static_cast<unsigned>((h + 31) / 32));
+    dim3 gv(static_cast<unsigned>((wu + 31u) / 32u), static_cast<unsigned>((hu + 31u) / 32u));
     k_blur_v_h4<R><<<gv, dim3(32, 8), 0, st>>>(tmp, src, w, h);
+}
+
+static inline bool params_all_finite(const fdit_darkroom_params_t* p) {
+    return std::isfinite(p->high_boost) &&
+           std::isfinite(p->mid_atten) &&
+           std::isfinite(p->mid_chroma_atten) &&
+           std::isfinite(p->grain_strength) &&
+           std::isfinite(p->grain_softness) &&
+           std::isfinite(p->bloom_strength) &&
+           std::isfinite(p->bloom_threshold) &&
+           std::isfinite(p->bloom_knee) &&
+           std::isfinite(p->halation_strength) &&
+           std::isfinite(p->halation_threshold) &&
+           std::isfinite(p->film_grade) &&
+           std::isfinite(p->lut_strength);
 }
 
 template <typename PixT>
@@ -1035,11 +1108,23 @@ static cudaError_t apply_darkroom_impl(
     size_t workspace_bytes,
     cudaStream_t stream) {
     if (!in_rgb || !out_rgb || !p) return cudaErrorInvalidValue;
-    if (W <= 0 || H <= 0) return cudaErrorInvalidValue;
-    if (out_y_start < 0 || out_y_count <= 0 || out_y_start + out_y_count > H) {
+    if (W <= 0 || H <= 0 || W > kMaxImageDim || H > kMaxImageDim) return cudaErrorInvalidValue;
+    if (out_y_start < 0 || out_y_count <= 0 || out_y_start >= H || out_y_count > H - out_y_start) {
         return cudaErrorInvalidValue;
     }
+    if (!params_all_finite(p)) return cudaErrorInvalidValue;
     if (in_rgb == out_rgb && (out_y_start != 0 || out_y_count != H)) {
+        return cudaErrorInvalidValue;
+    }
+    const size_t in_bytes = static_cast<size_t>(H) * static_cast<size_t>(W) * 3u * sizeof(PixT);
+    const size_t out_bytes = static_cast<size_t>(out_y_count) * static_cast<size_t>(W) * 3u * sizeof(PixT);
+    const size_t mask_bytes = mask_f32
+        ? (static_cast<size_t>(H) * static_cast<size_t>(W) * sizeof(float))
+        : 0u;
+    if (in_rgb != out_rgb && ptr_ranges_overlap(in_rgb, in_bytes, out_rgb, out_bytes)) {
+        return cudaErrorInvalidValue;
+    }
+    if (mask_f32 && ptr_ranges_overlap(mask_f32, mask_bytes, out_rgb, out_bytes)) {
         return cudaErrorInvalidValue;
     }
     if (p->film_stock < 0 || p->film_stock >= FDIT_STOCK_COUNT) {
@@ -1050,10 +1135,8 @@ static cudaError_t apply_darkroom_impl(
         if (!p->lut->dev_rgba || p->lut->size < 2 || p->lut->size > 129) {
             return cudaErrorInvalidValue;
         }
-        for (int c = 0; c < 3; ++c) {
-            if (!(p->lut->domain_max[c] > p->lut->domain_min[c])) {
-                return cudaErrorInvalidValue;
-            }
+        if (!valid_lut_domain(p->lut->domain_min, p->lut->domain_max)) {
+            return cudaErrorInvalidValue;
         }
     }
 
@@ -1073,8 +1156,8 @@ static cudaError_t apply_darkroom_impl(
                              film_grade == 0.0f && lut_strength == 0.0f;
 
     const dim3 blk(32, 8);
-    const dim3 grid_out(static_cast<unsigned>((W + 31) / 32),
-                        static_cast<unsigned>((out_y_count + 7) / 8));
+    const dim3 grid_out(static_cast<unsigned>((static_cast<uint64_t>(W) + 31u) / 32u),
+                        static_cast<unsigned>((static_cast<uint64_t>(out_y_count) + 7u) / 8u));
 
     if (is_identity) {
         if (in_rgb == out_rgb && (p->input_is_srgb != 0) == (p->output_is_srgb != 0) && !p->clamp_output) {
@@ -1087,6 +1170,7 @@ static cudaError_t apply_darkroom_impl(
     }
 
     const WsLayout L = compute_ws_layout(W, H);
+    if (L.h2 > 65535) return cudaErrorInvalidValue;
     uint2* ok2_a = nullptr;
     uint2* ok8_a = nullptr;
     uint2* glow2 = nullptr;
@@ -1094,6 +1178,11 @@ static cudaError_t apply_darkroom_impl(
     if (need_freq || need_glow) {
         if (!workspace || workspace_bytes < L.total) return cudaErrorInvalidValue;
         if ((reinterpret_cast<uintptr_t>(workspace) & 15u) != 0u) return cudaErrorInvalidValue;
+        if (ptr_ranges_overlap(workspace, L.total, in_rgb, in_bytes) ||
+            ptr_ranges_overlap(workspace, L.total, out_rgb, out_bytes) ||
+            (mask_f32 && ptr_ranges_overlap(workspace, L.total, mask_f32, mask_bytes))) {
+            return cudaErrorInvalidValue;
+        }
         uint8_t* ws = static_cast<uint8_t*>(workspace);
         ok2_a          = reinterpret_cast<uint2*>(ws + L.off_ok2_a);
         uint2* ok2_b   = reinterpret_cast<uint2*>(ws + L.off_ok2_b);
@@ -1191,13 +1280,21 @@ static cudaError_t process_host_striped_impl(
     const fdit_darkroom_params_t* params,
     size_t* out_peak_vram_bytes,
     cudaStream_t stream) {
-    if (!host_in_rgb || !host_out_rgb || !params || W <= 0 || H <= 0) {
+    if (!host_in_rgb || !host_out_rgb || !params ||
+        W <= 0 || H <= 0 || W > kMaxImageDim || H > kMaxImageDim) {
         return cudaErrorInvalidValue;
     }
-    const int32_t halo = (params->strip_halo_rows > 0) ? params->strip_halo_rows : 64;
+    if (!params_all_finite(params)) return cudaErrorInvalidValue;
+    const size_t full_rgb_bytes = static_cast<size_t>(H) * static_cast<size_t>(W) * 3u * sizeof(PixT);
+    if (ptr_ranges_overlap(host_in_rgb, full_rgb_bytes, host_out_rgb, full_rgb_bytes)) {
+        return cudaErrorInvalidValue; /* overlapped strip writes would corrupt subsequent strip halos */
+    }
+    int32_t halo = (params->strip_halo_rows > 0) ? params->strip_halo_rows : 64;
+    if (halo > H) halo = H;
     const int32_t srows = (strip_rows > 0) ? ((strip_rows < H) ? strip_rows : H) : ((H < 320) ? H : 320);
-    /* Align padded start down to a multiple of 8 for pyramid phase invariance across strips. */
-    const int32_t max_pad_h = (srows + 2 * halo + 8 < H) ? (srows + 2 * halo + 8) : H;
+    /* Align padded start down to a multiple of 16 for full 1/2..1/16 pyramid phase invariance. */
+    const int64_t pad64 = static_cast<int64_t>(srows) + 2LL * static_cast<int64_t>(halo) + 16LL;
+    const int32_t max_pad_h = (pad64 < static_cast<int64_t>(H)) ? static_cast<int32_t>(pad64) : H;
 
     const size_t row_rgb_bytes = static_cast<size_t>(W) * 3u * sizeof(PixT);
     const size_t in_bytes   = static_cast<size_t>(max_pad_h) * row_rgb_bytes;
@@ -1221,11 +1318,12 @@ static cudaError_t process_host_striped_impl(
         *out_peak_vram_bytes = (err == cudaSuccess) ? (in_bytes + out_bytes + mask_bytes + ws_bytes) : 0u;
     }
 
-    for (int32_t y0 = 0; err == cudaSuccess && y0 < H; y0 += srows) {
-        const int32_t out_cnt = (y0 + srows <= H) ? srows : (H - y0);
+    for (int32_t y0 = 0; err == cudaSuccess && y0 < H; ) {
+        const int32_t out_cnt = (srows <= H - y0) ? srows : (H - y0);
         int32_t in_y0 = (y0 > halo) ? (y0 - halo) : 0;
-        in_y0 &= ~7; /* keep mod-8 downsample grid identical to full-frame */
-        int32_t in_y1 = (y0 + out_cnt + halo < H) ? (y0 + out_cnt + halo) : H;
+        in_y0 &= ~15; /* keep mod-16 (1/2..1/16) downsample grid identical to full-frame */
+        const int64_t y1_64 = static_cast<int64_t>(y0) + static_cast<int64_t>(out_cnt) + static_cast<int64_t>(halo);
+        const int32_t in_y1 = (y1_64 < static_cast<int64_t>(H)) ? static_cast<int32_t>(y1_64) : H;
         const int32_t in_h = in_y1 - in_y0;
         const int32_t rel_start = y0 - in_y0;
 
@@ -1252,6 +1350,7 @@ static cudaError_t process_host_striped_impl(
         if (err == cudaSuccess) {
             err = cudaStreamSynchronize(stream);
         }
+        y0 += out_cnt;
     }
 
     if (d_ws)   cudaFree(d_ws);
@@ -1374,13 +1473,15 @@ static int32_t exr_parse_and_validate_header(FILE* f, ExrParsedHeader& out) {
     const uint32_t ver = get_u32_le(preamble + 4);
     if ((ver & 0xFFu) != 2u || (ver >> 8) != 0u) return -12;
 
-    bool got_ch = false, got_comp = false, got_dw = false, got_lo = false;
+    bool got_ch = false, got_comp = false, got_dw = false, got_dispw = false, got_lo = false;
+    bool got_hdr_end = false;
     int32_t x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+    int32_t dx0 = 0, dy0 = 0, dx1 = -1, dy1 = -1;
 
-    for (;;) {
+    for (int attr_idx = 0; attr_idx < 1024; ++attr_idx) {
         std::string name;
         if (!exr_read_cstr(f, name, 255u)) return -13;
-        if (name.empty()) break;
+        if (name.empty()) { got_hdr_end = true; break; }
         std::string type;
         if (!exr_read_cstr(f, type, 255u)) return -14;
         uint8_t s4[4];
@@ -1392,9 +1493,10 @@ static int32_t exr_parse_and_validate_header(FILE* f, ExrParsedHeader& out) {
 
         if (name == "channels" && type == "chlist") {
             size_t pos = 0u;
+            bool saw_nul = false;
             std::vector<std::string> ch_names;
             while (pos < sz) {
-                if (val[pos] == 0u) { ++pos; break; }
+                if (val[pos] == 0u) { saw_nul = true; ++pos; break; }
                 std::string cn;
                 while (pos < sz && val[pos] != 0u) cn.push_back(static_cast<char>(val[pos++]));
                 if (pos >= sz || val[pos] != 0u) return -18;
@@ -1407,6 +1509,7 @@ static int32_t exr_parse_and_validate_header(FILE* f, ExrParsedHeader& out) {
                 ch_names.push_back(cn);
                 pos += 16u;
             }
+            if (!saw_nul || pos != sz) return -21; /* missing terminator or trailing garbage */
             if (ch_names.size() != 3u || ch_names[0] != "B" || ch_names[1] != "G" || ch_names[2] != "R") {
                 return -21; /* must be alphabetical B, G, R */
             }
@@ -1420,22 +1523,30 @@ static int32_t exr_parse_and_validate_header(FILE* f, ExrParsedHeader& out) {
             x1 = static_cast<int32_t>(get_u32_le(val.data() + 8));
             y1 = static_cast<int32_t>(get_u32_le(val.data() + 12));
             got_dw = true;
+        } else if (name == "displayWindow" && type == "box2i" && sz == 16u) {
+            dx0 = static_cast<int32_t>(get_u32_le(val.data() + 0));
+            dy0 = static_cast<int32_t>(get_u32_le(val.data() + 4));
+            dx1 = static_cast<int32_t>(get_u32_le(val.data() + 8));
+            dy1 = static_cast<int32_t>(get_u32_le(val.data() + 12));
+            if (dx1 < dx0 || dy1 < dy0) return -25;
+            got_dispw = true;
         } else if (name == "lineOrder" && type == "lineOrder" && sz == 1u) {
             if (val[0] != 0u) return -23;
             got_lo = true;
         }
     }
-    if (!got_ch || !got_comp || !got_dw || !got_lo) return -24;
+    if (!got_hdr_end) return -32;
+    if (!got_ch || !got_comp || !got_dw || !got_dispw || !got_lo) return -24;
     if (x1 < x0 || y1 < y0) return -25;
     const int64_t w64 = static_cast<int64_t>(x1) - static_cast<int64_t>(x0) + 1;
     const int64_t h64 = static_cast<int64_t>(y1) - static_cast<int64_t>(y0) + 1;
-    if (w64 <= 0 || h64 <= 0 || w64 > 65536 || h64 > 65536) return -26;
+    if (w64 <= 0 || h64 <= 0 || w64 > kMaxImageDim || h64 > kMaxImageDim) return -26;
 
     out.width = static_cast<int32_t>(w64);
     out.height = static_cast<int32_t>(h64);
     out.x_min = x0;
     out.y_min = y0;
-    out.offset_table_pos = portable_ftell64(f);
+    if (!portable_ftell64(f, &out.offset_table_pos)) return -33;
 
     const size_t h_sz = static_cast<size_t>(out.height);
     std::vector<uint8_t> raw_off(h_sz * 8u);
@@ -1794,7 +1905,7 @@ FDIT_API fdit_darkroom_params_t fdit_darkroom_default_params(void) {
 }
 
 FDIT_API size_t fdit_darkroom_ws_bytes(int32_t width, int32_t height) {
-    if (width <= 0 || height <= 0) return 0u;
+    if (width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim) return 0u;
     return compute_ws_layout(width, height).total;
 }
 
@@ -1876,79 +1987,107 @@ FDIT_API int32_t fdit_lut3d_load_cube(const char* path, fdit_lut3d_t* out_lut) {
     FILE* fp = portable_fopen(path, "rb");
     if (!fp) return -2;
 
-    int32_t lut_size = 0;
-    std::vector<float> entries;
-    char line[1024];
-    int32_t rc = 0;
+    try {
+        constexpr size_t kMaxCubeEntries = static_cast<size_t>(129u) * 129u * 129u * 4u;
+        int32_t lut_size = 0;
+        size_t expected = 0u;
+        std::vector<float> entries;
+        char line[1024];
+        int32_t rc = 0;
 
-    while (std::fgets(line, static_cast<int>(sizeof(line)), fp)) {
-        char* s = line;
-        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
-        if (*s == '\0' || *s == '#') continue;
-        if (std::strncmp(s, "TITLE", 5) == 0 && (s[5] == ' ' || s[5] == '\t' || s[5] == '"')) continue;
-        if (std::strncmp(s, "LUT_1D_SIZE", 11) == 0) { rc = -3; break; }
-        if (std::strncmp(s, "LUT_3D_SIZE", 11) == 0) {
-            int n = 0;
-            if (std::sscanf(s + 11, "%d", &n) != 1 || n < 2 || n > 129) { rc = -4; break; }
-            lut_size = static_cast<int32_t>(n);
-            entries.reserve(static_cast<size_t>(lut_size) * static_cast<size_t>(lut_size) *
-                            static_cast<size_t>(lut_size) * 4u);
-            continue;
-        }
-        if (std::strncmp(s, "DOMAIN_MIN", 10) == 0) {
-            float a = 0.0f, b = 0.0f, c = 0.0f;
-            if (std::sscanf(s + 10, "%f %f %f", &a, &b, &c) != 3 ||
-                !std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c)) { rc = -5; break; }
-            out_lut->domain_min[0] = a; out_lut->domain_min[1] = b; out_lut->domain_min[2] = c;
-            continue;
-        }
-        if (std::strncmp(s, "DOMAIN_MAX", 10) == 0) {
-            float a = 0.0f, b = 0.0f, c = 0.0f;
-            if (std::sscanf(s + 10, "%f %f %f", &a, &b, &c) != 3 ||
-                !std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c)) { rc = -6; break; }
-            out_lut->domain_max[0] = a; out_lut->domain_max[1] = b; out_lut->domain_max[2] = c;
-            continue;
-        }
-        /* Ignore optional LUT_3D_INPUT_RANGE if encountered */
-        if (std::strncmp(s, "LUT_3D_INPUT_RANGE", 18) == 0) {
-            float lo = 0.0f, hi = 1.0f;
-            if (std::sscanf(s + 18, "%f %f", &lo, &hi) == 2 && hi > lo) {
+        auto drain_line = [&]() {
+            int ch;
+            while ((ch = std::fgetc(fp)) != EOF && ch != '\n') {}
+        };
+
+        while (std::fgets(line, static_cast<int>(sizeof(line)), fp)) {
+            const size_t len = std::strlen(line);
+            const bool truncated = (len == sizeof(line) - 1u && line[len - 1u] != '\n');
+            char* s = line;
+            while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+            if (*s == '\0') {
+                if (truncated) { rc = -13; break; }
+                continue;
+            }
+            if (*s == '#') {
+                if (truncated) drain_line();
+                continue;
+            }
+            if (std::strncmp(s, "TITLE", 5) == 0 &&
+                (s[5] == ' ' || s[5] == '\t' || s[5] == '"' || s[5] == '\0')) {
+                if (truncated) drain_line();
+                continue;
+            }
+            /* Reject overlong non-comment/non-TITLE lines instead of splitting tokens silently. */
+            if (truncated) { rc = -13; break; }
+            if (std::strncmp(s, "LUT_1D_SIZE", 11) == 0) { rc = -3; break; }
+            if (std::strncmp(s, "LUT_3D_SIZE", 11) == 0) {
+                if (lut_size != 0) { rc = -14; break; } /* duplicate LUT_3D_SIZE */
+                int n = 0;
+                if (std::sscanf(s + 11, "%d", &n) != 1 || n < 2 || n > 129) { rc = -4; break; }
+                lut_size = static_cast<int32_t>(n);
+                expected = static_cast<size_t>(lut_size) * static_cast<size_t>(lut_size) *
+                           static_cast<size_t>(lut_size) * 4u;
+                if (entries.size() > expected) { rc = -11; break; }
+                entries.reserve(expected);
+                continue;
+            }
+            if (std::strncmp(s, "DOMAIN_MIN", 10) == 0) {
+                float a = 0.0f, b = 0.0f, c = 0.0f;
+                if (std::sscanf(s + 10, "%f %f %f", &a, &b, &c) != 3 ||
+                    !std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c)) { rc = -5; break; }
+                out_lut->domain_min[0] = a; out_lut->domain_min[1] = b; out_lut->domain_min[2] = c;
+                continue;
+            }
+            if (std::strncmp(s, "DOMAIN_MAX", 10) == 0) {
+                float a = 0.0f, b = 0.0f, c = 0.0f;
+                if (std::sscanf(s + 10, "%f %f %f", &a, &b, &c) != 3 ||
+                    !std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c)) { rc = -6; break; }
+                out_lut->domain_max[0] = a; out_lut->domain_max[1] = b; out_lut->domain_max[2] = c;
+                continue;
+            }
+            if (std::strncmp(s, "LUT_3D_INPUT_RANGE", 18) == 0) {
+                float lo = 0.0f, hi = 1.0f;
+                if (std::sscanf(s + 18, "%f %f", &lo, &hi) != 2 ||
+                    !std::isfinite(lo) || !std::isfinite(hi) || !(hi > lo)) { rc = -6; break; }
                 for (int c = 0; c < 3; ++c) {
                     out_lut->domain_min[c] = lo;
                     out_lut->domain_max[c] = hi;
                 }
+                continue;
             }
-            continue;
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            if (std::sscanf(s, "%f %f %f", &r, &g, &b) == 3) {
+                if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) { rc = -7; break; }
+                const size_t cap = (lut_size > 0) ? expected : kMaxCubeEntries;
+                if (entries.size() >= cap) { rc = -11; break; }
+                entries.push_back(r);
+                entries.push_back(g);
+                entries.push_back(b);
+                entries.push_back(0.0f);
+            } else {
+                rc = -8;
+                break;
+            }
         }
-        float r = 0.0f, g = 0.0f, b = 0.0f;
-        if (std::sscanf(s, "%f %f %f", &r, &g, &b) == 3) {
-            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) { rc = -7; break; }
-            entries.push_back(r);
-            entries.push_back(g);
-            entries.push_back(b);
-            entries.push_back(0.0f);
-        } else {
-            rc = -8;
-            break;
-        }
-    }
-    std::fclose(fp);
-    if (rc != 0) return rc;
-    if (lut_size < 2) return -9;
-    for (int c = 0; c < 3; ++c) {
-        if (!(out_lut->domain_max[c] > out_lut->domain_min[c])) return -10;
-    }
-    const size_t expected = static_cast<size_t>(lut_size) * static_cast<size_t>(lut_size) *
-                            static_cast<size_t>(lut_size) * 4u;
-    if (entries.size() != expected) return -11;
+        std::fclose(fp);
+        fp = nullptr;
+        if (rc != 0) return rc;
+        if (lut_size < 2) return -9;
+        if (!valid_lut_domain(out_lut->domain_min, out_lut->domain_max)) return -10;
+        if (entries.size() != expected) return -11;
 
-    float* buf = static_cast<float*>(std::malloc(expected * sizeof(float)));
-    if (!buf) return -12;
-    std::memcpy(buf, entries.data(), expected * sizeof(float));
-    out_lut->size = lut_size;
-    out_lut->host_rgba = buf;
-    out_lut->dev_rgba = nullptr;
-    return 0;
+        float* buf = static_cast<float*>(std::malloc(expected * sizeof(float)));
+        if (!buf) return -12;
+        std::memcpy(buf, entries.data(), expected * sizeof(float));
+        out_lut->size = lut_size;
+        out_lut->host_rgba = buf;
+        out_lut->dev_rgba = nullptr;
+        return 0;
+    } catch (...) {
+        if (fp) std::fclose(fp);
+        return -12;
+    }
 }
 
 FDIT_API cudaError_t fdit_lut3d_upload(fdit_lut3d_t* lut, cudaStream_t stream) {
@@ -1979,22 +2118,28 @@ FDIT_API cudaError_t fdit_lut3d_apply_f32(
     const fdit_lut3d_t* lut,
     float               strength,
     cudaStream_t        stream) {
-    if (!in_rgb || !out_rgb || !lut || !lut->dev_rgba || width <= 0 || height <= 0 ||
-        lut->size < 2 || lut->size > 129) {
+    if (!in_rgb || !out_rgb || !lut || !lut->dev_rgba ||
+        width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim ||
+        lut->size < 2 || lut->size > 129 || !std::isfinite(strength)) {
         return cudaErrorInvalidValue;
     }
-    float3 dmin, inv_span;
-    for (int c = 0; c < 3; ++c) {
-        if (!(lut->domain_max[c] > lut->domain_min[c])) return cudaErrorInvalidValue;
+    if (!valid_lut_domain(lut->domain_min, lut->domain_max)) {
+        return cudaErrorInvalidValue;
     }
-    dmin = make_float3(lut->domain_min[0], lut->domain_min[1], lut->domain_min[2]);
-    inv_span = make_float3(
+    const uint64_t npix64 = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    const uint64_t grid64 = (npix64 + 255u) / 256u;
+    if (grid64 > 0x7FFFFFFFu) return cudaErrorInvalidValue;
+    const size_t npix = static_cast<size_t>(npix64);
+    const size_t rgb_bytes = npix * 3u * sizeof(float);
+    if (in_rgb != out_rgb && ptr_ranges_overlap(in_rgb, rgb_bytes, out_rgb, rgb_bytes)) {
+        return cudaErrorInvalidValue;
+    }
+    const float3 dmin = make_float3(lut->domain_min[0], lut->domain_min[1], lut->domain_min[2]);
+    const float3 inv_span = make_float3(
         1.0f / (lut->domain_max[0] - lut->domain_min[0]),
         1.0f / (lut->domain_max[1] - lut->domain_min[1]),
         1.0f / (lut->domain_max[2] - lut->domain_min[2]));
-    const size_t npix = static_cast<size_t>(width) * static_cast<size_t>(height);
-    const unsigned grid = static_cast<unsigned>((npix + 255u) / 256u);
-    k_lut3d_only_f32<<<grid, 256, 0, stream>>>(
+    k_lut3d_only_f32<<<static_cast<unsigned>(grid64), 256, 0, stream>>>(
         in_rgb, out_rgb, npix, reinterpret_cast<const float4*>(lut->dev_rgba),
         lut->size, dmin, inv_span, clampf_h(strength, 0.0f, 1.0f));
     return cudaGetLastError();
@@ -2061,44 +2206,55 @@ FDIT_API fdit_exr_stream_t* fdit_exr_stream_open(
     const char* path,
     int32_t     width,
     int32_t     height) {
-    if (!path || width <= 0 || height <= 0) return nullptr;
+    if (!path || width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim) {
+        return nullptr;
+    }
     const uint64_t row_payload = static_cast<uint64_t>(width) * 6u;
     if (row_payload > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return nullptr;
 
     FILE* fp = portable_fopen(path, "wb");
     if (!fp) return nullptr;
+    fdit_exr_stream_t* st = nullptr;
 
-    std::vector<uint8_t> hdr;
-    exr_build_header(hdr, width, height);
-    if (std::fwrite(hdr.data(), 1, hdr.size(), fp) != hdr.size()) {
-        std::fclose(fp);
+    try {
+        std::vector<uint8_t> hdr;
+        exr_build_header(hdr, width, height);
+        if (std::fwrite(hdr.data(), 1, hdr.size(), fp) != hdr.size()) {
+            std::fclose(fp);
+            return nullptr;
+        }
+
+        /* NO_COMPRESSION has exact fixed chunk size -> write complete 64-bit offset table upfront! */
+        const size_t h_sz = static_cast<size_t>(height);
+        const uint64_t data_start = static_cast<uint64_t>(hdr.size()) + static_cast<uint64_t>(h_sz) * 8u;
+        const uint64_t chunk_bytes = 8u + row_payload;
+        std::vector<uint8_t> otab(h_sz * 8u);
+        for (size_t y = 0; y < h_sz; ++y) {
+            put_u64_le(otab.data() + y * 8u, data_start + static_cast<uint64_t>(y) * chunk_bytes);
+        }
+        if (std::fwrite(otab.data(), 1, otab.size(), fp) != otab.size()) {
+            std::fclose(fp);
+            return nullptr;
+        }
+
+        st = new (std::nothrow) fdit_exr_stream_t();
+        if (!st) {
+            std::fclose(fp);
+            return nullptr;
+        }
+        st->fp = fp;
+        st->width = width;
+        st->height = height;
+        st->written_rows = 0;
+        st->row_buf.resize(static_cast<size_t>(chunk_bytes));
+        return st;
+    } catch (...) {
+        if (st) {
+            delete st;
+        }
+        if (fp) std::fclose(fp);
         return nullptr;
     }
-
-    /* NO_COMPRESSION has exact fixed chunk size -> write complete 64-bit offset table upfront! */
-    const size_t h_sz = static_cast<size_t>(height);
-    const uint64_t data_start = static_cast<uint64_t>(hdr.size()) + static_cast<uint64_t>(h_sz) * 8u;
-    const uint64_t chunk_bytes = 8u + row_payload;
-    std::vector<uint8_t> otab(h_sz * 8u);
-    for (size_t y = 0; y < h_sz; ++y) {
-        put_u64_le(otab.data() + y * 8u, data_start + static_cast<uint64_t>(y) * chunk_bytes);
-    }
-    if (std::fwrite(otab.data(), 1, otab.size(), fp) != otab.size()) {
-        std::fclose(fp);
-        return nullptr;
-    }
-
-    fdit_exr_stream_t* st = new (std::nothrow) fdit_exr_stream_t();
-    if (!st) {
-        std::fclose(fp);
-        return nullptr;
-    }
-    st->fp = fp;
-    st->width = width;
-    st->height = height;
-    st->written_rows = 0;
-    st->row_buf.resize(static_cast<size_t>(chunk_bytes));
-    return st;
 }
 
 FDIT_API int32_t fdit_exr_stream_write_rows(
@@ -2107,7 +2263,8 @@ FDIT_API int32_t fdit_exr_stream_write_rows(
     int32_t            num_rows) {
     if (!st || !st->fp || !rgb_f16 || num_rows < 0) return -1;
     if (num_rows == 0) return 0;
-    if (st->written_rows + num_rows > st->height) return -2;
+    if (st->written_rows < 0 || st->written_rows > st->height ||
+        num_rows > st->height - st->written_rows) return -2;
 
     const size_t W = static_cast<size_t>(st->width);
     const uint32_t payload = static_cast<uint32_t>(W * 6u);
@@ -2141,7 +2298,8 @@ FDIT_API int32_t fdit_exr_stream_write_rows_f32(
     int32_t            num_rows) {
     if (!st || !st->fp || !rgb_f32 || num_rows < 0) return -1;
     if (num_rows == 0) return 0;
-    if (st->written_rows + num_rows > st->height) return -2;
+    if (st->written_rows < 0 || st->written_rows > st->height ||
+        num_rows > st->height - st->written_rows) return -2;
 
     const size_t W = static_cast<size_t>(st->width);
     const uint32_t payload = static_cast<uint32_t>(W * 6u);
@@ -2214,42 +2372,48 @@ FDIT_API int32_t fdit_exr_read_f16(
     if (!path) return -1;
     FILE* fp = portable_fopen(path, "rb");
     if (!fp) return -2;
-    ExrParsedHeader hdr{};
-    int32_t rc = exr_parse_and_validate_header(fp, hdr);
-    if (rc != 0) { std::fclose(fp); return rc; }
-    if (out_width) *out_width = hdr.width;
-    if (out_height) *out_height = hdr.height;
+    try {
+        ExrParsedHeader hdr{};
+        int32_t rc = exr_parse_and_validate_header(fp, hdr);
+        if (rc != 0) { std::fclose(fp); return rc; }
+        if (out_width) *out_width = hdr.width;
+        if (out_height) *out_height = hdr.height;
 
-    const size_t W = static_cast<size_t>(hdr.width);
-    const size_t H = static_cast<size_t>(hdr.height);
-    if (out_rgb_f16) {
-        if (out_elems < W * H * 3u) { std::fclose(fp); return -3; }
-        std::vector<uint8_t> row_buf(8u + W * 6u);
-        for (size_t y = 0; y < H; ++y) {
-            if (portable_fseek64(fp, hdr.offsets[y]) != 0) { std::fclose(fp); return -29; }
-            if (std::fread(row_buf.data(), 1, row_buf.size(), fp) != row_buf.size()) {
-                std::fclose(fp);
-                return -30;
-            }
-            const int32_t sy = static_cast<int32_t>(get_u32_le(row_buf.data()));
-            const uint32_t psz = get_u32_le(row_buf.data() + 4);
-            if (sy != hdr.y_min + static_cast<int32_t>(y) || psz != static_cast<uint32_t>(W * 6u)) {
-                std::fclose(fp);
-                return -31;
-            }
-            const uint8_t* sb = row_buf.data() + 8u;
-            const uint8_t* sg = sb + W * 2u;
-            const uint8_t* sr = sg + W * 2u;
-            uint16_t* dst = out_rgb_f16 + y * W * 3u;
-            for (size_t x = 0; x < W; ++x) {
-                dst[x * 3u + 0u] = get_u16_le(sr + x * 2u);
-                dst[x * 3u + 1u] = get_u16_le(sg + x * 2u);
-                dst[x * 3u + 2u] = get_u16_le(sb + x * 2u);
+        const size_t W = static_cast<size_t>(hdr.width);
+        const size_t H = static_cast<size_t>(hdr.height);
+        if (out_rgb_f16) {
+            if (out_elems < W * H * 3u) { std::fclose(fp); return -3; }
+            std::vector<uint8_t> row_buf(8u + W * 6u);
+            for (size_t y = 0; y < H; ++y) {
+                if (portable_fseek64(fp, hdr.offsets[y]) != 0) { std::fclose(fp); return -29; }
+                if (std::fread(row_buf.data(), 1, row_buf.size(), fp) != row_buf.size()) {
+                    std::fclose(fp);
+                    return -30;
+                }
+                const int32_t sy = static_cast<int32_t>(get_u32_le(row_buf.data()));
+                const uint32_t psz = get_u32_le(row_buf.data() + 4);
+                if (sy != hdr.y_min + static_cast<int32_t>(y) || psz != static_cast<uint32_t>(W * 6u)) {
+                    std::fclose(fp);
+                    return -31;
+                }
+                const uint8_t* sb = row_buf.data() + 8u;
+                const uint8_t* sg = sb + W * 2u;
+                const uint8_t* sr = sg + W * 2u;
+                uint16_t* dst = out_rgb_f16 + y * W * 3u;
+                for (size_t x = 0; x < W; ++x) {
+                    dst[x * 3u + 0u] = get_u16_le(sr + x * 2u);
+                    dst[x * 3u + 1u] = get_u16_le(sg + x * 2u);
+                    dst[x * 3u + 2u] = get_u16_le(sb + x * 2u);
+                }
             }
         }
+        std::fclose(fp);
+        fp = nullptr;
+        return 0;
+    } catch (...) {
+        if (fp) std::fclose(fp);
+        return -34;
     }
-    std::fclose(fp);
-    return 0;
 }
 
 FDIT_API int32_t fdit_exr_read_row_f16(
@@ -2262,38 +2426,44 @@ FDIT_API int32_t fdit_exr_read_row_f16(
     if (!path || !out_row_rgb_f16 || y < 0) return -1;
     FILE* fp = portable_fopen(path, "rb");
     if (!fp) return -2;
-    ExrParsedHeader hdr{};
-    int32_t rc = exr_parse_and_validate_header(fp, hdr);
-    if (rc != 0) { std::fclose(fp); return rc; }
-    if (y >= hdr.height) { std::fclose(fp); return -3; }
-    const size_t W = static_cast<size_t>(hdr.width);
-    if (out_row_elems < W * 3u) { std::fclose(fp); return -4; }
-    if (out_width) *out_width = hdr.width;
-    if (out_height) *out_height = hdr.height;
+    try {
+        ExrParsedHeader hdr{};
+        int32_t rc = exr_parse_and_validate_header(fp, hdr);
+        if (rc != 0) { std::fclose(fp); return rc; }
+        if (y >= hdr.height) { std::fclose(fp); return -3; }
+        const size_t W = static_cast<size_t>(hdr.width);
+        if (out_row_elems < W * 3u) { std::fclose(fp); return -4; }
+        if (out_width) *out_width = hdr.width;
+        if (out_height) *out_height = hdr.height;
 
-    std::vector<uint8_t> row_buf(8u + W * 6u);
-    if (portable_fseek64(fp, hdr.offsets[static_cast<size_t>(y)]) != 0) {
+        std::vector<uint8_t> row_buf(8u + W * 6u);
+        if (portable_fseek64(fp, hdr.offsets[static_cast<size_t>(y)]) != 0) {
+            std::fclose(fp);
+            return -29;
+        }
+        if (std::fread(row_buf.data(), 1, row_buf.size(), fp) != row_buf.size()) {
+            std::fclose(fp);
+            return -30;
+        }
+        const int32_t sy = static_cast<int32_t>(get_u32_le(row_buf.data()));
+        const uint32_t psz = get_u32_le(row_buf.data() + 4);
         std::fclose(fp);
-        return -29;
-    }
-    if (std::fread(row_buf.data(), 1, row_buf.size(), fp) != row_buf.size()) {
-        std::fclose(fp);
-        return -30;
-    }
-    const int32_t sy = static_cast<int32_t>(get_u32_le(row_buf.data()));
-    const uint32_t psz = get_u32_le(row_buf.data() + 4);
-    std::fclose(fp);
-    if (sy != hdr.y_min + y || psz != static_cast<uint32_t>(W * 6u)) return -31;
+        fp = nullptr;
+        if (sy != hdr.y_min + y || psz != static_cast<uint32_t>(W * 6u)) return -31;
 
-    const uint8_t* sb = row_buf.data() + 8u;
-    const uint8_t* sg = sb + W * 2u;
-    const uint8_t* sr = sg + W * 2u;
-    for (size_t x = 0; x < W; ++x) {
-        out_row_rgb_f16[x * 3u + 0u] = get_u16_le(sr + x * 2u);
-        out_row_rgb_f16[x * 3u + 1u] = get_u16_le(sg + x * 2u);
-        out_row_rgb_f16[x * 3u + 2u] = get_u16_le(sb + x * 2u);
+        const uint8_t* sb = row_buf.data() + 8u;
+        const uint8_t* sg = sb + W * 2u;
+        const uint8_t* sr = sg + W * 2u;
+        for (size_t x = 0; x < W; ++x) {
+            out_row_rgb_f16[x * 3u + 0u] = get_u16_le(sr + x * 2u);
+            out_row_rgb_f16[x * 3u + 1u] = get_u16_le(sg + x * 2u);
+            out_row_rgb_f16[x * 3u + 2u] = get_u16_le(sb + x * 2u);
+        }
+        return 0;
+    } catch (...) {
+        if (fp) std::fclose(fp);
+        return -34;
     }
-    return 0;
 }
 
 /* ---- Automated Anti-Plastic Spectral & Color Quality Rubric ---- */
@@ -2306,140 +2476,160 @@ FDIT_API int32_t fdit_rubric_eval_rgb_f32(
     int32_t               height,
     int32_t               is_srgb,
     fdit_rubric_result_t* out_res) {
-    if (!src_rgb_f32 || !dst_rgb_f32 || !out_res || width <= 0 || height <= 0) return -1;
+    if (!src_rgb_f32 || !dst_rgb_f32 || !out_res ||
+        width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim) return -1;
     std::memset(out_res, 0, sizeof(*out_res));
 
-    const size_t npix = static_cast<size_t>(width) * static_cast<size_t>(height);
-    std::vector<float> src_Y(npix), dst_Y(npix);
-    std::vector<float> src_L(npix), dst_L(npix);
+    try {
+        const size_t npix = static_cast<size_t>(width) * static_cast<size_t>(height);
+        std::vector<float> src_Y(npix), dst_Y(npix);
+        std::vector<float> src_L(npix), dst_L(npix);
 
-    /* Subsample delta-E stride only if > 2M skin pixels to stay crisp on 8K frames. */
-    const size_t de_stride = (npix > 2097152u) ? (npix / 1048576u) : 1u;
-    std::vector<float> de_vals;
-    de_vals.reserve(npix / de_stride);
-    double de_sum = 0.0;
-    double ok_de_sum = 0.0;
-    size_t de_cnt = 0u;
+        auto fin_h = [](float v) -> float {
+            if (std::isfinite(v)) return v;
+            return (v > 0.0f) ? 65000.0f : 0.0f;
+        };
 
-    for (size_t i = 0; i < npix; ++i) {
-        const size_t i3 = i * 3u;
-        float sr = src_rgb_f32[i3 + 0u], sg = src_rgb_f32[i3 + 1u], sb = src_rgb_f32[i3 + 2u];
-        float dr = dst_rgb_f32[i3 + 0u], dg = dst_rgb_f32[i3 + 1u], db = dst_rgb_f32[i3 + 2u];
-        if (is_srgb) {
-            sr = srgb_to_linear_h(sr); sg = srgb_to_linear_h(sg); sb = srgb_to_linear_h(sb);
-            dr = srgb_to_linear_h(dr); dg = srgb_to_linear_h(dg); db = srgb_to_linear_h(db);
-        }
-        src_Y[i] = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
-        dst_Y[i] = 0.2126f * dr + 0.7152f * dg + 0.0722f * db;
-        const float3 sok = rgb_to_oklab_h(sr, sg, sb);
-        const float3 dok = rgb_to_oklab_h(dr, dg, db);
-        src_L[i] = sok.x;
-        dst_L[i] = dok.x;
+        /* Subsample delta-E stride only if > 2M skin pixels to stay crisp on 8K frames. */
+        const size_t de_stride = (npix > 2097152u) ? (npix / 1048576u) : 1u;
+        std::vector<float> de_vals;
+        de_vals.reserve(npix / de_stride + 1u);
+        double de_sum = 0.0;
+        double ok_de_sum = 0.0;
+        size_t de_cnt = 0u;
 
-        if ((i % de_stride) == 0u && (!skin_mask || skin_mask[i] > 0.5f)) {
-            double L1, a1, b1, L2, a2, b2;
-            linear_rgb_to_cielab(sr, sg, sb, L1, a1, b1);
-            linear_rgb_to_cielab(dr, dg, db, L2, a2, b2);
-            const double de = ciede2000(L1, a1, b1, L2, a2, b2);
-            de_sum += de;
-            de_vals.push_back(static_cast<float>(de));
-            const double dl = static_cast<double>(dok.x - sok.x);
-            const double da = static_cast<double>(dok.y - sok.y);
-            const double dbk = static_cast<double>(dok.z - sok.z);
-            ok_de_sum += 100.0 * std::sqrt(dl * dl + da * da + dbk * dbk);
-            ++de_cnt;
-        }
-    }
+        for (size_t i = 0; i < npix; ++i) {
+            const size_t i3 = i * 3u;
+            float sr = fin_h(src_rgb_f32[i3 + 0u]);
+            float sg = fin_h(src_rgb_f32[i3 + 1u]);
+            float sb = fin_h(src_rgb_f32[i3 + 2u]);
+            float dr = fin_h(dst_rgb_f32[i3 + 0u]);
+            float dg = fin_h(dst_rgb_f32[i3 + 1u]);
+            float db = fin_h(dst_rgb_f32[i3 + 2u]);
+            if (is_srgb) {
+                sr = srgb_to_linear_h(sr); sg = srgb_to_linear_h(sg); sb = srgb_to_linear_h(sb);
+                dr = srgb_to_linear_h(dr); dg = srgb_to_linear_h(dg); db = srgb_to_linear_h(db);
+            }
+            src_Y[i] = 0.2126f * sr + 0.7152f * sg + 0.0722f * sb;
+            dst_Y[i] = 0.2126f * dr + 0.7152f * dg + 0.0722f * db;
+            const float3 sok = rgb_to_oklab_h(sr, sg, sb);
+            const float3 dok = rgb_to_oklab_h(dr, dg, db);
+            src_L[i] = std::isfinite(sok.x) ? sok.x : 0.0f;
+            dst_L[i] = std::isfinite(dok.x) ? dok.x : 0.0f;
 
-    if (de_cnt > 0u) {
-        out_res->skin_delta_e_mean = de_sum / static_cast<double>(de_cnt);
-        out_res->skin_oklab_de_mean = ok_de_sum / static_cast<double>(de_cnt);
-        const size_t p95_idx = (de_cnt * 95u) / 100u;
-        const size_t clamped = (p95_idx < de_vals.size()) ? p95_idx : (de_vals.size() - 1u);
-        std::nth_element(de_vals.begin(), de_vals.begin() + static_cast<ptrdiff_t>(clamped), de_vals.end());
-        out_res->skin_delta_e_p95 = static_cast<double>(de_vals[clamped]);
-    }
-
-    /* Radial 1/f^beta log-log PSD slope on luminance Y. */
-    out_res->src_psd_beta = compute_radial_psd_beta(src_Y, width, height);
-    out_res->dst_psd_beta = compute_radial_psd_beta(dst_Y, width, height);
-
-    /* Mid-band (4-16 px) variance delta % and High-freq bokeh variance delta %. */
-    std::vector<float> s_f, s_c, d_f, d_c, tmp;
-    box_blur_plane_3x(src_L, s_f, tmp, width, height, 2);
-    box_blur_plane_3x(src_L, s_c, tmp, width, height, 10);
-    box_blur_plane_3x(dst_L, d_f, tmp, width, height, 2);
-    box_blur_plane_3x(dst_L, d_c, tmp, width, height, 10);
-
-    double sm_s = 0.0, sm_ss = 0.0, dm_s = 0.0, dm_ss = 0.0;
-    size_t mc = 0u;
-    for (size_t i = 0; i < npix; ++i) {
-        if (skin_mask && skin_mask[i] <= 0.5f) continue;
-        const double sm = static_cast<double>(s_f[i] - s_c[i]);
-        const double dm = static_cast<double>(d_f[i] - d_c[i]);
-        sm_s += sm; sm_ss += sm * sm;
-        dm_s += dm; dm_ss += dm * dm;
-        ++mc;
-    }
-    if (mc > 0u) {
-        const double n = static_cast<double>(mc);
-        const double sv = (sm_ss / n) - (sm_s / n) * (sm_s / n);
-        const double dv = (dm_ss / n) - (dm_s / n) * (dm_s / n);
-        out_res->mid_var_delta_pct = (sv > 1e-12) ? (100.0 * (dv - sv) / sv) : 0.0;
-    }
-
-    /* Bokeh variance delta %: explicit bokeh_mask or auto bottom-20% local gradient energy. */
-    std::vector<uint8_t> auto_bk;
-    if (!bokeh_mask) {
-        out_res->bokeh_mask_auto = 1;
-        std::vector<float> energy(npix, 0.0f);
-        for (int32_t y = 1; y + 1 < height; ++y) {
-            for (int32_t x = 1; x + 1 < width; ++x) {
-                const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
-                const float gx = s_f[idx + 1u] - s_f[idx - 1u];
-                const float gy = s_f[idx + static_cast<size_t>(width)] - s_f[idx - static_cast<size_t>(width)];
-                energy[idx] = gx * gx + gy * gy;
+            if ((i % de_stride) == 0u && (!skin_mask || (std::isfinite(skin_mask[i]) && skin_mask[i] > 0.5f))) {
+                double L1, a1, b1, L2, a2, b2;
+                linear_rgb_to_cielab(sr, sg, sb, L1, a1, b1);
+                linear_rgb_to_cielab(dr, dg, db, L2, a2, b2);
+                const double de = ciede2000(L1, a1, b1, L2, a2, b2);
+                if (std::isfinite(de)) {
+                    de_sum += de;
+                    de_vals.push_back(static_cast<float>(de));
+                    const double dl = static_cast<double>(dok.x - sok.x);
+                    const double da = static_cast<double>(dok.y - sok.y);
+                    const double dbk = static_cast<double>(dok.z - sok.z);
+                    const double okde = 100.0 * std::sqrt(dl * dl + da * da + dbk * dbk);
+                    ok_de_sum += std::isfinite(okde) ? okde : 0.0;
+                    ++de_cnt;
+                }
             }
         }
-        std::vector<float> ecopy = energy;
-        const size_t q20 = npix / 5u;
-        std::nth_element(ecopy.begin(), ecopy.begin() + static_cast<ptrdiff_t>(q20), ecopy.end());
-        const float eth = ecopy[q20];
-        auto_bk.assign(npix, 0u);
+
+        if (de_cnt > 0u) {
+            out_res->skin_delta_e_mean = de_sum / static_cast<double>(de_cnt);
+            out_res->skin_oklab_de_mean = ok_de_sum / static_cast<double>(de_cnt);
+            const size_t p95_idx = (de_cnt * 95u) / 100u;
+            const size_t clamped = (p95_idx < de_vals.size()) ? p95_idx : (de_vals.size() - 1u);
+            std::nth_element(de_vals.begin(), de_vals.begin() + static_cast<ptrdiff_t>(clamped), de_vals.end());
+            out_res->skin_delta_e_p95 = static_cast<double>(de_vals[clamped]);
+        }
+
+        /* Radial 1/f^beta log-log PSD slope on luminance Y. */
+        out_res->src_psd_beta = compute_radial_psd_beta(src_Y, width, height);
+        out_res->dst_psd_beta = compute_radial_psd_beta(dst_Y, width, height);
+
+        /* Mid-band (4-16 px) variance delta % and High-freq bokeh variance delta %. */
+        std::vector<float> s_f, s_c, d_f, d_c, tmp;
+        box_blur_plane_3x(src_L, s_f, tmp, width, height, 2);
+        box_blur_plane_3x(src_L, s_c, tmp, width, height, 10);
+        box_blur_plane_3x(dst_L, d_f, tmp, width, height, 2);
+        box_blur_plane_3x(dst_L, d_c, tmp, width, height, 10);
+
+        double sm_s = 0.0, sm_ss = 0.0, dm_s = 0.0, dm_ss = 0.0;
+        size_t mc = 0u;
         for (size_t i = 0; i < npix; ++i) {
-            if (energy[i] <= eth) auto_bk[i] = 1u;
+            if (skin_mask && !(std::isfinite(skin_mask[i]) && skin_mask[i] > 0.5f)) continue;
+            const double sm = static_cast<double>(s_f[i] - s_c[i]);
+            const double dm = static_cast<double>(d_f[i] - d_c[i]);
+            sm_s += sm; sm_ss += sm * sm;
+            dm_s += dm; dm_ss += dm * dm;
+            ++mc;
         }
-    }
-
-    double sb_s = 0.0, sb_ss = 0.0, db_s = 0.0, db_ss = 0.0;
-    size_t bc = 0u;
-    for (size_t i = 0; i < npix; ++i) {
-        const bool is_bk = bokeh_mask ? (bokeh_mask[i] > 0.5f) : (auto_bk[i] != 0u);
-        if (!is_bk) continue;
-        const double sh = static_cast<double>(src_L[i] - s_f[i]);
-        const double dh = static_cast<double>(dst_L[i] - d_f[i]);
-        sb_s += sh; sb_ss += sh * sh;
-        db_s += dh; db_ss += dh * dh;
-        ++bc;
-    }
-    if (bc > 0u) {
-        const double n = static_cast<double>(bc);
-        const double sv = (sb_ss / n) - (sb_s / n) * (sb_s / n);
-        const double dv = (db_ss / n) - (db_s / n) * (db_s / n);
-        if (sv > 1e-12) {
-            out_res->bokeh_var_delta_pct = 100.0 * (dv - sv) / sv;
-        } else {
-            out_res->bokeh_var_delta_pct = (dv > 1e-12) ? 100.0 : 0.0;
+        if (mc > 0u) {
+            const double n = static_cast<double>(mc);
+            const double sv = (sm_ss / n) - (sm_s / n) * (sm_s / n);
+            const double dv = (dm_ss / n) - (dm_s / n) * (dm_s / n);
+            out_res->mid_var_delta_pct = (sv > 1e-12) ? (100.0 * (dv - sv) / sv) : 0.0;
         }
-    }
 
-    out_res->pass_beta    = (out_res->dst_psd_beta >= 2.05 && out_res->dst_psd_beta <= 2.30) ? 1 : 0;
-    out_res->pass_delta_e = (out_res->skin_delta_e_mean <= 2.5) ? 1 : 0;
-    out_res->pass_mid     = (out_res->mid_var_delta_pct <= 10.0) ? 1 : 0;
-    out_res->pass_bokeh   = (out_res->bokeh_var_delta_pct <= 5.0) ? 1 : 0;
-    out_res->pass_all     = (out_res->pass_beta && out_res->pass_delta_e &&
-                             out_res->pass_mid && out_res->pass_bokeh) ? 1 : 0;
-    return 0;
+        /* Bokeh variance delta %: explicit bokeh_mask or auto bottom-20% local gradient energy. */
+        std::vector<uint8_t> auto_bk;
+        if (!bokeh_mask) {
+            out_res->bokeh_mask_auto = 1;
+            std::vector<float> energy(npix, 0.0f);
+            for (int32_t y = 1; y + 1 < height; ++y) {
+                for (int32_t x = 1; x + 1 < width; ++x) {
+                    const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
+                    const float gx = s_f[idx + 1u] - s_f[idx - 1u];
+                    const float gy = s_f[idx + static_cast<size_t>(width)] - s_f[idx - static_cast<size_t>(width)];
+                    const float e = gx * gx + gy * gy;
+                    energy[idx] = std::isfinite(e) ? e : 0.0f;
+                }
+            }
+            std::vector<float> ecopy = energy;
+            const size_t q20 = (npix / 5u < ecopy.size()) ? (npix / 5u) : (ecopy.size() - 1u);
+            std::nth_element(ecopy.begin(), ecopy.begin() + static_cast<ptrdiff_t>(q20), ecopy.end());
+            const float eth = ecopy[q20];
+            auto_bk.assign(npix, 0u);
+            for (size_t i = 0; i < npix; ++i) {
+                if (energy[i] <= eth) auto_bk[i] = 1u;
+            }
+        }
+
+        double sb_s = 0.0, sb_ss = 0.0, db_s = 0.0, db_ss = 0.0;
+        size_t bc = 0u;
+        for (size_t i = 0; i < npix; ++i) {
+            const bool is_bk = bokeh_mask
+                ? (std::isfinite(bokeh_mask[i]) && bokeh_mask[i] > 0.5f)
+                : (auto_bk[i] != 0u);
+            if (!is_bk) continue;
+            const double sh = static_cast<double>(src_L[i] - s_f[i]);
+            const double dh = static_cast<double>(dst_L[i] - d_f[i]);
+            sb_s += sh; sb_ss += sh * sh;
+            db_s += dh; db_ss += dh * dh;
+            ++bc;
+        }
+        if (bc > 0u) {
+            const double n = static_cast<double>(bc);
+            const double sv = (sb_ss / n) - (sb_s / n) * (sb_s / n);
+            const double dv = (db_ss / n) - (db_s / n) * (db_s / n);
+            if (sv > 1e-12) {
+                out_res->bokeh_var_delta_pct = 100.0 * (dv - sv) / sv;
+            } else {
+                out_res->bokeh_var_delta_pct = (dv > 1e-12) ? 100.0 : 0.0;
+            }
+        }
+
+        out_res->pass_beta    = (out_res->dst_psd_beta >= 2.05 && out_res->dst_psd_beta <= 2.30) ? 1 : 0;
+        out_res->pass_delta_e = (out_res->skin_delta_e_mean <= 2.5) ? 1 : 0;
+        out_res->pass_mid     = (out_res->mid_var_delta_pct <= 10.0) ? 1 : 0;
+        out_res->pass_bokeh   = (out_res->bokeh_var_delta_pct <= 5.0) ? 1 : 0;
+        out_res->pass_all     = (out_res->pass_beta && out_res->pass_delta_e &&
+                                 out_res->pass_mid && out_res->pass_bokeh) ? 1 : 0;
+        return 0;
+    } catch (...) {
+        return -2;
+    }
 }
 
 } // extern "C"
