@@ -2,7 +2,8 @@
 #define FERRITE_DIT_EDIT_OPS_H
 
 /*
- * Ferrite-DiT Phase E1 — Native C++/CUDA Inpaint ROI, Outpaint Canvas & Laplacian Pyramid Blend.
+ * Ferrite-DiT Phase E1 / E1-v2 — Native C++/CUDA Photographic Outpaint, Inpaint ROI,
+ * FLUX.3 image_cond Reference Conditioning & 5-Stage Seamless Optical Composer.
  *
  * Portable C11 / C++17 header compatible with MSVC (/W4, DLL import/export), GCC, and Clang.
  * Image layout: packed HWC FP16 (__half / uint16_t) [H, W, 3] RGB; masks: [H, W] FP32 in [0, 1].
@@ -31,9 +32,18 @@
 extern "C" {
 #endif
 
-#define FDIT_OUTPAINT_PAD_MIRROR_BLUR  0  /* Reflected mirror border + Gaussian blur (best for DiffDiff) */
-#define FDIT_OUTPAINT_PAD_SOLID        1  /* Flat color fill (e.g. #808080 for FLUX.3 outpaint LoRA) */
-#define FDIT_OUTPAINT_PAD_EDGE_HOLD    2  /* Replicated border clamp + Gaussian blur */
+struct FditFlux3Engine;
+
+/* ---- Outpaint canvas pad modes ---- */
+#define FDIT_OUTPAINT_PAD_MIRROR_BLUR  0  /* Reflected mirror border + distance-ramped blur */
+#define FDIT_OUTPAINT_PAD_SOLID        1  /* Flat custom color fill (solid_r/g/b) */
+#define FDIT_OUTPAINT_PAD_EDGE_HOLD    2  /* Replicated border clamp + distance-ramped blur */
+#define FDIT_OUTPAINT_PAD_GRAY_808080  3  /* Canonical flat #808080 (128/255) for FLUX.3 outpaint LoRA */
+#define FDIT_OUTPAINT_PAD_HARMONIC     4  /* GPU Multigrid inward-Laplace Dirichlet fill (zero mirror doubles) */
+
+/* ---- Seamless optical composer blend modes ---- */
+#define FDIT_EDIT_BLEND_MULTIBAND      0  /* Mode A: frequency-decoupled linear-light multi-band pyramid */
+#define FDIT_EDIT_BLEND_POISSON        1  /* Mode B: 4-level V-cycle Multigrid RB-GS SOR Screened Poisson */
 
 typedef struct FditEditRoi {
     int32_t has_mask;        /* 1 if any finite mask pixel >= threshold, else 0 */
@@ -51,10 +61,77 @@ typedef struct FditEditRoi {
     float   scale_y;         /* work_h / crop_h */
 } FditEditRoi;
 
+typedef struct FditEditComposeConfig {
+    int32_t  blend_mode;          /* FDIT_EDIT_BLEND_MULTIBAND (0) or FDIT_EDIT_BLEND_POISSON (1) */
+    int32_t  input_is_srgb;       /* 1 = sRGB [0,1] -> linear RGB (default 1), 0 = already linear */
+    int32_t  enable_color_match;  /* Stage 1: spatially-varying Oklab gain+offset match (default 1) */
+    int32_t  color_ring_px;       /* Outer reference ring width in [8, 96] px (default 32) */
+    float    color_decay_px;      /* Interior exponential decay length in px (default 256.0f; <=0 = global) */
+    float    color_gain_min;      /* Oklab L gain clamp lower bound (default 0.70f) */
+    float    color_gain_max;      /* Oklab L gain clamp upper bound (default 1.45f) */
+    int32_t  enable_dp_seam;      /* Stage 2: minimum-error optimal seam inside collar (default 1) */
+    int32_t  seam_band_px;        /* DP search band width inside collar (default 24, max 64) */
+    float    seam_grad_weight;    /* Gradient-difference cost penalty weight (default 2.0f) */
+    float    hf_feather_px;       /* Mode A HF (l=0,1) feather width in px (default 6.0f) */
+    float    mf_feather_px;       /* Mode A mid (l=2,3) feather width in px (default 18.0f) */
+    float    lf_feather_px;       /* Mode A LF (l>=4) feather width in px (default 64.0f) */
+    int32_t  num_levels;          /* Pyramid levels (0 = auto 5..7) */
+    float    poisson_gamma_max;   /* Mode B screening strength in deep interior (default 0.015f) */
+    int32_t  poisson_vcycles;     /* Mode B V-cycle count [1..4] (default 2) */
+    int32_t  poisson_mixed_grad;  /* Mode B: 1 = mixed Perez gradient, 0 = edit gradient (default 0) */
+    int32_t  enable_grain_match;  /* Stage 4: HH1 MAD flat-patch sensor noise matching (default 1) */
+    float    grain_flat_grad_thr; /* Flat-patch gradient threshold in [0.005, 0.2] (default 0.025f) */
+    uint32_t grain_seed;          /* Deterministic Philox grain seed (default 101u) */
+    int32_t  pad_l;               /* Optional explicit outpaint left pad (-1 = auto-detect) */
+    int32_t  pad_r;               /* Optional explicit outpaint right pad (-1 = auto-detect) */
+    int32_t  pad_t;               /* Optional explicit outpaint top pad (-1 = auto-detect) */
+    int32_t  pad_b;               /* Optional explicit outpaint bottom pad (-1 = auto-detect) */
+} FditEditComposeConfig;
+
+typedef struct FditEditSeamMetrics {
+    float    sgr;                 /* Seam Gradient Ratio: mean |grad| near seam / ref ring */
+    float    delta_e_mean;        /* Mean 100*||delta Oklab|| across inner vs outer 4..20px strips */
+    float    delta_e_p90;         /* 90th-percentile local 100*||delta Oklab|| along boundary */
+    float    hf_ratio;            /* Inner / outer HH1 MAD flat-patch noise ratio */
+    float    eac_cos;             /* Edge-Angle Continuity cosine on strong edges near seam */
+    float    ncc_mirror;          /* Max reflected-border NCC on outpaint strips (0 if N/A) */
+    float    color_gain_l;        /* Applied Stage-1 global Oklab L gain (1.0 if disabled) */
+    float    color_shift_l;       /* Applied Stage-1 global Oklab L offset (0.0 if disabled) */
+    float    color_shift_a;       /* Applied Stage-1 global Oklab a offset */
+    float    color_shift_b;       /* Applied Stage-1 global Oklab b offset */
+    float    grain_added_sigma;   /* Added Stage-4 linear-light sensor noise sigma */
+    uint64_t zero_ulp_diffs;      /* Untouched pixel uint16 diffs where mask <= 0.0f (must be 0) */
+} FditEditSeamMetrics;
+
+/* ---- Phase E1-v2a: Native FLUX.3 multi-reference image_cond API ---- */
+
+/* Returns 1 if engine is FLUX.3 with loaded image_cond weights, else 0. */
+FDIT_API int32_t fdit_flux3_has_image_cond(const struct FditFlux3Engine* engine);
+
+/* Set 1..64 reference latents ([1, 128, ref_h[i], ref_w[i]] BF16, channel-first contiguous)
+ * for native FLUX.3 image_cond conditioning (joint [image, image_cond, txt] with 4D RoPE
+ * l = -1 - i; early 5x image_cond blocks cached once on Base and re-modulated per step on
+ * Distilled flow_map checkpoints!). Pass num_refs == 0 to clear. Returns 0 on success. */
+FDIT_API int32_t fdit_flux3_set_ref_latents(
+    struct FditFlux3Engine* engine,
+    const void* const* ref_latents_bf16,
+    const int32_t* ref_h,
+    const int32_t* ref_w,
+    int32_t num_refs,
+    int32_t is_device_ptr,
+    cudaStream_t stream);
+
+/* Clear active FLUX.3 image_cond reference latents and release reference VRAM. Safe on NULL. */
+FDIT_API void fdit_flux3_clear_ref_latents(struct FditFlux3Engine* engine);
+
+/* ---- Phase E1 Core ROI, Pad, Feather & Laplacian Blend API ---- */
+
 /* Pure-CPU deterministic Crop-to-Mask ROI planner (NaN-safe, handles empty/tiny/edge/full masks).
  *   - mask_threshold: typically 0.05f (pass <= 0 for 1e-4f).
  *   - target_res: working side length sqrt(work_w*work_h) (pass <= 0 for 1024).
- *   - context_margin: fraction of max(bbox_w, bbox_h) padded on each side (pass < 0 for 0.35f).
+ *   - context_margin: fraction of max(bbox_w, bbox_h) padded on each side (pass < 0 for auto
+ *     E1-v2 mode: 0.75f margin, >= 512px min side clamped to image, full-frame fallback when
+ *     active mask > 35% of image area!).
  *   - align_px: spatial alignment stride (pass <= 0 for 16, FLUX.2/3 VAE stride).
  * Returns 0 on success (including empty mask where out_roi->has_mask == 0), negative on error. */
 FDIT_API int32_t fdit_edit_plan_inpaint_roi(
@@ -96,10 +173,11 @@ FDIT_API int32_t fdit_edit_feather_mask_f32(
 /* GPU Outpaint / Expand canvas initializer + smooth raised-cosine feathered mask generator.
  *   - dst_rgb_f16:  [(src_h+pad_t+pad_b), (src_w+pad_l+pad_r), 3] HWC FP16 (device).
  *   - dst_mask_f32: [(src_h+pad_t+pad_b), (src_w+pad_l+pad_r)] F32 (device, nullable).
+ *   - pad_mode: FDIT_OUTPAINT_PAD_{MIRROR_BLUR, SOLID, EDGE_HOLD, GRAY_808080, HARMONIC}.
  *   - Strictly preserves src_rgb_f16 bits (0-ULP) inside the interior rectangle.
  *   - Feather ramp is applied ONLY along edges with pad_* > 0 (unpadded edges stay 0.0f!).
- *   - blur_radius_px: separable Gaussian blur radius applied ONLY to padded area (<= 0 -> 16.0f
- *     for MIRROR_BLUR / EDGE_HOLD; ignored for SOLID). */
+ *   - blur_radius_px: smooth distance-ramped Gaussian blur radius for MIRROR_BLUR / EDGE_HOLD
+ *     (<= 0 -> 16.0f; ignored for SOLID, GRAY_808080, HARMONIC). */
 FDIT_API int32_t fdit_edit_prepare_outpaint_f16(
     const void* src_rgb_f16,
     int32_t src_w,
@@ -154,6 +232,79 @@ FDIT_API int32_t fdit_edit_paste_roi_blend_f16(
     int32_t img_h,
     const FditEditRoi* roi,
     int32_t num_levels,
+    cudaStream_t stream);
+
+/* ---- Phase E1-v2b: 5-Stage Seamless Optical Composer, Soft Inpaint Step & Rubric ---- */
+
+/* Populate default production configuration for fdit_edit_compose_seamless_f16. */
+FDIT_API void fdit_edit_compose_default_config(FditEditComposeConfig* out_cfg);
+
+/* Exact 256-byte-aligned device scratch bytes needed by fdit_edit_compose_seamless_f16.
+ * cfg may be NULL (uses default config). Returns 0 on invalid dimensions. */
+FDIT_API size_t fdit_edit_compose_scratch_bytes(
+    int32_t width,
+    int32_t height,
+    const FditEditComposeConfig* cfg);
+
+/* 5-Stage Native CUDA Seamless Optical Composer (< 3 ms @ 1536x1024):
+ *   Stage 1: Spatially-varying Oklab outer-ring gain+offset matching (with adjacent-strip fallback).
+ *   Stage 2: Minimum-error Viterbi DP optimal seam inside feather collar (or smooth closed-mask shift).
+ *   Stage 3: Linear-RGB Mode A (frequency-decoupled multi-band pyramid + C0 anchor) OR
+ *            Mode B (4-level V-cycle Multigrid RB-GS SOR Screened Poisson).
+ *   Stage 4: Flat-patch HH1 MAD sensor shot-noise / film-grain matching (Philox Gaussian).
+ *   Stage 5: Strict 0-ULP bit-exact copy of base_rgb_f16 wherever mask_f32 <= 0.0f.
+ * cfg, scratch_dev, and out_metrics may be NULL. Safe for exact in-place out == base.
+ * Zero host sync when scratch_dev != NULL and out_metrics == NULL (CUDA-Graph safe!). */
+FDIT_API int32_t fdit_edit_compose_seamless_f16(
+    const void* base_rgb_f16,
+    const void* edit_rgb_f16,
+    const float* mask_f32,
+    void* out_rgb_f16,
+    int32_t width,
+    int32_t height,
+    const FditEditComposeConfig* cfg,
+    void* scratch_dev,
+    size_t scratch_bytes,
+    FditEditSeamMetrics* out_metrics,
+    cudaStream_t stream);
+
+/* Soft RF-compatible latent inpaint transition step (replaces hard binary DiffDiff threshold
+ * `next_sigma > mask` which collapses on T=4 distilled schedules!):
+ *   alpha = smooth_cosine(clamp((m^power - (next_sigma - 0.5*w)) / w, 0, 1))
+ *   x_known = (1 - next_sigma) * x_src + next_sigma * noise
+ *   x_out = (m <= 0) ? x_known : lerp(x_known, x_pred, alpha)
+ * Layout: [channels, lat_h, lat_w] contiguous FP32; x_out_bf16 is optional (nullable).
+ * Safe for x_out_f32 == x_pred_f32. */
+FDIT_API int32_t fdit_edit_soft_inpaint_step_f32_bf16(
+    const float* x_pred_f32,
+    const float* x_src_f32,
+    const float* noise_f32,
+    const float* mask_lat_f32,
+    float next_sigma,
+    float soft_width,
+    float power,
+    float* x_out_f32,
+    void* x_out_bf16,
+    int32_t channels,
+    int32_t lat_h,
+    int32_t lat_w,
+    cudaStream_t stream);
+
+/* Evaluate objective photographic seam quality metrics (SGR, Oklab deltaE mean/p90, HF ratio,
+ * Edge-Angle Continuity cosine, reflected-border NCC, and 0-ULP untouched pixel diff count).
+ * Pass pad_* < 0 for auto-detection from mask_f32. Synchronizes stream to populate out_metrics. */
+FDIT_API int32_t fdit_edit_eval_seam_metrics_f16(
+    const void* base_rgb_f16,
+    const void* composed_rgb_f16,
+    const float* mask_f32,
+    int32_t width,
+    int32_t height,
+    int32_t input_is_srgb,
+    int32_t pad_l,
+    int32_t pad_r,
+    int32_t pad_t,
+    int32_t pad_b,
+    FditEditSeamMetrics* out_metrics,
     cudaStream_t stream);
 
 #ifdef __cplusplus

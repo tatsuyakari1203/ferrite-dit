@@ -749,16 +749,19 @@ struct FditFlux3Engine {
     size_t max_packed_unpack_bytes = 0; /* 0 for pure INT8/NVFP4; 54-96 MiB for W4A8/W6A8! */
     int8_t* d_w_unpack = nullptr;
 
+    bool has_image_cond = false;
     Bf16Linear emb_in_img;
+    Bf16Linear emb_in_img_cond;
     Bf16Linear txt_in;
     Bf16Linear time_in_0, time_in_1;
     Bf16Linear guidance_in_0, guidance_in_1;
     Bf16Linear ref_time_in_0, ref_time_in_1;
-    Bf16Linear early_mod_img, early_mod_txt;
-    Bf16Linear single_mod_img, single_mod_txt;
+    Bf16Linear early_mod_img, early_mod_img_cond, early_mod_txt;
+    Bf16Linear single_mod_img, single_mod_img_cond, single_mod_txt;
     Bf16Linear final_mod, final_lin;
 
     std::vector<Flux3BlockW> img_blocks;
+    std::vector<Flux3BlockW> img_cond_blocks;
     std::vector<Flux3BlockW> txt_blocks;
     std::vector<Flux3BlockW> single_blocks;
     std::vector<Flux2DoubleBlockW> f2_double_blocks;
@@ -770,6 +773,7 @@ struct FditFlux3Engine {
     int32_t resident_single = 0; /* single blocks kept in VRAM */
     bool stream_sync_mode = false;
     std::vector<Flux3BlockOff> img_streamed;
+    std::vector<Flux3BlockOff> img_cond_streamed;
     std::vector<Flux3BlockOff> txt_streamed;
     std::vector<Flux3BlockOff> single_streamed;
     std::vector<Flux2DoubleOff> f2_double_streamed;
@@ -777,8 +781,8 @@ struct FditFlux3Engine {
     fdit::DoubleBufBlockStreamer streamer;
 
     bool has_streamed_blocks() const {
-        return !img_streamed.empty() || !txt_streamed.empty() || !single_streamed.empty() ||
-               !f2_double_streamed.empty() || !f2_single_streamed.empty();
+        return !img_streamed.empty() || !img_cond_streamed.empty() || !txt_streamed.empty() ||
+               !single_streamed.empty() || !f2_double_streamed.empty() || !f2_single_streamed.empty();
     }
 
     /* Optional 1-step CUDA Graph capture cache (FDIT_CUDA_GRAPH=1; zero extra VRAM!). */
@@ -876,14 +880,42 @@ struct FditFlux3Engine {
     void* d_vec_zero = nullptr;     /* BF16 [H] */
     void* d_vec_tgt = nullptr;      /* BF16 [H] */
     void* d_mod_ei = nullptr;       /* BF16 [3*H] */
+    void* d_mod_ec = nullptr;       /* BF16 [3*H] (FLUX.3 image_cond early mod) */
     void* d_mod_et = nullptr;       /* BF16 [3*H] */
     void* d_mod_si = nullptr;       /* BF16 [3*H] */
+    void* d_mod_sc = nullptr;       /* BF16 [3*H] (FLUX.3 image_cond single mod) */
     void* d_mod_st = nullptr;       /* BF16 [3*H] */
     void* d_mod_fin = nullptr;      /* BF16 [2*H] */
 
     bool txt_cache_valid = false;
     int32_t cached_txt_len = 0;
     int32_t cached_pos_h = 0, cached_pos_w = 0, cached_pos_t = 0;
+    int32_t cached_pos_r = 0;
+    uint64_t cached_pos_rgen = 0;
+
+    /* Phase E1-v2a: Native FLUX.3 multi-reference image_cond stream (joint [image, image_cond, txt]). */
+    int32_t  f3_ref_n_tok = 0;
+    uint64_t f3_ref_gen = 0;
+    bool     f3_ref_states_valid = false;
+    void*    d_f3_ref_raw = nullptr;    /* BF16 [f3_ref_n_tok, in_ch] (row-major tokens) */
+    void*    d_f3_ref_states = nullptr; /* BF16 [f3_ref_n_tok, H] (post early_blocks cache) */
+    float*   d_f3_ref_pos = nullptr;    /* F32  [f3_ref_n_tok, 4]: (0, r*0.5, c*0.5, -1 - i) */
+    std::vector<float> h_f3_ref_pos;
+
+    void clear_f3_refs() {
+        invalidate_graph();
+        if (d_f3_ref_raw)    { (void)cudaFree(d_f3_ref_raw);    d_f3_ref_raw = nullptr; }
+        if (d_f3_ref_states) { (void)cudaFree(d_f3_ref_states); d_f3_ref_states = nullptr; }
+        if (d_f3_ref_pos)    { (void)cudaFree(d_f3_ref_pos);    d_f3_ref_pos = nullptr; }
+        h_f3_ref_pos.clear();
+        f3_ref_n_tok = 0;
+        f3_ref_states_valid = false;
+        ++f3_ref_gen;
+        cached_pos_r = -1;
+        nv_ts_valid = false;
+        fbc_valid = false;
+        fbc_consec = 0;
+    }
     int32_t attn_mode = FDIT_ATTN_SAGE_INT8;
     float   sol_tau = 0.50f;
     float   sparge_k_sim = 0.55f;
@@ -1168,10 +1200,14 @@ struct FditFlux3Engine {
         scratch_bytes = 0;
         txt_cache_valid = false;
         cached_pos_h = cached_pos_w = cached_pos_t = 0;
+        cached_pos_r = 0;
+        cached_pos_rgen = 0;
     }
 
-    bool ensure_scratch(int32_t n_img, int32_t n_txt) {
-        int32_t n_tot = n_img + n_txt;
+    bool ensure_scratch(int32_t n_img, int32_t n_txt, int32_t extra_tok = 0) {
+        int64_t n_tot64 = static_cast<int64_t>(n_img) + static_cast<int64_t>(extra_tok) + static_cast<int64_t>(n_txt);
+        if (n_tot64 <= 0 || n_tot64 > 1048576) return false;
+        int32_t n_tot = static_cast<int32_t>(n_tot64);
         if (n_tot <= cap_tok && n_img <= cap_img && n_txt <= cap_txt) return true;
         free_scratch();
         /* Fused IMMA INT8 GEMM needs 0 INT32 scratch for M>=256 (saves 288-558 MiB VRAM!!);
@@ -1959,25 +1995,32 @@ struct FditFlux3Engine {
         return fdit_gated_residual_add_bf16(d_x_joint, d_out, sm + 2u * hb, n_ref, H, stream);
     }
 
-    /* Execute one Flux3 Block in-place on `x_bf16 [M, H]` with 1 or 2 modulation spans. */
+    /* Execute one Flux3 Block in-place on `x_bf16 [M, H]` with 1, 2, or 3 modulation spans. */
     cudaError_t run_block(
         const Flux3BlockW& blk,
         void* x_bf16,
         int32_t M,
         int32_t span0_len,
-        const void* mod0_bf16,  /* [3*H]: shift, scale, gate */
-        const void* mod1_bf16,  /* optional [3*H] for rows [span0_len..M) */
+        const void* mod0_bf16,  /* [3*H]: shift, scale, gate for [0..span0_len) */
+        const void* mod1_bf16,  /* optional [3*H] for [span0_len..span0_len+span1_len) or [span0_len..M) */
         const float* pos4_d,
         bool is_boundary_block,
         cudaStream_t stream,
         bool consume_prev_res = false,
-        bool defer_res = false)
+        bool defer_res = false,
+        int32_t span1_len = 0,
+        const void* mod2_bf16 = nullptr) /* optional [3*H] for [span0_len+span1_len..M) */
     {
         const size_t h_bytes = static_cast<size_t>(H) * 2;
         const uint8_t* m0 = static_cast<const uint8_t*>(mod0_bf16);
         const void* shift0 = m0;
         const void* scale0 = m0 + h_bytes;
         const void* gate0  = m0 + 2 * h_bytes;
+        const bool has_s2 = (mod2_bf16 != nullptr && mod1_bf16 != nullptr &&
+                             span1_len > 0 && span0_len + span1_len < M);
+        const int32_t s1_len = has_s2 ? span1_len : ((mod1_bf16 && span0_len < M) ? (M - span0_len) : 0);
+        const int32_t s2_off = span0_len + s1_len;
+        const int32_t s2_len = has_s2 ? (M - s2_off) : 0;
 
         /* 1-2. AdaLN + shared quant + parallel qkv & mlp_in (supports INT8/W4/W6 and native sm_120 NVFP4!). */
         cudaError_t e = cudaSuccess;
@@ -1986,19 +2029,27 @@ struct FditFlux3Engine {
         if (!qkv_fp4 && !mlp_fp4) {
             e = fdit_adaln_convrot_quant_i8_bf16(x_bf16, scale0, shift0, d_xq, d_xsc, span0_len, H, 1e-6f, stream);
             if (e != cudaSuccess) return e;
-            if (mod1_bf16 && span0_len < M) {
+            if (s1_len > 0) {
                 const uint8_t* m1 = static_cast<const uint8_t*>(mod1_bf16);
                 e = fdit_adaln_convrot_quant_i8_bf16(
                     static_cast<const uint8_t*>(x_bf16) + static_cast<int64_t>(span0_len) * h_bytes,
                     m1 + h_bytes, m1, d_xq + static_cast<int64_t>(span0_len) * H,
-                    d_xsc + span0_len, M - span0_len, H, 1e-6f, stream);
+                    d_xsc + span0_len, s1_len, H, 1e-6f, stream);
+                if (e != cudaSuccess) return e;
+            }
+            if (s2_len > 0) {
+                const uint8_t* m2 = static_cast<const uint8_t*>(mod2_bf16);
+                e = fdit_adaln_convrot_quant_i8_bf16(
+                    static_cast<const uint8_t*>(x_bf16) + static_cast<int64_t>(s2_off) * h_bytes,
+                    m2 + h_bytes, m2, d_xq + static_cast<int64_t>(s2_off) * H,
+                    d_xsc + s2_off, s2_len, H, 1e-6f, stream);
                 if (e != cudaSuccess) return e;
             }
             e = run_i8_linear(d_xq, d_xsc, blk.qkv, nullptr, d_qkv, M, stream);
             if (e != cudaSuccess) return e;
             e = run_i8_linear(d_xq, d_xsc, blk.mlp_in, nullptr, d_mlp, M, stream);
             if (e != cudaSuccess) return e;
-        } else if (qkv_fp4 && mlp_fp4 && blk.shared_in_nvfp4_smooth &&
+        } else if (!has_s2 && qkv_fp4 && mlp_fp4 && blk.shared_in_nvfp4_smooth &&
                    nv_1pass_active && d_nv_layer_ts && blk.qkv.nv_slot >= 0 && blk.qkv.nv_slot < nvfp4_count) {
             /* Fused AdaLN + NVFP4 1-pass quant: 1 kernel launch replacing 3! */
             const float* ts_p = d_nv_layer_ts + blk.qkv.nv_slot;
@@ -2025,7 +2076,24 @@ struct FditFlux3Engine {
             if (e != cudaSuccess) return e;
         } else {
             /* d_out [M, H] is 100% dead at start of block -> zero extra VRAM for AdaLN output! */
-            if (consume_prev_res) {
+            const bool fuse_prev = consume_prev_res && !has_s2;
+            if (consume_prev_res && has_s2) {
+                e = fdit_gated_residual_add_bf16(x_bf16, d_out, gate0, span0_len, H, stream);
+                if (e != cudaSuccess) return e;
+                const uint8_t* m1 = static_cast<const uint8_t*>(mod1_bf16);
+                e = fdit_gated_residual_add_bf16(
+                    static_cast<uint8_t*>(x_bf16) + static_cast<int64_t>(span0_len) * h_bytes,
+                    static_cast<const uint8_t*>(d_out) + static_cast<int64_t>(span0_len) * h_bytes,
+                    m1 + 2 * h_bytes, s1_len, H, stream);
+                if (e != cudaSuccess) return e;
+                const uint8_t* m2 = static_cast<const uint8_t*>(mod2_bf16);
+                e = fdit_gated_residual_add_bf16(
+                    static_cast<uint8_t*>(x_bf16) + static_cast<int64_t>(s2_off) * h_bytes,
+                    static_cast<const uint8_t*>(d_out) + static_cast<int64_t>(s2_off) * h_bytes,
+                    m2 + 2 * h_bytes, s2_len, H, stream);
+                if (e != cudaSuccess) return e;
+            }
+            if (fuse_prev) {
                 /* K-21c-4: fused dual-span gated_residual_add + AdaLN (replaces 4 launches!). */
                 const bool has_s1 = (mod1_bf16 != nullptr && span0_len < M);
                 const uint8_t* m1 = static_cast<const uint8_t*>(mod1_bf16);
@@ -2039,13 +2107,22 @@ struct FditFlux3Engine {
                 e = fdit_adaln_bf16(x_bf16, scale0, shift0, d_out, span0_len, H, 1e-6f, stream);
             }
             if (e != cudaSuccess) return e;
-            if (!consume_prev_res && mod1_bf16 && span0_len < M) {
+            if (!fuse_prev && s1_len > 0) {
                 const uint8_t* m1 = static_cast<const uint8_t*>(mod1_bf16);
                 e = fdit_adaln_bf16(
                     static_cast<const uint8_t*>(x_bf16) + static_cast<int64_t>(span0_len) * h_bytes,
                     m1 + h_bytes, m1,
                     static_cast<uint8_t*>(d_out) + static_cast<int64_t>(span0_len) * h_bytes,
-                    M - span0_len, H, 1e-6f, stream);
+                    s1_len, H, 1e-6f, stream);
+                if (e != cudaSuccess) return e;
+            }
+            if (!fuse_prev && s2_len > 0) {
+                const uint8_t* m2 = static_cast<const uint8_t*>(mod2_bf16);
+                e = fdit_adaln_bf16(
+                    static_cast<const uint8_t*>(x_bf16) + static_cast<int64_t>(s2_off) * h_bytes,
+                    m2 + h_bytes, m2,
+                    static_cast<uint8_t*>(d_out) + static_cast<int64_t>(s2_off) * h_bytes,
+                    s2_len, H, 1e-6f, stream);
                 if (e != cudaSuccess) return e;
             }
             if (qkv_fp4 && mlp_fp4 && blk.shared_in_nvfp4_smooth) {
@@ -2130,12 +2207,20 @@ struct FditFlux3Engine {
         /* 7. Gated residual update per span: x += out * gate */
         e = fdit_gated_residual_add_bf16(x_bf16, d_out, gate0, span0_len, H, stream);
         if (e != cudaSuccess) return e;
-        if (mod1_bf16 && span0_len < M) {
+        if (s1_len > 0) {
             const uint8_t* m1 = static_cast<const uint8_t*>(mod1_bf16);
             e = fdit_gated_residual_add_bf16(
                 static_cast<uint8_t*>(x_bf16) + static_cast<int64_t>(span0_len) * h_bytes,
                 static_cast<const uint8_t*>(d_out) + static_cast<int64_t>(span0_len) * h_bytes,
-                m1 + 2 * h_bytes, M - span0_len, H, stream);
+                m1 + 2 * h_bytes, s1_len, H, stream);
+            if (e != cudaSuccess) return e;
+        }
+        if (s2_len > 0) {
+            const uint8_t* m2 = static_cast<const uint8_t*>(mod2_bf16);
+            e = fdit_gated_residual_add_bf16(
+                static_cast<uint8_t*>(x_bf16) + static_cast<int64_t>(s2_off) * h_bytes,
+                static_cast<const uint8_t*>(d_out) + static_cast<int64_t>(s2_off) * h_bytes,
+                m2 + 2 * h_bytes, s2_len, H, stream);
             if (e != cudaSuccess) return e;
         }
         return cudaSuccess;
@@ -2180,9 +2265,11 @@ struct FditFlux3Engine {
         }
         streamer.destroy(); /* Drains h2d_stream_ before pinned host blocks are released! */
         clear_ref_kv();
+        clear_f3_refs();
         clear_nag();
         free_dype();
         img_streamed.clear();
+        img_cond_streamed.clear();
         txt_streamed.clear();
         single_streamed.clear();
         f2_double_streamed.clear();
@@ -2195,7 +2282,7 @@ struct FditFlux3Engine {
         }
         cf(d_w_unpack);
         cf(d_vec_tmp); cf(d_vec_img); cf(d_vec_zero); cf(d_vec_tgt);
-        cf(d_mod_ei); cf(d_mod_et); cf(d_mod_si); cf(d_mod_st); cf(d_mod_fin);
+        cf(d_mod_ei); cf(d_mod_ec); cf(d_mod_et); cf(d_mod_si); cf(d_mod_sc); cf(d_mod_st); cf(d_mod_fin);
         cf(lt_ws);
         for (void* p : weight_allocs) cudaFree(p);
         weight_allocs.clear();
@@ -2771,12 +2858,30 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             eng->img_blocks.resize(static_cast<size_t>(eng->resident_early));
             eng->txt_blocks.resize(static_cast<size_t>(eng->resident_early));
             eng->single_blocks.resize(static_cast<size_t>(eng->resident_single));
+            const bool ckpt_has_ic =
+                !env_flag_enabled("FDIT_NO_IMAGE_COND") &&
+                hdr.find("emb_in.image_cond.weight") != hdr.end() &&
+                hdr.find("early_stream_modulations.image_cond.lin.weight") != hdr.end() &&
+                hdr.find("single_stream_modulations.image_cond.lin.weight") != hdr.end() &&
+                hdr.find("content_mode_blocks.image_cond.0.norm.query_norm.scale") != hdr.end();
+            if (ckpt_has_ic) {
+                bool ic_ok =
+                    load_bf16("emb_in.image_cond.weight", eng->emb_in_img_cond, eng->H, eng->in_ch) &&
+                    load_bf16("early_stream_modulations.image_cond.lin.weight", eng->early_mod_img_cond, 3 * eng->H, eng->H) &&
+                    load_bf16("single_stream_modulations.image_cond.lin.weight", eng->single_mod_img_cond, 3 * eng->H, eng->H);
+                if (!ic_ok) { delete eng; return -6; }
+                eng->img_cond_blocks.resize(static_cast<size_t>(eng->resident_early));
+            }
             for (int i = 0; i < eng->depth_early; ++i) {
                 std::string pi = "content_mode_blocks.image." + std::to_string(i);
                 std::string pt = "txt_mode_blocks." + std::to_string(i);
+                std::string pc = "content_mode_blocks.image_cond." + std::to_string(i);
                 if (i < eng->resident_early) {
                     if (!load_block(pi, eng->img_blocks[static_cast<size_t>(i)]) ||
                         !load_block(pt, eng->txt_blocks[static_cast<size_t>(i)])) {
+                        delete eng; return nvfp4_unsupported ? -11 : -8;
+                    }
+                    if (ckpt_has_ic && !load_block(pc, eng->img_cond_blocks[static_cast<size_t>(i)])) {
                         delete eng; return nvfp4_unsupported ? -11 : -8;
                     }
                 } else {
@@ -2784,8 +2889,13 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                     if (r1 != 0) { delete eng; return (r1 == -1) ? -8 : r1; }
                     int32_t r2 = load_block_streamed(pt, eng->txt_streamed);
                     if (r2 != 0) { delete eng; return (r2 == -1) ? -8 : r2; }
+                    if (ckpt_has_ic) {
+                        int32_t r3 = load_block_streamed(pc, eng->img_cond_streamed);
+                        if (r3 != 0) { delete eng; return (r3 == -1) ? -8 : r3; }
+                    }
                 }
             }
+            eng->has_image_cond = ckpt_has_ic;
             for (int i = 0; i < eng->depth_single; ++i) {
                 std::string ps = "single_blocks." + std::to_string(i);
                 if (i < eng->resident_single) {
@@ -2840,8 +2950,10 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             cudaMalloc(&eng->d_vec_zero, hb) == cudaSuccess &&
             cudaMalloc(&eng->d_vec_tgt, hb) == cudaSuccess &&
             cudaMalloc(&eng->d_mod_ei, early_mod_mult * hb) == cudaSuccess &&
+            (!eng->has_image_cond || cudaMalloc(&eng->d_mod_ec, 3 * hb) == cudaSuccess) &&
             cudaMalloc(&eng->d_mod_et, early_mod_mult * hb) == cudaSuccess &&
             cudaMalloc(&eng->d_mod_si, 3 * hb) == cudaSuccess &&
+            (!eng->has_image_cond || cudaMalloc(&eng->d_mod_sc, 3 * hb) == cudaSuccess) &&
             cudaMalloc(&eng->d_mod_st, 3 * hb) == cudaSuccess &&
             cudaMalloc(&eng->d_mod_fin, 2 * hb) == cudaSuccess;
         if (!sok) { delete eng; return -10; }
@@ -2976,15 +3088,16 @@ FDIT_API int32_t fdit_flux3_forward(
 {
     if (!eng || !x_in_bf16 || !out_bf16 || lat_h <= 0 || lat_w <= 0 || txt_len <= 0) return -1;
     if (!isfinite(timestep_f32) || (eng->flow_map && !isfinite(next_sigma_f32))) return -1;
+    const int32_t f3_n_ref = (eng->arch == FDIT_ARCH_FLUX3) ? eng->f3_ref_n_tok : 0;
     int64_t n_img64 = static_cast<int64_t>(lat_h) * lat_w;
-    if (n_img64 > 262144 || n_img64 + txt_len > 300000) return -2;
+    if (n_img64 > 262144 || n_img64 + static_cast<int64_t>(f3_n_ref) + static_cast<int64_t>(txt_len) > 300000) return -2;
     int32_t n_img = static_cast<int32_t>(n_img64);
-    int32_t n_tot = n_img + txt_len;
+    int32_t n_tot = n_img + f3_n_ref + txt_len;
 
     try {
         const int32_t req_txt_scr = (eng->arch == FDIT_ARCH_FLUX2 && eng->nag_enabled && eng->nag_n_neg > txt_len)
                                         ? eng->nag_n_neg : txt_len;
-        if (!eng->ensure_scratch(n_img, req_txt_scr)) return -3;
+        if (!eng->ensure_scratch(n_img, req_txt_scr, f3_n_ref)) return -3;
         if (eng->arch == FDIT_ARCH_FLUX2 && eng->ref_n_tok > 0) {
             if (n_tot + eng->ref_n_tok > 1048576) return -2;
             if (!eng->ensure_sage_ws(n_tot + eng->ref_n_tok)) return -3;
@@ -3031,13 +3144,14 @@ FDIT_API int32_t fdit_flux3_forward(
             lat_h, lat_w, txt_len, eng->attn_mode,
             float_bits(eng->sol_tau), float_bits(eng->sparge_k_sim),
             eng->sol_keep_boundary ? 1 : 0, want_nv_1pass ? 1 : 0,
-            (eng->arch == FDIT_ARCH_FLUX2) ? eng->ref_n_tok : 0,
-            (eng->arch == FDIT_ARCH_FLUX2) ? eng->ref_kv_gen : 0ULL,
+            (eng->arch == FDIT_ARCH_FLUX2) ? eng->ref_n_tok : eng->f3_ref_n_tok,
+            (eng->arch == FDIT_ARCH_FLUX2) ? eng->ref_kv_gen : eng->f3_ref_gen,
             eng->dype_enabled ? 1 : 0,
             (eng->arch == FDIT_ARCH_FLUX2 && eng->nag_enabled) ? 1 : 0,
             (eng->arch == FDIT_ARCH_FLUX2) ? eng->nag_gen : 0ULL
         };
-        if (eng->cached_pos_h != lat_h || eng->cached_pos_w != lat_w || eng->cached_pos_t != txt_len) {
+        if (eng->cached_pos_h != lat_h || eng->cached_pos_w != lat_w || eng->cached_pos_t != txt_len ||
+            (eng->arch == FDIT_ARCH_FLUX3 && (eng->cached_pos_r != f3_n_ref || eng->cached_pos_rgen != eng->f3_ref_gen))) {
             eng->nv_ts_valid = false;
             eng->fbc_valid = false;
             eng->fbc_consec = 0;
@@ -3546,34 +3660,49 @@ FDIT_API int32_t fdit_flux3_forward(
             if (e != cudaSuccess) return -14;
         }
 
-        /* 2. Build & cache 4-axis RoPE position IDs on GPU (0 upload cost on steady steps; #322 P1 stream-safe!) */
-        if (eng->cached_pos_h != lat_h || eng->cached_pos_w != lat_w || eng->cached_pos_t != txt_len) {
-            std::vector<float> h_pos(static_cast<size_t>(n_tot) * 4, 0.0f);
+        /* 2. Build & cache 4-axis RoPE position IDs on GPU (0 upload cost on steady steps; #322 P1 stream-safe!)
+         *    Joint order matches BFL/ComfyUI Flux3: [image (l=0), image_cond (l=-1-i), text (l=0..T-1)]. */
+        if (eng->cached_pos_h != lat_h || eng->cached_pos_w != lat_w || eng->cached_pos_t != txt_len ||
+            eng->cached_pos_r != f3_n_ref || eng->cached_pos_rgen != eng->f3_ref_gen) {
+            std::vector<float> h_pos(static_cast<size_t>(n_tot) * 4u, 0.0f);
             for (int32_t r = 0; r < lat_h; ++r) {
                 for (int32_t c = 0; c < lat_w; ++c) {
-                    size_t idx = (static_cast<size_t>(r) * static_cast<size_t>(lat_w) + static_cast<size_t>(c)) * 4;
+                    size_t idx = (static_cast<size_t>(r) * static_cast<size_t>(lat_w) + static_cast<size_t>(c)) * 4u;
                     h_pos[idx + 1] = static_cast<float>(r) * 0.5f; /* image_rope_scale = 0.5 */
                     h_pos[idx + 2] = static_cast<float>(c) * 0.5f;
                 }
             }
+            if (f3_n_ref > 0) {
+                memcpy(h_pos.data() + static_cast<size_t>(n_img) * 4u,
+                       eng->h_f3_ref_pos.data(),
+                       static_cast<size_t>(f3_n_ref) * 4u * sizeof(float));
+            }
+            const size_t txt_off_tok = static_cast<size_t>(n_img) + static_cast<size_t>(f3_n_ref);
             for (int32_t t = 0; t < txt_len; ++t) {
-                h_pos[static_cast<size_t>(n_img + t) * 4 + 3] = static_cast<float>(t);
+                h_pos[(txt_off_tok + static_cast<size_t>(t)) * 4u + 3u] = static_cast<float>(t);
             }
             e = cudaMemcpyAsync(eng->d_pos_joint, h_pos.data(), h_pos.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
             if (e != cudaSuccess) return -15;
-            e = cudaMemcpyAsync(eng->d_pos_txt, h_pos.data() + static_cast<size_t>(n_img) * 4,
-                                static_cast<size_t>(txt_len) * 4 * sizeof(float), cudaMemcpyHostToDevice, stream);
+            e = cudaMemcpyAsync(eng->d_pos_txt, h_pos.data() + txt_off_tok * 4u,
+                                static_cast<size_t>(txt_len) * 4u * sizeof(float), cudaMemcpyHostToDevice, stream);
             if (e != cudaSuccess) return -15;
             e = cudaStreamSynchronize(stream);
             if (e != cudaSuccess) return -15;
             eng->cached_pos_h = lat_h;
             eng->cached_pos_w = lat_w;
             eng->cached_pos_t = txt_len;
+            eng->cached_pos_r = f3_n_ref;
+            eng->cached_pos_rgen = eng->f3_ref_gen;
         }
 
-        /* 3. Text early blocks (5x txt_mode_blocks): run once & cache unless flow_map or reuse_txt==0! */
+        /* 3. Text & image_cond early blocks (5x): cached once on Base (!flow_map), re-modulated per step on Distilled! */
         const bool need_txt = eng->flow_map || !reuse_txt || !eng->txt_cache_valid || eng->cached_txt_len != txt_len;
+        const bool need_ref = (f3_n_ref > 0) && (eng->flow_map || !eng->f3_ref_states_valid);
         eng->last_txt_ms = 0.0;
+        if (need_txt || need_ref) {
+            eng->nv_1pass_active = false;
+            eng->nv_1pass_record = false;
+        }
         if (need_txt) {
             if (!txt_bf16) return -16;
             auto tt0 = std::chrono::steady_clock::now();
@@ -3598,6 +3727,25 @@ FDIT_API int32_t fdit_flux3_forward(
             cudaStreamSynchronize(stream);
             eng->last_txt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tt0).count();
         }
+        if (need_ref) {
+            e = fdit_bf16_gemm_bf16(eng->lt, eng->d_f3_ref_raw, eng->emb_in_img_cond.w, eng->d_f3_ref_states,
+                                    eng->lt_ws, eng->lt_ws_bytes, f3_n_ref, eng->H, eng->in_ch, stream);
+            if (e != cudaSuccess) return -60;
+            e = eng->compute_mod(eng->d_vec_zero, eng->early_mod_img_cond, eng->d_mod_ec, stream);
+            if (e != cudaSuccess) return -61;
+            for (size_t i = 0; i < eng->img_cond_blocks.size(); ++i) {
+                e = eng->run_block(eng->img_cond_blocks[i], eng->d_f3_ref_states,
+                                   f3_n_ref, f3_n_ref, eng->d_mod_ec, nullptr, eng->d_f3_ref_pos, true, stream);
+                if (e != cudaSuccess) return -62 - static_cast<int32_t>(i);
+            }
+            if (!eng->img_cond_streamed.empty()) {
+                int32_t rrc = run_f3_block_stream_seq(
+                    eng->img_cond_streamed, static_cast<int32_t>(eng->img_cond_blocks.size()), eng->depth_early, false,
+                    eng->d_f3_ref_states, f3_n_ref, f3_n_ref, eng->d_mod_ec, nullptr, eng->d_f3_ref_pos, stream, -62);
+                if (rrc != 0) return rrc;
+            }
+            eng->f3_ref_states_valid = !eng->flow_map;
+        }
 
         /* 4. Image input patch transpose (kept outside CUDA Graph so caller pointers may vary freely!) */
         e = fdit_transpose_2d_bf16(x_in_bf16, eng->d_patch_tmp, eng->in_ch, n_img, stream);
@@ -3611,6 +3759,10 @@ FDIT_API int32_t fdit_flux3_forward(
             /* 5. Compute image early modulation + single-stream modulations */
             be = eng->compute_mod(eng->d_vec_img,  eng->early_mod_img,  eng->d_mod_ei, st); if (be != cudaSuccess) return -32;
             be = eng->compute_mod(eng->d_vec_img,  eng->single_mod_img, eng->d_mod_si, st); if (be != cudaSuccess) return -33;
+            if (f3_n_ref > 0) {
+                be = eng->compute_mod(eng->d_vec_zero, eng->single_mod_img_cond, eng->d_mod_sc, st);
+                if (be != cudaSuccess) return -35;
+            }
             be = eng->compute_mod(eng->d_vec_zero, eng->single_mod_txt, eng->d_mod_st, st); if (be != cudaSuccess) return -34;
 
             /* 6. 5x content_mode_blocks.image (image-only self-attention; always dense boundary blocks) */
@@ -3642,17 +3794,24 @@ FDIT_API int32_t fdit_flux3_forward(
                 if (irc != 0) return irc;
             }
 
-            /* 7. Concatenate [image, txt] -> d_x_joint */
-            size_t img_bytes = static_cast<size_t>(n_img) * static_cast<size_t>(eng->H) * 2;
-            size_t txt_bytes = static_cast<size_t>(txt_len) * static_cast<size_t>(eng->H) * 2;
+            /* 7. Concatenate [image, (image_cond), txt] -> d_x_joint */
+            size_t img_bytes = static_cast<size_t>(n_img) * static_cast<size_t>(eng->H) * 2u;
+            size_t ref_bytes = static_cast<size_t>(f3_n_ref) * static_cast<size_t>(eng->H) * 2u;
+            size_t txt_bytes = static_cast<size_t>(txt_len) * static_cast<size_t>(eng->H) * 2u;
             be = cudaMemcpyAsync(eng->d_x_joint, eng->d_img_tok, img_bytes, cudaMemcpyDeviceToDevice, st);
             if (be != cudaSuccess) return -50;
-            be = cudaMemcpyAsync(static_cast<uint8_t*>(eng->d_x_joint) + img_bytes,
+            if (f3_n_ref > 0) {
+                be = cudaMemcpyAsync(static_cast<uint8_t*>(eng->d_x_joint) + img_bytes,
+                                     eng->d_f3_ref_states, ref_bytes, cudaMemcpyDeviceToDevice, st);
+                if (be != cudaSuccess) return -52;
+            }
+            be = cudaMemcpyAsync(static_cast<uint8_t*>(eng->d_x_joint) + img_bytes + ref_bytes,
                                  eng->d_txt_states, txt_bytes, cudaMemcpyDeviceToDevice, st);
             if (be != cudaSuccess) return -51;
 
-            /* 8. 28x single_blocks (joint [image, txt] self-attention + optional First-Block Cache!) */
-            if (need_txt) {
+            /* 8. 28x single_blocks (joint [image, (image_cond), txt] self-attention + optional First-Block Cache!) */
+            const bool reset_cond = need_txt || need_ref;
+            if (reset_cond) {
                 eng->fbc_valid = false; eng->fbc_consec = 0; eng->fbc_total_skips = 0; eng->fbc_last_l1 = -1.0f;
             }
             bool fbc_skipped = false, fbc_record = false;
@@ -3665,14 +3824,21 @@ FDIT_API int32_t fdit_flux3_forward(
                     s0_prefetched = true;
                 }
                 bool is_bnd = (i < 2 || i >= eng->depth_single - 2);
-                bool defer_out = !(fbc_active && i == 0) && (i + 1 < n_sres) && eng->f3_can_fuse_in(eng->single_blocks[i + 1]);
-                be = eng->run_block(eng->single_blocks[static_cast<size_t>(i)], eng->d_x_joint,
-                                    n_tot, n_img, eng->d_mod_si, eng->d_mod_st, eng->d_pos_joint, is_bnd, st,
-                                    prev_deferred_s, defer_out);
+                bool defer_out = (f3_n_ref == 0) && !(fbc_active && i == 0) && (i + 1 < n_sres) &&
+                                 eng->f3_can_fuse_in(eng->single_blocks[i + 1]);
+                if (f3_n_ref > 0) {
+                    be = eng->run_block(eng->single_blocks[static_cast<size_t>(i)], eng->d_x_joint,
+                                        n_tot, n_img, eng->d_mod_si, eng->d_mod_sc, eng->d_pos_joint, is_bnd, st,
+                                        false, false, f3_n_ref, eng->d_mod_st);
+                } else {
+                    be = eng->run_block(eng->single_blocks[static_cast<size_t>(i)], eng->d_x_joint,
+                                        n_tot, n_img, eng->d_mod_si, eng->d_mod_st, eng->d_pos_joint, is_bnd, st,
+                                        prev_deferred_s, defer_out);
+                }
                 if (be != cudaSuccess) return -100 - i;
                 prev_deferred_s = defer_out;
                 if (fbc_active && i == 0) {
-                    be = fbc_eval_after_b0(eng->d_x_joint, img_bytes, need_txt, fbc_skipped, fbc_record, st);
+                    be = fbc_eval_after_b0(eng->d_x_joint, img_bytes, reset_cond, fbc_skipped, fbc_record, st);
                     if (be != cudaSuccess) return -198;
                     if (fbc_skipped) break;
                 }
@@ -3697,12 +3863,18 @@ FDIT_API int32_t fdit_flux3_forward(
                     if (be != cudaSuccess) return -100 - gi;
                     Flux3BlockW tmp = eng->single_streamed[static_cast<size_t>(si)].rebase(static_cast<uint8_t*>(dev_p));
                     bool is_bnd = (gi < 2 || gi >= eng->depth_single - 2);
-                    be = eng->run_block(tmp, eng->d_x_joint, n_tot, n_img, eng->d_mod_si, eng->d_mod_st, eng->d_pos_joint, is_bnd, st);
+                    if (f3_n_ref > 0) {
+                        be = eng->run_block(tmp, eng->d_x_joint, n_tot, n_img, eng->d_mod_si, eng->d_mod_sc,
+                                            eng->d_pos_joint, is_bnd, st, false, false, f3_n_ref, eng->d_mod_st);
+                    } else {
+                        be = eng->run_block(tmp, eng->d_x_joint, n_tot, n_img, eng->d_mod_si, eng->d_mod_st,
+                                            eng->d_pos_joint, is_bnd, st);
+                    }
                     if (be != cudaSuccess) return -100 - gi;
                     be = eng->streamer.release(cur, st);
                     if (be != cudaSuccess) return -100 - gi;
                     if (defer_pf) {
-                        be = fbc_eval_after_b0(eng->d_x_joint, img_bytes, need_txt, fbc_skipped, fbc_record, st);
+                        be = fbc_eval_after_b0(eng->d_x_joint, img_bytes, reset_cond, fbc_skipped, fbc_record, st);
                         if (be != cudaSuccess) return -198;
                         if (fbc_skipped) break;
                         if (!eng->stream_sync_mode && si + 1 < n_sst) {
@@ -3741,10 +3913,11 @@ FDIT_API int32_t fdit_flux3_forward(
             return 0;
         };
 
-        const bool can_graph = (!eng->flow_map && reuse_txt != 0 && eng->txt_cache_valid && !need_txt);
+        const bool can_graph = (!eng->flow_map && reuse_txt != 0 && eng->txt_cache_valid && !need_txt &&
+                                (f3_n_ref == 0 || (eng->f3_ref_states_valid && !need_ref)));
         if (want_nv_1pass) {
-            if (need_txt) eng->nv_ts_valid = false;
-            eng->nv_1pass_active = eng->nv_ts_valid && !need_txt;
+            if (need_txt || need_ref) eng->nv_ts_valid = false;
+            eng->nv_1pass_active = eng->nv_ts_valid && !need_txt && !need_ref;
             eng->nv_1pass_record = !eng->nv_1pass_active;
         }
         int32_t brc = run_body_with_optional_graph(can_graph && (!want_nv_1pass || eng->nv_1pass_active), f3_body);
@@ -3760,6 +3933,141 @@ FDIT_API int32_t fdit_flux3_forward(
         eng->last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return 0;
     } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_flux3_has_image_cond(const FditFlux3Engine* engine) {
+    if (!engine) return 0;
+    return (engine->arch == FDIT_ARCH_FLUX3 && engine->has_image_cond) ? 1 : 0;
+}
+
+FDIT_API void fdit_flux3_clear_ref_latents(FditFlux3Engine* engine) {
+    if (!engine) return;
+    engine->clear_f3_refs();
+}
+
+FDIT_API int32_t fdit_flux3_set_ref_latents(
+    FditFlux3Engine* engine,
+    const void* const* ref_latents_bf16,
+    const int32_t* ref_h,
+    const int32_t* ref_w,
+    int32_t num_refs,
+    int32_t is_device_ptr,
+    cudaStream_t stream)
+{
+    if (!engine) return -1;
+    if (engine->arch != FDIT_ARCH_FLUX3 || !engine->has_image_cond) return -2;
+    if (num_refs < 0 || num_refs > 64) return -1;
+    if (num_refs == 0) {
+        engine->clear_f3_refs();
+        return 0;
+    }
+    if (!ref_latents_bf16 || !ref_h || !ref_w) return -1;
+
+    int64_t n_ref64 = 0;
+    int64_t max_hw = 0;
+    for (int32_t i = 0; i < num_refs; ++i) {
+        if (!ref_latents_bf16[i] || ref_h[i] <= 0 || ref_w[i] <= 0 ||
+            ref_h[i] > 1024 || ref_w[i] > 1024) {
+            return -1;
+        }
+        if (is_device_ptr != 0 && (reinterpret_cast<uintptr_t>(ref_latents_bf16[i]) & 1u) != 0u) {
+            return -2;
+        }
+        const int64_t hw = static_cast<int64_t>(ref_h[i]) * static_cast<int64_t>(ref_w[i]);
+        if (hw > max_hw) max_hw = hw;
+        n_ref64 += hw;
+        if (n_ref64 > 262144) return -2;
+    }
+    const int32_t n_ref = static_cast<int32_t>(n_ref64);
+
+    try {
+        if (engine->lt_warmup_thread.joinable()) engine->lt_warmup_thread.join();
+        engine->clear_f3_refs();
+
+        const size_t raw_bytes = static_cast<size_t>(n_ref) * static_cast<size_t>(engine->in_ch) * 2u;
+        const size_t st_bytes  = static_cast<size_t>(n_ref) * static_cast<size_t>(engine->H) * 2u;
+        const size_t pos_bytes = static_cast<size_t>(n_ref) * 4u * sizeof(float);
+
+        void* d_stage = nullptr;
+        struct RefCleanup {
+            FditFlux3Engine* eng;
+            void** stage;
+            cudaStream_t st;
+            bool sync_needed = false;
+            bool keep = false;
+            ~RefCleanup() {
+                if (sync_needed) (void)cudaStreamSynchronize(st);
+                if (*stage) { (void)cudaFree(*stage); *stage = nullptr; }
+                if (!keep) eng->clear_f3_refs();
+            }
+        } guard{engine, &d_stage, stream, false, false};
+
+        if (cudaMalloc(&engine->d_f3_ref_raw, raw_bytes) != cudaSuccess ||
+            cudaMalloc(&engine->d_f3_ref_states, st_bytes) != cudaSuccess ||
+            cudaMalloc(&engine->d_f3_ref_pos, pos_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -3;
+        }
+        if (is_device_ptr == 0) {
+            const size_t stage_bytes = static_cast<size_t>(max_hw) * static_cast<size_t>(engine->in_ch) * 2u;
+            if (cudaMalloc(&d_stage, stage_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return -3;
+            }
+        }
+
+        engine->h_f3_ref_pos.assign(static_cast<size_t>(n_ref) * 4u, 0.0f);
+        size_t tok_off = 0;
+        guard.sync_needed = true;
+        for (int32_t i = 0; i < num_refs; ++i) {
+            const int32_t rh = ref_h[i];
+            const int32_t rw = ref_w[i];
+            const int32_t hw = rh * rw;
+            const void* src_dev = ref_latents_bf16[i];
+            if (is_device_ptr == 0) {
+                const size_t nb = static_cast<size_t>(hw) * static_cast<size_t>(engine->in_ch) * 2u;
+                if (cudaMemcpyAsync(d_stage, ref_latents_bf16[i], nb, cudaMemcpyHostToDevice, stream) != cudaSuccess)
+                    return -4;
+                src_dev = d_stage;
+            }
+            uint8_t* dst_raw = static_cast<uint8_t*>(engine->d_f3_ref_raw) +
+                               tok_off * static_cast<size_t>(engine->in_ch) * 2u;
+            if (fdit_transpose_2d_bf16(src_dev, dst_raw, engine->in_ch, hw, stream) != cudaSuccess)
+                return -5;
+
+            const float l_idx = static_cast<float>(-1 - i);
+            for (int32_t r = 0; r < rh; ++r) {
+                for (int32_t c = 0; c < rw; ++c) {
+                    const size_t pidx = (tok_off + static_cast<size_t>(r) * static_cast<size_t>(rw) +
+                                         static_cast<size_t>(c)) * 4u;
+                    engine->h_f3_ref_pos[pidx + 1u] = static_cast<float>(r) * 0.5f;
+                    engine->h_f3_ref_pos[pidx + 2u] = static_cast<float>(c) * 0.5f;
+                    engine->h_f3_ref_pos[pidx + 3u] = l_idx;
+                }
+            }
+            tok_off += static_cast<size_t>(hw);
+        }
+        if (cudaMemcpyAsync(engine->d_f3_ref_pos, engine->h_f3_ref_pos.data(),
+                            pos_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            return -4;
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return -6;
+        guard.sync_needed = false;
+
+        engine->f3_ref_n_tok = n_ref;
+        engine->f3_ref_states_valid = false;
+        ++engine->f3_ref_gen;
+        engine->cached_pos_r = -1;
+        engine->nv_ts_valid = false;
+        engine->fbc_valid = false;
+        engine->fbc_consec = 0;
+        engine->invalidate_graph();
+        guard.keep = true;
+        return 0;
+    } catch (...) {
+        engine->clear_f3_refs();
         return -99;
     }
 }
