@@ -1360,33 +1360,40 @@ static void resize_mitchell_rgb8_to_f32_01(
         const float fscale = std::max(1.0f, ratio);
         const float inv_fs = 1.0f / fscale;
         const float radius = 2.0f * fscale;
-        const int32_t max_k = static_cast<int32_t>(ceilf(2.0f * radius)) + 2;
+        const int32_t max_k = std::min(n_in, static_cast<int32_t>(ceilf(2.0f * radius)) + 2);
         tt.start.resize(static_cast<size_t>(n_out));
         tt.count.resize(static_cast<size_t>(n_out));
         tt.offset.resize(static_cast<size_t>(n_out));
-        tt.weights.reserve(static_cast<size_t>(n_out) * static_cast<size_t>(std::max(4, max_k)));
+        tt.weights.reserve(static_cast<size_t>(n_out) * static_cast<size_t>(std::max(1, max_k)));
+        std::vector<float> row_w;
         for (int32_t i = 0; i < n_out; ++i) {
             const float center = (static_cast<float>(i) + 0.5f) * ratio - 0.5f;
-            const int32_t k0 = static_cast<int32_t>(floorf(center - radius));
-            const int32_t k1 = static_cast<int32_t>(ceilf(center + radius));
-            tt.start[static_cast<size_t>(i)] = k0;
-            tt.offset[static_cast<size_t>(i)] = tt.weights.size();
+            const int32_t k0_raw = static_cast<int32_t>(floorf(center - radius));
+            const int32_t k1_raw = static_cast<int32_t>(ceilf(center + radius));
+            const int32_t c0 = std::min(n_in - 1, std::max(0, k0_raw));
+            const int32_t c1 = std::min(n_in - 1, std::max(0, k1_raw));
+            const int32_t span = c1 - c0 + 1;
+            row_w.assign(static_cast<size_t>(span), 0.0f);
             float sum = 0.0f;
-            int32_t cnt = 0;
-            for (int32_t k = k0; k <= k1; ++k) {
+            /* Fold OOB clamped border tap weights directly into [0, n_in - 1]. */
+            for (int32_t k = k0_raw; k <= k1_raw; ++k) {
                 const float w = mitchell_netravali((center - static_cast<float>(k)) * inv_fs);
-                if (w != 0.0f || k == k0 || k == k1) {
-                    tt.weights.push_back(w);
-                    sum += w;
-                    ++cnt;
-                } else {
-                    tt.weights.push_back(0.0f);
-                    ++cnt;
-                }
+                if (w == 0.0f) continue;
+                const int32_t ck = std::min(n_in - 1, std::max(0, k));
+                row_w[static_cast<size_t>(ck - c0)] += w;
+                sum += w;
             }
+            /* Trim leading & trailing exact-zero taps cleanly. */
+            int32_t lo = 0, hi = span - 1;
+            while (lo < hi && row_w[static_cast<size_t>(lo)] == 0.0f) ++lo;
+            while (hi > lo && row_w[static_cast<size_t>(hi)] == 0.0f) --hi;
             const float inv = (fabsf(sum) > 1e-8f) ? (1.0f / sum) : 1.0f;
-            const size_t base = tt.offset[static_cast<size_t>(i)];
-            for (int32_t j = 0; j < cnt; ++j) tt.weights[base + static_cast<size_t>(j)] *= inv;
+            tt.start[static_cast<size_t>(i)] = c0 + lo;
+            tt.offset[static_cast<size_t>(i)] = tt.weights.size();
+            const int32_t cnt = hi - lo + 1;
+            for (int32_t j = lo; j <= hi; ++j) {
+                tt.weights.push_back(row_w[static_cast<size_t>(j)] * inv);
+            }
             tt.count[static_cast<size_t>(i)] = cnt;
         }
     };
@@ -1541,20 +1548,33 @@ __global__ static void p6_latent_soft_knee_kernel(
         }
         return;
     }
-    const float t = knee_sigma * rms;
-    const float s = fmaxf(knee_width_sigma * rms, 1e-6f);
-    const float inv_s = 1.0f / s;
+    constexpr float kMaxF = 3.402823466e+38f;
+    const double td = static_cast<double>(knee_sigma) * static_cast<double>(rms);
+    const double sd = fmax(static_cast<double>(knee_width_sigma) * static_cast<double>(rms), 1e-6);
+    const bool t_huge = (!isfinite(td) || td >= static_cast<double>(kMaxF));
+    const bool s_huge = (!isfinite(sd) || sd >= static_cast<double>(kMaxF));
+    const double cap_d = td + sd;
+    const float inf_cap = (!isfinite(cap_d) || cap_d >= static_cast<double>(kMaxF))
+                        ? kMaxF : static_cast<float>(cap_d);
+    const double inv_sd = s_huge ? 0.0 : (1.0 / sd);
 
     for (size_t i = static_cast<size_t>(tid); i < plane; i += static_cast<size_t>(blockDim.x)) {
         const float z = ptr[i];
         if (!isfinite(z)) {
-            ptr[i] = isnan(z) ? 0.0f : copysignf(t + s, z);
+            ptr[i] = isnan(z) ? 0.0f : copysignf(inf_cap, z);
             continue;
         }
-        const float az = fabsf(z);
-        if (az > t) {
-            const float ex = (az - t) * inv_s;
-            ptr[i] = copysignf(t + s * tanhf(fminf(ex, 20.0f)), z);
+        if (t_huge || s_huge) continue; /* lim_{s->inf} s*tanh((az-t)/s) = az-t (no Inf*0 NaN!) */
+        const double az = static_cast<double>(fabsf(z));
+        if (az > td) {
+            const double ex_d = (az - td) * inv_sd;
+            if (ex_d >= 1e-4) {
+                const float ex_f = fminf(static_cast<float>(ex_d), 20.0f);
+                const double out_d = td + sd * static_cast<double>(tanhf(ex_f));
+                const float out_f = (!isfinite(out_d) || out_d >= static_cast<double>(kMaxF))
+                                  ? kMaxF : static_cast<float>(out_d);
+                ptr[i] = copysignf(out_f, z);
+            }
         }
     }
 }
@@ -2800,21 +2820,29 @@ FDIT_API int32_t fdit_seedvr2_resize_mitchell_rgb8_to_f32(
 {
     try {
         if (!src_rgb8_hwc_host || !dst_nchw_f32_host) return FDIT_OPT_ERR_ARG;
+        if ((reinterpret_cast<uintptr_t>(dst_nchw_f32_host) & 3u) != 0u) return FDIT_OPT_ERR_ARG;
         if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 ||
             src_w > kMaxImgDim || src_h > kMaxImgDim ||
             dst_w > kMaxImgDim || dst_h > kMaxImgDim) {
             return FDIT_OPT_ERR_ARG;
         }
+        if (static_cast<int64_t>(src_w) > 64LL * static_cast<int64_t>(dst_w) ||
+            static_cast<int64_t>(src_h) > 64LL * static_cast<int64_t>(dst_h)) {
+            return FDIT_OPT_ERR_ARG;
+        }
         if (!std::isfinite(ar_strength) || ar_strength < 0.0f || ar_strength > 1.0f) {
             return FDIT_OPT_ERR_ARG;
         }
-        size_t s_px = 0u, s_b = 0u, d_px = 0u, d_b = 0u;
+        size_t s_px = 0u, s_b = 0u, d_px = 0u, d_b = 0u, tmp_px = 0u, tmp_b = 0u;
         if (!p6_safe_mul(static_cast<size_t>(src_w), static_cast<size_t>(src_h), s_px) ||
             !p6_safe_mul(s_px, 3u, s_b) ||
             !p6_safe_mul(static_cast<size_t>(dst_w), static_cast<size_t>(dst_h), d_px) ||
-            !p6_safe_mul(d_px, 3u * sizeof(float), d_b)) {
+            !p6_safe_mul(d_px, 3u * sizeof(float), d_b) ||
+            !p6_safe_mul(static_cast<size_t>(src_h), static_cast<size_t>(dst_w), tmp_px) ||
+            !p6_safe_mul(tmp_px, 3u * sizeof(float), tmp_b)) {
             return FDIT_OPT_ERR_ARG;
         }
+        (void)tmp_b;
         if (p6_ptr_overlap(src_rgb8_hwc_host, s_b, dst_nchw_f32_host, d_b)) {
             return FDIT_OPT_ERR_ARG;
         }
@@ -2840,7 +2868,8 @@ FDIT_API int32_t fdit_seedvr2_latent_soft_knee_f32(
     cudaStream_t stream)
 {
     try {
-        if (!lat_nchw_f32 || channels <= 0 || channels > 1024 ||
+        if (!lat_nchw_f32 || (reinterpret_cast<uintptr_t>(lat_nchw_f32) & 3u) != 0u ||
+            channels <= 0 || channels > 1024 ||
             lat_h <= 0 || lat_w <= 0 || lat_h > kMaxImgDim || lat_w > kMaxImgDim) {
             return FDIT_OPT_ERR_ARG;
         }
@@ -2879,19 +2908,32 @@ FDIT_API int32_t fdit_seedvr2_latent_soft_knee_f32(
                 }
                 continue;
             }
-            const float t = knee_sigma * rms;
-            const float s = std::max(knee_width_sigma * rms, 1e-6f);
-            const float inv_s = 1.0f / s;
+            constexpr float kMaxF = 3.402823466e+38f;
+            const double td = static_cast<double>(knee_sigma) * static_cast<double>(rms);
+            const double sd = std::max(static_cast<double>(knee_width_sigma) * static_cast<double>(rms), 1e-6);
+            const bool t_huge = (!std::isfinite(td) || td >= static_cast<double>(kMaxF));
+            const bool s_huge = (!std::isfinite(sd) || sd >= static_cast<double>(kMaxF));
+            const double cap_d = td + sd;
+            const float inf_cap = (!std::isfinite(cap_d) || cap_d >= static_cast<double>(kMaxF))
+                                ? kMaxF : static_cast<float>(cap_d);
+            const double inv_sd = s_huge ? 0.0 : (1.0 / sd);
             for (size_t i = 0u; i < plane; ++i) {
                 const float z = ptr[i];
                 if (!std::isfinite(z)) {
-                    ptr[i] = std::isnan(z) ? 0.0f : std::copysign(t + s, z);
+                    ptr[i] = std::isnan(z) ? 0.0f : std::copysign(inf_cap, z);
                     continue;
                 }
-                const float az = fabsf(z);
-                if (az > t) {
-                    const float ex = std::min((az - t) * inv_s, 20.0f);
-                    ptr[i] = std::copysign(t + s * tanhf(ex), z);
+                if (t_huge || s_huge) continue; /* lim_{s->inf} s*tanh((az-t)/s) = az-t (no Inf*0 NaN!) */
+                const double az = static_cast<double>(fabsf(z));
+                if (az > td) {
+                    const double ex_d = (az - td) * inv_sd;
+                    if (ex_d >= 1e-4) {
+                        const float ex_f = std::min(static_cast<float>(ex_d), 20.0f);
+                        const double out_d = td + sd * static_cast<double>(tanhf(ex_f));
+                        const float out_f = (!std::isfinite(out_d) || out_d >= static_cast<double>(kMaxF))
+                                          ? kMaxF : static_cast<float>(out_d);
+                        ptr[i] = std::copysign(out_f, z);
+                    }
                 }
             }
         }
@@ -2954,6 +2996,10 @@ FDIT_API int32_t fdit_seedvr2_upscale_rgb8_opt(
     const int32_t tw = (p.target_width  > 0) ? p.target_width  : in_width;
     const int32_t th = (p.target_height > 0) ? p.target_height : in_height;
     if (tw < 2 || th < 2 || tw > kMaxImgDim || th > kMaxImgDim) return FDIT_SVR2_ERR_ARG;
+    if (static_cast<int64_t>(in_width)  > 64LL * static_cast<int64_t>(tw) ||
+        static_cast<int64_t>(in_height) > 64LL * static_cast<int64_t>(th)) {
+        return FDIT_SVR2_ERR_ARG;
+    }
     const int32_t ow = tw & ~1; /* exact nodes_seedvr.py:219-221 floor to even */
     const int32_t oh = th & ~1;
     const int32_t pw = (tw + 15) & ~15;

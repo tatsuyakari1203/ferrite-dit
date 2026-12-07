@@ -5849,8 +5849,13 @@ struct FditFlux2Vae {
         if (e != cudaSuccess) return e;
         FditVaeDespikeConfig dcfg = despike_cfg;
         dcfg.input_is_linear = 0; /* d_rgb_tile is sRGB [0,1] */
+        const size_t dws_need = fdit_vae_despike_ws_bytes(W, H, dcfg.mode);
+        const bool can_borrow_b = (d_buf_b != nullptr && dws_need > 0u && buf_b_bytes >= dws_need);
         const int32_t drc = fdit_vae_despike_rgb_f32(
-            d_rgb_tile, d_rgb_tile, W, H, &dcfg, nullptr, 0u, nullptr, stream);
+            d_rgb_tile, d_rgb_tile, W, H, &dcfg,
+            can_borrow_b ? static_cast<void*>(d_buf_b) : nullptr,
+            can_borrow_b ? buf_b_bytes : 0u,
+            nullptr, stream);
         if (drc != FDIT_OPT_OK) return cudaErrorUnknown;
         if (opt_rgb8_out != nullptr) {
             /* opt_rgb8_out may alias d_rgb_tile; stage through idle d_buf_b (+0 B VRAM!). */
@@ -7430,7 +7435,7 @@ __device__ __forceinline__ float p5_srgb_to_lin(float c) {
 __device__ __forceinline__ float p5_lin_to_srgb(float c) {
     c = p5_clamp01(c);
     if (c <= 0.0031308f) return c * 12.92f;
-    return 1.055f * exp2f((1.0f / 2.4f) * log2f(c)) - 0.055f;
+    return p5_clamp01(1.055f * exp2f((1.0f / 2.4f) * log2f(c)) - 0.055f);
 }
 
 __device__ __forceinline__ float3 p5_lin_to_oklab(float r, float g, float b) {
@@ -7503,9 +7508,10 @@ __device__ __forceinline__ float p5_median5(float v0, float v1, float v2, float 
 }
 
 /* Single-pass shared-memory tiled 8-neighbor isolated 1-px BFL VAE emerald/chroma despiker.
- * When in_place != 0 (d_in == d_out), ONLY strictly isolated pixels (strictly exceeding all 8
- * neighbors in G-R, so no two 8-neighbors can ever both fire simultaneously!) are written ->
- * mathematically race-free AND skips ~99.99% of global writes (< 0.02-0.16 ms)! */
+ * d_in and d_out MUST be strictly disjoint device buffers (when a caller passes d_in == d_out
+ * to fdit_vae_despike_rgb_f32, the host stages a clean D2D snapshot into d_ws and passes d_ws
+ * as d_in with in_place=1 so halo reads never race cross-CTA writes while unflagged pixels
+ * still skip redundant global writes to d_out). */
 __global__ static void p5_despike_isolated_8n_kernel(
     const float* __restrict__ d_in,
     float* __restrict__ d_out,
@@ -7951,7 +7957,12 @@ FDIT_API size_t fdit_vae_despike_ws_bytes(int32_t width, int32_t height, int32_t
     if (width <= 0 || height <= 0 || width > kP5MaxDim || height > kP5MaxDim) return 0u;
     size_t np = 0u;
     if (!p5_safe_mul(static_cast<size_t>(width), static_cast<size_t>(height), np)) return 0u;
-    if (mode == FDIT_DESPIKE_ISOLATED_8N) return 0u;
+    if (mode == FDIT_DESPIKE_ISOLATED_8N) {
+        size_t rgb_b = 0u;
+        if (!p5_safe_mul(np, 3u * sizeof(float), rgb_b)) return 0u;
+        if (rgb_b > (std::numeric_limits<size_t>::max)() - 255u) return 0u;
+        return (rgb_b + 255u) & ~static_cast<size_t>(255u);
+    }
     if (mode == FDIT_DESPIKE_STAGE0_V4) {
         size_t bytes = 0u;
         /* 7 planar FP32 buffers (L0, a0, b0, L1, a1, b1, b2) + 256 B alignment pad per plane */
@@ -7976,6 +7987,11 @@ FDIT_API int32_t fdit_vae_despike_rgb_f32(
     try {
         if (!d_in_rgb_f32 || !d_out_rgb_f32 ||
             width <= 0 || height <= 0 || width > kP5MaxDim || height > kP5MaxDim) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        if ((reinterpret_cast<uintptr_t>(d_in_rgb_f32) & 3u) != 0u ||
+            (reinterpret_cast<uintptr_t>(d_out_rgb_f32) & 3u) != 0u ||
+            (d_ws != nullptr && (reinterpret_cast<uintptr_t>(d_ws) & 15u) != 0u)) {
             return FDIT_OPT_ERR_ARG;
         }
         FditVaeDespikeConfig cfg{};
@@ -8029,10 +8045,12 @@ FDIT_API int32_t fdit_vae_despike_rgb_f32(
         }
 
         if (cfg.mode == FDIT_DESPIKE_ISOLATED_8N) {
-            const bool need_tmp = in_place && (cfg.enable_oklab_impulse != 0);
             const float* src_ptr = d_in_rgb_f32;
-            if (need_tmp) {
-                if (d_ws && ws_bytes >= rgb_bytes) {
+            if (in_place) {
+                /* ALWAYS stage an immutable source snapshot when d_in == d_out so cross-CTA
+                 * 1-px halo reads are 100% race-free, bit-exact with out-of-place, and UB-free. */
+                if (d_ws) {
+                    if (ws_bytes < rgb_bytes) return FDIT_OPT_ERR_ARG;
                     if (p5_ptr_overlap(d_ws, rgb_bytes, d_out_rgb_f32, rgb_bytes)) return FDIT_OPT_ERR_ARG;
                     src_ptr = static_cast<const float*>(d_ws);
                 } else {
@@ -8050,7 +8068,7 @@ FDIT_API int32_t fdit_vae_despike_rgb_f32(
             p5_despike_isolated_8n_kernel<<<grid, block, 0, stream>>>(
                 src_ptr, d_out_rgb_f32, width, height,
                 cfg.input_is_linear != 0 ? 1 : 0,
-                (in_place && !need_tmp) ? 1 : 0,
+                in_place ? 1 : 0,
                 cfg.dgr_thresh, cfg.dgb_thresh,
                 cfg.emerald_cos_min, cfg.emerald_vec_min,
                 cfg.enable_oklab_impulse != 0 ? 1 : 0,
@@ -8181,6 +8199,7 @@ FDIT_API int32_t fdit_quantize_rgb_f32_to_u8_tpdf(
 {
     try {
         if (!d_in_rgb_f32 || !d_out_rgb_u8 ||
+            (reinterpret_cast<uintptr_t>(d_in_rgb_f32) & 3u) != 0u ||
             width <= 0 || height <= 0 || width > kP5MaxDim || height > kP5MaxDim) {
             return FDIT_OPT_ERR_ARG;
         }

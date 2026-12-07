@@ -79,15 +79,21 @@ typedef enum FditDitherMode {
 
 FDIT_API void fdit_vae_despike_default_config(FditVaeDespikeConfig* cfg);
 
-/* Workspace bytes required for fdit_vae_despike_rgb_f32 (0 for FDIT_DESPIKE_ISOLATED_8N!). */
+/* Workspace bytes required for fdit_vae_despike_rgb_f32 (0 on invalid dims/mode).
+ * For FDIT_DESPIKE_ISOLATED_8N, returns 256-byte aligned width*height*3*sizeof(float) so callers
+ * can pass d_ws for race-free, zero-allocation in-place (d_in == d_out) staging; out-of-place
+ * ISOLATED_8N does not require d_ws. */
 FDIT_API size_t fdit_vae_despike_ws_bytes(int32_t width, int32_t height, int32_t mode);
 
 /* GPU 8-neighbor isolated 1-px BFL VAE green-firefly (or V4 Stage-0 multi-pass) despiker.
- * d_in_rgb_f32, d_out_rgb_f32: device pointers to contiguous HWC [height, width, 3] FP32 in [0,1].
- * Exact in-place (d_in_rgb_f32 == d_out_rgb_f32) is supported (mathematically race-free for
- * FDIT_DESPIKE_ISOLATED_8N; uses d_ws or transient alloc for STAGE0_V4). Partial overlap rejected.
- * d_ws may be NULL (0 required for ISOLATED_8N; auto-allocates transient scratch for STAGE0_V4).
- * out_replaced_count_host may be NULL (when NULL, zero D2H sync -> CUDA-Graph capture-safe!). */
+ * d_in_rgb_f32, d_out_rgb_f32: 4-byte aligned device pointers to HWC [height, width, 3] FP32 [0,1].
+ * Exact in-place (d_in_rgb_f32 == d_out_rgb_f32) is supported via immutable source staging into
+ * d_ws (100% race-free across CTA boundaries and bit-exact with out-of-place). Partial overlap rejected.
+ * d_ws must be 16-byte aligned when non-NULL (returns FDIT_OPT_ERR_ARG otherwise).
+ * For zero-allocation CUDA-Graph capture, pass a pre-allocated 16-byte aligned d_ws of size
+ * fdit_vae_despike_ws_bytes(width, height, mode) whenever d_in == d_out or mode == STAGE0_V4
+ * (if d_ws is NULL, a transient staging buffer is allocated and stream-synchronized).
+ * out_replaced_count_host may be NULL (when NULL with d_ws provided, zero sync -> graph-safe!). */
 FDIT_API int32_t fdit_vae_despike_rgb_f32(
     const float* d_in_rgb_f32,
     float* d_out_rgb_f32,
@@ -166,7 +172,8 @@ FDIT_API int32_t fdit_seedvr2_upscale_rgb8_opt(
     cudaStream_t stream);
 
 /* Clamped Mitchell-Netravali (B=1/3, C=1/3) separable resize (host RGB8 HWC -> NCHW FP32 [0,1])
- * with scaled support radius r = 2 * max(1, src/dst) and local [min, max] anti-ringing clamp. */
+ * with scaled support radius r = 2 * max(1, src/dst), OOB border tap folding, and local [min, max]
+ * anti-ringing clamp. Rejects single-pass downscale ratio > 64x (src > 64 * dst) with FDIT_OPT_ERR_ARG. */
 FDIT_API int32_t fdit_seedvr2_resize_mitchell_rgb8_to_f32(
     const uint8_t* src_rgb8_hwc_host,
     int32_t src_w,
@@ -261,10 +268,10 @@ typedef struct FditOpticalV4Config {
     float   skin_d2_gain;           /* In-focus skin d2 gain (default 0.24f; preserves silky pores!) */
     float   skin_d3_gain;           /* In-focus skin d3 gain (default 0.18f) */
     float   skin_d1_gain;           /* In-focus skin d1 gain (default 0.0f; 1-2px pores 100% untouched!) */
-    float   bokeh_d2_max;           /* Smooth out-of-focus bokeh d2 max gain (default 0.92f) */
-    float   d1_bokeh_gain;          /* d1 fine noise calm strictly inside smooth bokeh (default 0.65f) */
+    float   bokeh_d2_max;           /* Smooth out-of-focus bokeh d2 max gain (default 0.95f) */
+    float   d1_bokeh_gain;          /* d1 fine noise calm strictly inside smooth bokeh (default 0.08f) */
     float   subject_d3_gain;        /* In-focus flat matte subject d3 gain (default 0.35f) */
-    float   bokeh_d3_max;           /* Smooth out-of-focus bokeh d3 max gain (default 0.85f) */
+    float   bokeh_d3_max;           /* Smooth out-of-focus bokeh d3 max gain (default 0.95f) */
 
     /* Stage 6: Skin mask mode (OFF / AUTO_WB / FACE_ROI) with hue wedge + area cap */
     int32_t skin_mode;              /* FditSkinMode (default FDIT_SKIN_AUTO_WB = 1) */
@@ -328,7 +335,9 @@ FDIT_API void fdit_optical_v4_default_config(FditOpticalV4Config* cfg, int32_t p
 FDIT_API size_t fdit_resize_mks2021_ws_bytes(int32_t in_w, int32_t in_h, int32_t out_w, int32_t out_h);
 
 /* Linear-light Magic Kernel Sharp 2021 ({-1,+6,-35,+204,-35,+6,-1}/144) separable GPU resampler
- * with local 3x3 [min, max] anti-ringing guard. CUDA-Graph capture-safe when d_ws != NULL.
+ * with OOB border folding and local 3x3 [min, max] anti-ringing guard. CUDA-Graph capture-safe when
+ * d_ws != NULL. d_ws must be 16-byte aligned when non-NULL; image pointers must be 4-byte aligned.
+ * Rejects single-pass downscale ratio > 64x (in > 64 * out) with FDIT_OPT_ERR_ARG.
  * d_in_rgb_f32: [in_h, in_w, 3] device linear FP32; d_out_rgb_f32: [out_h, out_w, 3] device linear FP32. */
 FDIT_API int32_t fdit_resize_mks2021_linear_f32(
     const float* d_in_rgb_f32,
@@ -351,12 +360,15 @@ FDIT_API size_t fdit_darkroom_optical_v4_ws_bytes(
     int32_t out_h);
 
 /* Native CUDA V3 (in==out) + V4.1 (in!=out, e.g. 1.4x -> 1.0x supersample) optical restoration chain.
- * All image buffers are contiguous device FP32 HWC [H, W, 3].
+ * All image buffers are 4-byte aligned contiguous device FP32 HWC [H, W, 3].
  * d_optional_ref_rgb_f32 may be NULL (when non-NULL, provides low-freq Oklab chroma lock anchor).
- * d_ws may be NULL (auto-allocates transient GPU scratch; pass pre-allocated workspace of size
- * fdit_darkroom_optical_v4_ws_bytes() for zero-allocation CUDA-Graph capture safety!).
+ * d_ws must be 16-byte aligned when non-NULL (returns FDIT_OPT_ERR_ARG otherwise). Pass NULL to
+ * auto-allocate transient GPU scratch, or a pre-allocated workspace of size
+ * fdit_darkroom_optical_v4_ws_bytes() for zero-allocation CUDA-Graph capture safety.
+ * Rejects single-pass downscale ratio > 64x and invalid/NaN FditFaceRoi entries (requires finite
+ * coords/weight, x1 > x0, y1 > y0, 0 <= weight <= 1) with FDIT_OPT_ERR_ARG.
  * Note: when skin_mode == FDIT_SKIN_FACE_ROI with num_face_rois > 0, ROI structs are copied via
- * cudaMemcpyAsync into workspace (keep host array alive until stream completes, or use <= 8 inline). */
+ * cudaMemcpyAsync into workspace (keep host array alive until stream completes). */
 FDIT_API int32_t fdit_darkroom_optical_v4_f32(
     const float* d_in_rgb_f32,
     int32_t in_w,

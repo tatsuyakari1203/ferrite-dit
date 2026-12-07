@@ -2880,12 +2880,22 @@ __global__ static void v4_mks_vert_kernel(
     const float rad = 1.5f * fs;
     const int32_t k0 = static_cast<int32_t>(floorf(cy - rad));
     const int32_t k1 = static_cast<int32_t>(ceilf(cy + rad));
+    float w_lo = 0.0f, w_hi = 0.0f;
+    for (int32_t k = k0; k < 0; ++k) {
+        w_lo += v4_magic_weight((static_cast<float>(k) - cy) * inv_fs);
+    }
+    for (int32_t k = H_in; k <= k1; ++k) {
+        w_hi += v4_magic_weight((static_cast<float>(k) - cy) * inv_fs);
+    }
+    const int32_t c0 = max(k0, 0);
+    const int32_t c1 = min(k1, H_in - 1);
     float r = 0.0f, g = 0.0f, b = 0.0f, ws = 0.0f;
-    for (int32_t k = k0; k <= k1; ++k) {
-        const float wk = v4_magic_weight((static_cast<float>(k) - cy) * inv_fs);
+    for (int32_t k = c0; k <= c1; ++k) {
+        float wk = v4_magic_weight((static_cast<float>(k) - cy) * inv_fs);
+        if (k == 0) wk += w_lo;
+        if (k == H_in - 1) wk += w_hi;
         if (wk > 0.0f) {
-            const int32_t sy = min(max(k, 0), H_in - 1);
-            const size_t p3 = (static_cast<size_t>(sy) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+            const size_t p3 = (static_cast<size_t>(k) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
             r = fmaf(wk, v4_clamp01(__ldg(&src[p3 + 0u])), r);
             g = fmaf(wk, v4_clamp01(__ldg(&src[p3 + 1u])), g);
             b = fmaf(wk, v4_clamp01(__ldg(&src[p3 + 2u])), b);
@@ -2914,11 +2924,22 @@ __global__ static void v4_mks_horiz_kernel(
     const int32_t k0 = static_cast<int32_t>(floorf(cx - rad));
     const int32_t k1 = static_cast<int32_t>(ceilf(cx + rad));
     const float* srow = src + static_cast<size_t>(y) * static_cast<size_t>(W_in) * 3u;
+    float w_lo = 0.0f, w_hi = 0.0f;
+    for (int32_t k = k0; k < 0; ++k) {
+        w_lo += v4_magic_weight((static_cast<float>(k) - cx) * inv_fs);
+    }
+    for (int32_t k = W_in; k <= k1; ++k) {
+        w_hi += v4_magic_weight((static_cast<float>(k) - cx) * inv_fs);
+    }
+    const int32_t c0 = max(k0, 0);
+    const int32_t c1 = min(k1, W_in - 1);
     float r = 0.0f, g = 0.0f, b = 0.0f, ws = 0.0f;
-    for (int32_t k = k0; k <= k1; ++k) {
-        const float wk = v4_magic_weight((static_cast<float>(k) - cx) * inv_fs);
+    for (int32_t k = c0; k <= c1; ++k) {
+        float wk = v4_magic_weight((static_cast<float>(k) - cx) * inv_fs);
+        if (k == 0) wk += w_lo;
+        if (k == W_in - 1) wk += w_hi;
         if (wk > 0.0f) {
-            const size_t p3 = static_cast<size_t>(min(max(k, 0), W_in - 1)) * 3u;
+            const size_t p3 = static_cast<size_t>(k) * 3u;
             r = fmaf(wk, __ldg(&srow[p3 + 0u]), r);
             g = fmaf(wk, __ldg(&srow[p3 + 1u]), g);
             b = fmaf(wk, __ldg(&srow[p3 + 2u]), b);
@@ -3468,22 +3489,26 @@ __global__ static void v4_gauss_coarse_v_kernel(
     dst[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] = acc / ws;
 }
 
-static void launch_gauss_coarse(
+static cudaError_t launch_gauss_coarse(
     const float* src, float* tmp, float* dst, int32_t W, int32_t H, float sigma, cudaStream_t stream)
 {
+    if (!std::isfinite(sigma)) sigma = 32.0f;
     if (sigma <= 0.15f) {
         if (src != dst) {
-            (void)cudaMemcpyAsync(dst, src, static_cast<size_t>(W) * static_cast<size_t>(H) * sizeof(float),
-                                  cudaMemcpyDeviceToDevice, stream);
+            return cudaMemcpyAsync(dst, src, static_cast<size_t>(W) * static_cast<size_t>(H) * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream);
         }
-        return;
+        return cudaSuccess;
     }
-    const int32_t rad = std::min(32, std::max(1, static_cast<int32_t>(std::ceil(2.5f * sigma))));
-    const float inv_2s2 = -0.5f / (sigma * sigma);
+    const float rad_f = std::ceil(std::min(2.5f * std::min(sigma, 32.0f), 32.0f));
+    const int32_t rad = std::min(32, std::max(1, static_cast<int32_t>(rad_f)));
+    const double sd = static_cast<double>(sigma);
+    const float inv_2s2 = (sd > 1e6) ? 0.0f : static_cast<float>(-0.5 / (sd * sd));
     const dim3 blk(16u, 16u);
     const dim3 grd(static_cast<uint32_t>((W + 15) / 16), static_cast<uint32_t>((H + 15) / 16));
     v4_gauss_coarse_h_kernel<<<grd, blk, 0, stream>>>(src, tmp, W, H, rad, inv_2s2);
     v4_gauss_coarse_v_kernel<<<grd, blk, 0, stream>>>(tmp, dst, W, H, rad, inv_2s2);
+    return cudaGetLastError();
 }
 
 /* Coarse gradient magnitude (scaled back to native pixel units by /4) for CoC focus envelope. */
@@ -3548,10 +3573,16 @@ __global__ static void v4_coarse_skin_raw_kernel(
             const FditFaceRoi roi = d_rois[r];
             const float rx = 0.5f * (roi.x1 - roi.x0);
             const float ry = 0.5f * (roi.y1 - roi.y0);
-            if (rx <= 0.0f || ry <= 0.0f || roi.weight <= 0.0f) continue;
-            const float dx = (px - 0.5f * (roi.x0 + roi.x1)) / rx;
-            const float dy = (py - 0.5f * (roi.y0 + roi.y1)) / ry;
+            const float rcx = 0.5f * (roi.x0 + roi.x1);
+            const float rcy = 0.5f * (roi.y0 + roi.y1);
+            if (!(rx > 0.0f && ry > 0.0f && roi.weight > 0.0f) ||
+                !isfinite(rx) || !isfinite(ry) || !isfinite(rcx) || !isfinite(rcy) || !isfinite(roi.weight)) {
+                continue;
+            }
+            const float dx = (px - rcx) / rx;
+            const float dy = (py - rcy) / ry;
             const float dist = roi.is_box ? fmaxf(fabsf(dx), fabsf(dy)) : hypotf(dx, dy);
+            if (!isfinite(dist)) continue;
             const float wr = (1.0f - v4_smoothstep(0.82f, 1.02f, dist)) * fminf(fmaxf(roi.weight, 0.0f), 1.0f);
             w = fmaxf(w, wr);
         }
@@ -4147,15 +4178,17 @@ FDIT_DEV float2 v4_box_muller(uint32_t gx, uint32_t gy, uint32_t seed) {
 }
 
 /* Final fused kernel: RL contrast-proportional halo clamp + gamut-safe Oklab writeback +
- * perceptually calibrated 1-px Bayer shot noise (Y^0.62, <=8% chroma) + soft highlight shoulder. */
+ * perceptually calibrated 1-px Bayer shot noise (Y^0.62, <=8% chroma) + soft highlight shoulder.
+ * Note: rgb_in and rgb_out may legally alias (e.g. V4.1 supersample writes MKS2021 output into
+ * d_out and finishes in-place pointwise), so neither carries __restrict__ or uses __ldg. */
 __global__ static void v4_finish_kernel(
-    const float* __restrict__ rgb_in,
+    const float* rgb_in,
     const float* __restrict__ Y_obs,
     const float* __restrict__ Y_k,
     const float* __restrict__ L0_plane,
     const float* __restrict__ c_focus,
     const float* __restrict__ c_skin,
-    float* __restrict__ rgb_out,
+    float* rgb_out,
     int32_t W, int32_t H, int32_t cw, int32_t ch,
     int32_t did_rl, float rl_halo_cap, float rl_halo_span_frac,
     int32_t enable_noise, float sigma_0, float gamma_y, float read_floor,
@@ -4168,9 +4201,9 @@ __global__ static void v4_finish_kernel(
     if (x >= W || y >= H) return;
     const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
     const size_t p3 = i * 3u;
-    float r = v4_clamp01(__ldg(&rgb_in[p3 + 0u]));
-    float g = v4_clamp01(__ldg(&rgb_in[p3 + 1u]));
-    float b = v4_clamp01(__ldg(&rgb_in[p3 + 2u]));
+    float r = v4_clamp01(rgb_in[p3 + 0u]);
+    float g = v4_clamp01(rgb_in[p3 + 1u]);
+    float b = v4_clamp01(rgb_in[p3 + 2u]);
 
     if (did_rl) {
         const float yo = __ldg(&Y_obs[i]);
@@ -4323,9 +4356,18 @@ static inline float host_median9(float v[9]) {
 }
 
 static inline float host_smoothstep(float lo, float hi, float x) {
+    if (!std::isfinite(x)) return 0.0f;
     const float d = std::max(hi - lo, 1e-8f);
     const float t = std::min(std::max((x - lo) / d, 0.0f), 1.0f);
     return t * t * (3.0f - 2.0f * t);
+}
+
+static inline bool v4_valid_face_roi(const FditFaceRoi& roi) {
+    return std::isfinite(roi.x0) && std::isfinite(roi.y0) &&
+           std::isfinite(roi.x1) && std::isfinite(roi.y1) &&
+           std::isfinite(roi.weight) &&
+           (roi.x1 > roi.x0) && (roi.y1 > roi.y0) &&
+           (roi.weight >= 0.0f) && (roi.weight <= 1.0f);
 }
 
 static inline float host_sample_bilinear(const std::vector<float>& img, int32_t W, int32_t H, float fx, float fy) {
@@ -4550,6 +4592,10 @@ FDIT_API size_t fdit_resize_mks2021_ws_bytes(int32_t in_w, int32_t in_h, int32_t
         in_w > kV4MaxDim || in_h > kV4MaxDim || out_w > kV4MaxDim || out_h > kV4MaxDim) {
         return 0u;
     }
+    if (static_cast<int64_t>(in_w) > 64LL * static_cast<int64_t>(out_w) ||
+        static_cast<int64_t>(in_h) > 64LL * static_cast<int64_t>(out_h)) {
+        return 0u;
+    }
     if (in_w == out_w && in_h == out_h) return 256u;
     size_t tv_b = 0u, out_b = 0u, a0 = 0u, a1 = 0u, tot = 0u;
     if (!v4_safe_mul(static_cast<size_t>(out_h), static_cast<size_t>(in_w), tv_b) ||
@@ -4581,6 +4627,11 @@ FDIT_API int32_t fdit_resize_mks2021_linear_f32(
 {
     try {
         if (!d_in_rgb_f32 || !d_out_rgb_f32) return FDIT_OPT_ERR_ARG;
+        if ((reinterpret_cast<uintptr_t>(d_in_rgb_f32) & 3u) != 0u ||
+            (reinterpret_cast<uintptr_t>(d_out_rgb_f32) & 3u) != 0u ||
+            (d_ws != nullptr && (reinterpret_cast<uintptr_t>(d_ws) & 15u) != 0u)) {
+            return FDIT_OPT_ERR_ARG;
+        }
         if (!std::isfinite(ar_strength) || ar_strength < 0.0f || ar_strength > 1.0f ||
             !std::isfinite(ar_overshoot) || ar_overshoot < 0.0f) {
             return FDIT_OPT_ERR_ARG;
@@ -4663,6 +4714,12 @@ FDIT_API int32_t fdit_darkroom_optical_v4_f32(
 {
     try {
         if (!d_in_rgb_f32 || !d_out_rgb_f32) return FDIT_OPT_ERR_ARG;
+        if ((reinterpret_cast<uintptr_t>(d_in_rgb_f32) & 3u) != 0u ||
+            (reinterpret_cast<uintptr_t>(d_out_rgb_f32) & 3u) != 0u ||
+            (d_optional_ref_rgb_f32 != nullptr && (reinterpret_cast<uintptr_t>(d_optional_ref_rgb_f32) & 3u) != 0u) ||
+            (d_ws != nullptr && (reinterpret_cast<uintptr_t>(d_ws) & 15u) != 0u)) {
+            return FDIT_OPT_ERR_ARG;
+        }
         const bool do_resize = (in_w != out_w || in_h != out_h);
         size_t o_p = 0u, pb = 0u, o_st = 0u, o_stt = 0u, o_rm = 0u;
         size_t o_c = 0u, cpb = 0u, o_s = 0u, mks_ws = 0u, need = 0u;
@@ -4701,6 +4758,11 @@ FDIT_API int32_t fdit_darkroom_optical_v4_f32(
         /* Validate all scalar floats for finiteness & safe ranges. */
         if (!std::isfinite(cfg.despike_dgr_thresh) || !std::isfinite(cfg.despike_dgb_thresh) ||
             !std::isfinite(cfg.st_sigma_d) || !std::isfinite(cfg.st_sigma_i) ||
+            !std::isfinite(cfg.coh_e_lo) || !std::isfinite(cfg.coh_e_hi) ||
+            !std::isfinite(cfg.edge_e_lo) || !std::isfinite(cfg.edge_e_hi) ||
+            !std::isfinite(cfg.corner_lam2_lo) || !std::isfinite(cfg.corner_lam2_hi) ||
+            !std::isfinite(cfg.corner_ratio_lo) || !std::isfinite(cfg.corner_ratio_hi) ||
+            !std::isfinite(cfg.weave_ortho_lo) || !std::isfinite(cfg.weave_ortho_hi) ||
             !std::isfinite(cfg.guided_eps) || !std::isfinite(cfg.chroma_lock_sigma) ||
             !std::isfinite(cfg.chroma_moire_strength) || !std::isfinite(cfg.chroma_moire_floor) ||
             !std::isfinite(cfg.chroma_accent_protect) ||
@@ -4723,10 +4785,40 @@ FDIT_API int32_t fdit_darkroom_optical_v4_f32(
             !std::isfinite(cfg.highlight_shoulder_knee)) {
             return FDIT_OPT_ERR_ARG;
         }
+        if (cfg.despike_dgr_thresh < 0.0f || cfg.despike_dgb_thresh < 0.0f ||
+            cfg.st_sigma_d < 0.0f || cfg.st_sigma_i < 0.0f ||
+            cfg.coh_e_lo < 0.0f || cfg.coh_e_hi < 0.0f ||
+            cfg.edge_e_lo < 0.0f || cfg.edge_e_hi < 0.0f ||
+            cfg.corner_lam2_lo < 0.0f || cfg.corner_lam2_hi < 0.0f ||
+            cfg.corner_ratio_lo < 0.0f || cfg.corner_ratio_hi < 0.0f ||
+            cfg.weave_ortho_lo < 0.0f || cfg.weave_ortho_hi < 0.0f ||
+            cfg.guided_eps < 0.0f || cfg.chroma_lock_sigma < 0.0f ||
+            cfg.chroma_moire_strength < 0.0f || cfg.chroma_moire_floor < 0.0f ||
+            cfg.chroma_accent_protect < 0.0f ||
+            cfg.d2_sigma_mult < 0.0f || cfg.d2_thresh_cap < 0.0f ||
+            cfg.subject_d2_gain < 0.0f || cfg.subject_d2_cap < 0.0f ||
+            cfg.skin_d2_gain < 0.0f || cfg.skin_d3_gain < 0.0f ||
+            cfg.skin_d1_gain < 0.0f || cfg.bokeh_d2_max < 0.0f ||
+            cfg.d1_bokeh_gain < 0.0f || cfg.subject_d3_gain < 0.0f ||
+            cfg.bokeh_d3_max < 0.0f || cfg.skin_wb_strength < 0.0f ||
+            cfg.skin_area_cap < 0.0f ||
+            cfg.rl_sigma < 0.0f || cfg.rl_noise_lo_mult < 0.0f ||
+            cfg.rl_noise_hi_mult < 0.0f || cfg.rl_halo_cap < 0.0f ||
+            cfg.rl_halo_span_frac < 0.0f || cfg.rl_strength < 0.0f ||
+            cfg.noise_sigma_0 < 0.0f || cfg.noise_gamma < 0.0f || cfg.noise_gamma > 4.0f ||
+            cfg.noise_read_floor < 0.0f ||
+            cfg.noise_gain_r < 0.0f || cfg.noise_gain_g < 0.0f || cfg.noise_gain_b < 0.0f ||
+            cfg.noise_luma_frac < 0.0f || cfg.noise_bokeh_mult < 0.0f || cfg.noise_skin_mult < 0.0f ||
+            cfg.highlight_shoulder_knee < 0.0f) {
+            return FDIT_OPT_ERR_ARG;
+        }
         if (cfg.skin_mode < FDIT_SKIN_OFF || cfg.skin_mode > FDIT_SKIN_FACE_ROI) return FDIT_OPT_ERR_ARG;
         if (cfg.skin_mode == FDIT_SKIN_FACE_ROI) {
             if (cfg.num_face_rois < 0 || cfg.num_face_rois > kV4MaxRois) return FDIT_OPT_ERR_ARG;
             if (cfg.num_face_rois > 0 && !cfg.face_rois) return FDIT_OPT_ERR_ARG;
+            for (int32_t r = 0; r < cfg.num_face_rois; ++r) {
+                if (!v4_valid_face_roi(cfg.face_rois[r])) return FDIT_OPT_ERR_ARG;
+            }
         }
         if (cfg.rl_iters < 0 || cfg.rl_iters > 8) return FDIT_OPT_ERR_ARG;
         if (cfg.mks_ar_strength < 0.0f || cfg.mks_ar_strength > 1.0f || cfg.mks_ar_overshoot < 0.0f) {
@@ -4851,9 +4943,11 @@ FDIT_API int32_t fdit_darkroom_optical_v4_f32(
         v4_ds4_lab_e_kernel<<<g_c, b16, 0, stream>>>(p_L0, p_a0, p_b0, p_st, c_L, c_a, c_b, c_E, in_w, in_h, cw, ch);
         /* CoC focus envelope */
         v4_coarse_focus_grad_kernel<<<g_c, b16, 0, stream>>>(c_L, c_E, c_vd1, cw, ch, scale);
-        launch_gauss_coarse(c_vd1, c_tmp1, c_vd2, cw, ch, 5.0f * scale, stream);   /* ~20 px native */
-        launch_gauss_coarse(c_vd1, c_tmp1, c_vd3, cw, ch, 12.0f * scale, stream);  /* ~48 px native */
-        launch_gauss_coarse(c_L,   c_tmp1, c_tmp2, cw, ch, 4.0f * scale, stream);  /* ~16 px luma */
+        if (launch_gauss_coarse(c_vd1, c_tmp1, c_vd2, cw, ch, 5.0f * scale, stream) != cudaSuccess ||
+            launch_gauss_coarse(c_vd1, c_tmp1, c_vd3, cw, ch, 12.0f * scale, stream) != cudaSuccess ||
+            launch_gauss_coarse(c_L,   c_tmp1, c_tmp2, cw, ch, 4.0f * scale, stream) != cudaSuccess) {
+            return FDIT_OPT_ERR_CUDA;
+        }
         v4_coarse_focus_combine_kernel<<<static_cast<uint32_t>((nc + 255) / 256), 256u, 0, stream>>>(
             c_vd2, c_vd3, c_tmp2, c_E, c_focus, nc);
 
@@ -4863,16 +4957,21 @@ FDIT_API int32_t fdit_darkroom_optical_v4_f32(
             c_tmp2, (cfg.skin_mode == FDIT_SKIN_AUTO_WB) ? d_skin_sum : nullptr,
             cw, ch, in_w, in_h, out_w, out_h, cfg.skin_mode);
         if (cfg.skin_mode == FDIT_SKIN_AUTO_WB) {
-            launch_gauss_coarse(c_tmp2, c_tmp1, c_skin, cw, ch, 1.125f * scale, stream);
+            if (launch_gauss_coarse(c_tmp2, c_tmp1, c_skin, cw, ch, 1.125f * scale, stream) != cudaSuccess) {
+                return FDIT_OPT_ERR_CUDA;
+            }
             v4_skin_area_damp_kernel<<<static_cast<uint32_t>((nc + 255) / 256), 256u, 0, stream>>>(
                 c_skin, d_skin_sum, nc, cfg.skin_area_cap);
         } else {
-            (void)cudaMemcpyAsync(c_skin, c_tmp2, static_cast<size_t>(nc) * sizeof(float),
-                                  cudaMemcpyDeviceToDevice, stream);
+            if (cudaMemcpyAsync(c_skin, c_tmp2, static_cast<size_t>(nc) * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                return FDIT_OPT_ERR_CUDA;
+            }
         }
 
         /* Stage 5: 3-level A-Trous B3-spline wavelet + Q25 MAD BayesShrink (single pass!). */
-        const float sig_d_low_c = std::max(0.25f, (cfg.chroma_lock_sigma * scale) * 0.25f);
+        const double sig_d_low_cd = (static_cast<double>(cfg.chroma_lock_sigma) * static_cast<double>(scale)) * 0.25;
+        const float sig_d_low_c = std::max(0.25f, static_cast<float>(std::min(sig_d_low_cd, 1e38)));
         /* Always compute sig_d1..d3 so RL noise gate gets true image noise floor even if wavelet=0! */
         v4_atrous_h_kernel<<<g_in, b32x8, 0, stream>>>(p_L0, p_t4, in_w, in_h, 1);
         v4_atrous_v_kernel<<<g_in, b32x8, 0, stream>>>(p_t4, p_t1, in_w, in_h, 1); /* c1 */
@@ -4896,9 +4995,11 @@ FDIT_API int32_t fdit_darkroom_optical_v4_f32(
         float* p_L_clean = p_t4;
         if (cfg.enable_wavelet_denoise) {
             v4_ds4_bandvar_kernel<<<g_c, b16, 0, stream>>>(p_L0, p_t1, p_t2, p_t3, c_vd1, c_vd2, c_vd3, in_w, in_h, cw, ch);
-            launch_gauss_coarse(c_vd1, c_tmp1, c_vd1, cw, ch, 0.90f, stream); /* ~3.5 px */
-            launch_gauss_coarse(c_vd2, c_tmp1, c_vd2, cw, ch, 1.40f, stream); /* ~5.5 px */
-            launch_gauss_coarse(c_vd3, c_tmp1, c_vd3, cw, ch, 2.25f, stream); /* ~9.0 px */
+            if (launch_gauss_coarse(c_vd1, c_tmp1, c_vd1, cw, ch, 0.90f, stream) != cudaSuccess ||
+                launch_gauss_coarse(c_vd2, c_tmp1, c_vd2, cw, ch, 1.40f, stream) != cudaSuccess ||
+                launch_gauss_coarse(c_vd3, c_tmp1, c_vd3, cw, ch, 2.25f, stream) != cudaSuccess) {
+                return FDIT_OPT_ERR_CUDA;
+            }
             v4_wavelet_reconstruct_kernel<<<g_in, b32x8, 0, stream>>>(
                 p_L0, p_t1, p_t2, p_t3, p_st, c_focus, c_skin, c_vd1, c_vd2, c_vd3, d_sigmas,
                 p_L_clean, in_w, in_h, cw, ch,
@@ -4913,14 +5014,18 @@ FDIT_API int32_t fdit_darkroom_optical_v4_f32(
 
         /* Stage 3 & 4: Low-freq chroma lock (sig_low=9*scale) + L-guided chroma NR. */
         if (cfg.enable_chroma_filter) {
-            launch_gauss_coarse(c_a, c_tmp1, c_a, cw, ch, sig_d_low_c, stream);
-            launch_gauss_coarse(c_b, c_tmp1, c_b, cw, ch, sig_d_low_c, stream);
+            if (launch_gauss_coarse(c_a, c_tmp1, c_a, cw, ch, sig_d_low_c, stream) != cudaSuccess ||
+                launch_gauss_coarse(c_b, c_tmp1, c_b, cw, ch, sig_d_low_c, stream) != cudaSuccess) {
+                return FDIT_OPT_ERR_CUDA;
+            }
             if (d_optional_ref_rgb_f32) {
                 v4_ds4_ref_ab_kernel<<<g_c, b16, 0, stream>>>(
                     d_optional_ref_rgb_f32, ref_w, ref_h, cfg.input_is_srgb != 0 ? 1 : 0,
                     c_aref, c_bref, cw, ch);
-                launch_gauss_coarse(c_aref, c_tmp1, c_aref, cw, ch, sig_d_low_c, stream);
-                launch_gauss_coarse(c_bref, c_tmp1, c_bref, cw, ch, sig_d_low_c, stream);
+                if (launch_gauss_coarse(c_aref, c_tmp1, c_aref, cw, ch, sig_d_low_c, stream) != cudaSuccess ||
+                    launch_gauss_coarse(c_bref, c_tmp1, c_bref, cw, ch, sig_d_low_c, stream) != cudaSuccess) {
+                    return FDIT_OPT_ERR_CUDA;
+                }
             } else {
                 c_aref = c_a;
                 c_bref = c_b;
@@ -5038,14 +5143,21 @@ FDIT_API int32_t fdit_optical_rubric_eval_rgb_f32(
     FditOpticalRubric* out_rubric)
 {
     try {
-        if (!host_rgb_f32 || !out_rubric || width <= 0 || height <= 0 ||
+        if (!host_rgb_f32 || !out_rubric ||
+            (reinterpret_cast<uintptr_t>(host_rgb_f32) & 3u) != 0u ||
+            width <= 0 || height <= 0 ||
             width > kV4MaxDim || height > kV4MaxDim) {
             return FDIT_OPT_ERR_ARG;
         }
         if (skin_mode < FDIT_SKIN_OFF || skin_mode > FDIT_SKIN_FACE_ROI) return FDIT_OPT_ERR_ARG;
-        if (skin_mode == FDIT_SKIN_FACE_ROI && (num_face_rois < 0 || num_face_rois > kV4MaxRois ||
-                                                (num_face_rois > 0 && !face_rois))) {
-            return FDIT_OPT_ERR_ARG;
+        if (skin_mode == FDIT_SKIN_FACE_ROI) {
+            if (num_face_rois < 0 || num_face_rois > kV4MaxRois ||
+                (num_face_rois > 0 && !face_rois)) {
+                return FDIT_OPT_ERR_ARG;
+            }
+            for (int32_t r = 0; r < num_face_rois; ++r) {
+                if (!v4_valid_face_roi(face_rois[r])) return FDIT_OPT_ERR_ARG;
+            }
         }
         int32_t x0 = 0, y0 = 0, x1 = width, y1 = height;
         if (roi_xyxy) {
@@ -5316,10 +5428,17 @@ FDIT_API int32_t fdit_optical_rubric_eval_rgb_f32(
                         const FditFaceRoi& roi = face_rois[r];
                         const float rx = 0.5f * (roi.x1 - roi.x0);
                         const float ry = 0.5f * (roi.y1 - roi.y0);
-                        if (rx <= 0.0f || ry <= 0.0f || roi.weight <= 0.0f) continue;
-                        const float dx = (px - 0.5f * (roi.x0 + roi.x1)) / rx;
-                        const float dy = (py - 0.5f * (roi.y0 + roi.y1)) / ry;
+                        const float rcx = 0.5f * (roi.x0 + roi.x1);
+                        const float rcy = 0.5f * (roi.y0 + roi.y1);
+                        if (!(rx > 0.0f && ry > 0.0f && roi.weight > 0.0f) ||
+                            !std::isfinite(rx) || !std::isfinite(ry) ||
+                            !std::isfinite(rcx) || !std::isfinite(rcy) || !std::isfinite(roi.weight)) {
+                            continue;
+                        }
+                        const float dx = (px - rcx) / rx;
+                        const float dy = (py - rcy) / ry;
                         const float dist = roi.is_box ? std::max(std::fabs(dx), std::fabs(dy)) : std::hypot(dx, dy);
+                        if (!std::isfinite(dist)) continue;
                         const float wr = (1.0f - host_smoothstep(0.82f, 1.02f, dist)) *
                                          std::min(std::max(roi.weight, 0.0f), 1.0f);
                         w = std::max(w, wr);

@@ -180,6 +180,108 @@ static void test_api_guards() {
     FditOpticalRubric rub{};
     chk(fdit_optical_rubric_eval_rgb_f32(nullptr, 8, 8, 0, nullptr, FDIT_SKIN_OFF, nullptr, 0, &rub) == FDIT_OPT_ERR_ARG,
         "rubric rejects nullptr image");
+
+    /* [P1-2] Misaligned d_ws (+4 B / +1 B) and misaligned float* image pointer rejected */
+    {
+        DevBuf ws_big, img_a, img_b;
+        const size_t wsb_v4 = fdit_darkroom_optical_v4_ws_bytes(16, 16, 16, 16);
+        const size_t wsb_mk = fdit_resize_mks2021_ws_bytes(16, 16, 8, 8);
+        const size_t wsb_ds = fdit_vae_despike_ws_bytes(16, 16, FDIT_DESPIKE_ISOLATED_8N);
+        chk(wsb_ds >= 16u * 16u * 3u * sizeof(float) && (wsb_ds & 255u) == 0u,
+            "despike ISOLATED_8N ws_bytes returns 256-B aligned rgb_bytes");
+        chk(ws_big.alloc(std::max(wsb_v4, wsb_ds) + 64u) &&
+            img_a.alloc(16u * 16u * 3u * sizeof(float) + 16u) &&
+            img_b.alloc(16u * 16u * 3u * sizeof(float) + 16u), "alloc alignment test bufs");
+        void* ws_p4 = static_cast<void*>(ws_big.u8() + 4u);
+        void* ws_p1 = static_cast<void*>(ws_big.u8() + 1u);
+        const float* img_p1 = reinterpret_cast<const float*>(img_a.u8() + 1u);
+        chk(fdit_vae_despike_rgb_f32(img_a.f32(), img_a.f32(), 16, 16, nullptr, ws_p4, wsb_ds, nullptr, nullptr) == FDIT_OPT_ERR_ARG &&
+            fdit_vae_despike_rgb_f32(img_a.f32(), img_a.f32(), 16, 16, nullptr, ws_p1, wsb_ds, nullptr, nullptr) == FDIT_OPT_ERR_ARG &&
+            fdit_vae_despike_rgb_f32(img_p1, img_b.f32(), 16, 16, nullptr, nullptr, 0u, nullptr, nullptr) == FDIT_OPT_ERR_ARG &&
+            fdit_vae_despike_rgb_f32(img_a.f32(), img_a.f32(), 16, 16, nullptr, ws_big.p, 16u, nullptr, nullptr) == FDIT_OPT_ERR_ARG,
+            "despike rejects +4B/+1B misaligned d_ws, misaligned float*, & undersized in-place d_ws");
+        chk(fdit_resize_mks2021_linear_f32(img_a.f32(), 16, 16, img_b.f32(), 8, 8, 1.0f, 0.01f, ws_p4, wsb_mk, nullptr) == FDIT_OPT_ERR_ARG &&
+            fdit_resize_mks2021_linear_f32(img_a.f32(), 16, 16, img_b.f32(), 8, 8, 1.0f, 0.01f, ws_p1, wsb_mk, nullptr) == FDIT_OPT_ERR_ARG,
+            "mks2021 rejects +4B/+1B misaligned d_ws");
+        FditOpticalV4Config vc_ok{};
+        fdit_optical_v4_default_config(&vc_ok, FDIT_OPT_PRESET_V3_FAST);
+        chk(fdit_darkroom_optical_v4_f32(img_a.f32(), 16, 16, nullptr, 0, 0, img_b.f32(), 16, 16, &vc_ok, ws_p4, wsb_v4, nullptr) == FDIT_OPT_ERR_ARG &&
+            fdit_darkroom_optical_v4_f32(img_a.f32(), 16, 16, nullptr, 0, 0, img_b.f32(), 16, 16, &vc_ok, ws_p1, wsb_v4, nullptr) == FDIT_OPT_ERR_ARG &&
+            fdit_darkroom_optical_v4_f32(img_p1, 16, 16, nullptr, 0, 0, img_b.f32(), 16, 16, &vc_ok, ws_big.p, wsb_v4, nullptr) == FDIT_OPT_ERR_ARG,
+            "optical_v4 rejects +4B/+1B misaligned d_ws & misaligned float*");
+
+        /* [P1-4] NaN/invalid FditFaceRoi + 10 newly checked config floats + gamma cap + sigma=1e38f */
+        FditFaceRoi bad_roi_nan{qnan, 0.0f, 10.0f, 10.0f, 1.0f, 0};
+        FditFaceRoi bad_roi_inv{10.0f, 0.0f, 5.0f, 10.0f, 1.0f, 0};
+        FditFaceRoi bad_roi_wt{0.0f, 0.0f, 10.0f, 10.0f, 1.5f, 0};
+        vc_ok.skin_mode = FDIT_SKIN_FACE_ROI;
+        vc_ok.num_face_rois = 1;
+        vc_ok.face_rois = &bad_roi_nan;
+        const bool roi_rej_nan = (fdit_darkroom_optical_v4_f32(img_a.f32(), 16, 16, nullptr, 0, 0, img_b.f32(), 16, 16, &vc_ok, ws_big.p, wsb_v4, nullptr) == FDIT_OPT_ERR_ARG);
+        vc_ok.face_rois = &bad_roi_inv;
+        const bool roi_rej_inv = (fdit_darkroom_optical_v4_f32(img_a.f32(), 16, 16, nullptr, 0, 0, img_b.f32(), 16, 16, &vc_ok, ws_big.p, wsb_v4, nullptr) == FDIT_OPT_ERR_ARG);
+        vc_ok.face_rois = &bad_roi_wt;
+        const bool roi_rej_wt = (fdit_darkroom_optical_v4_f32(img_a.f32(), 16, 16, nullptr, 0, 0, img_b.f32(), 16, 16, &vc_ok, ws_big.p, wsb_v4, nullptr) == FDIT_OPT_ERR_ARG);
+        std::vector<float> h_zero(16u * 16u * 3u, 0.25f);
+        const bool rub_rej_nan = (fdit_optical_rubric_eval_rgb_f32(h_zero.data(), 16, 16, 0, nullptr, FDIT_SKIN_FACE_ROI, &bad_roi_nan, 1, &rub) == FDIT_OPT_ERR_ARG);
+        chk(roi_rej_nan && roi_rej_inv && roi_rej_wt && rub_rej_nan,
+            "optical_v4 & rubric reject NaN/inverted/out-of-range FditFaceRoi");
+
+        float FditOpticalV4Config::* const ten_fields[10] = {
+            &FditOpticalV4Config::coh_e_lo, &FditOpticalV4Config::coh_e_hi,
+            &FditOpticalV4Config::edge_e_lo, &FditOpticalV4Config::edge_e_hi,
+            &FditOpticalV4Config::corner_lam2_lo, &FditOpticalV4Config::corner_lam2_hi,
+            &FditOpticalV4Config::corner_ratio_lo, &FditOpticalV4Config::corner_ratio_hi,
+            &FditOpticalV4Config::weave_ortho_lo, &FditOpticalV4Config::weave_ortho_hi,
+        };
+        int rej10 = 0;
+        for (int k = 0; k < 10; ++k) {
+            FditOpticalV4Config t_nan{}, t_neg{};
+            fdit_optical_v4_default_config(&t_nan, FDIT_OPT_PRESET_V3_FAST);
+            fdit_optical_v4_default_config(&t_neg, FDIT_OPT_PRESET_V3_FAST);
+            t_nan.*(ten_fields[k]) = qnan;
+            t_neg.*(ten_fields[k]) = -0.01f;
+            if (fdit_darkroom_optical_v4_f32(img_a.f32(), 16, 16, nullptr, 0, 0, img_b.f32(), 16, 16, &t_nan, ws_big.p, wsb_v4, nullptr) == FDIT_OPT_ERR_ARG &&
+                fdit_darkroom_optical_v4_f32(img_a.f32(), 16, 16, nullptr, 0, 0, img_b.f32(), 16, 16, &t_neg, ws_big.p, wsb_v4, nullptr) == FDIT_OPT_ERR_ARG) {
+                ++rej10;
+            }
+        }
+        FditOpticalV4Config t_cap{}, t_gam{};
+        fdit_optical_v4_default_config(&t_cap, FDIT_OPT_PRESET_V3_FAST);
+        fdit_optical_v4_default_config(&t_gam, FDIT_OPT_PRESET_V3_FAST);
+        t_cap.d2_thresh_cap = -0.1f;
+        t_gam.noise_gamma = 5.0f;
+        chk(rej10 == 10 &&
+            fdit_darkroom_optical_v4_f32(img_a.f32(), 16, 16, nullptr, 0, 0, img_b.f32(), 16, 16, &t_cap, ws_big.p, wsb_v4, nullptr) == FDIT_OPT_ERR_ARG &&
+            fdit_darkroom_optical_v4_f32(img_a.f32(), 16, 16, nullptr, 0, 0, img_b.f32(), 16, 16, &t_gam, ws_big.p, wsb_v4, nullptr) == FDIT_OPT_ERR_ARG,
+            "optical_v4 rejects NaN/negative on all 10 tensor/weave floats, neg d2_thresh_cap & noise_gamma>4");
+
+        cudaMemcpy(img_a.p, h_zero.data(), h_zero.size() * sizeof(float), cudaMemcpyHostToDevice);
+        FditOpticalV4Config t_huge{};
+        fdit_optical_v4_default_config(&t_huge, FDIT_OPT_PRESET_V3_FAST);
+        t_huge.chroma_lock_sigma = 1e38f;
+        t_huge.st_sigma_d = 1e38f;
+        t_huge.st_sigma_i = 1e38f;
+        t_huge.rl_sigma = 1e38f;
+        const int32_t rc_huge = fdit_darkroom_optical_v4_f32(
+            img_a.f32(), 16, 16, nullptr, 0, 0, img_b.f32(), 16, 16, &t_huge, ws_big.p, wsb_v4, nullptr);
+        std::vector<float> h_huge(16u * 16u * 3u);
+        cudaMemcpy(h_huge.data(), img_b.p, h_huge.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        bool all_fin = true;
+        for (float v : h_huge) if (!std::isfinite(v)) { all_fin = false; break; }
+        chk(rc_huge == FDIT_OPT_OK && all_fin, "optical_v4 sigma=1e38f safe (0 UB, all outputs finite)");
+
+        /* [P1-6] >64x downscale (4096 -> 16) rejected across Mitchell, MKS2021, and V4.1 */
+        std::vector<uint8_t> dummy_u8(16u, 0u);
+        std::vector<float> dummy_f(16u, 0.0f);
+        chk(fdit_seedvr2_resize_mitchell_rgb8_to_f32(dummy_u8.data(), 4096, 16, dummy_f.data(), 16, 16, 1.0f, 1) == FDIT_OPT_ERR_ARG &&
+            fdit_seedvr2_resize_mitchell_rgb8_to_f32(dummy_u8.data(), 16, 4096, dummy_f.data(), 16, 16, 1.0f, 1) == FDIT_OPT_ERR_ARG &&
+            fdit_resize_mks2021_ws_bytes(4096, 16, 16, 16) == 0u &&
+            fdit_resize_mks2021_linear_f32(img_a.f32(), 4096, 16, img_b.f32(), 16, 16, 1.0f, 0.01f, nullptr, 0u, nullptr) == FDIT_OPT_ERR_ARG &&
+            fdit_darkroom_optical_v4_ws_bytes(4096, 16, 16, 16) == 0u &&
+            fdit_darkroom_optical_v4_f32(img_a.f32(), 4096, 16, nullptr, 0, 0, img_b.f32(), 16, 16, nullptr, nullptr, 0u, nullptr) == FDIT_OPT_ERR_ARG,
+            ">64x single-pass downscale (4096->16) rejected with FDIT_OPT_ERR_ARG");
+    }
 }
 
 /* ---- 2. P5 Despiker (Isolated 1-px Emerald Spikes + 0% FP + Generalized Accent Guard) ---- */
@@ -256,6 +358,46 @@ static void test_p5_despiker() {
     }
     std::printf("    spiky 8N in-place: fixed=%d/40 hits=%llu\n", fixed, static_cast<unsigned long long>(hits_sp));
     chk(fixed >= 39 && hits_sp == 40u, "despike 8N removes >=97.5% isolated spikes with 0 collateral hits");
+
+    /* [P0-1] 2-px spike clump straddling x=31,32 (32x8 CTA boundary): in-place == out-of-place bit-exact! */
+    {
+        std::vector<float> clump = clean;
+        for (int y = 4; y < H - 4; y += 8) {
+            /* Slightly asymmetric 2-px emerald clump across CTA boundary (x=31 in CTA 0, x=32 in CTA 1)
+             * plus vertical CTA boundary pair (y=7, y=8 at x=63, 64). */
+            const size_t ia = static_cast<size_t>(y * W + 31) * 3u;
+            const size_t ib = static_cast<size_t>(y * W + 32) * 3u;
+            clump[ia + 0u] = 0.05f; clump[ia + 1u] = 0.96f; clump[ia + 2u] = 0.08f;
+            clump[ib + 0u] = 0.08f; clump[ib + 1u] = 0.88f; clump[ib + 2u] = 0.10f;
+            const size_t ic = static_cast<size_t>(y * W + 63) * 3u;
+            const size_t id = static_cast<size_t>(y * W + 64) * 3u;
+            clump[ic + 0u] = 0.90f; clump[ic + 1u] = 0.05f; clump[ic + 2u] = 0.90f;
+            clump[id + 0u] = 0.85f; clump[id + 1u] = 0.08f; clump[id + 2u] = 0.85f;
+        }
+        const size_t ws8 = fdit_vae_despike_ws_bytes(W, H, FDIT_DESPIKE_ISOLATED_8N);
+        DevBuf d_ws8, d_ip;
+        chk(d_ws8.alloc(ws8) && d_ip.alloc(n3 * sizeof(float)), "alloc CTA-boundary clump test bufs");
+        for (int ok_imp = 0; ok_imp <= 1; ++ok_imp) {
+            FditVaeDespikeConfig cc{};
+            fdit_vae_despike_default_config(&cc);
+            cc.enable_oklab_impulse = ok_imp;
+            cudaMemcpy(d_in.p, clump.data(), n3 * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_ip.p, clump.data(), n3 * sizeof(float), cudaMemcpyHostToDevice);
+            chk(fdit_vae_despike_rgb_f32(d_in.f32(), d_out.f32(), W, H, &cc, nullptr, 0u, nullptr, nullptr) == FDIT_OPT_OK &&
+                fdit_vae_despike_rgb_f32(d_ip.f32(), d_ip.f32(), W, H, &cc, d_ws8.p, ws8, nullptr, nullptr) == FDIT_OPT_OK,
+                "despike 8N CTA-boundary clump runs ok");
+            std::vector<float> h_oop(n3), h_ip(n3);
+            cudaMemcpy(h_oop.data(), d_out.p, n3 * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_ip.data(), d_ip.p, n3 * sizeof(float), cudaMemcpyDeviceToHost);
+            size_t bit_diffs = 0u;
+            for (size_t i = 0u; i < n3; ++i) {
+                if (std::memcmp(&h_oop[i], &h_ip[i], sizeof(float)) != 0) ++bit_diffs;
+            }
+            chk(bit_diffs == 0u,
+                ok_imp ? "despike 8N (oklab_impulse=1) CTA-boundary clump in-place == out-of-place (0 diffs)"
+                       : "despike 8N (oklab_impulse=0) CTA-boundary clump in-place == out-of-place (0 diffs)");
+        }
+    }
 
     /* Stage-0 V4 multi-pass mode: verify 5x5 vivid cyan/emerald/red/gold accents preserved! */
     cfg.mode = FDIT_DESPIKE_STAGE0_V4;
@@ -448,6 +590,35 @@ static void test_p6_seedvr2() {
                 inside_changed, lh_vec[10], lh_vec[20], max_cg_diff);
     chk(inside_changed == 0u && lh_vec[10] > 5.0f && lh_vec[10] < 11.0f && lh_vec[20] < -5.0f && max_cg_diff < 1e-5f,
         "soft_knee exact 0 change in [-t,+t], compresses outliers smoothly, CPU==GPU");
+
+    /* [P1-3] Extreme knee_width_sigma=1e38f with rms=10.0f & +-Inf -> 0 NaN/Inf on CPU & GPU! */
+    {
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> ext_h(64u, 10.0f);
+        ext_h[0] = 500.0f;
+        ext_h[1] = -500.0f;
+        ext_h[2] = pinf;
+        ext_h[3] = -pinf;
+        ext_h[4] = qnan;
+        std::vector<float> ext_g_in = ext_h;
+        DevBuf d_ext;
+        chk(d_ext.alloc(ext_h.size() * sizeof(float)), "alloc soft_knee extreme buf");
+        cudaMemcpy(d_ext.p, ext_g_in.data(), ext_g_in.size() * sizeof(float), cudaMemcpyHostToDevice);
+        chk(fdit_seedvr2_latent_soft_knee_f32(ext_h.data(), 1, 8, 8, 5.0f, 1e38f, 0, nullptr) == FDIT_OPT_OK &&
+            fdit_seedvr2_latent_soft_knee_f32(d_ext.f32(), 1, 8, 8, 5.0f, 1e38f, 1, nullptr) == FDIT_OPT_OK,
+            "soft_knee knee_width_sigma=1e38f calls ok");
+        std::vector<float> ext_g(64u);
+        cudaMemcpy(ext_g.data(), d_ext.p, ext_g.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        size_t bad_h = 0u, bad_g = 0u, diff_hg = 0u;
+        for (size_t i = 0u; i < 64u; ++i) {
+            if (!std::isfinite(ext_h[i])) ++bad_h;
+            if (!std::isfinite(ext_g[i])) ++bad_g;
+            if (ext_h[i] != ext_g[i]) ++diff_hg;
+        }
+        chk(bad_h == 0u && bad_g == 0u && diff_hg == 0u && ext_h[0] == 500.0f && ext_h[1] == -500.0f && ext_h[4] == 0.0f,
+            "soft_knee knee_width_sigma=1e38f, rms~10 & +-Inf/NaN produces 0 NaN/Inf (CPU==GPU)");
+    }
 }
 
 /* ---- 5. P7 V4.1 Fix #1: Ivory Cross-Hatch Linen Weave vs Dark Bokeh Worms ---- */
@@ -903,12 +1074,15 @@ static void test_graph_leak_and_bench() {
         cudaMemsetAsync(d_in.p, 0, d_in.sz, stream);
         cudaStreamSynchronize(stream);
 
+        FditVaeDespikeConfig dc_ok{};
+        fdit_vae_despike_default_config(&dc_ok);
+        dc_ok.enable_oklab_impulse = 1;
         FditOpticalV4Config vc{};
         fdit_optical_v4_default_config(&vc, FDIT_OPT_PRESET_V41_SUPERSAMPLE);
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
-        int32_t rc1 = fdit_vae_despike_rgb_f32(d_in.f32(), d_in.f32(), iw, ih, nullptr, nullptr, 0, nullptr, stream);
+        int32_t rc1 = fdit_vae_despike_rgb_f32(d_in.f32(), d_in.f32(), iw, ih, &dc_ok, d_ws.p, wsb, nullptr, stream);
         int32_t rc2 = fdit_darkroom_optical_v4_f32(d_in.f32(), iw, ih, nullptr, 0, 0, d_out.f32(), ow, oh, &vc, d_ws.p, wsb, stream);
         int32_t rc3 = fdit_quantize_rgb_f32_to_u8_tpdf(d_out.f32(), d_u8.u8(), ow, oh, 1, 0, 0, 1u, FDIT_DITHER_TPDF_PHILOX, stream);
         cudaError_t ce2 = cudaStreamEndCapture(stream, &graph);
@@ -919,7 +1093,7 @@ static void test_graph_leak_and_bench() {
         if (graph) cudaGraphDestroy(graph);
         chk(ce == cudaSuccess && ce2 == cudaSuccess && ce3 == cudaSuccess && ce4 == cudaSuccess &&
             rc1 == FDIT_OPT_OK && rc2 == FDIT_OPT_OK && rc3 == FDIT_OPT_OK,
-            "CUDA-Graph capture & replay of despike + V4.1 optical + TPDF quantize succeeds");
+            "CUDA-Graph capture & replay of in-place despike (oklab_impulse=1, d_ws) + V4.1 optical + TPDF succeeds");
     }
 
     /* 3-cycle [0, 0, 0] B VRAM leak check (transient auto-ws path!) */
@@ -969,11 +1143,14 @@ static void test_graph_leak_and_bench() {
         cudaStreamSynchronize(stream);
 
         FditVaeDespikeConfig dc{}; fdit_vae_despike_default_config(&dc);
-        bench("P5 despike 8N in-place (832x1216 1MP)", 20, [&]() {
-            fdit_vae_despike_rgb_f32(d_6.f32(), d_6.f32(), 832, 1216, &dc, nullptr, 0, nullptr, stream);
+        bench("P5 despike 8N in-place w/ d_ws (1MP)", 20, [&]() {
+            fdit_vae_despike_rgb_f32(d_6.f32(), d_6.f32(), 832, 1216, &dc, d_ws.p, ws_v4, nullptr, stream);
         });
-        bench("P5 despike 8N in-place (2048x2944 6MP)", 10, [&]() {
-            fdit_vae_despike_rgb_f32(d_6.f32(), d_6.f32(), W6, H6, &dc, nullptr, 0, nullptr, stream);
+        bench("P5 despike 8N in-place w/ d_ws (6MP)", 10, [&]() {
+            fdit_vae_despike_rgb_f32(d_6.f32(), d_6.f32(), W6, H6, &dc, d_ws.p, ws_v4, nullptr, stream);
+        });
+        bench("P5 despike 8N out-of-place (6MP)", 10, [&]() {
+            fdit_vae_despike_rgb_f32(d_6.f32(), d_s.f32(), W6, H6, &dc, nullptr, 0, nullptr, stream);
         });
         bench("P5 TPDF Philox quant (2048x2944 6MP)", 10, [&]() {
             fdit_quantize_rgb_f32_to_u8_tpdf(d_6.f32(), d_u8.u8(), W6, H6, 1, 0, 0, 101u, FDIT_DITHER_TPDF_PHILOX, stream);
