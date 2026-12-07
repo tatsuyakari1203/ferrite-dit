@@ -265,9 +265,9 @@ typedef struct FditSeedVr2UpscaleParams {
     int32_t target_width;            /* Target width before floor-to-even (<=0 keeps in_w) */
     int32_t target_height;           /* Target height before floor-to-even (<=0 keeps in_h) */
     uint64_t seed;                   /* Deterministic Box-Muller N(0,I) noise seed */
-    float noise_scale;               /* <=0 defaults to 1.0f */
+    float noise_scale;               /* <0 defaults to 1.0f (exact 0.0f honored) */
     int32_t color_fix;               /* FDIT_SVR2_COLOR_* (default LAB=3) */
-    float lab_lum_weight;            /* <=0 defaults to 0.8f */
+    float lab_lum_weight;            /* <0 defaults to 0.8f (exact 0.0f honored) */
     int32_t residency_mode;          /* FDIT_SVR2_MODE_* (default AUTO=0) */
     int32_t hybrid_resident_blocks;  /* Used only for MODE_HYBRID */
     int32_t attn_mode;               /* FDIT_SVR2_ATTN_FA2 (0) or SAGE_INT8 (1) */
