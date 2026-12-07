@@ -8,7 +8,7 @@ param(
     [string]$Archs = "86;89;120",
     [string]$BuildDir = "build-win",
     [string]$Config = "Release",
-    [int]$ExpectedExports = 189
+    [int]$ExpectedExports = 197
 )
 
 $ErrorActionPreference = "Stop"

@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -273,6 +274,17 @@ void test_soft_inpaint_step() {
           "smooth cosine values at m=0.4/0.6: %.4f / %.4f", h_out[4], h_out[6]);
     CHECK(std::fabs(h_out[10] - 10.0f) < 1e-6f, "m=1 must take x_pred=10 (got %.5f)", h_out[10]);
     CHECK(std::fabs(bf16_to_f32(h_bf[5]) - 5.0f) < 0.05f, "bf16 parity mismatch");
+    /* [P2-4] NaN/Inf in x_src and noise are sanitized cleanly */
+    h_src[0] = std::numeric_limits<float>::quiet_NaN();
+    h_noise[0] = std::numeric_limits<float>::infinity();
+    CUDA_CHECK(cudaMemcpy(d_src, h_src.data(), 4u, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_noise, h_noise.data(), 4u, cudaMemcpyHostToDevice));
+    CHECK(fdit_edit_soft_inpaint_step_f32_bf16(
+        d_pred, d_src, d_noise, d_mask, 0.5f, 0.4f, 1.0f, d_out, d_bf, C, H, W, nullptr) == 0,
+        "soft_inpaint NaN src/noise rc==0");
+    CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, 4u, cudaMemcpyDeviceToHost));
+    CHECK(std::isfinite(h_out[0]) && h_out[0] == 0.0f, "sanitized NaN src/noise -> 0.0 (got %.5f)", h_out[0]);
+
     /* Overlap & alignment rejection */
     CHECK(fdit_edit_soft_inpaint_step_f32_bf16(
         d_pred, d_src, d_noise, d_mask, 0.5f, 0.4f, 1.0f, d_src, nullptr, C, H, W, nullptr) == -2,
@@ -508,7 +520,7 @@ void test_seamless_composer() {
         CUDA_CHECK(cudaFree(dout)); CUDA_CHECK(cudaFree(dm));
     }
 
-    /* 4f. Negative validation: NULL, misaligned, partial overlap, tiny scratch */
+    /* 4f. Negative validation: NULL, misaligned, partial overlap, tiny scratch, explicit pad overflow */
     CHECK(fdit_edit_compose_seamless_f16(nullptr, d_ep, d_mask, d_out, W, H, &cfg, d_scr, scr_b, nullptr, nullptr) == -1,
           "null base -> -1");
     CHECK(fdit_edit_compose_seamless_f16(reinterpret_cast<const uint8_t*>(d_base) + 1,
@@ -519,6 +531,95 @@ void test_seamless_composer() {
           W, H, &cfg, d_scr, scr_b, nullptr, nullptr) == -2, "partial overlap out/base -> -2");
     CHECK(fdit_edit_compose_seamless_f16(d_base, d_ep, d_mask, d_out, W, H, &cfg, d_out, scr_b, nullptr, nullptr) == -2,
           "overlap scratch/out -> -2");
+    {
+        FditEditComposeConfig bad_cfg{};
+        FditEditSeamMetrics dummy_m{};
+        fdit_edit_compose_default_config(&bad_cfg);
+        bad_cfg.pad_l = INT_MAX - 1;
+        CHECK(fdit_edit_compose_seamless_f16(d_base, d_ep, d_mask, d_out, W, H, &bad_cfg, d_scr, scr_b, &dummy_m, nullptr) == -2,
+              "compose pad_l=INT_MAX-1 -> -2");
+        CHECK(fdit_edit_eval_seam_metrics_f16(d_base, d_out, d_mask, W, H, 1, INT_MAX - 1, -1, -1, -1, &dummy_m, nullptr) == -2,
+              "eval_metrics pad_l=INT_MAX-1 -> -2");
+        bad_cfg.pad_l = W / 2;
+        bad_cfg.pad_r = W - bad_cfg.pad_l; /* pad_l + pad_r == width */
+        CHECK(fdit_edit_compose_seamless_f16(d_base, d_ep, d_mask, d_out, W, H, &bad_cfg, d_scr, scr_b, nullptr, nullptr) == -2,
+              "compose pad_l+pad_r==width -> -2");
+        CHECK(fdit_edit_eval_seam_metrics_f16(d_base, d_out, d_mask, W, H, 1, bad_cfg.pad_l, bad_cfg.pad_r, 0, 0, &dummy_m, nullptr) == -2,
+              "eval_metrics pad_l+pad_r==width -> -2");
+        bad_cfg.pad_l = INT_MAX; bad_cfg.pad_r = INT_MAX;
+        CHECK(fdit_edit_compose_seamless_f16(d_base, d_ep, d_mask, d_out, W, H, &bad_cfg, d_scr, scr_b, nullptr, nullptr) == -2,
+              "compose pad_l=pad_r=INT_MAX -> -2");
+        fdit_edit_compose_default_config(&bad_cfg);
+        bad_cfg.pad_t = H / 2; bad_cfg.pad_b = H / 2;
+        CHECK(fdit_edit_compose_seamless_f16(d_base, d_ep, d_mask, d_out, W, H, &bad_cfg, d_scr, scr_b, nullptr, nullptr) == -2,
+              "compose pad_t+pad_b>=height -> -2");
+        CHECK(fdit_edit_eval_seam_metrics_f16(d_base, d_out, d_mask, W, H, 1, 0, 0, H, 0, &dummy_m, nullptr) == -2,
+              "eval_metrics pad_t==height -> -2");
+    }
+
+    /* 4g. [P1-2] Wide outpaint pad=400 px (1024x64): verify ZERO JFA cliff across d=255 -> 256! */
+    {
+        const int ww = 1024, wh = 64, wpad = 400;
+        const size_t wn = static_cast<size_t>(ww) * wh;
+        std::vector<uint16_t> wb(wn * 3u), we(wn * 3u);
+        std::vector<float> wm(wn, 0.0f);
+        for (int y = 0; y < wh; ++y) {
+            for (int x = 0; x < ww; ++x) {
+                const size_t o = (static_cast<size_t>(y) * ww + x) * 3u;
+                if (x < wpad) {
+                    wm[static_cast<size_t>(y) * ww + x] = 1.0f;
+                    wb[o] = g80; wb[o + 1] = g80; wb[o + 2] = g80;
+                } else {
+                    wb[o] = f32_to_f16(0.32f); wb[o + 1] = f32_to_f16(0.36f); wb[o + 2] = f32_to_f16(0.42f);
+                }
+                /* Uniform paired brightness/color shift so decay(d) = exp(-d/256) is smooth for all d in [1..400]! */
+                we[o] = f32_to_f16(0.68f); we[o + 1] = f32_to_f16(0.70f); we[o + 2] = f32_to_f16(0.74f);
+            }
+        }
+        uint16_t *dwb = nullptr, *dwe = nullptr, *dwo = nullptr;
+        float* dwm = nullptr;
+        CUDA_CHECK(cudaMalloc(&dwb, wn * 6u));
+        CUDA_CHECK(cudaMalloc(&dwe, wn * 6u));
+        CUDA_CHECK(cudaMalloc(&dwo, wn * 6u));
+        CUDA_CHECK(cudaMalloc(&dwm, wn * 4u));
+        CUDA_CHECK(cudaMemcpy(dwb, wb.data(), wn * 6u, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dwe, we.data(), wn * 6u, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dwm, wm.data(), wn * 4u, cudaMemcpyHostToDevice));
+
+        FditEditComposeConfig wcfg{};
+        fdit_edit_compose_default_config(&wcfg);
+        wcfg.blend_mode = FDIT_EDIT_BLEND_MULTIBAND;
+        wcfg.color_decay_px = 256.0f;
+        wcfg.enable_grain_match = 0;
+        wcfg.enable_dp_seam = 0;
+        wcfg.pad_l = wpad; wcfg.pad_r = 0; wcfg.pad_t = 0; wcfg.pad_b = 0;
+        CHECK(fdit_edit_compose_seamless_f16(dwb, dwe, dwm, dwo, ww, wh, &wcfg, nullptr, 0, nullptr, nullptr) == 0,
+              "wide pad=400 decay=256 compose");
+        std::vector<uint16_t> who(wn * 3u);
+        CUDA_CHECK(cudaMemcpy(who.data(), dwo, wn * 6u, cudaMemcpyDeviceToHost));
+        const int ymid = wh / 2;
+        float max_step_255 = 0.0f;
+        for (int d = 240; d <= 270; ++d) {
+            const int x0 = wpad - d;
+            const int x1 = wpad - (d + 1);
+            const float l0 = f16_to_f32(who[(static_cast<size_t>(ymid) * ww + x0) * 3u + 1]);
+            const float l1 = f16_to_f32(who[(static_cast<size_t>(ymid) * ww + x1) * 3u + 1]);
+            max_step_255 = std::max(max_step_255, std::fabs(l1 - l0));
+        }
+        CHECK(max_step_255 < 0.005f, "wide pad=400 JFA cliff at d~255->256: max |dL|=%.5f", max_step_255);
+        /* Also check global color_decay_px=0.0f reaches all the way to x=0 (d=400) with zero drop! */
+        wcfg.color_decay_px = 0.0f;
+        wcfg.color_gain_min = 0.50f; wcfg.color_gain_max = 0.70f; /* also exercises [P2-3] gmin2<=gmax2 clamp! */
+        CHECK(fdit_edit_compose_seamless_f16(dwb, dwe, dwm, dwo, ww, wh, &wcfg, nullptr, 0, nullptr, nullptr) == 0,
+              "wide pad=400 decay=0 compose");
+        CUDA_CHECK(cudaMemcpy(who.data(), dwo, wn * 6u, cudaMemcpyDeviceToHost));
+        const float g_x0 = f16_to_f32(who[(static_cast<size_t>(ymid) * ww + 0) * 3u + 1]);
+        CHECK(std::fabs(g_x0 - 0.36f) < 0.02f, "wide pad=400 decay=0 x=0 matched G=%.4f (expected ~0.36)", g_x0);
+        std::printf("  [WidePad400] max |dL| across d in [240..270]=%.5f (<0.005), decay=0 x=0 G=%.4f\n",
+                    max_step_255, g_x0);
+        CUDA_CHECK(cudaFree(dwb)); CUDA_CHECK(cudaFree(dwe));
+        CUDA_CHECK(cudaFree(dwo)); CUDA_CHECK(cudaFree(dwm));
+    }
 
     CUDA_CHECK(cudaFree(d_scr));
     CUDA_CHECK(cudaFree(d_base));

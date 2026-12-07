@@ -197,6 +197,18 @@ struct ComposePlan {
     size_t total_bytes  = 0;
 };
 
+static inline bool valid_explicit_pads(
+    int32_t w, int32_t h, int32_t pl, int32_t pr, int32_t pt, int32_t pb)
+{
+    if (w <= 0 || h <= 0) return false;
+    if (pl >= w || pr >= w || pt >= h || pb >= h) return false;
+    if (pl >= 0 && pr >= 0 &&
+        static_cast<int64_t>(pl) + static_cast<int64_t>(pr) >= static_cast<int64_t>(w)) return false;
+    if (pt >= 0 && pb >= 0 &&
+        static_cast<int64_t>(pt) + static_cast<int64_t>(pb) >= static_cast<int64_t>(h)) return false;
+    return true;
+}
+
 static inline void sanitize_compose_cfg(const FditEditComposeConfig* in_cfg, FditEditComposeConfig& c) {
     fdit_edit_compose_default_config(&c);
     if (!in_cfg) return;
@@ -1301,8 +1313,8 @@ __global__ void edit_oklab_stats_finalize_kernel(
         const float inv_i = 1.0f / s10;
         const float iLe = s11 * inv_i, iae = s12 * inv_i, ibe = s13 * inv_i;
         const float std_i = sqrtf(fmaxf(s14 * inv_i - iLe * iLe, 0.0f));
-        const float gmin2 = fmaxf(gain_min, 0.80f);
         const float gmax2 = fminf(gain_max, 1.25f);
+        const float gmin2 = fminf(fmaxf(gain_min, 0.80f), gmax2);
         float g = (std_i > 0.025f && std_b > 0.025f) ? (std_b / std_i) : 1.0f;
         const float conf = fminf(fminf(s0, s10) / 512.0f, 1.0f);
         g = fmaf(0.6f * conf, g - 1.0f, 1.0f);
@@ -1477,8 +1489,9 @@ __global__ void edit_oklab_apply_match_kernel(
         const float se = sqrtf(fmaxf(samp(9) / we - mean_le_raw * mean_le_raw, 0.0f));
         if (sb > 0.02f && se > 0.02f) {
             const float alpha_g = fminf(fminf(wb, we) / (fminf(wb, we) + prior * 2.0f), 0.75f);
-            const float raw_g = fminf(fmaxf(sb / se, (mode == 2) ? fmaxf(gain_min, 0.80f) : gain_min),
-                                      (mode == 2) ? fminf(gain_max, 1.25f) : gain_max);
+            const float hi_g = (mode == 2) ? fminf(gain_max, 1.25f) : gain_max;
+            const float lo_g = (mode == 2) ? fminf(fmaxf(gain_min, 0.80f), hi_g) : gain_min;
+            const float raw_g = fminf(fmaxf(sb / se, lo_g), hi_g);
             loc_gain = fmaf(alpha_g, raw_g - g_gain, g_gain);
         }
     }
@@ -1554,20 +1567,26 @@ __global__ void edit_detect_rect_pads_kernel(
     int32_t p1, c1, p2, c2, p3, c3;
 
     scan_left(y_a, p1, c1); scan_left(y_m, p2, c2); scan_left(y_b, p3, c3);
-    if (req_pl >= 0) { pl = min(req_pl, w); cl = (p2 == pl) ? c2 : 0; }
+    if (req_pl >= 0) { pl = min(req_pl, max(0, w - 1)); cl = (p2 == pl) ? c2 : 0; }
     else if (p1 > 0 && p1 == p2 && p2 == p3 && p1 < w - 4) { pl = p2; cl = min(c1, min(c2, c3)); }
 
     scan_right(y_a, p1, c1); scan_right(y_m, p2, c2); scan_right(y_b, p3, c3);
-    if (req_pr >= 0) { pr = min(req_pr, w); cr = (p2 == pr) ? c2 : 0; }
+    if (req_pr >= 0) { pr = min(req_pr, max(0, w - 1)); cr = (p2 == pr) ? c2 : 0; }
     else if (p1 > 0 && p1 == p2 && p2 == p3 && p1 < w - 4) { pr = p2; cr = min(c1, min(c2, c3)); }
+    if (static_cast<int64_t>(pl) + static_cast<int64_t>(pr) >= static_cast<int64_t>(w)) {
+        pl = 0; pr = 0; cl = 0; cr = 0;
+    }
 
     scan_top(x_a, p1, c1); scan_top(x_m, p2, c2); scan_top(x_b, p3, c3);
-    if (req_pt >= 0) { pt = min(req_pt, h); ct = (p2 == pt) ? c2 : 0; }
+    if (req_pt >= 0) { pt = min(req_pt, max(0, h - 1)); ct = (p2 == pt) ? c2 : 0; }
     else if (p1 > 0 && p1 == p2 && p2 == p3 && p1 < h - 4) { pt = p2; ct = min(c1, min(c2, c3)); }
 
     scan_bot(x_a, p1, c1); scan_bot(x_m, p2, c2); scan_bot(x_b, p3, c3);
-    if (req_pb >= 0) { pb = min(req_pb, h); cb = (p2 == pb) ? c2 : 0; }
+    if (req_pb >= 0) { pb = min(req_pb, max(0, h - 1)); cb = (p2 == pb) ? c2 : 0; }
     else if (p1 > 0 && p1 == p2 && p2 == p3 && p1 < h - 4) { pb = p2; cb = min(c1, min(c2, c3)); }
+    if (static_cast<int64_t>(pt) + static_cast<int64_t>(pb) >= static_cast<int64_t>(h)) {
+        pt = 0; pb = 0; ct = 0; cb = 0;
+    }
 
     if (req_pl > 0 && cl == 0) {
         int32_t k = pl;
@@ -2085,7 +2104,8 @@ __global__ void edit_grain_hist_part_kernel(
                 const float gy = fabsf((y01 - y00) + (y11 - y10)) * 0.5f;
                 if (gx + gy < flat_thr && y00 > 0.005f && y00 < 0.98f) {
                     const float hh1 = fabsf(0.25f * (y00 - y10 - y01 + y11));
-                    const int b = min(kHistBins - 1, static_cast<int>(hh1 * inv_bin));
+                    const int b = max(0, min(kHistBins - 1,
+                        isfinite(hh1) ? static_cast<int>(hh1 * inv_bin) : (kHistBins - 1)));
                     reg_bin = reg * kHistBins + b;
                 }
             }
@@ -2208,7 +2228,9 @@ __global__ void edit_soft_inpaint_step_kernel(
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
         const int64_t sp = idx % hw;
         const float rm = mask_lat[sp];
-        const float x_known = fmaf(one_m_s, x_src[idx], next_sigma * noise[idx]);
+        const float xs = isfinite(x_src[idx]) ? x_src[idx] : 0.0f;
+        const float ns = isfinite(noise[idx]) ? noise[idx] : 0.0f;
+        const float x_known = fmaf(one_m_s, xs, next_sigma * ns);
         float val = x_known;
         if (isfinite(rm) && rm > 0.0f) {
             const float m = fminf(rm, 1.0f);
@@ -2270,10 +2292,12 @@ static void compute_seam_metrics_host(
     auto scan_t = [&](int32_t x) { int32_t p=0; while (p < h && is_one(h_mask[static_cast<size_t>(p)*w+x])) ++p; return p; };
     auto scan_b = [&](int32_t x) { int32_t p=0; while (p < h && is_one(h_mask[static_cast<size_t>(h-1-p)*w+x])) ++p; return p; };
 
-    int32_t pl = (req_pl >= 0) ? req_pl : ((scan_l(h/4)==scan_l(ym) && scan_l(ym)==scan_l(3*h/4) && scan_l(ym)<w-4) ? scan_l(ym) : 0);
-    int32_t pr = (req_pr >= 0) ? req_pr : ((scan_r(h/4)==scan_r(ym) && scan_r(ym)==scan_r(3*h/4) && scan_r(ym)<w-4) ? scan_r(ym) : 0);
-    int32_t pt = (req_pt >= 0) ? req_pt : ((scan_t(w/4)==scan_t(xm) && scan_t(xm)==scan_t(3*w/4) && scan_t(xm)<h-4) ? scan_t(xm) : 0);
-    int32_t pb = (req_pb >= 0) ? req_pb : ((scan_b(w/4)==scan_b(xm) && scan_b(xm)==scan_b(3*w/4) && scan_b(xm)<h-4) ? scan_b(xm) : 0);
+    int32_t pl = (req_pl >= 0) ? std::min(req_pl, std::max(0, w - 1)) : ((scan_l(h/4)==scan_l(ym) && scan_l(ym)==scan_l(3*h/4) && scan_l(ym)<w-4) ? scan_l(ym) : 0);
+    int32_t pr = (req_pr >= 0) ? std::min(req_pr, std::max(0, w - 1)) : ((scan_r(h/4)==scan_r(ym) && scan_r(ym)==scan_r(3*h/4) && scan_r(ym)<w-4) ? scan_r(ym) : 0);
+    int32_t pt = (req_pt >= 0) ? std::min(req_pt, std::max(0, h - 1)) : ((scan_t(w/4)==scan_t(xm) && scan_t(xm)==scan_t(3*w/4) && scan_t(xm)<h-4) ? scan_t(xm) : 0);
+    int32_t pb = (req_pb >= 0) ? std::min(req_pb, std::max(0, h - 1)) : ((scan_b(w/4)==scan_b(xm) && scan_b(xm)==scan_b(3*w/4) && scan_b(xm)<h-4) ? scan_b(xm) : 0);
+    if (static_cast<int64_t>(pl) + static_cast<int64_t>(pr) >= static_cast<int64_t>(w)) { pl = 0; pr = 0; }
+    if (static_cast<int64_t>(pt) + static_cast<int64_t>(pb) >= static_cast<int64_t>(h)) { pt = 0; pb = 0; }
 
     double seam_g_sum = 0.0, ref_g_sum = 0.0;
     size_t seam_g_cnt = 0u, ref_g_cnt = 0u;
@@ -2297,35 +2321,40 @@ static void compute_seam_metrics_host(
         }
     };
 
-    auto eval_vert_seam = [&](int32_t sx, int32_t dir_in) {
+    auto eval_vert_seam = [&](int64_t sx, int64_t dir_in) {
         /* dir_in = -1 for left pad (edit is x < sx), +1 for right pad (edit is x >= sx). */
+        const int64_t w64 = static_cast<int64_t>(w);
         for (int32_t y = 2; y < h - 2; ++y) {
-            for (int32_t d = -2; d <= 2; ++d) {
-                const int32_t x = sx + d;
-                if (x >= 1 && x + 1 < w) {
-                    seam_g_sum += std::fabs(read_srgb_lum(h_comp, x + 1, y) - read_srgb_lum(h_comp, x - 1, y)) * 0.5;
+            for (int64_t d = -2; d <= 2; ++d) {
+                const int64_t x = sx + d;
+                if (x >= 1 && x + 1 < w64) {
+                    const int32_t xi32 = static_cast<int32_t>(x);
+                    seam_g_sum += std::fabs(read_srgb_lum(h_comp, xi32 + 1, y) - read_srgb_lum(h_comp, xi32 - 1, y)) * 0.5;
                     ++seam_g_cnt;
                 }
             }
-            for (int32_t d = 16; d <= 48; d += 2) {
-                const int32_t xo = sx - dir_in * d;
-                const int32_t xi = sx + dir_in * d;
-                if (xo >= 1 && xo + 1 < w) {
-                    ref_g_sum += std::fabs(read_srgb_lum(h_comp, xo + 1, y) - read_srgb_lum(h_comp, xo - 1, y)) * 0.5;
+            for (int64_t d = 16; d <= 48; d += 2) {
+                const int64_t xo = sx - dir_in * d;
+                const int64_t xi = sx + dir_in * d;
+                if (xo >= 1 && xo + 1 < w64) {
+                    const int32_t xo32 = static_cast<int32_t>(xo);
+                    ref_g_sum += std::fabs(read_srgb_lum(h_comp, xo32 + 1, y) - read_srgb_lum(h_comp, xo32 - 1, y)) * 0.5;
                     ++ref_g_cnt;
-                    if ((y & 1) == 0) eval_hh1(xo, y, hh_out);
+                    if ((y & 1) == 0) eval_hh1(xo32, y, hh_out);
                 }
-                if (xi >= 1 && xi + 1 < w) {
-                    ref_g_sum += std::fabs(read_srgb_lum(h_comp, xi + 1, y) - read_srgb_lum(h_comp, xi - 1, y)) * 0.5;
+                if (xi >= 1 && xi + 1 < w64) {
+                    const int32_t xi32 = static_cast<int32_t>(xi);
+                    ref_g_sum += std::fabs(read_srgb_lum(h_comp, xi32 + 1, y) - read_srgb_lum(h_comp, xi32 - 1, y)) * 0.5;
                     ++ref_g_cnt;
-                    if ((y & 1) == 0) eval_hh1(xi, y, hh_in);
+                    if ((y & 1) == 0) eval_hh1(xi32, y, hh_in);
                 }
             }
-            if (sx - 4 >= 1 && sx + 4 < w) {
-                const float g1x = read_srgb_lum(h_comp, sx - 2, y) - read_srgb_lum(h_comp, sx - 4, y);
-                const float g1y = read_srgb_lum(h_comp, sx - 3, y + 1) - read_srgb_lum(h_comp, sx - 3, y - 1);
-                const float g2x = read_srgb_lum(h_comp, sx + 4, y) - read_srgb_lum(h_comp, sx + 2, y);
-                const float g2y = read_srgb_lum(h_comp, sx + 3, y + 1) - read_srgb_lum(h_comp, sx + 3, y - 1);
+            if (sx - 4 >= 1 && sx + 4 < w64) {
+                const int32_t s32 = static_cast<int32_t>(sx);
+                const float g1x = read_srgb_lum(h_comp, s32 - 2, y) - read_srgb_lum(h_comp, s32 - 4, y);
+                const float g1y = read_srgb_lum(h_comp, s32 - 3, y + 1) - read_srgb_lum(h_comp, s32 - 3, y - 1);
+                const float g2x = read_srgb_lum(h_comp, s32 + 4, y) - read_srgb_lum(h_comp, s32 + 2, y);
+                const float g2y = read_srgb_lum(h_comp, s32 + 3, y + 1) - read_srgb_lum(h_comp, s32 + 3, y - 1);
                 const float n1 = std::sqrt(g1x * g1x + g1y * g1y);
                 const float n2 = std::sqrt(g2x * g2x + g2y * g2y);
                 if (n1 > 0.06f && n2 > 0.06f) {
@@ -2340,18 +2369,18 @@ static void compute_seam_metrics_host(
             double Lo=0,ao=0,bo=0,Li=0,ai=0,bi=0;
             int co=0, ci=0;
             for (int32_t y = y0; y < y1; ++y) {
-                for (int32_t d = 4; d <= 20; ++d) {
-                    const int32_t xo = sx - dir_in * d;
-                    const int32_t xi = sx + dir_in * d;
-                    if (xo >= 0 && xo < w) {
+                for (int64_t d = 4; d <= 20; ++d) {
+                    const int64_t xo = sx - dir_in * d;
+                    const int64_t xi = sx + dir_in * d;
+                    if (xo >= 0 && xo < w64) {
                         float r,g,b,L,a,ob;
-                        read_lin(h_comp, xo, y, r, g, b);
+                        read_lin(h_comp, static_cast<int32_t>(xo), y, r, g, b);
                         lin_rgb_to_oklab(r, g, b, L, a, ob);
                         Lo += L; ao += a; bo += ob; ++co;
                     }
-                    if (xi >= 0 && xi < w) {
+                    if (xi >= 0 && xi < w64) {
                         float r,g,b,L,a,ob;
-                        read_lin(h_comp, xi, y, r, g, b);
+                        read_lin(h_comp, static_cast<int32_t>(xi), y, r, g, b);
                         lin_rgb_to_oklab(r, g, b, L, a, ob);
                         Li += L; ai += a; bi += ob; ++ci;
                     }
@@ -2366,27 +2395,31 @@ static void compute_seam_metrics_host(
         }
     };
 
-    auto eval_horiz_seam = [&](int32_t sy, int32_t dir_in) {
+    auto eval_horiz_seam = [&](int64_t sy, int64_t dir_in) {
+        const int64_t h64 = static_cast<int64_t>(h);
         for (int32_t x = 2; x < w - 2; ++x) {
-            for (int32_t d = -2; d <= 2; ++d) {
-                const int32_t y = sy + d;
-                if (y >= 1 && y + 1 < h) {
-                    seam_g_sum += std::fabs(read_srgb_lum(h_comp, x, y + 1) - read_srgb_lum(h_comp, x, y - 1)) * 0.5;
+            for (int64_t d = -2; d <= 2; ++d) {
+                const int64_t y = sy + d;
+                if (y >= 1 && y + 1 < h64) {
+                    const int32_t yi32 = static_cast<int32_t>(y);
+                    seam_g_sum += std::fabs(read_srgb_lum(h_comp, x, yi32 + 1) - read_srgb_lum(h_comp, x, yi32 - 1)) * 0.5;
                     ++seam_g_cnt;
                 }
             }
-            for (int32_t d = 16; d <= 48; d += 2) {
-                const int32_t yo = sy - dir_in * d;
-                const int32_t yi = sy + dir_in * d;
-                if (yo >= 1 && yo + 1 < h) {
-                    ref_g_sum += std::fabs(read_srgb_lum(h_comp, x, yo + 1) - read_srgb_lum(h_comp, x, yo - 1)) * 0.5;
+            for (int64_t d = 16; d <= 48; d += 2) {
+                const int64_t yo = sy - dir_in * d;
+                const int64_t yi = sy + dir_in * d;
+                if (yo >= 1 && yo + 1 < h64) {
+                    const int32_t yo32 = static_cast<int32_t>(yo);
+                    ref_g_sum += std::fabs(read_srgb_lum(h_comp, x, yo32 + 1) - read_srgb_lum(h_comp, x, yo32 - 1)) * 0.5;
                     ++ref_g_cnt;
-                    if ((x & 1) == 0) eval_hh1(x, yo, hh_out);
+                    if ((x & 1) == 0) eval_hh1(x, yo32, hh_out);
                 }
-                if (yi >= 1 && yi + 1 < h) {
-                    ref_g_sum += std::fabs(read_srgb_lum(h_comp, x, yi + 1) - read_srgb_lum(h_comp, x, yi - 1)) * 0.5;
+                if (yi >= 1 && yi + 1 < h64) {
+                    const int32_t yi32 = static_cast<int32_t>(yi);
+                    ref_g_sum += std::fabs(read_srgb_lum(h_comp, x, yi32 + 1) - read_srgb_lum(h_comp, x, yi32 - 1)) * 0.5;
                     ++ref_g_cnt;
-                    if ((x & 1) == 0) eval_hh1(x, yi, hh_in);
+                    if ((x & 1) == 0) eval_hh1(x, yi32, hh_in);
                 }
             }
         }
@@ -2395,18 +2428,18 @@ static void compute_seam_metrics_host(
             double Lo=0,ao=0,bo=0,Li=0,ai=0,bi=0;
             int co=0, ci=0;
             for (int32_t x = x0; x < x1; ++x) {
-                for (int32_t d = 4; d <= 20; ++d) {
-                    const int32_t yo = sy - dir_in * d;
-                    const int32_t yi = sy + dir_in * d;
-                    if (yo >= 0 && yo < h) {
+                for (int64_t d = 4; d <= 20; ++d) {
+                    const int64_t yo = sy - dir_in * d;
+                    const int64_t yi = sy + dir_in * d;
+                    if (yo >= 0 && yo < h64) {
                         float r,g,b,L,a,ob;
-                        read_lin(h_comp, x, yo, r, g, b);
+                        read_lin(h_comp, x, static_cast<int32_t>(yo), r, g, b);
                         lin_rgb_to_oklab(r, g, b, L, a, ob);
                         Lo += L; ao += a; bo += ob; ++co;
                     }
-                    if (yi >= 0 && yi < h) {
+                    if (yi >= 0 && yi < h64) {
                         float r,g,b,L,a,ob;
-                        read_lin(h_comp, x, yi, r, g, b);
+                        read_lin(h_comp, x, static_cast<int32_t>(yi), r, g, b);
                         lin_rgb_to_oklab(r, g, b, L, a, ob);
                         Li += L; ai += a; bi += ob; ++ci;
                     }
@@ -3114,6 +3147,7 @@ FDIT_API int32_t fdit_edit_compose_seamless_f16(
     sanitize_compose_cfg(in_cfg, cfg);
     ComposePlan cp;
     if (!build_compose_plan(width, height, &cfg, cp)) return -2;
+    if (!valid_explicit_pads(width, height, cfg.pad_l, cfg.pad_r, cfg.pad_t, cfg.pad_b)) return -2;
 
     size_t npx_s = 0u, rgb_b = 0u, m_b = 0u;
     if (!safe_mul_size(static_cast<size_t>(width), static_cast<size_t>(height), npx_s) ||
@@ -3166,11 +3200,11 @@ FDIT_API int32_t fdit_edit_compose_seamless_f16(
             static_cast<const uint16_t*>(edit_rgb_f16), edit_lin, px0, cfg.input_is_srgb);
 
         edit_jfa_seed_bdry_kernel<<<g2, b2, 0, stream>>>(mask_f32, seed_a, width, height);
-        /* Sum_{k=0..6} 2^k = 127 px (or 255 px if decay > 120px) exact Euclidean JFA reach! */
-        const int32_t want_d = (cfg.color_decay_px > 128.0f || cfg.lf_feather_px > 120.0f) ? 128 : 64;
-        const int32_t max_d = std::min(std::max(width, height), want_d);
+        /* Full-frame JFA reach: smallest power-of-two step with (2*step - 1) >= max(W, H) - 1,
+         * so EVERY pixel in arbitrary-width outpaints (pad >= 256, decay == 0, lf == 256) gets a valid seed! */
+        const int32_t max_dim = std::max(width, height);
         int32_t step = 1;
-        while (step * 2 <= max_d) step <<= 1;
+        while (step * 2 < max_dim) step <<= 1;
         int cur_seed = 0;
         for (; step >= 1; step >>= 1) {
             edit_jfa_step_kernel<<<g2, b2, 0, stream>>>(
@@ -3436,6 +3470,7 @@ FDIT_API int32_t fdit_edit_eval_seam_metrics_f16(
     if (!is_aligned(base_rgb_f16, 2u) || !is_aligned(composed_rgb_f16, 2u) || !is_aligned(mask_f32, 4u))
         return -2;
     if (width <= 0 || height <= 0 || width > kMaxImgDim || height > kMaxImgDim) return -2;
+    if (!valid_explicit_pads(width, height, pad_l, pad_r, pad_t, pad_b)) return -2;
     try {
         size_t npx = 0u, rgb_u16 = 0u;
         if (!safe_mul_size(static_cast<size_t>(width), static_cast<size_t>(height), npx) ||
