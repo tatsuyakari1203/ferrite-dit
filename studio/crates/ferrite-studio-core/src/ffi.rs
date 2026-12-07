@@ -132,6 +132,84 @@ pub const FDIT_OUTPAINT_PAD_HARMONIC: i32 = 4;
 pub const FDIT_EDIT_BLEND_MULTIBAND: i32 = 0;
 pub const FDIT_EDIT_BLEND_POISSON: i32 = 1;
 
+// ---- Constants from fdit_edit_ops.h (E1-v2c Attentive Eraser) ----
+pub const FDIT_ERASER_REF_OFF: i32 = 0;
+pub const FDIT_ERASER_REF_AUTO_ALIGNED: i32 = 1;
+pub const FDIT_ERASER_REF_FORCE_FIRST: i32 = 2;
+
+// ---- Constants from fdit_optical_latents.h (Wave 2-C FK / FluxSpace) ----
+pub const FDIT_FK_POTENTIAL_INSTANT: i32 = 0;
+pub const FDIT_FK_POTENTIAL_DIFF: i32 = 1;
+pub const FDIT_FK_POTENTIAL_MAX: i32 = 2;
+
+pub const FDIT_FK_RESAMPLE_SYSTEMATIC: i32 = 0;
+pub const FDIT_FK_RESAMPLE_ARGMAX: i32 = 1;
+pub const FDIT_FK_RESAMPLE_MULTINOMIAL: i32 = 2;
+
+pub const FDIT_FK_MAX_PARTICLES: i32 = 256;
+pub const FDIT_FK_DEV_SCORE_FLOATS: i32 = 8;
+pub const FDIT_FLUXSPACE_MAX_AXES: i32 = 16;
+
+// ---- Constants from fdit_seedvr2.h ----
+pub const FDIT_SVR2_OK: i32 = 0;
+pub const FDIT_SVR2_ERR_ARG: i32 = -1;
+pub const FDIT_SVR2_ERR_IO: i32 = -2;
+pub const FDIT_SVR2_ERR_FORMAT: i32 = -3;
+pub const FDIT_SVR2_ERR_CUDA: i32 = -4;
+pub const FDIT_SVR2_ERR_OOM: i32 = -5;
+
+pub const FDIT_SVR2_ARCH_3B: i32 = 1;
+pub const FDIT_SVR2_ARCH_7B: i32 = 2;
+pub const FDIT_SVR2_ARCH_7B_SHARED: i32 = 3;
+
+pub const FDIT_SVR2_MODE_AUTO: i32 = 0;
+pub const FDIT_SVR2_MODE_RESIDENT: i32 = 1;
+pub const FDIT_SVR2_MODE_STREAM: i32 = 2;
+pub const FDIT_SVR2_MODE_HYBRID: i32 = 3;
+
+pub const FDIT_SVR2_ATTN_FA2: i32 = 0;
+pub const FDIT_SVR2_ATTN_SAGE_INT8: i32 = 1;
+
+pub const FDIT_SVR2_COLOR_NONE: i32 = 0;
+pub const FDIT_SVR2_COLOR_WAVELET: i32 = 1;
+pub const FDIT_SVR2_COLOR_ADAIN: i32 = 2;
+pub const FDIT_SVR2_COLOR_LAB: i32 = 3;
+
+pub const FDIT_SVR2_VAE_LOAD_ENC: i32 = 1;
+pub const FDIT_SVR2_VAE_LOAD_DEC: i32 = 2;
+pub const FDIT_SVR2_VAE_LOAD_BOTH: i32 = 3;
+
+pub const FDIT_SVR2_VAE_SCALE: f32 = 0.9152;
+pub const FDIT_SVR2_DEFAULT_T: f32 = 1000.0;
+
+// ---- Constants from fdit_minimax_h3.h ----
+pub const FDIT_H3_OK: i32 = 0;
+pub const FDIT_H3_ERR_ARG: i32 = -1;
+pub const FDIT_H3_ERR_IO: i32 = -2;
+pub const FDIT_H3_ERR_FORMAT: i32 = -3;
+pub const FDIT_H3_ERR_CUDA: i32 = -4;
+pub const FDIT_H3_ERR_OOM: i32 = -5;
+pub const FDIT_H3_ERR_INTERNAL: i32 = -6;
+
+pub const FDIT_H3_MODE_AUTO: i32 = 0;
+pub const FDIT_H3_MODE_RESIDENT: i32 = 1;
+pub const FDIT_H3_MODE_STREAM: i32 = 2;
+pub const FDIT_H3_MODE_HYBRID: i32 = 3;
+
+pub const FDIT_H3_ATTN_SAGE_INT8: i32 = 0;
+pub const FDIT_H3_ATTN_FA2: i32 = 1;
+
+pub const FDIT_H3_LATENT_CH: i32 = 24;
+pub const FDIT_H3_VAE_RATIO: i32 = 16;
+pub const FDIT_H3_HIDDEN_DIM: i32 = 5376;
+pub const FDIT_H3_TEXT_DIM: i32 = 5120;
+pub const FDIT_H3_DEFAULT_PDD_STEPS: i32 = 6;
+pub const FDIT_H3_MAX_PDD_STEPS: i32 = 16;
+pub const FDIT_H3_VIS_COND_T: f32 = 0.999;
+
+pub const FDIT_H3_TAG_VISUAL: i32 = 0;
+pub const FDIT_H3_TAG_TEXT: i32 = 1;
+
 // ---- Constants from fdit_optical_latents.h (Wave 2-D ConceptAttention) ----
 pub const FDIT_CONCEPT_MAX_CONCEPTS: i32 = 16;
 pub const FDIT_CONCEPT_MODE_PROMPT_SPANS: i32 = 0;
@@ -173,14 +251,539 @@ pub struct FditAlphaDecoder {
 }
 
 #[repr(C)]
-pub struct FditSeedVr2UpscaleParams {
+pub struct FditSeedVr2Vae {
     _private: [u8; 0],
 }
 
 #[repr(C)]
-pub struct FditSeedVr2UpscaleStats {
+pub struct FditSeedVr2Dit {
     _private: [u8; 0],
 }
+
+#[repr(C)]
+pub struct FditMinimaxH3Vae {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct FditMinimaxH3Dit {
+    _private: [u8; 0],
+}
+
+/// Exact `FditSeedVr2UpscaleParams` (fdit_seedvr2.h): sequential zero-co-residency 1-step upscaler knobs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditSeedVr2UpscaleParams {
+    pub target_width: i32,
+    pub target_height: i32,
+    pub seed: u64,
+    pub noise_scale: f32,
+    pub color_fix: i32,
+    pub lab_lum_weight: f32,
+    pub residency_mode: i32,
+    pub hybrid_resident_blocks: i32,
+    pub attn_mode: i32,
+    pub vae_enc_tile_px: i32,
+    pub vae_enc_overlap_px: i32,
+    pub vae_dec_tile_lat: i32,
+    pub vae_dec_overlap_lat: i32,
+    pub mlp_chunk_tokens: i32,
+    pub attn_chunk_tokens: i32,
+}
+
+impl Default for FditSeedVr2UpscaleParams {
+    /// CPU mirror of `fdit_seedvr2_upscale_default_params` (seed=42, noise=1.0, WAVELET color fix,
+    /// lab_lum_weight=0.8, AUTO residency, FA2 attention, 512/64 enc tiles, 64/8 dec tiles, 4096 chunks).
+    fn default() -> Self {
+        Self {
+            target_width: 0,
+            target_height: 0,
+            seed: 42,
+            noise_scale: 1.0,
+            color_fix: FDIT_SVR2_COLOR_WAVELET,
+            lab_lum_weight: 0.8,
+            residency_mode: FDIT_SVR2_MODE_AUTO,
+            hybrid_resident_blocks: 0,
+            attn_mode: FDIT_SVR2_ATTN_FA2,
+            vae_enc_tile_px: 512,
+            vae_enc_overlap_px: 64,
+            vae_dec_tile_lat: 64,
+            vae_dec_overlap_lat: 8,
+            mlp_chunk_tokens: 4096,
+            attn_chunk_tokens: 4096,
+        }
+    }
+}
+
+/// Exact `FditSeedVr2UpscaleStats` (fdit_seedvr2.h): per-stage timing + peak VRAM + output geometry.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditSeedVr2UpscaleStats {
+    pub resize_pad_ms: f64,
+    pub vae_enc_load_ms: f64,
+    pub vae_enc_ms: f64,
+    pub dit_load_ms: f64,
+    pub dit_forward_ms: f64,
+    pub vae_dec_load_ms: f64,
+    pub vae_dec_ms: f64,
+    pub color_fix_ms: f64,
+    pub total_ms: f64,
+    pub peak_vram_enc_bytes: usize,
+    pub peak_vram_dit_bytes: usize,
+    pub peak_vram_dec_bytes: usize,
+    pub peak_vram_overall_bytes: usize,
+    pub out_width: i32,
+    pub out_height: i32,
+    pub pad_width: i32,
+    pub pad_height: i32,
+    pub dit_arch: i32,
+    pub resident_blocks: i32,
+    pub streamed_blocks: i32,
+}
+
+/// Exact `FditSeedVr2VaeStats` (fdit_seedvr2.h): collapsed 16-ch Causal VAE load/encode/decode stats.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditSeedVr2VaeStats {
+    pub load_ms: f64,
+    pub last_encode_ms: f64,
+    pub last_decode_ms: f64,
+    pub enc_weights_vram_bytes: usize,
+    pub dec_weights_vram_bytes: usize,
+    pub peak_scratch_vram_bytes: usize,
+    pub last_tiles_x: i32,
+    pub last_tiles_y: i32,
+    pub loaded_flags: i32,
+}
+
+/// Exact `FditSeedVr2DitConfig` (fdit_seedvr2.h): 1-step NaDiT residency / attention / chunking knobs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditSeedVr2DitConfig {
+    pub residency_mode: i32,
+    pub hybrid_resident_blocks: i32,
+    pub attn_mode: i32,
+    pub mlp_chunk_tokens: i32,
+    pub attn_chunk_tokens: i32,
+    pub use_negative_cond: i32,
+}
+
+impl Default for FditSeedVr2DitConfig {
+    /// CPU mirror of `fdit_seedvr2_dit_default_config` (AUTO residency, FA2 attention, 4096 chunks).
+    fn default() -> Self {
+        Self {
+            residency_mode: FDIT_SVR2_MODE_AUTO,
+            hybrid_resident_blocks: 0,
+            attn_mode: FDIT_SVR2_ATTN_FA2,
+            mlp_chunk_tokens: 4096,
+            attn_chunk_tokens: 4096,
+            use_negative_cond: 0,
+        }
+    }
+}
+
+/// Exact `FditSeedVr2DitStats` (fdit_seedvr2.h): NaDiT variant + layer/window accounting.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditSeedVr2DitStats {
+    pub load_ms: f64,
+    pub last_forward_ms: f64,
+    pub weights_vram_bytes: usize,
+    pub streamer_vram_bytes: usize,
+    pub pinned_host_bytes: usize,
+    pub scratch_vram_bytes: usize,
+    pub arch: i32,
+    pub vid_dim: i32,
+    pub num_layers: i32,
+    pub mm_layers: i32,
+    pub num_heads: i32,
+    pub head_dim: i32,
+    pub mlp_hidden: i32,
+    pub resident_blocks: i32,
+    pub streamed_blocks: i32,
+    pub last_num_windows_even: i32,
+    pub last_num_windows_odd: i32,
+    pub txt_len: i32,
+}
+
+/// Exact `FditMinimaxH3VaeConfig` (fdit_minimax_h3.h): 24-layer 2D ViT VAE decoder knobs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditMinimaxH3VaeConfig {
+    pub residency_mode: i32,
+    pub hybrid_resident_blocks: i32,
+    pub tile_px: i32,
+    pub tile_overlap_min_px: i32,
+    pub tile_batch: i32,
+}
+
+impl Default for FditMinimaxH3VaeConfig {
+    /// CPU mirror of `fdit_minimax_h3_vae_default_config` (AUTO residency, 256 px tiles, 64 px overlap, batch 4).
+    fn default() -> Self {
+        Self {
+            residency_mode: FDIT_H3_MODE_AUTO,
+            hybrid_resident_blocks: 0,
+            tile_px: 256,
+            tile_overlap_min_px: 64,
+            tile_batch: 4,
+        }
+    }
+}
+
+/// Exact `FditMinimaxH3VaeStats` (fdit_minimax_h3.h): VAE load/decode timing + VRAM + tiling.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditMinimaxH3VaeStats {
+    pub load_ms: f64,
+    pub last_decode_ms: f64,
+    pub weights_vram_bytes: usize,
+    pub streamer_vram_bytes: usize,
+    pub pinned_host_bytes: usize,
+    pub peak_scratch_vram_bytes: usize,
+    pub num_layers: i32,
+    pub dim: i32,
+    pub num_heads: i32,
+    pub head_dim: i32,
+    pub resident_blocks: i32,
+    pub streamed_blocks: i32,
+    pub last_tiles_x: i32,
+    pub last_tiles_y: i32,
+}
+
+/// Exact `FditMinimaxH3RefImage` (fdit_minimax_h3.h): optional reference image latent for packed layout.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditMinimaxH3RefImage {
+    pub lat_nchw_f32_host: *const f32,
+    pub lat_h: i32,
+    pub lat_w: i32,
+    pub cond_noise_aug: f32,
+    pub seed: u64,
+}
+
+impl Default for FditMinimaxH3RefImage {
+    fn default() -> Self {
+        Self {
+            lat_nchw_f32_host: std::ptr::null(),
+            lat_h: 0,
+            lat_w: 0,
+            cond_noise_aug: 0.0,
+            seed: 0,
+        }
+    }
+}
+
+/// Exact `FditMinimaxH3RefinerStats` (fdit_minimax_h3.h): 2-layer BF16 token refiner stats.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditMinimaxH3RefinerStats {
+    pub load_ms: f64,
+    pub forward_ms: f64,
+    pub peak_vram_bytes: usize,
+    pub num_layers: i32,
+    pub streamed: i32,
+}
+
+/// Exact `FditMinimaxH3DitConfig` (fdit_minimax_h3.h): 50-layer W4A8 DiT residency / refiner knobs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditMinimaxH3DitConfig {
+    pub residency_mode: i32,
+    pub hybrid_resident_blocks: i32,
+    pub attn_mode: i32,
+    pub load_refiner: i32,
+    pub refiner_stream: i32,
+    pub mlp_chunk_tokens: i32,
+}
+
+impl Default for FditMinimaxH3DitConfig {
+    /// CPU mirror of `fdit_minimax_h3_dit_default_config` (AUTO residency, SAGE_INT8 attention,
+    /// DiT-only so all 50 layers fit resident in 16 GB, 2048-token MLP chunks).
+    fn default() -> Self {
+        Self {
+            residency_mode: FDIT_H3_MODE_AUTO,
+            hybrid_resident_blocks: 0,
+            attn_mode: FDIT_H3_ATTN_SAGE_INT8,
+            load_refiner: 0,
+            refiner_stream: 0,
+            mlp_chunk_tokens: 2048,
+        }
+    }
+}
+
+/// Exact `FditMinimaxH3DitStats` (fdit_minimax_h3.h): DiT geometry + PDD sigma schedule.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditMinimaxH3DitStats {
+    pub load_ms: f64,
+    pub last_forward_ms: f64,
+    pub weights_vram_bytes: usize,
+    pub refiner_vram_bytes: usize,
+    pub streamer_vram_bytes: usize,
+    pub pinned_host_bytes: usize,
+    pub scratch_vram_bytes: usize,
+    pub hidden_size: i32,
+    pub num_layers: i32,
+    pub num_heads: i32,
+    pub head_dim: i32,
+    pub ffn_hidden: i32,
+    pub pdd_steps: i32,
+    pub resident_blocks: i32,
+    pub streamed_blocks: i32,
+    pub refiner_loaded: i32,
+    pub pdd_sigmas: [f32; FDIT_H3_MAX_PDD_STEPS as usize + 1],
+}
+
+/// Exact `FditMinimaxH3SampleParams` (fdit_minimax_h3.h): distilled PDD sampling knobs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditMinimaxH3SampleParams {
+    pub num_steps: i32,
+    pub cfg_scale: f32,
+    pub seed: u64,
+    pub custom_sigmas: *const f32,
+}
+
+impl Default for FditMinimaxH3SampleParams {
+    /// CPU mirror of `fdit_minimax_h3_sample_default_params` (6 PDD steps, CFG=1.0, seed=42, auto sigmas).
+    fn default() -> Self {
+        Self {
+            num_steps: FDIT_H3_DEFAULT_PDD_STEPS,
+            cfg_scale: 1.0,
+            seed: 42,
+            custom_sigmas: std::ptr::null(),
+        }
+    }
+}
+
+/// Exact `FditMinimaxH3SampleStats` (fdit_minimax_h3.h): per-step PDD timing + VRAM + sigmas used.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditMinimaxH3SampleStats {
+    pub total_ms: f64,
+    pub step_ms: [f64; FDIT_H3_MAX_PDD_STEPS as usize],
+    pub peak_vram_bytes: usize,
+    pub steps_run: i32,
+    pub sigmas_used: [f32; FDIT_H3_MAX_PDD_STEPS as usize + 1],
+}
+
+/// Exact `FditMinimaxH3E2EStats` (fdit_minimax_h3.h): sequential zero-co-residency end-to-end stats.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditMinimaxH3E2EStats {
+    pub refiner_load_ms: f64,
+    pub refiner_ms: f64,
+    pub dit_load_ms: f64,
+    pub dit_sample_ms: f64,
+    pub vae_load_ms: f64,
+    pub vae_decode_ms: f64,
+    pub total_ms: f64,
+    pub peak_vram_refiner_bytes: usize,
+    pub peak_vram_dit_bytes: usize,
+    pub peak_vram_vae_bytes: usize,
+    pub peak_vram_overall_bytes: usize,
+    pub out_width: i32,
+    pub out_height: i32,
+    pub resident_blocks: i32,
+    pub streamed_blocks: i32,
+    pub steps_run: i32,
+}
+
+/// Exact `FditAttentiveEraserConfig` (fdit_edit_ops.h): AAS+SS zero-pollution attention-logit biasing.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditAttentiveEraserConfig {
+    pub suppress_bias: f32,
+    pub activate_bias: f32,
+    pub ss_scale: f32,
+    pub bg_to_fg_bias: f32,
+    pub txt_suppress_bias: f32,
+    pub suppress_ref: i32,
+    pub mask_threshold: f32,
+    pub t_min: f32,
+    pub t_max: f32,
+    pub layer_mask: u64,
+    pub early_layer_mask: u64,
+}
+
+impl Default for FditAttentiveEraserConfig {
+    /// CPU mirror of `fdit_eraser_default_config` (suppress=10.0, activate=1.0, ss=0.15,
+    /// bg_to_fg=0.0, txt_suppress=0.0, AUTO_ALIGNED ref, threshold=0.0, t in [0.60, 1.0], auto masks).
+    fn default() -> Self {
+        Self {
+            suppress_bias: 10.0,
+            activate_bias: 1.0,
+            ss_scale: 0.15,
+            bg_to_fg_bias: 0.0,
+            txt_suppress_bias: 0.0,
+            suppress_ref: FDIT_ERASER_REF_AUTO_ALIGNED,
+            mask_threshold: 0.0,
+            t_min: 0.60,
+            t_max: 1.0,
+            layer_mask: 0,
+            early_layer_mask: 0,
+        }
+    }
+}
+
+/// Exact `FditAttentiveEraserStats` (fdit_edit_ops.h): eraser binding / application accounting.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditAttentiveEraserStats {
+    pub enabled: i32,
+    pub active: i32,
+    pub lat_h: i32,
+    pub lat_w: i32,
+    pub fg_tokens: i32,
+    pub applied_steps: i32,
+    pub applied_blocks: i32,
+    pub ref_aligned_last: i32,
+    pub effective_mask: u64,
+    pub effective_early_mask: u64,
+    pub extra_vram_bytes: usize,
+}
+
+/// Exact `FditFkConfig` (fdit_optical_latents.h): training-free early-step FK steering weights.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditFkConfig {
+    pub w_spec: f32,
+    pub w_firefly: f32,
+    pub w_struct: f32,
+    pub w_dyn: f32,
+    pub w_ext_reward: f32,
+    pub spike_z_thr: f32,
+    pub flat_var_weight: f32,
+    pub target_log_r01: f32,
+    pub target_log_r12: f32,
+    pub dyn_span_scale: f32,
+    pub lambda: f32,
+    pub ess_threshold_frac: f32,
+    pub potential_mode: i32,
+    pub resample_mode: i32,
+}
+
+impl Default for FditFkConfig {
+    /// CPU mirror of `fdit_fk_default_config` (0.30/0.25/0.25/0.20 weights, thr=4.5, lambda=2.0,
+    /// ESS frac=0.70, INSTANT potential, SYSTEMATIC resampling).
+    fn default() -> Self {
+        Self {
+            w_spec: 0.30,
+            w_firefly: 0.25,
+            w_struct: 0.25,
+            w_dyn: 0.20,
+            w_ext_reward: 0.0,
+            spike_z_thr: 4.5,
+            flat_var_weight: 1.0,
+            target_log_r01: -0.35,
+            target_log_r12: -0.35,
+            dyn_span_scale: 2.5,
+            lambda: 2.0,
+            ess_threshold_frac: 0.70,
+            potential_mode: FDIT_FK_POTENTIAL_INSTANT,
+            resample_mode: FDIT_FK_RESAMPLE_SYSTEMATIC,
+        }
+    }
+}
+
+/// Exact `FditFkPotentials` (fdit_optical_latents.h): 4-potential + diagnostic score vector.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditFkPotentials {
+    pub p_spec: f32,
+    pub p_firefly: f32,
+    pub p_struct: f32,
+    pub p_dyn: f32,
+    pub raw_weighted: f32,
+    pub spike_mean: f32,
+    pub dyn_span: f32,
+    pub edge_entropy: f32,
+}
+
+/// Exact `FditLanPaintConfig` (fdit_samplers.h): LanPaint-RF inner OU / BiG / RePaint knobs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditLanPaintConfig {
+    pub num_inner_steps: i32,
+    pub step_size: f64,
+    pub friction: f64,
+    pub lambda: f64,
+    pub beta: f64,
+    pub sigma_min: f64,
+    pub sigma_max: f64,
+    pub noise_scale: f64,
+    pub big_score_clip: f64,
+}
+
+impl Default for FditLanPaintConfig {
+    /// CPU mirror of `fdit_lanpaint_default_config` (3 inner steps, h=0.20, G=15.0, lambda=5.0,
+    /// beta=1.0, sigma in [0.20, 0.92], noise=1.0, clip=3.0).
+    fn default() -> Self {
+        Self {
+            num_inner_steps: 3,
+            step_size: 0.20,
+            friction: 15.0,
+            lambda: 5.0,
+            beta: 1.0,
+            sigma_min: 0.20,
+            sigma_max: 0.92,
+            noise_scale: 1.0,
+            big_score_clip: 3.0,
+        }
+    }
+}
+
+/// Exact `FditLanPaintStepPlan` (fdit_samplers.h): FP64 planner output for one LanPaint-RF inner step.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditLanPaintStepPlan {
+    pub sigma: f64,
+    pub one_minus_sigma: f64,
+    pub lambda_eff: f64,
+    pub noise_scale: f64,
+    pub big_dev_max: f64,
+    pub phi00_x: f64,
+    pub phi01_x: f64,
+    pub phi10_x: f64,
+    pub phi11_x: f64,
+    pub l00_x: f64,
+    pub l10_x: f64,
+    pub l11_x: f64,
+    pub phi00_y: f64,
+    pub phi01_y: f64,
+    pub phi10_y: f64,
+    pub phi11_y: f64,
+    pub l00_y: f64,
+    pub l10_y: f64,
+    pub l11_y: f64,
+    pub active: i32,
+    pub num_inner_steps: i32,
+    pub lock_known_zero_ulp: i32,
+}
+
+// ---- Callback typedefs (Wave 2A) ----
+
+/// Exact `FditSeedVr2RowCallback` (fdit_seedvr2.h): O(1) row-strip streaming decode callback.
+pub type FditSeedVr2RowCallback = Option<
+    unsafe extern "C" fn(
+        y_start: i32,
+        num_rows: i32,
+        width: i32,
+        row_f32_hwc: *const f32,
+        user_ctx: *mut c_void,
+    ) -> i32,
+>;
+
+/// Exact `FditMinimaxH3RowCallback` (fdit_minimax_h3.h): O(1) row-strip streaming decode callback.
+pub type FditMinimaxH3RowCallback = Option<
+    unsafe extern "C" fn(
+        y_start: i32,
+        num_rows: i32,
+        width: i32,
+        row_f32_hwc: *const f32,
+        user_ctx: *mut c_void,
+    ) -> i32,
+>;
 
 // ---- Callback typedefs ----
 pub type FditAttnCallback = Option<
@@ -207,7 +810,7 @@ pub type FditVaeEmitRowsFn = Option<
 pub type FditLoraProgressCb =
     Option<unsafe extern "C" fn(done: c_int, total: c_int, key: *const c_char, user: *mut c_void)>;
 
-// ---- Exact #[repr(C)] structs mirroring all 9 public headers ----
+// ---- Exact #[repr(C)] structs mirroring all 11 public headers ----
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -1033,6 +1636,291 @@ pub fn c_buf_to_string(buf: &[c_char]) -> String {
 
 // ---- Exact extern "C" symbol tables ----
 
+/// The 33 low-level `ferrite_dit_api.h` kernel exports (excluding `fdit_nvfp4_is_supported`,
+/// which lives in `CoreDitSymbols`). Resolved as one optional group so partial DLL builds
+/// degrade gracefully.
+#[derive(Clone, Copy)]
+pub struct CoreKernelSymbols {
+    pub fwht256_f32: unsafe extern "C" fn(*const f32, *mut f32, i32, i32, CudaStream) -> CudaError,
+    pub convrot_quant_i8_bf16:
+        unsafe extern "C" fn(*const c_void, *mut i8, *mut f32, i32, i32, CudaStream) -> CudaError,
+    pub adaln_convrot_quant_i8_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *mut i8,
+        *mut f32,
+        i32,
+        i32,
+        f32,
+        CudaStream,
+    ) -> CudaError,
+    pub swiglu_convrot_quant_i8_bf16:
+        unsafe extern "C" fn(*const c_void, *mut i8, *mut f32, i32, i32, CudaStream) -> CudaError,
+    pub concat_swiglu_convrot_quant_i8_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *mut i8,
+        *mut f32,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub int8_gemm_bf16: unsafe extern "C" fn(
+        *mut c_void,
+        *const i8,
+        *const i8,
+        *const f32,
+        *const f32,
+        *const c_void,
+        *mut c_void,
+        *mut i32,
+        *mut c_void,
+        usize,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub bf16_gemm_bf16: unsafe extern "C" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        usize,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub qknorm_rope_4d_qkv_bf16: unsafe extern "C" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *const f32,
+        i32,
+        i32,
+        f32,
+        f32,
+        CudaStream,
+    ) -> CudaError,
+    pub flash_attn_qkv_bf16:
+        unsafe extern "C" fn(*const c_void, *mut c_void, i32, i32, CudaStream) -> CudaError,
+    pub sage_attn_workspace_bytes: unsafe extern "C" fn(i32, i32, i32) -> usize,
+    pub sage_attn_qkv_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        usize,
+        i32,
+        i32,
+        i32,
+        f32,
+        CudaStream,
+    ) -> CudaError,
+    pub sage_attn_qkv_sparge_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        usize,
+        i32,
+        i32,
+        f32,
+        f32,
+        CudaStream,
+    ) -> CudaError,
+    pub unpack_w4a8_to_i8: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *const f32,
+        *mut i8,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub unpack_w6a8_to_i8: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *mut i8,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub w4a8_gemm_bf16: unsafe extern "C" fn(
+        *const i8,
+        *const c_void,
+        *const c_void,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const c_void,
+        *mut c_void,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub w6a8_gemm_bf16: unsafe extern "C" fn(
+        *const i8,
+        *const c_void,
+        *const c_void,
+        *const f32,
+        *const f32,
+        *const c_void,
+        *mut c_void,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub nvfp4_bscale_bytes: unsafe extern "C" fn(i32, i32) -> usize,
+    pub nvfp4_quant_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut f32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub swiglu_nvfp4_quant_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut f32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub concat_swiglu_nvfp4_quant_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut f32,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub nvfp4_quant_1pass_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        *const f32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub swiglu_nvfp4_quant_1pass_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        *const f32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub concat_swiglu_nvfp4_quant_1pass_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub adaln_nvfp4_quant_1pass_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        i32,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        *const f32,
+        i32,
+        i32,
+        f32,
+        CudaStream,
+    ) -> CudaError,
+    pub nvfp4_scale_copy_dev:
+        unsafe extern "C" fn(*const f32, *mut f32, f32, CudaStream) -> CudaError,
+    pub nvfp4_gemm_bf16: unsafe extern "C" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *const f32,
+        f32,
+        *mut f32,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+        usize,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub gated_residual_add_bf16: unsafe extern "C" fn(
+        *mut c_void,
+        *const c_void,
+        *const c_void,
+        i32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub adaln_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        i32,
+        i32,
+        f32,
+        CudaStream,
+    ) -> CudaError,
+    pub silu_bf16: unsafe extern "C" fn(*const c_void, *mut c_void, i32, CudaStream) -> CudaError,
+    pub add_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub sub_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *mut c_void,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub fbc_delta_l1_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *mut f32,
+        i32,
+        CudaStream,
+    ) -> CudaError,
+    pub transpose_2d_bf16:
+        unsafe extern "C" fn(*const c_void, *mut c_void, i32, i32, CudaStream) -> CudaError,
+}
+
 #[derive(Clone, Copy)]
 pub struct CoreDitSymbols {
     pub nvfp4_is_supported: unsafe extern "C" fn() -> i32,
@@ -1790,7 +2678,388 @@ pub struct ConceptAttentionSymbols {
         unsafe extern "C" fn(*const FditFlux3Engine, *mut f32, usize, i32, i32, CudaStream) -> i32,
 }
 
-/// Complete runtime export names across the 9 headers for diagnostics and probe reporting.
+// ---- Wave 2A: E1-v2c edit ops (18 symbols), FLUX.2/3 Ref-KV/NAG/DyPE/Eraser (10), SeedVR2 (15), MiniMax H3 (19) ----
+
+#[derive(Clone, Copy)]
+pub struct E1v2cEditSymbols {
+    pub eraser_default_config: unsafe extern "C" fn(*mut FditAttentiveEraserConfig),
+    pub euler_step_masked_f32_bf16: unsafe extern "C" fn(
+        *mut f32,
+        *const c_void,
+        *const c_void,
+        *const f32,
+        *const c_void,
+        *const c_void,
+        *const f32,
+        *mut c_void,
+        f32,
+        f32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub lanpaint_default_config: unsafe extern "C" fn(*mut FditLanPaintConfig),
+    pub lanpaint_plan_step:
+        unsafe extern "C" fn(*const FditLanPaintConfig, f64, *mut FditLanPaintStepPlan) -> i32,
+    pub lanpaint_inner_step_f32: unsafe extern "C" fn(
+        *const FditLanPaintStepPlan,
+        *const f32,
+        *const f32,
+        *const c_void,
+        i32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        u64,
+        u64,
+        *mut f32,
+        *mut f32,
+        *mut c_void,
+        i64,
+        CudaStream,
+    ) -> i32,
+    pub guidance_sarg_f32: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        i32,
+        f32,
+        f32,
+        *const f32,
+        i32,
+        i32,
+        *mut f32,
+        *mut c_void,
+        i64,
+        CudaStream,
+    ) -> i32,
+    pub concept_score_accum_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *const c_void,
+        *mut f32,
+        i32,
+        i32,
+        i32,
+        f32,
+        f32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub concept_guided_scratch_bytes: unsafe extern "C" fn(i32, i32) -> usize,
+    pub concept_guided_upsample_f32: unsafe extern "C" fn(
+        *const f32,
+        i32,
+        i32,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        f32,
+        *mut f32,
+        *mut c_void,
+        usize,
+        CudaStream,
+    ) -> i32,
+    pub concept_fuse_face_masks_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        i64,
+        f32,
+        CudaStream,
+    ) -> i32,
+    pub fluxspace_orthogonalize_f32:
+        unsafe extern "C" fn(*mut f32, i32, i32, i32, f32, *mut i32, CudaStream) -> i32,
+    pub fluxspace_steer_bf16: unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        *const f32,
+        *const f32,
+        *const u8,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        f32,
+        CudaStream,
+    ) -> i32,
+    pub fk_default_config: unsafe extern "C" fn(*mut FditFkConfig),
+    pub fk_scratch_bytes: unsafe extern "C" fn(i32, i32, i32) -> usize,
+    pub fk_x0_hat_f32:
+        unsafe extern "C" fn(*const f32, *const c_void, i32, f32, *mut f32, i64, CudaStream) -> i32,
+    pub fk_score_latent_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        *const FditFkConfig,
+        *mut c_void,
+        usize,
+        *mut f32,
+        *mut FditFkPotentials,
+        CudaStream,
+    ) -> i32,
+    pub fk_select_and_resample: unsafe extern "C" fn(
+        *const FditFkPotentials,
+        *const f32,
+        *const f32,
+        i32,
+        *const FditFkConfig,
+        u64,
+        *mut f32,
+        *mut f32,
+        *mut i32,
+        *mut i32,
+        *mut f32,
+        *mut i32,
+    ) -> i32,
+    pub fk_gather_particles_f32: unsafe extern "C" fn(
+        *const *const f32,
+        *const *mut f32,
+        *const i32,
+        i32,
+        i64,
+        CudaStream,
+    ) -> i32,
+}
+
+#[derive(Clone, Copy)]
+pub struct FluxRefNagDypeSymbols {
+    pub flux2_set_nag: unsafe extern "C" fn(
+        *mut FditFlux3Engine,
+        *const c_void,
+        i32,
+        i32,
+        f32,
+        f32,
+        f32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub flux2_clear_nag: unsafe extern "C" fn(*mut FditFlux3Engine),
+    pub flux2_load_ref_kv:
+        unsafe extern "C" fn(*mut FditFlux3Engine, *const c_char, CudaStream) -> i32,
+    pub flux2_save_ref_kv: unsafe extern "C" fn(*const FditFlux3Engine, *const c_char) -> i32,
+    pub flux2_set_ref_untwist: unsafe extern "C" fn(*mut FditFlux3Engine, f32, f32),
+    pub flux3_set_dype: unsafe extern "C" fn(*mut FditFlux3Engine, i32, i32, i32, f32, f32, f32),
+    pub flux3_eraser_enable: unsafe extern "C" fn(
+        *mut FditFlux3Engine,
+        *const FditAttentiveEraserConfig,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub flux3_eraser_set_active: unsafe extern "C" fn(*mut FditFlux3Engine, i32) -> i32,
+    pub flux3_eraser_clear: unsafe extern "C" fn(*mut FditFlux3Engine),
+    pub flux3_eraser_get_stats:
+        unsafe extern "C" fn(*mut FditFlux3Engine, *mut FditAttentiveEraserStats) -> i32,
+}
+
+#[derive(Clone, Copy)]
+pub struct SeedVr2Symbols {
+    pub vae_create: unsafe extern "C" fn(*const c_char, i32, *mut *mut FditSeedVr2Vae) -> i32,
+    pub vae_encode_f32: unsafe extern "C" fn(
+        *mut FditSeedVr2Vae,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *mut f32,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    pub vae_decode_f32: unsafe extern "C" fn(
+        *mut FditSeedVr2Vae,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *mut f32,
+        *mut u8,
+        CudaStream,
+    ) -> i32,
+    pub vae_decode_stream: unsafe extern "C" fn(
+        *mut FditSeedVr2Vae,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        FditSeedVr2RowCallback,
+        *mut c_void,
+        CudaStream,
+    ) -> i32,
+    pub vae_get_stats: unsafe extern "C" fn(*const FditSeedVr2Vae, *mut FditSeedVr2VaeStats) -> i32,
+    pub vae_destroy: unsafe extern "C" fn(*mut FditSeedVr2Vae),
+    pub dit_default_config: unsafe extern "C" fn(*mut FditSeedVr2DitConfig),
+    pub dit_create: unsafe extern "C" fn(
+        *const c_char,
+        *const FditSeedVr2DitConfig,
+        *mut *mut FditSeedVr2Dit,
+    ) -> i32,
+    pub dit_set_attn_mode: unsafe extern "C" fn(*mut FditSeedVr2Dit, i32),
+    pub dit_forward_f32: unsafe extern "C" fn(
+        *mut FditSeedVr2Dit,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        f32,
+        *const f32,
+        i32,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    pub dit_get_stats: unsafe extern "C" fn(*const FditSeedVr2Dit, *mut FditSeedVr2DitStats) -> i32,
+    pub dit_destroy: unsafe extern "C" fn(*mut FditSeedVr2Dit),
+    pub color_fix_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        f32,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    pub upscale_default_params: unsafe extern "C" fn(*mut FditSeedVr2UpscaleParams),
+    pub upscale_rgb8: unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *const u8,
+        i32,
+        i32,
+        *const FditSeedVr2UpscaleParams,
+        *mut u8,
+        *mut FditSeedVr2UpscaleStats,
+        CudaStream,
+    ) -> i32,
+}
+
+#[derive(Clone, Copy)]
+pub struct MinimaxH3Symbols {
+    pub vae_default_config: unsafe extern "C" fn(*mut FditMinimaxH3VaeConfig),
+    pub vae_create: unsafe extern "C" fn(
+        *const c_char,
+        *const FditMinimaxH3VaeConfig,
+        *mut *mut FditMinimaxH3Vae,
+    ) -> i32,
+    pub vae_decode_f32: unsafe extern "C" fn(
+        *mut FditMinimaxH3Vae,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        *mut f32,
+        *mut u8,
+        CudaStream,
+    ) -> i32,
+    pub vae_decode_stream: unsafe extern "C" fn(
+        *mut FditMinimaxH3Vae,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        FditMinimaxH3RowCallback,
+        *mut c_void,
+        CudaStream,
+    ) -> i32,
+    pub vae_get_stats:
+        unsafe extern "C" fn(*const FditMinimaxH3Vae, *mut FditMinimaxH3VaeStats) -> i32,
+    pub vae_destroy: unsafe extern "C" fn(*mut FditMinimaxH3Vae),
+    pub refine_text_f32: unsafe extern "C" fn(
+        *const c_char,
+        i32,
+        *const f32,
+        i32,
+        *mut f32,
+        *mut FditMinimaxH3RefinerStats,
+        CudaStream,
+    ) -> i32,
+    pub dit_default_config: unsafe extern "C" fn(*mut FditMinimaxH3DitConfig),
+    pub sample_default_params: unsafe extern "C" fn(*mut FditMinimaxH3SampleParams),
+    pub dit_create: unsafe extern "C" fn(
+        *const c_char,
+        *const FditMinimaxH3DitConfig,
+        *mut *mut FditMinimaxH3Dit,
+    ) -> i32,
+    pub dit_refine_text_f32:
+        unsafe extern "C" fn(*mut FditMinimaxH3Dit, *const f32, i32, *mut f32, CudaStream) -> i32,
+    pub dit_unload_refiner: unsafe extern "C" fn(*mut FditMinimaxH3Dit),
+    pub dit_set_attn_mode: unsafe extern "C" fn(*mut FditMinimaxH3Dit, i32),
+    pub dit_get_pdd_sigmas: unsafe extern "C" fn(*const FditMinimaxH3Dit, i32, *mut f32) -> i32,
+    pub dit_forward_f32: unsafe extern "C" fn(
+        *mut FditMinimaxH3Dit,
+        *const f32,
+        i32,
+        i32,
+        f32,
+        f32,
+        *const f32,
+        i32,
+        i32,
+        *const u8,
+        *const FditMinimaxH3RefImage,
+        i32,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    pub dit_sample_pdd_f32: unsafe extern "C" fn(
+        *mut FditMinimaxH3Dit,
+        *const f32,
+        i32,
+        i32,
+        *const f32,
+        i32,
+        i32,
+        *const u8,
+        *const f32,
+        i32,
+        *const u8,
+        *const FditMinimaxH3RefImage,
+        i32,
+        *const FditMinimaxH3SampleParams,
+        *mut f32,
+        *mut FditMinimaxH3SampleStats,
+        CudaStream,
+    ) -> i32,
+    pub dit_get_stats:
+        unsafe extern "C" fn(*const FditMinimaxH3Dit, *mut FditMinimaxH3DitStats) -> i32,
+    pub dit_destroy: unsafe extern "C" fn(*mut FditMinimaxH3Dit),
+    pub generate_rgb8: unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *const f32,
+        i32,
+        i32,
+        *const u8,
+        *const f32,
+        i32,
+        i32,
+        *const FditMinimaxH3SampleParams,
+        i32,
+        i32,
+        i32,
+        *mut u8,
+        *mut FditMinimaxH3E2EStats,
+        CudaStream,
+    ) -> i32,
+}
+
+/// Complete runtime export names across the 11 headers for diagnostics and probe reporting.
 pub const CORE_KERNEL_EXPORTS: &[&str] = &[
     "fdit_fwht256_f32",
     "fdit_convrot_quant_i8_bf16",
@@ -1856,6 +3125,14 @@ pub struct EngineCapabilities {
     pub edit_ops: bool,
     #[serde(default)]
     pub alpha_matting: bool,
+    #[serde(default)]
+    pub has_e1v2c_edit: bool,
+    #[serde(default)]
+    pub has_flux_ref_nag_dype: bool,
+    #[serde(default)]
+    pub has_seedvr2: bool,
+    #[serde(default)]
+    pub has_minimax_h3: bool,
     pub nvfp4_hw_supported: Option<bool>,
     pub resolved_core_kernels: usize,
     pub total_core_kernels: usize,
@@ -1878,6 +3155,10 @@ impl EngineCapabilities {
             samplers: false,
             edit_ops: false,
             alpha_matting: false,
+            has_e1v2c_edit: false,
+            has_flux_ref_nag_dype: false,
+            has_seedvr2: false,
+            has_minimax_h3: false,
             nvfp4_hw_supported: None,
             resolved_core_kernels: 0,
             total_core_kernels: CORE_KERNEL_EXPORTS.len(),
@@ -1951,6 +3232,55 @@ unsafe fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> Option<T> {
     // SAFETY: Caller supplies the exact `extern "C"` function pointer type matching the header
     // and keeps `lib` alive longer than any copy of the returned pointer.
     unsafe { lib.get::<T>(name).ok().map(|s| *s) }
+}
+
+unsafe fn probe_core_kernels(lib: &Library) -> Option<CoreKernelSymbols> {
+    unsafe {
+        Some(CoreKernelSymbols {
+            fwht256_f32: load_sym(lib, b"fdit_fwht256_f32\0")?,
+            convrot_quant_i8_bf16: load_sym(lib, b"fdit_convrot_quant_i8_bf16\0")?,
+            adaln_convrot_quant_i8_bf16: load_sym(lib, b"fdit_adaln_convrot_quant_i8_bf16\0")?,
+            swiglu_convrot_quant_i8_bf16: load_sym(lib, b"fdit_swiglu_convrot_quant_i8_bf16\0")?,
+            concat_swiglu_convrot_quant_i8_bf16: load_sym(
+                lib,
+                b"fdit_concat_swiglu_convrot_quant_i8_bf16\0",
+            )?,
+            int8_gemm_bf16: load_sym(lib, b"fdit_int8_gemm_bf16\0")?,
+            bf16_gemm_bf16: load_sym(lib, b"fdit_bf16_gemm_bf16\0")?,
+            qknorm_rope_4d_qkv_bf16: load_sym(lib, b"fdit_qknorm_rope_4d_qkv_bf16\0")?,
+            flash_attn_qkv_bf16: load_sym(lib, b"fdit_flash_attn_qkv_bf16\0")?,
+            sage_attn_workspace_bytes: load_sym(lib, b"fdit_sage_attn_workspace_bytes\0")?,
+            sage_attn_qkv_bf16: load_sym(lib, b"fdit_sage_attn_qkv_bf16\0")?,
+            sage_attn_qkv_sparge_bf16: load_sym(lib, b"fdit_sage_attn_qkv_sparge_bf16\0")?,
+            unpack_w4a8_to_i8: load_sym(lib, b"fdit_unpack_w4a8_to_i8\0")?,
+            unpack_w6a8_to_i8: load_sym(lib, b"fdit_unpack_w6a8_to_i8\0")?,
+            w4a8_gemm_bf16: load_sym(lib, b"fdit_w4a8_gemm_bf16\0")?,
+            w6a8_gemm_bf16: load_sym(lib, b"fdit_w6a8_gemm_bf16\0")?,
+            nvfp4_bscale_bytes: load_sym(lib, b"fdit_nvfp4_bscale_bytes\0")?,
+            nvfp4_quant_bf16: load_sym(lib, b"fdit_nvfp4_quant_bf16\0")?,
+            swiglu_nvfp4_quant_bf16: load_sym(lib, b"fdit_swiglu_nvfp4_quant_bf16\0")?,
+            concat_swiglu_nvfp4_quant_bf16: load_sym(
+                lib,
+                b"fdit_concat_swiglu_nvfp4_quant_bf16\0",
+            )?,
+            nvfp4_quant_1pass_bf16: load_sym(lib, b"fdit_nvfp4_quant_1pass_bf16\0")?,
+            swiglu_nvfp4_quant_1pass_bf16: load_sym(lib, b"fdit_swiglu_nvfp4_quant_1pass_bf16\0")?,
+            concat_swiglu_nvfp4_quant_1pass_bf16: load_sym(
+                lib,
+                b"fdit_concat_swiglu_nvfp4_quant_1pass_bf16\0",
+            )?,
+            adaln_nvfp4_quant_1pass_bf16: load_sym(lib, b"fdit_adaln_nvfp4_quant_1pass_bf16\0")?,
+            nvfp4_scale_copy_dev: load_sym(lib, b"fdit_nvfp4_scale_copy_dev\0")?,
+            nvfp4_gemm_bf16: load_sym(lib, b"fdit_nvfp4_gemm_bf16\0")?,
+            gated_residual_add_bf16: load_sym(lib, b"fdit_gated_residual_add_bf16\0")?,
+            adaln_bf16: load_sym(lib, b"fdit_adaln_bf16\0")?,
+            silu_bf16: load_sym(lib, b"fdit_silu_bf16\0")?,
+            add_bf16: load_sym(lib, b"fdit_add_bf16\0")?,
+            sub_bf16: load_sym(lib, b"fdit_sub_bf16\0")?,
+            fbc_delta_l1_bf16: load_sym(lib, b"fdit_fbc_delta_l1_bf16\0")?,
+            transpose_2d_bf16: load_sym(lib, b"fdit_transpose_2d_bf16\0")?,
+        })
+    }
 }
 
 unsafe fn probe_core_dit(lib: &Library) -> Option<CoreDitSymbols> {
@@ -2175,11 +3505,102 @@ unsafe fn probe_concept_attn(lib: &Library) -> Option<ConceptAttentionSymbols> {
     }
 }
 
+unsafe fn probe_e1v2c_edit(lib: &Library) -> Option<E1v2cEditSymbols> {
+    unsafe {
+        Some(E1v2cEditSymbols {
+            eraser_default_config: load_sym(lib, b"fdit_eraser_default_config\0")?,
+            euler_step_masked_f32_bf16: load_sym(lib, b"fdit_euler_step_masked_f32_bf16\0")?,
+            lanpaint_default_config: load_sym(lib, b"fdit_lanpaint_default_config\0")?,
+            lanpaint_plan_step: load_sym(lib, b"fdit_lanpaint_plan_step\0")?,
+            lanpaint_inner_step_f32: load_sym(lib, b"fdit_lanpaint_inner_step_f32\0")?,
+            guidance_sarg_f32: load_sym(lib, b"fdit_guidance_sarg_f32\0")?,
+            concept_score_accum_bf16: load_sym(lib, b"fdit_concept_score_accum_bf16\0")?,
+            concept_guided_scratch_bytes: load_sym(lib, b"fdit_concept_guided_scratch_bytes\0")?,
+            concept_guided_upsample_f32: load_sym(lib, b"fdit_concept_guided_upsample_f32\0")?,
+            concept_fuse_face_masks_f32: load_sym(lib, b"fdit_concept_fuse_face_masks_f32\0")?,
+            fluxspace_orthogonalize_f32: load_sym(lib, b"fdit_fluxspace_orthogonalize_f32\0")?,
+            fluxspace_steer_bf16: load_sym(lib, b"fdit_fluxspace_steer_bf16\0")?,
+            fk_default_config: load_sym(lib, b"fdit_fk_default_config\0")?,
+            fk_scratch_bytes: load_sym(lib, b"fdit_fk_scratch_bytes\0")?,
+            fk_x0_hat_f32: load_sym(lib, b"fdit_fk_x0_hat_f32\0")?,
+            fk_score_latent_f32: load_sym(lib, b"fdit_fk_score_latent_f32\0")?,
+            fk_select_and_resample: load_sym(lib, b"fdit_fk_select_and_resample\0")?,
+            fk_gather_particles_f32: load_sym(lib, b"fdit_fk_gather_particles_f32\0")?,
+        })
+    }
+}
+
+unsafe fn probe_flux_ref_nag_dype(lib: &Library) -> Option<FluxRefNagDypeSymbols> {
+    unsafe {
+        Some(FluxRefNagDypeSymbols {
+            flux2_set_nag: load_sym(lib, b"fdit_flux2_set_nag\0")?,
+            flux2_clear_nag: load_sym(lib, b"fdit_flux2_clear_nag\0")?,
+            flux2_load_ref_kv: load_sym(lib, b"fdit_flux2_load_ref_kv\0")?,
+            flux2_save_ref_kv: load_sym(lib, b"fdit_flux2_save_ref_kv\0")?,
+            flux2_set_ref_untwist: load_sym(lib, b"fdit_flux2_set_ref_untwist\0")?,
+            flux3_set_dype: load_sym(lib, b"fdit_flux3_set_dype\0")?,
+            flux3_eraser_enable: load_sym(lib, b"fdit_flux3_eraser_enable\0")?,
+            flux3_eraser_set_active: load_sym(lib, b"fdit_flux3_eraser_set_active\0")?,
+            flux3_eraser_clear: load_sym(lib, b"fdit_flux3_eraser_clear\0")?,
+            flux3_eraser_get_stats: load_sym(lib, b"fdit_flux3_eraser_get_stats\0")?,
+        })
+    }
+}
+
+unsafe fn probe_seedvr2(lib: &Library) -> Option<SeedVr2Symbols> {
+    unsafe {
+        Some(SeedVr2Symbols {
+            vae_create: load_sym(lib, b"fdit_seedvr2_vae_create\0")?,
+            vae_encode_f32: load_sym(lib, b"fdit_seedvr2_vae_encode_f32\0")?,
+            vae_decode_f32: load_sym(lib, b"fdit_seedvr2_vae_decode_f32\0")?,
+            vae_decode_stream: load_sym(lib, b"fdit_seedvr2_vae_decode_stream\0")?,
+            vae_get_stats: load_sym(lib, b"fdit_seedvr2_vae_get_stats\0")?,
+            vae_destroy: load_sym(lib, b"fdit_seedvr2_vae_destroy\0")?,
+            dit_default_config: load_sym(lib, b"fdit_seedvr2_dit_default_config\0")?,
+            dit_create: load_sym(lib, b"fdit_seedvr2_dit_create\0")?,
+            dit_set_attn_mode: load_sym(lib, b"fdit_seedvr2_dit_set_attn_mode\0")?,
+            dit_forward_f32: load_sym(lib, b"fdit_seedvr2_dit_forward_f32\0")?,
+            dit_get_stats: load_sym(lib, b"fdit_seedvr2_dit_get_stats\0")?,
+            dit_destroy: load_sym(lib, b"fdit_seedvr2_dit_destroy\0")?,
+            color_fix_f32: load_sym(lib, b"fdit_seedvr2_color_fix_f32\0")?,
+            upscale_default_params: load_sym(lib, b"fdit_seedvr2_upscale_default_params\0")?,
+            upscale_rgb8: load_sym(lib, b"fdit_seedvr2_upscale_rgb8\0")?,
+        })
+    }
+}
+
+unsafe fn probe_minimax_h3(lib: &Library) -> Option<MinimaxH3Symbols> {
+    unsafe {
+        Some(MinimaxH3Symbols {
+            vae_default_config: load_sym(lib, b"fdit_minimax_h3_vae_default_config\0")?,
+            vae_create: load_sym(lib, b"fdit_minimax_h3_vae_create\0")?,
+            vae_decode_f32: load_sym(lib, b"fdit_minimax_h3_vae_decode_f32\0")?,
+            vae_decode_stream: load_sym(lib, b"fdit_minimax_h3_vae_decode_stream\0")?,
+            vae_get_stats: load_sym(lib, b"fdit_minimax_h3_vae_get_stats\0")?,
+            vae_destroy: load_sym(lib, b"fdit_minimax_h3_vae_destroy\0")?,
+            refine_text_f32: load_sym(lib, b"fdit_minimax_h3_refine_text_f32\0")?,
+            dit_default_config: load_sym(lib, b"fdit_minimax_h3_dit_default_config\0")?,
+            sample_default_params: load_sym(lib, b"fdit_minimax_h3_sample_default_params\0")?,
+            dit_create: load_sym(lib, b"fdit_minimax_h3_dit_create\0")?,
+            dit_refine_text_f32: load_sym(lib, b"fdit_minimax_h3_dit_refine_text_f32\0")?,
+            dit_unload_refiner: load_sym(lib, b"fdit_minimax_h3_dit_unload_refiner\0")?,
+            dit_set_attn_mode: load_sym(lib, b"fdit_minimax_h3_dit_set_attn_mode\0")?,
+            dit_get_pdd_sigmas: load_sym(lib, b"fdit_minimax_h3_dit_get_pdd_sigmas\0")?,
+            dit_forward_f32: load_sym(lib, b"fdit_minimax_h3_dit_forward_f32\0")?,
+            dit_sample_pdd_f32: load_sym(lib, b"fdit_minimax_h3_dit_sample_pdd_f32\0")?,
+            dit_get_stats: load_sym(lib, b"fdit_minimax_h3_dit_get_stats\0")?,
+            dit_destroy: load_sym(lib, b"fdit_minimax_h3_dit_destroy\0")?,
+            generate_rgb8: load_sym(lib, b"fdit_minimax_h3_generate_rgb8\0")?,
+        })
+    }
+}
+
 /// Dynamically loaded `ferrite_dit` shared library with graceful optional extension probing.
 ///
 /// Field drop order note: all resolved function pointers are raw `Copy` pointers invalidated when
 /// `_library` drops; this struct never hands out references outliving `&self`.
 pub struct DynamicEngine {
+    core_kernels: Option<CoreKernelSymbols>,
     core_dit: Option<CoreDitSymbols>,
     qwen3_te: Option<Qwen3TeSymbols>,
     vae_ext: Option<VaeExtSymbols>,
@@ -2190,6 +3611,10 @@ pub struct DynamicEngine {
     edit_ops: Option<EditOpsSymbols>,
     alpha_matting: Option<AlphaMattingSymbols>,
     concept_attn: Option<ConceptAttentionSymbols>,
+    e1v2c_edit: Option<E1v2cEditSymbols>,
+    flux_ref_nag_dype: Option<FluxRefNagDypeSymbols>,
+    seedvr2: Option<SeedVr2Symbols>,
+    minimax_h3: Option<MinimaxH3Symbols>,
     caps: EngineCapabilities,
     _library: Option<Library>,
 }
@@ -2210,6 +3635,7 @@ impl DynamicEngine {
     pub fn offline(reason: impl Into<String>) -> Self {
         Self {
             _library: None,
+            core_kernels: None,
             core_dit: None,
             qwen3_te: None,
             vae_ext: None,
@@ -2220,6 +3646,10 @@ impl DynamicEngine {
             edit_ops: None,
             alpha_matting: None,
             concept_attn: None,
+            e1v2c_edit: None,
+            flux_ref_nag_dype: None,
+            seedvr2: None,
+            minimax_h3: None,
             caps: EngineCapabilities::offline(Vec::new(), Some(reason.into())),
         }
     }
@@ -2248,6 +3678,7 @@ impl DynamicEngine {
                 Ok(lib) => {
                     // SAFETY: Signatures match the public headers verified by ABI layout tests.
                     let (
+                        core_kernels,
                         core_dit,
                         qwen3_te,
                         vae_ext,
@@ -2258,8 +3689,13 @@ impl DynamicEngine {
                         edit_ops,
                         alpha_matting,
                         concept_attn,
+                        e1v2c_edit,
+                        flux_ref_nag_dype,
+                        seedvr2,
+                        minimax_h3,
                         resolved_kernels,
                     ) = unsafe {
+                        let ck = probe_core_kernels(&lib);
                         let c = probe_core_dit(&lib);
                         let te = probe_qwen3_te(&lib);
                         let ve = probe_vae_ext(&lib);
@@ -2270,6 +3706,10 @@ impl DynamicEngine {
                         let eo = probe_edit_ops(&lib);
                         let am = probe_alpha_matting(&lib);
                         let ca = probe_concept_attn(&lib);
+                        let e1 = probe_e1v2c_edit(&lib);
+                        let frnd = probe_flux_ref_nag_dype(&lib);
+                        let sv2 = probe_seedvr2(&lib);
+                        let mmh3 = probe_minimax_h3(&lib);
                         let rk = CORE_KERNEL_EXPORTS
                             .iter()
                             .filter(|sym| {
@@ -2278,7 +3718,9 @@ impl DynamicEngine {
                                 lib.get::<*const c_void>(&buf).is_ok()
                             })
                             .count();
-                        (c, te, ve, fx, lf, ov4, smp, eo, am, ca, rk)
+                        (
+                            ck, c, te, ve, fx, lf, ov4, smp, eo, am, ca, e1, frnd, sv2, mmh3, rk,
+                        )
                     };
                     // Avoid invoking CUDA device queries if core_dit failed to resolve.
                     let nvfp4_hw = core_dit.map(|c| {
@@ -2286,6 +3728,8 @@ impl DynamicEngine {
                         unsafe { (c.nvfp4_is_supported)() != 0 }
                     });
                     let any_group = core_dit.is_some()
+                        || core_kernels.is_some()
+                        || concept_attn.is_some()
                         || qwen3_te.is_some()
                         || vae_ext.is_some()
                         || darkroom_fx.is_some()
@@ -2293,7 +3737,11 @@ impl DynamicEngine {
                         || optical_v4.is_some()
                         || samplers.is_some()
                         || edit_ops.is_some()
-                        || alpha_matting.is_some();
+                        || alpha_matting.is_some()
+                        || e1v2c_edit.is_some()
+                        || flux_ref_nag_dype.is_some()
+                        || seedvr2.is_some()
+                        || minimax_h3.is_some();
                     let caps = EngineCapabilities {
                         engine_mode: if any_group {
                             EngineMode::Cuda
@@ -2316,6 +3764,10 @@ impl DynamicEngine {
                         samplers: samplers.is_some(),
                         edit_ops: edit_ops.is_some(),
                         alpha_matting: alpha_matting.is_some(),
+                        has_e1v2c_edit: e1v2c_edit.is_some(),
+                        has_flux_ref_nag_dype: flux_ref_nag_dype.is_some(),
+                        has_seedvr2: seedvr2.is_some(),
+                        has_minimax_h3: minimax_h3.is_some(),
                         nvfp4_hw_supported: nvfp4_hw,
                         resolved_core_kernels: resolved_kernels,
                         total_core_kernels: CORE_KERNEL_EXPORTS.len(),
@@ -2323,6 +3775,7 @@ impl DynamicEngine {
                     };
                     return Self {
                         _library: Some(lib),
+                        core_kernels,
                         core_dit,
                         qwen3_te,
                         vae_ext,
@@ -2333,6 +3786,10 @@ impl DynamicEngine {
                         edit_ops,
                         alpha_matting,
                         concept_attn,
+                        e1v2c_edit,
+                        flux_ref_nag_dype,
+                        seedvr2,
+                        minimax_h3,
                         caps,
                     };
                 }
@@ -2350,6 +3807,7 @@ impl DynamicEngine {
         });
         Self {
             _library: None,
+            core_kernels: None,
             core_dit: None,
             qwen3_te: None,
             vae_ext: None,
@@ -2360,6 +3818,10 @@ impl DynamicEngine {
             edit_ops: None,
             alpha_matting: None,
             concept_attn: None,
+            e1v2c_edit: None,
+            flux_ref_nag_dype: None,
+            seedvr2: None,
+            minimax_h3: None,
             caps: EngineCapabilities::offline(searched, Some(msg)),
         }
     }
@@ -2370,6 +3832,13 @@ impl DynamicEngine {
 
     pub fn is_online(&self) -> bool {
         self.caps.engine_mode == EngineMode::Cuda
+    }
+
+    pub fn core_kernels(&self) -> Result<&CoreKernelSymbols, FfiError> {
+        self.require_lib()?;
+        self.core_kernels
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("core_kernels"))
     }
 
     pub fn core_dit(&self) -> Result<&CoreDitSymbols, FfiError> {
@@ -2444,6 +3913,130 @@ impl DynamicEngine {
 
     pub fn concept_attn(&self) -> Option<&ConceptAttentionSymbols> {
         self.concept_attn.as_ref()
+    }
+
+    pub fn e1v2c_edit(&self) -> Result<&E1v2cEditSymbols, FfiError> {
+        self.require_lib()?;
+        self.e1v2c_edit
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("e1v2c_edit"))
+    }
+
+    pub fn flux_ref_nag_dype(&self) -> Result<&FluxRefNagDypeSymbols, FfiError> {
+        self.require_lib()?;
+        self.flux_ref_nag_dype
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("flux_ref_nag_dype"))
+    }
+
+    pub fn seedvr2(&self) -> Result<&SeedVr2Symbols, FfiError> {
+        self.require_lib()?;
+        self.seedvr2
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("seedvr2"))
+    }
+
+    pub fn minimax_h3(&self) -> Result<&MinimaxH3Symbols, FfiError> {
+        self.require_lib()?;
+        self.minimax_h3
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("minimax_h3"))
+    }
+
+    /// Resolve `FditAttentiveEraserConfig` via live C ABI when loaded, else exact CPU mirror.
+    pub fn eraser_default_config(&self) -> FditAttentiveEraserConfig {
+        if let Some(e1) = &self.e1v2c_edit {
+            let mut cfg = FditAttentiveEraserConfig::default();
+            // SAFETY: Pure CPU struct initializer accepting valid non-null stack pointer.
+            unsafe { (e1.eraser_default_config)(&mut cfg) };
+            cfg
+        } else {
+            FditAttentiveEraserConfig::default()
+        }
+    }
+
+    /// Resolve `FditFkConfig` via live C ABI when loaded, else exact CPU mirror.
+    pub fn fk_default_config(&self) -> FditFkConfig {
+        if let Some(e1) = &self.e1v2c_edit {
+            let mut cfg = FditFkConfig::default();
+            // SAFETY: Pure CPU struct initializer accepting valid non-null stack pointer.
+            unsafe { (e1.fk_default_config)(&mut cfg) };
+            cfg
+        } else {
+            FditFkConfig::default()
+        }
+    }
+
+    /// Resolve `FditLanPaintConfig` via live C ABI when loaded, else exact CPU mirror.
+    pub fn lanpaint_default_config(&self) -> FditLanPaintConfig {
+        if let Some(e1) = &self.e1v2c_edit {
+            let mut cfg = FditLanPaintConfig::default();
+            // SAFETY: Pure CPU struct initializer accepting valid non-null stack pointer.
+            unsafe { (e1.lanpaint_default_config)(&mut cfg) };
+            cfg
+        } else {
+            FditLanPaintConfig::default()
+        }
+    }
+
+    /// Resolve `FditSeedVr2DitConfig` via live C ABI when loaded, else exact CPU mirror.
+    pub fn seedvr2_dit_default_config(&self) -> FditSeedVr2DitConfig {
+        if let Some(sv) = &self.seedvr2 {
+            let mut cfg = FditSeedVr2DitConfig::default();
+            // SAFETY: Pure CPU struct initializer accepting valid non-null stack pointer.
+            unsafe { (sv.dit_default_config)(&mut cfg) };
+            cfg
+        } else {
+            FditSeedVr2DitConfig::default()
+        }
+    }
+
+    /// Resolve `FditSeedVr2UpscaleParams` via live C ABI when loaded, else exact CPU mirror.
+    pub fn seedvr2_upscale_default_params(&self) -> FditSeedVr2UpscaleParams {
+        if let Some(sv) = &self.seedvr2 {
+            let mut params = FditSeedVr2UpscaleParams::default();
+            // SAFETY: Pure CPU struct initializer accepting valid non-null stack pointer.
+            unsafe { (sv.upscale_default_params)(&mut params) };
+            params
+        } else {
+            FditSeedVr2UpscaleParams::default()
+        }
+    }
+
+    /// Resolve `FditMinimaxH3VaeConfig` via live C ABI when loaded, else exact CPU mirror.
+    pub fn minimax_h3_vae_default_config(&self) -> FditMinimaxH3VaeConfig {
+        if let Some(mm) = &self.minimax_h3 {
+            let mut cfg = FditMinimaxH3VaeConfig::default();
+            // SAFETY: Pure CPU struct initializer accepting valid non-null stack pointer.
+            unsafe { (mm.vae_default_config)(&mut cfg) };
+            cfg
+        } else {
+            FditMinimaxH3VaeConfig::default()
+        }
+    }
+
+    /// Resolve `FditMinimaxH3DitConfig` via live C ABI when loaded, else exact CPU mirror.
+    pub fn minimax_h3_dit_default_config(&self) -> FditMinimaxH3DitConfig {
+        if let Some(mm) = &self.minimax_h3 {
+            let mut cfg = FditMinimaxH3DitConfig::default();
+            // SAFETY: Pure CPU struct initializer accepting valid non-null stack pointer.
+            unsafe { (mm.dit_default_config)(&mut cfg) };
+            cfg
+        } else {
+            FditMinimaxH3DitConfig::default()
+        }
+    }
+
+    /// Resolve `FditMinimaxH3SampleParams` via live C ABI when loaded, else exact CPU mirror.
+    pub fn minimax_h3_sample_default_params(&self) -> FditMinimaxH3SampleParams {
+        if let Some(mm) = &self.minimax_h3 {
+            let mut params = FditMinimaxH3SampleParams::default();
+            // SAFETY: Pure CPU struct initializer accepting valid non-null stack pointer.
+            unsafe { (mm.sample_default_params)(&mut params) };
+            params
+        } else {
+            FditMinimaxH3SampleParams::default()
+        }
     }
 
     /// Resolve default `FditOpticalV4Config` for `preset` using live C ABI when attached,

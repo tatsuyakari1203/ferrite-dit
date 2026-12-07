@@ -312,8 +312,7 @@ fn encode_zero_seq_len_errors_on_loaded_bridge() {
     let bridge = TokenizerBridge::from_json_bytes(TOK_JSON_EOT.as_bytes()).expect("load tok");
     let err = bridge
         .encode("portrait", PromptTemplate::Flux2KleinQwen3, 0)
-        .err()
-        .expect("seq_len 0 must error");
+        .expect_err("seq_len 0 must error");
     assert!(matches!(err, TokenizerError::ZeroSeqLen));
 }
 
@@ -325,8 +324,7 @@ fn encode_unloaded_bridge_errors_not_loaded() {
     assert!(bridge.path().is_none());
     let err = bridge
         .encode("anything", PromptTemplate::Raw, DEFAULT_KLEIN_SEQ_LEN)
-        .err()
-        .expect("unloaded bridge must error");
+        .expect_err("unloaded bridge must error");
     assert!(matches!(err, TokenizerError::NotLoaded));
 }
 

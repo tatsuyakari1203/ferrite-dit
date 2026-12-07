@@ -331,7 +331,7 @@ fn fuzz_500_ops_deterministic_conservation() {
                 } else {
                     MAX_BYTES + 1 + ((r >> 16) as usize % 50) // oversized probe
                 };
-                let size = if (r >> 24) as usize % 10 == 0 {
+                let size = if ((r >> 24) as usize).is_multiple_of(10) {
                     0
                 } else {
                     base_size

@@ -176,12 +176,16 @@ fn w2e_legacy_recipe_deserializes_to_defaults_and_round_trips() {
 fn w2e_validation_rejects_nan_inf_and_out_of_range() {
     // pop_strength: [0.0, 1.5]
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1, 1.6] {
-        let mut r = FerriteRecipe::default();
-        r.pop_strength = bad;
+        let r = FerriteRecipe {
+            pop_strength: bad,
+            ..Default::default()
+        };
         assert!(r.validate().is_err(), "pop_strength {bad} must be rejected");
     }
-    let mut ok = FerriteRecipe::default();
-    ok.pop_strength = 1.5;
+    let ok = FerriteRecipe {
+        pop_strength: 1.5,
+        ..Default::default()
+    };
     assert!(ok.validate().is_ok(), "pop_strength boundary 1.5 accepted");
 
     // noise_color_strength: [0.0, 0.20]

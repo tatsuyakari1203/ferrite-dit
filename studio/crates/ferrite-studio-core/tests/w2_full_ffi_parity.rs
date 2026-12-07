@@ -1,0 +1,328 @@
+//! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
+//!
+//! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
+//!     100% (229/229, 0 missing) appear verbatim in `src/ffi.rs`.
+//! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
+//! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
+//!     serialization (including `#[serde(default)]` back-compat for the four new flags).
+
+use std::fs;
+use std::mem::{align_of, offset_of, size_of};
+use std::path::PathBuf;
+
+use ferrite_studio_core::ffi::*;
+
+/// Resolve the `cuda/include` directory relative to `CARGO_MANIFEST_DIR`
+/// (`studio/crates/ferrite-studio-core`), tolerating both `../../cuda/include` and
+/// `../../../cuda/include` worktree layouts.
+fn include_dir() -> PathBuf {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for rel in ["../../cuda/include", "../../../cuda/include"] {
+        let cand = manifest.join(rel);
+        if cand.join("ferrite_dit_api.h").exists() {
+            return cand;
+        }
+    }
+    panic!(
+        "cuda/include not found relative to CARGO_MANIFEST_DIR ({})",
+        manifest.display()
+    );
+}
+
+/// Extract every `fdit_*` function name declared behind an `FDIT_API` marker in one header.
+fn fdit_api_names(header_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in header_text.lines() {
+        if !line.contains("FDIT_API") {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if line[i..].starts_with("fdit_") {
+                let mut j = i + 5;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    out.push(line[i..j].to_string());
+                    i = j;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+fn ffi_source() -> String {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    fs::read_to_string(manifest.join("src/ffi.rs")).expect("read src/ffi.rs")
+}
+
+#[test]
+fn all_229_fdit_api_exports_are_bound_in_ffi_rs() {
+    let dir = include_dir();
+    let src = ffi_source();
+    let mut total = 0usize;
+    let mut missing: Vec<String> = Vec::new();
+    for entry in fs::read_dir(&dir).expect("read cuda/include") {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("h") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("read header");
+        for name in fdit_api_names(&text) {
+            total += 1;
+            let needle = format!("b\"{name}\\0\"");
+            if !src.contains(&needle) {
+                missing.push(format!(
+                    "{}:{}",
+                    path.file_name().unwrap().to_string_lossy(),
+                    name
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        total, 229,
+        "expected exactly 229 FDIT_API fdit_* declarations across headers"
+    );
+    assert!(missing.is_empty(), "unbound symbols: {missing:?}");
+}
+
+// ---- (b) repr(C) layout verification for every newly added C ABI struct ----
+
+#[test]
+fn wave_2a_struct_layouts_match_c_headers() {
+    assert_eq!(
+        size_of::<usize>(),
+        8,
+        "layout asserts assume a 64-bit target"
+    );
+    // fdit_edit_ops.h — Attentive Eraser (E1-v2c)
+    assert_eq!(size_of::<FditAttentiveEraserConfig>(), 56);
+    assert_eq!(align_of::<FditAttentiveEraserConfig>(), 8);
+    assert_eq!(offset_of!(FditAttentiveEraserConfig, suppress_bias), 0);
+    assert_eq!(offset_of!(FditAttentiveEraserConfig, suppress_ref), 20);
+    assert_eq!(offset_of!(FditAttentiveEraserConfig, t_max), 32);
+    assert_eq!(offset_of!(FditAttentiveEraserConfig, layer_mask), 40);
+    assert_eq!(offset_of!(FditAttentiveEraserConfig, early_layer_mask), 48);
+
+    assert_eq!(size_of::<FditAttentiveEraserStats>(), 56);
+    assert_eq!(align_of::<FditAttentiveEraserStats>(), 8);
+    assert_eq!(offset_of!(FditAttentiveEraserStats, ref_aligned_last), 28);
+    assert_eq!(offset_of!(FditAttentiveEraserStats, effective_mask), 32);
+    assert_eq!(
+        offset_of!(FditAttentiveEraserStats, effective_early_mask),
+        40
+    );
+    assert_eq!(offset_of!(FditAttentiveEraserStats, extra_vram_bytes), 48);
+
+    // fdit_optical_latents.h — FK steering + FluxSpace
+    assert_eq!(size_of::<FditFkConfig>(), 56);
+    assert_eq!(align_of::<FditFkConfig>(), 4);
+    assert_eq!(offset_of!(FditFkConfig, w_spec), 0);
+    assert_eq!(offset_of!(FditFkConfig, ess_threshold_frac), 44);
+    assert_eq!(offset_of!(FditFkConfig, potential_mode), 48);
+    assert_eq!(offset_of!(FditFkConfig, resample_mode), 52);
+
+    assert_eq!(size_of::<FditFkPotentials>(), 32);
+    assert_eq!(align_of::<FditFkPotentials>(), 4);
+    assert_eq!(offset_of!(FditFkPotentials, edge_entropy), 28);
+
+    // fdit_samplers.h — LanPaint-RF
+    assert_eq!(size_of::<FditLanPaintConfig>(), 72);
+    assert_eq!(align_of::<FditLanPaintConfig>(), 8);
+    assert_eq!(offset_of!(FditLanPaintConfig, num_inner_steps), 0);
+    assert_eq!(offset_of!(FditLanPaintConfig, step_size), 8);
+    assert_eq!(offset_of!(FditLanPaintConfig, big_score_clip), 64);
+
+    assert_eq!(size_of::<FditLanPaintStepPlan>(), 168);
+    assert_eq!(align_of::<FditLanPaintStepPlan>(), 8);
+    assert_eq!(offset_of!(FditLanPaintStepPlan, sigma), 0);
+    assert_eq!(offset_of!(FditLanPaintStepPlan, l11_y), 144);
+    assert_eq!(offset_of!(FditLanPaintStepPlan, active), 152);
+    assert_eq!(offset_of!(FditLanPaintStepPlan, num_inner_steps), 156);
+    assert_eq!(offset_of!(FditLanPaintStepPlan, lock_known_zero_ulp), 160);
+
+    // fdit_seedvr2.h — SeedVR2 VAE / NaDiT / upscale
+    assert_eq!(size_of::<FditSeedVr2VaeStats>(), 64);
+    assert_eq!(align_of::<FditSeedVr2VaeStats>(), 8);
+    assert_eq!(offset_of!(FditSeedVr2VaeStats, enc_weights_vram_bytes), 24);
+    assert_eq!(offset_of!(FditSeedVr2VaeStats, last_tiles_x), 48);
+    assert_eq!(offset_of!(FditSeedVr2VaeStats, loaded_flags), 56);
+
+    assert_eq!(size_of::<FditSeedVr2DitConfig>(), 24);
+    assert_eq!(align_of::<FditSeedVr2DitConfig>(), 4);
+    assert_eq!(offset_of!(FditSeedVr2DitConfig, residency_mode), 0);
+    assert_eq!(offset_of!(FditSeedVr2DitConfig, attn_mode), 8);
+    assert_eq!(offset_of!(FditSeedVr2DitConfig, use_negative_cond), 20);
+
+    assert_eq!(size_of::<FditSeedVr2DitStats>(), 96);
+    assert_eq!(align_of::<FditSeedVr2DitStats>(), 8);
+    assert_eq!(offset_of!(FditSeedVr2DitStats, weights_vram_bytes), 16);
+    assert_eq!(offset_of!(FditSeedVr2DitStats, arch), 48);
+    assert_eq!(offset_of!(FditSeedVr2DitStats, txt_len), 92);
+
+    assert_eq!(size_of::<FditSeedVr2UpscaleParams>(), 64);
+    assert_eq!(align_of::<FditSeedVr2UpscaleParams>(), 8);
+    assert_eq!(offset_of!(FditSeedVr2UpscaleParams, target_width), 0);
+    assert_eq!(offset_of!(FditSeedVr2UpscaleParams, seed), 8);
+    assert_eq!(offset_of!(FditSeedVr2UpscaleParams, noise_scale), 16);
+    assert_eq!(offset_of!(FditSeedVr2UpscaleParams, attn_chunk_tokens), 60);
+
+    assert_eq!(size_of::<FditSeedVr2UpscaleStats>(), 136);
+    assert_eq!(align_of::<FditSeedVr2UpscaleStats>(), 8);
+    assert_eq!(offset_of!(FditSeedVr2UpscaleStats, total_ms), 64);
+    assert_eq!(offset_of!(FditSeedVr2UpscaleStats, peak_vram_enc_bytes), 72);
+    assert_eq!(offset_of!(FditSeedVr2UpscaleStats, out_width), 104);
+    assert_eq!(offset_of!(FditSeedVr2UpscaleStats, streamed_blocks), 128);
+
+    // fdit_minimax_h3.h — MiniMax H3 VAE / refiner / DiT / E2E
+    assert_eq!(size_of::<FditMinimaxH3VaeConfig>(), 20);
+    assert_eq!(align_of::<FditMinimaxH3VaeConfig>(), 4);
+    assert_eq!(offset_of!(FditMinimaxH3VaeConfig, tile_px), 8);
+    assert_eq!(offset_of!(FditMinimaxH3VaeConfig, tile_batch), 16);
+
+    assert_eq!(size_of::<FditMinimaxH3VaeStats>(), 80);
+    assert_eq!(align_of::<FditMinimaxH3VaeStats>(), 8);
+    assert_eq!(offset_of!(FditMinimaxH3VaeStats, weights_vram_bytes), 16);
+    assert_eq!(offset_of!(FditMinimaxH3VaeStats, num_layers), 48);
+    assert_eq!(offset_of!(FditMinimaxH3VaeStats, last_tiles_y), 76);
+
+    assert_eq!(size_of::<FditMinimaxH3RefImage>(), 32);
+    assert_eq!(align_of::<FditMinimaxH3RefImage>(), 8);
+    assert_eq!(offset_of!(FditMinimaxH3RefImage, lat_nchw_f32_host), 0);
+    assert_eq!(offset_of!(FditMinimaxH3RefImage, lat_h), 8);
+    assert_eq!(offset_of!(FditMinimaxH3RefImage, cond_noise_aug), 16);
+    assert_eq!(offset_of!(FditMinimaxH3RefImage, seed), 24);
+
+    assert_eq!(size_of::<FditMinimaxH3RefinerStats>(), 32);
+    assert_eq!(align_of::<FditMinimaxH3RefinerStats>(), 8);
+    assert_eq!(offset_of!(FditMinimaxH3RefinerStats, peak_vram_bytes), 16);
+    assert_eq!(offset_of!(FditMinimaxH3RefinerStats, num_layers), 24);
+
+    assert_eq!(size_of::<FditMinimaxH3DitConfig>(), 24);
+    assert_eq!(align_of::<FditMinimaxH3DitConfig>(), 4);
+    assert_eq!(offset_of!(FditMinimaxH3DitConfig, attn_mode), 8);
+    assert_eq!(offset_of!(FditMinimaxH3DitConfig, mlp_chunk_tokens), 20);
+
+    assert_eq!(size_of::<FditMinimaxH3DitStats>(), 160);
+    assert_eq!(align_of::<FditMinimaxH3DitStats>(), 8);
+    assert_eq!(offset_of!(FditMinimaxH3DitStats, scratch_vram_bytes), 48);
+    assert_eq!(offset_of!(FditMinimaxH3DitStats, hidden_size), 56);
+    assert_eq!(offset_of!(FditMinimaxH3DitStats, pdd_sigmas), 92);
+
+    assert_eq!(size_of::<FditMinimaxH3SampleParams>(), 24);
+    assert_eq!(align_of::<FditMinimaxH3SampleParams>(), 8);
+    assert_eq!(offset_of!(FditMinimaxH3SampleParams, num_steps), 0);
+    assert_eq!(offset_of!(FditMinimaxH3SampleParams, seed), 8);
+    assert_eq!(offset_of!(FditMinimaxH3SampleParams, custom_sigmas), 16);
+
+    assert_eq!(size_of::<FditMinimaxH3SampleStats>(), 216);
+    assert_eq!(align_of::<FditMinimaxH3SampleStats>(), 8);
+    assert_eq!(offset_of!(FditMinimaxH3SampleStats, step_ms), 8);
+    assert_eq!(offset_of!(FditMinimaxH3SampleStats, peak_vram_bytes), 136);
+    assert_eq!(offset_of!(FditMinimaxH3SampleStats, steps_run), 144);
+    assert_eq!(offset_of!(FditMinimaxH3SampleStats, sigmas_used), 148);
+
+    assert_eq!(size_of::<FditMinimaxH3E2EStats>(), 112);
+    assert_eq!(align_of::<FditMinimaxH3E2EStats>(), 8);
+    assert_eq!(offset_of!(FditMinimaxH3E2EStats, total_ms), 48);
+    assert_eq!(
+        offset_of!(FditMinimaxH3E2EStats, peak_vram_refiner_bytes),
+        56
+    );
+    assert_eq!(offset_of!(FditMinimaxH3E2EStats, steps_run), 104);
+}
+
+// ---- (c) offline defaults, graceful errors, capability serialization ----
+
+#[test]
+fn offline_engine_degrades_gracefully_with_cpu_default_configs() {
+    let eng = DynamicEngine::offline("parity test");
+    let caps = eng.capabilities();
+    assert_eq!(caps.engine_mode, EngineMode::Offline);
+    assert!(!caps.has_e1v2c_edit);
+    assert!(!caps.has_flux_ref_nag_dype);
+    assert!(!caps.has_seedvr2);
+    assert!(!caps.has_minimax_h3);
+
+    // Graceful SymbolMissing-style errors: offline engine rejects group accessors.
+    assert!(matches!(eng.e1v2c_edit(), Err(FfiError::Offline(_))));
+    assert!(matches!(eng.flux_ref_nag_dype(), Err(FfiError::Offline(_))));
+    assert!(matches!(eng.seedvr2(), Err(FfiError::Offline(_))));
+    assert!(matches!(eng.minimax_h3(), Err(FfiError::Offline(_))));
+
+    // CPU-default fallbacks mirror the C headers exactly.
+    let er = eng.eraser_default_config();
+    assert_eq!(er.suppress_bias, 10.0);
+    assert_eq!(er.activate_bias, 1.0);
+    assert_eq!(er.ss_scale, 0.15);
+    assert_eq!(er.suppress_ref, FDIT_ERASER_REF_AUTO_ALIGNED);
+    assert_eq!(er.t_min, 0.60);
+    assert_eq!(er.t_max, 1.0);
+
+    let fk = eng.fk_default_config();
+    assert_eq!(fk.w_spec, 0.30);
+    assert_eq!(fk.spike_z_thr, 4.5);
+    assert_eq!(fk.lambda, 2.0);
+    assert_eq!(fk.potential_mode, FDIT_FK_POTENTIAL_INSTANT);
+
+    let lp = eng.lanpaint_default_config();
+    assert_eq!(lp.num_inner_steps, 3);
+    assert_eq!(lp.friction, 15.0);
+    assert_eq!(lp.sigma_max, 0.92);
+
+    let sv = eng.seedvr2_dit_default_config();
+    assert_eq!(sv.residency_mode, FDIT_SVR2_MODE_AUTO);
+    assert_eq!(sv.attn_mode, FDIT_SVR2_ATTN_FA2);
+    assert_eq!(sv.mlp_chunk_tokens, 4096);
+
+    let up = eng.seedvr2_upscale_default_params();
+    assert_eq!(up.seed, 42);
+    assert_eq!(up.color_fix, FDIT_SVR2_COLOR_WAVELET);
+    assert_eq!(up.vae_enc_tile_px, 512);
+    assert_eq!(up.vae_dec_overlap_lat, 8);
+
+    let mv = eng.minimax_h3_vae_default_config();
+    assert_eq!(mv.tile_px, 256);
+    assert_eq!(mv.tile_batch, 4);
+
+    let md = eng.minimax_h3_dit_default_config();
+    assert_eq!(md.attn_mode, FDIT_H3_ATTN_SAGE_INT8);
+    assert_eq!(md.mlp_chunk_tokens, 2048);
+
+    let mp = eng.minimax_h3_sample_default_params();
+    assert_eq!(mp.num_steps, FDIT_H3_DEFAULT_PDD_STEPS);
+    assert_eq!(mp.cfg_scale, 1.0);
+    assert_eq!(mp.seed, 42);
+}
+
+#[test]
+fn engine_capabilities_serialize_with_new_flags_and_back_compat() {
+    let caps = EngineCapabilities::offline(vec![], Some("parity".into()));
+    let json = serde_json::to_string(&caps).expect("serialize caps");
+    let back: EngineCapabilities = serde_json::from_str(&json).expect("deserialize caps");
+    assert!(!back.has_e1v2c_edit);
+    assert!(!back.has_seedvr2);
+
+    // Legacy JSON without the four new flags still deserializes via #[serde(default)].
+    let legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let mut obj = legacy.as_object().unwrap().clone();
+    for k in [
+        "has_e1v2c_edit",
+        "has_flux_ref_nag_dype",
+        "has_seedvr2",
+        "has_minimax_h3",
+    ] {
+        obj.remove(k);
+    }
+    let parsed: EngineCapabilities = serde_json::from_value(serde_json::Value::Object(obj))
+        .expect("legacy caps without new flags");
+    assert!(!parsed.has_e1v2c_edit);
+    assert!(!parsed.has_minimax_h3);
+}

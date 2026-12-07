@@ -70,12 +70,17 @@ fn recipe_defaults_match_documented_values() {
 
 #[test]
 fn recipe_json_round_trip_preserves_everything() {
-    let mut r = FerriteRecipe::default();
-    r.model = "minimax-h3".into();
-    r.width = 2048;
-    r.height = 2048;
-    r.steps = 6;
-    r.prompt = "a cat with 'quotes' and \u{1b}[esc".into();
+    let mut r = FerriteRecipe {
+        model: "minimax-h3".into(),
+        width: 2048,
+        height: 2048,
+        steps: 6,
+        prompt: "a cat with 'quotes' and \u{1b}[esc".into(),
+        optical_preset: OpticalPreset::V42LeicaPop,
+        pop_strength: 1.4,
+        lut_cube: Some("/lut/kodak_23.cube".into()),
+        ..Default::default()
+    };
     r.loras.push(LoraEntry {
         path: "/m/lora_a.safetensors".into(),
         name: "lora_a".into(),
@@ -88,9 +93,6 @@ fn recipe_json_round_trip_preserves_everything() {
         kind: RefKind::Image,
         weight: 1.25,
     });
-    r.optical_preset = OpticalPreset::V42LeicaPop;
-    r.pop_strength = 1.4;
-    r.lut_cube = Some("/lut/kodak_23.cube".into());
 
     let pretty = r.to_json_pretty().expect("pretty JSON of valid recipe");
     let back = FerriteRecipe::from_json_str(&pretty).expect("parse validated recipe");
@@ -116,23 +118,30 @@ fn recipe_file_save_load_round_trip() {
 
 #[test]
 fn validation_rejects_bad_schema_versions() {
-    let mut r = FerriteRecipe::default();
-    r.schema_version = 0;
+    let zero = FerriteRecipe {
+        schema_version: 0,
+        ..Default::default()
+    };
     assert!(matches!(
-        r.validate(),
+        zero.validate(),
         Err(RecipeError::UnsupportedVersion(0))
     ));
-    r.schema_version = RECIPE_SCHEMA_VERSION + 1;
+    let future = FerriteRecipe {
+        schema_version: RECIPE_SCHEMA_VERSION + 1,
+        ..Default::default()
+    };
     assert!(matches!(
-        r.validate(),
+        future.validate(),
         Err(RecipeError::UnsupportedVersion(v)) if v == RECIPE_SCHEMA_VERSION + 1
     ));
 }
 
 #[test]
 fn validation_rejects_empty_model() {
-    let mut r = FerriteRecipe::default();
-    r.model = "   ".into();
+    let r = FerriteRecipe {
+        model: "   ".into(),
+        ..Default::default()
+    };
     match r.validate() {
         Err(RecipeError::InvalidField(msg)) => assert!(msg.contains("model"), "{msg}"),
         other => panic!("expected InvalidField for empty model, got {other:?}"),
@@ -141,35 +150,48 @@ fn validation_rejects_empty_model() {
 
 #[test]
 fn validation_dimension_bounds_and_multiples_of_16() {
-    let mut r = FerriteRecipe::default();
-    r.width = 32; // < 64
-    assert!(r.validate().is_err());
-    r.width = 16_400; // > 16_384
-    assert!(r.validate().is_err());
-    r.width = 1000; // not a multiple of 16
+    for width in [32, 16_400] {
+        let r = FerriteRecipe {
+            width,
+            ..Default::default()
+        };
+        assert!(r.validate().is_err());
+    }
+    let r = FerriteRecipe {
+        width: 1000, // not a multiple of 16
+        ..Default::default()
+    };
     match r.validate() {
         Err(RecipeError::InvalidField(msg)) => assert!(msg.contains("multiples of 16"), "{msg}"),
         other => panic!("expected multiple-of-16 error, got {other:?}"),
     }
-    r.width = 64;
-    r.height = 16_384;
+    let ok = FerriteRecipe {
+        width: 64,
+        height: 16_384,
+        ..Default::default()
+    };
     assert!(
-        r.validate().is_ok(),
+        ok.validate().is_ok(),
         "inclusive bounds [64, 16384] must pass"
     );
 }
 
 #[test]
 fn validation_steps_bounds() {
-    let mut r = FerriteRecipe::default();
-    r.steps = 0;
-    assert!(r.validate().is_err());
-    r.steps = 101;
-    assert!(r.validate().is_err());
-    r.steps = 1;
-    assert!(r.validate().is_ok());
-    r.steps = 100;
-    assert!(r.validate().is_ok());
+    for steps in [0, 101] {
+        let r = FerriteRecipe {
+            steps,
+            ..Default::default()
+        };
+        assert!(r.validate().is_err());
+    }
+    for steps in [1, 100] {
+        let r = FerriteRecipe {
+            steps,
+            ..Default::default()
+        };
+        assert!(r.validate().is_ok());
+    }
 }
 
 #[test]
@@ -562,23 +584,33 @@ fn minimax_h3_min_pixels_boundary() {
     assert_eq!(MINIMAX_H3_MIN_PIXELS, 2048 * 2048);
     assert_eq!(MINIMAX_H3_MIN_PIXELS, 4_194_304);
 
-    let mut r = FerriteRecipe::default();
-    r.model = "minimax-h3".into();
-    r.width = 2048;
-    r.height = 2048;
+    let exact = FerriteRecipe {
+        model: "minimax-h3".into(),
+        width: 2048,
+        height: 2048,
+        ..Default::default()
+    };
     assert!(
-        !r.minimax_h3_below_min_resolution(),
+        !exact.minimax_h3_below_min_resolution(),
         "exact 4 MP is at minimum"
     );
 
-    r.width = 2032; // still a multiple of 16; 2032*2048 < 4 MP
-    assert!(r.minimax_h3_below_min_resolution());
+    let below = FerriteRecipe {
+        model: "minimax-h3".into(),
+        width: 2032, // still a multiple of 16; 2032*2048 < 4 MP
+        height: 2048,
+        ..Default::default()
+    };
+    assert!(below.minimax_h3_below_min_resolution());
 
-    r.model = "klein-4b".into();
-    r.width = 512;
-    r.height = 512;
+    let other = FerriteRecipe {
+        model: "klein-4b".into(),
+        width: 512,
+        height: 512,
+        ..Default::default()
+    };
     assert!(
-        !r.minimax_h3_below_min_resolution(),
+        !other.minimax_h3_below_min_resolution(),
         "other models unaffected"
     );
 }
