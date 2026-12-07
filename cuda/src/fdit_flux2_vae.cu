@@ -13,6 +13,7 @@
  */
 #include "ferrite_dit_api.h"
 #include "fdit_vae_ext.h"
+#include "fdit_optical_v4.h"
 #include "fdit_safetensors.hpp"
 
 #include <cublasLt.h>
@@ -30,6 +31,8 @@
 #include <memory>
 #include <cstdlib>
 #include <deque>
+#include <exception>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <string>
@@ -3660,6 +3663,8 @@ struct FditFlux2Vae {
     ConvW enc_conv_out;         /* 512 -> 64, 3x3 */
     ConvW enc_quant_conv;       /* 64 -> 64, 1x1 */
     FditFlux2VaeExtStats ext_stats{};
+    int32_t despike_enable = 0;
+    FditVaeDespikeConfig despike_cfg{};
 
     void free_encoder_weights() {
         for (void* p : enc_weight_allocs) cudaFree(p);
@@ -5835,8 +5840,32 @@ struct FditFlux2Vae {
             pending_rgb_ev = nullptr;
             if (e != cudaSuccess) return e;
         }
-        return run_conv3x3(d_buf_a, nullptr, H, W, conv_out, &norm_out, gn_last, gn_mode, gn_alpha,
-                           nullptr, /*out_rgb_f32=*/true, d_rgb_tile, stream, opt_rgb8_out, /*want_gn=*/false, clamp_rgb);
+        if (despike_enable == 0) {
+            return run_conv3x3(d_buf_a, nullptr, H, W, conv_out, &norm_out, gn_last, gn_mode, gn_alpha,
+                               nullptr, /*out_rgb_f32=*/true, d_rgb_tile, stream, opt_rgb8_out, /*want_gn=*/false, clamp_rgb);
+        }
+        e = run_conv3x3(d_buf_a, nullptr, H, W, conv_out, &norm_out, gn_last, gn_mode, gn_alpha,
+                        nullptr, /*out_rgb_f32=*/true, d_rgb_tile, stream, nullptr, /*want_gn=*/false, clamp_rgb);
+        if (e != cudaSuccess) return e;
+        FditVaeDespikeConfig dcfg = despike_cfg;
+        dcfg.input_is_linear = 0; /* d_rgb_tile is sRGB [0,1] */
+        const int32_t drc = fdit_vae_despike_rgb_f32(
+            d_rgb_tile, d_rgb_tile, W, H, &dcfg, nullptr, 0u, nullptr, stream);
+        if (drc != FDIT_OPT_OK) return cudaErrorUnknown;
+        if (opt_rgb8_out != nullptr) {
+            /* opt_rgb8_out may alias d_rgb_tile; stage through idle d_buf_b (+0 B VRAM!). */
+            uint8_t* d_tmp_u8 = reinterpret_cast<uint8_t*>(d_buf_b);
+            const int32_t qrc = fdit_quantize_rgb_f32_to_u8_tpdf(
+                d_rgb_tile, d_tmp_u8, W, H, /*input_is_linear=*/0, 0, 0, 0u,
+                FDIT_DITHER_NONE, stream);
+            if (qrc != FDIT_OPT_OK) return cudaErrorUnknown;
+            const size_t nbytes = static_cast<size_t>(H) * static_cast<size_t>(W) * 3u;
+            if (opt_rgb8_out != d_tmp_u8) {
+                e = cudaMemcpyAsync(opt_rgb8_out, d_tmp_u8, nbytes, cudaMemcpyDeviceToDevice, stream);
+                if (e != cudaSuccess) return e;
+            }
+        }
+        return cudaSuccess;
     }
 
     ~FditFlux2Vae() {
@@ -7361,6 +7390,825 @@ FDIT_API int32_t fdit_flux2_vae_get_ext_stats(const FditFlux2Vae* vae, FditFlux2
     if (!vae || !out_stats) return -1;
     *out_stats = vae->ext_stats;
     return 0;
+}
+
+} /* extern "C" */
+
+/* ============================================================================
+ * Wave 1 Lane A (P5): Native GPU 8-Neighbor BFL VAE Firefly Despiker +
+ *                     TPDF 8-Bit Quantization Dithering
+ * ============================================================================ */
+namespace {
+
+static constexpr int32_t kP5MaxDim = 65536;
+
+static inline bool p5_safe_mul(size_t a, size_t b, size_t& out) {
+    if (a != 0u && b > (std::numeric_limits<size_t>::max)() / a) return false;
+    out = a * b;
+    return true;
+}
+
+static inline bool p5_ptr_overlap(const void* a, size_t na, const void* b, size_t nb) {
+    if (!a || !b || na == 0u || nb == 0u) return false;
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+    return (pa < pb) ? (na > static_cast<size_t>(pb - pa))
+                     : (nb > static_cast<size_t>(pa - pb));
+}
+
+__device__ __forceinline__ float p5_clamp01(float v) {
+    if (!isfinite(v)) return (v > 0.0f) ? 1.0f : 0.0f;
+    return fminf(fmaxf(v, 0.0f), 1.0f);
+}
+
+__device__ __forceinline__ float p5_srgb_to_lin(float c) {
+    c = p5_clamp01(c);
+    if (c <= 0.04045f) return c * (1.0f / 12.92f);
+    return exp2f(2.4f * log2f((c + 0.055f) * (1.0f / 1.055f)));
+}
+
+__device__ __forceinline__ float p5_lin_to_srgb(float c) {
+    c = p5_clamp01(c);
+    if (c <= 0.0031308f) return c * 12.92f;
+    return 1.055f * exp2f((1.0f / 2.4f) * log2f(c)) - 0.055f;
+}
+
+__device__ __forceinline__ float3 p5_lin_to_oklab(float r, float g, float b) {
+    const float l = fmaxf(0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b, 0.0f);
+    const float m = fmaxf(0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b, 0.0f);
+    const float s = fmaxf(0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b, 0.0f);
+    const float l_ = cbrtf(l);
+    const float m_ = cbrtf(m);
+    const float s_ = cbrtf(s);
+    return make_float3(
+        0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_,
+        1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_,
+        0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_);
+}
+
+__device__ __forceinline__ float3 p5_oklab_to_lin(float L, float a, float b) {
+    const float l_ = L + 0.3963377774f * a + 0.2158037573f * b;
+    const float m_ = L - 0.1055613458f * a - 0.0638541728f * b;
+    const float s_ = L - 0.0894841775f * a - 1.2914855480f * b;
+    const float l = l_ * l_ * l_;
+    const float m = m_ * m_ * m_;
+    const float s = s_ * s_ * s_;
+    return make_float3(
+        p5_clamp01( 4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s),
+        p5_clamp01(-1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s),
+        p5_clamp01(-0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s));
+}
+
+__device__ __forceinline__ void p5_cswap(float& a, float& b) {
+    const float lo = fminf(a, b);
+    const float hi = fmaxf(a, b);
+    a = lo;
+    b = hi;
+}
+
+/* Register-only exact Batcher 8-element sorting network (19 compare-swaps, 0 stack/local!). */
+__device__ __forceinline__ float p5_median8(
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7)
+{
+    p5_cswap(v0, v1); p5_cswap(v2, v3); p5_cswap(v4, v5); p5_cswap(v6, v7);
+    p5_cswap(v0, v2); p5_cswap(v1, v3); p5_cswap(v4, v6); p5_cswap(v5, v7);
+    p5_cswap(v1, v2); p5_cswap(v5, v6);
+    p5_cswap(v0, v4); p5_cswap(v1, v5); p5_cswap(v2, v6); p5_cswap(v3, v7);
+    p5_cswap(v2, v4); p5_cswap(v3, v5);
+    p5_cswap(v1, v2); p5_cswap(v3, v4); p5_cswap(v5, v6);
+    return 0.5f * (v3 + v4);
+}
+
+__device__ __forceinline__ float p5_median9(
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7, float v8)
+{
+    p5_cswap(v0, v1); p5_cswap(v2, v3); p5_cswap(v4, v5); p5_cswap(v6, v7);
+    p5_cswap(v0, v2); p5_cswap(v1, v3); p5_cswap(v4, v6); p5_cswap(v5, v7);
+    p5_cswap(v1, v2); p5_cswap(v5, v6);
+    p5_cswap(v0, v4); p5_cswap(v1, v5); p5_cswap(v2, v6); p5_cswap(v3, v7);
+    p5_cswap(v2, v4); p5_cswap(v3, v5);
+    p5_cswap(v1, v2); p5_cswap(v3, v4); p5_cswap(v5, v6);
+    return fminf(fmaxf(v8, v3), v4);
+}
+
+__device__ __forceinline__ float p5_median5(float v0, float v1, float v2, float v3, float v4) {
+    p5_cswap(v0, v1); p5_cswap(v3, v4);
+    p5_cswap(v2, v4); p5_cswap(v2, v3);
+    p5_cswap(v0, v3); p5_cswap(v0, v2);
+    p5_cswap(v1, v4); p5_cswap(v1, v3);
+    p5_cswap(v1, v2);
+    return v2;
+}
+
+/* Single-pass shared-memory tiled 8-neighbor isolated 1-px BFL VAE emerald/chroma despiker.
+ * When in_place != 0 (d_in == d_out), ONLY strictly isolated pixels (strictly exceeding all 8
+ * neighbors in G-R, so no two 8-neighbors can ever both fire simultaneously!) are written ->
+ * mathematically race-free AND skips ~99.99% of global writes (< 0.02-0.16 ms)! */
+__global__ static void p5_despike_isolated_8n_kernel(
+    const float* __restrict__ d_in,
+    float* __restrict__ d_out,
+    int32_t W,
+    int32_t H,
+    int32_t in_is_linear,
+    int32_t in_place,
+    float dgr_thresh,
+    float dgb_thresh,
+    float emerald_cos_min,
+    float emerald_vec_min,
+    int32_t enable_oklab_impulse,
+    float oklab_ab_thresh,
+    float accent_chroma_tol,
+    float lin_emerald_thresh,
+    float spread_max,
+    unsigned long long* __restrict__ d_cnt)
+{
+    /* CTA = 32x8 threads -> 34x10 tile with 1-px clamped halo (34*10*12 B = 4,080 B SMEM). */
+    __shared__ float s_r[10][34];
+    __shared__ float s_g[10][34];
+    __shared__ float s_b[10][34];
+    __shared__ unsigned int s_hits;
+
+    const int32_t tx = static_cast<int32_t>(threadIdx.x);
+    const int32_t ty = static_cast<int32_t>(threadIdx.y);
+    const int32_t bx = static_cast<int32_t>(blockIdx.x) * 32;
+    const int32_t by = static_cast<int32_t>(blockIdx.y) * 8;
+    const int32_t tid = ty * 32 + tx;
+
+    if (d_cnt && tid == 0) s_hits = 0u;
+
+    /* Cooperative load of 34 * 10 = 340 halo+interior pixels by 256 threads (2 iterations). */
+    for (int32_t idx = tid; idx < 340; idx += 256) {
+        const int32_t ly = idx / 34;
+        const int32_t lx = idx - ly * 34;
+        const int32_t gy = min(max(by + ly - 1, 0), H - 1);
+        const int32_t gx = min(max(bx + lx - 1, 0), W - 1);
+        const size_t p3 = (static_cast<size_t>(gy) * static_cast<size_t>(W) + static_cast<size_t>(gx)) * 3u;
+        s_r[ly][lx] = p5_clamp01(d_in[p3 + 0u]);
+        s_g[ly][lx] = p5_clamp01(d_in[p3 + 1u]);
+        s_b[ly][lx] = p5_clamp01(d_in[p3 + 2u]);
+    }
+    __syncthreads();
+
+    const int32_t gx = bx + tx;
+    const int32_t gy = by + ty;
+    if (gx < W && gy < H) {
+        const int32_t cx = tx + 1;
+        const int32_t cy = ty + 1;
+
+        const float r_c = s_r[cy][cx];
+        const float g_c = s_g[cy][cx];
+        const float b_c = s_b[cy][cx];
+
+        const float sr = in_is_linear ? p5_lin_to_srgb(r_c) : r_c;
+        const float sg = in_is_linear ? p5_lin_to_srgb(g_c) : g_c;
+        const float sb = in_is_linear ? p5_lin_to_srgb(b_c) : b_c;
+        const float gr_c = sg - sr;
+        const float gb_c = sg - sb;
+
+        /* Load 8 neighbors (order: NW, N, NE, W, E, SW, S, SE). */
+        const float nr0 = s_r[cy - 1][cx - 1], ng0 = s_g[cy - 1][cx - 1], nb0 = s_b[cy - 1][cx - 1];
+        const float nr1 = s_r[cy - 1][cx    ], ng1 = s_g[cy - 1][cx    ], nb1 = s_b[cy - 1][cx    ];
+        const float nr2 = s_r[cy - 1][cx + 1], ng2 = s_g[cy - 1][cx + 1], nb2 = s_b[cy - 1][cx + 1];
+        const float nr3 = s_r[cy    ][cx - 1], ng3 = s_g[cy    ][cx - 1], nb3 = s_b[cy    ][cx - 1];
+        const float nr4 = s_r[cy    ][cx + 1], ng4 = s_g[cy    ][cx + 1], nb4 = s_b[cy    ][cx + 1];
+        const float nr5 = s_r[cy + 1][cx - 1], ng5 = s_g[cy + 1][cx - 1], nb5 = s_b[cy + 1][cx - 1];
+        const float nr6 = s_r[cy + 1][cx    ], ng6 = s_g[cy + 1][cx    ], nb6 = s_b[cy + 1][cx    ];
+        const float nr7 = s_r[cy + 1][cx + 1], ng7 = s_g[cy + 1][cx + 1], nb7 = s_b[cy + 1][cx + 1];
+
+        auto to_s = [&](float v) -> float { return in_is_linear ? p5_lin_to_srgb(v) : v; };
+        const float snr0 = to_s(nr0), sng0 = to_s(ng0), snb0 = to_s(nb0);
+        const float snr1 = to_s(nr1), sng1 = to_s(ng1), snb1 = to_s(nb1);
+        const float snr2 = to_s(nr2), sng2 = to_s(ng2), snb2 = to_s(nb2);
+        const float snr3 = to_s(nr3), sng3 = to_s(ng3), snb3 = to_s(nb3);
+        const float snr4 = to_s(nr4), sng4 = to_s(ng4), snb4 = to_s(nb4);
+        const float snr5 = to_s(nr5), sng5 = to_s(ng5), snb5 = to_s(nb5);
+        const float snr6 = to_s(nr6), sng6 = to_s(ng6), snb6 = to_s(nb6);
+        const float snr7 = to_s(nr7), sng7 = to_s(ng7), snb7 = to_s(nb7);
+
+        const float gr0 = sng0 - snr0, gr1 = sng1 - snr1, gr2 = sng2 - snr2, gr3 = sng3 - snr3;
+        const float gr4 = sng4 - snr4, gr5 = sng5 - snr5, gr6 = sng6 - snr6, gr7 = sng7 - snr7;
+        const float gb0 = sng0 - snb0, gb1 = sng1 - snb1, gb2 = sng2 - snb2, gb3 = sng3 - snb3;
+        const float gb4 = sng4 - snb4, gb5 = sng5 - snb5, gb6 = sng6 - snb6, gb7 = sng7 - snb7;
+
+        const float max8_gr = fmaxf(fmaxf(fmaxf(gr0, gr1), fmaxf(gr2, gr3)),
+                                    fmaxf(fmaxf(gr4, gr5), fmaxf(gr6, gr7)));
+        const float min8_gr = fminf(fminf(fminf(gr0, gr1), fminf(gr2, gr3)),
+                                    fminf(fminf(gr4, gr5), fminf(gr6, gr7)));
+        const float max8_gb = fmaxf(fmaxf(fmaxf(gb0, gb1), fmaxf(gb2, gb3)),
+                                    fmaxf(fmaxf(gb4, gb5), fmaxf(gb6, gb7)));
+
+        const float ex_gr = gr_c - max8_gr;
+        const float ex_gb = gb_c - max8_gb;
+        const bool spread_ok = (spread_max <= 0.0f) || ((max8_gr - min8_gr) <= spread_max);
+
+        bool is_spike = spread_ok && (ex_gr > dgr_thresh) && (ex_gb > dgb_thresh);
+
+        /* Normalized BFL flux2-vae ch=51/29 emerald direction: [-1.0, +0.43, -0.18] / 1.103313. */
+        if (!is_spike && emerald_cos_min > 0.0f && spread_ok && ex_gr > 0.5f * dgr_thresh && ex_gr > 0.0f) {
+            const float mr = p5_median8(snr0, snr1, snr2, snr3, snr4, snr5, snr6, snr7);
+            const float mg = p5_median8(sng0, sng1, sng2, sng3, sng4, sng5, sng6, sng7);
+            const float mb = p5_median8(snb0, snb1, snb2, snb3, snb4, snb5, snb6, snb7);
+            const float dr = sr - mr;
+            const float dg = sg - mg;
+            const float db = sb - mb;
+            const float dn = sqrtf(dr * dr + dg * dg + db * db);
+            if (dn > emerald_vec_min) {
+                const float cos_em = (-0.906361f * dr + 0.389735f * dg - 0.163145f * db) / dn;
+                if (cos_em >= emerald_cos_min) {
+                    is_spike = true;
+                }
+            }
+        }
+
+        /* Linear-RGB opposite-sign isolated emerald-green firefly trigger (dG > +t && dR < -t). */
+        if (!is_spike && lin_emerald_thresh > 0.0f && spread_ok && ex_gr > 0.0f) {
+            auto to_l = [&](float v) -> float { return in_is_linear ? v : p5_srgb_to_lin(v); };
+            const float lr_c = to_l(r_c);
+            const float lg_c = to_l(g_c);
+            const float lmr = p5_median8(to_l(nr0), to_l(nr1), to_l(nr2), to_l(nr3),
+                                         to_l(nr4), to_l(nr5), to_l(nr6), to_l(nr7));
+            const float lmg = p5_median8(to_l(ng0), to_l(ng1), to_l(ng2), to_l(ng3),
+                                         to_l(ng4), to_l(ng5), to_l(ng6), to_l(ng7));
+            if ((lg_c - lmg) > lin_emerald_thresh && (lr_c - lmr) < -lin_emerald_thresh) {
+                is_spike = true;
+            }
+        }
+
+        /* Optional general isolated 1-px Oklab (a*, b*) chroma impulse check with generalized
+         * 3x3 chroma-region guard (protects vivid blue/green/gold/red accents, not just red lips!). */
+        if (!is_spike && enable_oklab_impulse != 0 && in_place == 0) {
+            auto to_ok = [&](float rv, float gv, float bv) -> float3 {
+                return in_is_linear
+                    ? p5_lin_to_oklab(rv, gv, bv)
+                    : p5_lin_to_oklab(p5_srgb_to_lin(rv), p5_srgb_to_lin(gv), p5_srgb_to_lin(bv));
+            };
+            const float3 oc = to_ok(r_c, g_c, b_c);
+            const float3 o0 = to_ok(nr0, ng0, nb0);
+            const float3 o1 = to_ok(nr1, ng1, nb1);
+            const float3 o2 = to_ok(nr2, ng2, nb2);
+            const float3 o3 = to_ok(nr3, ng3, nb3);
+            const float3 o4 = to_ok(nr4, ng4, nb4);
+            const float3 o5 = to_ok(nr5, ng5, nb5);
+            const float3 o6 = to_ok(nr6, ng6, nb6);
+            const float3 o7 = to_ok(nr7, ng7, nb7);
+            int32_t sim_cnt = 1; /* center pixel matches itself */
+            if (accent_chroma_tol > 0.0f) {
+                const float tol2 = accent_chroma_tol * accent_chroma_tol;
+                auto m_ok = [&](float3 o) -> int32_t {
+                    const float da = o.y - oc.y, db = o.z - oc.z;
+                    return ((da * da + db * db) < tol2) ? 1 : 0;
+                };
+                sim_cnt += m_ok(o0) + m_ok(o1) + m_ok(o2) + m_ok(o3)
+                         + m_ok(o4) + m_ok(o5) + m_ok(o6) + m_ok(o7);
+            }
+            if (!(accent_chroma_tol > 0.0f && sim_cnt >= 3)) {
+                const float mina = fminf(fminf(fminf(o0.y, o1.y), fminf(o2.y, o3.y)),
+                                         fminf(fminf(o4.y, o5.y), fminf(o6.y, o7.y)));
+                const float maxa = fmaxf(fmaxf(fmaxf(o0.y, o1.y), fmaxf(o2.y, o3.y)),
+                                         fmaxf(fmaxf(o4.y, o5.y), fmaxf(o6.y, o7.y)));
+                const float minb = fminf(fminf(fminf(o0.z, o1.z), fminf(o2.z, o3.z)),
+                                         fminf(fminf(o4.z, o5.z), fminf(o6.z, o7.z)));
+                const float maxb = fmaxf(fmaxf(fmaxf(o0.z, o1.z), fmaxf(o2.z, o3.z)),
+                                         fmaxf(fmaxf(o4.z, o5.z), fmaxf(o6.z, o7.z)));
+                if ((oc.y - maxa) > oklab_ab_thresh || (mina - oc.y) > oklab_ab_thresh ||
+                    (oc.z - maxb) > oklab_ab_thresh || (minb - oc.z) > oklab_ab_thresh) {
+                    is_spike = true;
+                }
+            }
+        }
+
+        const size_t p3 = (static_cast<size_t>(gy) * static_cast<size_t>(W) + static_cast<size_t>(gx)) * 3u;
+        if (is_spike) {
+            d_out[p3 + 0u] = p5_median8(nr0, nr1, nr2, nr3, nr4, nr5, nr6, nr7);
+            d_out[p3 + 1u] = p5_median8(ng0, ng1, ng2, ng3, ng4, ng5, ng6, ng7);
+            d_out[p3 + 2u] = p5_median8(nb0, nb1, nb2, nb3, nb4, nb5, nb6, nb7);
+            if (d_cnt) atomicAdd(&s_hits, 1u);
+        } else if (in_place == 0) {
+            d_out[p3 + 0u] = r_c;
+            d_out[p3 + 1u] = g_c;
+            d_out[p3 + 2u] = b_c;
+        }
+    }
+
+    if (d_cnt) {
+        __syncthreads();
+        if (tid == 0 && s_hits > 0u) atomicAdd(d_cnt, static_cast<unsigned long long>(s_hits));
+    }
+}
+
+/* Stage-0 V4 multi-pass Oklab helpers (3x3 + 3x3 + separable 5x5 impulse median). */
+__global__ static void p5_rgb_to_oklab_planar_kernel(
+    const float* __restrict__ rgb, float* __restrict__ L, float* __restrict__ a, float* __restrict__ b,
+    int32_t W, int32_t H, int32_t in_is_linear)
+{
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t n = static_cast<size_t>(W) * static_cast<size_t>(H);
+    if (i >= n) return;
+    float r = p5_clamp01(rgb[i * 3u + 0u]);
+    float g = p5_clamp01(rgb[i * 3u + 1u]);
+    float bl = p5_clamp01(rgb[i * 3u + 2u]);
+    if (!in_is_linear) { r = p5_srgb_to_lin(r); g = p5_srgb_to_lin(g); bl = p5_srgb_to_lin(bl); }
+    const float3 ok = p5_lin_to_oklab(r, g, bl);
+    L[i] = ok.x; a[i] = ok.y; b[i] = ok.z;
+}
+
+__global__ static void p5_oklab_planar_to_rgb_kernel(
+    const float* __restrict__ L, const float* __restrict__ a, const float* __restrict__ b,
+    float* __restrict__ rgb, int32_t W, int32_t H, int32_t out_is_linear)
+{
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t n = static_cast<size_t>(W) * static_cast<size_t>(H);
+    if (i >= n) return;
+    float3 c = p5_oklab_to_lin(L[i], a[i], b[i]);
+    if (!out_is_linear) { c.x = p5_lin_to_srgb(c.x); c.y = p5_lin_to_srgb(c.y); c.z = p5_lin_to_srgb(c.z); }
+    rgb[i * 3u + 0u] = c.x; rgb[i * 3u + 1u] = c.y; rgb[i * 3u + 2u] = c.z;
+}
+
+__global__ static void p5_oklab_med3_impulse_kernel(
+    const float* __restrict__ Li, const float* __restrict__ ai, const float* __restrict__ bi,
+    float* __restrict__ Lo, float* __restrict__ ao, float* __restrict__ bo,
+    int32_t W, int32_t H, float thr_ab, float thr_l, float accent_tol, float lin_em_thr,
+    int32_t despike_l, unsigned long long* __restrict__ d_cnt)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    auto at = [&](const float* p, int32_t yy, int32_t xx) -> float {
+        const int32_t cy = min(max(yy, 0), H - 1);
+        const int32_t cx = min(max(xx, 0), W - 1);
+        return p[static_cast<size_t>(cy) * static_cast<size_t>(W) + static_cast<size_t>(cx)];
+    };
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    const float ac = ai[i], bc = bi[i], lc = Li[i];
+    const float a0 = at(ai, y-1, x-1), a1 = at(ai, y-1, x), a2 = at(ai, y-1, x+1);
+    const float a3 = at(ai, y,   x-1),                      a4 = at(ai, y,   x+1);
+    const float a5 = at(ai, y+1, x-1), a6 = at(ai, y+1, x), a7 = at(ai, y+1, x+1);
+    const float b0 = at(bi, y-1, x-1), b1 = at(bi, y-1, x), b2 = at(bi, y-1, x+1);
+    const float b3 = at(bi, y,   x-1),                      b4 = at(bi, y,   x+1);
+    const float b5 = at(bi, y+1, x-1), b6 = at(bi, y+1, x), b7 = at(bi, y+1, x+1);
+
+    /* Generalized 3x3 chroma-region guard: >= 3 similar-chroma pixels => real colored accent, skip! */
+    bool is_accent = false;
+    if (accent_tol > 0.0f) {
+        const float tol2 = accent_tol * accent_tol;
+        auto sim = [&](float av, float bv) -> int32_t {
+            const float da = av - ac, db = bv - bc;
+            return ((da * da + db * db) < tol2) ? 1 : 0;
+        };
+        const int32_t cnt = 1 + sim(a0, b0) + sim(a1, b1) + sim(a2, b2) + sim(a3, b3)
+                              + sim(a4, b4) + sim(a5, b5) + sim(a6, b6) + sim(a7, b7);
+        if (cnt >= 3) is_accent = true;
+    }
+
+    const float ma = p5_median9(a0, a1, a2, a3, a4, a5, a6, a7, ac);
+    const float mb = p5_median9(b0, b1, b2, b3, b4, b5, b6, b7, bc);
+    bool bad = !is_accent && ((fabsf(ac - ma) > thr_ab) || (fabsf(bc - mb) > thr_ab));
+
+    /* Always catch isolated 1-2 px opposite-sign emerald firefly (dG > +0.04 && dR < -0.04 in linear). */
+    if (!bad && !is_accent && lin_em_thr > 0.0f && (ac - ma) < -0.010f) {
+        const float ml = p5_median9(
+            at(Li, y-1, x-1), at(Li, y-1, x), at(Li, y-1, x+1),
+            at(Li, y,   x-1), at(Li, y,   x+1),
+            at(Li, y+1, x-1), at(Li, y+1, x), at(Li, y+1, x+1), lc);
+        const float3 rc = p5_oklab_to_lin(lc, ac, bc);
+        const float3 rm = p5_oklab_to_lin(ml, ma, mb);
+        if ((rc.y - rm.y) > lin_em_thr && (rc.x - rm.x) < -lin_em_thr) bad = true;
+    }
+
+    ao[i] = bad ? ma : ac;
+    bo[i] = bad ? mb : bc;
+    if (Lo) {
+        if (bad && despike_l) {
+            const float ml = p5_median9(
+                at(Li, y-1, x-1), at(Li, y-1, x), at(Li, y-1, x+1),
+                at(Li, y,   x-1), at(Li, y,   x+1),
+                at(Li, y+1, x-1), at(Li, y+1, x), at(Li, y+1, x+1), lc);
+            Lo[i] = (fabsf(lc - ml) > thr_l) ? ml : lc;
+        } else {
+            Lo[i] = lc;
+        }
+    }
+    if (bad && d_cnt) atomicAdd(d_cnt, 1ULL);
+}
+
+__global__ static void p5_med5_horiz_kernel(
+    const float* __restrict__ src, float* __restrict__ dst, int32_t W, int32_t H)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const float* row = src + static_cast<size_t>(y) * static_cast<size_t>(W);
+    dst[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] = p5_median5(
+        row[max(x - 2, 0)], row[max(x - 1, 0)], row[x], row[min(x + 1, W - 1)], row[min(x + 2, W - 1)]);
+}
+
+__global__ static void p5_oklab_med5_vert_apply_kernel(
+    const float* __restrict__ ai, const float* __restrict__ bi,
+    const float* __restrict__ ah, const float* __restrict__ bh,
+    float* __restrict__ ao, float* __restrict__ bo,
+    int32_t W, int32_t H, float accent_tol,
+    unsigned long long* __restrict__ d_cnt)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    auto at2 = [&](const float* p, int32_t yy, int32_t xx) -> float {
+        return p[static_cast<size_t>(min(max(yy, 0), H - 1)) * static_cast<size_t>(W) +
+                 static_cast<size_t>(min(max(xx, 0), W - 1))];
+    };
+    auto atv = [&](const float* p, int32_t yy) -> float {
+        return p[static_cast<size_t>(min(max(yy, 0), H - 1)) * static_cast<size_t>(W) + static_cast<size_t>(x)];
+    };
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    const float ac = ai[i], bc = bi[i];
+    bool is_accent = false;
+    if (accent_tol > 0.0f) {
+        const float tol2 = accent_tol * accent_tol;
+        int32_t cnt = 0;
+        #pragma unroll
+        for (int32_t dy = -1; dy <= 1; ++dy) {
+            #pragma unroll
+            for (int32_t dx = -1; dx <= 1; ++dx) {
+                const float da = at2(ai, y + dy, x + dx) - ac;
+                const float db = at2(bi, y + dy, x + dx) - bc;
+                if ((da * da + db * db) < tol2) ++cnt;
+            }
+        }
+        if (cnt >= 3) is_accent = true;
+    }
+    const float ma5 = p5_median5(atv(ah, y-2), atv(ah, y-1), atv(ah, y), atv(ah, y+1), atv(ah, y+2));
+    const float mb5 = p5_median5(atv(bh, y-2), atv(bh, y-1), atv(bh, y), atv(bh, y+1), atv(bh, y+2));
+    const float da = ac - ma5;
+    const float db = bc - mb5;
+    bool bad5 = !is_accent &&
+        (((fabsf(da) > 0.022f) && (da < -0.016f)) || (fabsf(da) > 0.032f) || (fabsf(db) > 0.032f));
+    ao[i] = bad5 ? ma5 : ac;
+    bo[i] = bad5 ? mb5 : bc;
+    if (bad5 && d_cnt) atomicAdd(d_cnt, 1ULL);
+}
+
+/* Counter-based Philox-2x32-4 for exact strip-invariant unbiased TPDF dithering. */
+__device__ __forceinline__ uint2 p5_philox2(uint32_t x, uint32_t y, uint32_t c_seed) {
+    uint32_t l = x ^ (c_seed * 0x9E3779B1u);
+    uint32_t r = y ^ ((c_seed + 0x85EBCA77u) * 0xC2B2AE3Du);
+    uint32_t k = c_seed ^ 0xD2511F53u;
+    #pragma unroll
+    for (int round = 0; round < 4; ++round) {
+        const uint32_t hi = __umulhi(0xD256D193u, l);
+        const uint32_t lo = 0xD256D193u * l;
+        l = hi ^ r ^ k;
+        r = lo;
+        k += 0x9E3779B9u;
+    }
+    return make_uint2(l, r);
+}
+
+__device__ __forceinline__ float p5_ign(float x, float y) {
+    const float t = 0.06711056f * x + 0.00583715f * y;
+    const float f1 = t - floorf(t);
+    const float u = 52.9829189f * f1;
+    return u - floorf(u);
+}
+
+__global__ static void p5_quantize_tpdf_kernel(
+    const float* __restrict__ d_in,
+    uint8_t* __restrict__ d_out,
+    int32_t W,
+    int32_t H,
+    int32_t input_is_linear,
+    int32_t x_off,
+    int32_t y_off,
+    uint32_t seed,
+    int32_t dither_mode)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const size_t p3 = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+    const uint32_t gx = static_cast<uint32_t>(static_cast<int64_t>(x) + static_cast<int64_t>(x_off));
+    const uint32_t gy = static_cast<uint32_t>(static_cast<int64_t>(y) + static_cast<int64_t>(y_off));
+
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        float v = p5_clamp01(d_in[p3 + static_cast<size_t>(c)]);
+        if (input_is_linear) v = p5_lin_to_srgb(v);
+        uint8_t q = 0u;
+        if (v <= 0.0f) {
+            q = 0u;
+        } else if (v >= 1.0f) {
+            q = 255u;
+        } else if (dither_mode == FDIT_DITHER_NONE) {
+            q = static_cast<uint8_t>(__float2int_rn(fminf(fmaxf(v * 255.0f, 0.0f), 255.0f)));
+        } else {
+            float t = 0.0f;
+            if (dither_mode == FDIT_DITHER_TPDF_IGN) {
+                const float fx = static_cast<float>((gx + ((seed * 13u + static_cast<uint32_t>(c) * 101u) & 2047u)) & 8191u);
+                const float fy = static_cast<float>((gy + ((seed * 29u + static_cast<uint32_t>(c) * 211u) & 2047u)) & 8191u);
+                const float u = p5_ign(fx, fy);
+                /* Exact inverse-CDF triangular PDF mapping from uniform IGN u in [0,1) -> [-1,+1]
+                 * (unbiased E[t]=0, Var=1/6, preserves full high-pass blue-noise spectrum!). */
+                const float orig = u * 2.0f - 1.0f;
+                t = copysignf(1.0f - sqrtf(fmaxf(1.0f - fabsf(orig), 0.0f)), orig);
+            } else {
+                const uint32_t cs = seed ^ (static_cast<uint32_t>(c + 1) * 0xA3C59AC3u);
+                const uint2 h = p5_philox2(gx, gy, cs);
+                const float u1 = static_cast<float>(h.x >> 8) * (1.0f / 16777216.0f);
+                const float u2 = static_cast<float>(h.y >> 8) * (1.0f / 16777216.0f);
+                t = u1 - u2; /* Triangular PDF in (-1, +1) LSB */
+            }
+            const float fv = floorf(v * 255.0f + 0.5f + t);
+            q = static_cast<uint8_t>(fminf(fmaxf(fv, 0.0f), 255.0f));
+        }
+        d_out[p3 + static_cast<size_t>(c)] = q;
+    }
+}
+
+} /* namespace */
+
+extern "C" {
+
+FDIT_API void fdit_vae_despike_default_config(FditVaeDespikeConfig* cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->mode                 = FDIT_DESPIKE_ISOLATED_8N;
+    cfg->input_is_linear      = 0;
+    cfg->dgr_thresh           = 14.0f / 255.0f;
+    cfg->dgb_thresh           = 6.0f / 255.0f;
+    cfg->emerald_cos_min      = 0.72f;
+    cfg->emerald_vec_min      = 0.055f;
+    cfg->enable_oklab_impulse = 0;
+    cfg->oklab_ab_thresh      = 0.018f;
+    cfg->oklab_l_thresh       = 0.055f;
+    cfg->lip_guard_a          = 0.058f;
+    cfg->neighbor_spread_max  = 0.0f;
+    cfg->accent_chroma_tol    = 0.025f;
+    cfg->lin_emerald_thresh   = 0.04f;
+}
+
+FDIT_API size_t fdit_vae_despike_ws_bytes(int32_t width, int32_t height, int32_t mode) {
+    if (width <= 0 || height <= 0 || width > kP5MaxDim || height > kP5MaxDim) return 0u;
+    size_t np = 0u;
+    if (!p5_safe_mul(static_cast<size_t>(width), static_cast<size_t>(height), np)) return 0u;
+    if (mode == FDIT_DESPIKE_ISOLATED_8N) return 0u;
+    if (mode == FDIT_DESPIKE_STAGE0_V4) {
+        size_t bytes = 0u;
+        /* 7 planar FP32 buffers (L0, a0, b0, L1, a1, b1, b2) + 256 B alignment pad per plane */
+        if (!p5_safe_mul(np, 7u * sizeof(float), bytes)) return 0u;
+        if (bytes > (std::numeric_limits<size_t>::max)() - 2048u) return 0u;
+        return bytes + 2048u;
+    }
+    return 0u;
+}
+
+FDIT_API int32_t fdit_vae_despike_rgb_f32(
+    const float* d_in_rgb_f32,
+    float* d_out_rgb_f32,
+    int32_t width,
+    int32_t height,
+    const FditVaeDespikeConfig* cfg_in,
+    void* d_ws,
+    size_t ws_bytes,
+    uint64_t* out_replaced_count_host,
+    cudaStream_t stream)
+{
+    try {
+        if (!d_in_rgb_f32 || !d_out_rgb_f32 ||
+            width <= 0 || height <= 0 || width > kP5MaxDim || height > kP5MaxDim) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        FditVaeDespikeConfig cfg{};
+        fdit_vae_despike_default_config(&cfg);
+        if (cfg_in) cfg = *cfg_in;
+        if (cfg.mode != FDIT_DESPIKE_ISOLATED_8N && cfg.mode != FDIT_DESPIKE_STAGE0_V4) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        if (!std::isfinite(cfg.dgr_thresh) || !std::isfinite(cfg.dgb_thresh) ||
+            !std::isfinite(cfg.emerald_cos_min) || !std::isfinite(cfg.emerald_vec_min) ||
+            !std::isfinite(cfg.oklab_ab_thresh) || !std::isfinite(cfg.oklab_l_thresh) ||
+            !std::isfinite(cfg.lip_guard_a) || !std::isfinite(cfg.neighbor_spread_max) ||
+            !std::isfinite(cfg.accent_chroma_tol) || !std::isfinite(cfg.lin_emerald_thresh)) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        if (cfg.dgr_thresh <= 0.0f || cfg.dgb_thresh < 0.0f ||
+            cfg.emerald_vec_min < 0.0f || cfg.oklab_ab_thresh <= 0.0f || cfg.oklab_l_thresh <= 0.0f) {
+            return FDIT_OPT_ERR_ARG;
+        }
+
+        size_t np = 0u, rgb_bytes = 0u;
+        if (!p5_safe_mul(static_cast<size_t>(width), static_cast<size_t>(height), np) ||
+            !p5_safe_mul(np, 3u * sizeof(float), rgb_bytes)) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        const bool in_place = (d_in_rgb_f32 == d_out_rgb_f32);
+        if (!in_place && p5_ptr_overlap(d_in_rgb_f32, rgb_bytes, d_out_rgb_f32, rgb_bytes)) {
+            return FDIT_OPT_ERR_ARG;
+        }
+
+        unsigned long long* d_cnt = nullptr;
+        void* owned_ws = nullptr;
+        struct DevGuard {
+            void*& ws;
+            unsigned long long*& cnt;
+            cudaStream_t s;
+            bool need_sync;
+            ~DevGuard() {
+                if (need_sync && (ws || cnt)) (void)cudaStreamSynchronize(s);
+                if (cnt) { cudaFree(cnt); cnt = nullptr; }
+                if (ws)  { cudaFree(ws);  ws = nullptr;  }
+            }
+        } dg{owned_ws, d_cnt, stream, true};
+
+        if (out_replaced_count_host) {
+            *out_replaced_count_host = 0u;
+            if (cudaMalloc(&d_cnt, sizeof(unsigned long long)) != cudaSuccess) return FDIT_OPT_ERR_OOM;
+            if (cudaMemsetAsync(d_cnt, 0, sizeof(unsigned long long), stream) != cudaSuccess) {
+                return FDIT_OPT_ERR_CUDA;
+            }
+        }
+
+        if (cfg.mode == FDIT_DESPIKE_ISOLATED_8N) {
+            const bool need_tmp = in_place && (cfg.enable_oklab_impulse != 0);
+            const float* src_ptr = d_in_rgb_f32;
+            if (need_tmp) {
+                if (d_ws && ws_bytes >= rgb_bytes) {
+                    if (p5_ptr_overlap(d_ws, rgb_bytes, d_out_rgb_f32, rgb_bytes)) return FDIT_OPT_ERR_ARG;
+                    src_ptr = static_cast<const float*>(d_ws);
+                } else {
+                    if (cudaMalloc(&owned_ws, rgb_bytes) != cudaSuccess) return FDIT_OPT_ERR_OOM;
+                    src_ptr = static_cast<const float*>(owned_ws);
+                }
+                if (cudaMemcpyAsync(const_cast<float*>(src_ptr), d_in_rgb_f32, rgb_bytes,
+                                    cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                    return FDIT_OPT_ERR_CUDA;
+                }
+            }
+            const dim3 block(32u, 8u);
+            const dim3 grid(static_cast<uint32_t>((width + 31) / 32),
+                            static_cast<uint32_t>((height + 7) / 8));
+            p5_despike_isolated_8n_kernel<<<grid, block, 0, stream>>>(
+                src_ptr, d_out_rgb_f32, width, height,
+                cfg.input_is_linear != 0 ? 1 : 0,
+                (in_place && !need_tmp) ? 1 : 0,
+                cfg.dgr_thresh, cfg.dgb_thresh,
+                cfg.emerald_cos_min, cfg.emerald_vec_min,
+                cfg.enable_oklab_impulse != 0 ? 1 : 0,
+                cfg.oklab_ab_thresh, cfg.accent_chroma_tol, cfg.lin_emerald_thresh,
+                cfg.neighbor_spread_max, d_cnt);
+            if (cudaGetLastError() != cudaSuccess) return FDIT_OPT_ERR_CUDA;
+        } else {
+            /* FDIT_DESPIKE_STAGE0_V4: 3x3 + 3x3 + separable 5x5 Oklab impulse despike
+             * with generalized 3x3 chroma-region accent guard (0 dilution on vivid 5x5 accents!). */
+            const size_t need = fdit_vae_despike_ws_bytes(width, height, FDIT_DESPIKE_STAGE0_V4);
+            if (need == 0u) return FDIT_OPT_ERR_OOM;
+            uint8_t* base = nullptr;
+            if (d_ws) {
+                if (ws_bytes < need) return FDIT_OPT_ERR_ARG;
+                if (p5_ptr_overlap(d_ws, need, d_in_rgb_f32, rgb_bytes) ||
+                    p5_ptr_overlap(d_ws, need, d_out_rgb_f32, rgb_bytes)) {
+                    return FDIT_OPT_ERR_ARG;
+                }
+                base = static_cast<uint8_t*>(d_ws);
+            } else {
+                if (cudaMalloc(&owned_ws, need) != cudaSuccess) return FDIT_OPT_ERR_OOM;
+                base = static_cast<uint8_t*>(owned_ws);
+            }
+            const size_t pbytes = (np * sizeof(float) + 255u) & ~static_cast<size_t>(255u);
+            float* L0 = reinterpret_cast<float*>(base + 0u * pbytes);
+            float* a0 = reinterpret_cast<float*>(base + 1u * pbytes);
+            float* b0 = reinterpret_cast<float*>(base + 2u * pbytes);
+            float* L1 = reinterpret_cast<float*>(base + 3u * pbytes);
+            float* a1 = reinterpret_cast<float*>(base + 4u * pbytes);
+            float* b1 = reinterpret_cast<float*>(base + 5u * pbytes);
+            float* b2 = reinterpret_cast<float*>(base + 6u * pbytes);
+
+            const uint32_t g1d = static_cast<uint32_t>((np + 255u) / 256u);
+            const dim3 b2d(16u, 16u);
+            const dim3 g2d(static_cast<uint32_t>((width + 15) / 16),
+                           static_cast<uint32_t>((height + 15) / 16));
+            p5_rgb_to_oklab_planar_kernel<<<g1d, 256u, 0, stream>>>(
+                d_in_rgb_f32, L0, a0, b0, width, height, cfg.input_is_linear != 0 ? 1 : 0);
+            /* Pass 1: 3x3 Oklab impulse (a*, b* + conditional L*) */
+            p5_oklab_med3_impulse_kernel<<<g2d, b2d, 0, stream>>>(
+                L0, a0, b0, L1, a1, b1, width, height,
+                cfg.oklab_ab_thresh, cfg.oklab_l_thresh, cfg.accent_chroma_tol,
+                cfg.lin_emerald_thresh, 1, d_cnt);
+            /* Pass 2: 3x3 adjacent 2-px pair cleanup (thr <= 0.015) */
+            const float thr2 = std::min(cfg.oklab_ab_thresh, 0.015f);
+            p5_oklab_med3_impulse_kernel<<<g2d, b2d, 0, stream>>>(
+                L1, a1, b1, nullptr, a0, b0, width, height,
+                thr2, cfg.oklab_l_thresh, cfg.accent_chroma_tol,
+                cfg.lin_emerald_thresh, 0, d_cnt);
+            /* Pass 3: separable 5x5 targeted emerald/chroma clump cleanup (non-aliasing L0, b2!) */
+            p5_med5_horiz_kernel<<<g2d, b2d, 0, stream>>>(a0, a1, width, height);
+            p5_med5_horiz_kernel<<<g2d, b2d, 0, stream>>>(b0, b1, width, height);
+            p5_oklab_med5_vert_apply_kernel<<<g2d, b2d, 0, stream>>>(
+                a0, b0, a1, b1, L0, b2, width, height, cfg.accent_chroma_tol, d_cnt);
+            p5_oklab_planar_to_rgb_kernel<<<g1d, 256u, 0, stream>>>(
+                L1, L0, b2, d_out_rgb_f32, width, height, cfg.input_is_linear != 0 ? 1 : 0);
+            if (cudaGetLastError() != cudaSuccess) return FDIT_OPT_ERR_CUDA;
+        }
+
+        if (out_replaced_count_host) {
+            unsigned long long h_cnt = 0ULL;
+            if (cudaMemcpyAsync(&h_cnt, d_cnt, sizeof(unsigned long long),
+                                cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                cudaStreamSynchronize(stream) != cudaSuccess) {
+                return FDIT_OPT_ERR_CUDA;
+            }
+            *out_replaced_count_host = static_cast<uint64_t>(h_cnt);
+            dg.need_sync = false;
+        } else if (owned_ws) {
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_OPT_ERR_CUDA;
+            dg.need_sync = false;
+        } else {
+            dg.need_sync = false; /* CUDA-Graph capture-safe zero-sync path! */
+        }
+        return FDIT_OPT_OK;
+    } catch (const std::bad_alloc&) {
+        return FDIT_OPT_ERR_OOM;
+    } catch (...) {
+        return FDIT_OPT_ERR_INTERNAL;
+    }
+}
+
+FDIT_API int32_t fdit_flux2_vae_set_despike(
+    FditFlux2Vae* vae,
+    int32_t enable,
+    const FditVaeDespikeConfig* cfg)
+{
+    if (!vae) return FDIT_OPT_ERR_ARG;
+    FditVaeDespikeConfig next{};
+    fdit_vae_despike_default_config(&next);
+    if (cfg) {
+        if (cfg->mode != FDIT_DESPIKE_ISOLATED_8N && cfg->mode != FDIT_DESPIKE_STAGE0_V4) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        if (!std::isfinite(cfg->dgr_thresh) || cfg->dgr_thresh <= 0.0f ||
+            !std::isfinite(cfg->dgb_thresh) || cfg->dgb_thresh < 0.0f ||
+            !std::isfinite(cfg->emerald_cos_min) || !std::isfinite(cfg->emerald_vec_min) ||
+            cfg->emerald_vec_min < 0.0f ||
+            !std::isfinite(cfg->oklab_ab_thresh) || cfg->oklab_ab_thresh <= 0.0f ||
+            !std::isfinite(cfg->oklab_l_thresh) || cfg->oklab_l_thresh <= 0.0f ||
+            !std::isfinite(cfg->lip_guard_a) || !std::isfinite(cfg->neighbor_spread_max) ||
+            !std::isfinite(cfg->accent_chroma_tol) || !std::isfinite(cfg->lin_emerald_thresh)) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        next = *cfg;
+    }
+    vae->despike_cfg = next;
+    vae->despike_enable = (enable != 0) ? 1 : 0;
+    return FDIT_OPT_OK;
+}
+
+FDIT_API int32_t fdit_flux2_vae_get_despike(const FditFlux2Vae* vae) {
+    if (!vae) return FDIT_OPT_ERR_ARG;
+    return vae->despike_enable ? 1 : 0;
+}
+
+FDIT_API int32_t fdit_quantize_rgb_f32_to_u8_tpdf(
+    const float* d_in_rgb_f32,
+    uint8_t* d_out_rgb_u8,
+    int32_t width,
+    int32_t height,
+    int32_t input_is_linear,
+    int32_t x_offset,
+    int32_t y_offset,
+    uint32_t seed,
+    int32_t dither_mode,
+    cudaStream_t stream)
+{
+    try {
+        if (!d_in_rgb_f32 || !d_out_rgb_u8 ||
+            width <= 0 || height <= 0 || width > kP5MaxDim || height > kP5MaxDim) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        if (dither_mode != FDIT_DITHER_TPDF_PHILOX &&
+            dither_mode != FDIT_DITHER_TPDF_IGN &&
+            dither_mode != FDIT_DITHER_NONE) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        size_t np = 0u, in_bytes = 0u, out_bytes = 0u;
+        if (!p5_safe_mul(static_cast<size_t>(width), static_cast<size_t>(height), np) ||
+            !p5_safe_mul(np, 3u * sizeof(float), in_bytes) ||
+            !p5_safe_mul(np, 3u, out_bytes)) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        if (p5_ptr_overlap(d_in_rgb_f32, in_bytes, d_out_rgb_u8, out_bytes)) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        const dim3 block(32u, 8u);
+        const dim3 grid(static_cast<uint32_t>((width + 31) / 32),
+                        static_cast<uint32_t>((height + 7) / 8));
+        p5_quantize_tpdf_kernel<<<grid, block, 0, stream>>>(
+            d_in_rgb_f32, d_out_rgb_u8, width, height,
+            input_is_linear != 0 ? 1 : 0,
+            x_offset, y_offset, seed, dither_mode);
+        return (cudaGetLastError() == cudaSuccess) ? FDIT_OPT_OK : FDIT_OPT_ERR_CUDA;
+    } catch (...) {
+        return FDIT_OPT_ERR_INTERNAL;
+    }
 }
 
 } /* extern "C" */

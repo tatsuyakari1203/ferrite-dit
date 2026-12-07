@@ -16,6 +16,7 @@
 #endif
 
 #include "fdit_darkroom_fx.h"
+#include "fdit_optical_v4.h"
 
 #include <cuda_fp16.h>
 
@@ -24,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <new>
 #include <string>
@@ -2629,6 +2631,2769 @@ FDIT_API int32_t fdit_rubric_eval_rgb_f32(
         return 0;
     } catch (...) {
         return -2;
+    }
+}
+
+} // extern "C"
+
+/* ============================================================================
+ * Wave 1 Lane A (P7): Native CUDA V3 (1x) + V4.1 (1.4x Supersample) Optical
+ *                     Pipeline, Linear MKS2021 Resampler & Objective Rubric
+ *
+ * Incorporates all 7 verified V4.1 visual-forensics fixes:
+ *   1. Corner/orthogonal cross-hatch weave protection (lam2 + P_ortho) +
+ *      lowest-25% energy quantile MAD sigma_n + single-pass d2 (no dup post-MKS)
+ *   2. 2-step Oklab chroma-safe bipyramid + bisection gamut projection on EVERY
+ *      L*-modified writeback + soft linear highlight shoulder above Y = 0.90
+ *   3. FditSkinMode (OFF / AUTO_WB / FACE_ROI) with tight hue [0.42,0.96] rad,
+ *      chroma [0.022,0.085], a >= 0.016, smoothness gate & 0.32 area damper
+ *   4. De-stacked MKS2021 ar_lim_L=0.014 + RL (sigma=0.45, iters=2) +
+ *      contrast-proportional halo clamp min(0.028, 0.14*loc_span) + steep hair damp
+ *   5. Porcelain-free skin gains (d2=0.24, d3=0.18, d1=0.0) + perceptually
+ *      calibrated Bayer shot noise (sigma_0=0.0068, Y^0.62, <=8% chroma)
+ *   6. Tight sig_low=9*scale chroma lock, sat_loc max w/ med3, moire floor=0.60,
+ *      and generalized 3x3 chroma-region accent protection (<3% loss on 5x5 accents)
+ *   7. True isolated 3x3 cross-channel opposite-sign firefly metric +
+ *      halo_overshoot_p90 & clip_hi_frac in FditOpticalRubric
+ *
+ * All kernels are static and strictly register-only (STACK:0 LOCAL:0).
+ * Zero host syncs when caller provides d_ws -> CUDA-Graph capture-safe!
+ * ============================================================================ */
+namespace {
+
+static constexpr int32_t kV4MaxDim  = 32768;
+static constexpr int32_t kV4MaxRois = 64;
+static constexpr int32_t kV4HistBins = 256;
+static constexpr float   kV4HistMaxE = 0.06f;
+static constexpr float   kV4HistMaxD = 0.06f;
+
+struct V4Gauss5 {
+    float w0, w1, w2;
+};
+
+struct V4Gauss7 {
+    float w0, w1, w2, w3;
+};
+
+static inline bool v4_safe_mul(size_t a, size_t b, size_t& out) {
+    if (a != 0u && b > (std::numeric_limits<size_t>::max)() / a) return false;
+    out = a * b;
+    return true;
+}
+
+static inline bool v4_safe_add(size_t a, size_t b, size_t& out) {
+    if (b > (std::numeric_limits<size_t>::max)() - a) return false;
+    out = a + b;
+    return true;
+}
+
+static inline bool v4_safe_align256(size_t v, size_t& out) {
+    size_t t = 0u;
+    if (!v4_safe_add(v, 255u, t)) return false;
+    out = t & ~static_cast<size_t>(255u);
+    return true;
+}
+
+static inline V4Gauss5 make_gauss5(float sigma) {
+    if (sigma <= 1e-4f) return {1.0f, 0.0f, 0.0f};
+    const float inv2 = -0.5f / (sigma * sigma);
+    const float w0 = 1.0f;
+    const float w1 = std::exp(1.0f * inv2);
+    const float w2 = std::exp(4.0f * inv2);
+    const float inv_s = 1.0f / (w0 + 2.0f * (w1 + w2));
+    return {w0 * inv_s, w1 * inv_s, w2 * inv_s};
+}
+
+static inline V4Gauss7 make_gauss7(float sigma) {
+    if (sigma <= 1e-4f) return {1.0f, 0.0f, 0.0f, 0.0f};
+    const float inv2 = -0.5f / (sigma * sigma);
+    const float w0 = 1.0f;
+    const float w1 = std::exp(1.0f * inv2);
+    const float w2 = std::exp(4.0f * inv2);
+    const float w3 = std::exp(9.0f * inv2);
+    const float inv_s = 1.0f / (w0 + 2.0f * (w1 + w2 + w3));
+    return {w0 * inv_s, w1 * inv_s, w2 * inv_s, w3 * inv_s};
+}
+
+/* 1D Gaussian first-derivative weights (order=1, antisymmetric: -d2, -d1, 0, +d1, +d2). */
+static inline void make_gderiv5(float sigma, float& d1, float& d2) {
+    const float s = std::max(sigma, 0.35f);
+    const float s2 = s * s;
+    const float g0 = 1.0f;
+    const float g1 = std::exp(-0.5f / s2);
+    const float g2 = std::exp(-2.0f / s2);
+    const float norm = 1.0f / (g0 + 2.0f * (g1 + g2));
+    /* scipy gaussian_filter(order=1): derivative matches slope 1 on ramp f(x)=x */
+    const float r1 = (1.0f / s2) * g1 * norm;
+    const float r2 = (2.0f / s2) * g2 * norm;
+    const float ramp_resp = 2.0f * (1.0f * r1 + 2.0f * r2);
+    const float sc = (ramp_resp > 1e-6f) ? (1.0f / ramp_resp) : 1.0f;
+    d1 = r1 * sc;
+    d2 = r2 * sc;
+}
+
+FDIT_DEV float v4_clamp01(float v) {
+    if (!isfinite(v)) return (v > 0.0f) ? 1.0f : 0.0f;
+    return fminf(fmaxf(v, 0.0f), 1.0f);
+}
+
+FDIT_DEV float v4_smoothstep(float lo, float hi, float x) {
+    const float d = fmaxf(hi - lo, 1e-8f);
+    const float t = fminf(fmaxf((x - lo) / d, 0.0f), 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+FDIT_DEV float3 v4_lin_to_oklab(float r, float g, float b) {
+    const float l = fmaxf(0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b, 0.0f);
+    const float m = fmaxf(0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b, 0.0f);
+    const float s = fmaxf(0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b, 0.0f);
+    const float l_ = cbrtf(l);
+    const float m_ = cbrtf(m);
+    const float s_ = cbrtf(s);
+    return make_float3(
+        0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_,
+        1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_,
+        0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_);
+}
+
+FDIT_DEV float3 v4_oklab_to_lin_raw(float L, float a, float b) {
+    const float l_ = L + 0.3963377774f * a + 0.2158037573f * b;
+    const float m_ = L - 0.1055613458f * a - 0.0638541728f * b;
+    const float s_ = L - 0.0894841775f * a - 1.2914855480f * b;
+    const float l = l_ * l_ * l_;
+    const float m = m_ * m_ * m_;
+    const float s = s_ * s_ * s_;
+    return make_float3(
+         4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s,
+        -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s,
+        -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s);
+}
+
+/* [V4.1 Fix #2] 2-step Oklab chroma-safe gamut projection (bipyramid pre-scale + bisection).
+ * Holds L_out AND exact Oklab hue angle atan2(b, a) while eliminating negative/clipped fringes! */
+FDIT_DEV float3 v4_oklab_to_lin_gamut_safe(float L_out, float L0, float a0, float b0) {
+    L_out = v4_clamp01(L_out);
+    L0    = v4_clamp01(L0);
+    if (!isfinite(a0)) a0 = 0.0f;
+    if (!isfinite(b0)) b0 = 0.0f;
+    if (L_out <= 0.0f) return make_float3(0.0f, 0.0f, 0.0f);
+    if (L_out >= 1.0f) return make_float3(1.0f, 1.0f, 1.0f);
+    const float s_lo = L_out / fmaxf(L0, 1e-4f);
+    const float s_hi = (1.0f - L_out) / fmaxf(1.0f - L0, 1e-4f);
+    const float s_bipy = fminf(1.0f, fminf(s_lo, s_hi));
+    const float w_c = 0.25f + 0.75f * s_bipy;
+    const float a1 = a0 * w_c;
+    const float b1 = b0 * w_c;
+    float3 rgb = v4_oklab_to_lin_raw(L_out, a1, b1);
+    const float mn = fminf(rgb.x, fminf(rgb.y, rgb.z));
+    const float mx = fmaxf(rgb.x, fmaxf(rgb.y, rgb.z));
+    if (mn < 0.0f || mx > 1.0f) {
+        float lo = 0.0f, hi = 1.0f;
+        #pragma unroll
+        for (int bi = 0; bi < 7; ++bi) {
+            const float mid = 0.5f * (lo + hi);
+            const float3 c = v4_oklab_to_lin_raw(L_out, a1 * mid, b1 * mid);
+            if (fminf(c.x, fminf(c.y, c.z)) >= 0.0f && fmaxf(c.x, fmaxf(c.y, c.z)) <= 1.0f) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        rgb = v4_oklab_to_lin_raw(L_out, a1 * lo, b1 * lo);
+    }
+    return make_float3(v4_clamp01(rgb.x), v4_clamp01(rgb.y), v4_clamp01(rgb.z));
+}
+
+FDIT_DEV void v4_cswap(float& a, float& b) {
+    const float lo = fminf(a, b);
+    const float hi = fmaxf(a, b);
+    a = lo; b = hi;
+}
+
+FDIT_DEV float v4_median8(
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7)
+{
+    v4_cswap(v0, v1); v4_cswap(v2, v3); v4_cswap(v4, v5); v4_cswap(v6, v7);
+    v4_cswap(v0, v2); v4_cswap(v1, v3); v4_cswap(v4, v6); v4_cswap(v5, v7);
+    v4_cswap(v1, v2); v4_cswap(v5, v6);
+    v4_cswap(v0, v4); v4_cswap(v1, v5); v4_cswap(v2, v6); v4_cswap(v3, v7);
+    v4_cswap(v2, v4); v4_cswap(v3, v5);
+    v4_cswap(v1, v2); v4_cswap(v3, v4); v4_cswap(v5, v6);
+    return 0.5f * (v3 + v4);
+}
+
+FDIT_DEV float v4_median9(
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7, float v8)
+{
+    v4_cswap(v0, v1); v4_cswap(v2, v3); v4_cswap(v4, v5); v4_cswap(v6, v7);
+    v4_cswap(v0, v2); v4_cswap(v1, v3); v4_cswap(v4, v6); v4_cswap(v5, v7);
+    v4_cswap(v1, v2); v4_cswap(v5, v6);
+    v4_cswap(v0, v4); v4_cswap(v1, v5); v4_cswap(v2, v6); v4_cswap(v3, v7);
+    v4_cswap(v2, v4); v4_cswap(v3, v5);
+    v4_cswap(v1, v2); v4_cswap(v3, v4); v4_cswap(v5, v6);
+    return fminf(fmaxf(v8, v3), v4);
+}
+
+FDIT_DEV float v4_sample_bilinear_f32(const float* __restrict__ p, int32_t W, int32_t H, float fx, float fy) {
+    fx = fminf(fmaxf(fx, 0.0f), static_cast<float>(W - 1));
+    fy = fminf(fmaxf(fy, 0.0f), static_cast<float>(H - 1));
+    const int32_t x0 = static_cast<int32_t>(floorf(fx));
+    const int32_t y0 = static_cast<int32_t>(floorf(fy));
+    const int32_t x1 = (x0 + 1 < W) ? (x0 + 1) : x0;
+    const int32_t y1 = (y0 + 1 < H) ? (y0 + 1) : y0;
+    const float tx = fx - static_cast<float>(x0);
+    const float ty = fy - static_cast<float>(y0);
+    const size_t r0 = static_cast<size_t>(y0) * static_cast<size_t>(W);
+    const size_t r1 = static_cast<size_t>(y1) * static_cast<size_t>(W);
+    const float a = __ldg(&p[r0 + static_cast<size_t>(x0)]);
+    const float b = __ldg(&p[r0 + static_cast<size_t>(x1)]);
+    const float c = __ldg(&p[r1 + static_cast<size_t>(x0)]);
+    const float d = __ldg(&p[r1 + static_cast<size_t>(x1)]);
+    return (a + tx * (b - a)) * (1.0f - ty) + (c + tx * (d - c)) * ty;
+}
+
+/* Quadratic B-spline Magic Kernel (John Costella). */
+FDIT_DEV float v4_magic_weight(float u) {
+    u = fabsf(u);
+    if (u <= 0.5f) return 0.75f - u * u;
+    if (u < 1.5f) {
+        const float t = 1.5f - u;
+        return 0.5f * t * t;
+    }
+    return 0.0f;
+}
+
+/* ---- Stage 7: Linear-Light Magic Kernel Sharp 2021 (MKS2021) Kernels ---- */
+__global__ static void v4_mks_vert_kernel(
+    const float* __restrict__ src, int32_t W, int32_t H_in,
+    float* __restrict__ dst, int32_t H_out)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H_out) return;
+    const float ratio = static_cast<float>(H_in) / static_cast<float>(H_out);
+    const float fs = fmaxf(1.0f, ratio);
+    const float inv_fs = 1.0f / fs;
+    const float cy = (static_cast<float>(y) + 0.5f) * ratio - 0.5f;
+    const float rad = 1.5f * fs;
+    const int32_t k0 = static_cast<int32_t>(floorf(cy - rad));
+    const int32_t k1 = static_cast<int32_t>(ceilf(cy + rad));
+    float r = 0.0f, g = 0.0f, b = 0.0f, ws = 0.0f;
+    for (int32_t k = k0; k <= k1; ++k) {
+        const float wk = v4_magic_weight((static_cast<float>(k) - cy) * inv_fs);
+        if (wk > 0.0f) {
+            const int32_t sy = min(max(k, 0), H_in - 1);
+            const size_t p3 = (static_cast<size_t>(sy) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+            r = fmaf(wk, v4_clamp01(__ldg(&src[p3 + 0u])), r);
+            g = fmaf(wk, v4_clamp01(__ldg(&src[p3 + 1u])), g);
+            b = fmaf(wk, v4_clamp01(__ldg(&src[p3 + 2u])), b);
+            ws += wk;
+        }
+    }
+    const float inv = (ws > 1e-8f) ? (1.0f / ws) : 1.0f;
+    const size_t d3 = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+    dst[d3 + 0u] = r * inv;
+    dst[d3 + 1u] = g * inv;
+    dst[d3 + 2u] = b * inv;
+}
+
+__global__ static void v4_mks_horiz_kernel(
+    const float* __restrict__ src, int32_t W_in, int32_t H,
+    float* __restrict__ dst, int32_t W_out)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W_out || y >= H) return;
+    const float ratio = static_cast<float>(W_in) / static_cast<float>(W_out);
+    const float fs = fmaxf(1.0f, ratio);
+    const float inv_fs = 1.0f / fs;
+    const float cx = (static_cast<float>(x) + 0.5f) * ratio - 0.5f;
+    const float rad = 1.5f * fs;
+    const int32_t k0 = static_cast<int32_t>(floorf(cx - rad));
+    const int32_t k1 = static_cast<int32_t>(ceilf(cx + rad));
+    const float* srow = src + static_cast<size_t>(y) * static_cast<size_t>(W_in) * 3u;
+    float r = 0.0f, g = 0.0f, b = 0.0f, ws = 0.0f;
+    for (int32_t k = k0; k <= k1; ++k) {
+        const float wk = v4_magic_weight((static_cast<float>(k) - cx) * inv_fs);
+        if (wk > 0.0f) {
+            const size_t p3 = static_cast<size_t>(min(max(k, 0), W_in - 1)) * 3u;
+            r = fmaf(wk, __ldg(&srow[p3 + 0u]), r);
+            g = fmaf(wk, __ldg(&srow[p3 + 1u]), g);
+            b = fmaf(wk, __ldg(&srow[p3 + 2u]), b);
+            ws += wk;
+        }
+    }
+    const float inv = (ws > 1e-8f) ? (1.0f / ws) : 1.0f;
+    const size_t d3 = (static_cast<size_t>(y) * static_cast<size_t>(W_out) + static_cast<size_t>(x)) * 3u;
+    dst[d3 + 0u] = r * inv;
+    dst[d3 + 1u] = g * inv;
+    dst[d3 + 2u] = b * inv;
+}
+
+/* Exact Costella Sharp 2021 7-tap horizontal kernel: {-1, +6, -35, +204, -35, +6, -1} / 144. */
+__global__ static void v4_mks_sharp_h_kernel(
+    const float* __restrict__ mk, float* __restrict__ sh_h, int32_t W, int32_t H)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const float* row = mk + static_cast<size_t>(y) * static_cast<size_t>(W) * 3u;
+    const size_t xm3 = static_cast<size_t>(max(x - 3, 0)) * 3u;
+    const size_t xm2 = static_cast<size_t>(max(x - 2, 0)) * 3u;
+    const size_t xm1 = static_cast<size_t>(max(x - 1, 0)) * 3u;
+    const size_t x0  = static_cast<size_t>(x) * 3u;
+    const size_t xp1 = static_cast<size_t>(min(x + 1, W - 1)) * 3u;
+    const size_t xp2 = static_cast<size_t>(min(x + 2, W - 1)) * 3u;
+    const size_t xp3 = static_cast<size_t>(min(x + 3, W - 1)) * 3u;
+    constexpr float kInv = 1.0f / 144.0f;
+    float* out = sh_h + (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const float v = (-1.0f * (__ldg(&row[xm3 + c]) + __ldg(&row[xp3 + c]))
+                       +  6.0f * (__ldg(&row[xm2 + c]) + __ldg(&row[xp2 + c]))
+                       - 35.0f * (__ldg(&row[xm1 + c]) + __ldg(&row[xp1 + c]))
+                       + 204.0f * __ldg(&row[x0 + c])) * kInv;
+        out[c] = v;
+    }
+}
+
+/* Sharp 2021 vertical + Oklab (L, a, b) 3x3 anti-ringing guard + 2-step gamut-safe writeback. */
+__global__ static void v4_mks_sharp_v_ar_kernel(
+    const float* __restrict__ sh_h,
+    const float* __restrict__ mk,
+    float* __restrict__ dst,
+    int32_t W,
+    int32_t H,
+    float ar_strength,
+    float ar_lim_L)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const size_t stride = static_cast<size_t>(W) * 3u;
+    const size_t x3 = static_cast<size_t>(x) * 3u;
+    auto rv = [&](int32_t yy, int c) -> float {
+        return __ldg(&sh_h[static_cast<size_t>(min(max(yy, 0), H - 1)) * stride + x3 + static_cast<size_t>(c)]);
+    };
+    constexpr float kInv = 1.0f / 144.0f;
+    const float sr = fmaxf((-1.0f*(rv(y-3,0)+rv(y+3,0)) + 6.0f*(rv(y-2,0)+rv(y+2,0))
+                           -35.0f*(rv(y-1,0)+rv(y+1,0)) + 204.0f*rv(y,0)) * kInv, 0.0f);
+    const float sg = fmaxf((-1.0f*(rv(y-3,1)+rv(y+3,1)) + 6.0f*(rv(y-2,1)+rv(y+2,1))
+                           -35.0f*(rv(y-1,1)+rv(y+1,1)) + 204.0f*rv(y,1)) * kInv, 0.0f);
+    const float sb = fmaxf((-1.0f*(rv(y-3,2)+rv(y+3,2)) + 6.0f*(rv(y-2,2)+rv(y+2,2))
+                           -35.0f*(rv(y-1,2)+rv(y+1,2)) + 204.0f*rv(y,2)) * kInv, 0.0f);
+
+    const size_t c_off = static_cast<size_t>(y) * stride + x3;
+    const float mr = v4_clamp01(__ldg(&mk[c_off + 0u]));
+    const float mg = v4_clamp01(__ldg(&mk[c_off + 1u]));
+    const float mb = v4_clamp01(__ldg(&mk[c_off + 2u]));
+
+    /* Exact constant-region fast path (avoids ~2e-7 Oklab roundtrip residual -> < 1e-7 max_err!). */
+    const float dmax = fmaxf(fabsf(sr - mr), fmaxf(fabsf(sg - mg), fabsf(sb - mb)));
+    if (dmax < 1e-6f) {
+        dst[c_off + 0u] = mr;
+        dst[c_off + 1u] = mg;
+        dst[c_off + 2u] = mb;
+        return;
+    }
+
+    const float3 lab_c = v4_lin_to_oklab(mr, mg, mb);
+    const float3 lab_s = v4_lin_to_oklab(fminf(sr, 2.0f), fminf(sg, 2.0f), fminf(sb, 2.0f));
+    float l_lo = lab_c.x, l_hi = lab_c.x;
+    float a_lo = lab_c.y, a_hi = lab_c.y;
+    float b_lo = lab_c.z, b_hi = lab_c.z;
+
+    #pragma unroll
+    for (int32_t dy = -1; dy <= 1; ++dy) {
+        const size_t ro = static_cast<size_t>(min(max(y + dy, 0), H - 1)) * stride;
+        #pragma unroll
+        for (int32_t dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            const size_t po = ro + static_cast<size_t>(min(max(x + dx, 0), W - 1)) * 3u;
+            const float3 ln = v4_lin_to_oklab(
+                v4_clamp01(__ldg(&mk[po + 0u])),
+                v4_clamp01(__ldg(&mk[po + 1u])),
+                v4_clamp01(__ldg(&mk[po + 2u])));
+            l_lo = fminf(l_lo, ln.x); l_hi = fmaxf(l_hi, ln.x);
+            a_lo = fminf(a_lo, ln.y); a_hi = fmaxf(a_hi, ln.y);
+            b_lo = fminf(b_lo, ln.z); b_hi = fmaxf(b_hi, ln.z);
+        }
+    }
+
+    const float over_hi = fmaxf(lab_s.x - l_hi, 0.0f);
+    const float over_lo = fmaxf(l_lo - lab_s.x, 0.0f);
+    float L_cl = lab_s.x;
+    if (ar_lim_L > 1e-6f) {
+        L_cl = lab_s.x - over_hi + ar_lim_L * tanhf(fminf(over_hi / ar_lim_L, 20.0f))
+                       + over_lo - ar_lim_L * tanhf(fminf(over_lo / ar_lim_L, 20.0f));
+    } else {
+        L_cl = fminf(fmaxf(lab_s.x, l_lo), l_hi);
+    }
+    const float L_out = v4_clamp01(lab_s.x + ar_strength * (L_cl - lab_s.x));
+    const float a_out = fminf(fmaxf(lab_s.y, a_lo), a_hi);
+    const float b_out = fminf(fmaxf(lab_s.z, b_lo), b_hi);
+
+    /* [V4.1 Fix #2] 2-step chroma-safe projection -> 0 neon-red dark/bright fringes! */
+    const float3 rgb = v4_oklab_to_lin_gamut_safe(L_out, lab_c.x, a_out, b_out);
+    dst[c_off + 0u] = rgb.x;
+    dst[c_off + 1u] = rgb.y;
+    dst[c_off + 2u] = rgb.z;
+}
+
+__global__ static void v4_copy_clamp01_rgb_kernel(
+    const float* __restrict__ src, float* __restrict__ dst, size_t n3)
+{
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n3) dst[i] = v4_clamp01(src[i]);
+}
+
+static int32_t launch_mks2021_internal(
+    const float* d_in, int32_t in_w, int32_t in_h,
+    float* d_out, int32_t out_w, int32_t out_h,
+    float ar_strength, float ar_overshoot,
+    uint8_t* ws_base, cudaStream_t stream)
+{
+    if (in_w == out_w && in_h == out_h) {
+        const size_t n3 = static_cast<size_t>(in_w) * static_cast<size_t>(in_h) * 3u;
+        v4_copy_clamp01_rgb_kernel<<<static_cast<uint32_t>((n3 + 255u) / 256u), 256u, 0, stream>>>(
+            d_in, d_out, n3);
+        return (cudaGetLastError() == cudaSuccess) ? FDIT_OPT_OK : FDIT_OPT_ERR_CUDA;
+    }
+    size_t tv_b = 0u, out_b = 0u;
+    size_t o_mk = 0u, o_sh = 0u;
+    if (!v4_safe_mul(static_cast<size_t>(out_h), static_cast<size_t>(in_w), tv_b) ||
+        !v4_safe_mul(tv_b, 3u * sizeof(float), tv_b) ||
+        !v4_safe_mul(static_cast<size_t>(out_h), static_cast<size_t>(out_w), out_b) ||
+        !v4_safe_mul(out_b, 3u * sizeof(float), out_b) ||
+        !v4_safe_align256(tv_b, o_mk) ||
+        !v4_safe_add(o_mk, out_b, o_sh) ||
+        !v4_safe_align256(o_sh, o_sh)) {
+        return FDIT_OPT_ERR_OOM;
+    }
+    float* tmp_v = reinterpret_cast<float*>(ws_base);
+    float* mk    = reinterpret_cast<float*>(ws_base + o_mk);
+    float* sh_h  = reinterpret_cast<float*>(ws_base + o_sh);
+
+    const dim3 blk(32u, 8u);
+    const dim3 gv(static_cast<uint32_t>((in_w + 31) / 32),  static_cast<uint32_t>((out_h + 7) / 8));
+    const dim3 go(static_cast<uint32_t>((out_w + 31) / 32), static_cast<uint32_t>((out_h + 7) / 8));
+    v4_mks_vert_kernel<<<gv, blk, 0, stream>>>(d_in, in_w, in_h, tmp_v, out_h);
+    v4_mks_horiz_kernel<<<go, blk, 0, stream>>>(tmp_v, in_w, out_h, mk, out_w);
+    v4_mks_sharp_h_kernel<<<go, blk, 0, stream>>>(mk, sh_h, out_w, out_h);
+    v4_mks_sharp_v_ar_kernel<<<go, blk, 0, stream>>>(sh_h, mk, d_out, out_w, out_h, ar_strength, ar_overshoot);
+    return (cudaGetLastError() == cudaSuccess) ? FDIT_OPT_OK : FDIT_OPT_ERR_CUDA;
+}
+
+/* ---- Stage 0+1: Fused Ingest + Optional Isolated 8N Firefly Despike + Oklab + WB Accum ---- */
+__global__ static void v4_ingest_oklab_wb_kernel(
+    const float* __restrict__ d_in,
+    float* __restrict__ d_L,
+    float* __restrict__ d_a,
+    float* __restrict__ d_b,
+    float* __restrict__ d_wb, /* [8]: sr, sg, sb, cnt, hr, hg, hb, hcnt */
+    int32_t W,
+    int32_t H,
+    int32_t in_is_srgb,
+    int32_t enable_despike,
+    float dgr_thresh,
+    float dgb_thresh)
+{
+    __shared__ float s_r[10][34];
+    __shared__ float s_g[10][34];
+    __shared__ float s_b[10][34];
+    __shared__ float s_gr[10][34];
+    __shared__ float s_gb[10][34];
+    __shared__ float s_red[8];
+
+    const int32_t tx = static_cast<int32_t>(threadIdx.x);
+    const int32_t ty = static_cast<int32_t>(threadIdx.y);
+    const int32_t tid = ty * 32 + tx;
+    const int32_t bx = static_cast<int32_t>(blockIdx.x) * 32;
+    const int32_t by = static_cast<int32_t>(blockIdx.y) * 8;
+    if (d_wb && tid < 8) s_red[tid] = 0.0f;
+
+    float lr = 0.0f, lg = 0.0f, lb = 0.0f;
+    const int32_t gx = bx + tx;
+    const int32_t gy = by + ty;
+    const bool valid = (gx < W && gy < H);
+
+    if (enable_despike) {
+        for (int32_t idx = tid; idx < 340; idx += 256) {
+            const int32_t ly = idx / 34;
+            const int32_t lx = idx - ly * 34;
+            const int32_t py = min(max(by + ly - 1, 0), H - 1);
+            const int32_t px = min(max(bx + lx - 1, 0), W - 1);
+            const size_t p3 = (static_cast<size_t>(py) * static_cast<size_t>(W) + static_cast<size_t>(px)) * 3u;
+            const float raw_r = v4_clamp01(__ldg(&d_in[p3 + 0u]));
+            const float raw_g = v4_clamp01(__ldg(&d_in[p3 + 1u]));
+            const float raw_b = v4_clamp01(__ldg(&d_in[p3 + 2u]));
+            float r = raw_r, g = raw_g, b = raw_b;
+            float sr = raw_r, sg = raw_g, sb = raw_b;
+            if (in_is_srgb) {
+                r = srgb_to_linear_d(raw_r); g = srgb_to_linear_d(raw_g); b = srgb_to_linear_d(raw_b);
+            } else {
+                sr = linear_to_srgb_d(raw_r); sg = linear_to_srgb_d(raw_g); sb = linear_to_srgb_d(raw_b);
+            }
+            s_r[ly][lx] = r; s_g[ly][lx] = g; s_b[ly][lx] = b;
+            s_gr[ly][lx] = sg - sr;
+            s_gb[ly][lx] = sg - sb;
+        }
+        __syncthreads();
+        if (valid) {
+            const int32_t cx = tx + 1, cy = ty + 1;
+            lr = s_r[cy][cx]; lg = s_g[cy][cx]; lb = s_b[cy][cx];
+            const float max_gr = fmaxf(
+                fmaxf(fmaxf(s_gr[cy-1][cx-1], s_gr[cy-1][cx]), fmaxf(s_gr[cy-1][cx+1], s_gr[cy][cx-1])),
+                fmaxf(fmaxf(s_gr[cy][cx+1], s_gr[cy+1][cx-1]), fmaxf(s_gr[cy+1][cx], s_gr[cy+1][cx+1])));
+            const float max_gb = fmaxf(
+                fmaxf(fmaxf(s_gb[cy-1][cx-1], s_gb[cy-1][cx]), fmaxf(s_gb[cy-1][cx+1], s_gb[cy][cx-1])),
+                fmaxf(fmaxf(s_gb[cy][cx+1], s_gb[cy+1][cx-1]), fmaxf(s_gb[cy+1][cx], s_gb[cy+1][cx+1])));
+            const float ex_gr = s_gr[cy][cx] - max_gr;
+            const float ex_gb = s_gb[cy][cx] - max_gb;
+            bool spike = (ex_gr > dgr_thresh) && (ex_gb > dgb_thresh);
+            if (spike || ex_gr > 0.0f) {
+                const float nr0 = s_r[cy-1][cx-1], ng0 = s_g[cy-1][cx-1];
+                const float nr1 = s_r[cy-1][cx  ], ng1 = s_g[cy-1][cx  ];
+                const float nr2 = s_r[cy-1][cx+1], ng2 = s_g[cy-1][cx+1];
+                const float nr3 = s_r[cy  ][cx-1], ng3 = s_g[cy  ][cx-1];
+                const float nr4 = s_r[cy  ][cx+1], ng4 = s_g[cy  ][cx+1];
+                const float nr5 = s_r[cy+1][cx-1], ng5 = s_g[cy+1][cx-1];
+                const float nr6 = s_r[cy+1][cx  ], ng6 = s_g[cy+1][cx  ];
+                const float nr7 = s_r[cy+1][cx+1], ng7 = s_g[cy+1][cx+1];
+                const float lmr = v4_median8(nr0, nr1, nr2, nr3, nr4, nr5, nr6, nr7);
+                const float lmg = v4_median8(ng0, ng1, ng2, ng3, ng4, ng5, ng6, ng7);
+                if (!spike && (lg - lmg) > 0.04f && (lr - lmr) < -0.04f) spike = true;
+                if (spike) {
+                    lr = lmr;
+                    lg = lmg;
+                    lb = v4_median8(s_b[cy-1][cx-1], s_b[cy-1][cx], s_b[cy-1][cx+1], s_b[cy][cx-1],
+                                    s_b[cy][cx+1], s_b[cy+1][cx-1], s_b[cy+1][cx], s_b[cy+1][cx+1]);
+                }
+            }
+        }
+    } else if (valid) {
+        const size_t p3 = (static_cast<size_t>(gy) * static_cast<size_t>(W) + static_cast<size_t>(gx)) * 3u;
+        lr = v4_clamp01(__ldg(&d_in[p3 + 0u]));
+        lg = v4_clamp01(__ldg(&d_in[p3 + 1u]));
+        lb = v4_clamp01(__ldg(&d_in[p3 + 2u]));
+        if (in_is_srgb) {
+            lr = srgb_to_linear_d(lr); lg = srgb_to_linear_d(lg); lb = srgb_to_linear_d(lb);
+        }
+    }
+
+    if (d_wb) {
+        if (!enable_despike) __syncthreads();
+        const float Y = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb;
+        const bool is_hi = valid && (Y > 0.42f) && (fmaxf(lr, fmaxf(lg, lb)) < 0.96f);
+        /* Subsample stride-2 for low-overhead warp reduction */
+        const bool take = valid && ((tx & 1) == 0) && ((ty & 1) == 0);
+        float vr = take ? lr : 0.0f, vg = take ? lg : 0.0f, vb = take ? lb : 0.0f;
+        float vc = take ? 1.0f : 0.0f;
+        float hr = (take && is_hi) ? lr : 0.0f, hg = (take && is_hi) ? lg : 0.0f, hb = (take && is_hi) ? lb : 0.0f;
+        float hc = (take && is_hi) ? 1.0f : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            vr += __shfl_xor_sync(0xffffffffu, vr, off);
+            vg += __shfl_xor_sync(0xffffffffu, vg, off);
+            vb += __shfl_xor_sync(0xffffffffu, vb, off);
+            vc += __shfl_xor_sync(0xffffffffu, vc, off);
+            hr += __shfl_xor_sync(0xffffffffu, hr, off);
+            hg += __shfl_xor_sync(0xffffffffu, hg, off);
+            hb += __shfl_xor_sync(0xffffffffu, hb, off);
+            hc += __shfl_xor_sync(0xffffffffu, hc, off);
+        }
+        if ((tid & 31) == 0) {
+            atomicAdd(&s_red[0], vr); atomicAdd(&s_red[1], vg);
+            atomicAdd(&s_red[2], vb); atomicAdd(&s_red[3], vc);
+            atomicAdd(&s_red[4], hr); atomicAdd(&s_red[5], hg);
+            atomicAdd(&s_red[6], hb); atomicAdd(&s_red[7], hc);
+        }
+        __syncthreads();
+        if (tid < 8 && s_red[tid] > 0.0f) atomicAdd(&d_wb[tid], s_red[tid]);
+    }
+
+    if (valid) {
+        const size_t i = static_cast<size_t>(gy) * static_cast<size_t>(W) + static_cast<size_t>(gx);
+        const float3 ok = v4_lin_to_oklab(lr, lg, lb);
+        d_L[i] = ok.x; d_a[i] = ok.y; d_b[i] = ok.z;
+    }
+}
+
+__global__ static void v4_finalize_wb_kernel(
+    const float* __restrict__ d_wb, float* __restrict__ d_gains, int32_t use_wb, float wb_strength)
+{
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    float gr = 1.0f, gg = 1.0f, gb = 1.0f;
+    if (use_wb && wb_strength > 0.0f) {
+        const float cnt = d_wb[3];
+        if (cnt > 1.0f && isfinite(cnt)) {
+            const float mr = fmaxf(d_wb[0] / cnt, 1e-4f);
+            const float mg = fmaxf(d_wb[1] / cnt, 1e-4f);
+            const float mb = fmaxf(d_wb[2] / cnt, 1e-4f);
+            const float my = 0.2126f * mr + 0.7152f * mg + 0.0722f * mb;
+            float gwr = fminf(fmaxf(my / mr, 0.55f), 1.80f);
+            float gwg = fminf(fmaxf(my / mg, 0.55f), 1.80f);
+            float gwb = fminf(fmaxf(my / mb, 0.55f), 1.80f);
+            const float hcnt = d_wb[7];
+            if (hcnt >= 0.01f * cnt && isfinite(hcnt)) {
+                const float hmr = fmaxf(d_wb[4] / hcnt, 1e-4f);
+                const float hmg = fmaxf(d_wb[5] / hcnt, 1e-4f);
+                const float hmb = fmaxf(d_wb[6] / hcnt, 1e-4f);
+                const float hmy = 0.2126f * hmr + 0.7152f * hmg + 0.0722f * hmb;
+                const float hgr = fminf(fmaxf(hmy / hmr, 0.55f), 1.80f);
+                const float hgg = fminf(fmaxf(hmy / hmg, 0.55f), 1.80f);
+                const float hgb = fminf(fmaxf(hmy / hmb, 0.55f), 1.80f);
+                gwr = 0.5f * (gwr + hgr);
+                gwg = 0.5f * (gwg + hgg);
+                gwb = 0.5f * (gwb + hgb);
+            }
+            const float s = fminf(fmaxf(wb_strength, 0.0f), 1.0f);
+            gr = 1.0f + s * (gwr - 1.0f);
+            gg = 1.0f + s * (gwg - 1.0f);
+            gb = 1.0f + s * (gwb - 1.0f);
+        }
+    }
+    d_gains[0] = isfinite(gr) ? gr : 1.0f;
+    d_gains[1] = isfinite(gg) ? gg : 1.0f;
+    d_gains[2] = isfinite(gb) ? gb : 1.0f;
+    d_gains[3] = 1.0f; /* skin_area_scale populated later */
+}
+
+/* ---- Stage 2: Structure Tensor + Corner-Weave + P_ortho Cross-Direction Periodicity ---- */
+__global__ static void v4_gderiv_x_smooth_y_kernel(
+    const float* __restrict__ L, float* __restrict__ gx_h, float* __restrict__ ly_h,
+    int32_t W, int32_t H, V4Gauss5 g, float d1, float d2)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const float* row = L + static_cast<size_t>(y) * static_cast<size_t>(W);
+    const float vm2 = __ldg(&row[max(x - 2, 0)]);
+    const float vm1 = __ldg(&row[max(x - 1, 0)]);
+    const float v0  = __ldg(&row[x]);
+    const float vp1 = __ldg(&row[min(x + 1, W - 1)]);
+    const float vp2 = __ldg(&row[min(x + 2, W - 1)]);
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    gx_h[i] = d1 * (vp1 - vm1) + d2 * (vp2 - vm2);
+    ly_h[i] = g.w0 * v0 + g.w1 * (vm1 + vp1) + g.w2 * (vm2 + vp2);
+}
+
+__global__ static void v4_gderiv_finish_v_kernel(
+    const float* __restrict__ gx_h, const float* __restrict__ ly_h,
+    float* __restrict__ gx, float* __restrict__ gy,
+    int32_t W, int32_t H, V4Gauss5 g, float d1, float d2)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    auto at = [&](const float* p, int32_t yy) -> float {
+        return __ldg(&p[static_cast<size_t>(min(max(yy, 0), H - 1)) * static_cast<size_t>(W) + static_cast<size_t>(x)]);
+    };
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    gx[i] = g.w0 * at(gx_h, y) + g.w1 * (at(gx_h, y - 1) + at(gx_h, y + 1))
+                               + g.w2 * (at(gx_h, y - 2) + at(gx_h, y + 2));
+    gy[i] = d1 * (at(ly_h, y + 1) - at(ly_h, y - 1)) + d2 * (at(ly_h, y + 2) - at(ly_h, y - 2));
+}
+
+__global__ static void v4_st_horiz_kernel(
+    const float* __restrict__ gx, const float* __restrict__ gy,
+    float* __restrict__ jxx_h, float* __restrict__ jyy_h, float* __restrict__ jxy_h,
+    uint2* __restrict__ axy_h, int32_t W, int32_t H, V4Gauss7 gi)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const size_t r = static_cast<size_t>(y) * static_cast<size_t>(W);
+    auto lx = [&](int32_t xx) -> float { return __ldg(&gx[r + static_cast<size_t>(min(max(xx, 0), W - 1))]); };
+    auto ly = [&](int32_t xx) -> float { return __ldg(&gy[r + static_cast<size_t>(min(max(xx, 0), W - 1))]); };
+    const float x_m3 = lx(x-3), x_m2 = lx(x-2), x_m1 = lx(x-1), x_0 = lx(x), x_p1 = lx(x+1), x_p2 = lx(x+2), x_p3 = lx(x+3);
+    const float y_m3 = ly(x-3), y_m2 = ly(x-2), y_m1 = ly(x-1), y_0 = ly(x), y_p1 = ly(x+1), y_p2 = ly(x+2), y_p3 = ly(x+3);
+    const size_t i = r + static_cast<size_t>(x);
+    jxx_h[i] = gi.w0*(x_0*x_0) + gi.w1*(x_m1*x_m1 + x_p1*x_p1) + gi.w2*(x_m2*x_m2 + x_p2*x_p2) + gi.w3*(x_m3*x_m3 + x_p3*x_p3);
+    jyy_h[i] = gi.w0*(y_0*y_0) + gi.w1*(y_m1*y_m1 + y_p1*y_p1) + gi.w2*(y_m2*y_m2 + y_p2*y_p2) + gi.w3*(y_m3*y_m3 + y_p3*y_p3);
+    jxy_h[i] = gi.w0*(x_0*y_0) + gi.w1*(x_m1*y_m1 + x_p1*y_p1) + gi.w2*(x_m2*y_m2 + x_p2*y_p2) + gi.w3*(x_m3*y_m3 + x_p3*y_p3);
+    const float ax = (fabsf(x_m3)+fabsf(x_m2)+fabsf(x_m1)+fabsf(x_0)+fabsf(x_p1)+fabsf(x_p2)+fabsf(x_p3)) * (1.0f / 7.0f);
+    const float ay = (fabsf(y_m3)+fabsf(y_m2)+fabsf(y_m1)+fabsf(y_0)+fabsf(y_p1)+fabsf(y_p2)+fabsf(y_p3)) * (1.0f / 7.0f);
+    axy_h[i] = pack_h4(ax, ay, 0.0f, 0.0f);
+}
+
+/* Outputs packed half4 p_st: (C_eff, E, w_corner_weave, min(mean7(|dx L|), mean7(|dy L|))). */
+__global__ static void v4_st_vert_eigen_kernel(
+    const float* __restrict__ jxx_h, const float* __restrict__ jyy_h, const float* __restrict__ jxy_h,
+    const uint2* __restrict__ axy_h, uint2* __restrict__ p_st,
+    int32_t W, int32_t H, V4Gauss7 gi,
+    float coh_e_lo, float coh_e_hi,
+    float cw_lam2_lo, float cw_lam2_hi,
+    float cw_ratio_lo, float cw_ratio_hi)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    auto av = [&](const float* p, int32_t yy) -> float {
+        return __ldg(&p[static_cast<size_t>(min(max(yy, 0), H - 1)) * static_cast<size_t>(W) + static_cast<size_t>(x)]);
+    };
+    const float jxx = gi.w0*av(jxx_h,y) + gi.w1*(av(jxx_h,y-1)+av(jxx_h,y+1))
+                    + gi.w2*(av(jxx_h,y-2)+av(jxx_h,y+2)) + gi.w3*(av(jxx_h,y-3)+av(jxx_h,y+3));
+    const float jyy = gi.w0*av(jyy_h,y) + gi.w1*(av(jyy_h,y-1)+av(jyy_h,y+1))
+                    + gi.w2*(av(jyy_h,y-2)+av(jyy_h,y+2)) + gi.w3*(av(jyy_h,y-3)+av(jyy_h,y+3));
+    const float jxy = gi.w0*av(jxy_h,y) + gi.w1*(av(jxy_h,y-1)+av(jxy_h,y+1))
+                    + gi.w2*(av(jxy_h,y-2)+av(jxy_h,y+2)) + gi.w3*(av(jxy_h,y-3)+av(jxy_h,y+3));
+    const float tr = fmaxf(jxx + jyy, 0.0f);
+    const float df = jxx - jyy;
+    const float disc = sqrtf(fmaxf(df * df + 4.0f * jxy * jxy, 0.0f));
+    const float lam1 = 0.5f * (tr + disc);
+    const float lam2 = fmaxf(0.5f * (tr - disc), 0.0f);
+    const float E = isfinite(tr) ? sqrtf(tr) : 0.0f;
+    const float cr = (lam1 - lam2) / (lam1 + lam2 + 1e-8f);
+    const float C = isfinite(cr) ? (cr * cr) : 0.0f;
+    const float C_eff = C * v4_smoothstep(coh_e_lo, coh_e_hi, E);
+    /* [V4.1 Fix #1] Corner/orthogonal cross-hatch weave detector */
+    const float w_cw = v4_smoothstep(cw_lam2_lo, cw_lam2_hi, sqrtf(lam2))
+                     * v4_smoothstep(cw_ratio_lo, cw_ratio_hi, lam2 / (lam1 + 1e-8f));
+
+    float sax = 0.0f, say = 0.0f;
+    #pragma unroll
+    for (int32_t dy = -3; dy <= 3; ++dy) {
+        const uint2 u = __ldg(&axy_h[static_cast<size_t>(min(max(y + dy, 0), H - 1)) * static_cast<size_t>(W) + static_cast<size_t>(x)]);
+        const float4 f = unpack_h4(u);
+        sax += f.x; say += f.y;
+    }
+    const float p_num = fminf(sax, say) * (1.0f / 7.0f);
+    p_st[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] =
+        pack_h4(C_eff, E, w_cw, p_num);
+}
+
+/* ---- Generic 4x Coarse Pyramid Kernels (16x fewer pixels -> L2-resident < 0.02 ms!) ---- */
+__global__ static void v4_ds4_lab_e_kernel(
+    const float* __restrict__ L, const float* __restrict__ a, const float* __restrict__ b,
+    const uint2* __restrict__ p_st,
+    float* __restrict__ cL, float* __restrict__ ca, float* __restrict__ cb, float* __restrict__ cE,
+    int32_t W, int32_t H, int32_t cw, int32_t ch)
+{
+    const int32_t cx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t cy = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (cx >= cw || cy >= ch) return;
+    const int32_t x0 = cx * 4, y0 = cy * 4;
+    float sL = 0.f, sa = 0.f, sb = 0.f, sE = 0.f;
+    int32_t cnt = 0;
+    #pragma unroll
+    for (int32_t dy = 0; dy < 4; ++dy) {
+        const int32_t y = y0 + dy;
+        if (y >= H) break;
+        const size_t ro = static_cast<size_t>(y) * static_cast<size_t>(W);
+        #pragma unroll
+        for (int32_t dx = 0; dx < 4; ++dx) {
+            const int32_t x = x0 + dx;
+            if (x >= W) break;
+            const size_t i = ro + static_cast<size_t>(x);
+            sL += __ldg(&L[i]); sa += __ldg(&a[i]); sb += __ldg(&b[i]);
+            sE += unpack_h4(__ldg(&p_st[i])).y;
+            ++cnt;
+        }
+    }
+    const float inv = (cnt > 0) ? (1.0f / static_cast<float>(cnt)) : 0.0f;
+    const size_t ci = static_cast<size_t>(cy) * static_cast<size_t>(cw) + static_cast<size_t>(cx);
+    cL[ci] = sL * inv; ca[ci] = sa * inv; cb[ci] = sb * inv; cE[ci] = sE * inv;
+}
+
+/* Sample optional Stage-1 reference RGB (with inline 3x3 emerald despike!) onto 4x coarse grid. */
+__global__ static void v4_ds4_ref_ab_kernel(
+    const float* __restrict__ ref_rgb, int32_t rw, int32_t rh, int32_t in_is_srgb,
+    float* __restrict__ caref, float* __restrict__ cbref, int32_t cw, int32_t ch)
+{
+    const int32_t cx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t cy = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (cx >= cw || cy >= ch) return;
+    const float fx = ((static_cast<float>(cx) + 0.5f) / static_cast<float>(cw)) * static_cast<float>(rw) - 0.5f;
+    const float fy = ((static_cast<float>(cy) + 0.5f) / static_cast<float>(ch)) * static_cast<float>(rh) - 0.5f;
+    const int32_t rx = min(max(static_cast<int32_t>(rintf(fx)), 0), rw - 1);
+    const int32_t ry = min(max(static_cast<int32_t>(rintf(fy)), 0), rh - 1);
+    /* 3x3 median in Oklab (a, b) ensures zero Stage-1 firefly chroma leaks into low-freq lock! */
+    float a0, a1, a2, a3, a4, a5, a6, a7, a8;
+    float b0, b1, b2, b3, b4, b5, b6, b7, b8;
+    auto load_ab = [&](int32_t yy, int32_t xx, float& oa, float& ob) {
+        const size_t p3 = (static_cast<size_t>(min(max(yy, 0), rh - 1)) * static_cast<size_t>(rw) +
+                           static_cast<size_t>(min(max(xx, 0), rw - 1))) * 3u;
+        float r = v4_clamp01(__ldg(&ref_rgb[p3 + 0u]));
+        float g = v4_clamp01(__ldg(&ref_rgb[p3 + 1u]));
+        float b = v4_clamp01(__ldg(&ref_rgb[p3 + 2u]));
+        if (in_is_srgb) { r = srgb_to_linear_d(r); g = srgb_to_linear_d(g); b = srgb_to_linear_d(b); }
+        const float3 ok = v4_lin_to_oklab(r, g, b);
+        oa = ok.y; ob = ok.z;
+    };
+    load_ab(ry-1, rx-1, a0, b0); load_ab(ry-1, rx, a1, b1); load_ab(ry-1, rx+1, a2, b2);
+    load_ab(ry,   rx-1, a3, b3); load_ab(ry,   rx, a4, b4); load_ab(ry,   rx+1, a5, b5);
+    load_ab(ry+1, rx-1, a6, b6); load_ab(ry+1, rx, a7, b7); load_ab(ry+1, rx+1, a8, b8);
+    const size_t ci = static_cast<size_t>(cy) * static_cast<size_t>(cw) + static_cast<size_t>(cx);
+    caref[ci] = v4_median9(a0, a1, a2, a3, a5, a6, a7, a8, a4);
+    cbref[ci] = v4_median9(b0, b1, b2, b3, b5, b6, b7, b8, b4);
+}
+
+__global__ static void v4_gauss_coarse_h_kernel(
+    const float* __restrict__ src, float* __restrict__ dst,
+    int32_t W, int32_t H, int32_t rad, float inv_2s2)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const float* row = src + static_cast<size_t>(y) * static_cast<size_t>(W);
+    float acc = __ldg(&row[x]), ws = 1.0f;
+    for (int32_t k = 1; k <= rad; ++k) {
+        const float fk = static_cast<float>(k);
+        const float w = expf(fk * fk * inv_2s2);
+        acc = fmaf(w, __ldg(&row[max(x - k, 0)]) + __ldg(&row[min(x + k, W - 1)]), acc);
+        ws += 2.0f * w;
+    }
+    dst[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] = acc / ws;
+}
+
+__global__ static void v4_gauss_coarse_v_kernel(
+    const float* __restrict__ src, float* __restrict__ dst,
+    int32_t W, int32_t H, int32_t rad, float inv_2s2)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    float acc = __ldg(&src[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)]), ws = 1.0f;
+    for (int32_t k = 1; k <= rad; ++k) {
+        const float fk = static_cast<float>(k);
+        const float w = expf(fk * fk * inv_2s2);
+        const float u = __ldg(&src[static_cast<size_t>(max(y - k, 0)) * static_cast<size_t>(W) + static_cast<size_t>(x)]);
+        const float d = __ldg(&src[static_cast<size_t>(min(y + k, H - 1)) * static_cast<size_t>(W) + static_cast<size_t>(x)]);
+        acc = fmaf(w, u + d, acc);
+        ws += 2.0f * w;
+    }
+    dst[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] = acc / ws;
+}
+
+static void launch_gauss_coarse(
+    const float* src, float* tmp, float* dst, int32_t W, int32_t H, float sigma, cudaStream_t stream)
+{
+    if (sigma <= 0.15f) {
+        if (src != dst) {
+            (void)cudaMemcpyAsync(dst, src, static_cast<size_t>(W) * static_cast<size_t>(H) * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, stream);
+        }
+        return;
+    }
+    const int32_t rad = std::min(32, std::max(1, static_cast<int32_t>(std::ceil(2.5f * sigma))));
+    const float inv_2s2 = -0.5f / (sigma * sigma);
+    const dim3 blk(16u, 16u);
+    const dim3 grd(static_cast<uint32_t>((W + 15) / 16), static_cast<uint32_t>((H + 15) / 16));
+    v4_gauss_coarse_h_kernel<<<grd, blk, 0, stream>>>(src, tmp, W, H, rad, inv_2s2);
+    v4_gauss_coarse_v_kernel<<<grd, blk, 0, stream>>>(tmp, dst, W, H, rad, inv_2s2);
+}
+
+/* Coarse gradient magnitude (scaled back to native pixel units by /4) for CoC focus envelope. */
+__global__ static void v4_coarse_focus_grad_kernel(
+    const float* __restrict__ cL, const float* __restrict__ cE,
+    float* __restrict__ g_ms, int32_t cw, int32_t ch, float scale)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= cw || y >= ch) return;
+    auto at = [&](int32_t yy, int32_t xx) -> float {
+        return __ldg(&cL[static_cast<size_t>(min(max(yy, 0), ch - 1)) * static_cast<size_t>(cw) +
+                         static_cast<size_t>(min(max(xx, 0), cw - 1))]);
+    };
+    const float gx = 0.5f * (at(y, x + 1) - at(y, x - 1)) * (0.25f * scale);
+    const float gy = 0.5f * (at(y + 1, x) - at(y - 1, x)) * (0.25f * scale);
+    const float gm = hypotf(gx, gy);
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(cw) + static_cast<size_t>(x);
+    /* Preserve fine bright orthogonal weave (which averages out in 4x4 box) as in-focus! */
+    const float lval = __ldg(&cL[i]);
+    const float eval = __ldg(&cE[i]);
+    const float fine_weave_g = eval * v4_smoothstep(0.011f, 0.022f, eval) * v4_smoothstep(0.28f, 0.52f, lval);
+    g_ms[i] = fmaxf(gm * 1.15f, fine_weave_g);
+}
+
+__global__ static void v4_coarse_focus_combine_kernel(
+    const float* __restrict__ env1, const float* __restrict__ env2,
+    const float* __restrict__ cL_sm, const float* __restrict__ cE,
+    float* __restrict__ m_focus, int32_t n)
+{
+    const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float ge = fmaxf(env1[i], 0.72f * env2[i]);
+    const float mg = v4_smoothstep(0.0024f, 0.0080f, ge);
+    const float ml = v4_smoothstep(0.11f, 0.22f, cL_sm[i]);
+    float mf = fminf(fmaxf(mg * (0.20f + 0.80f * ml), 0.0f), 1.0f);
+    /* Strong local sharp edges or bright fine linen weave count as in-focus! */
+    const float e = cE[i];
+    mf = fmaxf(mf, v4_smoothstep(0.018f, 0.038f, e) * v4_smoothstep(0.20f, 0.42f, cL_sm[i]));
+    m_focus[i] = v4_smoothstep(0.16f, 0.72f, mf);
+}
+
+/* [V4.1 Fix #3] Coarse skin mask: OFF / AUTO_WB (tight hue [0.42,0.96] rad, C [0.022,0.085],
+ * a >= 0.016, smoothness prior) / FACE_ROI (soft ellipse or rounded box). */
+__global__ static void v4_coarse_skin_raw_kernel(
+    const float* __restrict__ cL, const float* __restrict__ ca, const float* __restrict__ cb,
+    const float* __restrict__ cE, const float* __restrict__ d_wb_gains,
+    const FditFaceRoi* __restrict__ d_rois, int32_t num_rois,
+    float* __restrict__ c_skin, float* __restrict__ d_skin_sum,
+    int32_t cw, int32_t ch, int32_t in_w, int32_t in_h, int32_t out_w, int32_t out_h,
+    int32_t skin_mode)
+{
+    const int32_t cx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t cy = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (cx >= cw || cy >= ch) return;
+    const size_t i = static_cast<size_t>(cy) * static_cast<size_t>(cw) + static_cast<size_t>(cx);
+    float w = 0.0f;
+    if (skin_mode == FDIT_SKIN_FACE_ROI && d_rois && num_rois > 0) {
+        const float px = ((static_cast<float>(cx) * 4.0f + 2.0f) / static_cast<float>(in_w)) * static_cast<float>(out_w);
+        const float py = ((static_cast<float>(cy) * 4.0f + 2.0f) / static_cast<float>(in_h)) * static_cast<float>(out_h);
+        for (int32_t r = 0; r < num_rois; ++r) {
+            const FditFaceRoi roi = d_rois[r];
+            const float rx = 0.5f * (roi.x1 - roi.x0);
+            const float ry = 0.5f * (roi.y1 - roi.y0);
+            if (rx <= 0.0f || ry <= 0.0f || roi.weight <= 0.0f) continue;
+            const float dx = (px - 0.5f * (roi.x0 + roi.x1)) / rx;
+            const float dy = (py - 0.5f * (roi.y0 + roi.y1)) / ry;
+            const float dist = roi.is_box ? fmaxf(fabsf(dx), fabsf(dy)) : hypotf(dx, dy);
+            const float wr = (1.0f - v4_smoothstep(0.82f, 1.02f, dist)) * fminf(fmaxf(roi.weight, 0.0f), 1.0f);
+            w = fmaxf(w, wr);
+        }
+    } else if (skin_mode == FDIT_SKIN_AUTO_WB) {
+        const float gr = d_wb_gains[0], gg = d_wb_gains[1], gb = d_wb_gains[2];
+        float3 rgb = v4_oklab_to_lin_raw(cL[i], ca[i], cb[i]);
+        rgb.x = v4_clamp01(rgb.x * gr);
+        rgb.y = v4_clamp01(rgb.y * gg);
+        rgb.z = v4_clamp01(rgb.z * gb);
+        const float3 ok = v4_lin_to_oklab(rgb.x, rgb.y, rgb.z);
+        const float Lw = ok.x, aw = ok.y, bw = ok.z;
+        const float cab = hypotf(aw, bw);
+        const float hue = atan2f(bw, aw);
+        const float w_L   = v4_smoothstep(0.40f, 0.56f, Lw) * (1.0f - v4_smoothstep(0.92f, 0.98f, Lw));
+        const float w_hue = v4_smoothstep(0.36f, 0.44f, hue) * (1.0f - v4_smoothstep(0.92f, 1.02f, hue));
+        const float w_cab = v4_smoothstep(0.016f, 0.024f, cab) * (1.0f - v4_smoothstep(0.080f, 0.098f, cab));
+        const float w_a   = v4_smoothstep(0.012f, 0.020f, aw);
+        const float w_sm  = 1.0f - v4_smoothstep(0.012f, 0.028f, cE[i]);
+        w = w_L * w_hue * w_cab * w_a * w_sm;
+        if (d_skin_sum && w > 0.0f) atomicAdd(d_skin_sum, w);
+    }
+    c_skin[i] = w;
+}
+
+__global__ static void v4_skin_area_damp_kernel(
+    float* __restrict__ c_skin, const float* __restrict__ d_skin_sum, int32_t n, float area_cap)
+{
+    const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float mean_w = (n > 0) ? (d_skin_sum[0] / static_cast<float>(n)) : 0.0f;
+    const float sc = (area_cap > 0.0f && mean_w > area_cap && isfinite(mean_w)) ? (area_cap / mean_w) : 1.0f;
+    c_skin[i] *= sc;
+}
+
+/* ---- Stage 5: 3-Level A-Trous B3-Spline [1,4,6,4,1]/16 Wavelet + Q25 MAD BayesShrink ---- */
+__global__ static void v4_atrous_h_kernel(
+    const float* __restrict__ src, float* __restrict__ dst, int32_t W, int32_t H, int32_t step)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const float* row = src + static_cast<size_t>(y) * static_cast<size_t>(W);
+    const float s2 = __ldg(&row[max(x - 2 * step, 0)]) + __ldg(&row[min(x + 2 * step, W - 1)]);
+    const float s1 = __ldg(&row[max(x - step, 0)])     + __ldg(&row[min(x + step, W - 1)]);
+    const float s0 = __ldg(&row[x]);
+    dst[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] =
+        (s2 + 4.0f * s1 + 6.0f * s0) * (1.0f / 16.0f);
+}
+
+__global__ static void v4_atrous_v_kernel(
+    const float* __restrict__ src, float* __restrict__ dst, int32_t W, int32_t H, int32_t step)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    auto av = [&](int32_t yy) -> float {
+        return __ldg(&src[static_cast<size_t>(min(max(yy, 0), H - 1)) * static_cast<size_t>(W) + static_cast<size_t>(x)]);
+    };
+    const float s2 = av(y - 2 * step) + av(y + 2 * step);
+    const float s1 = av(y - step)     + av(y + step);
+    const float s0 = av(y);
+    dst[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] =
+        (s2 + 4.0f * s1 + 6.0f * s0) * (1.0f / 16.0f);
+}
+
+/* [V4.1 Fix #1] Stride-2 histogram of E on flat_sel to find lowest-25% energy quantile E_q25. */
+__global__ static void v4_hist_e_flat_kernel(
+    const float* __restrict__ L0, const uint2* __restrict__ p_st,
+    uint32_t* __restrict__ h_e, uint32_t* __restrict__ h_e_all,
+    int32_t W, int32_t H, float edge_e_lo, float edge_e_hi)
+{
+    const int32_t x = (static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 2;
+    const int32_t y = (static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y) * 2;
+    if (x >= W || y >= H) return;
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    const float4 st = unpack_h4(__ldg(&p_st[i]));
+    const float wf = (1.0f - st.x) * (1.0f - v4_smoothstep(edge_e_lo, edge_e_hi, st.y));
+    const int32_t bin = min(max(static_cast<int32_t>((st.y / kV4HistMaxE) * (kV4HistBins - 1)), 0), kV4HistBins - 1);
+    atomicAdd(&h_e_all[bin], 1u);
+    if (wf > 0.65f && __ldg(&L0[i]) > 0.04f) {
+        atomicAdd(&h_e[bin], 1u);
+    }
+}
+
+__global__ static void v4_solve_eq25_kernel(
+    const uint32_t* __restrict__ h_e, const uint32_t* __restrict__ h_e_all, float* __restrict__ d_sigmas)
+{
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    uint32_t tot = 0u;
+    for (int b = 0; b < kV4HistBins; ++b) tot += h_e[b];
+    const uint32_t* src = (tot >= 64u) ? h_e : h_e_all;
+    if (tot < 64u) {
+        tot = 0u;
+        for (int b = 0; b < kV4HistBins; ++b) tot += h_e_all[b];
+    }
+    const uint32_t target = max(1u, tot / 4u); /* lowest-25% energy quantile! */
+    uint32_t acc = 0u;
+    int32_t qbin = 0;
+    for (int b = 0; b < kV4HistBins; ++b) {
+        acc += src[b];
+        if (acc >= target) { qbin = b; break; }
+    }
+    d_sigmas[0] = (static_cast<float>(qbin) + 1.0f) * (kV4HistMaxE / static_cast<float>(kV4HistBins - 1));
+}
+
+__global__ static void v4_hist_mad_q25_kernel(
+    const float* __restrict__ L0, const float* __restrict__ c1,
+    const float* __restrict__ c2, const float* __restrict__ c3,
+    const uint2* __restrict__ p_st, const float* __restrict__ c_focus,
+    const float* __restrict__ d_sigmas,
+    uint32_t* __restrict__ hd1, uint32_t* __restrict__ hd2,
+    uint32_t* __restrict__ hd3, uint32_t* __restrict__ hd2_bk,
+    uint32_t* __restrict__ hd1_bk, uint32_t* __restrict__ hd3_bk,
+    int32_t W, int32_t H, int32_t cw, int32_t ch, float edge_e_lo, float edge_e_hi)
+{
+    const int32_t x = (static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 2;
+    const int32_t y = (static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y) * 2;
+    if (x >= W || y >= H) return;
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    const float4 st = unpack_h4(__ldg(&p_st[i]));
+    const float eq25 = d_sigmas[0];
+    const float w_edge = v4_smoothstep(edge_e_lo, edge_e_hi, st.y);
+    const float l0 = __ldg(&L0[i]), v1 = __ldg(&c1[i]), v2 = __ldg(&c2[i]), v3 = __ldg(&c3[i]);
+    const float a1 = fabsf(l0 - v1), a2 = fabsf(v1 - v2), a3 = fabsf(v2 - v3);
+    auto to_bin = [](float v) -> int32_t {
+        return min(max(static_cast<int32_t>((v / kV4HistMaxD) * (kV4HistBins - 1)), 0), kV4HistBins - 1);
+    };
+    if (st.y <= eq25 && w_edge < 0.35f) {
+        atomicAdd(&hd1[to_bin(a1)], 1u);
+        atomicAdd(&hd2[to_bin(a2)], 1u);
+        atomicAdd(&hd3[to_bin(a3)], 1u);
+    }
+    const float mf = __ldg(&c_focus[static_cast<size_t>(min(y >> 2, ch - 1)) * static_cast<size_t>(cw) +
+                                    static_cast<size_t>(min(x >> 2, cw - 1))]);
+    if (mf < 0.25f && w_edge < 0.25f) {
+        atomicAdd(&hd2_bk[to_bin(a2)], 1u);
+        atomicAdd(&hd1_bk[to_bin(a1)], 1u);
+        atomicAdd(&hd3_bk[to_bin(a3)], 1u);
+    }
+}
+
+__global__ static void v4_solve_mad_sigmas_kernel(
+    const uint32_t* __restrict__ hd1, const uint32_t* __restrict__ hd2,
+    const uint32_t* __restrict__ hd3, const uint32_t* __restrict__ hd2_bk,
+    const uint32_t* __restrict__ hd1_bk, const uint32_t* __restrict__ hd3_bk,
+    float* __restrict__ d_sigmas)
+{
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    auto hist_sigma = [](const uint32_t* h, float fallback) -> float {
+        uint32_t tot = 0u;
+        for (int b = 0; b < kV4HistBins; ++b) tot += h[b];
+        if (tot < 16u) return fallback;
+        const uint32_t half = tot >> 1;
+        uint32_t acc = 0u;
+        for (int b = 0; b < kV4HistBins; ++b) {
+            acc += h[b];
+            if (acc >= half) {
+                const float med = (static_cast<float>(b) + 0.5f) * (kV4HistMaxD / static_cast<float>(kV4HistBins - 1));
+                return fmaxf(med * (1.0f / 0.67448975f), 1e-4f);
+            }
+        }
+        return fallback;
+    };
+    const float s1 = hist_sigma(hd1, 0.001f);
+    const float s2 = hist_sigma(hd2, 0.001f);
+    const float s3 = hist_sigma(hd3, 0.001f);
+    const float s2_bk = hist_sigma(hd2_bk, s2);
+    const float s1_bk = hist_sigma(hd1_bk, s1);
+    const float s3_bk = hist_sigma(hd3_bk, s3);
+    d_sigmas[1] = s1;
+    d_sigmas[2] = s2;
+    d_sigmas[3] = s3;
+    d_sigmas[4] = fmaxf(s1_bk, s1 * 0.8f);
+    d_sigmas[5] = fmaxf(s2_bk, s2);
+    d_sigmas[6] = fmaxf(s3_bk, s3);
+}
+
+__global__ static void v4_ds4_bandvar_kernel(
+    const float* __restrict__ L0, const float* __restrict__ c1,
+    const float* __restrict__ c2, const float* __restrict__ c3,
+    float* __restrict__ vd1, float* __restrict__ vd2, float* __restrict__ vd3,
+    int32_t W, int32_t H, int32_t cw, int32_t ch)
+{
+    const int32_t cx = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t cy = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (cx >= cw || cy >= ch) return;
+    float s1 = 0.f, s2 = 0.f, s3 = 0.f;
+    int32_t cnt = 0;
+    #pragma unroll
+    for (int32_t dy = 0; dy < 4; ++dy) {
+        const int32_t y = cy * 4 + dy;
+        if (y >= H) break;
+        const size_t ro = static_cast<size_t>(y) * static_cast<size_t>(W);
+        #pragma unroll
+        for (int32_t dx = 0; dx < 4; ++dx) {
+            const int32_t x = cx * 4 + dx;
+            if (x >= W) break;
+            const size_t i = ro + static_cast<size_t>(x);
+            const float l0 = __ldg(&L0[i]), b1 = __ldg(&c1[i]), b2 = __ldg(&c2[i]), b3 = __ldg(&c3[i]);
+            const float d1 = l0 - b1, d2 = b1 - b2, d3 = b2 - b3;
+            s1 += d1 * d1; s2 += d2 * d2; s3 += d3 * d3;
+            ++cnt;
+        }
+    }
+    const float inv = (cnt > 0) ? (1.0f / static_cast<float>(cnt)) : 0.0f;
+    const size_t ci = static_cast<size_t>(cy) * static_cast<size_t>(cw) + static_cast<size_t>(cx);
+    vd1[ci] = s1 * inv; vd2[ci] = s2 * inv; vd3[ci] = s3 * inv;
+}
+
+FDIT_DEV float v4_bayes_soft(float d, float var_y, float sig_n, float mult, float t_cap) {
+    const float sn = sig_n * mult;
+    const float sn2 = sn * sn;
+    const float sig_x = sqrtf(fmaxf(var_y - sn2, 0.0f));
+    const float T = fminf(sn2 / fmaxf(sig_x, 1e-5f), t_cap);
+    const float ad = fabsf(d);
+    return (ad > T) ? copysignf(ad - T, d) : 0.0f;
+}
+
+__global__ static void v4_wavelet_reconstruct_kernel(
+    const float* __restrict__ L0, const float* __restrict__ c1,
+    const float* __restrict__ c2, const float* __restrict__ c3,
+    const uint2* __restrict__ p_st,
+    const float* __restrict__ c_focus, const float* __restrict__ c_skin,
+    const float* __restrict__ c_vd1, const float* __restrict__ c_vd2, const float* __restrict__ c_vd3,
+    const float* __restrict__ d_sigmas,
+    float* __restrict__ L_clean,
+    int32_t W, int32_t H, int32_t cw, int32_t ch,
+    float edge_e_lo, float edge_e_hi,
+    float weave_o_lo, float weave_o_hi,
+    float d2_mult, float d2_tcap,
+    float subj_d2_gain, float subj_d2_cap, float skin_d2_gain, float bokeh_d2_max,
+    float subj_d3_gain, float skin_d3_gain, float bokeh_d3_max,
+    float skin_d1_gain, float bokeh_d1_gain)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    const float fx = (static_cast<float>(x) + 0.5f) * 0.25f - 0.5f;
+    const float fy = (static_cast<float>(y) + 0.5f) * 0.25f - 0.5f;
+
+    const float mf = v4_sample_bilinear_f32(c_focus, cw, ch, fx, fy);
+    const float ws = v4_sample_bilinear_f32(c_skin,  cw, ch, fx, fy);
+    const float vd1 = v4_sample_bilinear_f32(c_vd1,  cw, ch, fx, fy);
+    const float vd2 = v4_sample_bilinear_f32(c_vd2,  cw, ch, fx, fy);
+    const float vd3 = v4_sample_bilinear_f32(c_vd3,  cw, ch, fx, fy);
+
+    const float4 st = unpack_h4(__ldg(&p_st[i]));
+    const float C_eff = st.x;
+    const float E = st.y;
+    const float w_cw_raw = st.z;
+    const float p_num = st.w;
+
+    const float sig_d1 = d_sigmas[1];
+    const float sig_d2 = d_sigmas[2];
+    const float sig_d3 = d_sigmas[3];
+    const float sig_d1_bk = d_sigmas[4];
+    const float sig_d2_bk = d_sigmas[5];
+    const float sig_d3_bk = d_sigmas[6];
+
+    const float l0 = __ldg(&L0[i]), b1 = __ldg(&c1[i]), b2 = __ldg(&c2[i]), b3 = __ldg(&c3[i]);
+    const float d1 = l0 - b1, d2 = b1 - b2, d3 = b2 - b3;
+
+    /* [V4.1 Fix #1] Orthogonal weave + corner protection */
+    const float w_edge = v4_smoothstep(edge_e_lo, edge_e_hi, E);
+    const float P_ortho = p_num / (sig_d1 + 1e-5f);
+    const float w_weave = v4_smoothstep(weave_o_lo, weave_o_hi, P_ortho) * mf * (1.0f - ws);
+    /* Prevent deep-dark bokeh noise blobs from activating low-threshold corner weave. */
+    const float w_cw = w_cw_raw * fmaxf(mf, v4_smoothstep(0.28f, 0.52f, l0));
+    const float w_struct = fminf(1.0f, fmaxf(fmaxf(C_eff, w_edge), fmaxf(0.85f * w_weave, 0.70f * w_cw)));
+    const float w_flat = 1.0f - w_struct;
+    const float w_bokeh = 1.0f - mf;
+
+    /* d2 (2-4 px SeedVR2 worm band): capped <= 0.55 on subject, strong <= 0.94 strictly in bokeh! */
+    const float d2_shr_s = v4_bayes_soft(d2, vd2, sig_d2, d2_mult, d2_tcap);
+    const float d2_shr_b = v4_bayes_soft(d2, vd2, sig_d2_bk, fmaxf(d2_mult, 1.85f), fmaxf(d2_tcap, 0.060f));
+    const float g_d2_subj = fminf(w_flat * (subj_d2_gain * (1.0f - ws) + skin_d2_gain * ws), subj_d2_cap);
+    const float g_d2_bk   = w_bokeh * bokeh_d2_max * (1.0f - 0.85f * w_edge) * (1.0f - 0.85f * w_weave);
+    const float d2_subj = d2 - g_d2_subj * (d2 - d2_shr_s);
+    const float d2_out  = d2_subj * (1.0f - g_d2_bk) + d2_shr_b * g_d2_bk;
+
+    /* d3 (4-8 px macro mottle/worms): gentle on skin (0.18), strong in smooth bokeh via sig_d3_bk! */
+    const float d3_shr_s = v4_bayes_soft(d3, vd3, sig_d3, 1.15f, 0.040f);
+    const float d3_shr_b = v4_bayes_soft(d3, vd3, sig_d3_bk, 1.85f, 0.060f);
+    const float g_d3_s = mf * w_flat * (subj_d3_gain * (1.0f - ws) + skin_d3_gain * ws);
+    const float g_d3_b = w_bokeh * bokeh_d3_max * (1.0f - 0.85f * w_edge) * (1.0f - 0.85f * w_weave);
+    const float d3_subj = d3 - g_d3_s * (d3 - d3_shr_s);
+    const float d3_out  = d3_subj * (1.0f - g_d3_b) + d3_shr_b * g_d3_b;
+
+    /* d1 (1-2 px micro-pores): skin_d1_gain == 0.0 -> 100% untouched on cheeks! */
+    const float d1_shr_s = v4_bayes_soft(d1, vd1, sig_d1, 0.70f, 0.020f);
+    const float d1_shr_b = v4_bayes_soft(d1, vd1, sig_d1_bk, 1.50f, 0.025f);
+    const float g_d1_s = mf * w_flat * (0.14f * (1.0f - ws) + skin_d1_gain * ws);
+    const float d1_s = d1 - g_d1_s * (d1 - d1_shr_s);
+    const float g_d1_b = bokeh_d1_gain * w_bokeh * (1.0f - w_edge) * (1.0f - w_weave);
+    const float d1_out = d1_s * (1.0f - g_d1_b) + d1_shr_b * g_d1_b;
+
+    L_clean[i] = v4_clamp01(b3 + d3_out + d2_out + d1_out);
+}
+
+/* ---- Stage 3 & 4: O(1) Separable Box Self-Guided Filter + Low-Freq Chroma Lock ---- */
+__global__ static void v4_sub_coarse_kernel(
+    const float* __restrict__ a0, const float* __restrict__ b0,
+    const float* __restrict__ ca_low, const float* __restrict__ cb_low,
+    float* __restrict__ ra, float* __restrict__ rb,
+    int32_t W, int32_t H, int32_t cw, int32_t ch)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const float fx = (static_cast<float>(x) + 0.5f) * 0.25f - 0.5f;
+    const float fy = (static_cast<float>(y) + 0.5f) * 0.25f - 0.5f;
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    ra[i] = __ldg(&a0[i]) - v4_sample_bilinear_f32(ca_low, cw, ch, fx, fy);
+    rb[i] = __ldg(&b0[i]) - v4_sample_bilinear_f32(cb_low, cw, ch, fx, fy);
+}
+
+__global__ static void v4_guided_box_h_kernel(
+    const float* __restrict__ I, const float* __restrict__ p,
+    uint2* __restrict__ h_stats, int32_t W, int32_t H, int32_t rad)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const size_t r = static_cast<size_t>(y) * static_cast<size_t>(W);
+    float sI = 0.f, sP = 0.f, sII = 0.f, sIP = 0.f;
+    for (int32_t dx = -rad; dx <= rad; ++dx) {
+        const size_t k = r + static_cast<size_t>(min(max(x + dx, 0), W - 1));
+        const float iv = __ldg(&I[k]);
+        const float pv = __ldg(&p[k]);
+        sI += iv; sP += pv; sII += iv * iv; sIP += iv * pv;
+    }
+    const float inv = 1.0f / static_cast<float>(2 * rad + 1);
+    h_stats[r + static_cast<size_t>(x)] = pack_h4(sI * inv, sP * inv, sII * inv, sIP * inv);
+}
+
+__global__ static void v4_guided_ab_v_kernel(
+    const uint2* __restrict__ h_stats, float* __restrict__ ak, float* __restrict__ bk,
+    int32_t W, int32_t H, int32_t rad, float eps)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    float sI = 0.f, sP = 0.f, sII = 0.f, sIP = 0.f;
+    for (int32_t dy = -rad; dy <= rad; ++dy) {
+        const size_t k = static_cast<size_t>(min(max(y + dy, 0), H - 1)) * static_cast<size_t>(W) + static_cast<size_t>(x);
+        const float4 f = unpack_h4(__ldg(&h_stats[k]));
+        sI += f.x; sP += f.y; sII += f.z; sIP += f.w;
+    }
+    const float inv = 1.0f / static_cast<float>(2 * rad + 1);
+    const float mI = sI * inv, mP = sP * inv;
+    const float vI = fmaxf(sII * inv - mI * mI, 0.0f);
+    const float cIP = sIP * inv - mI * mP;
+    const float a = cIP / (vI + fmaxf(eps, 1e-6f));
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    ak[i] = isfinite(a) ? a : 0.0f;
+    bk[i] = isfinite(mP - a * mI) ? (mP - a * mI) : mP;
+}
+
+__global__ static void v4_box2_h_kernel(
+    const float* __restrict__ a, const float* __restrict__ b,
+    uint2* __restrict__ out_h, int32_t W, int32_t H, int32_t rad)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const size_t r = static_cast<size_t>(y) * static_cast<size_t>(W);
+    float sa = 0.f, sb = 0.f;
+    for (int32_t dx = -rad; dx <= rad; ++dx) {
+        const size_t k = r + static_cast<size_t>(min(max(x + dx, 0), W - 1));
+        sa += __ldg(&a[k]); sb += __ldg(&b[k]);
+    }
+    const float inv = 1.0f / static_cast<float>(2 * rad + 1);
+    out_h[r + static_cast<size_t>(x)] = pack_h4(sa * inv, sb * inv, 0.0f, 0.0f);
+}
+
+__global__ static void v4_guided_apply_v_kernel(
+    const float* __restrict__ I, const uint2* __restrict__ ab_h,
+    float* __restrict__ q, int32_t W, int32_t H, int32_t rad)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    float sa = 0.f, sb = 0.f;
+    for (int32_t dy = -rad; dy <= rad; ++dy) {
+        const size_t k = static_cast<size_t>(min(max(y + dy, 0), H - 1)) * static_cast<size_t>(W) + static_cast<size_t>(x);
+        const float4 f = unpack_h4(__ldg(&ab_h[k]));
+        sa += f.x; sb += f.y;
+    }
+    const float inv = 1.0f / static_cast<float>(2 * rad + 1);
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    q[i] = fmaf(sa * inv, __ldg(&I[i]), sb * inv);
+}
+
+/* Combine guided chroma + low-freq ref lock + Fix #6 small-accent protection + Fix #2 gamut-safe RGB. */
+__global__ static void v4_stage2_combine_rgb_kernel(
+    const float* __restrict__ L0, const float* __restrict__ L_clean,
+    const float* __restrict__ a0, const float* __restrict__ b0,
+    const float* __restrict__ ra_g, const float* __restrict__ rb_g,
+    const float* __restrict__ caref_low, const float* __restrict__ cbref_low,
+    const float* __restrict__ c_focus, const float* __restrict__ c_skin,
+    float* __restrict__ dst_rgb,
+    int32_t W, int32_t H, int32_t cw, int32_t ch,
+    int32_t enable_chroma_filter,
+    float moire_strength, float moire_floor, float accent_protect)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    const float l0 = __ldg(&L0[i]);
+    const float lc = __ldg(&L_clean[i]);
+    const float ac = __ldg(&a0[i]);
+    const float bc = __ldg(&b0[i]);
+
+    float a_out = ac, b_out = bc;
+    if (enable_chroma_filter) {
+        const float fx = (static_cast<float>(x) + 0.5f) * 0.25f - 0.5f;
+        const float fy = (static_cast<float>(y) + 0.5f) * 0.25f - 0.5f;
+        const float a_ls = v4_sample_bilinear_f32(caref_low, cw, ch, fx, fy);
+        const float b_ls = v4_sample_bilinear_f32(cbref_low, cw, ch, fx, fy);
+        const float mf = v4_sample_bilinear_f32(c_focus, cw, ch, fx, fy);
+        const float ws = v4_sample_bilinear_f32(c_skin,  cw, ch, fx, fy);
+
+        auto at2 = [&](const float* p, int32_t yy, int32_t xx) -> float {
+            return __ldg(&p[static_cast<size_t>(min(max(yy, 0), H - 1)) * static_cast<size_t>(W) +
+                            static_cast<size_t>(min(max(xx, 0), W - 1))]);
+        };
+        const float na0 = at2(a0,y-1,x-1), na1 = at2(a0,y-1,x), na2 = at2(a0,y-1,x+1);
+        const float na3 = at2(a0,y,  x-1),                      na4 = at2(a0,y,  x+1);
+        const float na5 = at2(a0,y+1,x-1), na6 = at2(a0,y+1,x), na7 = at2(a0,y+1,x+1);
+        const float nb0 = at2(b0,y-1,x-1), nb1 = at2(b0,y-1,x), nb2 = at2(b0,y-1,x+1);
+        const float nb3 = at2(b0,y,  x-1),                      nb4 = at2(b0,y,  x+1);
+        const float nb5 = at2(b0,y+1,x-1), nb6 = at2(b0,y+1,x), nb7 = at2(b0,y+1,x+1);
+
+        const float ma3 = v4_median9(na0, na1, na2, na3, na4, na5, na6, na7, ac);
+        const float mb3 = v4_median9(nb0, nb1, nb2, nb3, nb4, nb5, nb6, nb7, bc);
+
+        /* [V4.1 Fix #6] sat_loc = max(hypot(low_s1), hypot(med3(sr))) + generalized 3x3 accent guard! */
+        const float sat_med = hypotf(ma3, mb3);
+        const float sat_loc = fmaxf(hypotf(a_ls, b_ls), sat_med);
+        const float w_neutral = 1.0f - v4_smoothstep(0.018f, 0.048f, sat_loc);
+        const float w_bokeh = 1.0f - mf;
+
+        /* Count matching-chroma pixels in 3x3 (tol = 0.025 -> >= 3 protects 5x5 iris/neon/lip/leaf!) */
+        constexpr float kTol2 = 0.025f * 0.025f;
+        auto sim = [&](float av, float bv) -> int32_t {
+            const float da = av - ac, db = bv - bc;
+            return ((da * da + db * db) < kTol2) ? 1 : 0;
+        };
+        const int32_t sim_cnt = 1 + sim(na0, nb0) + sim(na1, nb1) + sim(na2, nb2) + sim(na3, nb3)
+                                  + sim(na4, nb4) + sim(na5, nb5) + sim(na6, nb6) + sim(na7, nb7);
+        const float w_accent = ((sim_cnt >= 3) ? 1.0f : 0.0f)
+                             * v4_smoothstep(0.036f, 0.072f, sat_med)
+                             * fminf(fmaxf(accent_protect, 0.0f), 1.0f);
+
+        const float w_moire = fminf((w_neutral * moire_strength + w_bokeh * 0.90f) * (1.0f - w_accent), 0.92f);
+        const float keep = (1.0f - w_moire) + w_moire * moire_floor; /* Fix #6 floor = 0.60! */
+        const float skin_damp = 1.0f - 0.30f * ws * (1.0f - w_accent);
+        const float ra_c = __ldg(&ra_g[i]) * keep * skin_damp;
+        const float rb_c = __ldg(&rb_g[i]) * keep * skin_damp;
+
+        const float a_filt = a_ls + ra_c;
+        const float b_filt = b_ls + rb_c;
+        a_out = a_filt + w_accent * (ac - a_filt);
+        b_out = b_filt + w_accent * (bc - b_filt);
+    }
+
+    /* [V4.1 Fix #2] 2-step chroma-safe gamut projection */
+    const float3 rgb = v4_oklab_to_lin_gamut_safe(lc, l0, a_out, b_out);
+    const size_t p3 = i * 3u;
+    dst_rgb[p3 + 0u] = rgb.x;
+    dst_rgb[p3 + 1u] = rgb.y;
+    dst_rgb[p3 + 2u] = rgb.z;
+}
+
+/* ---- Stage 8 & 9: Damped Linear RL + Calibrated Bayer Shot Noise + Soft Shoulder ---- */
+__global__ static void v4_extract_y_l_kernel(
+    const float* __restrict__ rgb, float* __restrict__ Y_obs, float* __restrict__ Y_k,
+    float* __restrict__ L0, int32_t W, int32_t H)
+{
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t n = static_cast<size_t>(W) * static_cast<size_t>(H);
+    if (i >= n) return;
+    const float r = v4_clamp01(__ldg(&rgb[i * 3u + 0u]));
+    const float g = v4_clamp01(__ldg(&rgb[i * 3u + 1u]));
+    const float b = v4_clamp01(__ldg(&rgb[i * 3u + 2u]));
+    const float y = fmaxf(0.2126f * r + 0.7152f * g + 0.0722f * b, 1e-5f);
+    Y_obs[i] = y;
+    Y_k[i] = y;
+    L0[i] = v4_lin_to_oklab(r, g, b).x;
+}
+
+/* [V4.1 Fix #4] Build RL damping weight w_rl with steep-edge hair attenuation & noise gate. */
+__global__ static void v4_build_wrl_kernel(
+    const float* __restrict__ L0, const uint2* __restrict__ p_st_out,
+    const float* __restrict__ c_focus, const float* __restrict__ c_skin,
+    const float* __restrict__ d_sigmas,
+    float* __restrict__ w_rl_out,
+    int32_t W, int32_t H, int32_t cw, int32_t ch,
+    float n_lo_mult, float n_hi_mult, float rl_strength)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    const float lc = __ldg(&L0[i]);
+    float lo = lc, hi = lc;
+    #pragma unroll
+    for (int32_t dy = -1; dy <= 1; ++dy) {
+        const size_t ro = static_cast<size_t>(min(max(y + dy, 0), H - 1)) * static_cast<size_t>(W);
+        #pragma unroll
+        for (int32_t dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            const float v = __ldg(&L0[ro + static_cast<size_t>(min(max(x + dx, 0), W - 1))]);
+            lo = fminf(lo, v); hi = fmaxf(hi, v);
+        }
+    }
+    const float span = hi - lo;
+    const float4 st = unpack_h4(__ldg(&p_st_out[i]));
+    const float C_eff = st.x, E = st.y;
+
+    const float fx = ((static_cast<float>(x) + 0.5f) / static_cast<float>(W)) * static_cast<float>(cw) - 0.5f;
+    const float fy = ((static_cast<float>(y) + 0.5f) / static_cast<float>(H)) * static_cast<float>(ch) - 0.5f;
+    const float mf = v4_sample_bilinear_f32(c_focus, cw, ch, fx, fy);
+    const float ws = v4_sample_bilinear_f32(c_skin,  cw, ch, fx, fy);
+
+    const float sig_n = fmaxf(d_sigmas[1], 1e-4f);
+    const float w_noise = v4_smoothstep(n_lo_mult * sig_n, n_hi_mult * sig_n, E);
+    const float w_foc = v4_smoothstep(0.20f, 0.60f, mf);
+    const float w_coh = fmaxf(v4_smoothstep(0.18f, 0.48f, C_eff), v4_smoothstep(0.030f, 0.065f, E));
+    const float w_con = v4_smoothstep(0.024f, 0.075f, span);
+    const float w_sk  = 1.0f - 0.80f * ws * (1.0f - v4_smoothstep(0.030f, 0.065f, E));
+    /* [V4.1 Fix #4] Attenuate RL on already-steep hair / aliased highlights! */
+    const float w_steep = 1.0f - 0.60f * v4_smoothstep(0.18f, 0.42f, span);
+    w_rl_out[i] = rl_strength * w_foc * w_noise * w_coh * w_con * w_sk * w_steep;
+}
+
+__global__ static void v4_gauss5_h_kernel(
+    const float* __restrict__ src, float* __restrict__ dst, int32_t W, int32_t H, V4Gauss5 g)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const float* row = src + static_cast<size_t>(y) * static_cast<size_t>(W);
+    dst[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] =
+        g.w0 * __ldg(&row[x])
+      + g.w1 * (__ldg(&row[max(x - 1, 0)]) + __ldg(&row[min(x + 1, W - 1)]))
+      + g.w2 * (__ldg(&row[max(x - 2, 0)]) + __ldg(&row[min(x + 2, W - 1)]));
+}
+
+__global__ static void v4_rl_ratio_v_kernel(
+    const float* __restrict__ y_obs, const float* __restrict__ y_bh,
+    float* __restrict__ ratio, int32_t W, int32_t H, V4Gauss5 g)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    auto av = [&](int32_t yy) -> float {
+        return __ldg(&y_bh[static_cast<size_t>(min(max(yy, 0), H - 1)) * static_cast<size_t>(W) + static_cast<size_t>(x)]);
+    };
+    const float blur = fmaxf(g.w0 * av(y) + g.w1 * (av(y - 1) + av(y + 1)) + g.w2 * (av(y - 2) + av(y + 2)), 1e-5f);
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    const float r = __ldg(&y_obs[i]) / blur;
+    ratio[i] = isfinite(r) ? fminf(fmaxf(r, 0.25f), 4.0f) : 1.0f;
+}
+
+__global__ static void v4_rl_update_v_kernel(
+    const float* __restrict__ y_k, const float* __restrict__ r_bh,
+    const float* __restrict__ w_rl, float* __restrict__ y_next,
+    int32_t W, int32_t H, V4Gauss5 g)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    auto av = [&](int32_t yy) -> float {
+        return __ldg(&r_bh[static_cast<size_t>(min(max(yy, 0), H - 1)) * static_cast<size_t>(W) + static_cast<size_t>(x)]);
+    };
+    const float corr = g.w0 * av(y) + g.w1 * (av(y - 1) + av(y + 1)) + g.w2 * (av(y - 2) + av(y + 2));
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    const float y0 = __ldg(&y_k[i]);
+    const float upd = y0 + __ldg(&w_rl[i]) * (y0 * corr - y0);
+    y_next[i] = isfinite(upd) ? fminf(fmaxf(upd, 1e-5f), 1.0f) : y0;
+}
+
+FDIT_DEV float2 v4_box_muller(uint32_t gx, uint32_t gy, uint32_t seed) {
+    const uint2 h = philox_hash2(gx, gy, seed);
+    const float u1 = fmaxf((static_cast<float>(h.x >> 8) + 0.5f) * (1.0f / 16777216.0f), 1e-7f);
+    const float u2 = (static_cast<float>(h.y >> 8)) * (1.0f / 16777216.0f);
+    const float rad = sqrtf(-2.0f * logf(u1));
+    const float ang = 6.283185307179586f * u2;
+    return make_float2(rad * __cosf(ang), rad * __sinf(ang));
+}
+
+/* Final fused kernel: RL contrast-proportional halo clamp + gamut-safe Oklab writeback +
+ * perceptually calibrated 1-px Bayer shot noise (Y^0.62, <=8% chroma) + soft highlight shoulder. */
+__global__ static void v4_finish_kernel(
+    const float* __restrict__ rgb_in,
+    const float* __restrict__ Y_obs,
+    const float* __restrict__ Y_k,
+    const float* __restrict__ L0_plane,
+    const float* __restrict__ c_focus,
+    const float* __restrict__ c_skin,
+    float* __restrict__ rgb_out,
+    int32_t W, int32_t H, int32_t cw, int32_t ch,
+    int32_t did_rl, float rl_halo_cap, float rl_halo_span_frac,
+    int32_t enable_noise, float sigma_0, float gamma_y, float read_floor,
+    float gain_r, float gain_g, float gain_b, float luma_frac,
+    float bokeh_mult, float skin_mult, uint32_t seed, int32_t x_off, int32_t y_off,
+    int32_t shoulder_en, float shoulder_knee, int32_t out_as_srgb)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+    const size_t p3 = i * 3u;
+    float r = v4_clamp01(__ldg(&rgb_in[p3 + 0u]));
+    float g = v4_clamp01(__ldg(&rgb_in[p3 + 1u]));
+    float b = v4_clamp01(__ldg(&rgb_in[p3 + 2u]));
+
+    if (did_rl) {
+        const float yo = __ldg(&Y_obs[i]);
+        const float yk = __ldg(&Y_k[i]);
+        const float gain = fminf(fmaxf(yk / fmaxf(yo, 1e-5f), 0.45f), 2.2f);
+        if (fabsf(gain - 1.0f) > 1e-6f) {
+            const float3 lab0 = v4_lin_to_oklab(r, g, b);
+            const float lc = __ldg(&L0_plane[i]);
+            float lo = lc, hi = lc;
+            #pragma unroll
+            for (int32_t dy = -1; dy <= 1; ++dy) {
+                const size_t ro = static_cast<size_t>(min(max(y + dy, 0), H - 1)) * static_cast<size_t>(W);
+                #pragma unroll
+                for (int32_t dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    const float v = __ldg(&L0_plane[ro + static_cast<size_t>(min(max(x + dx, 0), W - 1))]);
+                    lo = fminf(lo, v); hi = fmaxf(hi, v);
+                }
+            }
+            const float span = hi - lo;
+            /* Linear ratio-scaled luminance -> exact L_rl = L0 * cbrt(gain) before clamping! */
+            const float L_rl = v4_clamp01(lab0.x * cbrtf(gain));
+            /* [V4.1 Fix #4] Contrast-proportional halo clamp: lim_px = min(0.028, 0.14 * loc_span)! */
+            const float lim_px = fminf(rl_halo_cap, rl_halo_span_frac * span);
+            const float over_hi = fmaxf(L_rl - hi, 0.0f);
+            const float over_lo = fmaxf(lo - L_rl, 0.0f);
+            float L_out = L_rl;
+            if (lim_px > 1e-6f) {
+                L_out = L_rl - over_hi + lim_px * tanhf(fminf(over_hi / lim_px, 20.0f))
+                             + over_lo - lim_px * tanhf(fminf(over_lo / lim_px, 20.0f));
+            } else {
+                L_out = fminf(fmaxf(L_rl, lo), hi);
+            }
+            /* [V4.1 Fix #2] Exact homogeneous linear luminance ratio k = (L_out / L0)^3 whenever
+             * in-gamut (always true when L_out <= L0 -> 0 neon-red dark fringes + exact <1e-6 rad
+             * Oklab hue & CIE xy chromaticity!); falls back to 2-step Oklab bisection if clipping >1! */
+            const float r_l = (lab0.x > 1e-5f) ? (L_out / lab0.x) : 0.0f;
+            const float k_lin = r_l * r_l * r_l;
+            const float sr = r * k_lin, sg = g * k_lin, sb = b * k_lin;
+            if (isfinite(k_lin) && fmaxf(sr, fmaxf(sg, sb)) <= 1.0f) {
+                r = v4_clamp01(sr); g = v4_clamp01(sg); b = v4_clamp01(sb);
+            } else {
+                const float3 c = v4_oklab_to_lin_gamut_safe(L_out, lab0.x, lab0.y, lab0.z);
+                r = c.x; g = c.y; b = c.z;
+            }
+        }
+    }
+
+    /* [V4.1 Fix #5] Perceptually calibrated 1-px Linear-RGB Poisson-Gaussian Bayer shot noise */
+    if (enable_noise && sigma_0 > 0.0f) {
+        const float fx = ((static_cast<float>(x) + 0.5f) / static_cast<float>(W)) * static_cast<float>(cw) - 0.5f;
+        const float fy = ((static_cast<float>(y) + 0.5f) / static_cast<float>(H)) * static_cast<float>(ch) - 0.5f;
+        const float mf = v4_sample_bilinear_f32(c_focus, cw, ch, fx, fy);
+        const float ws = v4_sample_bilinear_f32(c_skin,  cw, ch, fx, fy);
+
+        const float Y_raw = fmaxf(0.2126f * r + 0.7152f * g + 0.0722f * b, 0.0f);
+        const float Y_eff = fmaxf(Y_raw, fmaxf(read_floor, 1e-5f));
+        const float amp = sigma_0 * exp2f(gamma_y * log2f(Y_eff));
+        const float reg_m = (1.0f - mf) * bokeh_mult + mf * (1.0f + ws * (skin_mult - 1.0f));
+        const float sh_guard = 0.25f + 0.75f * v4_smoothstep(0.0005f, 0.008f, Y_raw);
+        const float hl_roll = 0.35f + 0.65f * (1.0f - v4_smoothstep(0.92f, 1.0f, Y_raw));
+        const float scale_n = amp * reg_m * sh_guard * hl_roll;
+
+        const uint32_t gx = static_cast<uint32_t>(static_cast<int64_t>(x) + static_cast<int64_t>(x_off));
+        const uint32_t gy = static_cast<uint32_t>(static_cast<int64_t>(y) + static_cast<int64_t>(y_off));
+        const float2 z0 = v4_box_muller(gx, gy, seed ^ 0x9E3779B9u);
+        const float2 z1 = v4_box_muller(gx, gy, seed ^ 0x517CC1B7u);
+        const float ny = z0.x;
+        const float nr = z0.y, ng = z1.x, nb = z1.y;
+        const float n_ry = 0.2126f * nr + 0.7152f * ng + 0.0722f * nb;
+
+        const float lf = fminf(fmaxf(luma_frac, 0.0f), 1.0f);
+        const float w_luma = sqrtf(lf);
+        const float w_chrm = sqrtf(fmaxf(1.0f - lf, 0.0f)) * (0.28f + 0.72f * v4_smoothstep(0.008f, 0.075f, Y_raw));
+        r = v4_clamp01(r + scale_n * (w_luma * ny + w_chrm * (nr - n_ry) * gain_r));
+        g = v4_clamp01(g + scale_n * (w_luma * ny + w_chrm * (ng - n_ry) * gain_g));
+        b = v4_clamp01(b + scale_n * (w_luma * ny + w_chrm * (nb - n_ry) * gain_b));
+    }
+
+    /* [V4.1 Fix #2] Soft linear highlight shoulder above Y = knee (default 0.90), preserving hue! */
+    if (shoulder_en && shoulder_knee > 0.0f && shoulder_knee < 1.0f) {
+        const float Y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        if (Y > shoulder_knee) {
+            const float head = fmaxf(1.0f - shoulder_knee, 1e-4f);
+            const float Y_s = shoulder_knee + head * tanhf(fminf((Y - shoulder_knee) / head, 20.0f));
+            const float sc = Y_s / fmaxf(Y, 1e-6f);
+            r = v4_clamp01(r * sc);
+            g = v4_clamp01(g * sc);
+            b = v4_clamp01(b * sc);
+        }
+    }
+
+    if (out_as_srgb) {
+        r = v4_clamp01(linear_to_srgb_d(r));
+        g = v4_clamp01(linear_to_srgb_d(g));
+        b = v4_clamp01(linear_to_srgb_d(b));
+    }
+    rgb_out[p3 + 0u] = r;
+    rgb_out[p3 + 1u] = g;
+    rgb_out[p3 + 2u] = b;
+}
+
+/* ---- Host Helpers for Upgraded Objective Optical Quality Rubric ---- */
+static void host_gauss_sep_f32(
+    const std::vector<float>& src, std::vector<float>& dst, std::vector<float>& tmp,
+    int32_t W, int32_t H, float sigma)
+{
+    const size_t n = static_cast<size_t>(W) * static_cast<size_t>(H);
+    dst.resize(n);
+    if (sigma <= 0.1f) { dst = src; return; }
+    const int32_t rad = std::min(48, std::max(1, static_cast<int32_t>(std::ceil(3.0f * sigma))));
+    std::vector<float> kw(static_cast<size_t>(rad + 1));
+    const float inv = -0.5f / (sigma * sigma);
+    float sum = 1.0f;
+    kw[0] = 1.0f;
+    for (int32_t k = 1; k <= rad; ++k) {
+        kw[static_cast<size_t>(k)] = std::exp(static_cast<float>(k * k) * inv);
+        sum += 2.0f * kw[static_cast<size_t>(k)];
+    }
+    for (int32_t k = 0; k <= rad; ++k) kw[static_cast<size_t>(k)] /= sum;
+    tmp.resize(n);
+    for (int32_t y = 0; y < H; ++y) {
+        const float* sr = src.data() + static_cast<size_t>(y) * static_cast<size_t>(W);
+        float* dr = tmp.data() + static_cast<size_t>(y) * static_cast<size_t>(W);
+        for (int32_t x = 0; x < W; ++x) {
+            float acc = kw[0] * sr[x];
+            for (int32_t k = 1; k <= rad; ++k) {
+                acc += kw[static_cast<size_t>(k)] * (sr[std::max(x - k, 0)] + sr[std::min(x + k, W - 1)]);
+            }
+            dr[x] = acc;
+        }
+    }
+    for (int32_t y = 0; y < H; ++y) {
+        float* dr = dst.data() + static_cast<size_t>(y) * static_cast<size_t>(W);
+        for (int32_t x = 0; x < W; ++x) {
+            float acc = kw[0] * tmp[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)];
+            for (int32_t k = 1; k <= rad; ++k) {
+                const float u = tmp[static_cast<size_t>(std::max(y - k, 0)) * static_cast<size_t>(W) + static_cast<size_t>(x)];
+                const float d = tmp[static_cast<size_t>(std::min(y + k, H - 1)) * static_cast<size_t>(W) + static_cast<size_t>(x)];
+                acc += kw[static_cast<size_t>(k)] * (u + d);
+            }
+            dr[x] = acc;
+        }
+    }
+}
+
+static inline float host_median9(float v[9]) {
+    std::nth_element(v, v + 4, v + 9);
+    return v[4];
+}
+
+static inline float host_smoothstep(float lo, float hi, float x) {
+    const float d = std::max(hi - lo, 1e-8f);
+    const float t = std::min(std::max((x - lo) / d, 0.0f), 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static inline float host_sample_bilinear(const std::vector<float>& img, int32_t W, int32_t H, float fx, float fy) {
+    fx = std::min(std::max(fx, 0.0f), static_cast<float>(W - 1));
+    fy = std::min(std::max(fy, 0.0f), static_cast<float>(H - 1));
+    const int32_t x0 = static_cast<int32_t>(std::floor(fx));
+    const int32_t y0 = static_cast<int32_t>(std::floor(fy));
+    const int32_t x1 = std::min(x0 + 1, W - 1);
+    const int32_t y1 = std::min(y0 + 1, H - 1);
+    const float tx = fx - static_cast<float>(x0);
+    const float ty = fy - static_cast<float>(y0);
+    const float a = img[static_cast<size_t>(y0) * static_cast<size_t>(W) + static_cast<size_t>(x0)];
+    const float b = img[static_cast<size_t>(y0) * static_cast<size_t>(W) + static_cast<size_t>(x1)];
+    const float c = img[static_cast<size_t>(y1) * static_cast<size_t>(W) + static_cast<size_t>(x0)];
+    const float d = img[static_cast<size_t>(y1) * static_cast<size_t>(W) + static_cast<size_t>(x1)];
+    return (a + tx * (b - a)) * (1.0f - ty) + (c + tx * (d - c)) * ty;
+}
+
+static double host_nyquist_pct(const std::vector<float>& hp, int32_t W, int32_t H) {
+    const int32_t mdim = std::min(W, H);
+    size_t N = 16u;
+    while (N * 2u <= static_cast<size_t>(mdim) && N * 2u <= 256u) N *= 2u;
+    if (mdim < 16) return 0.0;
+    const int32_t x0 = (W - static_cast<int32_t>(N)) / 2;
+    const int32_t y0 = (H - static_cast<int32_t>(N)) / 2;
+    std::vector<double> win(N, 1.0);
+    constexpr double kPi = 3.14159265358979323846;
+    for (size_t i = 0u; i < N; ++i) {
+        win[i] = 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(i) / static_cast<double>(N - 1u)));
+    }
+    std::vector<double> re(N * N, 0.0), im(N * N, 0.0);
+    for (size_t y = 0u; y < N; ++y) {
+        for (size_t x = 0u; x < N; ++x) {
+            const float v = hp[static_cast<size_t>(y0 + static_cast<int32_t>(y)) * static_cast<size_t>(W) +
+                               static_cast<size_t>(x0 + static_cast<int32_t>(x))];
+            re[y * N + x] = static_cast<double>(std::isfinite(v) ? v : 0.0f) * win[y] * win[x];
+        }
+    }
+    std::vector<double> lr(N), li(N);
+    for (size_t y = 0u; y < N; ++y) {
+        for (size_t x = 0u; x < N; ++x) { lr[x] = re[y * N + x]; li[x] = im[y * N + x]; }
+        fft1d_inplace(lr, li, N);
+        for (size_t x = 0u; x < N; ++x) { re[y * N + x] = lr[x]; im[y * N + x] = li[x]; }
+    }
+    for (size_t x = 0u; x < N; ++x) {
+        for (size_t y = 0u; y < N; ++y) { lr[y] = re[y * N + x]; li[y] = im[y * N + x]; }
+        fft1d_inplace(lr, li, N);
+        for (size_t y = 0u; y < N; ++y) { re[y * N + x] = lr[y]; im[y * N + x] = li[y]; }
+    }
+    const double invN = 1.0 / static_cast<double>(N);
+    double e_tot = 0.0, e_nyq = 0.0;
+    for (size_t y = 0u; y < N; ++y) {
+        const double fy = (y <= N / 2u ? static_cast<double>(y) : static_cast<double>(y) - static_cast<double>(N)) * invN;
+        for (size_t x = 0u; x < N; ++x) {
+            const double fx = (x <= N / 2u ? static_cast<double>(x) : static_cast<double>(x) - static_cast<double>(N)) * invN;
+            const double fr = std::hypot(fx, fy);
+            const double pw = re[y * N + x] * re[y * N + x] + im[y * N + x] * im[y * N + x];
+            if (!std::isfinite(pw)) continue;
+            if (fr >= 0.05 && fr <= 0.50) e_tot += pw;
+            if (fr >= 0.30 && fr <= 0.48) e_nyq += pw;
+        }
+    }
+    return (e_tot > 1e-12) ? (100.0 * e_nyq / e_tot) : 0.0;
+}
+
+static bool compute_v4_ws_layout(
+    int32_t in_w, int32_t in_h, int32_t out_w, int32_t out_h,
+    size_t& o_planes, size_t& plane_b, size_t& o_st, size_t& o_st_tmp,
+    size_t& o_rgb_mid, size_t& o_coarse, size_t& cplane_b,
+    size_t& o_stats, size_t& mks_ws, size_t& total_bytes)
+{
+    if (in_w <= 0 || in_h <= 0 || out_w <= 0 || out_h <= 0 ||
+        in_w > kV4MaxDim || in_h > kV4MaxDim || out_w > kV4MaxDim || out_h > kV4MaxDim) {
+        return false;
+    }
+    size_t np_in = 0u, np_out = 0u;
+    if (!v4_safe_mul(static_cast<size_t>(in_w), static_cast<size_t>(in_h), np_in) ||
+        !v4_safe_mul(static_cast<size_t>(out_w), static_cast<size_t>(out_h), np_out)) {
+        return false;
+    }
+    const size_t np_max = std::max(np_in, np_out);
+    size_t pb_raw = 0u, stb_raw = 0u, stb = 0u;
+    if (!v4_safe_mul(np_max, sizeof(float), pb_raw) || !v4_safe_align256(pb_raw, plane_b) ||
+        !v4_safe_mul(np_max, sizeof(uint2), stb_raw) || !v4_safe_align256(stb_raw, stb)) {
+        return false;
+    }
+    /* 9 FP32 planes + 2 uint2 (half4) planes — also aliases mks_ws cleanly during Stage 7! */
+    size_t p_region = 0u;
+    if (!v4_safe_mul(plane_b, 9u, p_region)) return false;
+    o_planes = 0u;
+    o_st = p_region;
+    if (!v4_safe_add(o_st, stb, o_st_tmp)) return false;
+    size_t end_planes = 0u;
+    if (!v4_safe_add(o_st_tmp, stb, end_planes)) return false;
+
+    const bool do_resize = (in_w != out_w || in_h != out_h);
+    mks_ws = do_resize ? fdit_resize_mks2021_ws_bytes(in_w, in_h, out_w, out_h) : 0u;
+    if (do_resize && mks_ws == 0u) return false;
+    const size_t shared_region = std::max(end_planes, mks_ws);
+
+    size_t cur = 0u;
+    if (!v4_safe_align256(shared_region, cur)) return false;
+    o_rgb_mid = cur;
+    size_t rgb_mid_raw = 0u, rgb_mid_b = 0u;
+    if (!v4_safe_mul(np_in, 3u * sizeof(float), rgb_mid_raw) || !v4_safe_align256(rgb_mid_raw, rgb_mid_b) ||
+        !v4_safe_add(cur, rgb_mid_b, cur)) {
+        return false;
+    }
+
+    const int32_t cw = std::max(1, (in_w + 3) / 4);
+    const int32_t ch = std::max(1, (in_h + 3) / 4);
+    size_t nc = 0u, cpb_raw = 0u, c_tot = 0u;
+    if (!v4_safe_mul(static_cast<size_t>(cw), static_cast<size_t>(ch), nc) ||
+        !v4_safe_mul(nc, sizeof(float), cpb_raw) || !v4_safe_align256(cpb_raw, cplane_b) ||
+        !v4_safe_mul(cplane_b, 13u, c_tot)) {
+        return false;
+    }
+    o_coarse = cur;
+    if (!v4_safe_add(cur, c_tot, cur)) return false;
+    o_stats = cur;
+    /* Stats block: wb(32B) + gains(16B) + 7 histograms (7*1024B) + sigmas(32B) + skin_sum(16B) + 64 ROIs */
+    const size_t stats_b = 16384u;
+    if (!v4_safe_add(cur, stats_b, cur) || !v4_safe_align256(cur, total_bytes)) return false;
+    return true;
+}
+
+} /* namespace */
+
+extern "C" {
+
+FDIT_API void fdit_optical_v4_default_config(FditOpticalV4Config* cfg, int32_t preset) {
+    if (!cfg) return;
+    std::memset(cfg, 0, sizeof(*cfg));
+    const bool is_v3 = (preset == FDIT_OPT_PRESET_V3_FAST);
+
+    cfg->input_is_srgb             = 0;
+    cfg->output_as_srgb            = 0;
+    cfg->x_offset                  = 0;
+    cfg->y_offset                  = 0;
+
+    cfg->enable_despike            = 1;
+    cfg->despike_dgr_thresh        = 14.0f / 255.0f;
+    cfg->despike_dgb_thresh        = 6.0f / 255.0f;
+
+    /* [V4.1 Fix #1] Structure tensor + orthogonal weave/corner thresholds */
+    cfg->st_sigma_d                = 0.7f;
+    cfg->st_sigma_i                = 1.6f;
+    cfg->coh_e_lo                  = 0.008f;
+    cfg->coh_e_hi                  = 0.026f;
+    cfg->edge_e_lo                 = 0.022f;
+    cfg->edge_e_hi                 = 0.052f;
+    cfg->corner_lam2_lo            = 0.0022f;
+    cfg->corner_lam2_hi            = 0.0075f;
+    cfg->corner_ratio_lo           = 0.28f;
+    cfg->corner_ratio_hi           = 0.55f;
+    cfg->weave_ortho_lo            = 1.35f;
+    cfg->weave_ortho_hi            = 2.40f;
+
+    /* [V4.1 Fix #6] Guided chroma NR + low-freq lock sig_low=9.0 + moire floor=0.60 */
+    cfg->enable_chroma_filter      = 1;
+    cfg->guided_radius             = 3;
+    cfg->guided_eps                = 0.0018f;
+    cfg->chroma_lock_sigma         = 9.0f;
+    cfg->chroma_moire_strength     = 0.85f;
+    cfg->chroma_moire_floor        = 0.60f;
+    cfg->chroma_accent_protect     = 1.0f;
+
+    /* [V4.1 Fix #1 & #5] Single-pass A-Trous BayesShrink + porcelain-free skin gains */
+    cfg->enable_wavelet_denoise    = 1;
+    cfg->d2_sigma_mult             = 1.15f;
+    cfg->d2_thresh_cap             = 0.045f;
+    cfg->subject_d2_gain           = 0.55f;
+    cfg->subject_d2_cap            = 0.55f;
+    cfg->skin_d2_gain              = 0.24f;
+    cfg->skin_d3_gain              = 0.18f;
+    cfg->skin_d1_gain              = 0.0f;
+    cfg->bokeh_d2_max              = 0.95f;
+    cfg->d1_bokeh_gain             = 0.08f;
+    cfg->subject_d3_gain           = 0.35f;
+    cfg->bokeh_d3_max              = 0.95f;
+
+    /* [V4.1 Fix #3] Auto-WB skin wedge + 0.32 area damper */
+    cfg->skin_mode                 = FDIT_SKIN_AUTO_WB;
+    cfg->skin_wb_strength          = 0.85f;
+    cfg->skin_area_cap             = 0.32f;
+    cfg->face_rois                 = nullptr;
+    cfg->num_face_rois             = 0;
+
+    /* [V4.1 Fix #4] De-stacked MKS2021 + RL defaults */
+    cfg->mks_ar_strength           = 1.0f;
+    cfg->mks_ar_overshoot          = 0.014f;
+
+    cfg->enable_rl                 = 1;
+    cfg->rl_iters                  = 2;
+    cfg->rl_sigma                  = is_v3 ? 0.58f : 0.45f;
+    cfg->rl_noise_lo_mult          = 2.0f;
+    cfg->rl_noise_hi_mult          = 5.0f;
+    cfg->rl_halo_cap               = 0.028f;
+    cfg->rl_halo_span_frac         = 0.14f;
+    cfg->rl_strength               = 1.0f;
+
+    /* [V4.1 Fix #5] Perceptually calibrated Bayer shot noise (Y^0.62, <=8% chroma) */
+    cfg->enable_bayer_noise        = 1;
+    cfg->noise_sigma_0             = 0.0068f;
+    cfg->noise_gamma               = 0.62f;
+    cfg->noise_read_floor          = 0.004f;
+    cfg->noise_gain_r              = 1.05f;
+    cfg->noise_gain_g              = 0.70f;
+    cfg->noise_gain_b              = 1.25f;
+    cfg->noise_luma_frac           = 0.92f;
+    cfg->noise_bokeh_mult          = 0.75f;
+    cfg->noise_skin_mult           = 1.10f;
+    cfg->noise_seed                = 101u;
+
+    /* [V4.1 Fix #2] Soft linear highlight shoulder above Y = 0.90 */
+    cfg->highlight_shoulder_enable = 1;
+    cfg->highlight_shoulder_knee   = 0.90f;
+}
+
+FDIT_API size_t fdit_resize_mks2021_ws_bytes(int32_t in_w, int32_t in_h, int32_t out_w, int32_t out_h) {
+    if (in_w <= 0 || in_h <= 0 || out_w <= 0 || out_h <= 0 ||
+        in_w > kV4MaxDim || in_h > kV4MaxDim || out_w > kV4MaxDim || out_h > kV4MaxDim) {
+        return 0u;
+    }
+    if (in_w == out_w && in_h == out_h) return 256u;
+    size_t tv_b = 0u, out_b = 0u, a0 = 0u, a1 = 0u, tot = 0u;
+    if (!v4_safe_mul(static_cast<size_t>(out_h), static_cast<size_t>(in_w), tv_b) ||
+        !v4_safe_mul(tv_b, 3u * sizeof(float), tv_b) ||
+        !v4_safe_mul(static_cast<size_t>(out_h), static_cast<size_t>(out_w), out_b) ||
+        !v4_safe_mul(out_b, 3u * sizeof(float), out_b) ||
+        !v4_safe_align256(tv_b, a0) ||
+        !v4_safe_add(a0, out_b, a1) ||
+        !v4_safe_align256(a1, a1) ||
+        !v4_safe_add(a1, out_b, tot) ||
+        !v4_safe_align256(tot, tot)) {
+        return 0u;
+    }
+    return tot;
+}
+
+FDIT_API int32_t fdit_resize_mks2021_linear_f32(
+    const float* d_in_rgb_f32,
+    int32_t in_w,
+    int32_t in_h,
+    float* d_out_rgb_f32,
+    int32_t out_w,
+    int32_t out_h,
+    float ar_strength,
+    float ar_overshoot,
+    void* d_ws,
+    size_t ws_bytes,
+    cudaStream_t stream)
+{
+    try {
+        if (!d_in_rgb_f32 || !d_out_rgb_f32) return FDIT_OPT_ERR_ARG;
+        if (!std::isfinite(ar_strength) || ar_strength < 0.0f || ar_strength > 1.0f ||
+            !std::isfinite(ar_overshoot) || ar_overshoot < 0.0f) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        const size_t need = fdit_resize_mks2021_ws_bytes(in_w, in_h, out_w, out_h);
+        if (need == 0u) return FDIT_OPT_ERR_ARG;
+        size_t in_b = 0u, out_b = 0u;
+        if (!v4_safe_mul(static_cast<size_t>(in_w), static_cast<size_t>(in_h), in_b) ||
+            !v4_safe_mul(in_b, 3u * sizeof(float), in_b) ||
+            !v4_safe_mul(static_cast<size_t>(out_w), static_cast<size_t>(out_h), out_b) ||
+            !v4_safe_mul(out_b, 3u * sizeof(float), out_b)) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        if (ptr_ranges_overlap(d_in_rgb_f32, in_b, d_out_rgb_f32, out_b)) return FDIT_OPT_ERR_ARG;
+
+        void* owned = nullptr;
+        struct WsGuard {
+            void*& p; cudaStream_t s; bool synced;
+            ~WsGuard() {
+                if (p) {
+                    if (!synced) (void)cudaStreamSynchronize(s);
+                    cudaFree(p); p = nullptr;
+                }
+            }
+        } wg{owned, stream, false};
+
+        uint8_t* base = nullptr;
+        if (d_ws) {
+            if (ws_bytes < need) return FDIT_OPT_ERR_ARG;
+            if (ptr_ranges_overlap(d_ws, need, d_in_rgb_f32, in_b) ||
+                ptr_ranges_overlap(d_ws, need, d_out_rgb_f32, out_b)) {
+                return FDIT_OPT_ERR_ARG;
+            }
+            base = static_cast<uint8_t*>(d_ws);
+        } else if (in_w != out_w || in_h != out_h) {
+            if (cudaMalloc(&owned, need) != cudaSuccess) return FDIT_OPT_ERR_OOM;
+            base = static_cast<uint8_t*>(owned);
+        }
+
+        const int32_t rc = launch_mks2021_internal(
+            d_in_rgb_f32, in_w, in_h, d_out_rgb_f32, out_w, out_h,
+            ar_strength, ar_overshoot, base, stream);
+        if (owned) {
+            const cudaError_t se = cudaStreamSynchronize(stream);
+            wg.synced = true;
+            if (rc != FDIT_OPT_OK) return rc;
+            if (se != cudaSuccess) return FDIT_OPT_ERR_CUDA;
+        }
+        return rc;
+    } catch (...) {
+        return FDIT_OPT_ERR_INTERNAL;
+    }
+}
+
+FDIT_API size_t fdit_darkroom_optical_v4_ws_bytes(
+    int32_t in_w, int32_t in_h, int32_t out_w, int32_t out_h)
+{
+    size_t o_p, pb, o_st, o_stt, o_rm, o_c, cpb, o_s, mks, tot = 0u;
+    if (!compute_v4_ws_layout(in_w, in_h, out_w, out_h,
+                              o_p, pb, o_st, o_stt, o_rm, o_c, cpb, o_s, mks, tot)) {
+        return 0u;
+    }
+    return tot;
+}
+
+FDIT_API int32_t fdit_darkroom_optical_v4_f32(
+    const float* d_in_rgb_f32,
+    int32_t in_w,
+    int32_t in_h,
+    const float* d_optional_ref_rgb_f32,
+    int32_t ref_w,
+    int32_t ref_h,
+    float* d_out_rgb_f32,
+    int32_t out_w,
+    int32_t out_h,
+    const FditOpticalV4Config* cfg_in,
+    void* d_ws,
+    size_t ws_bytes,
+    cudaStream_t stream)
+{
+    try {
+        if (!d_in_rgb_f32 || !d_out_rgb_f32) return FDIT_OPT_ERR_ARG;
+        const bool do_resize = (in_w != out_w || in_h != out_h);
+        size_t o_p = 0u, pb = 0u, o_st = 0u, o_stt = 0u, o_rm = 0u;
+        size_t o_c = 0u, cpb = 0u, o_s = 0u, mks_ws = 0u, need = 0u;
+        if (!compute_v4_ws_layout(in_w, in_h, out_w, out_h,
+                                  o_p, pb, o_st, o_stt, o_rm, o_c, cpb, o_s, mks_ws, need)) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        size_t in_b = 0u, out_b = 0u, ref_b = 0u;
+        if (!v4_safe_mul(static_cast<size_t>(in_w), static_cast<size_t>(in_h), in_b) ||
+            !v4_safe_mul(in_b, 3u * sizeof(float), in_b) ||
+            !v4_safe_mul(static_cast<size_t>(out_w), static_cast<size_t>(out_h), out_b) ||
+            !v4_safe_mul(out_b, 3u * sizeof(float), out_b)) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        if (d_in_rgb_f32 != d_out_rgb_f32 &&
+            ptr_ranges_overlap(d_in_rgb_f32, in_b, d_out_rgb_f32, out_b)) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        if (do_resize && d_in_rgb_f32 == d_out_rgb_f32) return FDIT_OPT_ERR_ARG;
+        if (d_optional_ref_rgb_f32) {
+            if (ref_w <= 0 || ref_h <= 0 || ref_w > kV4MaxDim || ref_h > kV4MaxDim) return FDIT_OPT_ERR_ARG;
+            if (!v4_safe_mul(static_cast<size_t>(ref_w), static_cast<size_t>(ref_h), ref_b) ||
+                !v4_safe_mul(ref_b, 3u * sizeof(float), ref_b)) {
+                return FDIT_OPT_ERR_ARG;
+            }
+            if (ptr_ranges_overlap(d_optional_ref_rgb_f32, ref_b, d_out_rgb_f32, out_b)) {
+                return FDIT_OPT_ERR_ARG;
+            }
+        }
+
+        FditOpticalV4Config cfg{};
+        fdit_optical_v4_default_config(
+            &cfg, do_resize ? FDIT_OPT_PRESET_V41_SUPERSAMPLE : FDIT_OPT_PRESET_V3_FAST);
+        if (cfg_in) cfg = *cfg_in;
+
+        /* Validate all scalar floats for finiteness & safe ranges. */
+        if (!std::isfinite(cfg.despike_dgr_thresh) || !std::isfinite(cfg.despike_dgb_thresh) ||
+            !std::isfinite(cfg.st_sigma_d) || !std::isfinite(cfg.st_sigma_i) ||
+            !std::isfinite(cfg.guided_eps) || !std::isfinite(cfg.chroma_lock_sigma) ||
+            !std::isfinite(cfg.chroma_moire_strength) || !std::isfinite(cfg.chroma_moire_floor) ||
+            !std::isfinite(cfg.chroma_accent_protect) ||
+            !std::isfinite(cfg.d2_sigma_mult) || !std::isfinite(cfg.d2_thresh_cap) ||
+            !std::isfinite(cfg.subject_d2_gain) || !std::isfinite(cfg.subject_d2_cap) ||
+            !std::isfinite(cfg.skin_d2_gain) || !std::isfinite(cfg.skin_d3_gain) ||
+            !std::isfinite(cfg.skin_d1_gain) || !std::isfinite(cfg.bokeh_d2_max) ||
+            !std::isfinite(cfg.d1_bokeh_gain) || !std::isfinite(cfg.subject_d3_gain) ||
+            !std::isfinite(cfg.bokeh_d3_max) || !std::isfinite(cfg.skin_wb_strength) ||
+            !std::isfinite(cfg.skin_area_cap) ||
+            !std::isfinite(cfg.mks_ar_strength) || !std::isfinite(cfg.mks_ar_overshoot) ||
+            !std::isfinite(cfg.rl_sigma) || !std::isfinite(cfg.rl_noise_lo_mult) ||
+            !std::isfinite(cfg.rl_noise_hi_mult) || !std::isfinite(cfg.rl_halo_cap) ||
+            !std::isfinite(cfg.rl_halo_span_frac) || !std::isfinite(cfg.rl_strength) ||
+            !std::isfinite(cfg.noise_sigma_0) || !std::isfinite(cfg.noise_gamma) ||
+            !std::isfinite(cfg.noise_read_floor) ||
+            !std::isfinite(cfg.noise_gain_r) || !std::isfinite(cfg.noise_gain_g) ||
+            !std::isfinite(cfg.noise_gain_b) || !std::isfinite(cfg.noise_luma_frac) ||
+            !std::isfinite(cfg.noise_bokeh_mult) || !std::isfinite(cfg.noise_skin_mult) ||
+            !std::isfinite(cfg.highlight_shoulder_knee)) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        if (cfg.skin_mode < FDIT_SKIN_OFF || cfg.skin_mode > FDIT_SKIN_FACE_ROI) return FDIT_OPT_ERR_ARG;
+        if (cfg.skin_mode == FDIT_SKIN_FACE_ROI) {
+            if (cfg.num_face_rois < 0 || cfg.num_face_rois > kV4MaxRois) return FDIT_OPT_ERR_ARG;
+            if (cfg.num_face_rois > 0 && !cfg.face_rois) return FDIT_OPT_ERR_ARG;
+        }
+        if (cfg.rl_iters < 0 || cfg.rl_iters > 8) return FDIT_OPT_ERR_ARG;
+        if (cfg.mks_ar_strength < 0.0f || cfg.mks_ar_strength > 1.0f || cfg.mks_ar_overshoot < 0.0f) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        const int32_t g_rad = std::min(6, std::max(1, cfg.guided_radius));
+
+        void* owned = nullptr;
+        struct WsGuard {
+            void*& p; cudaStream_t s; bool synced;
+            ~WsGuard() {
+                if (p) {
+                    if (!synced) (void)cudaStreamSynchronize(s);
+                    cudaFree(p); p = nullptr;
+                }
+            }
+        } wg{owned, stream, false};
+
+        uint8_t* base = nullptr;
+        if (d_ws) {
+            if (ws_bytes < need) return FDIT_OPT_ERR_ARG;
+            if (ptr_ranges_overlap(d_ws, need, d_in_rgb_f32, in_b) ||
+                ptr_ranges_overlap(d_ws, need, d_out_rgb_f32, out_b) ||
+                (d_optional_ref_rgb_f32 && ptr_ranges_overlap(d_ws, need, d_optional_ref_rgb_f32, ref_b))) {
+                return FDIT_OPT_ERR_ARG;
+            }
+            base = static_cast<uint8_t*>(d_ws);
+        } else {
+            if (cudaMalloc(&owned, need) != cudaSuccess) return FDIT_OPT_ERR_OOM;
+            base = static_cast<uint8_t*>(owned);
+        }
+
+        /* Slice workspace pointers (zero aliasing across live ranges!). */
+        auto pf = [&](size_t idx) -> float* { return reinterpret_cast<float*>(base + o_p + idx * pb); };
+        float* p_L0 = pf(0u);
+        float* p_a0 = pf(1u);
+        float* p_b0 = pf(2u);
+        float* p_t1 = pf(3u);
+        float* p_t2 = pf(4u);
+        float* p_t3 = pf(5u);
+        float* p_t4 = pf(6u);
+        float* p_t5 = pf(7u);
+        float* p_t6 = pf(8u);
+        uint2* p_st     = reinterpret_cast<uint2*>(base + o_st);
+        uint2* p_st_tmp = reinterpret_cast<uint2*>(base + o_stt);
+        float* p_rgb_mid = reinterpret_cast<float*>(base + o_rm);
+
+        auto cf = [&](size_t idx) -> float* { return reinterpret_cast<float*>(base + o_c + idx * cpb); };
+        float* c_L     = cf(0u);
+        float* c_a     = cf(1u);
+        float* c_b     = cf(2u);
+        float* c_E     = cf(3u);
+        float* c_aref  = cf(4u);
+        float* c_bref  = cf(5u);
+        float* c_focus = cf(6u);
+        float* c_skin  = cf(7u);
+        float* c_tmp1  = cf(8u);
+        float* c_tmp2  = cf(9u);
+        float* c_vd1   = cf(10u);
+        float* c_vd2   = cf(11u);
+        float* c_vd3   = cf(12u);
+
+        uint8_t* sb = base + o_s;
+        float*    d_wb       = reinterpret_cast<float*>(sb + 0u);     /* 32 B */
+        float*    d_wb_gains = reinterpret_cast<float*>(sb + 256u);   /* 16 B */
+        float*    d_sigmas   = reinterpret_cast<float*>(sb + 512u);   /* 32 B */
+        float*    d_skin_sum = reinterpret_cast<float*>(sb + 768u);   /* 16 B */
+        uint32_t* d_he       = reinterpret_cast<uint32_t*>(sb + 1024u);
+        uint32_t* d_he_all   = reinterpret_cast<uint32_t*>(sb + 2048u);
+        uint32_t* d_hd1      = reinterpret_cast<uint32_t*>(sb + 3072u);
+        uint32_t* d_hd2      = reinterpret_cast<uint32_t*>(sb + 4096u);
+        uint32_t* d_hd3      = reinterpret_cast<uint32_t*>(sb + 5120u);
+        uint32_t* d_hd2_bk   = reinterpret_cast<uint32_t*>(sb + 6144u);
+        uint32_t* d_hd1_bk   = reinterpret_cast<uint32_t*>(sb + 7168u);
+        uint32_t* d_hd3_bk   = reinterpret_cast<uint32_t*>(sb + 8192u);
+        FditFaceRoi* d_rois  = reinterpret_cast<FditFaceRoi*>(sb + 9216u);
+
+        if (cudaMemsetAsync(sb, 0, 9216u, stream) != cudaSuccess) return FDIT_OPT_ERR_CUDA;
+        if (cfg.skin_mode == FDIT_SKIN_FACE_ROI && cfg.num_face_rois > 0) {
+            if (cudaMemcpyAsync(d_rois, cfg.face_rois,
+                                static_cast<size_t>(cfg.num_face_rois) * sizeof(FditFaceRoi),
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                return FDIT_OPT_ERR_CUDA;
+            }
+        }
+
+        const int32_t cw = std::max(1, (in_w + 3) / 4);
+        const int32_t ch = std::max(1, (in_h + 3) / 4);
+        const int32_t nc = cw * ch;
+        const float scale = static_cast<float>(in_w) / static_cast<float>(out_w);
+
+        const dim3 b32x8(32u, 8u);
+        const dim3 g_in(static_cast<uint32_t>((in_w + 31) / 32), static_cast<uint32_t>((in_h + 7) / 8));
+        const dim3 g_out(static_cast<uint32_t>((out_w + 31) / 32), static_cast<uint32_t>((out_h + 7) / 8));
+        const dim3 b16(16u, 16u);
+        const dim3 g_c(static_cast<uint32_t>((cw + 15) / 16), static_cast<uint32_t>((ch + 15) / 16));
+
+        /* Stage 0+1: Ingest linear RGB + optional inline isolated 8N despike + Oklab + WB sums. */
+        v4_ingest_oklab_wb_kernel<<<g_in, b32x8, 0, stream>>>(
+            d_in_rgb_f32, p_L0, p_a0, p_b0,
+            (cfg.skin_mode == FDIT_SKIN_AUTO_WB) ? d_wb : nullptr,
+            in_w, in_h, cfg.input_is_srgb != 0 ? 1 : 0, cfg.enable_despike != 0 ? 1 : 0,
+            cfg.despike_dgr_thresh, cfg.despike_dgb_thresh);
+        v4_finalize_wb_kernel<<<1u, 1u, 0, stream>>>(
+            d_wb, d_wb_gains, cfg.skin_mode == FDIT_SKIN_AUTO_WB ? 1 : 0, cfg.skin_wb_strength);
+
+        /* Stage 2: Structure Tensor (sigma_d, sigma_i) + corner-weave + P_ortho numerator. */
+        const V4Gauss5 gd_k = make_gauss5(std::max(cfg.st_sigma_d, 0.35f));
+        float dd1 = 0.0f, dd2 = 0.0f;
+        make_gderiv5(cfg.st_sigma_d, dd1, dd2);
+        const V4Gauss7 gi_k = make_gauss7(std::max(cfg.st_sigma_i, 0.5f));
+        v4_gderiv_x_smooth_y_kernel<<<g_in, b32x8, 0, stream>>>(p_L0, p_t1, p_t2, in_w, in_h, gd_k, dd1, dd2);
+        v4_gderiv_finish_v_kernel<<<g_in, b32x8, 0, stream>>>(p_t1, p_t2, p_t4, p_t5, in_w, in_h, gd_k, dd1, dd2);
+        v4_st_horiz_kernel<<<g_in, b32x8, 0, stream>>>(p_t4, p_t5, p_t1, p_t2, p_t3, p_st_tmp, in_w, in_h, gi_k);
+        v4_st_vert_eigen_kernel<<<g_in, b32x8, 0, stream>>>(
+            p_t1, p_t2, p_t3, p_st_tmp, p_st, in_w, in_h, gi_k,
+            cfg.coh_e_lo, cfg.coh_e_hi,
+            cfg.corner_lam2_lo, cfg.corner_lam2_hi,
+            cfg.corner_ratio_lo, cfg.corner_ratio_hi);
+
+        /* Stage 2b: Coarse 4x pyramid -> m_focus, w_skin (Fix #3), low-freq chroma (Fix #6). */
+        v4_ds4_lab_e_kernel<<<g_c, b16, 0, stream>>>(p_L0, p_a0, p_b0, p_st, c_L, c_a, c_b, c_E, in_w, in_h, cw, ch);
+        /* CoC focus envelope */
+        v4_coarse_focus_grad_kernel<<<g_c, b16, 0, stream>>>(c_L, c_E, c_vd1, cw, ch, scale);
+        launch_gauss_coarse(c_vd1, c_tmp1, c_vd2, cw, ch, 5.0f * scale, stream);   /* ~20 px native */
+        launch_gauss_coarse(c_vd1, c_tmp1, c_vd3, cw, ch, 12.0f * scale, stream);  /* ~48 px native */
+        launch_gauss_coarse(c_L,   c_tmp1, c_tmp2, cw, ch, 4.0f * scale, stream);  /* ~16 px luma */
+        v4_coarse_focus_combine_kernel<<<static_cast<uint32_t>((nc + 255) / 256), 256u, 0, stream>>>(
+            c_vd2, c_vd3, c_tmp2, c_E, c_focus, nc);
+
+        /* Skin mask (OFF / AUTO_WB / FACE_ROI) + auto-fallback 0.32 area damper */
+        v4_coarse_skin_raw_kernel<<<g_c, b16, 0, stream>>>(
+            c_L, c_a, c_b, c_E, d_wb_gains, d_rois, cfg.num_face_rois,
+            c_tmp2, (cfg.skin_mode == FDIT_SKIN_AUTO_WB) ? d_skin_sum : nullptr,
+            cw, ch, in_w, in_h, out_w, out_h, cfg.skin_mode);
+        if (cfg.skin_mode == FDIT_SKIN_AUTO_WB) {
+            launch_gauss_coarse(c_tmp2, c_tmp1, c_skin, cw, ch, 1.125f * scale, stream);
+            v4_skin_area_damp_kernel<<<static_cast<uint32_t>((nc + 255) / 256), 256u, 0, stream>>>(
+                c_skin, d_skin_sum, nc, cfg.skin_area_cap);
+        } else {
+            (void)cudaMemcpyAsync(c_skin, c_tmp2, static_cast<size_t>(nc) * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, stream);
+        }
+
+        /* Stage 5: 3-level A-Trous B3-spline wavelet + Q25 MAD BayesShrink (single pass!). */
+        const float sig_d_low_c = std::max(0.25f, (cfg.chroma_lock_sigma * scale) * 0.25f);
+        /* Always compute sig_d1..d3 so RL noise gate gets true image noise floor even if wavelet=0! */
+        v4_atrous_h_kernel<<<g_in, b32x8, 0, stream>>>(p_L0, p_t4, in_w, in_h, 1);
+        v4_atrous_v_kernel<<<g_in, b32x8, 0, stream>>>(p_t4, p_t1, in_w, in_h, 1); /* c1 */
+        v4_atrous_h_kernel<<<g_in, b32x8, 0, stream>>>(p_t1, p_t4, in_w, in_h, 2);
+        v4_atrous_v_kernel<<<g_in, b32x8, 0, stream>>>(p_t4, p_t2, in_w, in_h, 2); /* c2 */
+        v4_atrous_h_kernel<<<g_in, b32x8, 0, stream>>>(p_t2, p_t4, in_w, in_h, 4);
+        v4_atrous_v_kernel<<<g_in, b32x8, 0, stream>>>(p_t4, p_t3, in_w, in_h, 4); /* c3 */
+
+        const dim3 g_in_h2(static_cast<uint32_t>(((in_w + 1) / 2 + 31) / 32),
+                           static_cast<uint32_t>(((in_h + 1) / 2 + 7) / 8));
+        v4_hist_e_flat_kernel<<<g_in_h2, b32x8, 0, stream>>>(
+            p_L0, p_st, d_he, d_he_all, in_w, in_h, cfg.edge_e_lo, cfg.edge_e_hi);
+        v4_solve_eq25_kernel<<<1u, 1u, 0, stream>>>(d_he, d_he_all, d_sigmas);
+        v4_hist_mad_q25_kernel<<<g_in_h2, b32x8, 0, stream>>>(
+            p_L0, p_t1, p_t2, p_t3, p_st, c_focus, d_sigmas,
+            d_hd1, d_hd2, d_hd3, d_hd2_bk, d_hd1_bk, d_hd3_bk,
+            in_w, in_h, cw, ch, cfg.edge_e_lo, cfg.edge_e_hi);
+        v4_solve_mad_sigmas_kernel<<<1u, 1u, 0, stream>>>(
+            d_hd1, d_hd2, d_hd3, d_hd2_bk, d_hd1_bk, d_hd3_bk, d_sigmas);
+
+        float* p_L_clean = p_t4;
+        if (cfg.enable_wavelet_denoise) {
+            v4_ds4_bandvar_kernel<<<g_c, b16, 0, stream>>>(p_L0, p_t1, p_t2, p_t3, c_vd1, c_vd2, c_vd3, in_w, in_h, cw, ch);
+            launch_gauss_coarse(c_vd1, c_tmp1, c_vd1, cw, ch, 0.90f, stream); /* ~3.5 px */
+            launch_gauss_coarse(c_vd2, c_tmp1, c_vd2, cw, ch, 1.40f, stream); /* ~5.5 px */
+            launch_gauss_coarse(c_vd3, c_tmp1, c_vd3, cw, ch, 2.25f, stream); /* ~9.0 px */
+            v4_wavelet_reconstruct_kernel<<<g_in, b32x8, 0, stream>>>(
+                p_L0, p_t1, p_t2, p_t3, p_st, c_focus, c_skin, c_vd1, c_vd2, c_vd3, d_sigmas,
+                p_L_clean, in_w, in_h, cw, ch,
+                cfg.edge_e_lo, cfg.edge_e_hi, cfg.weave_ortho_lo, cfg.weave_ortho_hi,
+                cfg.d2_sigma_mult, cfg.d2_thresh_cap,
+                cfg.subject_d2_gain, cfg.subject_d2_cap, cfg.skin_d2_gain, cfg.bokeh_d2_max,
+                cfg.subject_d3_gain, cfg.skin_d3_gain, cfg.bokeh_d3_max,
+                cfg.skin_d1_gain, cfg.d1_bokeh_gain);
+        } else {
+            p_L_clean = p_L0;
+        }
+
+        /* Stage 3 & 4: Low-freq chroma lock (sig_low=9*scale) + L-guided chroma NR. */
+        if (cfg.enable_chroma_filter) {
+            launch_gauss_coarse(c_a, c_tmp1, c_a, cw, ch, sig_d_low_c, stream);
+            launch_gauss_coarse(c_b, c_tmp1, c_b, cw, ch, sig_d_low_c, stream);
+            if (d_optional_ref_rgb_f32) {
+                v4_ds4_ref_ab_kernel<<<g_c, b16, 0, stream>>>(
+                    d_optional_ref_rgb_f32, ref_w, ref_h, cfg.input_is_srgb != 0 ? 1 : 0,
+                    c_aref, c_bref, cw, ch);
+                launch_gauss_coarse(c_aref, c_tmp1, c_aref, cw, ch, sig_d_low_c, stream);
+                launch_gauss_coarse(c_bref, c_tmp1, c_bref, cw, ch, sig_d_low_c, stream);
+            } else {
+                c_aref = c_a;
+                c_bref = c_b;
+            }
+            /* Compute chroma residuals ra -> p_t1, rb -> p_t2 */
+            v4_sub_coarse_kernel<<<g_in, b32x8, 0, stream>>>(p_a0, p_b0, c_a, c_b, p_t1, p_t2, in_w, in_h, cw, ch);
+            /* Guided filter a residual (p_t1 -> p_t5) using L_clean (p_L_clean) */
+            v4_guided_box_h_kernel<<<g_in, b32x8, 0, stream>>>(p_L_clean, p_t1, p_st_tmp, in_w, in_h, g_rad);
+            v4_guided_ab_v_kernel<<<g_in, b32x8, 0, stream>>>(p_st_tmp, p_t3, p_t6, in_w, in_h, g_rad, cfg.guided_eps);
+            v4_box2_h_kernel<<<g_in, b32x8, 0, stream>>>(p_t3, p_t6, p_st_tmp, in_w, in_h, g_rad);
+            v4_guided_apply_v_kernel<<<g_in, b32x8, 0, stream>>>(p_L_clean, p_st_tmp, p_t5, in_w, in_h, g_rad);
+            /* Guided filter b residual (p_t2 -> p_t6) using L_clean (p_L_clean) */
+            v4_guided_box_h_kernel<<<g_in, b32x8, 0, stream>>>(p_L_clean, p_t2, p_st_tmp, in_w, in_h, g_rad);
+            v4_guided_ab_v_kernel<<<g_in, b32x8, 0, stream>>>(p_st_tmp, p_t3, p_t1, in_w, in_h, g_rad, cfg.guided_eps);
+            v4_box2_h_kernel<<<g_in, b32x8, 0, stream>>>(p_t3, p_t1, p_st_tmp, in_w, in_h, g_rad);
+            v4_guided_apply_v_kernel<<<g_in, b32x8, 0, stream>>>(p_L_clean, p_st_tmp, p_t6, in_w, in_h, g_rad);
+        }
+
+        const bool bypass_stage2_rgb =
+            (!cfg.enable_despike) && (!cfg.enable_wavelet_denoise) &&
+            (!cfg.enable_chroma_filter) && (!cfg.input_is_srgb);
+        const float* stage2_rgb_out = d_in_rgb_f32;
+        if (!bypass_stage2_rgb) {
+            v4_stage2_combine_rgb_kernel<<<g_in, b32x8, 0, stream>>>(
+                p_L0, p_L_clean, p_a0, p_b0, p_t5, p_t6, c_aref, c_bref, c_focus, c_skin,
+                p_rgb_mid, in_w, in_h, cw, ch,
+                cfg.enable_chroma_filter != 0 ? 1 : 0,
+                cfg.chroma_moire_strength, cfg.chroma_moire_floor, cfg.chroma_accent_protect);
+            stage2_rgb_out = p_rgb_mid;
+        }
+
+        /* Stage 7: Linear-light MKS2021 downsample (active ONLY when in != out; NO dup post-MKS d2!). */
+        const float* stage8_rgb_in = stage2_rgb_out;
+        if (do_resize) {
+            /* Alias MKS2021 scratch on freed p_L0..p_st_tmp region (disjoint from stage2_rgb_out & d_out!). */
+            const int32_t mrc = launch_mks2021_internal(
+                stage2_rgb_out, in_w, in_h, d_out_rgb_f32, out_w, out_h,
+                cfg.mks_ar_strength, cfg.mks_ar_overshoot, base, stream);
+            if (mrc != FDIT_OPT_OK) return mrc;
+            stage8_rgb_in = d_out_rgb_f32;
+        }
+
+        /* Stage 8: Damped Linear-Light Richardson-Lucy Deconvolution (Fix #4 + Fix #2). */
+        const bool do_rl = (cfg.enable_rl != 0) && (cfg.rl_iters > 0) &&
+                           (cfg.rl_sigma > 0.05f) && (cfg.rl_strength > 0.0f);
+        float* y_cur = p_b0;
+        if (do_rl) {
+            const size_t np_out = static_cast<size_t>(out_w) * static_cast<size_t>(out_h);
+            v4_extract_y_l_kernel<<<static_cast<uint32_t>((np_out + 255u) / 256u), 256u, 0, stream>>>(
+                stage8_rgb_in, p_L0, p_b0, p_a0, out_w, out_h);
+            if (do_resize) {
+                /* Recompute structure tensor on target grid (since MKS2021 reused p_st!). */
+                v4_gderiv_x_smooth_y_kernel<<<g_out, b32x8, 0, stream>>>(p_a0, p_t1, p_t2, out_w, out_h, gd_k, dd1, dd2);
+                v4_gderiv_finish_v_kernel<<<g_out, b32x8, 0, stream>>>(p_t1, p_t2, p_t4, p_t5, out_w, out_h, gd_k, dd1, dd2);
+                v4_st_horiz_kernel<<<g_out, b32x8, 0, stream>>>(p_t4, p_t5, p_t1, p_t2, p_t3, p_st_tmp, out_w, out_h, gi_k);
+                v4_st_vert_eigen_kernel<<<g_out, b32x8, 0, stream>>>(
+                    p_t1, p_t2, p_t3, p_st_tmp, p_st, out_w, out_h, gi_k,
+                    cfg.coh_e_lo, cfg.coh_e_hi,
+                    cfg.corner_lam2_lo, cfg.corner_lam2_hi,
+                    cfg.corner_ratio_lo, cfg.corner_ratio_hi);
+            }
+            v4_build_wrl_kernel<<<g_out, b32x8, 0, stream>>>(
+                p_a0, p_st, c_focus, c_skin, d_sigmas, p_t6,
+                out_w, out_h, cw, ch, cfg.rl_noise_lo_mult, cfg.rl_noise_hi_mult, cfg.rl_strength);
+
+            const V4Gauss5 rk = make_gauss5(cfg.rl_sigma);
+            float* y_nxt = p_t3;
+            for (int32_t it = 0; it < cfg.rl_iters; ++it) {
+                v4_gauss5_h_kernel<<<g_out, b32x8, 0, stream>>>(y_cur, p_t1, out_w, out_h, rk);
+                v4_rl_ratio_v_kernel<<<g_out, b32x8, 0, stream>>>(p_L0, p_t1, p_t2, out_w, out_h, rk);
+                v4_gauss5_h_kernel<<<g_out, b32x8, 0, stream>>>(p_t2, p_t1, out_w, out_h, rk);
+                v4_rl_update_v_kernel<<<g_out, b32x8, 0, stream>>>(y_cur, p_t1, p_t6, y_nxt, out_w, out_h, rk);
+                std::swap(y_cur, y_nxt);
+            }
+        }
+
+        /* Stage 9: Fused RL halo-clamp/gamut-safe + Bayer shot noise + soft linear highlight shoulder. */
+        v4_finish_kernel<<<g_out, b32x8, 0, stream>>>(
+            stage8_rgb_in, p_L0, y_cur, p_a0, c_focus, c_skin, d_out_rgb_f32,
+            out_w, out_h, cw, ch,
+            do_rl ? 1 : 0, cfg.rl_halo_cap, cfg.rl_halo_span_frac,
+            cfg.enable_bayer_noise != 0 ? 1 : 0,
+            cfg.noise_sigma_0, cfg.noise_gamma, cfg.noise_read_floor,
+            cfg.noise_gain_r, cfg.noise_gain_g, cfg.noise_gain_b, cfg.noise_luma_frac,
+            cfg.noise_bokeh_mult, cfg.noise_skin_mult,
+            cfg.noise_seed, cfg.x_offset, cfg.y_offset,
+            cfg.highlight_shoulder_enable != 0 ? 1 : 0,
+            cfg.highlight_shoulder_knee,
+            cfg.output_as_srgb != 0 ? 1 : 0);
+        if (cudaGetLastError() != cudaSuccess) return FDIT_OPT_ERR_CUDA;
+
+        if (owned) {
+            const cudaError_t se = cudaStreamSynchronize(stream);
+            wg.synced = true;
+            if (se != cudaSuccess) return FDIT_OPT_ERR_CUDA;
+        }
+        return FDIT_OPT_OK;
+    } catch (const std::bad_alloc&) {
+        return FDIT_OPT_ERR_OOM;
+    } catch (...) {
+        return FDIT_OPT_ERR_INTERNAL;
+    }
+}
+
+/* [V4.1 Fix #7] Upgraded Objective Optical Quality Rubric (finite on all-0, all-1, NaN/Inf!). */
+FDIT_API int32_t fdit_optical_rubric_eval_rgb_f32(
+    const float* host_rgb_f32,
+    int32_t width,
+    int32_t height,
+    int32_t input_is_srgb,
+    const int32_t roi_xyxy[4],
+    int32_t skin_mode,
+    const FditFaceRoi* face_rois,
+    int32_t num_face_rois,
+    FditOpticalRubric* out_rubric)
+{
+    try {
+        if (!host_rgb_f32 || !out_rubric || width <= 0 || height <= 0 ||
+            width > kV4MaxDim || height > kV4MaxDim) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        if (skin_mode < FDIT_SKIN_OFF || skin_mode > FDIT_SKIN_FACE_ROI) return FDIT_OPT_ERR_ARG;
+        if (skin_mode == FDIT_SKIN_FACE_ROI && (num_face_rois < 0 || num_face_rois > kV4MaxRois ||
+                                                (num_face_rois > 0 && !face_rois))) {
+            return FDIT_OPT_ERR_ARG;
+        }
+        int32_t x0 = 0, y0 = 0, x1 = width, y1 = height;
+        if (roi_xyxy) {
+            x0 = std::max(0, std::min(width,  roi_xyxy[0]));
+            y0 = std::max(0, std::min(height, roi_xyxy[1]));
+            x1 = std::max(0, std::min(width,  roi_xyxy[2]));
+            y1 = std::max(0, std::min(height, roi_xyxy[3]));
+            if (x1 <= x0 || y1 <= y0) return FDIT_OPT_ERR_ARG;
+        }
+        std::memset(out_rubric, 0, sizeof(*out_rubric));
+        const int32_t rw = x1 - x0;
+        const int32_t rh = y1 - y0;
+        const size_t n = static_cast<size_t>(rw) * static_cast<size_t>(rh);
+
+        std::vector<float> lr(n), lg(n), lb(n), L(n), A(n), B(n);
+        double sr = 0.0, sg = 0.0, sb = 0.0, hr = 0.0, hg = 0.0, hb = 0.0;
+        size_t hcnt = 0u, clip_hi = 0u;
+        for (int32_t y = 0; y < rh; ++y) {
+            const float* row = host_rgb_f32 + (static_cast<size_t>(y0 + y) * static_cast<size_t>(width) +
+                                               static_cast<size_t>(x0)) * 3u;
+            for (int32_t x = 0; x < rw; ++x) {
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(rw) + static_cast<size_t>(x);
+                float r = clampf_h(row[static_cast<size_t>(x) * 3u + 0u], 0.0f, 1.0f);
+                float g = clampf_h(row[static_cast<size_t>(x) * 3u + 1u], 0.0f, 1.0f);
+                float b = clampf_h(row[static_cast<size_t>(x) * 3u + 2u], 0.0f, 1.0f);
+                if (std::max(r, std::max(g, b)) >= 0.998f) ++clip_hi;
+                if (input_is_srgb) {
+                    r = srgb_to_linear_h(r); g = srgb_to_linear_h(g); b = srgb_to_linear_h(b);
+                }
+                lr[i] = r; lg[i] = g; lb[i] = b;
+                sr += r; sg += g; sb += b;
+                const float Y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                if (Y > 0.42f && std::max(r, std::max(g, b)) < 0.96f) {
+                    hr += r; hg += g; hb += b; ++hcnt;
+                }
+                const float3 ok = rgb_to_oklab_h(r, g, b);
+                L[i] = std::isfinite(ok.x) ? ok.x : 0.0f;
+                A[i] = std::isfinite(ok.y) ? ok.y : 0.0f;
+                B[i] = std::isfinite(ok.z) ? ok.z : 0.0f;
+            }
+        }
+        out_rubric->clip_hi_frac = (n > 0u) ? (static_cast<double>(clip_hi) / static_cast<double>(n)) : 0.0;
+
+        /* 1. True isolated 3x3 cross-channel opposite-sign firefly count (0 FP on vivid leaves/neon!). */
+        int64_t ff_cnt = 0;
+        if (rw >= 3 && rh >= 3) {
+            constexpr float kTol2 = 0.025f * 0.025f;
+            for (int32_t y = 1; y + 1 < rh; ++y) {
+                for (int32_t x = 1; x + 1 < rw; ++x) {
+                    const size_t ci = static_cast<size_t>(y) * static_cast<size_t>(rw) + static_cast<size_t>(x);
+                    const float ac = A[ci], bc = B[ci];
+                    int32_t sim = 0;
+                    float rv[9], gv[9], bv[9];
+                    int k = 0;
+                    for (int32_t dy = -1; dy <= 1; ++dy) {
+                        const size_t ro = static_cast<size_t>(y + dy) * static_cast<size_t>(rw);
+                        for (int32_t dx = -1; dx <= 1; ++dx) {
+                            const size_t j = ro + static_cast<size_t>(x + dx);
+                            const float da = A[j] - ac, db = B[j] - bc;
+                            if (da * da + db * db < kTol2) ++sim;
+                            rv[k] = lr[j]; gv[k] = lg[j]; bv[k] = lb[j]; ++k;
+                        }
+                    }
+                    if (sim >= 3) continue; /* Real colored accent (maple leaf, neon, lip, iris) -> skip! */
+                    const float mr = host_median9(rv);
+                    const float mg = host_median9(gv);
+                    const float mb = host_median9(bv);
+                    const float dr = lr[ci] - mr;
+                    const float dg = lg[ci] - mg;
+                    const float db = lb[ci] - mb;
+                    const bool opp_emerald = (dg > 0.04f && dr < -0.04f);
+                    const bool opp_magenta = (dg < -0.04f && (dr > 0.04f || db > 0.04f));
+                    const bool opp_cyan    = (dr < -0.04f && db > 0.04f);
+                    if (opp_emerald || opp_magenta || opp_cyan) ++ff_cnt;
+                }
+            }
+        }
+        out_rubric->firefly_cnt = ff_cnt;
+
+        /* 2. High-pass chroma moire_ab_std (sigma=8). */
+        std::vector<float> a_lp, b_lp, tmp;
+        host_gauss_sep_f32(A, a_lp, tmp, rw, rh, 8.0f);
+        host_gauss_sep_f32(B, b_lp, tmp, rw, rh, 8.0f);
+        double ma_s = 0.0, ma_ss = 0.0, mb_s = 0.0, mb_ss = 0.0;
+        for (size_t i = 0u; i < n; ++i) {
+            const double da = static_cast<double>(A[i] - a_lp[i]);
+            const double db = static_cast<double>(B[i] - b_lp[i]);
+            ma_s += da; ma_ss += da * da;
+            mb_s += db; mb_ss += db * db;
+        }
+        const double inv_n = (n > 0u) ? (1.0 / static_cast<double>(n)) : 0.0;
+        const double va = std::max(ma_ss * inv_n - (ma_s * inv_n) * (ma_s * inv_n), 0.0);
+        const double vb = std::max(mb_ss * inv_n - (mb_s * inv_n) * (mb_s * inv_n), 0.0);
+        out_rubric->moire_ab_std = std::sqrt(0.5 * (va + vb));
+
+        /* 3. Flat RMS (sigma=12 ramp removed), clump(1.4..4.2)/fine(<1.4), ac1_h, ac1_v, nyquist_pct. */
+        std::vector<float> b12, b14, b42;
+        host_gauss_sep_f32(L, b12, tmp, rw, rh, 12.0f);
+        host_gauss_sep_f32(L, b14, tmp, rw, rh, 1.4f);
+        host_gauss_sep_f32(L, b42, tmp, rw, rh, 4.2f);
+        std::vector<float> hp(n), res(n);
+        double hp_s = 0.0, hp_ss = 0.0, fn_s = 0.0, fn_ss = 0.0, cl_s = 0.0, cl_ss = 0.0, r_s = 0.0;
+        for (size_t i = 0u; i < n; ++i) {
+            const float hv = L[i] - b12[i];
+            const float fv = L[i] - b14[i];
+            const float cv = b14[i] - b42[i];
+            const float rv = L[i] - b42[i];
+            hp[i] = hv; res[i] = rv;
+            hp_s += hv; hp_ss += static_cast<double>(hv) * hv;
+            fn_s += fv; fn_ss += static_cast<double>(fv) * fv;
+            cl_s += cv; cl_ss += static_cast<double>(cv) * cv;
+            r_s  += rv;
+        }
+        const double v_hp = std::max(hp_ss * inv_n - (hp_s * inv_n) * (hp_s * inv_n), 0.0);
+        const double v_fn = std::max(fn_ss * inv_n - (fn_s * inv_n) * (fn_s * inv_n), 0.0);
+        const double v_cl = std::max(cl_ss * inv_n - (cl_s * inv_n) * (cl_s * inv_n), 0.0);
+        const double std_fn = std::sqrt(v_fn);
+        const double std_cl = std::sqrt(v_cl);
+        out_rubric->flat_rms = std::sqrt(v_hp);
+        out_rubric->clump_fine_ratio = (std_fn > 1e-7) ? (std_cl / std_fn) : 0.0;
+
+        const double r_mean = r_s * inv_n;
+        double nh = 0.0, dh0 = 0.0, dh1 = 0.0;
+        for (int32_t y = 0; y < rh; ++y) {
+            const size_t ro = static_cast<size_t>(y) * static_cast<size_t>(rw);
+            for (int32_t x = 0; x + 1 < rw; ++x) {
+                const double u = static_cast<double>(res[ro + static_cast<size_t>(x)]) - r_mean;
+                const double v = static_cast<double>(res[ro + static_cast<size_t>(x + 1)]) - r_mean;
+                nh += u * v; dh0 += u * u; dh1 += v * v;
+            }
+        }
+        out_rubric->ac1_h = (dh0 > 1e-14 && dh1 > 1e-14) ? (nh / std::sqrt(dh0 * dh1)) : 0.0;
+        double nv = 0.0, dv0 = 0.0, dv1 = 0.0;
+        for (int32_t y = 0; y + 1 < rh; ++y) {
+            const size_t r0 = static_cast<size_t>(y) * static_cast<size_t>(rw);
+            const size_t r1 = r0 + static_cast<size_t>(rw);
+            for (int32_t x = 0; x < rw; ++x) {
+                const double u = static_cast<double>(res[r0 + static_cast<size_t>(x)]) - r_mean;
+                const double v = static_cast<double>(res[r1 + static_cast<size_t>(x)]) - r_mean;
+                nv += u * v; dv0 += u * u; dv1 += v * v;
+            }
+        }
+        out_rubric->ac1_v = (dv0 > 1e-14 && dv1 > 1e-14) ? (nv / std::sqrt(dv0 * dv1)) : 0.0;
+        out_rubric->nyquist_pct = host_nyquist_pct(hp, rw, rh);
+
+        /* 4. Gradients on G_0.7(L) -> weave_hf_energy, ESF 10%-90%, halo_overshoot_p90. */
+        std::vector<float> L_g07;
+        host_gauss_sep_f32(L, L_g07, tmp, rw, rh, 0.7f);
+        std::vector<float> gx(n, 0.0f), gy(n, 0.0f), gm(n, 0.0f);
+        double wv_ss = 0.0;
+        for (int32_t y = 1; y + 1 < rh; ++y) {
+            const size_t ro = static_cast<size_t>(y) * static_cast<size_t>(rw);
+            for (int32_t x = 1; x + 1 < rw; ++x) {
+                const size_t i = ro + static_cast<size_t>(x);
+                const float dx = 0.5f * (L_g07[i + 1u] - L_g07[i - 1u]);
+                const float dy = 0.5f * (L_g07[i + static_cast<size_t>(rw)] - L_g07[i - static_cast<size_t>(rw)]);
+                gx[i] = dx; gy[i] = dy;
+                const float m = std::hypot(dx, dy);
+                gm[i] = m;
+                const float u = std::min(std::fabs(dx), std::fabs(dy));
+                wv_ss += static_cast<double>(u) * u;
+            }
+        }
+        out_rubric->weave_hf_energy = std::sqrt(wv_ss * inv_n);
+
+        /* Halo overshoot p90 around strong edges (overshoot outside 3x3 envelope of b14). */
+        std::vector<float> overs;
+        if (rw >= 5 && rh >= 5) {
+            for (int32_t y = 2; y + 2 < rh; ++y) {
+                const size_t ro = static_cast<size_t>(y) * static_cast<size_t>(rw);
+                for (int32_t x = 2; x + 2 < rw; ++x) {
+                    const size_t i = ro + static_cast<size_t>(x);
+                    if (gm[i] < 0.025f) continue;
+                    float lo = b14[i], hi = b14[i];
+                    for (int32_t dy = -1; dy <= 1; ++dy) {
+                        const size_t r2 = static_cast<size_t>(y + dy) * static_cast<size_t>(rw);
+                        for (int32_t dx = -1; dx <= 1; ++dx) {
+                            const float v = b14[r2 + static_cast<size_t>(x + dx)];
+                            lo = std::min(lo, v); hi = std::max(hi, v);
+                        }
+                    }
+                    const float ov = std::max(0.0f, std::max(L[i] - hi, lo - L[i]));
+                    overs.push_back(ov);
+                }
+            }
+        }
+        if (!overs.empty()) {
+            const size_t idx90 = std::min(overs.size() - 1u, (overs.size() * 90u) / 100u);
+            std::nth_element(overs.begin(), overs.begin() + static_cast<ptrdiff_t>(idx90), overs.end());
+            out_rubric->halo_overshoot_p90 = static_cast<double>(overs[idx90]);
+        }
+
+        /* ESF 10%-90% rise width (matching run_v4_optical.measure_esf_10_90). */
+        const int32_t margin = 7;
+        if (rw > 2 * margin + 2 && rh > 2 * margin + 2) {
+            std::vector<float> sub_gm;
+            sub_gm.reserve(static_cast<size_t>(rw - 2 * margin) * static_cast<size_t>(rh - 2 * margin));
+            for (int32_t y = margin; y < rh - margin; ++y) {
+                const size_t ro = static_cast<size_t>(y) * static_cast<size_t>(rw);
+                for (int32_t x = margin; x < rw - margin; ++x) sub_gm.push_back(gm[ro + static_cast<size_t>(x)]);
+            }
+            const size_t p91 = std::min(sub_gm.size() - 1u, (sub_gm.size() * 91u) / 100u);
+            std::nth_element(sub_gm.begin(), sub_gm.begin() + static_cast<ptrdiff_t>(p91), sub_gm.end());
+            const float thr = std::max(sub_gm[p91], 0.025f);
+            struct Cand { int32_t y, x; float nx, ny; };
+            std::vector<Cand> cands;
+            for (int32_t y = margin; y < rh - margin; ++y) {
+                const size_t ro = static_cast<size_t>(y) * static_cast<size_t>(rw);
+                for (int32_t x = margin; x < rw - margin; ++x) {
+                    const float g0 = gm[ro + static_cast<size_t>(x)];
+                    if (g0 < thr) continue;
+                    const float nx = gx[ro + static_cast<size_t>(x)] / std::max(g0, 1e-8f);
+                    const float ny = gy[ro + static_cast<size_t>(x)] / std::max(g0, 1e-8f);
+                    const float gp = host_sample_bilinear(gm, rw, rh, static_cast<float>(x) + nx, static_cast<float>(y) + ny);
+                    const float gn = host_sample_bilinear(gm, rw, rh, static_cast<float>(x) - nx, static_cast<float>(y) - ny);
+                    if (g0 >= gp && g0 >= gn) cands.push_back({y, x, nx, ny});
+                }
+            }
+            const size_t max_c = 400u;
+            const size_t step = (cands.size() > max_c) ? (cands.size() / max_c) : 1u;
+            std::vector<float> widths;
+            float prof[111];
+            for (size_t ci = 0u; ci < cands.size(); ci += step) {
+                const Cand& cd = cands[ci];
+                for (int k = 0; k < 111; ++k) {
+                    const float t = -5.5f + 0.1f * static_cast<float>(k);
+                    prof[k] = host_sample_bilinear(L, rw, rh, static_cast<float>(cd.x) + t * cd.nx,
+                                                   static_cast<float>(cd.y) + t * cd.ny);
+                }
+                int il = 55, ih = 55;
+                while (il > 2 && prof[il - 1] <= prof[il] + 1e-4f) --il;
+                while (ih < 108 && prof[ih + 1] >= prof[ih] - 1e-4f) ++ih;
+                const float vlo = prof[il], vhi = prof[ih];
+                const float jump = vhi - vlo;
+                if (jump < 0.08f) continue;
+                const float l10 = vlo + 0.10f * jump;
+                const float l90 = vlo + 0.90f * jump;
+                auto interp_t = [&](float lv) -> float {
+                    for (int k = il; k < ih; ++k) {
+                        if (prof[k + 1] >= lv) {
+                            const float dn = prof[k + 1] - prof[k];
+                            const float frac = (dn > 1e-7f) ? ((lv - prof[k]) / dn) : 0.0f;
+                            return -5.5f + 0.1f * (static_cast<float>(k) + std::min(std::max(frac, 0.0f), 1.0f));
+                        }
+                    }
+                    return -5.5f + 0.1f * static_cast<float>(ih);
+                };
+                const float w_px = interp_t(l90) - interp_t(l10);
+                if (w_px >= 0.3f && w_px <= 9.0f) widths.push_back(w_px);
+            }
+            out_rubric->esf_edge_count = static_cast<int32_t>(widths.size());
+            if (widths.size() >= 3u) {
+                std::sort(widths.begin(), widths.end());
+                out_rubric->esf_10_90_p20_px = static_cast<double>(widths[(widths.size() * 20u) / 100u]);
+                out_rubric->esf_10_90_med_px = static_cast<double>(widths[widths.size() / 2u]);
+            }
+        }
+
+        /* 5. Skin mask fraction under selected FditSkinMode (exact match to GPU Fix #3!). */
+        if (skin_mode == FDIT_SKIN_FACE_ROI && face_rois && num_face_rois > 0) {
+            size_t scnt = 0u;
+            for (int32_t y = 0; y < rh; ++y) {
+                const float py = static_cast<float>(y0 + y) + 0.5f;
+                for (int32_t x = 0; x < rw; ++x) {
+                    const float px = static_cast<float>(x0 + x) + 0.5f;
+                    float w = 0.0f;
+                    for (int32_t r = 0; r < num_face_rois; ++r) {
+                        const FditFaceRoi& roi = face_rois[r];
+                        const float rx = 0.5f * (roi.x1 - roi.x0);
+                        const float ry = 0.5f * (roi.y1 - roi.y0);
+                        if (rx <= 0.0f || ry <= 0.0f || roi.weight <= 0.0f) continue;
+                        const float dx = (px - 0.5f * (roi.x0 + roi.x1)) / rx;
+                        const float dy = (py - 0.5f * (roi.y0 + roi.y1)) / ry;
+                        const float dist = roi.is_box ? std::max(std::fabs(dx), std::fabs(dy)) : std::hypot(dx, dy);
+                        const float wr = (1.0f - host_smoothstep(0.82f, 1.02f, dist)) *
+                                         std::min(std::max(roi.weight, 0.0f), 1.0f);
+                        w = std::max(w, wr);
+                    }
+                    if (w > 0.5f) ++scnt;
+                }
+            }
+            out_rubric->skin_mask_frac = static_cast<double>(scnt) * inv_n;
+        } else if (skin_mode == FDIT_SKIN_AUTO_WB && n > 0u) {
+            const float mr = std::max(static_cast<float>(sr * inv_n), 1e-4f);
+            const float mg = std::max(static_cast<float>(sg * inv_n), 1e-4f);
+            const float mb = std::max(static_cast<float>(sb * inv_n), 1e-4f);
+            const float my = 0.2126f * mr + 0.7152f * mg + 0.0722f * mb;
+            float gwr = clampf_h(my / mr, 0.55f, 1.80f);
+            float gwg = clampf_h(my / mg, 0.55f, 1.80f);
+            float gwb = clampf_h(my / mb, 0.55f, 1.80f);
+            if (static_cast<double>(hcnt) >= 0.01 * static_cast<double>(n)) {
+                const float hmr = std::max(static_cast<float>(hr / static_cast<double>(hcnt)), 1e-4f);
+                const float hmg = std::max(static_cast<float>(hg / static_cast<double>(hcnt)), 1e-4f);
+                const float hmb = std::max(static_cast<float>(hb / static_cast<double>(hcnt)), 1e-4f);
+                const float hmy = 0.2126f * hmr + 0.7152f * hmg + 0.0722f * hmb;
+                gwr = 0.5f * (gwr + clampf_h(hmy / hmr, 0.55f, 1.80f));
+                gwg = 0.5f * (gwg + clampf_h(hmy / hmg, 0.55f, 1.80f));
+                gwb = 0.5f * (gwb + clampf_h(hmy / hmb, 0.55f, 1.80f));
+            }
+            constexpr float kWbStr = 0.85f;
+            const float gr = 1.0f + kWbStr * (gwr - 1.0f);
+            const float gg = 1.0f + kWbStr * (gwg - 1.0f);
+            const float gb = 1.0f + kWbStr * (gwb - 1.0f);
+            std::vector<float> wsk(n, 0.0f);
+            double wsum = 0.0;
+            for (size_t i = 0u; i < n; ++i) {
+                const float3 ok = rgb_to_oklab_h(
+                    clampf_h(lr[i] * gr, 0.0f, 1.0f),
+                    clampf_h(lg[i] * gg, 0.0f, 1.0f),
+                    clampf_h(lb[i] * gb, 0.0f, 1.0f));
+                const float cab = std::hypot(ok.y, ok.z);
+                const float hue = std::atan2(ok.z, ok.y);
+                const float w = host_smoothstep(0.40f, 0.56f, ok.x) * (1.0f - host_smoothstep(0.92f, 0.98f, ok.x))
+                              * host_smoothstep(0.36f, 0.44f, hue)  * (1.0f - host_smoothstep(0.92f, 1.02f, hue))
+                              * host_smoothstep(0.016f, 0.024f, cab)* (1.0f - host_smoothstep(0.080f, 0.098f, cab))
+                              * host_smoothstep(0.012f, 0.020f, ok.y)
+                              * (1.0f - host_smoothstep(0.012f, 0.028f, gm[i]));
+                wsk[i] = w;
+                wsum += w;
+            }
+            const double wmean = wsum * inv_n;
+            const float damp = (wmean > 0.32) ? static_cast<float>(0.32 / wmean) : 1.0f;
+            size_t scnt = 0u;
+            for (size_t i = 0u; i < n; ++i) {
+                if (wsk[i] * damp > 0.5f) ++scnt;
+            }
+            out_rubric->skin_mask_frac = static_cast<double>(scnt) * inv_n;
+        }
+
+        /* Final finiteness guarantee across every single output double! */
+        auto zf = [](double& v) { if (!std::isfinite(v)) v = 0.0; };
+        zf(out_rubric->moire_ab_std);
+        zf(out_rubric->flat_rms);
+        zf(out_rubric->clump_fine_ratio);
+        zf(out_rubric->ac1_h);
+        zf(out_rubric->ac1_v);
+        zf(out_rubric->esf_10_90_p20_px);
+        zf(out_rubric->esf_10_90_med_px);
+        zf(out_rubric->nyquist_pct);
+        zf(out_rubric->weave_hf_energy);
+        zf(out_rubric->skin_mask_frac);
+        zf(out_rubric->halo_overshoot_p90);
+        zf(out_rubric->clip_hi_frac);
+        return FDIT_OPT_OK;
+    } catch (const std::bad_alloc&) {
+        return FDIT_OPT_ERR_OOM;
+    } catch (...) {
+        return FDIT_OPT_ERR_INTERNAL;
     }
 }
 
