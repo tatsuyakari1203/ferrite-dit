@@ -191,6 +191,30 @@ static bool env_flag_enabled(const char* name) {
 #endif
 }
 
+/* Phase F2-bidir: FDIT_FLUX2_REF_MODE=bidir (case-insensitive) opts FLUX.2 reference conditioning into
+ * the ComfyUI default_ref_method="index" mode: full bidirectional attention over [txt, img, ref] at
+ * t=timestep. Read DYNAMICALLY (not static const) so callers can flip it per-process. Default (unset
+ * or "kv") keeps the Phase L-1a causal KV prefill bit-for-bit unchanged. */
+static bool env_flux2_ref_bidir() {
+    char buf[16] = {};
+#ifdef _WIN32
+    DWORD n = GetEnvironmentVariableA("FDIT_FLUX2_REF_MODE", buf, static_cast<DWORD>(sizeof(buf)));
+    if (n == 0 || n >= sizeof(buf)) return false;
+#else
+    const char* v = getenv("FDIT_FLUX2_REF_MODE");
+    if (!v) return false;
+    size_t i = 0;
+    for (; v[i] != '\0' && i + 1 < sizeof(buf); ++i) buf[i] = v[i];
+    if (v[i] != '\0') return false; /* truncated => cannot be "bidir" */
+#endif
+    const char lit[6] = {'b', 'i', 'd', 'i', 'r', '\0'};
+    for (int k = 0;; ++k) {
+        const int a = tolower(static_cast<unsigned char>(buf[k]));
+        if (a != static_cast<int>(lit[k])) return false;
+        if (a == 0) return true;
+    }
+}
+
 static int32_t env_int_value(const char* name, int32_t default_val) {
     char buf[32] = {};
 #ifdef _WIN32
@@ -1296,6 +1320,11 @@ struct FditFlux3Engine {
     size_t   ref_blk_bytes = 0;
     bool     ref_kv_offloaded = false;
     uint64_t ref_kv_gen = 0;
+    /* Phase F2-bidir: FLUX.2 bidirectional t=timestep reference conditioning (opt-in via
+     * FDIT_FLUX2_REF_MODE=bidir). ref_n_tok stays 0 in this mode (no causal KV bank). */
+    int32_t f2_bidir_ref_n_tok = 0;
+    void*   d_f2_ref_raw = nullptr;   /* BF16 [f2_bidir_ref_n_tok, in_ch] row-major transposed patches */
+    std::vector<float> h_f2_ref_pos;  /* [f2_bidir_ref_n_tok * 4]: (scale*(ri+1), r, c, 0.0f) */
     /* Phase S1-b: Untwist RoPE config (default beta=0.0 -> bit-exact L-1a!) */
     float    ref_untwist_beta = 0.0f;
     float    ref_untwist_hf_frac = 1.0f;
@@ -1877,6 +1906,11 @@ struct FditFlux3Engine {
         ref_blk_bytes = 0;
         ref_kv_offloaded = false;
         ref0_h = 0; ref0_w = 0; ref0_tok = 0;   /* FM-36: ref[0] dims cleared with the KV bank */
+        /* Phase F2-bidir: bidirectional ref bank teardown (~FditFlux3Engine calls clear_ref_kv -> 0 B VRAM leak). */
+        if (d_f2_ref_raw) { (void)cudaFree(d_f2_ref_raw); d_f2_ref_raw = nullptr; }
+        h_f2_ref_pos.clear();
+        f2_bidir_ref_n_tok = 0;
+        cached_pos_r = -1;
         ++ref_kv_gen;
         fbc_valid = false;
         fbc_consec = 0;
@@ -4426,10 +4460,13 @@ FDIT_API int32_t fdit_flux3_forward(
     if (!eng || !x_in_bf16 || !out_bf16 || lat_h <= 0 || lat_w <= 0 || txt_len <= 0) return -1;
     if (!isfinite(timestep_f32) || (eng->flow_map && !isfinite(next_sigma_f32))) return -1;
     const int32_t f3_n_ref = (eng->arch == FDIT_ARCH_FLUX3) ? eng->f3_ref_n_tok : 0;
+    /* Phase F2-bidir: FLUX.2 bidirectional ref tokens join the joint sequence at t=timestep. */
+    const int32_t f2_bidir_ref = (eng->arch == FDIT_ARCH_FLUX2) ? eng->f2_bidir_ref_n_tok : 0;
     int64_t n_img64 = static_cast<int64_t>(lat_h) * lat_w;
-    if (n_img64 > 262144 || n_img64 + static_cast<int64_t>(f3_n_ref) + static_cast<int64_t>(txt_len) > 300000) return -2;
+    if (n_img64 > 262144 || n_img64 + static_cast<int64_t>(f2_bidir_ref) + static_cast<int64_t>(f3_n_ref) + static_cast<int64_t>(txt_len) > 300000) return -2;
     int32_t n_img = static_cast<int32_t>(n_img64);
-    int32_t n_tot = n_img + f3_n_ref + txt_len;
+    const int32_t n_img_eff = n_img + f2_bidir_ref;
+    int32_t n_tot = n_img_eff + f3_n_ref + txt_len;
 
     try {
         if (eng->concept_enabled && eng->concept_mode == FDIT_CONCEPT_MODE_PROMPT_SPANS) {
@@ -4455,7 +4492,7 @@ FDIT_API int32_t fdit_flux3_forward(
             eng->concept_detached_len > req_txt_scr) {
             req_txt_scr = eng->concept_detached_len;
         }
-        if (!eng->ensure_scratch(n_img, req_txt_scr, f3_n_ref)) return -3;
+        if (!eng->ensure_scratch(n_img_eff, req_txt_scr, f3_n_ref)) return -3;
         if (eng->arch == FDIT_ARCH_FLUX2 && eng->ref_n_tok > 0) {
             if (n_tot + eng->ref_n_tok > 1048576) return -2;
             if (!eng->ensure_sage_ws(n_tot + eng->ref_n_tok)) return -3;
@@ -4509,7 +4546,7 @@ FDIT_API int32_t fdit_flux3_forward(
             lat_h, lat_w, txt_len, eng->attn_mode,
             float_bits(eng->sparge_k_sim),
             eng->sol_keep_boundary ? 1 : 0, want_nv_1pass ? 1 : 0, cur_fuse_flags,
-            (eng->arch == FDIT_ARCH_FLUX2) ? eng->ref_n_tok : eng->f3_ref_n_tok,
+            (eng->arch == FDIT_ARCH_FLUX2) ? (eng->ref_n_tok > 0 ? eng->ref_n_tok : eng->f2_bidir_ref_n_tok) : eng->f3_ref_n_tok,
             (eng->arch == FDIT_ARCH_FLUX2) ? eng->ref_kv_gen : eng->f3_ref_gen,
             eng->dype_enabled ? 1 : 0,
             (eng->arch == FDIT_ARCH_FLUX2 && eng->nag_enabled) ? 1 : 0,
@@ -4533,7 +4570,12 @@ FDIT_API int32_t fdit_flux3_forward(
                  * aligned (FORCE_FIRST, or AUTO_ALIGNED with matching latent dims), clamped to the
                  * ref cache length so the tag range can never exceed [n_tot, n_tot+n_ref). */
                 int32_t r0lo = 0, r0hi = 0;
-                if (eng->ref_n_tok > 0 && eng->eraser_ref_aligned()) {
+                if (f2_bidir_ref > 0 && eng->eraser_ref_aligned()) {
+                    /* Phase F2-bidir: ref tokens live INSIDE the joint sequence at
+                     * [txt_len + n_img, txt_len + n_img_eff); tag width clamped by the mask length. */
+                    r0lo = txt_len + n_img;
+                    r0hi = r0lo + std::min(eng->ref0_tok, std::min(f2_bidir_ref, n_img));
+                } else if (eng->ref_n_tok > 0 && eng->eraser_ref_aligned()) {
                     r0lo = n_tot;
                     /* FM-36 P0-1: the kernel indexes d_mask[j - r0_lo] over [r0_lo, r0_hi), so the
                      * tag width must never exceed the mask length (n_img == lat_h*lat_w on an
@@ -4545,7 +4587,8 @@ FDIT_API int32_t fdit_flux3_forward(
             }
         }
         if (eng->cached_pos_h != lat_h || eng->cached_pos_w != lat_w || eng->cached_pos_t != txt_len ||
-            (eng->arch == FDIT_ARCH_FLUX3 && (eng->cached_pos_r != f3_n_ref || eng->cached_pos_rgen != eng->f3_ref_gen))) {
+            (eng->arch == FDIT_ARCH_FLUX3 && (eng->cached_pos_r != f3_n_ref || eng->cached_pos_rgen != eng->f3_ref_gen)) ||
+            (eng->arch == FDIT_ARCH_FLUX2 && (eng->cached_pos_r != f2_bidir_ref || eng->cached_pos_rgen != eng->ref_kv_gen))) {
             eng->nv_ts_valid = false;
             eng->fbc_valid = false;
             eng->fbc_consec = 0;
@@ -4748,7 +4791,8 @@ FDIT_API int32_t fdit_flux3_forward(
                 if (e != cudaSuccess) return -13;
             }
 
-            if (eng->cached_pos_h != lat_h || eng->cached_pos_w != lat_w || eng->cached_pos_t != txt_len) {
+            if (eng->cached_pos_h != lat_h || eng->cached_pos_w != lat_w || eng->cached_pos_t != txt_len ||
+                eng->cached_pos_r != f2_bidir_ref || eng->cached_pos_rgen != eng->ref_kv_gen) {
                 std::vector<float> h_pos(static_cast<size_t>(n_tot) * 4u, 0.0f);
                 for (int32_t t = 0; t < txt_len; ++t) {
                     h_pos[static_cast<size_t>(t) * 4u + 3u] = static_cast<float>(t);
@@ -4760,6 +4804,12 @@ FDIT_API int32_t fdit_flux3_forward(
                         h_pos[idx + 2u] = static_cast<float>(c);
                     }
                 }
+                /* Phase F2-bidir: ref positions occupy [txt_len + n_img, txt_len + n_img_eff). */
+                if (f2_bidir_ref > 0) {
+                    memcpy(h_pos.data() + static_cast<size_t>(txt_len + n_img) * 4u,
+                           eng->h_f2_ref_pos.data(),
+                           static_cast<size_t>(f2_bidir_ref) * 4u * sizeof(float));
+                }
                 /* #322 P1: stream-ordered async copy + sync before vector destruction */
                 e = cudaMemcpyAsync(eng->d_pos_joint, h_pos.data(), h_pos.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
                 if (e != cudaSuccess) return -15;
@@ -4768,9 +4818,13 @@ FDIT_API int32_t fdit_flux3_forward(
                 eng->cached_pos_h = lat_h;
                 eng->cached_pos_w = lat_w;
                 eng->cached_pos_t = txt_len;
+                eng->cached_pos_r = f2_bidir_ref;
+                eng->cached_pos_rgen = eng->ref_kv_gen;
             }
 
-            const size_t img_bytes = static_cast<size_t>(n_img) * static_cast<size_t>(eng->H) * 2u;
+            /* Phase F2-bidir: img region spans target + bidir ref rows; FBC tracks target rows only. */
+            const size_t img_bytes = static_cast<size_t>(n_img_eff) * static_cast<size_t>(eng->H) * 2u;
+            const size_t target_img_bytes = static_cast<size_t>(n_img) * static_cast<size_t>(eng->H) * 2u;
             const size_t txt_bytes = static_cast<size_t>(txt_len) * static_cast<size_t>(eng->H) * 2u;
             const bool need_txt = !reuse_txt || !eng->txt_cache_valid || eng->cached_txt_len != txt_len;
             eng->last_txt_ms = 0.0;
@@ -4804,6 +4858,15 @@ FDIT_API int32_t fdit_flux3_forward(
 
             e = fdit_transpose_2d_bf16(x_in_bf16, eng->d_patch_tmp, eng->in_ch, n_img, stream);
             if (e != cudaSuccess) return -30;
+            /* Phase F2-bidir: append pre-transposed ref patches after the target image rows. */
+            if (f2_bidir_ref > 0) {
+                e = cudaMemcpyAsync(static_cast<uint8_t*>(eng->d_patch_tmp) +
+                                    static_cast<size_t>(n_img) * static_cast<size_t>(eng->in_ch) * 2u,
+                                    eng->d_f2_ref_raw,
+                                    static_cast<size_t>(f2_bidir_ref) * static_cast<size_t>(eng->in_ch) * 2u,
+                                    cudaMemcpyDeviceToDevice, stream);
+                if (e != cudaSuccess) return -30;
+            }
 
             auto f2_body = [&](cudaStream_t st) -> int32_t {
                 cudaError_t be = cudaMemcpyAsync(eng->d_txt_states, eng->d_txt_in_cache, txt_bytes, cudaMemcpyDeviceToDevice, st);
@@ -4819,7 +4882,7 @@ FDIT_API int32_t fdit_flux3_forward(
                     if (be != cudaSuccess) return -19;
                 }
                 be = fdit_bf16_gemm_bf16(eng->lt, eng->d_patch_tmp, eng->emb_in_img.w, eng->d_img_tok,
-                                         eng->lt_ws, eng->lt_ws_bytes, n_img, eng->H, eng->in_ch, st);
+                                         eng->lt_ws, eng->lt_ws_bytes, n_img_eff, eng->H, eng->in_ch, st);
                 if (be != cudaSuccess) return -31;
 
                 be = eng->compute_mod(eng->d_vec_img, eng->early_mod_img,  eng->d_mod_ei, st); if (be != cudaSuccess) return -32;
@@ -4855,7 +4918,7 @@ FDIT_API int32_t fdit_flux3_forward(
                         if (be != cudaSuccess) return -40 - i;
                     }
                     eng->eraser_attn_fire = eng->eraser_e_tap(eng->eraser_eff_mask, i);
-                    be = eng->run_f2_double_block(eng->f2_double_blocks[static_cast<size_t>(i)], txt_len, n_img, i < 2, st, kv_p, n_ref, (n_dst == 0 && i == n_dres - 1));
+                    be = eng->run_f2_double_block(eng->f2_double_blocks[static_cast<size_t>(i)], txt_len, n_img_eff, i < 2, st, kv_p, n_ref, (n_dst == 0 && i == n_dres - 1));
                     if (be != cudaSuccess) return -40 - i;
                     if (concept_step_active) {
                         const bool c_tap = (i < 64) && (((eng->concept_eff_mask >> i) & 1ULL) != 0ULL);
@@ -4898,7 +4961,7 @@ FDIT_API int32_t fdit_flux3_forward(
                             if (be != cudaSuccess) return -40 - gi;
                         }
                         eng->eraser_attn_fire = eng->eraser_e_tap(eng->eraser_eff_mask, gi);
-                        be = eng->run_f2_double_block(tmp, txt_len, n_img, gi < 2, st, kv_p, n_ref, (si == n_dst - 1));
+                        be = eng->run_f2_double_block(tmp, txt_len, n_img_eff, gi < 2, st, kv_p, n_ref, (si == n_dst - 1));
                         if (be != cudaSuccess) return -40 - gi;
                         if (concept_step_active) {
                             const bool c_tap = (gi < 64) && (((eng->concept_eff_mask >> gi) & 1ULL) != 0ULL);
@@ -4979,7 +5042,7 @@ FDIT_API int32_t fdit_flux3_forward(
                     }
                     prev_deferred_f2 = defer_out;
                     if (fbc_active && i == 0) {
-                        be = fbc_eval_after_b0(f2_img_joint, img_bytes, need_txt, fbc_skipped, fbc_record, st);
+                        be = fbc_eval_after_b0(f2_img_joint, target_img_bytes, need_txt, fbc_skipped, fbc_record, st);
                         if (be != cudaSuccess) return -198;
                         if (fbc_skipped) break;
                         if (n_ref > 0 && kvi + 1 < kv_tot_blks) {
@@ -5039,7 +5102,7 @@ FDIT_API int32_t fdit_flux3_forward(
                         be = eng->streamer.release(cur, st);
                         if (be != cudaSuccess) return -100 - gi;
                         if (defer_pf) {
-                            be = fbc_eval_after_b0(f2_img_joint, img_bytes, need_txt, fbc_skipped, fbc_record, st);
+                            be = fbc_eval_after_b0(f2_img_joint, target_img_bytes, need_txt, fbc_skipped, fbc_record, st);
                             if (be != cudaSuccess) return -198;
                             if (fbc_skipped) break;
                             if (!eng->stream_sync_mode && si + 1 < n_sst) {
@@ -5733,13 +5796,105 @@ FDIT_API int32_t fdit_flux2_set_ref_latents(
     const float scale = (ref_index_scale > 0.0f) ? ref_index_scale : 10.0f;
 
     int64_t n_ref64 = 0;
+    int64_t max_hw = 0;
     for (int32_t i = 0; i < num_refs; ++i) {
         if (!ref_latents_bf16[i] || ref_h[i] <= 0 || ref_w[i] <= 0 || ref_h[i] > 1024 || ref_w[i] > 1024)
             return -1;
-        n_ref64 += static_cast<int64_t>(ref_h[i]) * static_cast<int64_t>(ref_w[i]);
+        if (is_device_ptr != 0 && (reinterpret_cast<uintptr_t>(ref_latents_bf16[i]) & 1u) != 0u) return -2;
+        const int64_t hw = static_cast<int64_t>(ref_h[i]) * static_cast<int64_t>(ref_w[i]);
+        if (hw > max_hw) max_hw = hw;
+        n_ref64 += hw;
         if (n_ref64 > 262144) return -2;
     }
     const int32_t n_ref = static_cast<int32_t>(n_ref64);
+
+    /* Phase F2-bidir: opt-in bidirectional t=timestep ref mode (FDIT_FLUX2_REF_MODE=bidir).
+     * Mirrors ComfyUI default_ref_method="index": refs join the joint sequence at t=timestep;
+     * NO causal KV bank is built (ref_n_tok stays 0 so save/load_ref_kv see an empty bank). */
+    if (env_flux2_ref_bidir()) {
+        try {
+            if (engine->lt_warmup_thread.joinable()) engine->lt_warmup_thread.join();
+            engine->clear_ref_kv();
+
+            const size_t raw_bytes = static_cast<size_t>(n_ref) * static_cast<size_t>(engine->in_ch) * 2u;
+            void* d_stage = nullptr;
+            struct BidirRefCleanup {
+                FditFlux3Engine* eng;
+                void** stage;
+                cudaStream_t st;
+                bool sync_needed = false;
+                bool keep = false;
+                ~BidirRefCleanup() {
+                    if (sync_needed) (void)cudaStreamSynchronize(st);
+                    if (*stage) { (void)cudaFree(*stage); *stage = nullptr; }
+                    if (!keep) eng->clear_ref_kv(); /* frees d_f2_ref_raw, clears h_f2_ref_pos,
+                                                     * resets ref0 dims + cached_pos_r (0 B VRAM leak). */
+                }
+            } guard{engine, &d_stage, stream, false, false};
+
+            if (cudaMalloc(&engine->d_f2_ref_raw, raw_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return -3;
+            }
+            if (is_device_ptr == 0) {
+                const size_t stage_bytes = static_cast<size_t>(max_hw) * static_cast<size_t>(engine->in_ch) * 2u;
+                if (cudaMalloc(&d_stage, stage_bytes) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return -3;
+                }
+            }
+
+            engine->h_f2_ref_pos.assign(static_cast<size_t>(n_ref) * 4u, 0.0f);
+            guard.sync_needed = true;
+            size_t tok_off = 0;
+            for (int32_t ri = 0; ri < num_refs; ++ri) {
+                const int32_t rh = ref_h[ri];
+                const int32_t rw = ref_w[ri];
+                const int32_t rhw = rh * rw;
+                /* FM-36: track ref[0] latent dims for eraser suppress_ref alignment checks. */
+                if (ri == 0) { engine->ref0_h = rh; engine->ref0_w = rw; engine->ref0_tok = rhw; }
+                const float axis0 = scale * static_cast<float>(ri + 1);
+                size_t pidx = tok_off * 4u;
+                for (int32_t r = 0; r < rh; ++r) {
+                    for (int32_t c = 0; c < rw; ++c) {
+                        engine->h_f2_ref_pos[pidx + 0u] = axis0;
+                        engine->h_f2_ref_pos[pidx + 1u] = static_cast<float>(r);
+                        engine->h_f2_ref_pos[pidx + 2u] = static_cast<float>(c);
+                        engine->h_f2_ref_pos[pidx + 3u] = 0.0f;
+                        pidx += 4u;
+                    }
+                }
+                const void* src_dev = ref_latents_bf16[ri];
+                if (is_device_ptr == 0) {
+                    const size_t nb = static_cast<size_t>(rhw) * static_cast<size_t>(engine->in_ch) * 2u;
+                    if (cudaMemcpyAsync(d_stage, ref_latents_bf16[ri], nb, cudaMemcpyHostToDevice, stream) != cudaSuccess)
+                        return -4;
+                    src_dev = d_stage;
+                }
+                uint8_t* dst_raw = static_cast<uint8_t*>(engine->d_f2_ref_raw) +
+                                   tok_off * static_cast<size_t>(engine->in_ch) * 2u;
+                if (fdit_transpose_2d_bf16(src_dev, dst_raw, engine->in_ch, rhw, stream) != cudaSuccess)
+                    return -7;
+                tok_off += static_cast<size_t>(rhw);
+            }
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return -6;
+            guard.sync_needed = false;
+
+            engine->f2_bidir_ref_n_tok = n_ref;   /* ref_n_tok stays 0: no causal KV bank in bidir mode */
+            ++engine->ref_kv_gen;
+            engine->cached_pos_r = -1;
+            engine->invalidate_graph();
+            engine->nv_ts_valid = false;
+            engine->fbc_valid = false;
+            engine->fbc_consec = 0;
+            guard.keep = true;
+            return 0;
+        } catch (...) {
+            engine->clear_ref_kv();
+            return -99;
+        }
+    }
+
     const int32_t n_dres = static_cast<int32_t>(engine->f2_double_blocks.size());
     const int32_t n_dst  = static_cast<int32_t>(engine->f2_double_streamed.size());
     const int32_t n_sres = static_cast<int32_t>(engine->f2_single_blocks.size());
