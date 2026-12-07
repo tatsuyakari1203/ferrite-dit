@@ -5,14 +5,16 @@
 #include <stdint.h>
 #include <cuda_runtime.h>
 
-#ifdef _WIN32
-  #ifdef FERRITE_DIT_BUILD_DLL
-    #define FDIT_API __declspec(dllexport)
+#ifndef FDIT_API
+  #ifdef _WIN32
+    #ifdef FERRITE_DIT_BUILD_DLL
+      #define FDIT_API __declspec(dllexport)
+    #else
+      #define FDIT_API __declspec(dllimport)
+    #endif
   #else
-    #define FDIT_API __declspec(dllimport)
+    #define FDIT_API __attribute__((visibility("default")))
   #endif
-#else
-  #define FDIT_API __attribute__((visibility("default")))
 #endif
 
 #ifdef __cplusplus
@@ -376,6 +378,85 @@ FDIT_API int32_t fdit_flux3_forward(
     void* out_bf16,
     cudaStream_t stream);
 
+/* Phase L-1a: Prefill & cache post-RoPE [K, V] states for one or more FLUX.2 reference latents
+ * (exact BFL flux2 causal_attn_fn semantics: reference tokens attend ONLY to reference tokens at t=0;
+ * subsequent fdit_flux3_forward calls attend [txt, img] -> [txt, img, ref_0, ..., ref_{K-1}]).
+ *   - ref_latents_bf16[i]: [1, 128, ref_h[i], ref_w[i]] NCHW BF16 (host if is_device_ptr==0, else device).
+ *   - ref_index_scale: RoPE axis-0 spacing between refs (pass <= 0.0f for official FLUX.2 default 10.0f).
+ *   - Auto-selects GPU-resident KV cache or double-buffered pinned-host offload (override via
+ *     FDIT_KV_HOST_OFFLOAD=1 or =0). Calling with num_refs==0 clears the KV cache.
+ *   - Supported on FDIT_ARCH_FLUX2 only. Returns 0 on success, negative on error. */
+FDIT_API int32_t fdit_flux2_set_ref_latents(
+    FditFlux3Engine* engine,
+    const void* const* ref_latents_bf16,
+    const int32_t* ref_h,
+    const int32_t* ref_w,
+    int32_t num_refs,
+    int32_t is_device_ptr,
+    float ref_index_scale,
+    cudaStream_t stream);
+
+/* Release all cached reference KV buffers (device + pinned host) and return to normal T2I/I2I. */
+FDIT_API void fdit_flux2_clear_ref_kv(FditFlux3Engine* engine);
+
+/* Phase S1-b: Enable/disable DyPE dynamic spectral 2D-RoPE (arXiv:2510.20766) for native 1.5K-2K.
+ * Updates a fixed 192 B device LUT before cudaGraphLaunch (0.00 ms overhead, 0 CUDA-Graph recapture!).
+ *   - enable: 0 = OFF (bit-exact default), 1 = ON.
+ *   - base_lat_h / base_lat_w: anchor latent grid (<= 0 -> 64x64 = 1024x1024 px).
+ *   - strength: blend in [0, 2] (<= 0 -> 1.0); exponent: time decay (<= 0 -> 2.0).
+ *   - reset_t: resets kappa=1.0 (native RoPE) for timestep <= reset_t (<= 0 -> 0.35). */
+FDIT_API void fdit_flux3_set_dype(
+    FditFlux3Engine* engine,
+    int32_t enable,
+    int32_t base_lat_h,
+    int32_t base_lat_w,
+    float strength,
+    float exponent,
+    float reset_t);
+
+/* Phase S1-b: Configure Untwist RoPE (arXiv:2602.05013) applied to reference K spatial axes (y,x)
+ * during subsequent fdit_flux2_set_ref_latents() calls (runs BEFORE storage / smoothing).
+ *   - beta: 0.0 = exact layout lock (default, bit-exact Phase L-1a), 1.0 = full 2D spatial untwist.
+ *   - high_freq_frac: fraction of highest spatial RoPE frequency bands in (0, 1] (<= 0 -> 1.0). */
+FDIT_API void fdit_flux2_set_ref_untwist(
+    FditFlux3Engine* engine,
+    float beta,
+    float high_freq_frac);
+
+/* Phase S1-b: Persistent cross-shot .fditkv KV-cache bank (atomic .tmp -> rename, mmap reload).
+ * Saves/loads flat per-block [N_ref, 2*H] BF16 slices with versioned header, arch_hash & checksum.
+ * Returns 0 on success, negative on error. */
+FDIT_API int32_t fdit_flux2_save_ref_kv(
+    const FditFlux3Engine* engine,
+    const char* path);
+
+FDIT_API int32_t fdit_flux2_load_ref_kv(
+    FditFlux3Engine* engine,
+    const char* path,
+    cudaStream_t stream);
+
+/* Phase S1-b: Normalized Attention Guidance (NAG, arXiv:2505.21179) — native 4-step negative prompt
+ * via a separate lightweight N_neg <= 128 micro-FA2 cross-attention pass (0 overhead when OFF;
+ * zero bloat on SageAttention inner MMA registers!).
+ *   - neg_txt_bf16: [1, neg_len, txt_in_dim] BF16 (host if is_device_ptr==0, else device).
+ *     Pass NULL, neg_len==0, or nag_scale<=1.0f to disable & free NAG buffers.
+ *   - nag_scale: guidance scale (> 1.0f, e.g. 5.0..11.0; 1.0 = identity).
+ *   - nag_tau:   per-head L1 norm-ratio clamp (<= 0 -> 2.5f).
+ *   - nag_alpha: convex blend weight in (0, 1] (<= 0 -> 0.20f).
+ *   - pos_active_len: active non-pad token count in positive prompt (<= 0 -> min(txt_len, 128)). */
+FDIT_API int32_t fdit_flux2_set_nag(
+    FditFlux3Engine* engine,
+    const void* neg_txt_bf16,
+    int32_t neg_len,
+    int32_t is_device_ptr,
+    float nag_scale,
+    float nag_tau,
+    float nag_alpha,
+    int32_t pos_active_len,
+    cudaStream_t stream);
+
+FDIT_API void fdit_flux2_clear_nag(FditFlux3Engine* engine);
+
 FDIT_API void fdit_flux3_destroy(FditFlux3Engine* engine);
 
 /* ---- Phase G Standalone Zero-Python Hann Tiled BF16 FLUX.2/FLUX.3 VAE Decoder ---- */
@@ -427,8 +508,129 @@ FDIT_API int fdit_euler_step_f32_bf16(float* x_f32, const void* vel_bf16,
                                       void* x_next_bf16, float dt,
                                       int64_t n, cudaStream_t stream);
 
+/* Phase S1-b: Masked GPU Euler step supporting Differential Diffusion (per-pixel sigma_start[hw]
+ * in [0,1]: keeps x_t = (1-next_sigma)*x_src + next_sigma*noise while next_sigma > mask[p] or
+ * mask[p] <= 0) and optional spatially-masked Detail Daemon velocity blend (vel + dm*(vel_d-vel)).
+ * All optional pointers may be NULL. Capture-safe, NCHW layout [channels, hw]. */
+FDIT_API int fdit_euler_step_masked_f32_bf16(
+    float* x_f32,
+    const void* vel_bf16,
+    const void* vel_detail_bf16,   /* nullable */
+    const float* detail_mask_f32,  /* nullable [hw] device F32 */
+    const void* x_src_bf16,        /* nullable [channels, hw] clean source latent */
+    const void* noise_bf16,        /* nullable [channels, hw] initial unit noise eps */
+    const float* diff_mask_f32,    /* nullable [hw] device F32 sigma_start in [0, 1] */
+    void* x_next_bf16,             /* nullable [channels, hw] */
+    float dt,
+    float next_sigma,
+    int32_t channels,
+    int32_t hw,
+    cudaStream_t stream);
+
+/* ---- Phase S0-a Native Zero-Python Qwen3 / Llama Dense Transformer Text Encoder ---- */
+
+typedef struct fdit_qwen3_te fdit_qwen3_te_t;
+
+#define FDIT_TE_MODE_AUTO      0  /* resident if free VRAM >= weights + 1.5 GiB, else stream */
+#define FDIT_TE_MODE_RESIDENT  1  /* keep active layers 0..num_layers_active-1 on GPU */
+#define FDIT_TE_MODE_STREAM    2  /* 2-slot DoubleBufBlockStreamer (< 350 MiB peak VRAM!) */
+
+#define FDIT_TE_DTYPE_BF16     0
+#define FDIT_TE_DTYPE_FP16     1
+#define FDIT_TE_DTYPE_FP8      2
+#define FDIT_TE_DTYPE_NVFP4    3
+#define FDIT_TE_DTYPE_INT8     4
+#define FDIT_TE_DTYPE_W4A8     5
+
+typedef struct FditQwen3TeInfo {
+    int32_t vocab_size;
+    int32_t hidden_size;
+    int32_t num_layers_total;      /* total layers present in checkpoint (e.g. 36) */
+    int32_t num_layers_active;     /* loaded & executed layers 0..max_extract-1 (e.g. 27, -25%!) */
+    int32_t q_heads;
+    int32_t kv_heads;
+    int32_t head_dim;
+    int32_t q_dim;                 /* q_heads * head_dim (4096 on Qwen3-4B where hidden_size=2560) */
+    int32_t kv_dim;                /* kv_heads * head_dim (1024 on Qwen3-4B & 8B) */
+    int32_t intermediate_size;
+    int32_t has_qk_norm;           /* 1 for Qwen3, 0 for Llama / Mistral-3 */
+    int32_t num_extract;           /* number of extracted hidden states K (e.g. 3 for {9,18,27}) */
+    int32_t out_dim;               /* num_extract * hidden_size (7680 for 4B, 12288 for 8B) */
+    int32_t active_mode;           /* resolved FDIT_TE_MODE_RESIDENT (1) or FDIT_TE_MODE_STREAM (2) */
+    int32_t is_loaded;             /* 1 if GPU resources allocated, 0 after fdit_qwen3_te_unload() */
+    int32_t embed_dtype;           /* FDIT_TE_DTYPE_* of CPU-mmapped embed_tokens table */
+    int32_t embed_convrot;         /* 1 if embed_tokens uses Regular FWHT-256 ConvRot */
+    int32_t nvfp4_linears;         /* active linear count by format across layers 0..active-1 */
+    int32_t fp8_linears;
+    int32_t bf16_linears;
+    int32_t fp16_linears;
+    int32_t int8_linears;
+    int32_t w4a8_linears;
+    int32_t native_nvfp4_hw;       /* 1 if cc >= 120 FP4 Tensor Cores active, 0 if BF16 dequant fallback */
+    float   rope_theta;
+    float   rms_norm_eps;
+    size_t  weights_vram_bytes;    /* resident arena or 2 streaming slots (0 when unloaded) */
+    size_t  scratch_vram_bytes;    /* activation + workspace VRAM (0 when unloaded) */
+    size_t  pinned_host_bytes;     /* pinned host layer staging bytes (stream mode) */
+    double  load_ms;
+    double  encode_ms;
+} FditQwen3TeInfo;
+
+/* Create Qwen3 / Llama dense Transformer text encoder from a .safetensors checkpoint.
+ *   - mode: FDIT_TE_MODE_AUTO (0), FDIT_TE_MODE_RESIDENT (1), or FDIT_TE_MODE_STREAM (2).
+ *   - extract_layers: HF / ComfyUI hidden_states indices (0 = raw embed_tokens, k = output after
+ *     0-based layer k-1). Pass NULL / num_extract == 0 for FLUX.2 Klein default {9, 18, 27}
+ *     (loads & runs only layers 0..26, skipping blocks 27..35, model.norm, and lm_head!).
+ *   - embed_tokens stays CPU-mmapped (0 B GPU VRAM).
+ * Returns 0 on success, negative error code on failure. */
+FDIT_API int32_t fdit_qwen3_te_create(
+    const char* safetensors_path,
+    int32_t mode,
+    const int32_t* extract_layers,
+    int32_t num_extract,
+    fdit_qwen3_te_t** out_te);
+
+FDIT_API int32_t fdit_qwen3_te_get_info(
+    const fdit_qwen3_te_t* te,
+    FditQwen3TeInfo* out_info);
+
+/* Encode token_ids_host[seq_len] (int32) -> out_bf16[1, seq_len, num_extract * hidden_size] BF16.
+ *   - attn_mask_host: optional uint8[seq_len] (1 = valid key, 0 = masked pad key), or NULL (all 1).
+ *     Every query qi attends to keys ki <= qi with attn_mask[ki] != 0 (right-padded output rows
+ *     stay nonzero matching ComfyUI/PyTorch; all-masked prefix rows emit safe 0.0f without NaN).
+ *   - out_is_device: 0 if out_bf16 is a host pointer, != 0 if CUDA device pointer (zero-copy!).
+ *   - Transparently reloads GPU resources from the kept mmap if called after fdit_qwen3_te_unload().
+ * Returns 0 on success, negative error code on failure. */
+FDIT_API int32_t fdit_qwen3_te_encode_ids(
+    fdit_qwen3_te_t* te,
+    const int32_t* token_ids_host,
+    const uint8_t* attn_mask_host,
+    int32_t seq_len,
+    void* out_bf16,
+    int32_t out_is_device,
+    cudaStream_t stream);
+
+/* Release ALL GPU memory (weights, streaming slots, scratch, cuBLASLt workspace/handle) and
+ * pinned host staging to 0 B while keeping the read-only CPU safetensors mmap alive for fast reload. */
+FDIT_API void fdit_qwen3_te_unload(fdit_qwen3_te_t* te);
+
+/* Free all GPU, pinned host, and CPU mmap resources. Safe to call with NULL. */
+FDIT_API void fdit_qwen3_te_destroy(fdit_qwen3_te_t* te);
+
 #ifdef __cplusplus
 }
 #endif
+
+/* Extension public headers (also safe to include standalone in any order). */
+#include "fdit_vae_ext.h"
+#include "fdit_darkroom_fx.h"
+#include "fdit_lora_fold.h"
+#include "fdit_seedvr2.h"
+#include "fdit_edit_ops.h"
+#include "fdit_alpha_decoder.h"
+#include "fdit_minimax_h3.h"
+#include "fdit_samplers.h"
+#include "fdit_optical_v4.h"
+#include "fdit_optical_latents.h"
 
 #endif /* FERRITE_DIT_API_H */

@@ -1,0 +1,189 @@
+name: Windows Ferrite Studio Installer
+
+on:
+  push:
+    paths:
+      - 'studio/**'
+      - '.github/workflows/windows-studio.yml'
+  pull_request:
+    paths:
+      - 'studio/**'
+      - '.github/workflows/windows-studio.yml'
+  workflow_dispatch:
+    inputs:
+      build_cuda_dll:
+        description: 'Build & bundle ferrite_dit.dll alongside the installer (requires CUDA Toolkit download)'
+        required: false
+        type: boolean
+        default: false
+      cuda_version:
+        description: 'CUDA Toolkit version when build_cuda_dll=true (>= 12.8.1 for sm_120 NVFP4)'
+        required: false
+        default: '12.8.1'
+      cuda_archs:
+        description: 'Semicolon-separated CMAKE_CUDA_ARCHITECTURES list'
+        required: false
+        default: '86;89;120'
+      bundles:
+        description: 'Tauri Windows bundler targets (nsis, msi, or nsis,msi)'
+        required: false
+        default: 'nsis'
+
+concurrency:
+  group: windows-studio-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-studio:
+    name: Ferrite Studio (Windows x64 Tauri v2)
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: '1'
+      BUNDLES: ${{ inputs.bundles || 'nsis' }}
+      CUDA_VERSION: ${{ inputs.cuda_version || '12.8.1' }}
+      CUDA_ARCHS: ${{ inputs.cuda_archs || '86;89;120' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: 'studio/package-lock.json'
+
+      - name: Setup Rust stable (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            studio -> target
+            studio/src-tauri -> target
+
+      - name: Configure MSVC 2022 x64 Developer Environment
+        if: ${{ inputs.build_cuda_dll == true }}
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install CUDA Toolkit
+        if: ${{ inputs.build_cuda_dll == true }}
+        uses: Jimver/cuda-toolkit@v0.2.26
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "visual_studio_integration"]'
+          method: 'network'
+
+      - name: Build ferrite_dit.dll (optional CUDA bundle)
+        if: ${{ inputs.build_cuda_dll == true }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:CUDA_ARCHS -notmatch '^[0-9;]+$') {
+            throw "Invalid CUDA_ARCHS value: expected semicolon-separated numeric SM versions"
+          }
+          if ($env:CUDA_VERSION -notmatch '^[0-9.]+$') {
+            throw "Invalid CUDA_VERSION value: expected dotted numeric version"
+          }
+          if (Test-Path ".\scripts\build_windows.ps1") {
+            .\scripts\build_windows.ps1 `
+              -Archs $env:CUDA_ARCHS `
+              -BuildDir "cuda/build-win" `
+              -Config "Release"
+          } else {
+            cmake -S cuda -B cuda/build-win -G "Visual Studio 17 2022" -A x64 `
+              "-DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCHS"
+            cmake --build cuda/build-win --config Release --parallel
+          }
+          $dll = Get-ChildItem -Path "cuda/build-win" -Filter "ferrite_dit.dll" -Recurse | Select-Object -First 1
+          if ($dll) {
+            New-Item -ItemType Directory -Force -Path "studio/src-tauri/resources" | Out-Null
+            Copy-Item -Force $dll.FullName "studio/src-tauri/resources/ferrite_dit.dll"
+            Write-Host "Staged $($dll.FullName) ($([math]::Round($dll.Length / 1MB, 2)) MB)"
+          } else {
+            throw "ferrite_dit.dll was not produced by CMake build"
+          }
+
+      - name: Install frontend dependencies
+        working-directory: studio
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "package-lock.json") {
+            npm ci
+          } else {
+            npm install
+          }
+
+      - name: Typecheck & build React/Vite frontend
+        working-directory: studio
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npx tsc --noEmit
+          npm run build
+
+      - name: Lint & test ferrite-studio-core (headless Rust backend)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo clippy --manifest-path studio/Cargo.toml -p ferrite-studio-core --all-targets -- -D warnings
+          cargo test --manifest-path studio/Cargo.toml -p ferrite-studio-core -- --nocapture
+
+      - name: Install Tauri CLI v2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo install tauri-cli --version "^2" --locked
+
+      - name: Build Ferrite Studio installer (${{ env.BUNDLES }})
+        working-directory: studio
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dllPath = "src-tauri/resources/ferrite_dit.dll"
+          if (Test-Path $dllPath) {
+            Write-Host "Bundling ferrite_dit.dll inside installer resources"
+            $overlayPath = "src-tauri/tauri.cuda.conf.json"
+            '{"bundle":{"resources":["resources/ferrite_dit.dll"]}}' | Set-Content -Path $overlayPath -Encoding utf8NoBOM
+            try {
+              cargo tauri build --bundles $env:BUNDLES --config $overlayPath
+            } finally {
+              Remove-Item -Path $overlayPath -ErrorAction SilentlyContinue
+            }
+          } else {
+            Write-Host "Building standalone shell installer (drop ferrite_dit.dll beside exe or set FERRITE_DIT_LIB)"
+            cargo tauri build --bundles $env:BUNDLES
+          }
+
+      - name: Report installer sizes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Get-ChildItem -Path "studio/src-tauri/target/release/bundle" -Include *.exe,*.msi -Recurse |
+            Select-Object Name, @{N='MB';E={[math]::Round($_.Length / 1MB, 2)}}, FullName |
+            Format-Table -AutoSize
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferrite-studio-windows-x64-${{ github.sha }}
+          path: |
+            studio/src-tauri/target/release/bundle/nsis/*.exe
+            studio/src-tauri/target/release/bundle/msi/*.msi
+            studio/src-tauri/resources/ferrite_dit.dll
+          if-no-files-found: error
+          retention-days: 14

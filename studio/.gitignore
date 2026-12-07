@@ -1,0 +1,12 @@
+# Dependencies & build artifacts (never commit)
+node_modules/
+dist/
+target/
+src-tauri/target/
+src-tauri/gen/
+*.local
+.DS_Store
+
+# Override root `*.png` ignore rule so Tauri desktop bundle icons are tracked cleanly
+!src-tauri/icons/*.png
+!src-tauri/icons/*.ico
