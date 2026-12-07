@@ -977,6 +977,246 @@ __global__ void concept_score_accum_bf16_kernel(
     }
 }
 
+/* Wave 2-D internal kernels (invoked via hidden namespace fdit_detail wrappers — 0 extra T exports). */
+struct ConceptSpanVec16 {
+    int32_t s[FDIT_CONCEPT_MAX_CONCEPTS];
+    int32_t e[FDIT_CONCEPT_MAX_CONCEPTS];
+};
+
+/* Mean-pool BF16 token spans [s[c], e[c]) -> [C, dim] BF16 (1 CTA/concept, STACK:0 LOCAL:0!). */
+__global__ void concept_pool_spans_bf16_kernel(
+    const uint16_t* __restrict__ tok_bf16,
+    ConceptSpanVec16 spans,
+    uint16_t* __restrict__ out_pooled_bf16,
+    int32_t n_tok,
+    int32_t C,
+    int32_t dim)
+{
+    const int32_t c = static_cast<int32_t>(blockIdx.x);
+    if (c >= C) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ int32_t s_lo;
+    __shared__ int32_t s_hi;
+    if (tid == 0) {
+        int32_t lo = 0, hi = 0;
+        switch (c) {
+            case 0:  lo = spans.s[0];  hi = spans.e[0];  break;
+            case 1:  lo = spans.s[1];  hi = spans.e[1];  break;
+            case 2:  lo = spans.s[2];  hi = spans.e[2];  break;
+            case 3:  lo = spans.s[3];  hi = spans.e[3];  break;
+            case 4:  lo = spans.s[4];  hi = spans.e[4];  break;
+            case 5:  lo = spans.s[5];  hi = spans.e[5];  break;
+            case 6:  lo = spans.s[6];  hi = spans.e[6];  break;
+            case 7:  lo = spans.s[7];  hi = spans.e[7];  break;
+            case 8:  lo = spans.s[8];  hi = spans.e[8];  break;
+            case 9:  lo = spans.s[9];  hi = spans.e[9];  break;
+            case 10: lo = spans.s[10]; hi = spans.e[10]; break;
+            case 11: lo = spans.s[11]; hi = spans.e[11]; break;
+            case 12: lo = spans.s[12]; hi = spans.e[12]; break;
+            case 13: lo = spans.s[13]; hi = spans.e[13]; break;
+            case 14: lo = spans.s[14]; hi = spans.e[14]; break;
+            default: lo = spans.s[15]; hi = spans.e[15]; break;
+        }
+        if (lo < 0) lo = 0;
+        if (hi > n_tok) hi = n_tok;
+        s_lo = lo;
+        s_hi = hi;
+    }
+    __syncthreads();
+    const int32_t lo = s_lo;
+    const int32_t hi = s_hi;
+    const int32_t cnt = hi - lo;
+    const float inv_cnt = (cnt > 0) ? (1.0f / static_cast<float>(cnt)) : 0.0f;
+    uint16_t* dst = out_pooled_bf16 + static_cast<int64_t>(c) * dim;
+    for (int32_t d = tid; d < dim; d += 256) {
+        float acc = 0.0f;
+        for (int32_t t = lo; t < hi; ++t) {
+            acc += load_bf16_safe(tok_bf16 + static_cast<int64_t>(t) * dim + d);
+        }
+        dst[d] = store_bf16_safe(acc * inv_cnt);
+    }
+}
+
+/* Detached concept read-only online FlashAttention (Helbling 2025):
+ *   Q_c[u, h] attends to K_img/V_img[0..n_img, h] + its own concept span K_c/V_c[sp_s..sp_e, h].
+ *   Image stream is 100% untouched (zero prompt/image pollution).
+ *   4 warps (128 threads) per (concept_tok, head), head_dim=128, 4 scalar regs/lane -> STACK:0 LOCAL:0! */
+__global__ void concept_cross_attn_bf16_kernel(
+    const uint16_t* __restrict__ qkv_c,
+    const uint16_t* __restrict__ qkv_img,
+    const uint16_t* __restrict__ tok_spans_u16,
+    uint16_t* __restrict__ out_c,
+    int32_t n_ctok,
+    int32_t n_img,
+    int32_t num_heads)
+{
+    const int32_t u = static_cast<int32_t>(blockIdx.x);
+    const int32_t head = static_cast<int32_t>(blockIdx.y);
+    if (u >= n_ctok || head >= num_heads) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = lane * 4;
+    const int64_t H = static_cast<int64_t>(num_heads) * 128LL;
+    const int64_t stride3 = H * 3LL;
+    const int64_t h_off = static_cast<int64_t>(head) * 128LL + d0;
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+
+    const uint16_t* qp = qkv_c + static_cast<int64_t>(u) * stride3 + h_off;
+    const float q0 = load_bf16_safe(qp + 0) * kInvSqrt128;
+    const float q1 = load_bf16_safe(qp + 1) * kInvSqrt128;
+    const float q2 = load_bf16_safe(qp + 2) * kInvSqrt128;
+    const float q3 = load_bf16_safe(qp + 3) * kInvSqrt128;
+
+    float m = -1.0e30f;
+    float l_sum = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    auto step_kv = [&](const uint16_t* kp, const uint16_t* vp) {
+        const float k0 = load_bf16_safe(kp + 0);
+        const float k1 = load_bf16_safe(kp + 1);
+        const float k2 = load_bf16_safe(kp + 2);
+        const float k3 = load_bf16_safe(kp + 3);
+        float dot = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
+        dot = warp_sum_f32(dot);
+        dot = __shfl_sync(0xFFFFFFFFu, dot, 0);
+        if (!isfinite(dot)) return;
+        const float m_new = fmaxf(m, dot);
+        const float alpha = (l_sum > 0.0f) ? __expf(fmaxf(m - m_new, -80.0f)) : 0.0f;
+        const float beta = __expf(fmaxf(dot - m_new, -80.0f));
+        const float v0 = load_bf16_safe(vp + 0);
+        const float v1 = load_bf16_safe(vp + 1);
+        const float v2 = load_bf16_safe(vp + 2);
+        const float v3 = load_bf16_safe(vp + 3);
+        a0 = fmaf(a0, alpha, beta * v0);
+        a1 = fmaf(a1, alpha, beta * v1);
+        a2 = fmaf(a2, alpha, beta * v2);
+        a3 = fmaf(a3, alpha, beta * v3);
+        l_sum = fmaf(l_sum, alpha, beta);
+        m = m_new;
+    };
+
+    for (int32_t k = warp; k < n_img; k += 4) {
+        const uint16_t* row = qkv_img + static_cast<int64_t>(k) * stride3 + h_off;
+        step_kv(row + H, row + 2LL * H);
+    }
+
+    const uint16_t packed_sp = tok_spans_u16 ? tok_spans_u16[u] : static_cast<uint16_t>((u & 0xFF) | (((u + 1) & 0xFF) << 8));
+    int32_t sp_s = static_cast<int32_t>(packed_sp & 0xFFu);
+    int32_t sp_e = static_cast<int32_t>((packed_sp >> 8) & 0xFFu);
+    if (sp_s < 0) sp_s = 0;
+    if (sp_e > n_ctok) sp_e = n_ctok;
+    for (int32_t k = sp_s + warp; k < sp_e; k += 4) {
+        const uint16_t* row = qkv_c + static_cast<int64_t>(k) * stride3 + h_off;
+        step_kv(row + H, row + 2LL * H);
+    }
+
+    __shared__ float sm_m[4];
+    __shared__ float sm_l[4];
+    __shared__ float sm_o[4][128];
+    if (lane == 0) {
+        sm_m[warp] = (l_sum > 0.0f) ? m : -1.0e30f;
+        sm_l[warp] = l_sum;
+    }
+    sm_o[warp][d0 + 0] = a0;
+    sm_o[warp][d0 + 1] = a1;
+    sm_o[warp][d0 + 2] = a2;
+    sm_o[warp][d0 + 3] = a3;
+    __syncthreads();
+
+    if (warp == 0) {
+        const float mg = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
+        float ltot = 0.0f;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const float lw = sm_l[w];
+            if (lw > 0.0f) {
+                const float wt = __expf(fmaxf(sm_m[w] - mg, -80.0f));
+                ltot = fmaf(lw, wt, ltot);
+                o0 = fmaf(sm_o[w][d0 + 0], wt, o0);
+                o1 = fmaf(sm_o[w][d0 + 1], wt, o1);
+                o2 = fmaf(sm_o[w][d0 + 2], wt, o2);
+                o3 = fmaf(sm_o[w][d0 + 3], wt, o3);
+            }
+        }
+        const float inv_l = (ltot > 1.0e-12f && isfinite(ltot)) ? (1.0f / ltot) : 0.0f;
+        uint16_t* dp = out_c + static_cast<int64_t>(u) * H + h_off;
+        dp[0] = store_bf16_safe(o0 * inv_l);
+        dp[1] = store_bf16_safe(o1 * inv_l);
+        dp[2] = store_bf16_safe(o2 * inv_l);
+        dp[3] = store_bf16_safe(o3 * inv_l);
+    }
+}
+
+__global__ void concept_norm_scale_f32_kernel(
+    const float* __restrict__ accum,
+    float* __restrict__ out,
+    int64_t total,
+    float scale)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += stride) {
+        out[i] = finite_or_zero(accum[i]) * scale;
+    }
+}
+
+__global__ void concept_norm_minmax_f32_kernel(
+    const float* __restrict__ accum,
+    float* __restrict__ out,
+    int32_t C,
+    int32_t n_img,
+    float inv_weight)
+{
+    const int32_t c = static_cast<int32_t>(blockIdx.x);
+    if (c >= C) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* src = accum + static_cast<int64_t>(c) * n_img;
+    float* dst = out + static_cast<int64_t>(c) * n_img;
+
+    float lo = 3.402823466e+38f;
+    float hi = -3.402823466e+38f;
+    for (int32_t i = tid; i < n_img; i += 256) {
+        const float v = finite_or_zero(src[i]) * inv_weight;
+        lo = fminf(lo, v);
+        hi = fmaxf(hi, v);
+    }
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        lo = fminf(lo, __shfl_down_sync(0xFFFFFFFFu, lo, mask));
+        hi = fmaxf(hi, __shfl_down_sync(0xFFFFFFFFu, hi, mask));
+    }
+    __shared__ float sm_lo[8];
+    __shared__ float sm_hi[8];
+    __shared__ float s_min, s_inv;
+    if (lane == 0) {
+        sm_lo[warp] = lo;
+        sm_hi[warp] = hi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float glo = sm_lo[0], ghi = sm_hi[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            glo = fminf(glo, sm_lo[w]);
+            ghi = fmaxf(ghi, sm_hi[w]);
+        }
+        const float span = ghi - glo;
+        s_min = isfinite(glo) ? glo : 0.0f;
+        s_inv = (isfinite(span) && span > 1.0e-12f) ? (1.0f / span) : 0.0f;
+    }
+    __syncthreads();
+    const float b_min = s_min;
+    const float b_inv = s_inv;
+    for (int32_t i = tid; i < n_img; i += 256) {
+        const float v = finite_or_zero(src[i]) * inv_weight;
+        dst[i] = (b_inv > 0.0f) ? fminf(1.0f, fmaxf(0.0f, (v - b_min) * b_inv)) : 0.0f;
+    }
+}
+
 /* Guided Filter scratch layout (8 full-res F32 planes): I, p, mean_I, mean_p, corr_II, corr_Ip, tmp, a/b */
 struct GuidedPlan {
     int32_t w = 0, h = 0;
@@ -1822,3 +2062,101 @@ FDIT_API int32_t fdit_concept_fuse_face_masks_f32(
 }
 
 } /* extern "C" */
+
+/* Wave 2-D hidden C++ helpers for fdit_flux3_engine.cpp (0 exported T symbols!). */
+namespace fdit_detail {
+#if defined(__GNUC__) || defined(__clang__)
+#define FDIT_CONCEPT_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define FDIT_CONCEPT_HIDDEN
+#endif
+
+FDIT_CONCEPT_HIDDEN cudaError_t concept_pool_spans_bf16(
+    const void* tok_bf16,
+    const int32_t* span_starts_host,
+    const int32_t* span_ends_host,
+    void* out_pooled_bf16,
+    int32_t n_tok,
+    int32_t num_concepts,
+    int32_t dim,
+    cudaStream_t stream)
+{
+    if (!tok_bf16 || !span_starts_host || !span_ends_host || !out_pooled_bf16) return cudaErrorInvalidValue;
+    if (n_tok <= 0 || num_concepts <= 0 || num_concepts > FDIT_CONCEPT_MAX_CONCEPTS || dim <= 0)
+        return cudaErrorInvalidValue;
+    if (!is_aligned(tok_bf16, 2u) || !is_aligned(out_pooled_bf16, 2u)) return cudaErrorMisalignedAddress;
+    ConceptSpanVec16 sv{};
+    for (int32_t c = 0; c < num_concepts; ++c) {
+        if (span_starts_host[c] < 0 || span_ends_host[c] <= span_starts_host[c] || span_ends_host[c] > n_tok)
+            return cudaErrorInvalidValue;
+        sv.s[c] = span_starts_host[c];
+        sv.e[c] = span_ends_host[c];
+    }
+    concept_pool_spans_bf16_kernel<<<static_cast<uint32_t>(num_concepts), 256, 0, stream>>>(
+        static_cast<const uint16_t*>(tok_bf16), sv, static_cast<uint16_t*>(out_pooled_bf16),
+        n_tok, num_concepts, dim);
+    return cudaGetLastError();
+}
+
+FDIT_CONCEPT_HIDDEN cudaError_t concept_cross_attn_bf16(
+    const void* qkv_c_bf16,
+    const void* qkv_img_bf16,
+    const uint16_t* tok_spans_u16_dev,
+    void* out_c_bf16,
+    int32_t n_ctok,
+    int32_t n_img,
+    int32_t num_heads,
+    cudaStream_t stream)
+{
+    if (!qkv_c_bf16 || !qkv_img_bf16 || !out_c_bf16) return cudaErrorInvalidValue;
+    if (n_ctok <= 0 || n_ctok > FDIT_CONCEPT_MAX_DETACHED_TOK || n_img <= 0 ||
+        num_heads <= 0 || num_heads > 65535) return cudaErrorInvalidValue;
+    if (!is_aligned(qkv_c_bf16, 2u) || !is_aligned(qkv_img_bf16, 2u) || !is_aligned(out_c_bf16, 2u) ||
+        (tok_spans_u16_dev && !is_aligned(tok_spans_u16_dev, 2u))) return cudaErrorMisalignedAddress;
+    dim3 grid(static_cast<uint32_t>(n_ctok), static_cast<uint32_t>(num_heads));
+    concept_cross_attn_bf16_kernel<<<grid, 128, 0, stream>>>(
+        static_cast<const uint16_t*>(qkv_c_bf16),
+        static_cast<const uint16_t*>(qkv_img_bf16),
+        tok_spans_u16_dev,
+        static_cast<uint16_t*>(out_c_bf16),
+        n_ctok, n_img, num_heads);
+    return cudaGetLastError();
+}
+
+FDIT_CONCEPT_HIDDEN cudaError_t concept_normalize_maps_f32(
+    const float* accum_dev_f32,
+    float* out_dev_f32,
+    int32_t num_concepts,
+    int32_t n_img,
+    float total_weight,
+    int32_t norm_mode,
+    cudaStream_t stream)
+{
+    if (!accum_dev_f32 || !out_dev_f32) return cudaErrorInvalidValue;
+    if (num_concepts <= 0 || num_concepts > FDIT_CONCEPT_MAX_CONCEPTS || n_img <= 0)
+        return cudaErrorInvalidValue;
+    if (!is_aligned(accum_dev_f32, 4u) || !is_aligned(out_dev_f32, 4u)) return cudaErrorMisalignedAddress;
+    size_t elems = 0u, nb = 0u;
+    if (!safe_mul_size(static_cast<size_t>(num_concepts), static_cast<size_t>(n_img), elems) ||
+        !safe_mul_size(elems, sizeof(float), nb)) return cudaErrorInvalidValue;
+    if (ptr_ranges_overlap(accum_dev_f32, nb, out_dev_f32, nb)) return cudaErrorInvalidValue;
+    if (!std::isfinite(total_weight) || !(total_weight > 0.0f)) return cudaErrorInvalidValue;
+
+    const float inv_w = static_cast<float>(1.0 / static_cast<double>(total_weight));
+    if (norm_mode == FDIT_CONCEPT_NORM_MEAN || norm_mode == FDIT_CONCEPT_NORM_RAW_SUM) {
+        const float sc = (norm_mode == FDIT_CONCEPT_NORM_MEAN) ? inv_w : 1.0f;
+        const int64_t tot = static_cast<int64_t>(elems);
+        const uint32_t g = static_cast<uint32_t>(std::min<int64_t>((tot + 255LL) / 256LL, 65535LL));
+        concept_norm_scale_f32_kernel<<<g, 256, 0, stream>>>(accum_dev_f32, out_dev_f32, tot, sc);
+        return cudaGetLastError();
+    }
+    if (norm_mode == FDIT_CONCEPT_NORM_MINMAX) {
+        concept_norm_minmax_f32_kernel<<<static_cast<uint32_t>(num_concepts), 256, 0, stream>>>(
+            accum_dev_f32, out_dev_f32, num_concepts, n_img, inv_w);
+        return cudaGetLastError();
+    }
+    return cudaErrorInvalidValue;
+}
+
+#undef FDIT_CONCEPT_HIDDEN
+} /* namespace fdit_detail */

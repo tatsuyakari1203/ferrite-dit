@@ -259,6 +259,98 @@ FDIT_API int32_t fdit_concept_fuse_face_masks_f32(
     float concept_weight,
     cudaStream_t stream);
 
+/* ---- 4. Wave 2-D: Native FditFlux3Engine ConceptAttention Probe Wiring ---- */
+
+struct FditFlux3Engine;
+
+#define FDIT_CONCEPT_MODE_PROMPT_SPANS 0  /* Mode A: in-prompt token spans [start, end), 0 extra QKV FLOPs */
+#define FDIT_CONCEPT_MODE_DETACHED     1  /* Mode B: detached concept embeddings, zero prompt pollution */
+#define FDIT_CONCEPT_MAX_DETACHED_TOK  64 /* Max total detached concept tokens across all concepts */
+
+#define FDIT_CONCEPT_NORM_MEAN         0  /* Divide accumulated map by total tap weight (per-px sum == 1) */
+#define FDIT_CONCEPT_NORM_RAW_SUM      1  /* Return raw weighted sum without division */
+#define FDIT_CONCEPT_NORM_MINMAX       2  /* Per-concept [0, 1] min-max stretch after mean normalization */
+
+typedef struct FditConceptConfig {
+    int32_t  mode;                                   /* FDIT_CONCEPT_MODE_{PROMPT_SPANS, DETACHED} */
+    int32_t  num_concepts;                           /* Active concepts in [1, FDIT_CONCEPT_MAX_CONCEPTS] */
+    int32_t  span_starts[FDIT_CONCEPT_MAX_CONCEPTS]; /* Inclusive token start per concept (>= 0) */
+    int32_t  span_ends[FDIT_CONCEPT_MAX_CONCEPTS];   /* Exclusive token end per concept (> start) */
+    uint64_t layer_mask;                             /* Bitmask of tapped blocks (0 = arch default:
+                                                      *   FLUX.3: single_blocks {10, 12, 14, 16, 18}
+                                                      *   FLUX.2: double_blocks 2..4 (4B) / 3..7 (9B)) */
+    float    t_min;                                  /* Inclusive min timestep to record (default 0.0f) */
+    float    t_max;                                  /* Inclusive max timestep (default 0.95f; 0 w/ t_min=0 -> all) */
+    float    temperature;                            /* Softmax temperature tau (0 -> 0.07f; else >= 1e-4f) */
+    float    step_weight;                            /* Per-tapped-block accumulation weight (0 -> 1.0f; else > 0) */
+    int32_t  cosine_sim;                             /* 1 = L2 cosine sim (default), 0 = scaled dot / sqrt(H) */
+} FditConceptConfig;
+
+typedef struct FditConceptStats {
+    int32_t  enabled;           /* 1 if ConceptAttention probing is enabled, else 0 */
+    int32_t  mode;              /* Active FDIT_CONCEPT_MODE_* */
+    int32_t  num_concepts;      /* Active concept count (0 when disabled) */
+    int32_t  lat_h;             /* Last accumulated latent height (0 if none yet) */
+    int32_t  lat_w;             /* Last accumulated latent width (0 if none yet) */
+    int32_t  accum_steps;       /* Forward calls that accumulated >= 1 tapped block */
+    int32_t  accum_taps;        /* Total (step * tapped_block) accumulations since reset */
+    float    total_weight;      /* Sum of step_weight across all accum_taps */
+    uint64_t effective_mask;    /* Resolved tapped block bitmask */
+    size_t   extra_vram_bytes;  /* Exact VRAM allocated for ConceptAttention (0 when disabled!) */
+} FditConceptStats;
+
+/* Populate calibrated production defaults (Mode A, auto layer_mask=0, t in [0.0, 0.95],
+ * temperature=0.07f, step_weight=1.0f, cosine_sim=1). Safe on NULL. */
+FDIT_API void fdit_concept_default_config(FditConceptConfig* out_cfg);
+
+/* Enable or reconfigure zero-pollution ConceptAttention probing on a FLUX.2 or FLUX.3 engine.
+ *   - Pass cfg == NULL to disable and free all ConceptAttention VRAM (identical to clear).
+ *   - Mode A (PROMPT_SPANS): spans index active prompt [0, txt_len) in fdit_flux3_forward().
+ *     If any span_end > txt_len during forward, fdit_flux3_forward() fails closed (-7).
+ *   - Mode B (DETACHED): detached_txt_bf16 holds [detached_len, txt_in_dim] packed BF16 embeddings
+ *     (host when is_device_ptr == 0, device when != 0; detached_len in [1, 64]).
+ *     Every span must satisfy 0 <= span_starts[c] < span_ends[c] <= detached_len.
+ *   - Strong failure guarantee: invalid arguments (0/>16 concepts, OOB layer_mask bit, NaN/Inf,
+ *     t_min > t_max, bad spans, overlapping device buffer) or allocation errors return negative
+ *     error code with 0 leaked VRAM and prior active state preserved. */
+FDIT_API int32_t fdit_flux3_concept_enable(
+    struct FditFlux3Engine* engine,
+    const FditConceptConfig* cfg,
+    const void* detached_txt_bf16,
+    int32_t detached_len,
+    int32_t is_device_ptr,
+    cudaStream_t stream);
+
+/* Zero accumulated concept maps and reset step/tap counters while keeping probe buffers allocated.
+ * Returns -1 on NULL engine, -3 if disabled. */
+FDIT_API int32_t fdit_flux3_concept_reset(
+    struct FditFlux3Engine* engine,
+    cudaStream_t stream);
+
+/* Disable ConceptAttention probing and release ALL extra VRAM back to 0 B (safe on NULL).
+ * Restores exact 0-ULP bit-exact forward bypass! */
+FDIT_API void fdit_flux3_concept_clear(struct FditFlux3Engine* engine);
+
+/* Query active ConceptAttention configuration, tap counters, and exact extra VRAM footprint. */
+FDIT_API int32_t fdit_flux3_concept_get_stats(
+    const struct FditFlux3Engine* engine,
+    FditConceptStats* out_stats);
+
+/* Read normalized latent concept saliency maps [num_concepts, lat_h, lat_w] FP32 (contiguous).
+ *   - out_is_device == 0: copies to host out_maps_f32 (synchronizes stream, 0 extra GPU alloc).
+ *   - out_is_device != 0: normalizes asynchronously into 4-B aligned device out_maps_f32
+ *     (CUDA-Graph safe; rejects overlap with internal accumulator buffer with -2).
+ *   - out_elems must be >= (size_t)num_concepts * lat_h * lat_w.
+ *   - norm_mode: FDIT_CONCEPT_NORM_{MEAN (0), RAW_SUM (1), MINMAX (2)}.
+ *   - Returns 0 on success, -1 NULL, -2 bad arg/size/overlap, -3 disabled, -4 zero taps yet. */
+FDIT_API int32_t fdit_flux3_concept_get_maps_f32(
+    const struct FditFlux3Engine* engine,
+    float* out_maps_f32,
+    size_t out_elems,
+    int32_t out_is_device,
+    int32_t norm_mode,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

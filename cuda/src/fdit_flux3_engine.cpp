@@ -7,6 +7,7 @@
  * quantization pass across BOTH qkv and mlp_in per block (halving quant traffic vs ComfyUI!).
  */
 #include "ferrite_dit_api.h"
+#include "fdit_optical_latents.h"
 #include "fdit_pinned_ring.hpp"
 #include "fdit_safetensors.hpp"
 
@@ -29,6 +30,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 #ifdef _WIN32
@@ -128,9 +130,32 @@ FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_lse_bf16(
     int32_t N, int32_t num_heads,
     int32_t enable_sol, float sol_tau, float k_sim_thr,
     float* out_lse_log2, cudaStream_t stream);
+FDIT_DETAIL_HIDDEN cudaError_t concept_pool_spans_bf16(
+    const void* tok_bf16, const int32_t* span_starts_host, const int32_t* span_ends_host,
+    void* out_pooled_bf16, int32_t n_tok, int32_t num_concepts, int32_t dim, cudaStream_t stream);
+FDIT_DETAIL_HIDDEN cudaError_t concept_cross_attn_bf16(
+    const void* qkv_c_bf16, const void* qkv_img_bf16, const uint16_t* tok_spans_u16_dev,
+    void* out_c_bf16, int32_t n_ctok, int32_t n_img, int32_t num_heads, cudaStream_t stream);
+FDIT_DETAIL_HIDDEN cudaError_t concept_normalize_maps_f32(
+    const float* accum_dev_f32, float* out_dev_f32,
+    int32_t num_concepts, int32_t n_img, float total_weight, int32_t norm_mode, cudaStream_t stream);
 } /* namespace fdit_detail */
 
 namespace {
+
+static inline bool concept_safe_mul(size_t a, size_t b, size_t& out) {
+    if (a != 0u && b > SIZE_MAX / a) return false;
+    out = a * b;
+    return true;
+}
+
+/* Wrap-free byte-range overlap check on raw virtual addresses. */
+static inline bool concept_ptr_overlap(const void* a, size_t an, const void* b, size_t bn) {
+    if (!a || !b || an == 0u || bn == 0u) return false;
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+    return (pa <= pb) ? ((pb - pa) < an) : ((pa - pb) < bn);
+}
 
 using fdit::MappedFile;
 using fdit::StTensorInfo;
@@ -490,12 +515,15 @@ struct StepGraphKey {
     int32_t dype_active = 0;
     int32_t nag_active = 0;
     uint64_t nag_gen = 0;
+    int32_t concept_active = 0;
+    uint64_t concept_gen = 0;
     bool operator==(const StepGraphKey& o) const {
         return lat_h == o.lat_h && lat_w == o.lat_w && txt_len == o.txt_len &&
                attn_mode == o.attn_mode && sol_tau_bits == o.sol_tau_bits &&
                sparge_sim_bits == o.sparge_sim_bits && keep_boundary == o.keep_boundary &&
                nv_1pass == o.nv_1pass && ref_n_tok == o.ref_n_tok && ref_kv_gen == o.ref_kv_gen &&
-               dype_active == o.dype_active && nag_active == o.nag_active && nag_gen == o.nag_gen;
+               dype_active == o.dype_active && nag_active == o.nag_active && nag_gen == o.nag_gen &&
+               concept_active == o.concept_active && concept_gen == o.concept_gen;
     }
 };
 
@@ -954,6 +982,319 @@ struct FditFlux3Engine {
     void free_dype() {
         if (d_rope_lut48)     { cudaFree(d_rope_lut48);         d_rope_lut48 = nullptr; }
         if (h_rope_lut48_pin) { cudaFreeHost(h_rope_lut48_pin); h_rope_lut48_pin = nullptr; }
+    }
+
+    /* Wave 2-D: Opt-in zero-pollution ConceptAttention probe state (0 B VRAM & 0-ULP bypass when off!). */
+    bool      concept_enabled = false;
+    int32_t   concept_mode = FDIT_CONCEPT_MODE_PROMPT_SPANS;
+    int32_t   concept_num = 0;
+    int32_t   concept_span_starts[FDIT_CONCEPT_MAX_CONCEPTS] = {};
+    int32_t   concept_span_ends[FDIT_CONCEPT_MAX_CONCEPTS] = {};
+    uint64_t  concept_eff_mask = 0ULL;
+    int32_t   concept_max_tap = -1;
+    int32_t   concept_taps_per_step = 0;
+    float     concept_t_min = 0.0f;
+    float     concept_t_max = 0.95f;
+    float     concept_temp = 0.07f;
+    float     concept_step_weight = 1.0f;
+    int32_t   concept_cosine_sim = 1;
+    int32_t   concept_detached_len = 0;
+    bool      concept_spans_disjoint = true;
+    bool      concept_states_cache_valid = false;
+    int32_t   concept_lat_h = 0;
+    int32_t   concept_lat_w = 0;
+    int32_t   concept_cap_img = 0;
+    int32_t   concept_accum_steps = 0;
+    int32_t   concept_accum_taps = 0;
+    double    concept_total_weight = 0.0;
+    uint64_t  concept_gen = 0ULL;
+    size_t    concept_vram_probe_bytes = 0u;
+    size_t    concept_vram_accum_bytes = 0u;
+    void*     d_concept_pooled = nullptr;     /* BF16 [concept_num, H] */
+    float*    d_concept_accum = nullptr;      /* F32  [concept_num, concept_cap_img] */
+    void*     d_concept_raw = nullptr;        /* Mode B: BF16 [detached_len, txt_in_dim] */
+    void*     d_concept_cache = nullptr;      /* Mode B: BF16 [detached_len, H] (post early blocks / txt_in) */
+    void*     d_concept_states = nullptr;     /* Mode B: BF16 [detached_len, H] (per-step live) */
+    void*     d_concept_qkv = nullptr;        /* Mode B: BF16 [detached_len, 3*H] */
+    void*     d_concept_attn = nullptr;       /* Mode B: BF16 [detached_len, H] */
+    float*    d_concept_pos = nullptr;        /* Mode B: F32  [detached_len, 4] */
+    uint16_t* d_concept_tok_spans = nullptr;  /* Mode B: U16  [detached_len] (lo | (hi << 8)) */
+
+    size_t concept_extra_vram_bytes() const {
+        return concept_vram_probe_bytes + concept_vram_accum_bytes;
+    }
+
+    bool concept_should_record_step(float t) const {
+        if (!concept_enabled || concept_eff_mask == 0ULL || concept_num <= 0) return false;
+        if (concept_t_min == 0.0f && concept_t_max == 0.0f) return true;
+        constexpr float kTol = 1.0e-5f;
+        return (t >= concept_t_min - kTol) && (t <= concept_t_max + kTol);
+    }
+
+    void free_concept_buffers() {
+        auto cf = [](auto*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
+        cf(d_concept_pooled);
+        cf(d_concept_accum);
+        cf(d_concept_raw);
+        cf(d_concept_cache);
+        cf(d_concept_states);
+        cf(d_concept_qkv);
+        cf(d_concept_attn);
+        cf(d_concept_pos);
+        cf(d_concept_tok_spans);
+        concept_vram_probe_bytes = 0u;
+        concept_vram_accum_bytes = 0u;
+        concept_cap_img = 0;
+        concept_lat_h = 0;
+        concept_lat_w = 0;
+    }
+
+    void clear_concept() {
+        const bool was_enabled = concept_enabled || concept_extra_vram_bytes() > 0u;
+        if (was_enabled) invalidate_graph();
+        free_concept_buffers();
+        concept_enabled = false;
+        concept_mode = FDIT_CONCEPT_MODE_PROMPT_SPANS;
+        concept_num = 0;
+        memset(concept_span_starts, 0, sizeof(concept_span_starts));
+        memset(concept_span_ends, 0, sizeof(concept_span_ends));
+        concept_eff_mask = 0ULL;
+        concept_max_tap = -1;
+        concept_taps_per_step = 0;
+        concept_t_min = 0.0f;
+        concept_t_max = 0.95f;
+        concept_temp = 0.07f;
+        concept_step_weight = 1.0f;
+        concept_cosine_sim = 1;
+        concept_detached_len = 0;
+        concept_spans_disjoint = true;
+        concept_states_cache_valid = false;
+        concept_accum_steps = 0;
+        concept_accum_taps = 0;
+        concept_total_weight = 0.0;
+        if (was_enabled) ++concept_gen;
+    }
+
+    bool ensure_concept_accum(int32_t lat_h, int32_t lat_w, cudaStream_t st) {
+        size_t n_img_sz = 0u, elems = 0u, need_b = 0u;
+        if (lat_h <= 0 || lat_w <= 0 || concept_num <= 0) return false;
+        if (!concept_safe_mul(static_cast<size_t>(lat_h), static_cast<size_t>(lat_w), n_img_sz) ||
+            !concept_safe_mul(static_cast<size_t>(concept_num), n_img_sz, elems) ||
+            !concept_safe_mul(elems, sizeof(float), need_b)) return false;
+        const int32_t n_img = static_cast<int32_t>(n_img_sz);
+        bool need_zero = (concept_lat_h != lat_h || concept_lat_w != lat_w);
+        if (!d_concept_accum || n_img > concept_cap_img) {
+            float* fresh = nullptr;
+            if (cudaMalloc(&fresh, need_b) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            if (d_concept_accum) {
+                invalidate_graph();
+                (void)cudaFree(d_concept_accum);
+            }
+            d_concept_accum = fresh;
+            concept_cap_img = n_img;
+            concept_vram_accum_bytes = need_b;
+            need_zero = true;
+            ++concept_gen;
+        }
+        if (need_zero) {
+            if (cudaMemsetAsync(d_concept_accum, 0, need_b, st) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            concept_lat_h = lat_h;
+            concept_lat_w = lat_w;
+            concept_accum_steps = 0;
+            concept_accum_taps = 0;
+            concept_total_weight = 0.0;
+        }
+        return true;
+    }
+
+    struct Nv1PassSuppress {
+        FditFlux3Engine* e;
+        bool saved_act;
+        bool saved_rec;
+        explicit Nv1PassSuppress(FditFlux3Engine* eng)
+            : e(eng), saved_act(eng->nv_1pass_active), saved_rec(eng->nv_1pass_record) {
+            e->nv_1pass_active = false;
+            e->nv_1pass_record = false;
+        }
+        ~Nv1PassSuppress() {
+            e->nv_1pass_active = saved_act;
+            e->nv_1pass_record = saved_rec;
+        }
+    };
+
+    cudaError_t run_concept_pool_and_accum(
+        const void* img_attn_bf16, const void* tok_attn_bf16,
+        int32_t n_img, int32_t n_tok, cudaStream_t st)
+    {
+        cudaError_t e = fdit_detail::concept_pool_spans_bf16(
+            tok_attn_bf16, concept_span_starts, concept_span_ends,
+            d_concept_pooled, n_tok, concept_num, H, st);
+        if (e != cudaSuccess) return e;
+        const int32_t rc = fdit_concept_score_accum_bf16(
+            img_attn_bf16, d_concept_pooled, d_concept_accum,
+            n_img, concept_num, H, concept_temp, concept_step_weight,
+            concept_cosine_sim, /*reset_accum=*/0, st);
+        return (rc == 0) ? cudaSuccess : cudaErrorInvalidValue;
+    }
+
+    /* Invoked right after a FLUX.3 single_block finishes (d_qkv & d_attn live; d_out/d_mlp/d_xq dead when !defer_res). */
+    cudaError_t run_f3_concept_hook(
+        const Flux3BlockW& blk, int32_t n_img, int32_t txt_off_tok, int32_t n_txt,
+        bool tap, bool det_run, bool det_adv, cudaStream_t st)
+    {
+        if (!tap && !det_run) return cudaSuccess;
+        const size_t hb = static_cast<size_t>(H) * 2u;
+        if (concept_mode == FDIT_CONCEPT_MODE_PROMPT_SPANS) {
+            if (!tap) return cudaSuccess;
+            const void* o_txt = static_cast<const uint8_t*>(d_attn) + static_cast<size_t>(txt_off_tok) * hb;
+            return run_concept_pool_and_accum(d_attn, o_txt, n_img, n_txt, st);
+        }
+        Nv1PassSuppress sup{this};
+        const int32_t nc = concept_detached_len;
+        const uint8_t* ms = static_cast<const uint8_t*>(d_mod_st);
+        const void* shift = ms;
+        const void* scale = ms + hb;
+        const void* gate  = ms + 2u * hb;
+        cudaError_t e = fdit_adaln_bf16(d_concept_states, scale, shift, d_out, nc, H, 1e-6f, st);
+        if (e != cudaSuccess) return e;
+        e = run_quant_linear_bf16(d_out, blk.qkv, nullptr, d_concept_qkv, nc, st);
+        if (e != cudaSuccess) return e;
+        if (det_adv) {
+            /* d_out still holds adaLN(d_concept_states) -> reuse without redundant AdaLN launch! */
+            e = run_quant_linear_bf16(d_out, blk.mlp_in, nullptr, d_mlp, nc, st);
+            if (e != cudaSuccess) return e;
+        }
+        const float* d_lut = dype_enabled ? d_rope_lut48 : nullptr;
+        e = fdit_detail::qknorm_rope_4d_qkv_lut_bf16(
+            d_concept_qkv, blk.q_norm_scale, blk.k_norm_scale, d_concept_pos, d_lut,
+            nc, num_heads, 1e-6f, 10000.0f, st);
+        if (e != cudaSuccess) return e;
+        e = fdit_detail::concept_cross_attn_bf16(
+            d_concept_qkv, d_qkv, d_concept_tok_spans, d_concept_attn, nc, n_img, num_heads, st);
+        if (e != cudaSuccess) return e;
+        if (tap) {
+            e = run_concept_pool_and_accum(d_attn, d_concept_attn, n_img, nc, st);
+            if (e != cudaSuccess) return e;
+        }
+        if (det_adv) {
+            e = run_quant_linear_bf16(d_concept_attn, blk.attn_out, nullptr, d_out, nc, st);
+            if (e != cudaSuccess) return e;
+            e = run_swiglu_linear_bf16(d_mlp, blk.mlp_out, d_out, d_out, nc, st);
+            if (e != cudaSuccess) return e;
+            e = fdit_gated_residual_add_bf16(d_concept_states, d_out, gate, nc, H, st);
+            if (e != cudaSuccess) return e;
+        }
+        return cudaSuccess;
+    }
+
+    /* Invoked right after a FLUX.2 double_block finishes ([txt, img] layout; d_out/d_mlp/d_xq dead). */
+    cudaError_t run_f2_double_concept_hook(
+        const Flux2DoubleBlockW& blk, int32_t n_txt, int32_t n_img,
+        bool tap, bool det_run, bool det_adv, cudaStream_t st)
+    {
+        if (!tap && !det_run) return cudaSuccess;
+        constexpr float kQkEps = 1.1920929e-7f;
+        constexpr float kTheta = 2000.0f;
+        const size_t hb = static_cast<size_t>(H) * 2u;
+        const void* attn_img = static_cast<const uint8_t*>(d_attn) + static_cast<size_t>(n_txt) * hb;
+        if (concept_mode == FDIT_CONCEPT_MODE_PROMPT_SPANS) {
+            if (!tap) return cudaSuccess;
+            return run_concept_pool_and_accum(attn_img, d_attn, n_img, n_txt, st);
+        }
+        Nv1PassSuppress sup{this};
+        const int32_t nc = concept_detached_len;
+        const uint8_t* tm = static_cast<const uint8_t*>(d_mod_et);
+        const void* qkv_img = static_cast<const uint8_t*>(d_qkv) + static_cast<size_t>(n_txt) * (3u * hb);
+        cudaError_t e = run_adaln_linear_bf16(d_concept_states, tm + hb, tm, d_out, blk.txt_qkv, nullptr, d_concept_qkv, nc, st);
+        if (e != cudaSuccess) return e;
+        const float* d_lut = dype_enabled ? d_rope_lut48 : nullptr;
+        e = fdit_detail::qknorm_rope_4d_qkv_lut_bf16(
+            d_concept_qkv, blk.txt_q_norm, blk.txt_k_norm, d_concept_pos, d_lut,
+            nc, num_heads, kQkEps, kTheta, st);
+        if (e != cudaSuccess) return e;
+        e = fdit_detail::concept_cross_attn_bf16(
+            d_concept_qkv, qkv_img, d_concept_tok_spans, d_concept_attn, nc, n_img, num_heads, st);
+        if (e != cudaSuccess) return e;
+        if (tap) {
+            e = run_concept_pool_and_accum(attn_img, d_concept_attn, n_img, nc, st);
+            if (e != cudaSuccess) return e;
+        }
+        if (det_adv) {
+            e = run_quant_linear_bf16(d_concept_attn, blk.txt_proj, nullptr, d_out, nc, st);
+            if (e != cudaSuccess) return e;
+            e = fdit_gated_residual_add_bf16(d_concept_states, d_out, tm + 2u * hb, nc, H, st);
+            if (e != cudaSuccess) return e;
+            e = run_adaln_linear_bf16(d_concept_states, tm + 4u * hb, tm + 3u * hb, d_out, blk.txt_mlp0, nullptr, d_mlp, nc, st);
+            if (e != cudaSuccess) return e;
+            e = run_swiglu_linear_bf16(d_mlp, blk.txt_mlp2, nullptr, d_out, nc, st);
+            if (e != cudaSuccess) return e;
+            e = fdit_gated_residual_add_bf16(d_concept_states, d_out, tm + 5u * hb, nc, H, st);
+            if (e != cudaSuccess) return e;
+        }
+        return cudaSuccess;
+    }
+
+    /* Invoked right after a FLUX.2 single_block finishes ([txt, img] layout; d_out/d_mlp/d_xq dead when !defer_res). */
+    cudaError_t run_f2_single_concept_hook(
+        const Flux2SingleBlockW& blk, int32_t n_txt, int32_t n_img,
+        bool tap, bool det_run, bool det_adv, cudaStream_t st)
+    {
+        if (!tap && !det_run) return cudaSuccess;
+        constexpr float kQkEps = 1.1920929e-7f;
+        constexpr float kTheta = 2000.0f;
+        const size_t hb = static_cast<size_t>(H) * 2u;
+        const void* attn_img = static_cast<const uint8_t*>(d_attn) + static_cast<size_t>(n_txt) * hb;
+        if (concept_mode == FDIT_CONCEPT_MODE_PROMPT_SPANS) {
+            if (!tap) return cudaSuccess;
+            return run_concept_pool_and_accum(attn_img, d_attn, n_img, n_txt, st);
+        }
+        Nv1PassSuppress sup{this};
+        const int32_t nc = concept_detached_len;
+        const uint8_t* sm = static_cast<const uint8_t*>(d_mod_si);
+        const void* qkv_img = static_cast<const uint8_t*>(d_qkv) + static_cast<size_t>(n_txt) * (3u * hb);
+        cudaError_t e = fdit_adaln_bf16(d_concept_states, sm + hb, sm, d_out, nc, H, 1e-6f, st);
+        if (e != cudaSuccess) return e;
+        e = run_quant_linear_bf16(d_out, blk.lin1_qkv, nullptr, d_concept_qkv, nc, st);
+        if (e != cudaSuccess) return e;
+        if (det_adv) {
+            e = run_quant_linear_bf16(d_out, blk.lin1_mlp, nullptr, d_mlp, nc, st);
+            if (e != cudaSuccess) return e;
+        }
+        const float* d_lut = dype_enabled ? d_rope_lut48 : nullptr;
+        e = fdit_detail::qknorm_rope_4d_qkv_lut_bf16(
+            d_concept_qkv, blk.q_norm, blk.k_norm, d_concept_pos, d_lut,
+            nc, num_heads, kQkEps, kTheta, st);
+        if (e != cudaSuccess) return e;
+        e = fdit_detail::concept_cross_attn_bf16(
+            d_concept_qkv, qkv_img, d_concept_tok_spans, d_concept_attn, nc, n_img, num_heads, st);
+        if (e != cudaSuccess) return e;
+        if (tap) {
+            e = run_concept_pool_and_accum(attn_img, d_concept_attn, n_img, nc, st);
+            if (e != cudaSuccess) return e;
+        }
+        if (det_adv) {
+            if (blk.lin2.kind == QuantKind::kNvfp4) {
+                e = fdit_concat_swiglu_nvfp4_quant_bf16(
+                    d_concept_attn, d_mlp, blk.lin2.smooth_inv, d_xq, d_nv_bs, d_nv_ts, nc, H, mlp_h, st);
+                if (e != cudaSuccess) return e;
+                e = run_nvfp4_gemm(blk.lin2, nullptr, d_out, nc, st, d_nv_ts);
+            } else {
+                e = fdit_concat_swiglu_convrot_quant_i8_bf16(
+                    d_concept_attn, d_mlp, d_xq, d_xsc, nc, H, mlp_h, st);
+                if (e != cudaSuccess) return e;
+                e = run_i8_linear(d_xq, d_xsc, blk.lin2, nullptr, d_out, nc, st);
+            }
+            if (e != cudaSuccess) return e;
+            e = fdit_gated_residual_add_bf16(d_concept_states, d_out, sm + 2u * hb, nc, H, st);
+            if (e != cudaSuccess) return e;
+        }
+        return cudaSuccess;
     }
 
     cudaError_t update_dype_lut_async(int32_t lat_h, int32_t lat_w, float t_cur, float theta, cudaStream_t st) {
@@ -1721,7 +2062,8 @@ struct FditFlux3Engine {
     cudaError_t run_f2_single_block(
         const Flux2SingleBlockW& blk, int32_t n_tot, bool is_boundary_block, cudaStream_t stream,
         bool consume_prev_res = false, bool defer_res = false,
-        const void* kv_ref = nullptr, int32_t n_ref = 0)
+        const void* kv_ref = nullptr, int32_t n_ref = 0,
+        bool force_keep_attn = false)
     {
         constexpr float kQkEps = 1.1920929e-7f;
         constexpr float kTheta = 2000.0f;
@@ -1779,7 +2121,7 @@ struct FditFlux3Engine {
         /* K-22b2: fuse [0..H) NVFP4 1-pass quant directly into sage_attn_int8_kernel for FLUX.2 single
          * blocks, then quantize only [H..H+mlp_h) SwiGLU (skips 4.15 GB of d_attn BF16 write+read!). */
         const bool fuse_f2_attn_fp4 =
-            kv_ref == nullptr &&
+            !force_keep_attn && kv_ref == nullptr &&
             !no_fuse_attn_nvfp4() && !attn_cb && attn_mode != FDIT_ATTN_BF16_FA2 &&
             d_sage_ws != nullptr && nv_1pass_active && d_nv_layer_ts != nullptr &&
             blk.lin2.kind == QuantKind::kNvfp4 &&
@@ -2009,7 +2351,8 @@ struct FditFlux3Engine {
         bool consume_prev_res = false,
         bool defer_res = false,
         int32_t span1_len = 0,
-        const void* mod2_bf16 = nullptr) /* optional [3*H] for [span0_len+span1_len..M) */
+        const void* mod2_bf16 = nullptr, /* optional [3*H] for [span0_len+span1_len..M) */
+        bool force_keep_attn = false)
     {
         const size_t h_bytes = static_cast<size_t>(H) * 2;
         const uint8_t* m0 = static_cast<const uint8_t*>(mod0_bf16);
@@ -2146,7 +2489,7 @@ struct FditFlux3Engine {
         /* K-22b: fuse the NVFP4 1-pass quant epilogue into sage_attn_int8_kernel when eligible —
          * eliminates the d_attn BF16 global write + the separate fdit_nvfp4_quant_1pass launch. */
         const bool fuse_attn_fp4 =
-            !no_fuse_attn_nvfp4() && !attn_cb && attn_mode != FDIT_ATTN_BF16_FA2 &&
+            !force_keep_attn && !no_fuse_attn_nvfp4() && !attn_cb && attn_mode != FDIT_ATTN_BF16_FA2 &&
             d_sage_ws != nullptr && nv_1pass_active && d_nv_layer_ts != nullptr &&
             blk.attn_out.kind == QuantKind::kNvfp4 &&
             blk.attn_out.nv_slot >= 0 && blk.attn_out.nv_slot < nvfp4_count &&
@@ -2267,6 +2610,7 @@ struct FditFlux3Engine {
         clear_ref_kv();
         clear_f3_refs();
         clear_nag();
+        clear_concept();
         free_dype();
         img_streamed.clear();
         img_cond_streamed.clear();
@@ -3095,12 +3439,25 @@ FDIT_API int32_t fdit_flux3_forward(
     int32_t n_tot = n_img + f3_n_ref + txt_len;
 
     try {
-        const int32_t req_txt_scr = (eng->arch == FDIT_ARCH_FLUX2 && eng->nag_enabled && eng->nag_n_neg > txt_len)
-                                        ? eng->nag_n_neg : txt_len;
+        if (eng->concept_enabled && eng->concept_mode == FDIT_CONCEPT_MODE_PROMPT_SPANS) {
+            for (int32_t c = 0; c < eng->concept_num; ++c) {
+                if (eng->concept_span_ends[c] > txt_len) return -7;
+            }
+        }
+        const bool concept_step_active = eng->concept_should_record_step(timestep_f32);
+        int32_t req_txt_scr = (eng->arch == FDIT_ARCH_FLUX2 && eng->nag_enabled && eng->nag_n_neg > txt_len)
+                                  ? eng->nag_n_neg : txt_len;
+        if (concept_step_active && eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED &&
+            eng->concept_detached_len > req_txt_scr) {
+            req_txt_scr = eng->concept_detached_len;
+        }
         if (!eng->ensure_scratch(n_img, req_txt_scr, f3_n_ref)) return -3;
         if (eng->arch == FDIT_ARCH_FLUX2 && eng->ref_n_tok > 0) {
             if (n_tot + eng->ref_n_tok > 1048576) return -2;
             if (!eng->ensure_sage_ws(n_tot + eng->ref_n_tok)) return -3;
+        }
+        if (concept_step_active) {
+            if (!eng->ensure_concept_accum(lat_h, lat_w, stream)) return -3;
         }
 
         /* K-19c: launch deferred async munmap on Step 2 (zero mmap/cudaMalloc contention behind Step 2..N!). */
@@ -3133,7 +3490,7 @@ FDIT_API int32_t fdit_flux3_forward(
         /* Execute a heavy step body either eagerly or via 1-step opt-in CUDA Graph (FDIT_CUDA_GRAPH=1).
          * Note: d_patch_tmp holds pre-transposed x_in on entry and pre-transposed output on exit,
          * so the captured graph is pointer-invariant to caller x_in/out allocations (0 B extra VRAM!). */
-        const bool want_fbc = (eng->fbc_thr > 0.0f) && (eng->depth_single > 1);
+        const bool want_fbc = (eng->fbc_thr > 0.0f) && (eng->depth_single > 1) && !concept_step_active;
         const bool want_nv_1pass = (eng->nvfp4_count > 0) && env_flag_enabled("FDIT_NVFP4_1PASS");
         const bool want_graph = env_flag_enabled("FDIT_CUDA_GRAPH") &&
             eng->attn_cb == nullptr && !eng->has_streamed_blocks() && !want_fbc && !eng->ref_kv_offloaded;
@@ -3148,7 +3505,9 @@ FDIT_API int32_t fdit_flux3_forward(
             (eng->arch == FDIT_ARCH_FLUX2) ? eng->ref_kv_gen : eng->f3_ref_gen,
             eng->dype_enabled ? 1 : 0,
             (eng->arch == FDIT_ARCH_FLUX2 && eng->nag_enabled) ? 1 : 0,
-            (eng->arch == FDIT_ARCH_FLUX2) ? eng->nag_gen : 0ULL
+            (eng->arch == FDIT_ARCH_FLUX2) ? eng->nag_gen : 0ULL,
+            concept_step_active ? 1 : 0,
+            concept_step_active ? eng->concept_gen : 0ULL
         };
         if (eng->cached_pos_h != lat_h || eng->cached_pos_w != lat_w || eng->cached_pos_t != txt_len ||
             (eng->arch == FDIT_ARCH_FLUX3 && (eng->cached_pos_r != f3_n_ref || eng->cached_pos_rgen != eng->f3_ref_gen))) {
@@ -3389,6 +3748,15 @@ FDIT_API int32_t fdit_flux3_forward(
                 if (e != cudaSuccess) return -14;
             }
 
+            if (concept_step_active && eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED &&
+                !eng->concept_states_cache_valid) {
+                e = fdit_bf16_gemm_bf16(eng->lt, eng->d_concept_raw, eng->txt_in.w, eng->d_concept_cache,
+                                        eng->lt_ws, eng->lt_ws_bytes, eng->concept_detached_len,
+                                        eng->H, eng->txt_in_dim, stream);
+                if (e != cudaSuccess) return -18;
+                eng->concept_states_cache_valid = true;
+            }
+
             e = fdit_transpose_2d_bf16(x_in_bf16, eng->d_patch_tmp, eng->in_ch, n_img, stream);
             if (e != cudaSuccess) return -30;
 
@@ -3398,6 +3766,11 @@ FDIT_API int32_t fdit_flux3_forward(
                 if (eng->nag_enabled && eng->nag_n_neg > 0 && eng->d_nag_txt_cache && eng->d_nag_txt_states) {
                     const size_t nb = static_cast<size_t>(eng->nag_n_neg) * static_cast<size_t>(eng->H) * 2u;
                     be = cudaMemcpyAsync(eng->d_nag_txt_states, eng->d_nag_txt_cache, nb, cudaMemcpyDeviceToDevice, st);
+                    if (be != cudaSuccess) return -19;
+                }
+                if (concept_step_active && eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED) {
+                    const size_t cb = static_cast<size_t>(eng->concept_detached_len) * static_cast<size_t>(eng->H) * 2u;
+                    be = cudaMemcpyAsync(eng->d_concept_states, eng->d_concept_cache, cb, cudaMemcpyDeviceToDevice, st);
                     if (be != cudaSuccess) return -19;
                 }
                 be = fdit_bf16_gemm_bf16(eng->lt, eng->d_patch_tmp, eng->emb_in_img.w, eng->d_img_tok,
@@ -3438,6 +3811,16 @@ FDIT_API int32_t fdit_flux3_forward(
                     }
                     be = eng->run_f2_double_block(eng->f2_double_blocks[static_cast<size_t>(i)], txt_len, n_img, i < 2, st, kv_p, n_ref, (n_dst == 0 && i == n_dres - 1));
                     if (be != cudaSuccess) return -40 - i;
+                    if (concept_step_active) {
+                        const bool c_tap = (i < 64) && (((eng->concept_eff_mask >> i) & 1ULL) != 0ULL);
+                        const bool c_det = (eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED) && (i <= eng->concept_max_tap);
+                        if (c_tap || c_det) {
+                            be = eng->run_f2_double_concept_hook(
+                                eng->f2_double_blocks[static_cast<size_t>(i)], txt_len, n_img,
+                                c_tap, c_det, c_det && (i < eng->concept_max_tap), st);
+                            if (be != cudaSuccess) return -40 - i;
+                        }
+                    }
                     if (n_ref > 0) {
                         be = eng->kv_release_dev(i, st);
                         if (be != cudaSuccess) return -40 - i;
@@ -3470,6 +3853,15 @@ FDIT_API int32_t fdit_flux3_forward(
                         }
                         be = eng->run_f2_double_block(tmp, txt_len, n_img, gi < 2, st, kv_p, n_ref, (si == n_dst - 1));
                         if (be != cudaSuccess) return -40 - gi;
+                        if (concept_step_active) {
+                            const bool c_tap = (gi < 64) && (((eng->concept_eff_mask >> gi) & 1ULL) != 0ULL);
+                            const bool c_det = (eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED) && (gi <= eng->concept_max_tap);
+                            if (c_tap || c_det) {
+                                be = eng->run_f2_double_concept_hook(
+                                    tmp, txt_len, n_img, c_tap, c_det, c_det && (gi < eng->concept_max_tap), st);
+                                if (be != cudaSuccess) return -40 - gi;
+                            }
+                        }
                         if (n_ref > 0) {
                             be = eng->kv_release_dev(gi, st);
                             if (be != cudaSuccess) return -40 - gi;
@@ -3518,10 +3910,19 @@ FDIT_API int32_t fdit_flux3_forward(
                         if (be != cudaSuccess) return -100 - i;
                     }
                     bool is_bnd = (i < 2 || i >= eng->depth_single - 2);
-                    bool defer_out = !(fbc_active && i == 0) && (i + 1 < n_sres) && eng->f2_can_fuse_in(eng->f2_single_blocks[i + 1]);
+                    const int32_t f2_li = kv_sbase + i;
+                    const bool c_tap = concept_step_active && (f2_li < 64) && (((eng->concept_eff_mask >> f2_li) & 1ULL) != 0ULL);
+                    const bool c_det = concept_step_active && (eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED) && (f2_li <= eng->concept_max_tap);
+                    bool defer_out = !c_det && !(fbc_active && i == 0) && (i + 1 < n_sres) && eng->f2_can_fuse_in(eng->f2_single_blocks[i + 1]);
                     be = eng->run_f2_single_block(eng->f2_single_blocks[static_cast<size_t>(i)], n_tot, is_bnd, st,
-                                                  prev_deferred_f2, defer_out, kv_p, n_ref);
+                                                  prev_deferred_f2, defer_out, kv_p, n_ref, c_tap);
                     if (be != cudaSuccess) return -100 - i;
+                    if (c_tap || c_det) {
+                        be = eng->run_f2_single_concept_hook(
+                            eng->f2_single_blocks[static_cast<size_t>(i)], txt_len, n_img,
+                            c_tap, c_det, c_det && (f2_li < eng->concept_max_tap), st);
+                        if (be != cudaSuccess) return -100 - i;
+                    }
                     if (n_ref > 0) {
                         be = eng->kv_release_dev(kvi, st);
                         if (be != cudaSuccess) return -100 - i;
@@ -3568,8 +3969,16 @@ FDIT_API int32_t fdit_flux3_forward(
                             if (be != cudaSuccess) return -100 - gi;
                         }
                         bool is_bnd = (gi < 2 || gi >= eng->depth_single - 2);
-                        be = eng->run_f2_single_block(tmp, n_tot, is_bnd, st, false, false, kv_p, n_ref);
+                        const int32_t f2_li = kv_sbase + gi;
+                        const bool c_tap = concept_step_active && (f2_li < 64) && (((eng->concept_eff_mask >> f2_li) & 1ULL) != 0ULL);
+                        const bool c_det = concept_step_active && (eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED) && (f2_li <= eng->concept_max_tap);
+                        be = eng->run_f2_single_block(tmp, n_tot, is_bnd, st, false, false, kv_p, n_ref, c_tap);
                         if (be != cudaSuccess) return -100 - gi;
+                        if (c_tap || c_det) {
+                            be = eng->run_f2_single_concept_hook(
+                                tmp, txt_len, n_img, c_tap, c_det, c_det && (f2_li < eng->concept_max_tap), st);
+                            if (be != cudaSuccess) return -100 - gi;
+                        }
                         if (n_ref > 0) {
                             be = eng->kv_release_dev(kvi, st);
                             if (be != cudaSuccess) return -100 - gi;
@@ -3636,6 +4045,12 @@ FDIT_API int32_t fdit_flux3_forward(
             e = cudaStreamSynchronize(stream);
             sync_guard.active = false;
             if (e != cudaSuccess) return -204;
+            if (concept_step_active) {
+                eng->concept_accum_steps += 1;
+                eng->concept_accum_taps += eng->concept_taps_per_step;
+                eng->concept_total_weight += static_cast<double>(eng->concept_taps_per_step) *
+                                             static_cast<double>(eng->concept_step_weight);
+            }
             eng->last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             return 0;
         }
@@ -3746,6 +4161,45 @@ FDIT_API int32_t fdit_flux3_forward(
             }
             eng->f3_ref_states_valid = !eng->flow_map;
         }
+        if (concept_step_active && eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED &&
+            (eng->flow_map || !eng->concept_states_cache_valid)) {
+            FditFlux3Engine::Nv1PassSuppress sup{eng};
+            const int32_t nc = eng->concept_detached_len;
+            const size_t hb = static_cast<size_t>(eng->H) * 2u;
+            e = fdit_bf16_gemm_bf16(eng->lt, eng->d_concept_raw, eng->txt_in.w, eng->d_concept_cache,
+                                    eng->lt_ws, eng->lt_ws_bytes, nc, eng->H, eng->txt_in_dim, stream);
+            if (e != cudaSuccess) return -70;
+            e = eng->compute_mod(eng->d_vec_zero, eng->early_mod_txt, eng->d_mod_et, stream);
+            if (e != cudaSuccess) return -71;
+            auto run_early_slice = [&](int32_t s_tok, int32_t len_tok) -> int32_t {
+                void* x_sl = static_cast<uint8_t*>(eng->d_concept_cache) + static_cast<size_t>(s_tok) * hb;
+                const float* p_sl = eng->d_concept_pos + static_cast<size_t>(s_tok) * 4u;
+                for (size_t bi = 0; bi < eng->txt_blocks.size(); ++bi) {
+                    cudaError_t ce = eng->run_block(
+                        eng->txt_blocks[bi], x_sl, len_tok, len_tok, eng->d_mod_et, nullptr, p_sl, true, stream);
+                    if (ce != cudaSuccess) return -72 - static_cast<int32_t>(bi);
+                }
+                if (!eng->txt_streamed.empty()) {
+                    int32_t trc = run_f3_block_stream_seq(
+                        eng->txt_streamed, static_cast<int32_t>(eng->txt_blocks.size()), eng->depth_early, false,
+                        x_sl, len_tok, len_tok, eng->d_mod_et, nullptr, p_sl, stream, -72);
+                    if (trc != 0) return trc;
+                }
+                return 0;
+            };
+            if (eng->concept_spans_disjoint) {
+                for (int32_t c = 0; c < eng->concept_num; ++c) {
+                    const int32_t lo = eng->concept_span_starts[c];
+                    const int32_t hi = eng->concept_span_ends[c];
+                    int32_t crc = run_early_slice(lo, hi - lo);
+                    if (crc != 0) return crc;
+                }
+            } else {
+                int32_t crc = run_early_slice(0, nc);
+                if (crc != 0) return crc;
+            }
+            eng->concept_states_cache_valid = !eng->flow_map;
+        }
 
         /* 4. Image input patch transpose (kept outside CUDA Graph so caller pointers may vary freely!) */
         e = fdit_transpose_2d_bf16(x_in_bf16, eng->d_patch_tmp, eng->in_ch, n_img, stream);
@@ -3755,6 +4209,11 @@ FDIT_API int32_t fdit_flux3_forward(
             cudaError_t be = fdit_bf16_gemm_bf16(eng->lt, eng->d_patch_tmp, eng->emb_in_img.w, eng->d_img_tok,
                                                  eng->lt_ws, eng->lt_ws_bytes, n_img, eng->H, eng->in_ch, st);
             if (be != cudaSuccess) return -31;
+            if (concept_step_active && eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED) {
+                const size_t cb = static_cast<size_t>(eng->concept_detached_len) * static_cast<size_t>(eng->H) * 2u;
+                be = cudaMemcpyAsync(eng->d_concept_states, eng->d_concept_cache, cb, cudaMemcpyDeviceToDevice, st);
+                if (be != cudaSuccess) return -79;
+            }
 
             /* 5. Compute image early modulation + single-stream modulations */
             be = eng->compute_mod(eng->d_vec_img,  eng->early_mod_img,  eng->d_mod_ei, st); if (be != cudaSuccess) return -32;
@@ -3824,18 +4283,26 @@ FDIT_API int32_t fdit_flux3_forward(
                     s0_prefetched = true;
                 }
                 bool is_bnd = (i < 2 || i >= eng->depth_single - 2);
-                bool defer_out = (f3_n_ref == 0) && !(fbc_active && i == 0) && (i + 1 < n_sres) &&
+                const bool c_tap = concept_step_active && (i < 64) && (((eng->concept_eff_mask >> i) & 1ULL) != 0ULL);
+                const bool c_det = concept_step_active && (eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED) && (i <= eng->concept_max_tap);
+                bool defer_out = !c_det && (f3_n_ref == 0) && !(fbc_active && i == 0) && (i + 1 < n_sres) &&
                                  eng->f3_can_fuse_in(eng->single_blocks[i + 1]);
                 if (f3_n_ref > 0) {
                     be = eng->run_block(eng->single_blocks[static_cast<size_t>(i)], eng->d_x_joint,
                                         n_tot, n_img, eng->d_mod_si, eng->d_mod_sc, eng->d_pos_joint, is_bnd, st,
-                                        false, false, f3_n_ref, eng->d_mod_st);
+                                        false, false, f3_n_ref, eng->d_mod_st, c_tap);
                 } else {
                     be = eng->run_block(eng->single_blocks[static_cast<size_t>(i)], eng->d_x_joint,
                                         n_tot, n_img, eng->d_mod_si, eng->d_mod_st, eng->d_pos_joint, is_bnd, st,
-                                        prev_deferred_s, defer_out);
+                                        prev_deferred_s, defer_out, 0, nullptr, c_tap);
                 }
                 if (be != cudaSuccess) return -100 - i;
+                if (c_tap || c_det) {
+                    be = eng->run_f3_concept_hook(
+                        eng->single_blocks[static_cast<size_t>(i)], n_img, n_img + f3_n_ref, txt_len,
+                        c_tap, c_det, c_det && (i < eng->concept_max_tap), st);
+                    if (be != cudaSuccess) return -100 - i;
+                }
                 prev_deferred_s = defer_out;
                 if (fbc_active && i == 0) {
                     be = fbc_eval_after_b0(eng->d_x_joint, img_bytes, reset_cond, fbc_skipped, fbc_record, st);
@@ -3863,14 +4330,22 @@ FDIT_API int32_t fdit_flux3_forward(
                     if (be != cudaSuccess) return -100 - gi;
                     Flux3BlockW tmp = eng->single_streamed[static_cast<size_t>(si)].rebase(static_cast<uint8_t*>(dev_p));
                     bool is_bnd = (gi < 2 || gi >= eng->depth_single - 2);
+                    const bool c_tap = concept_step_active && (gi < 64) && (((eng->concept_eff_mask >> gi) & 1ULL) != 0ULL);
+                    const bool c_det = concept_step_active && (eng->concept_mode == FDIT_CONCEPT_MODE_DETACHED) && (gi <= eng->concept_max_tap);
                     if (f3_n_ref > 0) {
                         be = eng->run_block(tmp, eng->d_x_joint, n_tot, n_img, eng->d_mod_si, eng->d_mod_sc,
-                                            eng->d_pos_joint, is_bnd, st, false, false, f3_n_ref, eng->d_mod_st);
+                                            eng->d_pos_joint, is_bnd, st, false, false, f3_n_ref, eng->d_mod_st, c_tap);
                     } else {
                         be = eng->run_block(tmp, eng->d_x_joint, n_tot, n_img, eng->d_mod_si, eng->d_mod_st,
-                                            eng->d_pos_joint, is_bnd, st);
+                                            eng->d_pos_joint, is_bnd, st, false, false, 0, nullptr, c_tap);
                     }
                     if (be != cudaSuccess) return -100 - gi;
+                    if (c_tap || c_det) {
+                        be = eng->run_f3_concept_hook(
+                            tmp, n_img, n_img + f3_n_ref, txt_len,
+                            c_tap, c_det, c_det && (gi < eng->concept_max_tap), st);
+                        if (be != cudaSuccess) return -100 - gi;
+                    }
                     be = eng->streamer.release(cur, st);
                     if (be != cudaSuccess) return -100 - gi;
                     if (defer_pf) {
@@ -3930,6 +4405,12 @@ FDIT_API int32_t fdit_flux3_forward(
         e = cudaStreamSynchronize(stream);
         sync_guard.active = false;
         if (e != cudaSuccess) return -204;
+        if (concept_step_active) {
+            eng->concept_accum_steps += 1;
+            eng->concept_accum_taps += eng->concept_taps_per_step;
+            eng->concept_total_weight += static_cast<double>(eng->concept_taps_per_step) *
+                                         static_cast<double>(eng->concept_step_weight);
+        }
         eng->last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return 0;
     } catch (...) {
@@ -4630,6 +5111,452 @@ FDIT_API int32_t fdit_flux2_set_nag(
         return 0;
     } catch (...) {
         engine->clear_nag();
+        return -99;
+    }
+}
+
+/* ---- Wave 2-D: Native FditFlux3Engine ConceptAttention Probe C ABI ---- */
+
+FDIT_API void fdit_concept_default_config(FditConceptConfig* out_cfg) {
+    if (!out_cfg) return;
+    memset(out_cfg, 0, sizeof(*out_cfg));
+    out_cfg->mode         = FDIT_CONCEPT_MODE_PROMPT_SPANS;
+    out_cfg->num_concepts = 0;
+    out_cfg->layer_mask   = 0ULL;
+    out_cfg->t_min        = 0.0f;
+    out_cfg->t_max        = 0.95f;
+    out_cfg->temperature  = 0.07f;
+    out_cfg->step_weight  = 1.0f;
+    out_cfg->cosine_sim   = 1;
+}
+
+FDIT_API void fdit_flux3_concept_clear(FditFlux3Engine* engine) {
+    if (!engine) return;
+    try {
+        engine->clear_concept();
+    } catch (...) {
+    }
+}
+
+FDIT_API int32_t fdit_flux3_concept_enable(
+    FditFlux3Engine* engine,
+    const FditConceptConfig* cfg,
+    const void* detached_txt_bf16,
+    int32_t detached_len,
+    int32_t is_device_ptr,
+    cudaStream_t stream)
+{
+    if (!engine) return -1;
+    if (!cfg) {
+        try {
+            engine->clear_concept();
+            return 0;
+        } catch (...) {
+            return -99;
+        }
+    }
+    if (cfg->mode != FDIT_CONCEPT_MODE_PROMPT_SPANS &&
+        cfg->mode != FDIT_CONCEPT_MODE_DETACHED) return -2;
+    if (cfg->num_concepts <= 0 || cfg->num_concepts > FDIT_CONCEPT_MAX_CONCEPTS) return -2;
+    if (!std::isfinite(cfg->t_min) || !std::isfinite(cfg->t_max) ||
+        !std::isfinite(cfg->temperature) || !std::isfinite(cfg->step_weight)) return -2;
+    if (cfg->t_min < 0.0f || cfg->t_max < 0.0f) return -2;
+    if (cfg->t_max > 0.0f && cfg->t_min > cfg->t_max) return -2;
+    if (cfg->temperature < 0.0f || (cfg->temperature > 0.0f && cfg->temperature < 1.0e-4f)) return -2;
+    if (cfg->step_weight < 0.0f) return -2;
+
+    const float eff_temp = (cfg->temperature == 0.0f) ? 0.07f : cfg->temperature;
+    const float eff_weight = (cfg->step_weight == 0.0f) ? 1.0f : cfg->step_weight;
+
+    const int32_t total_layers = (engine->arch == FDIT_ARCH_FLUX3)
+                                     ? engine->depth_single
+                                     : (engine->depth_early + engine->depth_single);
+    if (total_layers <= 0) return -2;
+    const uint64_t valid_bits = (total_layers >= 64)
+                                    ? ~uint64_t(0)
+                                    : ((uint64_t(1) << total_layers) - uint64_t(1));
+    uint64_t eff_mask = cfg->layer_mask;
+    if (eff_mask != 0ULL) {
+        if ((eff_mask & ~valid_bits) != 0ULL) return -2;
+    } else {
+        if (engine->arch == FDIT_ARCH_FLUX3) {
+            /* Spec §4 calibrated FLUX.3 single_blocks {10, 12, 14, 16, 18}. */
+            eff_mask = ((1ULL << 10) | (1ULL << 12) | (1ULL << 14) | (1ULL << 16) | (1ULL << 18)) & valid_bits;
+        } else if (engine->depth_early > 0) {
+            /* Spec §4 calibrated FLUX.2 double_blocks: 2..4 (Klein 4B) / 3..7 (Klein 9B). */
+            const int32_t lo = (engine->depth_early == 8) ? 3 : (engine->depth_early / 2);
+            const int32_t hi = (engine->depth_early < 64) ? engine->depth_early : 64;
+            for (int32_t b = lo; b < hi; ++b) eff_mask |= (uint64_t(1) << b);
+            eff_mask &= valid_bits;
+        }
+        if (eff_mask == 0ULL) {
+            const int32_t mid = (total_layers / 2 < 64) ? (total_layers / 2) : 63;
+            eff_mask = (uint64_t(1) << mid);
+        }
+    }
+    int32_t max_tap = -1;
+    int32_t taps_cnt = 0;
+    for (int32_t b = 0; b < 64; ++b) {
+        if ((eff_mask >> b) & 1ULL) {
+            max_tap = b;
+            ++taps_cnt;
+        }
+    }
+    if (taps_cnt <= 0 || max_tap < 0) return -2;
+
+    if (cfg->mode == FDIT_CONCEPT_MODE_DETACHED) {
+        if (!detached_txt_bf16) return -1;
+        if (detached_len <= 0 || detached_len > FDIT_CONCEPT_MAX_DETACHED_TOK) return -2;
+        if ((reinterpret_cast<uintptr_t>(detached_txt_bf16) & 1u) != 0u) return -2;
+    } else {
+        if (detached_len < 0) return -2;
+    }
+
+    const int32_t span_cap = (cfg->mode == FDIT_CONCEPT_MODE_DETACHED) ? detached_len : 300000;
+    for (int32_t c = 0; c < cfg->num_concepts; ++c) {
+        if (cfg->span_starts[c] < 0 || cfg->span_ends[c] <= cfg->span_starts[c] ||
+            cfg->span_ends[c] > span_cap) return -2;
+    }
+
+    try {
+        if (engine->lt_warmup_thread.joinable()) engine->lt_warmup_thread.join();
+
+        size_t pooled_b = 0u, h_b = 0u;
+        if (!concept_safe_mul(static_cast<size_t>(engine->H), 2u, h_b) ||
+            !concept_safe_mul(static_cast<size_t>(cfg->num_concepts), h_b, pooled_b)) return -2;
+
+        size_t raw_b = 0u, st_b = 0u, qkv_b = 0u, pos_b = 0u, sp_b = 0u;
+        if (cfg->mode == FDIT_CONCEPT_MODE_DETACHED) {
+            const size_t nc = static_cast<size_t>(detached_len);
+            size_t tin_b = 0u, h3_b = 0u;
+            if (!concept_safe_mul(static_cast<size_t>(engine->txt_in_dim), 2u, tin_b) ||
+                !concept_safe_mul(nc, tin_b, raw_b) ||
+                !concept_safe_mul(nc, h_b, st_b) ||
+                !concept_safe_mul(h_b, 3u, h3_b) ||
+                !concept_safe_mul(nc, h3_b, qkv_b) ||
+                !concept_safe_mul(nc, 4u * sizeof(float), pos_b) ||
+                !concept_safe_mul(nc, sizeof(uint16_t), sp_b)) return -2;
+
+            if (is_device_ptr != 0) {
+                const size_t old_nc = static_cast<size_t>(engine->concept_detached_len);
+                const size_t cap_tok_sz = static_cast<size_t>(engine->cap_tok > 0 ? engine->cap_tok : 0);
+                const size_t cap_txt_sz = static_cast<size_t>(engine->cap_txt > 0 ? engine->cap_txt : 0);
+                if (concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_concept_raw, old_nc * tin_b) ||
+                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_concept_cache, old_nc * h_b) ||
+                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_concept_states, old_nc * h_b) ||
+                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_concept_qkv, old_nc * h3_b) ||
+                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_concept_attn, old_nc * h_b) ||
+                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_concept_pooled, static_cast<size_t>(engine->concept_num) * h_b) ||
+                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_concept_accum, engine->concept_vram_accum_bytes) ||
+                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_qkv, cap_tok_sz * h3_b) ||
+                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_attn, cap_tok_sz * h_b) ||
+                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_out, cap_tok_sz * h_b) ||
+                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_mlp, cap_tok_sz * static_cast<size_t>(engine->mlp_h) * 4u) ||
+                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_x_joint, cap_tok_sz * h_b) ||
+                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_img_tok, static_cast<size_t>(engine->cap_img > 0 ? engine->cap_img : 0) * h_b) ||
+                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_txt_states, cap_txt_sz * h_b)) {
+                    return -2;
+                }
+            }
+        }
+
+        /* Strong failure guarantee: declare device buffers AND host staging vectors BEFORE
+         * StreamSyncGuard so reverse destruction drains `stream` FIRST before ANY host or
+         * device buffer is freed on early return or exception! */
+        struct TempConceptBufs {
+            void*     pooled = nullptr;
+            void*     raw = nullptr;
+            void*     cache = nullptr;
+            void*     states = nullptr;
+            void*     qkv = nullptr;
+            void*     attn = nullptr;
+            float*    pos = nullptr;
+            uint16_t* spans = nullptr;
+            size_t    probe_bytes = 0u;
+            bool      committed = false;
+            ~TempConceptBufs() {
+                if (committed) return;
+                auto cf = [](auto*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
+                cf(pooled); cf(raw); cf(cache); cf(states); cf(qkv); cf(attn); cf(pos); cf(spans);
+            }
+        } tmp;
+        std::vector<float> h_pos;
+        std::vector<uint16_t> h_spans;
+
+        struct StreamSyncGuard {
+            cudaStream_t s;
+            bool armed = false;
+            ~StreamSyncGuard() {
+                if (armed) (void)cudaStreamSynchronize(s);
+            }
+        } sg{stream, false};
+
+        auto m_alloc = [&](auto*& p, size_t nb) -> bool {
+            void* raw_p = nullptr;
+            if (cudaMalloc(&raw_p, nb) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(raw_p);
+            tmp.probe_bytes += nb;
+            return true;
+        };
+
+        if (!m_alloc(tmp.pooled, pooled_b)) return -3;
+
+        bool disjoint = true;
+        if (cfg->mode == FDIT_CONCEPT_MODE_DETACHED) {
+            if (!m_alloc(tmp.raw, raw_b) ||
+                !m_alloc(tmp.cache, st_b) ||
+                !m_alloc(tmp.states, st_b) ||
+                !m_alloc(tmp.qkv, qkv_b) ||
+                !m_alloc(tmp.attn, st_b) ||
+                !m_alloc(tmp.pos, pos_b) ||
+                !m_alloc(tmp.spans, sp_b)) {
+                return -3;
+            }
+
+            std::vector<int32_t> owner(static_cast<size_t>(detached_len), -1);
+            std::vector<int32_t> tok_lo(static_cast<size_t>(detached_len), 0);
+            std::vector<int32_t> tok_hi(static_cast<size_t>(detached_len), 0);
+            for (int32_t u = 0; u < detached_len; ++u) {
+                tok_lo[static_cast<size_t>(u)] = u;
+                tok_hi[static_cast<size_t>(u)] = u + 1;
+            }
+            for (int32_t c = 0; c < cfg->num_concepts; ++c) {
+                const int32_t lo = cfg->span_starts[c];
+                const int32_t hi = cfg->span_ends[c];
+                for (int32_t u = lo; u < hi; ++u) {
+                    const size_t ui = static_cast<size_t>(u);
+                    if (owner[ui] >= 0 && owner[ui] != c) {
+                        disjoint = false;
+                        if (lo < tok_lo[ui]) tok_lo[ui] = lo;
+                        if (hi > tok_hi[ui]) tok_hi[ui] = hi;
+                    } else {
+                        owner[ui] = c;
+                        tok_lo[ui] = lo;
+                        tok_hi[ui] = hi;
+                    }
+                }
+            }
+            h_pos.assign(static_cast<size_t>(detached_len) * 4u, 0.0f);
+            h_spans.assign(static_cast<size_t>(detached_len), 0u);
+            for (int32_t u = 0; u < detached_len; ++u) {
+                const size_t ui = static_cast<size_t>(u);
+                const int32_t local_idx = disjoint ? (u - tok_lo[ui]) : u;
+                h_pos[ui * 4u + 3u] = static_cast<float>(local_idx);
+                h_spans[ui] = static_cast<uint16_t>(
+                    (static_cast<uint32_t>(tok_lo[ui]) & 0xFFu) |
+                    ((static_cast<uint32_t>(tok_hi[ui]) & 0xFFu) << 8));
+            }
+
+            sg.armed = true;
+            const cudaMemcpyKind kind = (is_device_ptr != 0) ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+            if (cudaMemcpyAsync(tmp.raw, detached_txt_bf16, raw_b, kind, stream) != cudaSuccess ||
+                cudaMemcpyAsync(tmp.pos, h_pos.data(), pos_b, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                cudaMemcpyAsync(tmp.spans, h_spans.data(), sp_b, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return -4;
+            }
+            /* Unconditional stream sync BEFORE returning or freeing h_pos / h_spans! */
+            cudaError_t es = cudaStreamSynchronize(stream);
+            sg.armed = false;
+            if (es != cudaSuccess) {
+                (void)cudaGetLastError();
+                return -4;
+            }
+        }
+
+        /* Commit swap atomically after all allocations & copies succeeded. */
+        engine->invalidate_graph();
+        engine->free_concept_buffers();
+        engine->d_concept_pooled     = tmp.pooled;
+        engine->d_concept_raw        = tmp.raw;
+        engine->d_concept_cache      = tmp.cache;
+        engine->d_concept_states     = tmp.states;
+        engine->d_concept_qkv        = tmp.qkv;
+        engine->d_concept_attn       = tmp.attn;
+        engine->d_concept_pos        = tmp.pos;
+        engine->d_concept_tok_spans  = tmp.spans;
+        engine->concept_vram_probe_bytes = tmp.probe_bytes;
+        engine->concept_vram_accum_bytes = 0u;
+        tmp.committed = true;
+
+        engine->concept_enabled = true;
+        engine->concept_mode = cfg->mode;
+        engine->concept_num = cfg->num_concepts;
+        memset(engine->concept_span_starts, 0, sizeof(engine->concept_span_starts));
+        memset(engine->concept_span_ends, 0, sizeof(engine->concept_span_ends));
+        for (int32_t c = 0; c < cfg->num_concepts; ++c) {
+            engine->concept_span_starts[c] = cfg->span_starts[c];
+            engine->concept_span_ends[c]   = cfg->span_ends[c];
+        }
+        engine->concept_eff_mask = eff_mask;
+        engine->concept_max_tap = max_tap;
+        engine->concept_taps_per_step = taps_cnt;
+        engine->concept_t_min = cfg->t_min;
+        engine->concept_t_max = cfg->t_max;
+        engine->concept_temp = eff_temp;
+        engine->concept_step_weight = eff_weight;
+        engine->concept_cosine_sim = (cfg->cosine_sim != 0) ? 1 : 0;
+        engine->concept_detached_len = (cfg->mode == FDIT_CONCEPT_MODE_DETACHED) ? detached_len : 0;
+        engine->concept_spans_disjoint = disjoint;
+        engine->concept_states_cache_valid = false;
+        engine->concept_accum_steps = 0;
+        engine->concept_accum_taps = 0;
+        engine->concept_total_weight = 0.0;
+        ++engine->concept_gen;
+        return 0;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_flux3_concept_reset(FditFlux3Engine* engine, cudaStream_t stream) {
+    if (!engine) return -1;
+    if (!engine->concept_enabled) return -3;
+    try {
+        if (engine->d_concept_accum && engine->concept_vram_accum_bytes > 0u) {
+            struct StreamSyncGuard {
+                cudaStream_t s;
+                bool armed = false;
+                ~StreamSyncGuard() { if (armed) (void)cudaStreamSynchronize(s); }
+            } sg{stream, false};
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            const bool capturing = (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+                                    cap != cudaStreamCaptureStatusNone);
+            sg.armed = !capturing;
+            cudaError_t e = cudaMemsetAsync(
+                engine->d_concept_accum, 0, engine->concept_vram_accum_bytes, stream);
+            if (e != cudaSuccess) {
+                (void)cudaGetLastError();
+                return -4;
+            }
+            if (!capturing) {
+                cudaError_t es = cudaStreamSynchronize(stream);
+                sg.armed = false;
+                if (es != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return -4;
+                }
+            }
+        }
+        engine->concept_accum_steps = 0;
+        engine->concept_accum_taps = 0;
+        engine->concept_total_weight = 0.0;
+        return 0;
+    } catch (...) {
+        return -99;
+    }
+}
+
+FDIT_API int32_t fdit_flux3_concept_get_stats(
+    const FditFlux3Engine* engine,
+    FditConceptStats* out_stats)
+{
+    if (!engine || !out_stats) return -1;
+    memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->enabled          = engine->concept_enabled ? 1 : 0;
+    out_stats->mode             = engine->concept_mode;
+    out_stats->num_concepts     = engine->concept_num;
+    out_stats->lat_h            = engine->concept_lat_h;
+    out_stats->lat_w            = engine->concept_lat_w;
+    out_stats->accum_steps      = engine->concept_accum_steps;
+    out_stats->accum_taps       = engine->concept_accum_taps;
+    out_stats->total_weight     = static_cast<float>(engine->concept_total_weight);
+    out_stats->effective_mask   = engine->concept_eff_mask;
+    out_stats->extra_vram_bytes = engine->concept_extra_vram_bytes();
+    return 0;
+}
+
+FDIT_API int32_t fdit_flux3_concept_get_maps_f32(
+    const FditFlux3Engine* engine,
+    float* out_maps_f32,
+    size_t out_elems,
+    int32_t out_is_device,
+    int32_t norm_mode,
+    cudaStream_t stream)
+{
+    if (!engine || !out_maps_f32) return -1;
+    if (norm_mode != FDIT_CONCEPT_NORM_MEAN &&
+        norm_mode != FDIT_CONCEPT_NORM_RAW_SUM &&
+        norm_mode != FDIT_CONCEPT_NORM_MINMAX) return -2;
+    if (!engine->concept_enabled) return -3;
+    if (engine->concept_accum_taps <= 0 || engine->concept_lat_h <= 0 || engine->concept_lat_w <= 0 ||
+        !engine->d_concept_accum || !std::isfinite(engine->concept_total_weight) ||
+        !(engine->concept_total_weight > 0.0)) return -4;
+
+    size_t n_img_sz = 0u, need_elems = 0u, map_bytes = 0u, out_bytes = 0u;
+    if (!concept_safe_mul(static_cast<size_t>(engine->concept_lat_h), static_cast<size_t>(engine->concept_lat_w), n_img_sz) ||
+        !concept_safe_mul(static_cast<size_t>(engine->concept_num), n_img_sz, need_elems) ||
+        !concept_safe_mul(need_elems, sizeof(float), map_bytes)) return -2;
+    if (out_elems < need_elems) return -2;
+    if (!concept_safe_mul(out_elems, sizeof(float), out_bytes)) return -2;
+    if ((reinterpret_cast<uintptr_t>(out_maps_f32) & 3u) != 0u) return -2;
+
+    try {
+        if (out_is_device != 0) {
+            if (concept_ptr_overlap(out_maps_f32, out_bytes, engine->d_concept_accum, engine->concept_vram_accum_bytes)) {
+                return -2;
+            }
+            cudaError_t e = fdit_detail::concept_normalize_maps_f32(
+                engine->d_concept_accum, out_maps_f32,
+                engine->concept_num, static_cast<int32_t>(n_img_sz),
+                static_cast<float>(engine->concept_total_weight), norm_mode, stream);
+            return (e == cudaSuccess) ? 0 : -10;
+        }
+
+        /* Host readout: direct async D2H into caller buffer + unconditional sync (0 B extra VRAM!). */
+        struct StreamSyncGuard {
+            cudaStream_t s;
+            bool armed = false;
+            ~StreamSyncGuard() { if (armed) (void)cudaStreamSynchronize(s); }
+        } sg{stream, true};
+        cudaError_t ec = cudaMemcpyAsync(out_maps_f32, engine->d_concept_accum, map_bytes, cudaMemcpyDeviceToHost, stream);
+        cudaError_t es = cudaStreamSynchronize(stream);
+        sg.armed = false;
+        if (ec != cudaSuccess || es != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -10;
+        }
+
+        const double inv_w = 1.0 / engine->concept_total_weight;
+        const int32_t C = engine->concept_num;
+        if (norm_mode == FDIT_CONCEPT_NORM_RAW_SUM) {
+            for (size_t i = 0; i < need_elems; ++i) {
+                if (!std::isfinite(out_maps_f32[i])) out_maps_f32[i] = 0.0f;
+            }
+        } else if (norm_mode == FDIT_CONCEPT_NORM_MEAN) {
+            for (size_t i = 0; i < need_elems; ++i) {
+                const float v = out_maps_f32[i];
+                out_maps_f32[i] = std::isfinite(v) ? static_cast<float>(static_cast<double>(v) * inv_w) : 0.0f;
+            }
+        } else {
+            for (int32_t c = 0; c < C; ++c) {
+                float* row = out_maps_f32 + static_cast<size_t>(c) * n_img_sz;
+                double lo = 1.0e300, hi = -1.0e300;
+                for (size_t i = 0; i < n_img_sz; ++i) {
+                    const double v = std::isfinite(row[i]) ? (static_cast<double>(row[i]) * inv_w) : 0.0;
+                    row[i] = static_cast<float>(v);
+                    if (v < lo) lo = v;
+                    if (v > hi) hi = v;
+                }
+                const double span = hi - lo;
+                if (std::isfinite(span) && span > 1.0e-12) {
+                    const double inv_s = 1.0 / span;
+                    for (size_t i = 0; i < n_img_sz; ++i) {
+                        double s = (static_cast<double>(row[i]) - lo) * inv_s;
+                        if (s < 0.0) s = 0.0;
+                        if (s > 1.0) s = 1.0;
+                        row[i] = static_cast<float>(s);
+                    }
+                } else {
+                    for (size_t i = 0; i < n_img_sz; ++i) row[i] = 0.0f;
+                }
+            }
+        }
+        return 0;
+    } catch (...) {
         return -99;
     }
 }
