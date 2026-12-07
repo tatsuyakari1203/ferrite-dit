@@ -6,10 +6,12 @@
 
 #![deny(clippy::all)]
 
+pub mod cuda_rt;
 pub mod ffi;
 pub mod prompt_cache;
 pub mod recipe;
 pub mod server;
+pub mod shot_store;
 pub mod tokenizer;
 
 use std::path::Path;
