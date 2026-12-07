@@ -122,6 +122,20 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
     lib.fdit_flux2_vae_get_stats.restype = c_i32
     lib.fdit_flux2_vae_destroy.argtypes = [c_vp]
     lib.fdit_flux2_vae_destroy.restype = None
+    lib.fdit_qwen3_te_create.argtypes = [
+        ctypes.c_char_p, c_i32, ctypes.POINTER(c_i32), c_i32, ctypes.POINTER(c_vp),
+    ]
+    lib.fdit_qwen3_te_create.restype = c_i32
+    lib.fdit_qwen3_te_get_info.argtypes = [c_vp, ctypes.POINTER(FditQwen3TeInfo)]
+    lib.fdit_qwen3_te_get_info.restype = c_i32
+    lib.fdit_qwen3_te_encode_ids.argtypes = [
+        c_vp, ctypes.POINTER(c_i32), c_vp, c_i32, c_vp, c_i32, c_vp,
+    ]
+    lib.fdit_qwen3_te_encode_ids.restype = c_i32
+    lib.fdit_qwen3_te_unload.argtypes = [c_vp]
+    lib.fdit_qwen3_te_unload.restype = None
+    lib.fdit_qwen3_te_destroy.argtypes = [c_vp]
+    lib.fdit_qwen3_te_destroy.restype = None
     _LIB = lib
     return lib
 
@@ -165,6 +179,54 @@ class FditFlux2VaeStats(ctypes.Structure):
         ("tile_latent", ctypes.c_int32),
         ("overlap_latent", ctypes.c_int32),
         ("sync_groupnorm", ctypes.c_int32),
+    ]
+
+
+FDIT_TE_MODE_AUTO = 0
+FDIT_TE_MODE_RESIDENT = 1
+FDIT_TE_MODE_STREAM = 2
+
+FDIT_TE_DTYPE_BF16 = 0
+FDIT_TE_DTYPE_FP16 = 1
+FDIT_TE_DTYPE_FP8 = 2
+FDIT_TE_DTYPE_NVFP4 = 3
+FDIT_TE_DTYPE_INT8 = 4
+FDIT_TE_DTYPE_W4A8 = 5
+
+
+class FditQwen3TeInfo(ctypes.Structure):
+    _fields_ = [
+        ("vocab_size", ctypes.c_int32),
+        ("hidden_size", ctypes.c_int32),
+        ("num_layers_total", ctypes.c_int32),
+        ("num_layers_active", ctypes.c_int32),
+        ("q_heads", ctypes.c_int32),
+        ("kv_heads", ctypes.c_int32),
+        ("head_dim", ctypes.c_int32),
+        ("q_dim", ctypes.c_int32),
+        ("kv_dim", ctypes.c_int32),
+        ("intermediate_size", ctypes.c_int32),
+        ("has_qk_norm", ctypes.c_int32),
+        ("num_extract", ctypes.c_int32),
+        ("out_dim", ctypes.c_int32),
+        ("active_mode", ctypes.c_int32),
+        ("is_loaded", ctypes.c_int32),
+        ("embed_dtype", ctypes.c_int32),
+        ("embed_convrot", ctypes.c_int32),
+        ("nvfp4_linears", ctypes.c_int32),
+        ("fp8_linears", ctypes.c_int32),
+        ("bf16_linears", ctypes.c_int32),
+        ("fp16_linears", ctypes.c_int32),
+        ("int8_linears", ctypes.c_int32),
+        ("w4a8_linears", ctypes.c_int32),
+        ("native_nvfp4_hw", ctypes.c_int32),
+        ("rope_theta", ctypes.c_float),
+        ("rms_norm_eps", ctypes.c_float),
+        ("weights_vram_bytes", ctypes.c_size_t),
+        ("scratch_vram_bytes", ctypes.c_size_t),
+        ("pinned_host_bytes", ctypes.c_size_t),
+        ("load_ms", ctypes.c_double),
+        ("encode_ms", ctypes.c_double),
     ]
 
 
@@ -452,4 +514,96 @@ class FditFlux2VaeRunner:
         )
         if rc != 0:
             raise RuntimeError(f"fdit_flux2_vae_decode_hann_rgb8 failed with rc={rc}")
+        return out
+
+
+class FditQwen3TeRunner:
+    """RAII wrapper around native zero-Python C++/CUDA Qwen3 / Llama Text Encoder."""
+
+    def __init__(
+        self,
+        safetensors_path: str,
+        mode: int = FDIT_TE_MODE_AUTO,
+        extract_layers: Optional[Tuple[int, ...]] = None,
+        lib_path: Optional[str] = None,
+    ) -> None:
+        self._lib = load_lib(lib_path)
+        self._handle = ctypes.c_void_p()
+        if extract_layers is not None and len(extract_layers) > 0:
+            arr = (ctypes.c_int32 * len(extract_layers))(*[int(x) for x in extract_layers])
+            n_ext = len(extract_layers)
+        else:
+            arr = None
+            n_ext = 0
+        rc = self._lib.fdit_qwen3_te_create(
+            os.fsencode(str(safetensors_path)),
+            int(mode),
+            arr,
+            int(n_ext),
+            ctypes.byref(self._handle),
+        )
+        if rc != 0:
+            self._handle = ctypes.c_void_p()
+            raise RuntimeError(f"fdit_qwen3_te_create({safetensors_path}) failed with rc={rc}")
+
+    def __enter__(self) -> "FditQwen3TeRunner":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def unload(self) -> None:
+        h = getattr(self, "_handle", None)
+        if h and h.value:
+            self._lib.fdit_qwen3_te_unload(h)
+
+    def close(self) -> None:
+        h = getattr(self, "_handle", None)
+        if h and h.value:
+            self._lib.fdit_qwen3_te_destroy(h)
+            self._handle = ctypes.c_void_p()
+
+    def info(self) -> FditQwen3TeInfo:
+        if not self._handle.value:
+            raise RuntimeError("FditQwen3TeRunner is closed")
+        st = FditQwen3TeInfo()
+        rc = self._lib.fdit_qwen3_te_get_info(self._handle, ctypes.byref(st))
+        if rc != 0:
+            raise RuntimeError(f"fdit_qwen3_te_get_info failed rc={rc}")
+        return st
+
+    def encode_ids(
+        self,
+        token_ids,
+        attn_mask=None,
+        out_device: str = "cuda",
+    ) -> torch.Tensor:
+        """Encode 1D int32 token_ids -> BF16 tensor [1, seq_len, num_extract * hidden_size]."""
+        import numpy as np
+
+        if not self._handle.value:
+            raise RuntimeError("FditQwen3TeRunner is closed")
+        ids_np = np.ascontiguousarray(token_ids, dtype=np.int32).reshape(-1)
+        seq_len = int(ids_np.shape[0])
+        mask_ptr = 0
+        mask_np = None
+        if attn_mask is not None:
+            mask_np = np.ascontiguousarray(attn_mask, dtype=np.uint8).reshape(-1)
+            if int(mask_np.shape[0]) != seq_len:
+                raise ValueError(f"attn_mask length {mask_np.shape[0]} != seq_len {seq_len}")
+            mask_ptr = int(mask_np.ctypes.data)
+        st = self.info()
+        dev = torch.device(out_device)
+        out = torch.empty((1, seq_len, int(st.out_dim)), device=dev, dtype=torch.bfloat16)
+        is_dev = 1 if out.is_cuda else 0
+        stream = torch.cuda.current_stream(out.device).cuda_stream if out.is_cuda else 0
+        ids_ptr = ids_np.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        rc = self._lib.fdit_qwen3_te_encode_ids(
+            self._handle, ids_ptr, mask_ptr, seq_len, out.data_ptr(), is_dev, stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"fdit_qwen3_te_encode_ids failed with rc={rc}")
         return out

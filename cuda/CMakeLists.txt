@@ -25,6 +25,7 @@ add_library(ferrite_dit SHARED
   src/fdit_nvfp4.cu
   src/fdit_sage_attn.cu
   src/fdit_flux2_vae.cu
+  src/fdit_qwen3_te.cu
   src/fdit_flux3_engine.cpp
 )
 target_include_directories(ferrite_dit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

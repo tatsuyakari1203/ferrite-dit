@@ -448,6 +448,96 @@ FDIT_API int fdit_euler_step_f32_bf16(float* x_f32, const void* vel_bf16,
                                       void* x_next_bf16, float dt,
                                       int64_t n, cudaStream_t stream);
 
+/* ---- Phase S0-a Native Zero-Python Qwen3 / Llama Dense Transformer Text Encoder ---- */
+
+typedef struct fdit_qwen3_te fdit_qwen3_te_t;
+
+#define FDIT_TE_MODE_AUTO      0  /* resident if free VRAM >= weights + 1.5 GiB, else stream */
+#define FDIT_TE_MODE_RESIDENT  1  /* keep active layers 0..num_layers_active-1 on GPU */
+#define FDIT_TE_MODE_STREAM    2  /* 2-slot DoubleBufBlockStreamer (< 350 MiB peak VRAM!) */
+
+#define FDIT_TE_DTYPE_BF16     0
+#define FDIT_TE_DTYPE_FP16     1
+#define FDIT_TE_DTYPE_FP8      2
+#define FDIT_TE_DTYPE_NVFP4    3
+#define FDIT_TE_DTYPE_INT8     4
+#define FDIT_TE_DTYPE_W4A8     5
+
+typedef struct FditQwen3TeInfo {
+    int32_t vocab_size;
+    int32_t hidden_size;
+    int32_t num_layers_total;      /* total layers present in checkpoint (e.g. 36) */
+    int32_t num_layers_active;     /* loaded & executed layers 0..max_extract-1 (e.g. 27, -25%!) */
+    int32_t q_heads;
+    int32_t kv_heads;
+    int32_t head_dim;
+    int32_t q_dim;                 /* q_heads * head_dim (4096 on Qwen3-4B where hidden_size=2560) */
+    int32_t kv_dim;                /* kv_heads * head_dim (1024 on Qwen3-4B & 8B) */
+    int32_t intermediate_size;
+    int32_t has_qk_norm;           /* 1 for Qwen3, 0 for Llama / Mistral-3 */
+    int32_t num_extract;           /* number of extracted hidden states K (e.g. 3 for {9,18,27}) */
+    int32_t out_dim;               /* num_extract * hidden_size (7680 for 4B, 12288 for 8B) */
+    int32_t active_mode;           /* resolved FDIT_TE_MODE_RESIDENT (1) or FDIT_TE_MODE_STREAM (2) */
+    int32_t is_loaded;             /* 1 if GPU resources allocated, 0 after fdit_qwen3_te_unload() */
+    int32_t embed_dtype;           /* FDIT_TE_DTYPE_* of CPU-mmapped embed_tokens table */
+    int32_t embed_convrot;         /* 1 if embed_tokens uses Regular FWHT-256 ConvRot */
+    int32_t nvfp4_linears;         /* active linear count by format across layers 0..active-1 */
+    int32_t fp8_linears;
+    int32_t bf16_linears;
+    int32_t fp16_linears;
+    int32_t int8_linears;
+    int32_t w4a8_linears;
+    int32_t native_nvfp4_hw;       /* 1 if cc >= 120 FP4 Tensor Cores active, 0 if BF16 dequant fallback */
+    float   rope_theta;
+    float   rms_norm_eps;
+    size_t  weights_vram_bytes;    /* resident arena or 2 streaming slots (0 when unloaded) */
+    size_t  scratch_vram_bytes;    /* activation + workspace VRAM (0 when unloaded) */
+    size_t  pinned_host_bytes;     /* pinned host layer staging bytes (stream mode) */
+    double  load_ms;
+    double  encode_ms;
+} FditQwen3TeInfo;
+
+/* Create Qwen3 / Llama dense Transformer text encoder from a .safetensors checkpoint.
+ *   - mode: FDIT_TE_MODE_AUTO (0), FDIT_TE_MODE_RESIDENT (1), or FDIT_TE_MODE_STREAM (2).
+ *   - extract_layers: HF / ComfyUI hidden_states indices (0 = raw embed_tokens, k = output after
+ *     0-based layer k-1). Pass NULL / num_extract == 0 for FLUX.2 Klein default {9, 18, 27}
+ *     (loads & runs only layers 0..26, skipping blocks 27..35, model.norm, and lm_head!).
+ *   - embed_tokens stays CPU-mmapped (0 B GPU VRAM).
+ * Returns 0 on success, negative error code on failure. */
+FDIT_API int32_t fdit_qwen3_te_create(
+    const char* safetensors_path,
+    int32_t mode,
+    const int32_t* extract_layers,
+    int32_t num_extract,
+    fdit_qwen3_te_t** out_te);
+
+FDIT_API int32_t fdit_qwen3_te_get_info(
+    const fdit_qwen3_te_t* te,
+    FditQwen3TeInfo* out_info);
+
+/* Encode token_ids_host[seq_len] (int32) -> out_bf16[1, seq_len, num_extract * hidden_size] BF16.
+ *   - attn_mask_host: optional uint8[seq_len] (1 = valid key, 0 = masked pad key), or NULL (all 1).
+ *     Every query qi attends to keys ki <= qi with attn_mask[ki] != 0 (right-padded output rows
+ *     stay nonzero matching ComfyUI/PyTorch; all-masked prefix rows emit safe 0.0f without NaN).
+ *   - out_is_device: 0 if out_bf16 is a host pointer, != 0 if CUDA device pointer (zero-copy!).
+ *   - Transparently reloads GPU resources from the kept mmap if called after fdit_qwen3_te_unload().
+ * Returns 0 on success, negative error code on failure. */
+FDIT_API int32_t fdit_qwen3_te_encode_ids(
+    fdit_qwen3_te_t* te,
+    const int32_t* token_ids_host,
+    const uint8_t* attn_mask_host,
+    int32_t seq_len,
+    void* out_bf16,
+    int32_t out_is_device,
+    cudaStream_t stream);
+
+/* Release ALL GPU memory (weights, streaming slots, scratch, cuBLASLt workspace/handle) and
+ * pinned host staging to 0 B while keeping the read-only CPU safetensors mmap alive for fast reload. */
+FDIT_API void fdit_qwen3_te_unload(fdit_qwen3_te_t* te);
+
+/* Free all GPU, pinned host, and CPU mmap resources. Safe to call with NULL. */
+FDIT_API void fdit_qwen3_te_destroy(fdit_qwen3_te_t* te);
+
 #ifdef __cplusplus
 }
 #endif

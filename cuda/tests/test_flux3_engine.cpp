@@ -444,8 +444,60 @@ static inline bool cli_no_preload_vae() {
     return (e != nullptr && e[0] == '1' && e[1] == '\0');
 }
 
+static bool parse_i32_csv_or_bin(const std::string& arg, std::vector<int32_t>& out) {
+    out.clear();
+    if (arg.empty()) return false;
+    /* Try binary int32 file first if arg contains no comma and exists on disk. */
+    if (arg.find(',') == std::string::npos) {
+        std::vector<uint8_t> raw;
+        if (read_bin(arg, raw)) {
+            if (raw.empty() || (raw.size() % 4u) != 0u) return false;
+            out.resize(raw.size() / 4u);
+            memcpy(out.data(), raw.data(), raw.size());
+            return true;
+        }
+    }
+    const char* p = arg.c_str();
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        long v = strtol(p, &end, 10);
+        if (end == p) return false;
+        out.push_back(static_cast<int32_t>(v));
+        p = end;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (*p == ',') ++p;
+        else if (*p != '\0') return false;
+    }
+    return !out.empty();
+}
+
+static bool parse_u8_csv_or_bin(const std::string& arg, std::vector<uint8_t>& out) {
+    out.clear();
+    if (arg.empty()) return false;
+    if (arg.find(',') == std::string::npos) {
+        if (read_bin(arg, out)) return !out.empty();
+    }
+    const char* p = arg.c_str();
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        long v = strtol(p, &end, 10);
+        if (end == p) return false;
+        out.push_back(static_cast<uint8_t>(v != 0 ? 1u : 0u));
+        p = end;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (*p == ',') ++p;
+        else if (*p != '\0') return false;
+    }
+    return !out.empty();
+}
+
 int main(int argc, char** argv) {
     std::string ckpt, dump_dir, vae_path, noise_bin, init_lat_bin, txt_bin, latent_bin, save_lat, out_ppm, out_png;
+    std::string te_model, te_mode_str = "auto", prompt_ids_arg, prompt_mask_arg, te_layers_arg, te_out_bin;
     std::string attn_str = "sage";
     float sol_tau = 0.50f;
     float sparge_sim = 0.55f;
@@ -457,7 +509,7 @@ int main(int argc, char** argv) {
     int32_t lat_h = 64, lat_w = 64, txt_len = 77, steps = 4;
     int32_t vae_tile = 64, vae_overlap = 12, vae_sync_gn = 1;
     float vae_gn_alpha = 1.0f;
-    bool euler_mode = false, prog_ramp = false, prog_sparge = false, vae_only = false, flux2_shift = false;
+    bool euler_mode = false, prog_ramp = false, prog_sparge = false, vae_only = false, te_only = false, flux2_shift = false;
     bool has_seed = false;
     uint64_t seed = 42ULL;
     struct RefSpec { std::string path; int32_t h = 0, w = 0; };
@@ -470,6 +522,13 @@ int main(int argc, char** argv) {
         else if (a == "--verify-dump" && i + 1 < argc) dump_dir = argv[++i];
         else if (a == "--vae" && i + 1 < argc) vae_path = argv[++i];
         else if (a == "--vae-only") vae_only = true;
+        else if (a == "--te-only") te_only = true;
+        else if (a == "--te-model" && i + 1 < argc) te_model = argv[++i];
+        else if (a == "--te-mode" && i + 1 < argc) te_mode_str = argv[++i];
+        else if (a == "--prompt-ids" && i + 1 < argc) prompt_ids_arg = argv[++i];
+        else if (a == "--prompt-mask" && i + 1 < argc) prompt_mask_arg = argv[++i];
+        else if (a == "--te-layers" && i + 1 < argc) te_layers_arg = argv[++i];
+        else if (a == "--te-out-bin" && i + 1 < argc) te_out_bin = argv[++i];
         else if (a == "--latent-bin" && i + 1 < argc) latent_bin = argv[++i];
         else if (a == "--noise-bin" && i + 1 < argc) noise_bin = argv[++i];
         else if (a == "--init-latent" && i + 1 < argc) { init_lat_bin = argv[++i]; euler_mode = true; }
@@ -508,9 +567,18 @@ int main(int argc, char** argv) {
         else if (a == "--prog-sparge") { prog_sparge = true; euler_mode = true; }
         else if (a == "--seed" && i + 1 < argc) { has_seed = true; seed = strtoull(argv[++i], nullptr, 10); }
     }
-    if (!vae_path.empty() && !vae_only) euler_mode = true;
+    if (!vae_path.empty() && !vae_only && !te_only) euler_mode = true;
+    if (!te_model.empty() && ckpt.empty() && !vae_only) te_only = true;
 
-    if ((!vae_only && ckpt.empty()) || (vae_only && (vae_path.empty() || latent_bin.empty()))) {
+    int32_t te_mode = FDIT_TE_MODE_AUTO;
+    if (te_mode_str == "auto") te_mode = FDIT_TE_MODE_AUTO;
+    else if (te_mode_str == "resident") te_mode = FDIT_TE_MODE_RESIDENT;
+    else if (te_mode_str == "stream") te_mode = FDIT_TE_MODE_STREAM;
+    else { fprintf(stderr, "Unknown --te-mode '%s' (expected auto|resident|stream)\n", te_mode_str.c_str()); return 2; }
+
+    if ((te_only && (te_model.empty() || prompt_ids_arg.empty())) ||
+        (!vae_only && !te_only && ckpt.empty()) ||
+        (vae_only && (vae_path.empty() || latent_bin.empty()))) {
         fprintf(stderr,
                 "Usage:\n"
                 "  DiT bench/E2E: %s --safetensors <model.safetensors> [--attn bf16|sage|sol|sparge]\n"
@@ -518,13 +586,83 @@ int main(int argc, char** argv) {
                 "    [--euler] [--flux2-shift] [--prog-ramp|--prog-sparge] [--fbc-thr 0.0 --fbc-max 1]\n"
                 "    [--noise-bin <x.bin>|--seed 42] [--init-latent <x0.bin> --denoise 0.55] [--guidance 4.0]\n"
                 "    [--ref-latent <ref.bin> <lat_h> <lat_w> ...] [--ref-scale 10.0]\n"
-                "    [--txt-bin <txt.bin>] [--save-latent <lat.bin>]\n"
+                "    [--txt-bin <txt.bin> | --te-model <qwen3.safetensors> --prompt-ids <ids.i32|csv>\n"
+                "      [--prompt-mask <mask.u8|csv>] [--te-mode auto|resident|stream] [--te-layers 9,18,27] [--te-out-bin <out.bin>]]\n"
+                "    [--save-latent <lat.bin>]\n"
                 "    [--vae <flux2-vae.safetensors> --vae-tile 64 --vae-overlap 12 --vae-sync-gn 1]\n"
                 "    [--out-png <out.png>] [--out-ppm <out.ppm>] [--lat-h 64 --lat-w 64 --txt-len 77 --steps 4]\n"
+                "  TE only:       %s --te-only --te-model <qwen3.safetensors> --prompt-ids <ids.i32|csv>\n"
+                "    [--prompt-mask <mask.u8|csv>] [--te-mode auto|resident|stream] [--te-layers 9,18,27] [--te-out-bin <out.bin>]\n"
                 "  VAE only:      %s --vae-only --vae <flux2-vae.safetensors> --latent-bin <lat.bin>\n"
                 "    --lat-h 64 --lat-w 64 [--out-png <out.png>] [--out-ppm <out.ppm>]\n",
-                argv[0], argv[0]);
+                argv[0], argv[0], argv[0]);
         return 2;
+    }
+
+    if (te_only) {
+        std::vector<int32_t> pids, elayers;
+        std::vector<uint8_t> pmask;
+        if (!parse_i32_csv_or_bin(prompt_ids_arg, pids)) {
+            fprintf(stderr, "Failed to parse --prompt-ids '%s'\n", prompt_ids_arg.c_str());
+            return 2;
+        }
+        if (!prompt_mask_arg.empty()) {
+            if (!parse_u8_csv_or_bin(prompt_mask_arg, pmask) || pmask.size() != pids.size()) {
+                fprintf(stderr, "Failed to parse --prompt-mask '%s' (expected %zu bytes)\n",
+                        prompt_mask_arg.c_str(), pids.size());
+                return 2;
+            }
+        }
+        if (!te_layers_arg.empty() && !parse_i32_csv_or_bin(te_layers_arg, elayers)) {
+            fprintf(stderr, "Failed to parse --te-layers '%s'\n", te_layers_arg.c_str());
+            return 2;
+        }
+        size_t f0 = 0, t0b = 0;
+        cudaMemGetInfo(&f0, &t0b);
+        fdit_qwen3_te_t* te = nullptr;
+        int32_t trc = fdit_qwen3_te_create(
+            te_model.c_str(), te_mode,
+            elayers.empty() ? nullptr : elayers.data(),
+            static_cast<int32_t>(elayers.size()), &te);
+        if (trc != 0) {
+            fprintf(stderr, "fdit_qwen3_te_create failed rc=%d\n", trc);
+            return 1;
+        }
+        FditQwen3TeInfo ti{};
+        fdit_qwen3_te_get_info(te, &ti);
+        std::vector<uint8_t> hout(pids.size() * static_cast<size_t>(ti.out_dim) * 2u);
+        cudaStream_t s = nullptr;
+        cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+        trc = fdit_qwen3_te_encode_ids(
+            te, pids.data(), pmask.empty() ? nullptr : pmask.data(),
+            static_cast<int32_t>(pids.size()), hout.data(), /*out_is_device=*/0, s);
+        if (trc != 0) {
+            fprintf(stderr, "fdit_qwen3_te_encode_ids failed rc=%d\n", trc);
+            cudaStreamDestroy(s); fdit_qwen3_te_destroy(te); return 1;
+        }
+        fdit_qwen3_te_get_info(te, &ti);
+        size_t f1 = 0, t1b = 0;
+        cudaMemGetInfo(&f1, &t1b);
+        printf("[TE] load=%.1f ms encode=%.1f ms | mode=%s layers=%d/%d H=%d q=%d kv=%d inter=%d out_dim=%d seq=%zu | "
+               "NVFP4=%d FP8=%d BF16=%d I8=%d W4A8=%d (hw_fp4=%d) | w_vram=%.1f MiB scr=%.1f MiB vram_delta=%.1f MiB\n",
+               ti.load_ms, ti.encode_ms,
+               ti.active_mode == FDIT_TE_MODE_STREAM ? "stream" : "resident",
+               ti.num_layers_active, ti.num_layers_total,
+               ti.hidden_size, ti.q_dim, ti.kv_dim, ti.intermediate_size, ti.out_dim, pids.size(),
+               ti.nvfp4_linears, ti.fp8_linears, ti.bf16_linears, ti.int8_linears, ti.w4a8_linears, ti.native_nvfp4_hw,
+               static_cast<double>(ti.weights_vram_bytes) / (1024.0 * 1024.0),
+               static_cast<double>(ti.scratch_vram_bytes) / (1024.0 * 1024.0),
+               static_cast<double>(static_cast<ptrdiff_t>(f0) - static_cast<ptrdiff_t>(f1)) / (1024.0 * 1024.0));
+        if (!te_out_bin.empty()) {
+            if (!write_bin(te_out_bin, hout.data(), hout.size())) {
+                fprintf(stderr, "Failed to write --te-out-bin '%s'\n", te_out_bin.c_str());
+                cudaStreamDestroy(s); fdit_qwen3_te_destroy(te); return 1;
+            }
+            printf("[SAVED] te %s (%zu bytes)\n", te_out_bin.c_str(), hout.size());
+        }
+        cudaStreamDestroy(s);
+        fdit_qwen3_te_destroy(te);
+        return 0;
     }
 
     if (lat_h <= 0 || lat_w <= 0 || lat_h > 1024 || lat_w > 1024) {
@@ -699,11 +837,33 @@ int main(int argc, char** argv) {
             return 1;
         }
         float timestep = 1.0f, next_sigma = 0.0f;
+        const bool use_native_te = (!te_model.empty() && dump_dir.empty());
+        std::vector<int32_t> te_pids, te_elayers;
+        std::vector<uint8_t> te_pmask;
         if (!dump_dir.empty()) {
             lat_h = pre_lat_h; lat_w = pre_lat_w; txt_len = pre_txt_len;
             timestep = pre_timestep; next_sigma = pre_next_sigma;
             printf("[VERIFY] dump=%s | lat=%dx%d (%dpx x %dpx) txt_len=%d t=%.6f next_t=%.6f\n",
                    dump_dir.c_str(), lat_h, lat_w, lat_h * 16, lat_w * 16, txt_len, timestep, next_sigma);
+        } else if (use_native_te) {
+            if (prompt_ids_arg.empty() || !parse_i32_csv_or_bin(prompt_ids_arg, te_pids)) {
+                fprintf(stderr, "--te-model requires valid --prompt-ids <ids.i32|csv>\n");
+                fdit_flux3_destroy(eng);
+                return 2;
+            }
+            if (!prompt_mask_arg.empty() &&
+                (!parse_u8_csv_or_bin(prompt_mask_arg, te_pmask) || te_pmask.size() != te_pids.size())) {
+                fprintf(stderr, "Failed to parse --prompt-mask '%s' (expected %zu bytes)\n",
+                        prompt_mask_arg.c_str(), te_pids.size());
+                fdit_flux3_destroy(eng);
+                return 2;
+            }
+            if (!te_layers_arg.empty() && !parse_i32_csv_or_bin(te_layers_arg, te_elayers)) {
+                fprintf(stderr, "Failed to parse --te-layers '%s'\n", te_layers_arg.c_str());
+                fdit_flux3_destroy(eng);
+                return 2;
+            }
+            txt_len = static_cast<int32_t>(te_pids.size());
         } else {
             /* Validate/expand txt now that st.txt_in_dim is known. */
             size_t txt_bytes_exp = static_cast<size_t>(txt_len) * static_cast<size_t>(st.txt_in_dim) * 2u;
@@ -737,7 +897,57 @@ int main(int argc, char** argv) {
         cudaStream_t stream = nullptr;
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
         cudaMemcpyAsync(dx, hx.data(), x_bytes, cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(dtxt, htxt.data(), txt_bytes, cudaMemcpyHostToDevice, stream);
+
+        if (use_native_te) {
+            /* Phase S0-a: Live CO-RESIDENT zero-copy GPU encode (DiT stays resident in VRAM!). */
+            size_t fv_pre_te = 0, tv_pre_te = 0;
+            cudaMemGetInfo(&fv_pre_te, &tv_pre_te);
+            fdit_qwen3_te_t* te = nullptr;
+            int32_t trc = fdit_qwen3_te_create(
+                te_model.c_str(), te_mode,
+                te_elayers.empty() ? nullptr : te_elayers.data(),
+                static_cast<int32_t>(te_elayers.size()), &te);
+            if (trc != 0) {
+                fprintf(stderr, "fdit_qwen3_te_create failed rc=%d\n", trc);
+                cudaStreamDestroy(stream); cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                fdit_flux3_destroy(eng); return 1;
+            }
+            FditQwen3TeInfo ti{};
+            fdit_qwen3_te_get_info(te, &ti);
+            if (ti.out_dim != st.txt_in_dim) {
+                fprintf(stderr, "TE out_dim (%d) != DiT txt_in_dim (%d)\n", ti.out_dim, st.txt_in_dim);
+                fdit_qwen3_te_destroy(te);
+                cudaStreamDestroy(stream); cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                fdit_flux3_destroy(eng); return 1;
+            }
+            trc = fdit_qwen3_te_encode_ids(
+                te, te_pids.data(), te_pmask.empty() ? nullptr : te_pmask.data(),
+                txt_len, dtxt, /*out_is_device=*/1, stream);
+            if (trc != 0) {
+                fprintf(stderr, "fdit_qwen3_te_encode_ids failed rc=%d\n", trc);
+                fdit_qwen3_te_destroy(te);
+                cudaStreamDestroy(stream); cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
+                fdit_flux3_destroy(eng); return 1;
+            }
+            fdit_qwen3_te_get_info(te, &ti);
+            size_t fv_in_te = 0, tv_in_te = 0;
+            cudaMemGetInfo(&fv_in_te, &tv_in_te);
+            printf("[TE CO-RESIDENT] mode=%s layers=%d/%d seq=%d load=%.1f ms encode=%.1f ms | "
+                   "te_delta=%.1f MiB total_vram=%.1f MiB\n",
+                   ti.active_mode == FDIT_TE_MODE_STREAM ? "stream" : "resident",
+                   ti.num_layers_active, ti.num_layers_total, txt_len,
+                   ti.load_ms, ti.encode_ms,
+                   static_cast<double>(static_cast<ptrdiff_t>(fv_pre_te) - static_cast<ptrdiff_t>(fv_in_te)) / (1024.0 * 1024.0),
+                   static_cast<double>(tv_in_te - fv_in_te) / (1024.0 * 1024.0));
+            if (!te_out_bin.empty()) {
+                std::vector<uint8_t> hsave(txt_bytes);
+                cudaMemcpy(hsave.data(), dtxt, txt_bytes, cudaMemcpyDeviceToHost);
+                (void)write_bin(te_out_bin, hsave.data(), hsave.size());
+            }
+            fdit_qwen3_te_destroy(te);
+        } else {
+            cudaMemcpyAsync(dtxt, htxt.data(), txt_bytes, cudaMemcpyHostToDevice, stream);
+        }
 
         /* Phase L-1a: Optional FLUX.2 multi-reference causal KV-cache prefill (before VAE preload check!). */
         if (!ref_specs.empty()) {
