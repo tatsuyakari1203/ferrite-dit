@@ -15,7 +15,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -88,12 +90,18 @@ static Metrics compute_metrics(const float* got, const float* ref, size_t n) {
 static bool read_f32_bin(const std::string& path, std::vector<float>& out, size_t expected) {
     FILE* f = open_utf8(path.c_str(), "rb");
     if (!f) { std::fprintf(stderr, "[ERR] cannot open %s\n", path.c_str()); return false; }
-    std::fseek(f, 0, SEEK_END);
-    const long sz = std::ftell(f);
-    std::fseek(f, 0, SEEK_SET);
-    if (sz < 0 || static_cast<size_t>(sz) != expected * sizeof(float)) {
-        std::fprintf(stderr, "[ERR] %s size mismatch: got %ld B expected %zu B\n",
-                     path.c_str(), sz, expected * sizeof(float));
+#ifdef _WIN32
+    if (_fseeki64(f, 0, SEEK_END) != 0) { std::fclose(f); return false; }
+    const int64_t sz = static_cast<int64_t>(_ftelli64(f));
+    if (_fseeki64(f, 0, SEEK_SET) != 0) { std::fclose(f); return false; }
+#else
+    if (fseeko(f, 0, SEEK_END) != 0) { std::fclose(f); return false; }
+    const int64_t sz = static_cast<int64_t>(ftello(f));
+    if (fseeko(f, 0, SEEK_SET) != 0) { std::fclose(f); return false; }
+#endif
+    if (sz < 0 || static_cast<uint64_t>(sz) != static_cast<uint64_t>(expected) * sizeof(float)) {
+        std::fprintf(stderr, "[ERR] %s size mismatch: got %lld B expected %zu B\n",
+                     path.c_str(), static_cast<long long>(sz), expected * sizeof(float));
         std::fclose(f);
         return false;
     }
@@ -164,9 +172,11 @@ static int32_t row_cb(int32_t y0, int32_t ny, int32_t w, const float* hwc, void*
         const size_t dr = static_cast<size_t>(y0 + r) * static_cast<size_t>(w);
         const float* sr = hwc + static_cast<size_t>(r) * static_cast<size_t>(w) * 3u;
         for (int32_t x = 0; x < w; ++x) {
-            c->nchw[0 * hw + dr + x] = sr[x * 3 + 0];
-            c->nchw[1 * hw + dr + x] = sr[x * 3 + 1];
-            c->nchw[2 * hw + dr + x] = sr[x * 3 + 2];
+            const size_t ux = static_cast<size_t>(x);
+            const size_t x3 = ux * 3u;
+            c->nchw[0u * hw + dr + ux] = sr[x3 + 0u];
+            c->nchw[1u * hw + dr + ux] = sr[x3 + 1u];
+            c->nchw[2u * hw + dr + ux] = sr[x3 + 2u];
         }
     }
     c->exp_y += ny;
@@ -212,13 +222,16 @@ static int run_unit(const char* dit_path, const char* vae_path) {
     bad_vc.tile_px = 256; bad_vc.tile_overlap_min_px = 256;
     chk(fdit_minimax_h3_vae_create("x", &bad_vc, &v) == FDIT_H3_ERR_ARG, "vae_create rejects overlap >= tile");
 
-    const char* ov_path = "/tmp/fdit_l4_overlap_test.safetensors";
-    if (write_overlap_safetensors(ov_path)) {
-        chk(fdit_minimax_h3_vae_create(ov_path, nullptr, &v) == FDIT_H3_ERR_FORMAT,
+    const std::filesystem::path ov_fp =
+        std::filesystem::temp_directory_path() / "fdit_l4_overlap_test.safetensors";
+    const std::string ov_path = ov_fp.string();
+    if (write_overlap_safetensors(ov_path.c_str())) {
+        chk(fdit_minimax_h3_vae_create(ov_path.c_str(), nullptr, &v) == FDIT_H3_ERR_FORMAT,
             "vae_create rejects overlapping data_offsets");
-        chk(fdit_minimax_h3_dit_create(ov_path, nullptr, &d) == FDIT_H3_ERR_FORMAT,
+        chk(fdit_minimax_h3_dit_create(ov_path.c_str(), nullptr, &d) == FDIT_H3_ERR_FORMAT,
             "dit_create rejects overlapping data_offsets");
-        std::remove(ov_path);
+        std::error_code rm_ec;
+        std::filesystem::remove(ov_fp, rm_ec);
     }
 
     /* Warm up CUDA + cuBLASLt runtime once. */
@@ -691,20 +704,103 @@ int main(int argc, char** argv) {
             else if (a == "--noise" && i + 1 < argc) noise_p = argv[++i];
             else if (a == "--save-lat" && i + 1 < argc) save_lat_p = argv[++i];
         }
+        if (tl <= 0 || td <= 0 || W <= 0 || H <= 0 ||
+            (W % FDIT_H3_VAE_RATIO) != 0 || (H % FDIT_H3_VAE_RATIO) != 0) {
+            std::fprintf(stderr, "[ERR] invalid generate dimensions\n");
+            return 2;
+        }
+        const int32_t lat_w = W / FDIT_H3_VAE_RATIO;
+        const int32_t lat_h = H / FDIT_H3_VAE_RATIO;
+        const size_t lat_elems = static_cast<size_t>(FDIT_H3_LATENT_CH) *
+                                 static_cast<size_t>(lat_h) * static_cast<size_t>(lat_w);
         std::vector<float> txt, noise;
         if (!read_f32_bin(txt_p, txt, static_cast<size_t>(tl) * static_cast<size_t>(td))) return 2;
         if (!noise_p.empty()) {
-            if (!read_f32_bin(noise_p, noise, 24u * (H / 16u) * (W / 16u))) return 2;
+            if (!read_f32_bin(noise_p, noise, lat_elems)) return 2;
         }
         std::vector<uint8_t> rgb(static_cast<size_t>(W) * static_cast<size_t>(H) * 3u);
         FditMinimaxH3E2EStats es{};
-        const int32_t rc = fdit_minimax_h3_generate_rgb8(
-            dit_p, vae_p, txt.data(), tl, td, nullptr,
-            noise.empty() ? nullptr : noise.data(),
-            W, H, &sp, mode, hk, attn, rgb.data(), &es, nullptr);
-        if (rc != FDIT_H3_OK) { std::fprintf(stderr, "[ERR] generate rc=%d\n", rc); return 3; }
-        if (!save_lat_p.empty()) {
-            (void)write_f32_bin(save_lat_p, txt.data(), 0u);
+        if (save_lat_p.empty()) {
+            const int32_t rc = fdit_minimax_h3_generate_rgb8(
+                dit_p, vae_p, txt.data(), tl, td, nullptr,
+                noise.empty() ? nullptr : noise.data(),
+                W, H, &sp, mode, hk, attn, rgb.data(), &es, nullptr);
+            if (rc != FDIT_H3_OK) { std::fprintf(stderr, "[ERR] generate rc=%d\n", rc); return 3; }
+        } else {
+            struct DitDel { void operator()(FditMinimaxH3Dit* p) const noexcept { fdit_minimax_h3_dit_destroy(p); } };
+            struct VaeDel { void operator()(FditMinimaxH3Vae* p) const noexcept { fdit_minimax_h3_vae_destroy(p); } };
+            es.out_width = W;
+            es.out_height = H;
+            std::vector<float> refined;
+            const float* txt_ptr = txt.data();
+            if (td == FDIT_H3_TEXT_DIM) {
+                refined.resize(static_cast<size_t>(tl) * static_cast<size_t>(FDIT_H3_HIDDEN_DIM));
+                FditMinimaxH3RefinerStats rs{};
+                const int32_t rc = fdit_minimax_h3_refine_text_f32(
+                    dit_p, mode, txt.data(), tl, refined.data(), &rs, nullptr);
+                if (rc != FDIT_H3_OK) { std::fprintf(stderr, "[ERR] refine rc=%d\n", rc); return 3; }
+                es.refiner_load_ms = rs.load_ms;
+                es.refiner_ms = rs.forward_ms;
+                es.peak_vram_refiner_bytes = rs.peak_vram_bytes;
+                txt_ptr = refined.data();
+            } else if (td != FDIT_H3_HIDDEN_DIM) {
+                std::fprintf(stderr, "[ERR] unsupported txt_dim=%d\n", td);
+                return 2;
+            }
+            std::vector<float> lat(lat_elems);
+            {
+                FditMinimaxH3DitConfig dcfg{};
+                fdit_minimax_h3_dit_default_config(&dcfg);
+                dcfg.residency_mode = mode;
+                dcfg.hybrid_resident_blocks = hk;
+                dcfg.attn_mode = attn;
+                dcfg.load_refiner = 0;
+                FditMinimaxH3Dit* raw_dit = nullptr;
+                int32_t rc = fdit_minimax_h3_dit_create(dit_p, &dcfg, &raw_dit);
+                if (rc != FDIT_H3_OK) { std::fprintf(stderr, "[ERR] dit_create rc=%d\n", rc); return 3; }
+                std::unique_ptr<FditMinimaxH3Dit, DitDel> dit(raw_dit);
+                FditMinimaxH3DitStats ds{};
+                fdit_minimax_h3_dit_get_stats(dit.get(), &ds);
+                es.dit_load_ms = ds.load_ms;
+                es.resident_blocks = ds.resident_blocks;
+                es.streamed_blocks = ds.streamed_blocks;
+                FditMinimaxH3SampleStats ss{};
+                rc = fdit_minimax_h3_dit_sample_pdd_f32(
+                    dit.get(), noise.empty() ? nullptr : noise.data(), lat_h, lat_w,
+                    txt_ptr, tl, FDIT_H3_HIDDEN_DIM, nullptr,
+                    nullptr, 0, nullptr, nullptr, 0,
+                    &sp, lat.data(), &ss, nullptr);
+                if (rc != FDIT_H3_OK) { std::fprintf(stderr, "[ERR] dit_sample rc=%d\n", rc); return 3; }
+                es.dit_sample_ms = ss.total_ms;
+                es.steps_run = ss.steps_run;
+                es.peak_vram_dit_bytes = ss.peak_vram_bytes;
+            }
+            if (!write_f32_bin(save_lat_p, lat.data(), lat.size())) {
+                std::fprintf(stderr, "[ERR] failed to save latent %s\n", save_lat_p.c_str());
+                return 4;
+            }
+            {
+                FditMinimaxH3VaeConfig vcfg{};
+                fdit_minimax_h3_vae_default_config(&vcfg);
+                vcfg.residency_mode = (mode == FDIT_H3_MODE_STREAM) ? FDIT_H3_MODE_STREAM : FDIT_H3_MODE_AUTO;
+                FditMinimaxH3Vae* raw_vae = nullptr;
+                int32_t rc = fdit_minimax_h3_vae_create(vae_p, &vcfg, &raw_vae);
+                if (rc != FDIT_H3_OK) { std::fprintf(stderr, "[ERR] vae_create rc=%d\n", rc); return 3; }
+                std::unique_ptr<FditMinimaxH3Vae, VaeDel> vae(raw_vae);
+                rc = fdit_minimax_h3_vae_decode_f32(vae.get(), lat.data(), lat_h, lat_w, 0,
+                                                    nullptr, rgb.data(), nullptr);
+                if (rc != FDIT_H3_OK) { std::fprintf(stderr, "[ERR] vae_decode rc=%d\n", rc); return 3; }
+                FditMinimaxH3VaeStats vs{};
+                fdit_minimax_h3_vae_get_stats(vae.get(), &vs);
+                es.vae_load_ms = vs.load_ms;
+                es.vae_decode_ms = vs.last_decode_ms;
+                es.peak_vram_vae_bytes = vs.weights_vram_bytes + vs.streamer_vram_bytes + vs.peak_scratch_vram_bytes;
+            }
+            es.peak_vram_overall_bytes = std::max(es.peak_vram_refiner_bytes,
+                                                  std::max(es.peak_vram_dit_bytes, es.peak_vram_vae_bytes));
+            es.total_ms = es.refiner_load_ms + es.refiner_ms + es.dit_load_ms +
+                          es.dit_sample_ms + es.vae_load_ms + es.vae_decode_ms;
+            std::printf("Saved latent %s (%zu floats)\n", save_lat_p.c_str(), lat.size());
         }
         std::printf(
             "[GENERATE] %dx%d steps=%d attn=%s blk(res=%d,str=%d)\n"

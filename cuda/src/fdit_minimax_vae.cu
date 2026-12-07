@@ -60,6 +60,9 @@ constexpr float   kAttnScale    = 0.125f; /* 1 / sqrt(64) */
 constexpr int32_t kDefaultTile  = 256;
 constexpr int32_t kDefaultOv    = 64;
 constexpr int32_t kDefaultBatch = 4;
+constexpr int32_t kMaxImgDim    = 32768;
+constexpr int32_t kMaxLatDim    = kMaxImgDim / kVaeRatio; /* 2048 */
+constexpr int32_t kMaxTilePx    = 2048;
 constexpr int32_t kFastAttnMaxL = 512;
 constexpr size_t  kAlign        = 256u;
 constexpr size_t  kLtWsBytes    = 8u << 20; /* 8 MiB cuBLASLt workspace */
@@ -112,6 +115,21 @@ static inline bool safe_align_up(size_t v, size_t& out) {
     out = t & ~(kAlign - 1u);
     return true;
 }
+
+static inline bool ptr_ranges_overlap(const void* a, size_t na, const void* b, size_t nb) {
+    if (!a || !b || na == 0u || nb == 0u) return false;
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+    return (pa < pb) ? (na > static_cast<size_t>(pb - pa))
+                     : (nb > static_cast<size_t>(pa - pb));
+}
+
+struct VaeDeleter {
+    void operator()(FditMinimaxH3Vae* p) const noexcept {
+        fdit_minimax_h3_vae_destroy(p);
+    }
+};
+using VaePtr = std::unique_ptr<FditMinimaxH3Vae, VaeDeleter>;
 
 static inline size_t dtype_elem_bytes(const std::string& dt) {
     if (dt == "F32" || dt == "I32" || dt == "U32") return 4u;
@@ -176,6 +194,9 @@ static inline float host_f16_to_f32(uint16_t h) {
 }
 
 static inline uint16_t host_f32_to_f16(float f) {
+    if (std::isnan(f)) return 0u;
+    if (f > 65504.0f) f = 65504.0f;
+    else if (f < -65504.0f) f = -65504.0f;
     __half h = __float2half_rn(f);
     uint16_t u = 0u;
     std::memcpy(&u, &h, 2u);
@@ -379,7 +400,10 @@ __global__ static void h3_vae_rmsnorm1024_kernel(
     if (warp == 0) {
         float t = (lane < 8) ? s_sum[lane] : 0.0f;
         t = vae_warp_sum_f32(t);
-        if (lane == 0) s_sum[8] = rsqrtf(t * (1.0f / static_cast<float>(kDim)) + eps);
+        if (lane == 0) {
+            const float ms = t * (1.0f / static_cast<float>(kDim)) + eps;
+            s_sum[8] = (isfinite(ms) && ms > 0.0f) ? rsqrtf(ms) : 0.0f;
+        }
     }
     __syncthreads();
     const float irms = s_sum[8];
@@ -431,8 +455,10 @@ __global__ static void h3_vae_qkv_rmsnorm_rope2d_kernel(
     const float v0 = __half2float(src[2 * kHeadDim + lane])      + __ldg(bs + 2 * kHeadDim + lane);
     const float v1 = __half2float(src[2 * kHeadDim + lane + 32]) + __ldg(bs + 2 * kHeadDim + lane + 32);
 
-    const float q_irms = rsqrtf(vae_warp_sum_f32(q0 * q0 + q1 * q1) * (1.0f / 64.0f) + eps);
-    const float k_irms = rsqrtf(vae_warp_sum_f32(k0 * k0 + k1 * k1) * (1.0f / 64.0f) + eps);
+    const float q_ms = vae_warp_sum_f32(q0 * q0 + q1 * q1) * (1.0f / 64.0f) + eps;
+    const float k_ms = vae_warp_sum_f32(k0 * k0 + k1 * k1) * (1.0f / 64.0f) + eps;
+    const float q_irms = (isfinite(q_ms) && q_ms > 0.0f) ? rsqrtf(q_ms) : 0.0f;
+    const float k_irms = (isfinite(k_ms) && k_ms > 0.0f) ? rsqrtf(k_ms) : 0.0f;
     q0 *= q_irms; q1 *= q_irms;
     k0 *= k_irms; k1 *= k_irms;
 
@@ -486,15 +512,16 @@ __global__ static void h3_vae_softmax_f32_to_f16_kernel(
     const float* sr = s_f32 + row * static_cast<size_t>(L);
     __half* pr = p_f16 + row * static_cast<size_t>(L);
 
-    float lmax = -3.402823466e+38f;
+    float lmax = -INFINITY;
     for (int32_t c = tid; c < L; c += blockDim.x) {
-        lmax = fmaxf(lmax, sr[c]);
+        const float sk = sr[c];
+        if (isfinite(sk)) lmax = fmaxf(lmax, sk);
     }
     lmax = vae_warp_max_f32(lmax);
     if (lane == 0) s_red[warp] = lmax;
     __syncthreads();
     if (warp == 0) {
-        float m = (lane < 4) ? s_red[lane] : -3.402823466e+38f;
+        float m = (lane < 4) ? s_red[lane] : -INFINITY;
         m = vae_warp_max_f32(m);
         if (lane == 0) s_red[4] = m;
     }
@@ -503,7 +530,8 @@ __global__ static void h3_vae_softmax_f32_to_f16_kernel(
 
     float lsum = 0.0f;
     for (int32_t c = tid; c < L; c += blockDim.x) {
-        lsum += expf(sr[c] - rmax);
+        const float sk = sr[c];
+        lsum += (isfinite(sk) && isfinite(rmax)) ? expf(sk - rmax) : 0.0f;
     }
     lsum = vae_warp_sum_f32(lsum);
     __syncthreads(); /* avoid WAR on s_red[0..3] */
@@ -518,7 +546,9 @@ __global__ static void h3_vae_softmax_f32_to_f16_kernel(
     const float inv_sum = s_red[4];
 
     for (int32_t c = tid; c < L; c += blockDim.x) {
-        pr[c] = __float2half_rn(expf(sr[c] - rmax) * inv_sum);
+        const float sk = sr[c];
+        const float p = (isfinite(sk) && isfinite(rmax)) ? (expf(sk - rmax) * inv_sum) : 0.0f;
+        pr[c] = __float2half_rn(p);
     }
 }
 
@@ -545,7 +575,7 @@ __global__ static void h3_vae_attn_online_fallback_kernel(
     const float q0 = __half2float(q_ptr[lane]);
     const float q1 = __half2float(q_ptr[lane + 32]);
 
-    float m = -3.402823466e+38f;
+    float m = -INFINITY;
     float l = 0.0f;
     float o0 = 0.0f, o1 = 0.0f;
     const __half* kb = k + bh * static_cast<size_t>(L) * kHeadDim;
@@ -554,9 +584,10 @@ __global__ static void h3_vae_attn_online_fallback_kernel(
     for (int32_t ki = 0; ki < L; ++ki) {
         const __half* kp = kb + static_cast<size_t>(ki) * kHeadDim;
         const float dot = vae_warp_sum_f32(q0 * __half2float(kp[lane]) + q1 * __half2float(kp[lane + 32])) * kAttnScale;
-        const float nm = fmaxf(m, dot);
-        const float alpha = (l > 0.0f) ? expf(m - nm) : 0.0f;
-        const float p = expf(dot - nm);
+        if (!isfinite(dot)) continue;
+        const float nm = isfinite(m) ? fmaxf(m, dot) : dot;
+        const float alpha = (l > 0.0f && isfinite(m) && isfinite(nm)) ? expf(m - nm) : 0.0f;
+        const float p = isfinite(nm) ? expf(dot - nm) : 0.0f;
         const __half* vp = vb + static_cast<size_t>(ki) * kHeadDim;
         o0 = fmaf(o0, alpha, p * __half2float(vp[lane]));
         o1 = fmaf(o1, alpha, p * __half2float(vp[lane + 32]));
@@ -647,8 +678,10 @@ __global__ static void h3_vae_bias_swiglu_kernel(
     const size_t base = row * (2u * static_cast<size_t>(kFfnDim));
     const float g = __half2float(gu[base + c])           + __ldg(bias + c);
     const float u = __half2float(gu[base + kFfnDim + c]) + __ldg(bias + kFfnDim + c);
-    const float sg = g / (1.0f + expf(-g));
-    act[idx] = __float2half_rn(sg * u);
+    const float sg = !isfinite(g) ? ((g > 0.0f) ? g : 0.0f)
+                                  : ((g < -88.0f) ? 0.0f : (g / (1.0f + expf(-g))));
+    const float prod = sg * u;
+    act[idx] = __float2half_rn(isfinite(prod) ? prod : 0.0f);
 }
 
 /* Final affine LayerNorm(1024, eps=1e-5) on first np spatial tokens of each tile:
@@ -692,11 +725,22 @@ __global__ static void h3_vae_layernorm_spatial_kernel(
     if (tid == 0) {
         double tm = 0.0, tv = 0.0;
         for (int w = 0; w < 8; ++w) { tm += s_m[w]; tv += s_v[w]; }
-        const double inv_d = 1.0 / static_cast<double>(kDim);
-        const double mean = tm * inv_d;
-        const double var = fmax(tv * inv_d - mean * mean, 0.0);
-        s_params[0] = static_cast<float>(mean);
-        s_params[1] = static_cast<float>(1.0 / sqrt(var + static_cast<double>(eps)));
+        if (isfinite(tm) && isfinite(tv)) {
+            const double inv_d = 1.0 / static_cast<double>(kDim);
+            const double mean = tm * inv_d;
+            const double var = fmax(tv * inv_d - mean * mean, 0.0);
+            const double denom = sqrt(var + static_cast<double>(eps));
+            if (isfinite(mean) && isfinite(denom) && denom > 0.0) {
+                s_params[0] = static_cast<float>(mean);
+                s_params[1] = static_cast<float>(1.0 / denom);
+            } else {
+                s_params[0] = 0.0f;
+                s_params[1] = 0.0f;
+            }
+        } else {
+            s_params[0] = 0.0f;
+            s_params[1] = 0.0f;
+        }
     }
     __syncthreads();
     const float mean = s_params[0];
@@ -972,10 +1016,18 @@ struct VaeScratch {
 
     cudaError_t init(int32_t B, int32_t th, int32_t tw) {
         release();
-        const size_t np = static_cast<size_t>(th) * static_cast<size_t>(tw);
-        const size_t L  = np + kNumSuffix;
-        const size_t bl = static_cast<size_t>(B) * L;
-        const size_t bnp = static_cast<size_t>(B) * np;
+        if (B <= 0 || th <= 0 || tw <= 0) return cudaErrorInvalidValue;
+        size_t np = 0u, L = 0u, bl = 0u, bnp = 0u;
+        size_t ph = 0u, pw = 0u, tile_hw = 0u;
+        if (!safe_mul_size(static_cast<size_t>(th), static_cast<size_t>(tw), np) ||
+            !safe_add_size(np, static_cast<size_t>(kNumSuffix), L) ||
+            !safe_mul_size(static_cast<size_t>(B), L, bl) ||
+            !safe_mul_size(static_cast<size_t>(B), np, bnp) ||
+            !safe_mul_size(static_cast<size_t>(th), static_cast<size_t>(kVaeRatio), ph) ||
+            !safe_mul_size(static_cast<size_t>(tw), static_cast<size_t>(kVaeRatio), pw) ||
+            !safe_mul_size(ph, pw, tile_hw)) {
+            return cudaErrorMemoryAllocation;
+        }
         fast_attn = (L <= static_cast<size_t>(kFastAttnMaxL));
 
         size_t cur = 0u;
@@ -983,21 +1035,36 @@ struct VaeScratch {
             if (!safe_align_up(cur, off)) return false;
             return safe_add_size(off, nb, cur);
         };
+        size_t b_li = 0u, b_qkv = 0u, b_act = 0u, b_bhl = 0u, b_proj = 0u;
+        size_t b_s = 0u, b_ff = 0u, b_p = 0u, b_to = 0u, b_tmp = 0u;
+        if (!safe_mul_size(bnp, static_cast<size_t>(kLatCh) * 2u, b_li) ||
+            !safe_mul_size(bl, 3u * static_cast<size_t>(kDim) * 2u, b_qkv) ||
+            !safe_mul_size(bl, static_cast<size_t>(kFfnDim) * 2u, b_act) ||
+            !safe_mul_size(bl, static_cast<size_t>(kDim) * 2u, b_bhl) ||
+            !safe_mul_size(bnp, static_cast<size_t>(kPatchOutDim) * 2u, b_proj) ||
+            !safe_mul_size(bl, 2u * static_cast<size_t>(kFfnDim) * 2u, b_ff) ||
+            !safe_mul_size(static_cast<size_t>(B), 3u * 4u, b_tmp) ||
+            !safe_mul_size(b_tmp, tile_hw, b_to)) {
+            return cudaErrorMemoryAllocation;
+        }
+        if (fast_attn) {
+            size_t bh = 0u, ll = 0u, bhll = 0u;
+            if (!safe_mul_size(static_cast<size_t>(B), static_cast<size_t>(kHeads), bh) ||
+                !safe_mul_size(L, L, ll) ||
+                !safe_mul_size(bh, ll, bhll) ||
+                !safe_mul_size(bhll, 4u, b_s) ||
+                !safe_mul_size(bhll, 2u, b_p)) {
+                return cudaErrorMemoryAllocation;
+            }
+        }
+        const size_t b_qkv_act = std::max(b_qkv, b_act);
         size_t o_ws, o_li, o_lp, o_h, o_hn, o_qa, o_q, o_k, o_v, o_ao, o_sf, o_pf = 0u, o_to;
-        const size_t b_qkv_act = std::max(bl * (3u * kDim), bl * static_cast<size_t>(kFfnDim)) * 2u;
-        const size_t b_bhl = bl * kDim * 2u;
-        const size_t b_proj = bnp * kPatchOutDim * 2u;
-        const size_t b_s = fast_attn ? (static_cast<size_t>(B) * kHeads * L * L * 4u) : 0u;
-        const size_t b_ff = bl * (2u * kFfnDim) * 2u;
-        const size_t b_p = fast_attn ? (static_cast<size_t>(B) * kHeads * L * L * 2u) : 0u;
-        const size_t b_to = static_cast<size_t>(B) * 3u * static_cast<size_t>(th * kVaeRatio) *
-                            static_cast<size_t>(tw * kVaeRatio) * 4u;
 
         if (!alloc(kLtWsBytes, o_ws) ||
-            !alloc(bnp * kLatCh * 2u, o_li) ||
-            !alloc(bnp * kLatCh * 2u, o_lp) ||
-            !alloc(bl * kDim * 2u, o_h) ||
-            !alloc(bl * kDim * 2u, o_hn) ||
+            !alloc(b_li, o_li) ||
+            !alloc(b_li, o_lp) ||
+            !alloc(b_bhl, o_h) ||
+            !alloc(b_bhl, o_hn) ||
             !alloc(b_qkv_act, o_qa) ||
             !alloc(b_bhl, o_q) ||
             !alloc(b_bhl, o_k) ||
@@ -1078,6 +1145,20 @@ static int32_t decode_tile_batch(
     const int32_t bnp = B * np;
     const int32_t bl  = B * L;
 
+    /* Caller owns sc, h_lat_batch, and h_tiles_out; sync GPU + drain streamer on any early exit. */
+    struct VaeSyncOnErr {
+        cudaStream_t s;
+        fdit::DoubleBufBlockStreamer* st;
+        bool primed;
+        bool armed;
+        ~VaeSyncOnErr() {
+            if (armed) {
+                (void)cudaStreamSynchronize(s);
+                if (primed && st) st->reset_idle();
+            }
+        }
+    } sync_guard{stream, &vae->streamer, false, true};
+
     cudaError_t ce = cudaMemcpyAsync(sc.lat_in, h_lat_batch.data(),
                                      static_cast<size_t>(bnp) * kLatCh * 2u,
                                      cudaMemcpyHostToDevice, stream);
@@ -1102,6 +1183,7 @@ static int32_t decode_tile_batch(
     const auto& lo = vae->blk_layout;
     if (res_n < vae->num_layers) {
         vae->streamer.reset_idle();
+        sync_guard.primed = true;
         ce = vae->streamer.prefetch(0, vae->streamed_host[0]->ptr, lo.total_bytes);
         if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
     }
@@ -1197,6 +1279,7 @@ static int32_t decode_tile_batch(
     if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
     ce = cudaStreamSynchronize(stream);
     if (res_n < vae->num_layers) vae->streamer.reset_idle();
+    sync_guard.armed = false;
     return (ce == cudaSuccess) ? FDIT_H3_OK : FDIT_H3_ERR_CUDA;
 }
 
@@ -1214,13 +1297,24 @@ static int32_t decode_internal(
 {
     if (!vae || !lat_nchw_f32_host || lat_h <= 0 || lat_w <= 0) return FDIT_H3_ERR_ARG;
     if (!out_nchw_f32_host && !out_rgb8_hwc_host && !row_cb) return FDIT_H3_ERR_ARG;
-    if (lat_h > (INT32_MAX / kVaeRatio) || lat_w > (INT32_MAX / kVaeRatio)) return FDIT_H3_ERR_ARG;
+    if (lat_h > kMaxLatDim || lat_w > kMaxLatDim) return FDIT_H3_ERR_ARG;
 
     const int32_t H = lat_h * kVaeRatio;
     const int32_t W = lat_w * kVaeRatio;
-    size_t hw_check = 0u, tot_check = 0u;
-    if (!safe_mul_size(static_cast<size_t>(H), static_cast<size_t>(W), hw_check) ||
-        !safe_mul_size(hw_check, 3u, tot_check)) {
+    size_t lat_plane = 0u, lat_elems = 0u, lat_bytes = 0u;
+    size_t hw_check = 0u, tot_check = 0u, out_f32_bytes = 0u;
+    if (!safe_mul_size(static_cast<size_t>(lat_h), static_cast<size_t>(lat_w), lat_plane) ||
+        !safe_mul_size(lat_plane, static_cast<size_t>(kLatCh), lat_elems) ||
+        !safe_mul_size(lat_elems, sizeof(float), lat_bytes) ||
+        !safe_mul_size(static_cast<size_t>(H), static_cast<size_t>(W), hw_check) ||
+        !safe_mul_size(hw_check, 3u, tot_check) ||
+        !safe_mul_size(tot_check, sizeof(float), out_f32_bytes)) {
+        return FDIT_H3_ERR_ARG;
+    }
+    const size_t out_rgb_bytes = tot_check;
+    if (ptr_ranges_overlap(out_nchw_f32_host, out_f32_bytes, lat_nchw_f32_host, lat_bytes) ||
+        ptr_ranges_overlap(out_rgb8_hwc_host, out_rgb_bytes, lat_nchw_f32_host, lat_bytes) ||
+        ptr_ranges_overlap(out_nchw_f32_host, out_f32_bytes, out_rgb8_hwc_host, out_rgb_bytes)) {
         return FDIT_H3_ERR_ARG;
     }
 
@@ -1242,12 +1336,18 @@ static int32_t decode_internal(
     if (ce != cudaSuccess) return FDIT_H3_ERR_OOM;
     vae->stats.peak_scratch_vram_bytes = std::max(vae->stats.peak_scratch_vram_bytes, sc.bytes);
 
-    const size_t lat_plane = static_cast<size_t>(lat_h) * static_cast<size_t>(lat_w);
-    const size_t tile_plane = static_cast<size_t>(ph) * static_cast<size_t>(pw);
-    const size_t tile_elems = 3u * tile_plane;
+    size_t tile_plane = 0u, tile_elems = 0u, np_tile = 0u, b_lat_elems = 0u, b_tile_elems = 0u;
+    if (!safe_mul_size(static_cast<size_t>(ph), static_cast<size_t>(pw), tile_plane) ||
+        !safe_mul_size(tile_plane, 3u, tile_elems) ||
+        !safe_mul_size(static_cast<size_t>(th), static_cast<size_t>(tw), np_tile) ||
+        !safe_mul_size(static_cast<size_t>(max_b), np_tile, b_lat_elems) ||
+        !safe_mul_size(b_lat_elems, static_cast<size_t>(kLatCh), b_lat_elems) ||
+        !safe_mul_size(static_cast<size_t>(max_b), tile_elems, b_tile_elems)) {
+        return FDIT_H3_ERR_OOM;
+    }
 
-    std::vector<uint16_t> h_lat_batch(static_cast<size_t>(max_b) * static_cast<size_t>(th * tw) * kLatCh);
-    std::vector<float> h_tile_batch(static_cast<size_t>(max_b) * tile_elems);
+    std::vector<uint16_t> h_lat_batch(b_lat_elems);
+    std::vector<float> h_tile_batch(b_tile_elems);
     std::vector<float> strip;      /* [3, y_ov_prev, W] */
     std::vector<float> new_strip;  /* [3, y_ov_cur, W] */
     std::vector<float> left_tail;  /* [3, ph, x_ov_prev] */
@@ -1406,9 +1506,11 @@ static int32_t decode_internal(
                                       (static_cast<size_t>(out_y + y) * static_cast<size_t>(W) +
                                        static_cast<size_t>(out_x)) * 3u;
                         for (int32_t x = 0; x < emit_w; ++x) {
-                            dr[x * 3 + 0] = static_cast<uint8_t>(std::lrintf(finalize(r0[sy + x], 0) * 255.0f));
-                            dr[x * 3 + 1] = static_cast<uint8_t>(std::lrintf(finalize(g0[sy + x], 1) * 255.0f));
-                            dr[x * 3 + 2] = static_cast<uint8_t>(std::lrintf(finalize(b0[sy + x], 2) * 255.0f));
+                            const size_t ux = static_cast<size_t>(x);
+                            const size_t x3 = ux * 3u;
+                            dr[x3 + 0u] = static_cast<uint8_t>(std::lrintf(finalize(r0[sy + ux], 0) * 255.0f));
+                            dr[x3 + 1u] = static_cast<uint8_t>(std::lrintf(finalize(g0[sy + ux], 1) * 255.0f));
+                            dr[x3 + 2u] = static_cast<uint8_t>(std::lrintf(finalize(b0[sy + ux], 2) * 255.0f));
                         }
                     }
                 }
@@ -1422,9 +1524,11 @@ static int32_t decode_internal(
                                     (static_cast<size_t>(y) * static_cast<size_t>(W) +
                                      static_cast<size_t>(out_x)) * 3u;
                         for (int32_t x = 0; x < emit_w; ++x) {
-                            dr[x * 3 + 0] = finalize(r0[sy + x], 0);
-                            dr[x * 3 + 1] = finalize(g0[sy + x], 1);
-                            dr[x * 3 + 2] = finalize(b0[sy + x], 2);
+                            const size_t ux = static_cast<size_t>(x);
+                            const size_t x3 = ux * 3u;
+                            dr[x3 + 0u] = finalize(r0[sy + ux], 0);
+                            dr[x3 + 1u] = finalize(g0[sy + ux], 1);
+                            dr[x3 + 2u] = finalize(b0[sy + ux], 2);
                         }
                     }
                 }
@@ -1478,7 +1582,8 @@ FDIT_API int32_t fdit_minimax_h3_vae_create(
         const int32_t tile_px = (cfg.tile_px <= 0) ? kDefaultTile : cfg.tile_px;
         const int32_t ov_min  = (cfg.tile_overlap_min_px < 0) ? kDefaultOv : cfg.tile_overlap_min_px;
         const int32_t tbatch  = (cfg.tile_batch <= 0) ? kDefaultBatch : std::min(cfg.tile_batch, 16);
-        if ((tile_px % kVaeRatio) != 0 || (ov_min % kVaeRatio) != 0 || ov_min >= tile_px) {
+        if (tile_px > kMaxTilePx || (tile_px % kVaeRatio) != 0 ||
+            (ov_min % kVaeRatio) != 0 || ov_min >= tile_px) {
             return FDIT_H3_ERR_ARG;
         }
 
@@ -1498,7 +1603,7 @@ FDIT_API int32_t fdit_minimax_h3_vae_create(
         }
         if (n_layers <= 0) return FDIT_H3_ERR_FORMAT;
 
-        std::unique_ptr<FditMinimaxH3Vae> vae(new (std::nothrow) FditMinimaxH3Vae());
+        VaePtr vae(new (std::nothrow) FditMinimaxH3Vae());
         if (!vae) return FDIT_H3_ERR_OOM;
         vae->num_layers = n_layers;
         vae->tile_px = tile_px;
@@ -1506,11 +1611,9 @@ FDIT_API int32_t fdit_minimax_h3_vae_create(
         vae->tile_batch = tbatch;
 
         if (cublasLtCreate(&vae->lt) != CUBLAS_STATUS_SUCCESS) {
-            fdit_minimax_h3_vae_destroy(vae.release());
             return FDIT_H3_ERR_CUDA;
         }
         if (!compute_vae_block_layout(vae->blk_layout)) {
-            fdit_minimax_h3_vae_destroy(vae.release());
             return FDIT_H3_ERR_FORMAT;
         }
 
@@ -1589,7 +1692,10 @@ FDIT_API int32_t fdit_minimax_h3_vae_create(
 
         /* Determine block residency count. */
         const size_t blk_b = vae->blk_layout.total_bytes;
-        const size_t total_blk_b = blk_b * static_cast<size_t>(n_layers);
+        size_t total_blk_b = 0u;
+        if (!safe_mul_size(blk_b, static_cast<size_t>(n_layers), total_blk_b)) {
+            return FDIT_H3_ERR_OOM;
+        }
         int32_t res_n = n_layers;
         if (cfg.residency_mode == FDIT_H3_MODE_RESIDENT) {
             res_n = n_layers;
@@ -1601,11 +1707,13 @@ FDIT_API int32_t fdit_minimax_h3_vae_create(
             size_t free_b = 0u, tot_b = 0u;
             if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
                 const size_t headroom = 512u << 20;
-                if (free_b >= total_blk_b + headroom) {
+                size_t two_blk = 0u;
+                const bool ok_two = safe_mul_size(blk_b, 2u, two_blk);
+                if (free_b >= headroom && (free_b - headroom) >= total_blk_b) {
                     res_n = n_layers;
-                } else if (free_b > headroom + 2u * blk_b) {
-                    res_n = static_cast<int32_t>((free_b - headroom - 2u * blk_b) / blk_b);
-                    res_n = std::max(0, std::min(n_layers, res_n));
+                } else if (ok_two && blk_b > 0u && free_b > headroom && (free_b - headroom) > two_blk) {
+                    const size_t nfit = ((free_b - headroom) - two_blk) / blk_b;
+                    res_n = (nfit >= static_cast<size_t>(n_layers)) ? n_layers : static_cast<int32_t>(nfit);
                 } else {
                     res_n = 0;
                 }

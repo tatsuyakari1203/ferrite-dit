@@ -75,6 +75,10 @@ constexpr int32_t kModalCkpt     = 3;
 constexpr int32_t kAdaExpand     = 6;
 constexpr float   kNormEps       = 1e-5f;
 constexpr int32_t kDefaultMlpChk = 2048;
+constexpr int32_t kMaxImgDim     = 32768;
+constexpr int32_t kMaxLatDim     = kMaxImgDim / FDIT_H3_VAE_RATIO; /* 2048 */
+constexpr int32_t kMaxTxtLen     = 4096;
+constexpr int32_t kMaxNumRefs    = 64;
 constexpr size_t  kAlign         = 256u;
 constexpr size_t  kLtWsBytes     = 8u << 20;          /* 8 MiB cuBLASLt workspace */
 constexpr double  kTwoPiD        = 6.283185307179586476925286766559;
@@ -113,6 +117,71 @@ static inline bool safe_align_up(size_t v, size_t& out) {
     out = t & ~(kAlign - 1u);
     return true;
 }
+
+static inline bool ptr_ranges_overlap(const void* a, size_t na, const void* b, size_t nb) {
+    if (!a || !b || na == 0u || nb == 0u) return false;
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+    return (pa < pb) ? (na > static_cast<size_t>(pb - pa))
+                     : (nb > static_cast<size_t>(pa - pb));
+}
+
+static bool validate_refs_and_overlap(
+    const FditMinimaxH3RefImage* refs,
+    int32_t num_refs,
+    const void* out_ptr,
+    size_t out_bytes,
+    size_t* out_total_ref_tok)
+{
+    if (num_refs < 0 || num_refs > kMaxNumRefs) return false;
+    if (num_refs > 0) {
+        if (!refs) return false;
+        size_t arr_bytes = 0u;
+        if (!safe_mul_size(static_cast<size_t>(num_refs), sizeof(FditMinimaxH3RefImage), arr_bytes) ||
+            ptr_ranges_overlap(out_ptr, out_bytes, refs, arr_bytes)) {
+            return false;
+        }
+    }
+    size_t total_tok = 0u;
+    for (int32_t r = 0; r < num_refs; ++r) {
+        const auto& rf = refs[r];
+        if (!rf.lat_nchw_f32_host || rf.lat_h <= 0 || rf.lat_w <= 0 ||
+            rf.lat_h > kMaxLatDim || rf.lat_w > kMaxLatDim ||
+            !std::isfinite(rf.cond_noise_aug)) {
+            return false;
+        }
+        size_t r_hw = 0u, r_elems = 0u, r_bytes = 0u;
+        if (!safe_mul_size(static_cast<size_t>(rf.lat_h), static_cast<size_t>(rf.lat_w), r_hw) ||
+            !safe_mul_size(r_hw, static_cast<size_t>(kLatCh), r_elems) ||
+            !safe_mul_size(r_elems, sizeof(float), r_bytes) ||
+            ptr_ranges_overlap(out_ptr, out_bytes, rf.lat_nchw_f32_host, r_bytes)) {
+            return false;
+        }
+        const int32_t rph = (rf.lat_h + 1) & ~1;
+        const int32_t rpw = (rf.lat_w + 1) & ~1;
+        size_t rt = 0u;
+        if (!safe_mul_size(static_cast<size_t>(rph / 2), static_cast<size_t>(rpw / 2), rt) ||
+            !safe_add_size(total_tok, rt, total_tok)) {
+            return false;
+        }
+    }
+    if (out_total_ref_tok) *out_total_ref_tok = total_tok;
+    return true;
+}
+
+struct DitDeleter {
+    void operator()(FditMinimaxH3Dit* p) const noexcept {
+        fdit_minimax_h3_dit_destroy(p);
+    }
+};
+using DitPtr = std::unique_ptr<FditMinimaxH3Dit, DitDeleter>;
+
+struct VaeDeleter {
+    void operator()(FditMinimaxH3Vae* p) const noexcept {
+        fdit_minimax_h3_vae_destroy(p);
+    }
+};
+using VaePtr = std::unique_ptr<FditMinimaxH3Vae, VaeDeleter>;
 
 static inline uint32_t div_up_u32(size_t n, uint32_t d) {
     return static_cast<uint32_t>((n + static_cast<size_t>(d) - 1u) / static_cast<size_t>(d));
@@ -242,6 +311,9 @@ static inline uint16_t host_f32_to_bf16(float f) {
 }
 
 static inline uint16_t host_f32_to_f16(float f) {
+    if (std::isnan(f)) return 0u;
+    if (f > 65504.0f) f = 65504.0f;
+    else if (f < -65504.0f) f = -65504.0f;
     __half h = __float2half_rn(f);
     uint16_t u = 0u;
     std::memcpy(&u, &h, 2u);
@@ -480,16 +552,21 @@ __device__ __forceinline__ void h3_store_bf16x8(__nv_bfloat16* p, const float v[
     *reinterpret_cast<uint4*>(p) = u;
 }
 
+__device__ __forceinline__ int h3_quant_i8_elem(float s) {
+    if (!isfinite(s)) return 0;
+    return __float2int_rn(fminf(fmaxf(s, -127.0f), 127.0f));
+}
+
 __device__ __forceinline__ void h3_store_i8x8(int8_t* p, const float v[8], float inv_sc) {
     uint32_t w0 = 0u, w1 = 0u;
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
-        int q = __float2int_rn(fminf(fmaxf(v[r] * inv_sc, -127.0f), 127.0f));
+        const int q = h3_quant_i8_elem(v[r] * inv_sc);
         w0 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q))) << (r * 8);
     }
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
-        int q = __float2int_rn(fminf(fmaxf(v[r + 4] * inv_sc, -127.0f), 127.0f));
+        const int q = h3_quant_i8_elem(v[r + 4] * inv_sc);
         w1 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q))) << (r * 8);
     }
     *reinterpret_cast<uint2*>(p) = make_uint2(w0, w1);
@@ -599,7 +676,10 @@ __global__ static void h3_rmsnorm_adaln_convrot_quant_i8_bf16_kernel(
     if (warp == 0) {
         float t = (lane < kWarpsHidden) ? s_red[lane] : 0.0f;
         t = h3_warp_sum(t);
-        if (lane == 0) s_red[kWarpsHidden] = rsqrtf(t * (1.0f / static_cast<float>(kHidden)) + eps);
+        if (lane == 0) {
+            const float ms = t * (1.0f / static_cast<float>(kHidden)) + eps;
+            s_red[kWarpsHidden] = (isfinite(ms) && ms > 0.0f) ? rsqrtf(ms) : 0.0f;
+        }
     }
     __syncthreads();
     const float irms = s_red[kWarpsHidden];
@@ -639,7 +719,8 @@ __global__ static void h3_rmsnorm_adaln_convrot_quant_i8_bf16_kernel(
         if (lane == 0) s_red[kWarpsHidden] = m;
     }
     __syncthreads();
-    const float sc = fmaxf(s_red[kWarpsHidden] * (1.0f / 127.0f), 1e-30f);
+    const float rmax = s_red[kWarpsHidden];
+    const float sc = isfinite(rmax) ? fmaxf(rmax * (1.0f / 127.0f), 1e-30f) : 1.0f;
     const float inv_sc = 1.0f / sc;
     if (threadIdx.x == 0) scale_out[row] = sc;
 
@@ -676,7 +757,8 @@ __global__ static void h3_qknorm_rope3d_split_half_qkv_bf16_kernel(
     float x2 = __bfloat162float(vec[lane + 64]);
     float x3 = __bfloat162float(vec[lane + 96]);
 
-    const float irms = rsqrtf(h3_warp_sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3) * (1.0f / 128.0f) + eps);
+    const float ms = h3_warp_sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3) * (1.0f / 128.0f) + eps;
+    const float irms = (isfinite(ms) && ms > 0.0f) ? rsqrtf(ms) : 0.0f;
     x0 *= irms * __ldg(nw + lane);
     x1 *= irms * __ldg(nw + lane + 32);
     x2 *= irms * __ldg(nw + lane + 64);
@@ -768,7 +850,10 @@ __global__ static void h3_rmsnorm5376_bf16_kernel(
     if (warp == 0) {
         float t = (lane < kWarpsHidden) ? s_red[lane] : 0.0f;
         t = h3_warp_sum(t);
-        if (lane == 0) s_red[kWarpsHidden] = rsqrtf(t * (1.0f / static_cast<float>(kHidden)) + eps);
+        if (lane == 0) {
+            const float ms = t * (1.0f / static_cast<float>(kHidden)) + eps;
+            s_red[kWarpsHidden] = (isfinite(ms) && ms > 0.0f) ? rsqrtf(ms) : 0.0f;
+        }
     }
     __syncthreads();
     const float irms = s_red[kWarpsHidden];
@@ -805,7 +890,10 @@ __global__ static void h3_final_norm_mod_f32_kernel(
     if (warp == 0) {
         float t = (lane < kWarpsHidden) ? s_red[lane] : 0.0f;
         t = h3_warp_sum(t);
-        if (lane == 0) s_red[kWarpsHidden] = rsqrtf(t * (1.0f / static_cast<float>(kHidden)) + eps);
+        if (lane == 0) {
+            const float ms = t * (1.0f / static_cast<float>(kHidden)) + eps;
+            s_red[kWarpsHidden] = (isfinite(ms) && ms > 0.0f) ? rsqrtf(ms) : 0.0f;
+        }
     }
     __syncthreads();
     const float irms = s_red[kWarpsHidden];
@@ -903,7 +991,10 @@ __global__ static void h3_swiglu_bf16_kernel(
     const size_t base = row * (2u * static_cast<size_t>(H));
     const float g = __bfloat162float(gu[base + c]);
     const float u = __bfloat162float(gu[base + static_cast<size_t>(H) + c]);
-    act[idx] = __float2bfloat16_rn((g / (1.0f + expf(-g))) * u);
+    const float sg = !isfinite(g) ? ((g > 0.0f) ? g : 0.0f)
+                                  : ((g < -88.0f) ? 0.0f : (g / (1.0f + expf(-g))));
+    const float prod = sg * u;
+    act[idx] = __float2bfloat16_rn(isfinite(prod) ? prod : 0.0f);
 }
 
 /* Blend PDD delta heads on GPU (base head 0 + dt-weighted offsets k in [first..stop-1]). */
@@ -1151,25 +1242,40 @@ static int32_t run_refiner_f32(
     size_t* out_peak_vram,
     cudaStream_t stream)
 {
-    if (!rs.loaded || !raw_txt_f32_host || !out_refined_f32_host || txt_len <= 0) return FDIT_H3_ERR_ARG;
+    if (!rs.loaded || !raw_txt_f32_host || !out_refined_f32_host ||
+        txt_len <= 0 || txt_len > kMaxTxtLen) {
+        return FDIT_H3_ERR_ARG;
+    }
 
     const size_t L = static_cast<size_t>(txt_len);
-    size_t tin_elems = 0u;
-    if (!safe_mul_size(L, kTextDim, tin_elems)) return FDIT_H3_ERR_ARG;
-
-    std::vector<uint16_t> h_tin(tin_elems);
-    for (size_t i = 0u; i < tin_elems; ++i) h_tin[i] = host_f32_to_bf16(raw_txt_f32_host[i]);
+    size_t tin_elems = 0u, tin_bytes = 0u, tout_elems = 0u, tout_bytes = 0u;
+    if (!safe_mul_size(L, static_cast<size_t>(kTextDim), tin_elems) ||
+        !safe_mul_size(tin_elems, sizeof(float), tin_bytes) ||
+        !safe_mul_size(L, static_cast<size_t>(kHidden), tout_elems) ||
+        !safe_mul_size(tout_elems, sizeof(float), tout_bytes) ||
+        ptr_ranges_overlap(raw_txt_f32_host, tin_bytes, out_refined_f32_host, tout_bytes)) {
+        return FDIT_H3_ERR_ARG;
+    }
 
     /* Transient workspace: ws + x[L,5376] + h[L,5376] + big[L,28672] + mid[L,14336] + opt 1-blk slot */
     size_t cur = 0u, o_ws, o_x, o_h, o_big, o_mid, o_blk = 0u, tot_b = 0u;
     auto a = [&](size_t nb, size_t& off) -> bool {
         return safe_align_up(cur, off) && safe_add_size(off, nb, cur);
     };
-    const size_t b_big = std::max(L * (3u * kInner), std::max(L * (2u * kFfn), L * kTextDim)) * 2u;
-    const size_t b_mid = std::max(L * kInner, L * kFfn) * 2u;
+    size_t b_x = 0u, b_qkv = 0u, b_ffn2 = 0u, b_tin_bf16 = 0u, b_mid_a = 0u, b_mid_f = 0u;
+    if (!safe_mul_size(L, static_cast<size_t>(kHidden) * 2u, b_x) ||
+        !safe_mul_size(L, 3u * static_cast<size_t>(kInner) * 2u, b_qkv) ||
+        !safe_mul_size(L, 2u * static_cast<size_t>(kFfn) * 2u, b_ffn2) ||
+        !safe_mul_size(tin_elems, 2u, b_tin_bf16) ||
+        !safe_mul_size(L, static_cast<size_t>(kInner) * 2u, b_mid_a) ||
+        !safe_mul_size(L, static_cast<size_t>(kFfn) * 2u, b_mid_f)) {
+        return FDIT_H3_ERR_OOM;
+    }
+    const size_t b_big = std::max(b_qkv, std::max(b_ffn2, b_tin_bf16));
+    const size_t b_mid = std::max(b_mid_a, b_mid_f);
     if (!a(kLtWsBytes, o_ws) ||
-        !a(L * kHidden * 2u, o_x) ||
-        !a(L * kHidden * 2u, o_h) ||
+        !a(b_x, o_x) ||
+        !a(b_x, o_h) ||
         !a(b_big, o_big) ||
         !a(b_mid, o_mid) ||
         (rs.streamed && !a(rs.layout.total_bytes, o_blk)) ||
@@ -1177,9 +1283,19 @@ static int32_t run_refiner_f32(
         return FDIT_H3_ERR_OOM;
     }
 
+    std::vector<uint16_t> h_tin(tin_elems);
+    for (size_t i = 0u; i < tin_elems; ++i) h_tin[i] = host_f32_to_bf16(raw_txt_f32_host[i]);
+    std::vector<uint16_t> h_out;
+
     void* scratch = nullptr;
     if (cudaMalloc(&scratch, tot_b) != cudaSuccess) return FDIT_H3_ERR_OOM;
     struct Guard { void* p; ~Guard() { if (p) cudaFree(p); } } gd{scratch};
+    /* Declared AFTER h_tin, h_out, and gd so LIFO destruction syncs stream before any free. */
+    struct RefinerSyncOnErr {
+        cudaStream_t s;
+        bool armed;
+        ~RefinerSyncOnErr() { if (armed) (void)cudaStreamSynchronize(s); }
+    } sync_guard{stream, true};
 
     uint8_t* sp = static_cast<uint8_t*>(scratch);
     void* lt_ws          = sp + o_ws;
@@ -1242,9 +1358,12 @@ static int32_t run_refiner_f32(
     /* final_norm -> host FP32 */
     h3_rmsnorm5376_bf16_kernel<<<static_cast<uint32_t>(txt_len), kWarpsHidden * 32u, 0, stream>>>(
         d_x, rs.d_final_nw, d_h, kNormEps);
-    std::vector<uint16_t> h_out(L * kHidden);
-    ce = cudaMemcpyAsync(h_out.data(), d_h, h_out.size() * 2u, cudaMemcpyDeviceToHost, stream);
-    if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+    h_out.resize(tout_elems);
+    ce = cudaMemcpyAsync(h_out.data(), d_h, b_x, cudaMemcpyDeviceToHost, stream);
+    if (ce == cudaSuccess) {
+        ce = cudaStreamSynchronize(stream);
+        sync_guard.armed = false;
+    }
     if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
     for (size_t i = 0u; i < h_out.size(); ++i) out_refined_f32_host[i] = host_bf16_to_f32(h_out[i]);
     return FDIT_H3_OK;
@@ -1368,6 +1487,7 @@ struct DitScratch {
     ~DitScratch() { release(); }
 
     cudaError_t ensure(int32_t S, int32_t all_vid, int32_t mlp_chk, int32_t M_u, bool use_sage) {
+        if (S <= 0 || all_vid <= 0 || mlp_chk <= 0 || M_u <= 0) return cudaErrorInvalidValue;
         if (buf && S <= cap_S && all_vid <= cap_nvid && mlp_chk <= cap_mlp &&
             M_u <= cap_mu && (!use_sage || cap_sage)) {
             return cudaSuccess;
@@ -1383,27 +1503,43 @@ struct DitScratch {
         auto a = [&](size_t nb, size_t& off) -> bool {
             return safe_align_up(cur, off) && safe_add_size(off, nb, cur);
         };
-        const size_t b_qkv_gu = std::max(std::max(s * (3u * kInner) * 2u, mc * (2u * kFfn) * 2u),
-                                         av * kHidden * 4u);
-        const size_t b_mid = std::max(s * kInner * 2u, mc * kHidden * 2u);
-        const size_t b_qx  = std::max(s * kInner, mc * kFfn);
-        const size_t b_mod = mu * kModalKeep * kAdaExpand * kHidden * 4u;
+        size_t b_x = 0u, b_qkv = 0u, b_gu = 0u, b_vf32 = 0u;
+        size_t b_mid_a = 0u, b_mid_m = 0u, b_qx_a = 0u, b_qx_m = 0u;
+        size_t b_sx = 0u, b_mod = 0u, b_te = 0u, b_rc = 0u, b_pf = 0u;
+        if (!safe_mul_size(s, static_cast<size_t>(kHidden) * 2u, b_x) ||
+            !safe_mul_size(s, 3u * static_cast<size_t>(kInner) * 2u, b_qkv) ||
+            !safe_mul_size(mc, 2u * static_cast<size_t>(kFfn) * 2u, b_gu) ||
+            !safe_mul_size(av, static_cast<size_t>(kHidden) * 4u, b_vf32) ||
+            !safe_mul_size(s, static_cast<size_t>(kInner) * 2u, b_mid_a) ||
+            !safe_mul_size(mc, static_cast<size_t>(kHidden) * 2u, b_mid_m) ||
+            !safe_mul_size(s, static_cast<size_t>(kInner), b_qx_a) ||
+            !safe_mul_size(mc, static_cast<size_t>(kFfn), b_qx_m) ||
+            !safe_mul_size(s, 4u, b_sx) ||
+            !safe_mul_size(mu, static_cast<size_t>(kModalKeep) * kAdaExpand * kHidden * 4u, b_mod) ||
+            !safe_mul_size(mu, static_cast<size_t>(kCurveDim) * 4u, b_te) ||
+            !safe_mul_size(s, static_cast<size_t>(kRopePairs) * sizeof(float2), b_rc) ||
+            !safe_mul_size(av, static_cast<size_t>(kPatchDim) * 4u, b_pf)) {
+            return cudaErrorMemoryAllocation;
+        }
+        const size_t b_qkv_gu = std::max(std::max(b_qkv, b_gu), b_vf32);
+        const size_t b_mid = std::max(b_mid_a, b_mid_m);
+        const size_t b_qx  = std::max(b_qx_a, b_qx_m);
 
         size_t o_ws, o_x, o_qg, o_mid, o_qx, o_sx, o_mod, o_te, o_tm, o_rc, o_pw, o_pb, o_pc, o_pf, o_sw = 0u;
         if (!a(kLtWsBytes, o_ws) ||
-            !a(s * kHidden * 2u, o_x) ||
+            !a(b_x, o_x) ||
             !a(b_qkv_gu, o_qg) ||
             !a(b_mid, o_mid) ||
             !a(b_qx, o_qx) ||
-            !a(s * 4u, o_sx) ||
+            !a(b_sx, o_sx) ||
             !a(b_mod, o_mod) ||
-            !a(mu * kCurveDim * 4u, o_te) ||
-            !a(s * 4u, o_tm) ||
-            !a(s * kRopePairs * sizeof(float2), o_rc) ||
+            !a(b_te, o_te) ||
+            !a(b_sx, o_tm) ||
+            !a(b_rc, o_rc) ||
             !a(static_cast<size_t>(kPatchDim) * kHidden * 4u, o_pw) ||
             !a(kPatchDim * 4u, o_pb) ||
             !a(static_cast<size_t>(FDIT_H3_MAX_PDD_STEPS) * 4u, o_pc) ||
-            !a(av * kPatchDim * 4u, o_pf) ||
+            !a(b_pf, o_pf) ||
             (sage_ws_bytes > 0u && !a(sage_ws_bytes, o_sw)) ||
             !safe_align_up(cur, bytes)) {
             return cudaErrorMemoryAllocation;
@@ -1616,9 +1752,23 @@ static int32_t forward_with_scratch(
         sigma < -1e-4f || sigma > 1.0001f || sigma_next < -1e-4f || sigma_next > 1.0001f) {
         return FDIT_H3_ERR_ARG;
     }
-    if (orig_h <= 0 || orig_w <= 0 || txt_len <= 0 || num_refs < 0) return FDIT_H3_ERR_ARG;
+    if (orig_h <= 0 || orig_w <= 0 || orig_h > kMaxLatDim || orig_w > kMaxLatDim ||
+        txt_len <= 0 || txt_len > kMaxTxtLen || num_refs < 0 || num_refs > kMaxNumRefs) {
+        return FDIT_H3_ERR_ARG;
+    }
     if (num_refs > 0 && !optional_refs) return FDIT_H3_ERR_ARG;
-    if (orig_h > (INT32_MAX - 1) || orig_w > (INT32_MAX - 1)) return FDIT_H3_ERR_ARG;
+
+    size_t x_hw = 0u, x_elems = 0u, x_bytes = 0u, txt_elems = 0u, txt_bytes = 0u;
+    if (!safe_mul_size(static_cast<size_t>(orig_h), static_cast<size_t>(orig_w), x_hw) ||
+        !safe_mul_size(x_hw, static_cast<size_t>(kLatCh), x_elems) ||
+        !safe_mul_size(x_elems, sizeof(float), x_bytes) ||
+        !safe_mul_size(static_cast<size_t>(txt_len), static_cast<size_t>(kHidden), txt_elems) ||
+        !safe_mul_size(txt_elems, sizeof(float), txt_bytes) ||
+        ptr_ranges_overlap(out_vel_nchw_f32_host, x_bytes, x_nchw_f32_host, x_bytes) ||
+        ptr_ranges_overlap(out_vel_nchw_f32_host, x_bytes, refined_txt_f32_host, txt_bytes) ||
+        ptr_ranges_overlap(out_vel_nchw_f32_host, x_bytes, optional_txt_tags, static_cast<size_t>(txt_len))) {
+        return FDIT_H3_ERR_ARG;
+    }
 
     const double t0 = now_ms();
     const int32_t pad_h = (orig_h + 1) & ~1;
@@ -1631,19 +1781,8 @@ static int32_t forward_with_scratch(
     const int32_t n_tgt = static_cast<int32_t>(tgt_tok_sz);
 
     size_t total_ref_tok = 0u;
-    for (int32_t r = 0; r < num_refs; ++r) {
-        const auto& rf = optional_refs[r];
-        if (!rf.lat_nchw_f32_host || rf.lat_h <= 0 || rf.lat_w <= 0 ||
-            rf.lat_h > (INT32_MAX - 1) || rf.lat_w > (INT32_MAX - 1)) {
-            return FDIT_H3_ERR_ARG;
-        }
-        const int32_t rph = (rf.lat_h + 1) & ~1;
-        const int32_t rpw = (rf.lat_w + 1) & ~1;
-        size_t rt = 0u;
-        if (!safe_mul_size(static_cast<size_t>(rph / 2), static_cast<size_t>(rpw / 2), rt) ||
-            !safe_add_size(total_ref_tok, rt, total_ref_tok)) {
-            return FDIT_H3_ERR_ARG;
-        }
+    if (!validate_refs_and_overlap(optional_refs, num_refs, out_vel_nchw_f32_host, x_bytes, &total_ref_tok)) {
+        return FDIT_H3_ERR_ARG;
     }
     size_t all_vid_sz = 0u, s_sz = 0u;
     if (!safe_add_size(total_ref_tok, tgt_tok_sz, all_vid_sz) ||
@@ -1744,6 +1883,23 @@ static int32_t forward_with_scratch(
     }
     patchify_2d_f32(x_nchw_f32_host, orig_h, orig_w, pad_h, pad_w, h_patches.data() + v_off * kPatchDim);
 
+    /* Hoist PDD host blend weights and output DMA staging ABOVE SyncOnErr so all async-DMA
+     * host buffers (plus caller-owned sc) outlive cudaStreamSynchronize on any exit/throw. */
+    float hw[FDIT_H3_MAX_PDD_STEPS] = {};
+    std::vector<float> h_out_rows;
+    struct SyncOnErr {
+        cudaStream_t s;
+        fdit::DoubleBufBlockStreamer* st;
+        bool primed;
+        bool armed;
+        ~SyncOnErr() {
+            if (armed) {
+                (void)cudaStreamSynchronize(s);
+                if (primed && st) st->reset_idle();
+            }
+        }
+    } sync_guard{stream, &dit->streamer, false, true};
+
     /* Upload metadata & inputs. */
     ce = cudaMemcpyAsync(sc.tok_mod, h_tok_mod.data(), h_tok_mod.size() * 4u, cudaMemcpyHostToDevice, stream);
     if (ce == cudaSuccess)
@@ -1770,6 +1926,7 @@ static int32_t forward_with_scratch(
     const auto& lo = dit->blk_layout;
     if (res_n < dit->num_layers) {
         dit->streamer.reset_idle();
+        sync_guard.primed = true;
         ce = dit->streamer.prefetch(0, dit->streamed_host[0]->ptr, lo.total_bytes);
         if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
     }
@@ -1890,7 +2047,7 @@ static int32_t forward_with_scratch(
         stop = std::min(stop, n_pdd);
         const int32_t first_k = std::max(start, 1);
         if (first_k < stop) {
-            float hw[FDIT_H3_MAX_PDD_STEPS] = {};
+            std::memset(hw, 0, sizeof(hw));
             double sum_dt = 0.0;
             for (int32_t k = start; k < stop; ++k) {
                 sum_dt += static_cast<double>(dit->pdd_sigmas[static_cast<size_t>(k)] -
@@ -1922,10 +2079,18 @@ static int32_t forward_with_scratch(
     h3_add_bias_f32_kernel<<<div_up_u32(static_cast<size_t>(n_tgt) * kPatchDim, 256u), 256u, 0, stream>>>(
         sc.patch_f32, b_head, n_tgt, kPatchDim);
 
-    std::vector<float> h_out_rows(static_cast<size_t>(n_tgt) * kPatchDim);
-    ce = cudaMemcpyAsync(h_out_rows.data(), sc.patch_f32, h_out_rows.size() * 4u, cudaMemcpyDeviceToHost, stream);
-    if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
-    if (res_n < dit->num_layers) dit->streamer.reset_idle();
+    size_t out_rows_elems = 0u, out_rows_bytes = 0u;
+    if (!safe_mul_size(static_cast<size_t>(n_tgt), static_cast<size_t>(kPatchDim), out_rows_elems) ||
+        !safe_mul_size(out_rows_elems, sizeof(float), out_rows_bytes)) {
+        return FDIT_H3_ERR_OOM;
+    }
+    h_out_rows.resize(out_rows_elems);
+    ce = cudaMemcpyAsync(h_out_rows.data(), sc.patch_f32, out_rows_bytes, cudaMemcpyDeviceToHost, stream);
+    if (ce == cudaSuccess) {
+        ce = cudaStreamSynchronize(stream);
+        if (res_n < dit->num_layers) dit->streamer.reset_idle();
+        sync_guard.armed = false;
+    }
     if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
 
     unpatchify_negate_2d_f32(h_out_rows.data(), orig_h, orig_w, pad_h, pad_w, out_vel_nchw_f32_host);
@@ -1948,7 +2113,13 @@ FDIT_API int32_t fdit_minimax_h3_refine_text_f32(
 {
     try {
         if (!dit_safetensors_path || !dit_safetensors_path[0] || !raw_txt_f32_host ||
-            !out_refined_f32_host || txt_len <= 0) {
+            !out_refined_f32_host || txt_len <= 0 || txt_len > kMaxTxtLen) {
+            return FDIT_H3_ERR_ARG;
+        }
+        size_t tin_bytes = 0u, tout_bytes = 0u;
+        if (!safe_mul_size(static_cast<size_t>(txt_len), static_cast<size_t>(kTextDim) * sizeof(float), tin_bytes) ||
+            !safe_mul_size(static_cast<size_t>(txt_len), static_cast<size_t>(kHidden) * sizeof(float), tout_bytes) ||
+            ptr_ranges_overlap(raw_txt_f32_host, tin_bytes, out_refined_f32_host, tout_bytes)) {
             return FDIT_H3_ERR_ARG;
         }
         if (residency_mode < FDIT_H3_MODE_AUTO || residency_mode > FDIT_H3_MODE_HYBRID) {
@@ -2055,13 +2226,20 @@ FDIT_API int32_t fdit_minimax_h3_dit_create(
 
         auto it_vo = tm.find("final_layer.video_out.weight");
         if (it_vo == tm.end() || it_vo->second.shape.size() != 2u ||
-            it_vo->second.shape[1] != kHidden || (it_vo->second.shape[0] % kPatchDim) != 0) {
+            it_vo->second.shape[1] != kHidden) {
             return FDIT_H3_ERR_FORMAT;
         }
-        const int32_t pdd_steps = static_cast<int32_t>(it_vo->second.shape[0] / kPatchDim);
-        if (pdd_steps < 1 || pdd_steps > FDIT_H3_MAX_PDD_STEPS) return FDIT_H3_ERR_FORMAT;
+        const int64_t vo0 = it_vo->second.shape[0];
+        if (vo0 <= 0 || (vo0 % static_cast<int64_t>(kPatchDim)) != 0) {
+            return FDIT_H3_ERR_FORMAT;
+        }
+        const int64_t pdd64 = vo0 / static_cast<int64_t>(kPatchDim);
+        if (pdd64 < 1 || pdd64 > static_cast<int64_t>(FDIT_H3_MAX_PDD_STEPS)) {
+            return FDIT_H3_ERR_FORMAT;
+        }
+        const int32_t pdd_steps = static_cast<int32_t>(pdd64);
 
-        std::unique_ptr<FditMinimaxH3Dit> dit(new (std::nothrow) FditMinimaxH3Dit());
+        DitPtr dit(new (std::nothrow) FditMinimaxH3Dit());
         if (!dit) return FDIT_H3_ERR_OOM;
         dit->num_layers = n_layers;
         dit->pdd_steps = pdd_steps;
@@ -2160,7 +2338,10 @@ FDIT_API int32_t fdit_minimax_h3_dit_create(
 
         /* Choose block residency count across 50 identical W4A8 blocks. */
         const size_t blk_b = dit->blk_layout.total_bytes;
-        const size_t total_blk_b = blk_b * static_cast<size_t>(n_layers);
+        size_t total_blk_b = 0u;
+        if (!safe_mul_size(blk_b, static_cast<size_t>(n_layers), total_blk_b)) {
+            return FDIT_H3_ERR_OOM;
+        }
         int32_t res_n = n_layers;
         if (cfg.residency_mode == FDIT_H3_MODE_RESIDENT) {
             res_n = n_layers;
@@ -2172,11 +2353,13 @@ FDIT_API int32_t fdit_minimax_h3_dit_create(
             size_t free_b = 0u, tot_b = 0u;
             if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
                 const size_t headroom = 1280ULL << 20; /* 1.25 GiB for scratch + desktop headroom */
-                if (free_b >= total_blk_b + headroom) {
+                size_t two_blk = 0u;
+                const bool ok_two = safe_mul_size(blk_b, 2u, two_blk);
+                if (free_b >= headroom && (free_b - headroom) >= total_blk_b) {
                     res_n = n_layers;
-                } else if (free_b > headroom + 2u * blk_b) {
-                    res_n = static_cast<int32_t>((free_b - headroom - 2u * blk_b) / blk_b);
-                    res_n = std::max(0, std::min(n_layers, res_n));
+                } else if (ok_two && blk_b > 0u && free_b > headroom && (free_b - headroom) > two_blk) {
+                    const size_t nfit = ((free_b - headroom) - two_blk) / blk_b;
+                    res_n = (nfit >= static_cast<size_t>(n_layers)) ? n_layers : static_cast<int32_t>(nfit);
                 } else {
                     res_n = 0;
                 }
@@ -2316,20 +2499,37 @@ FDIT_API int32_t fdit_minimax_h3_dit_forward_f32(
     cudaStream_t stream)
 {
     try {
-        if (!dit || !x_nchw_f32_host || !txt_f32_host || !out_vel_nchw_f32_host || txt_len <= 0) {
+        if (!dit || !x_nchw_f32_host || !txt_f32_host || !out_vel_nchw_f32_host ||
+            lat_h <= 0 || lat_w <= 0 || lat_h > kMaxLatDim || lat_w > kMaxLatDim ||
+            txt_len <= 0 || txt_len > kMaxTxtLen ||
+            (txt_dim != kTextDim && txt_dim != kHidden)) {
+            return FDIT_H3_ERR_ARG;
+        }
+        size_t x_hw = 0u, x_elems = 0u, x_bytes = 0u, txt_elems = 0u, txt_bytes = 0u;
+        if (!safe_mul_size(static_cast<size_t>(lat_h), static_cast<size_t>(lat_w), x_hw) ||
+            !safe_mul_size(x_hw, static_cast<size_t>(kLatCh), x_elems) ||
+            !safe_mul_size(x_elems, sizeof(float), x_bytes) ||
+            !safe_mul_size(static_cast<size_t>(txt_len), static_cast<size_t>(txt_dim), txt_elems) ||
+            !safe_mul_size(txt_elems, sizeof(float), txt_bytes) ||
+            ptr_ranges_overlap(out_vel_nchw_f32_host, x_bytes, x_nchw_f32_host, x_bytes) ||
+            ptr_ranges_overlap(out_vel_nchw_f32_host, x_bytes, txt_f32_host, txt_bytes) ||
+            ptr_ranges_overlap(out_vel_nchw_f32_host, x_bytes, optional_txt_tags, static_cast<size_t>(txt_len)) ||
+            !validate_refs_and_overlap(optional_refs, num_refs, out_vel_nchw_f32_host, x_bytes, nullptr)) {
             return FDIT_H3_ERR_ARG;
         }
         std::vector<float> refined_tmp;
         const float* refined_ptr = txt_f32_host;
         if (txt_dim == kTextDim) {
             if (!dit->refiner.loaded) return FDIT_H3_ERR_ARG;
-            refined_tmp.resize(static_cast<size_t>(txt_len) * kHidden);
+            size_t ref_elems = 0u;
+            if (!safe_mul_size(static_cast<size_t>(txt_len), static_cast<size_t>(kHidden), ref_elems)) {
+                return FDIT_H3_ERR_ARG;
+            }
+            refined_tmp.resize(ref_elems);
             const int32_t rrc = run_refiner_f32(dit->lt, dit->refiner, txt_f32_host, txt_len,
                                                 refined_tmp.data(), nullptr, stream);
             if (rrc != FDIT_H3_OK) return rrc;
             refined_ptr = refined_tmp.data();
-        } else if (txt_dim != kHidden) {
-            return FDIT_H3_ERR_ARG;
         }
         DitScratch sc;
         return forward_with_scratch(dit, sc, x_nchw_f32_host, lat_h, lat_w, sigma, sigma_next,
@@ -2363,7 +2563,9 @@ FDIT_API int32_t fdit_minimax_h3_dit_sample_pdd_f32(
 {
     try {
         if (!dit || !pos_txt_f32_host || !out_lat_nchw_f32_host ||
-            lat_h <= 0 || lat_w <= 0 || pos_txt_len <= 0) {
+            lat_h <= 0 || lat_w <= 0 || lat_h > kMaxLatDim || lat_w > kMaxLatDim ||
+            pos_txt_len <= 0 || pos_txt_len > kMaxTxtLen ||
+            (txt_dim != kTextDim && txt_dim != kHidden)) {
             return FDIT_H3_ERR_ARG;
         }
         FditMinimaxH3SampleParams p{};
@@ -2371,10 +2573,37 @@ FDIT_API int32_t fdit_minimax_h3_dit_sample_pdd_f32(
         if (params_in) p = *params_in;
         const int32_t steps = (p.num_steps <= 0) ? dit->pdd_steps : p.num_steps;
         if (steps < 1 || steps > FDIT_H3_MAX_PDD_STEPS) return FDIT_H3_ERR_ARG;
+        if (!std::isfinite(p.cfg_scale)) return FDIT_H3_ERR_ARG;
         const float cfg_s = (p.cfg_scale <= 0.0f) ? 1.0f : p.cfg_scale;
         if (!std::isfinite(cfg_s) || cfg_s > 100.0f) return FDIT_H3_ERR_ARG;
         const bool do_cfg = (std::fabs(cfg_s - 1.0f) > 1e-6f);
-        if (do_cfg && (!optional_neg_txt_f32_host || neg_txt_len <= 0)) return FDIT_H3_ERR_ARG;
+        if (do_cfg && (!optional_neg_txt_f32_host || neg_txt_len <= 0 || neg_txt_len > kMaxTxtLen)) {
+            return FDIT_H3_ERR_ARG;
+        }
+
+        size_t hw = 0u, n_lat = 0u, lat_bytes = 0u, pos_elems = 0u, pos_bytes = 0u;
+        if (!safe_mul_size(static_cast<size_t>(lat_h), static_cast<size_t>(lat_w), hw) ||
+            !safe_mul_size(hw, static_cast<size_t>(kLatCh), n_lat) ||
+            !safe_mul_size(n_lat, sizeof(float), lat_bytes) ||
+            !safe_mul_size(static_cast<size_t>(pos_txt_len), static_cast<size_t>(txt_dim), pos_elems) ||
+            !safe_mul_size(pos_elems, sizeof(float), pos_bytes) ||
+            ptr_ranges_overlap(out_lat_nchw_f32_host, lat_bytes, init_noise_nchw_f32_host, lat_bytes) ||
+            ptr_ranges_overlap(out_lat_nchw_f32_host, lat_bytes, pos_txt_f32_host, pos_bytes) ||
+            ptr_ranges_overlap(out_lat_nchw_f32_host, lat_bytes, optional_pos_tags, static_cast<size_t>(pos_txt_len)) ||
+            ptr_ranges_overlap(out_lat_nchw_f32_host, lat_bytes, p.custom_sigmas,
+                               static_cast<size_t>(steps + 1) * sizeof(float)) ||
+            !validate_refs_and_overlap(optional_refs, num_refs, out_lat_nchw_f32_host, lat_bytes, nullptr)) {
+            return FDIT_H3_ERR_ARG;
+        }
+        if (do_cfg) {
+            size_t neg_elems = 0u, neg_bytes = 0u;
+            if (!safe_mul_size(static_cast<size_t>(neg_txt_len), static_cast<size_t>(txt_dim), neg_elems) ||
+                !safe_mul_size(neg_elems, sizeof(float), neg_bytes) ||
+                ptr_ranges_overlap(out_lat_nchw_f32_host, lat_bytes, optional_neg_txt_f32_host, neg_bytes) ||
+                ptr_ranges_overlap(out_lat_nchw_f32_host, lat_bytes, optional_neg_tags, static_cast<size_t>(neg_txt_len))) {
+                return FDIT_H3_ERR_ARG;
+            }
+        }
 
         float sigmas[FDIT_H3_MAX_PDD_STEPS + 1] = {};
         if (p.custom_sigmas) {
@@ -2394,27 +2623,28 @@ FDIT_API int32_t fdit_minimax_h3_dit_sample_pdd_f32(
         const float* neg_ptr = optional_neg_txt_f32_host;
         if (txt_dim == kTextDim) {
             if (!dit->refiner.loaded) return FDIT_H3_ERR_ARG;
-            pos_ref.resize(static_cast<size_t>(pos_txt_len) * kHidden);
+            size_t pr_elems = 0u;
+            if (!safe_mul_size(static_cast<size_t>(pos_txt_len), static_cast<size_t>(kHidden), pr_elems)) {
+                return FDIT_H3_ERR_ARG;
+            }
+            pos_ref.resize(pr_elems);
             int32_t rrc = run_refiner_f32(dit->lt, dit->refiner, pos_txt_f32_host, pos_txt_len,
                                           pos_ref.data(), nullptr, stream);
             if (rrc != FDIT_H3_OK) return rrc;
             pos_ptr = pos_ref.data();
             if (do_cfg) {
-                neg_ref.resize(static_cast<size_t>(neg_txt_len) * kHidden);
+                size_t nr_elems = 0u;
+                if (!safe_mul_size(static_cast<size_t>(neg_txt_len), static_cast<size_t>(kHidden), nr_elems)) {
+                    return FDIT_H3_ERR_ARG;
+                }
+                neg_ref.resize(nr_elems);
                 rrc = run_refiner_f32(dit->lt, dit->refiner, optional_neg_txt_f32_host, neg_txt_len,
                                       neg_ref.data(), nullptr, stream);
                 if (rrc != FDIT_H3_OK) return rrc;
                 neg_ptr = neg_ref.data();
             }
-        } else if (txt_dim != kHidden) {
-            return FDIT_H3_ERR_ARG;
         }
 
-        size_t hw = 0u, n_lat = 0u;
-        if (!safe_mul_size(static_cast<size_t>(lat_h), static_cast<size_t>(lat_w), hw) ||
-            !safe_mul_size(hw, kLatCh, n_lat)) {
-            return FDIT_H3_ERR_ARG;
-        }
         std::vector<float> x(n_lat), vel_c(n_lat), vel_u;
         if (do_cfg) vel_u.resize(n_lat);
         if (init_noise_nchw_f32_host) {
@@ -2514,12 +2744,52 @@ FDIT_API int32_t fdit_minimax_h3_generate_rgb8(
     cudaStream_t stream)
 {
     try {
-        if (!dit_safetensors_path || !vae_safetensors_path || !txt_f32_host ||
-            !out_rgb8_hwc_host || txt_len <= 0 || width <= 0 || height <= 0 ||
+        if (!dit_safetensors_path || !dit_safetensors_path[0] ||
+            !vae_safetensors_path || !vae_safetensors_path[0] ||
+            !txt_f32_host || !out_rgb8_hwc_host ||
+            txt_len <= 0 || txt_len > kMaxTxtLen ||
+            width <= 0 || height <= 0 || width > kMaxImgDim || height > kMaxImgDim ||
             (width % FDIT_H3_VAE_RATIO) != 0 || (height % FDIT_H3_VAE_RATIO) != 0) {
             return FDIT_H3_ERR_ARG;
         }
         if (txt_dim != kTextDim && txt_dim != kHidden) return FDIT_H3_ERR_ARG;
+        if (residency_mode < FDIT_H3_MODE_AUTO || residency_mode > FDIT_H3_MODE_HYBRID) {
+            return FDIT_H3_ERR_ARG;
+        }
+        if (attn_mode != FDIT_H3_ATTN_SAGE_INT8 && attn_mode != FDIT_H3_ATTN_FA2) {
+            return FDIT_H3_ERR_ARG;
+        }
+        if (params_in) {
+            if (!std::isfinite(params_in->cfg_scale) || params_in->num_steps > FDIT_H3_MAX_PDD_STEPS) {
+                return FDIT_H3_ERR_ARG;
+            }
+        }
+
+        const int32_t lat_h = height / FDIT_H3_VAE_RATIO;
+        const int32_t lat_w = width / FDIT_H3_VAE_RATIO;
+        size_t img_hw = 0u, out_rgb_bytes = 0u, txt_elems = 0u, txt_bytes = 0u;
+        size_t lat_hw = 0u, lat_elems = 0u, lat_bytes = 0u;
+        if (!safe_mul_size(static_cast<size_t>(width), static_cast<size_t>(height), img_hw) ||
+            !safe_mul_size(img_hw, 3u, out_rgb_bytes) ||
+            !safe_mul_size(static_cast<size_t>(txt_len), static_cast<size_t>(txt_dim), txt_elems) ||
+            !safe_mul_size(txt_elems, sizeof(float), txt_bytes) ||
+            !safe_mul_size(static_cast<size_t>(lat_h), static_cast<size_t>(lat_w), lat_hw) ||
+            !safe_mul_size(lat_hw, static_cast<size_t>(kLatCh), lat_elems) ||
+            !safe_mul_size(lat_elems, sizeof(float), lat_bytes) ||
+            ptr_ranges_overlap(out_rgb8_hwc_host, out_rgb_bytes, txt_f32_host, txt_bytes) ||
+            ptr_ranges_overlap(out_rgb8_hwc_host, out_rgb_bytes, optional_txt_tags, static_cast<size_t>(txt_len)) ||
+            ptr_ranges_overlap(out_rgb8_hwc_host, out_rgb_bytes, optional_init_noise_f32_host, lat_bytes)) {
+            return FDIT_H3_ERR_ARG;
+        }
+        if (params_in && params_in->custom_sigmas) {
+            const size_t min_sigs = (params_in->num_steps > 0)
+                                        ? (static_cast<size_t>(params_in->num_steps) + 1u)
+                                        : 2u;
+            if (ptr_ranges_overlap(out_rgb8_hwc_host, out_rgb_bytes,
+                                   params_in->custom_sigmas, min_sigs * sizeof(float))) {
+                return FDIT_H3_ERR_ARG;
+            }
+        }
 
         const double t_all = now_ms();
         FditMinimaxH3E2EStats es{};
@@ -2530,7 +2800,11 @@ FDIT_API int32_t fdit_minimax_h3_generate_rgb8(
         std::vector<float> refined;
         const float* txt_ptr = txt_f32_host;
         if (txt_dim == kTextDim) {
-            refined.resize(static_cast<size_t>(txt_len) * kHidden);
+            size_t ref_elems = 0u;
+            if (!safe_mul_size(static_cast<size_t>(txt_len), static_cast<size_t>(kHidden), ref_elems)) {
+                return FDIT_H3_ERR_ARG;
+            }
+            refined.resize(ref_elems);
             FditMinimaxH3RefinerStats rs{};
             const int32_t rc = fdit_minimax_h3_refine_text_f32(
                 dit_safetensors_path, residency_mode, txt_f32_host, txt_len,
@@ -2543,9 +2817,7 @@ FDIT_API int32_t fdit_minimax_h3_generate_rgb8(
         }
 
         /* Stage 2: 50L asym_w4a8_int8 DiT distilled PDD sampling -> immediately unload! */
-        const int32_t lat_h = height / FDIT_H3_VAE_RATIO;
-        const int32_t lat_w = width / FDIT_H3_VAE_RATIO;
-        std::vector<float> lat(static_cast<size_t>(kLatCh) * static_cast<size_t>(lat_h) * static_cast<size_t>(lat_w));
+        std::vector<float> lat(lat_elems);
         {
             FditMinimaxH3DitConfig dcfg{};
             fdit_minimax_h3_dit_default_config(&dcfg);
@@ -2554,22 +2826,32 @@ FDIT_API int32_t fdit_minimax_h3_generate_rgb8(
             dcfg.attn_mode = attn_mode;
             dcfg.load_refiner = 0;
 
-            FditMinimaxH3Dit* dit = nullptr;
-            int32_t rc = fdit_minimax_h3_dit_create(dit_safetensors_path, &dcfg, &dit);
+            FditMinimaxH3Dit* raw_dit = nullptr;
+            int32_t rc = fdit_minimax_h3_dit_create(dit_safetensors_path, &dcfg, &raw_dit);
             if (rc != FDIT_H3_OK) return rc;
+            DitPtr dit(raw_dit);
             FditMinimaxH3DitStats ds{};
-            fdit_minimax_h3_dit_get_stats(dit, &ds);
+            fdit_minimax_h3_dit_get_stats(dit.get(), &ds);
+            if (params_in && params_in->custom_sigmas) {
+                const int32_t eff_steps = (params_in->num_steps <= 0) ? ds.pdd_steps : params_in->num_steps;
+                if (eff_steps < 1 || eff_steps > FDIT_H3_MAX_PDD_STEPS ||
+                    ptr_ranges_overlap(out_rgb8_hwc_host, out_rgb_bytes,
+                                       params_in->custom_sigmas,
+                                       static_cast<size_t>(eff_steps + 1) * sizeof(float))) {
+                    return FDIT_H3_ERR_ARG;
+                }
+            }
             es.dit_load_ms = ds.load_ms;
             es.resident_blocks = ds.resident_blocks;
             es.streamed_blocks = ds.streamed_blocks;
 
             FditMinimaxH3SampleStats ss{};
             rc = fdit_minimax_h3_dit_sample_pdd_f32(
-                dit, optional_init_noise_f32_host, lat_h, lat_w,
+                dit.get(), optional_init_noise_f32_host, lat_h, lat_w,
                 txt_ptr, txt_len, kHidden, optional_txt_tags,
                 nullptr, 0, nullptr, nullptr, 0,
                 params_in, lat.data(), &ss, stream);
-            fdit_minimax_h3_dit_destroy(dit);
+            dit.reset();
             if (rc != FDIT_H3_OK) return rc;
             es.dit_sample_ms = ss.total_ms;
             es.steps_run = ss.steps_run;
@@ -2581,14 +2863,15 @@ FDIT_API int32_t fdit_minimax_h3_generate_rgb8(
             FditMinimaxH3VaeConfig vcfg{};
             fdit_minimax_h3_vae_default_config(&vcfg);
             vcfg.residency_mode = (residency_mode == FDIT_H3_MODE_STREAM) ? FDIT_H3_MODE_STREAM : FDIT_H3_MODE_AUTO;
-            FditMinimaxH3Vae* vae = nullptr;
-            int32_t rc = fdit_minimax_h3_vae_create(vae_safetensors_path, &vcfg, &vae);
+            FditMinimaxH3Vae* raw_vae = nullptr;
+            int32_t rc = fdit_minimax_h3_vae_create(vae_safetensors_path, &vcfg, &raw_vae);
             if (rc != FDIT_H3_OK) return rc;
-            rc = fdit_minimax_h3_vae_decode_f32(vae, lat.data(), lat_h, lat_w, 0,
+            VaePtr vae(raw_vae);
+            rc = fdit_minimax_h3_vae_decode_f32(vae.get(), lat.data(), lat_h, lat_w, 0,
                                                 nullptr, out_rgb8_hwc_host, stream);
             FditMinimaxH3VaeStats vs{};
-            fdit_minimax_h3_vae_get_stats(vae, &vs);
-            fdit_minimax_h3_vae_destroy(vae);
+            fdit_minimax_h3_vae_get_stats(vae.get(), &vs);
+            vae.reset();
             if (rc != FDIT_H3_OK) return rc;
             es.vae_load_ms = vs.load_ms;
             es.vae_decode_ms = vs.last_decode_ms;
