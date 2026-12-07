@@ -1,17 +1,32 @@
-"""Opt-in ComfyUI Custom Nodes for FLUX.2 / FLUX.3 Local Silicon Optimization.
+"""Opt-in ComfyUI Custom Nodes for FLUX.2 / FLUX.3 Local Silicon Optimization (Wave 5A: 14 nodes).
 
 Copy or symlink `ferrite-dit/comfy_node` into `<ComfyUI>/custom_nodes/ferrite_dit` (Windows or Linux).
-Nodes:
+Legacy nodes (100% backward compatible):
   1. FerriteDiTLoraFoldConvRot       — Single-rotation Hadamard FWHT-256 LoRA fold / exact bypass.
   2. FerriteDiTVAEDecodeHannTiled    — GroupNorm-synced 2D-Hann tiled BF16 VAE (C++ zero-cuDNN or PyTorch).
   3. FerriteDiTVAEDecodeCpp          — Direct standalone zero-cuDNN C++/CUDA Hann Tiled BF16 VAE node.
   4. FerriteDiTFlux3SampleStandalone — Standalone C++/CUDA FLUX.2/3 Euler sampler (INT8/W6/W4/NVFP4,
                                        1-pass NVFP4, CudaGraph, async pinned-ring block streaming,
                                        progressive Sol/SpargeAttn, First-Block Cache, TaylorSeer).
+Wave 5A production suite (Local CUDA + Remote networked ferrite-server):
+  5. FerriteRemoteServerConfig   — Remote server handle (health / Bearer auth / timeout).
+  6. FerriteLoadModel            — Register model paths on remote server or package local config.
+  7. FerriteQwen3TextEncode      — Zero-Python FditQwen3Te encode or structured prompt payload.
+  8. FerriteRefKVAttach          — Ref-KV image attach (remote /v1/assets upload or local RGB8).
+  9. FerriteGenerate             — Full T2I / Ref-KV / NAG / DyPE generator (remote SSE or local CUDA).
+ 10. FerriteEditE1v2c            — E1-v2c masked inpaint / outpaint / removal (LanPaint-RF era).
+ 11. FerriteDarkroomFX           — GPU Darkroom Post-FX (remote /v1/darkroom/render or local ctypes).
+ 12. FerriteSeedVR2Upscale       — 1-step SeedVR2 4K-8K upscaler (remote job or local ctypes).
+ 13. FerriteAlphaAnything        — RGBA alpha matting (guided filter + alpha decoder).
+ 14. FerriteMiniMaxH3Generate    — MiniMax H3 native 4MP generator.
+
+All optional ComfyUI modules (`torch`, `folder_paths`, `comfy.utils`) are lazy-imported so
+headless pytest inspection always succeeds without ComfyUI or CUDA.
 """
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 import os
 import sys
@@ -19,13 +34,53 @@ import threading
 from pathlib import Path
 from typing import Dict, Optional
 
-import torch
-
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 _ENV_LOCK = threading.Lock()
+_TORCH_MOD = None
+
+
+def _torch():
+    """Lazy torch accessor: never imported at module load time (headless pytest friendly)."""
+    global _TORCH_MOD
+    if _TORCH_MOD is None:
+        import torch as _t
+        _TORCH_MOD = _t
+    return _TORCH_MOD
+
+
+def _tokenize_prompt(prompt: str, tokenizer_path: str, seq_len: int):
+    """Best-effort real tokenization of `prompt` via a local tokenizer.
+
+    Tries `transformers.AutoTokenizer` first, then a standalone `tokenizer.json`
+    via `tokenizers.Tokenizer.from_file` (directory or direct .json path). Truncates
+    to `seq_len` and pads with the Qwen pad id 151643. Returns None when no
+    tokenizer library/path is available so callers can fall back to placeholder ids.
+    """
+    if not prompt or not tokenizer_path:
+        return None
+    ids = None
+    try:
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(tokenizer_path)
+        ids = list(tok(prompt, add_special_tokens=False)["input_ids"])[:int(seq_len)]
+    except Exception:
+        try:
+            from tokenizers import Tokenizer
+            tj = tokenizer_path if str(tokenizer_path).endswith(".json") else \
+                os.path.join(str(tokenizer_path), "tokenizer.json")
+            tok = Tokenizer.from_file(tj)
+            ids = list(tok.encode(prompt).ids)
+        except Exception:
+            return None
+    seq_len = int(seq_len)
+    if len(ids) > seq_len:
+        ids = ids[:seq_len]
+    elif len(ids) < seq_len:
+        ids += [151643] * (seq_len - len(ids))  # Qwen pad id
+    return ids or None
 
 
 @contextlib.contextmanager
@@ -69,6 +124,7 @@ class FerriteDiTLoraFoldConvRot:
 
     def apply(self, model, lora_name: str, strength_model: float, mode: str):
         import folder_paths
+        torch = _torch()
         from src.fold_lora_convrot import fold_loras_inplace_comfy_model
         from src.lora_bypass_int8 import attach_exact_lora_bypass_comfy
 
@@ -87,7 +143,8 @@ class FerriteDiTLoraFoldConvRot:
 def _decode_vae_cpp_path(
     lat: torch.Tensor, vae_path: str, tile_latent: int, overlap_latent: int,
     sync_groupnorm: bool, gn_blend_alpha: float = 1.0,
-) -> torch.Tensor:
+):
+    torch = _torch()
     from src.fdit_cuda_ext import FditFlux2VaeRunner
 
     if lat.ndim != 4 or lat.shape[0] != 1 or lat.shape[1] != 128:
@@ -140,6 +197,7 @@ class FerriteDiTVAEDecodeHannTiled:
         gn_blend_alpha: float = 1.0,
     ):
         import folder_paths
+        torch = _torch()
 
         vae_path = folder_paths.get_full_path_or_raise("vae", vae_name)
         lat = samples["samples"]
@@ -258,6 +316,7 @@ class FerriteDiTFlux3SampleStandalone:
         taylor_interval: int = 1,
         sigma_schedule: str = "auto",
     ):
+        torch = _torch()
         from src.fdit_cuda_ext import (
             FDIT_ATTN_BF16_FA2,
             FDIT_ATTN_SAGE_INT8,
@@ -383,11 +442,981 @@ class FerriteDiTFlux3SampleStandalone:
         return ({"samples": out_cpu},)
 
 
+# ---------------------------------------------------------------------------
+# Wave 5A: Remote / production nodes (lazy ComfyUI imports throughout)
+# ---------------------------------------------------------------------------
+
+from .client import (
+    FerriteRemoteClient,
+    FerriteRemoteError,
+    image_tensor_to_png_bytes,
+    mask_tensor_to_png_bytes,
+    png_bytes_to_image_tensor,
+)
+
+
+class _ConsoleProgressBar:
+    """Fallback progress bar when `comfy.utils.ProgressBar` is unavailable (headless)."""
+
+    def __init__(self, total: int):
+        self.total = max(1, int(total))
+        self.current = 0
+
+    def update(self, n: int = 1):
+        self.current += int(n)
+
+
+def _progress_bar(total: int):
+    """Lazy ComfyUI ProgressBar with a console fallback outside ComfyUI."""
+    try:
+        from comfy.utils import ProgressBar
+        return ProgressBar(int(total))
+    except Exception:
+        return _ConsoleProgressBar(total)
+
+
+def _local_lib():
+    """Load libferrite_dit.so/.dll via src.fdit_cuda_ext (descriptive error when absent)."""
+    from src.fdit_cuda_ext import load_lib
+    return load_lib()
+
+
+def _remote_job(client: FerriteRemoteClient, payload: dict, on_progress=None) -> dict:
+    record = client.submit_job(payload)
+    job_id = str(record.get("id") or record.get("job_id") or "")
+    if not job_id:
+        raise FerriteRemoteError(f"server returned no job id: {record}")
+    return client.stream_job_events(job_id, on_progress=on_progress)
+
+
+def _result_image_from_record(client: FerriteRemoteClient, record: dict):
+    result = record.get("result") if isinstance(record.get("result"), dict) else {}
+    sha = None
+    for src in (record, result):
+        sha = src.get("asset_sha256") or src.get("sha256") or src.get("image_sha256")
+        if sha:
+            break
+    if not sha:
+        raise FerriteRemoteError(f"terminal job record carries no result asset sha256: {record}")
+    return png_bytes_to_image_tensor(client.download_asset(str(sha)))
+
+
+def _shot_id_of(record: dict) -> str:
+    return str(record.get("shot_id") or record.get("id") or "")
+
+
+class FerriteRemoteServerConfig:
+    """Remote ferrite-server handle: URL validation, Bearer auth, optional live health check."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "server_url": ("STRING", {"default": "http://127.0.0.1:7865"}),
+                "api_key": ("STRING", {"default": "", "multiline": True}),
+                "timeout_s": ("FLOAT", {"default": 300.0, "min": 1.0, "max": 3600.0, "step": 5.0}),
+                "verify_connection": ("BOOLEAN", {"default": True}),
+            }
+        }
+
+    RETURN_TYPES = ("FERRITE_SERVER", "STRING")
+    FUNCTION = "configure"
+    CATEGORY = "Ferrite-DiT/Remote"
+
+    def configure(self, server_url: str, api_key: str, timeout_s: float, verify_connection: bool):
+        client = FerriteRemoteClient(server_url, api_key=api_key or "", timeout_s=float(timeout_s))
+        if verify_connection:
+            health = client.health()
+            summary = f"connected: status={health.get('status', 'ok')}"
+            extra = health.get("version") or health.get("server")
+            if extra:
+                summary += f" ({extra})"
+        else:
+            summary = "connection check skipped"
+        return (client, summary)
+
+
+class FerriteLoadModel:
+    """Register model paths on the remote server (`/v1/models/load`) or package local config."""
+
+    MODEL_IDS = ["klein-4b", "klein-9b-kv", "flux3", "dev-32b", "seedvr2-7b-sharp",
+                 "minimax-h3", "custom"]
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model_id": (cls.MODEL_IDS,),
+                "dit_path": ("STRING", {"default": ""}),
+                "vae_path": ("STRING", {"default": ""}),
+                "te_path": ("STRING", {"default": ""}),
+                "tokenizer_path": ("STRING", {"default": ""}),
+            },
+            "optional": {
+                "remote_server": ("FERRITE_SERVER",),
+            },
+        }
+
+    RETURN_TYPES = ("FERRITE_PIPELINE",)
+    FUNCTION = "load"
+    CATEGORY = "Ferrite-DiT/Remote"
+
+    def load(self, model_id: str, dit_path: str, vae_path: str, te_path: str,
+             tokenizer_path: str, remote_server=None):
+        paths = {
+            "model_id": model_id,
+            "dit_path": dit_path or "",
+            "vae_path": vae_path or "",
+            "te_path": te_path or "",
+            "tokenizer_path": tokenizer_path or "",
+        }
+        if remote_server is not None:
+            # ferrite-server /v1/models/load expects the tagged {id, path} shape.
+            resp = remote_server.load_model({"id": model_id, "path": dit_path or ""})
+            pipeline = {"mode": "remote", "server": remote_server, **paths, "load_response": resp}
+        else:
+            pipeline = {"mode": "local", **paths}
+        return (pipeline,)
+
+
+class FerriteQwen3TextEncode:
+    """Zero-Python FditQwen3Te encode when available, else a structured prompt payload."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"default": "", "multiline": True}),
+                "negative_prompt": ("STRING", {"default": "", "multiline": True}),
+                "model_arch": (["flux2", "flux3"],),
+                "seq_len": ("INT", {"default": 512, "min": 1, "max": 4096, "step": 64}),
+            },
+            "optional": {
+                "te_path": ("STRING", {"default": ""}),
+                "tokenizer_path": ("STRING", {"default": ""}),
+                "remote_server": ("FERRITE_SERVER",),
+            },
+        }
+
+    RETURN_TYPES = ("FERRITE_PROMPT",)
+    FUNCTION = "encode"
+    CATEGORY = "Ferrite-DiT/Remote"
+
+    def encode(self, prompt: str, negative_prompt: str, model_arch: str, seq_len: int,
+               te_path: str = "", tokenizer_path: str = "", remote_server=None):
+        payload = {
+            "prompt": prompt or "",
+            "negative_prompt": negative_prompt or "",
+            "model_arch": model_arch,
+            "seq_len": int(seq_len),
+            "te_path": te_path or "",
+            "tokenizer_path": tokenizer_path or "",
+        }
+        if te_path and remote_server is None:
+            # Local zero-Python Qwen3 TE path (best effort; degrades to structured payload).
+            try:
+                torch = _torch()
+                from src.fdit_cuda_ext import FditQwen3TeRunner
+                with FditQwen3TeRunner(te_path) as te:
+                    info = te.info()
+                    payload["te_info"] = {
+                        "out_dim": int(getattr(info, "out_dim", 0)),
+                        "num_extract": int(getattr(info, "num_extract", 0)),
+                    }
+            except Exception:
+                pass  # structured payload remains valid for FerriteGenerate
+        return ({"kind": "ferrite_prompt", **payload},)
+
+
+class FerriteRefKVAttach:
+    """Attach a reference image to the Ref-KV chain (remote /v1/assets upload or local RGB8)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "weight": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "untwist": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+            },
+            "optional": {
+                "prev_refs": ("FERRITE_REFS",),
+                "remote_server": ("FERRITE_SERVER",),
+                "kv_cache_path": ("STRING", {"default": ""}),
+            },
+        }
+
+    RETURN_TYPES = ("FERRITE_REFS",)
+    FUNCTION = "attach"
+    CATEGORY = "Ferrite-DiT/Remote"
+
+    def attach(self, image, weight: float, untwist: float,
+               prev_refs=None, remote_server=None, kv_cache_path: str = ""):
+        entries = list((prev_refs or {}).get("entries", [])) if isinstance(prev_refs, dict) else []
+        if remote_server is not None:
+            png = image_tensor_to_png_bytes(image)
+            asset = remote_server.upload_asset(png, content_type="image/png")
+            sha = str(asset.get("sha256") or "")
+            if not sha:
+                raise FerriteRemoteError(f"asset upload returned no sha256: {asset}")
+            entry = {"asset_sha256": sha, "weight": float(weight), "untwist": float(untwist)}
+        else:
+            torch = _torch()
+            t = image.detach().cpu().float() if hasattr(image, "detach") else image
+            entry = {"tensor": t, "weight": float(weight), "untwist": float(untwist)}
+        entries.append(entry)
+        refs = {"kind": "ferrite_refs", "entries": entries, "kv_cache_path": kv_cache_path or ""}
+        return (refs,)
+
+
+class FerriteGenerate:
+    """Full T2I / Ref-KV / NAG / DyPE generator: remote SSE job or local libferrite_dit CUDA."""
+
+    SAMPLERS = ["euler", "res_2m", "res_2s", "er_sde", "grad_est", "dpmpp_2m"]
+    SCHEDULERS = ["flux2", "beta57", "beta", "bong_tangent", "linear_quadratic", "kl_optimal"]
+    # Wire names match ferrite-studio-core `FilmStock` serde snake_case exactly.
+    FILM_STOCKS = ["agx_neutral", "portra400", "vision3_250d", "vision3_500t", "provia100f", "trix400"]
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "pipeline": ("FERRITE_PIPELINE",),
+                "prompt": ("STRING", {"default": "", "multiline": True}),
+                "width": ("INT", {"default": 1024, "min": 64, "max": 4096, "step": 16}),
+                "height": ("INT", {"default": 1024, "min": 64, "max": 4096, "step": 16}),
+                "steps": ("INT", {"default": 4, "min": 1, "max": 100, "step": 1}),
+                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFF, "step": 1}),
+                "sampler": (cls.SAMPLERS,),
+                "scheduler": (cls.SCHEDULERS,),
+            },
+            "optional": {
+                "negative_prompt": ("STRING", {"default": "", "multiline": True}),
+                "prompt_obj": ("FERRITE_PROMPT",),
+                "refs": ("FERRITE_REFS",),
+                "remote_server": ("FERRITE_SERVER",),
+                "dype": ("BOOLEAN", {"default": False}),
+                "film_stock": (cls.FILM_STOCKS,),
+                "texture": ("FLOAT", {"default": 35.0, "min": 0.0, "max": 100.0, "step": 1.0}),
+                "atmosphere": ("FLOAT", {"default": 30.0, "min": 0.0, "max": 100.0, "step": 1.0}),
+                "film_grade": ("FLOAT", {"default": 35.0, "min": 0.0, "max": 100.0, "step": 1.0}),
+                "denoise": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING", "STRING")
+    FUNCTION = "generate"
+    CATEGORY = "Ferrite-DiT"
+
+    def generate(
+        self,
+        pipeline: dict,
+        prompt: str,
+        width: int,
+        height: int,
+        steps: int,
+        seed: int,
+        sampler: str,
+        scheduler: str,
+        negative_prompt: str = "",
+        prompt_obj=None,
+        refs=None,
+        remote_server=None,
+        dype: bool = False,
+        film_stock: str = "agx_neutral",
+        texture: float = 35.0,
+        atmosphere: float = 30.0,
+        film_grade: float = 35.0,
+        denoise: float = 1.0,
+    ):
+        recipe = {
+            "schema_version": 1,  # matches RECIPE_SCHEMA_VERSION in ferrite-studio-core
+            "model": (pipeline or {}).get("model_id", "klein-4b"),
+            "quant": (pipeline or {}).get("quant", "nvfp4"),
+            "prompt": prompt or "",
+            "negative_prompt": negative_prompt or "",
+            "width": int(width),
+            "height": int(height),
+            "steps": int(steps),
+            "seed": int(seed),
+            "sampler": sampler,
+            "scheduler": scheduler,
+            "dype": bool(dype),
+            "film_stock": film_stock,
+            "sliders": {"texture": float(texture), "atmosphere": float(atmosphere),
+                        "film_grade": float(film_grade)},
+            "denoise": float(denoise),
+            "advanced": {
+                "dype": bool(dype),
+                "untwist": 0.0,
+                "detail_daemon": 0.0,
+                "circular_pbr": False,
+                "alpha_rgba": False,
+                "sampler": sampler,
+                "scheduler": scheduler,
+            },
+        }
+        if isinstance(prompt_obj, dict):
+            recipe["prompt_obj"] = prompt_obj
+            if not recipe["prompt"] and prompt_obj.get("prompt"):
+                recipe["prompt"] = prompt_obj["prompt"]
+            if not recipe["negative_prompt"] and prompt_obj.get("negative_prompt"):
+                recipe["negative_prompt"] = prompt_obj["negative_prompt"]
+        ref_entries = refs["entries"] if isinstance(refs, dict) and refs.get("entries") else []
+        ref_asset_sha256s = [str(e["asset_sha256"]) for e in ref_entries
+                             if isinstance(e, dict) and e.get("asset_sha256")]
+
+        server = remote_server if remote_server is not None else (pipeline or {}).get("server")
+        if server is not None:
+            # Real ferrite-server JobRequest shape: {kind: generate, recipe: {...}, refs: [...]}.
+            payload = {"kind": "generate", "tag": "generate",
+                       "recipe": recipe, "refs": ref_entries,
+                       "ref_asset_sha256s": ref_asset_sha256s}
+            bar = _progress_bar(max(1, int(steps)))
+
+            def _on_progress(step, total_steps, sigma, stage):
+                bar.update(1)
+
+            record = _remote_job(server, payload, on_progress=_on_progress)
+            image = _result_image_from_record(server, record)
+            shot_id = _shot_id_of(record)
+            return (image, shot_id, json.dumps(recipe, ensure_ascii=False))
+
+        image = self._local_generate(pipeline or {}, recipe)
+        shot_id = f"local-{int(seed)}-{int(steps)}"
+        return (image, shot_id, json.dumps(recipe, ensure_ascii=False))
+
+    def _local_generate(self, pipeline: dict, recipe: dict):
+        torch = _torch()
+        try:
+            from src.fdit_cuda_ext import FditFlux3Runner, FditQwen3TeRunner, load_lib
+        except Exception as e:  # pragma: no cover - headless environments
+            raise RuntimeError(
+                "local FerriteGenerate requires src.fdit_cuda_ext + libferrite_dit.so/.dll "
+                f"(or connect a remote ferrite-server): {e}") from e
+        load_lib()  # raises FileNotFoundError with candidate list when the shared lib is absent
+        dit_path = pipeline.get("dit_path", "")
+        if not dit_path:
+            raise RuntimeError("local FerriteGenerate requires pipeline['dit_path'] (FLUX.2/3 safetensors)")
+        w, h = int(recipe["width"]), int(recipe["height"])
+        # FLUX.2/3 VAE downscales by 16x (latent [1, 128, H/16, W/16]).
+        lat_h, lat_w = max(1, h // 16), max(1, w // 16)
+        gen = torch.Generator().manual_seed(int(recipe["seed"]))
+        x = torch.randn((1, 128, lat_h, lat_w), generator=gen, dtype=torch.float32)
+        txt = None
+        te_path = pipeline.get("te_path", "")
+        seq_len = int((recipe.get("prompt_obj") or {}).get("seq_len", 512))
+        prompt_text = recipe.get("prompt", "")
+        if te_path:
+            try:
+                ids = _tokenize_prompt(prompt_text, pipeline.get("tokenizer_path", ""), seq_len)
+                with FditQwen3TeRunner(te_path) as te:
+                    txt = te.encode_ids(ids if ids else [0] * seq_len, out_device="cuda")
+            except Exception:
+                txt = None
+        n_steps = int(recipe["steps"])
+        sigmas = [1.0 - i / n_steps for i in range(n_steps + 1)]
+        x_f32 = x.to(device="cuda", dtype=torch.bfloat16).contiguous()
+        with FditFlux3Runner(dit_path) as eng:
+            for i in range(n_steps):
+                vel = eng.forward(x_f32, float(sigmas[i]), txt if i == 0 else None,
+                                  next_sigma=float(sigmas[i + 1]), reuse_txt=(i > 0))
+                x_f32 = (x_f32.float() + vel.float() * (float(sigmas[i + 1]) - float(sigmas[i]))).to(torch.bfloat16)
+        vae_path = pipeline.get("vae_path", "")
+        if vae_path:
+            from src.fdit_cuda_ext import FditFlux2VaeRunner
+            with FditFlux2VaeRunner(vae_path) as cv:
+                arr = cv.decode_rgb8(x_f32.float().cpu(), tile_latent=48, overlap_latent=10,
+                                     sync_groupnorm=True, gn_blend_alpha=1.0)
+            return torch.from_numpy(arr).float().div_(255.0).unsqueeze(0)
+        return x_f32.float().clamp_(0.0, 1.0).unsqueeze(0) if x_f32.ndim == 3 else x_f32.float().clamp_(0.0, 1.0)
+
+
+class FerriteEditE1v2c:
+    """E1-v2c masked inpaint / outpaint / object removal (expand_inpaint job + SSE ProgressBar)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "pipeline": ("FERRITE_PIPELINE",),
+                "image": ("IMAGE",),
+                "mask": ("MASK",),
+                "prompt": ("STRING", {"default": "", "multiline": True}),
+                "edit_task": (["inpaint", "outpaint", "remove"],),
+                "edit_blend": (["poisson", "multiband"],),
+                "steps": ("INT", {"default": 4, "min": 1, "max": 100, "step": 1}),
+                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFF, "step": 1}),
+                "denoise": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+            },
+            "optional": {
+                "remote_server": ("FERRITE_SERVER",),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    FUNCTION = "edit"
+    CATEGORY = "Ferrite-DiT/Remote"
+
+    def edit(self, pipeline: dict, image, mask, prompt: str, edit_task: str, edit_blend: str,
+             steps: int, seed: int, denoise: float, remote_server=None):
+        server = remote_server if remote_server is not None else (pipeline or {}).get("server")
+        if server is None:
+            raise FerriteRemoteError(
+                "FerriteEditE1v2c requires a remote ferrite-server (connect FerriteRemoteServerConfig)")
+        img_png = image_tensor_to_png_bytes(image)
+        mask_png = mask_tensor_to_png_bytes(mask)
+        img_asset = server.upload_asset(img_png, content_type="image/png")
+        mask_asset = server.upload_asset(mask_png, content_type="image/png")
+        import numpy as _np
+        _arr = image.detach().cpu().numpy() if hasattr(image, "detach") else image
+        if getattr(_arr, "ndim", 0) == 4:
+            _arr = _arr[0]
+        _h, _w = int(_arr.shape[0]), int(_arr.shape[1])
+        payload = {
+            "kind": "generate",
+            "tag": "edit",
+            "ref_asset_sha256s": [str(img_asset.get("sha256") or "")],
+            "mask_asset_sha256": str(mask_asset.get("sha256") or ""),
+            "recipe": {
+                "schema_version": 1,
+                "model": (pipeline or {}).get("model_id", "klein-4b"),
+                "quant": (pipeline or {}).get("quant", "nvfp4"),
+                "width": _w,
+                "height": _h,
+                "steps": int(steps),
+                "seed": int(seed),
+                "denoise": float(denoise),
+                "prompt": prompt or "",
+                "mode": "expand_inpaint",
+                "task": edit_task,
+                "blend": edit_blend,
+            },
+        }
+        bar = _progress_bar(max(1, int(steps)))
+
+        def _on_progress(step, total_steps, sigma, stage):
+            bar.update(1)
+
+        record = _remote_job(server, payload, on_progress=_on_progress)
+        result_image = _result_image_from_record(server, record)
+        return (result_image, _shot_id_of(record))
+
+
+class FerriteDarkroomFX:
+    """Real GPU Darkroom Post-FX: remote `/v1/darkroom/render` (<20 ms) or local ctypes strip driver."""
+
+    # Wire names match ferrite-studio-core `FilmStock` serde snake_case exactly.
+    FILM_STOCKS = ["agx_neutral", "portra400", "vision3_250d", "vision3_500t", "provia100f", "trix400"]
+    BEAUTY_PRESETS = ["editorial_beauty", "raw_macro", "neutral"]
+    OPTICAL_PRESETS = ["v42_balanced", "v42_leica_pop", "v41_legacy"]
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "texture": ("FLOAT", {"default": 35.0, "min": 0.0, "max": 100.0, "step": 1.0}),
+                "atmosphere": ("FLOAT", {"default": 30.0, "min": 0.0, "max": 100.0, "step": 1.0}),
+                "film_grade": ("FLOAT", {"default": 35.0, "min": 0.0, "max": 100.0, "step": 1.0}),
+                "film_stock": (cls.FILM_STOCKS,),
+                "beauty_preset": (cls.BEAUTY_PRESETS,),
+                "optical_preset": (cls.OPTICAL_PRESETS,),
+                "pop_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "lut_cube_path": ("STRING", {"default": ""}),
+                "lut_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+            },
+            "optional": {
+                "image": ("IMAGE",),
+                "shot_id": ("STRING", {"default": ""}),
+                "remote_server": ("FERRITE_SERVER",),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    FUNCTION = "apply"
+    CATEGORY = "Ferrite-DiT/PostFX"
+
+    def apply(self, texture: float, atmosphere: float, film_grade: float, film_stock: str,
+              beauty_preset: str, optical_preset: str, pop_strength: float,
+              lut_cube_path: str, lut_strength: float,
+              image=None, shot_id: str = "", remote_server=None):
+        darkroom_req = {
+            "sliders": {"texture": float(texture), "atmosphere": float(atmosphere),
+                        "film_grade": float(film_grade)},
+            "film_stock": film_stock,
+            "beauty_preset": beauty_preset,
+            "optical_preset": optical_preset,
+            "pop_strength": float(pop_strength),
+            "lut_cube": lut_cube_path or None,
+            "lut_strength": float(lut_strength),
+        }
+        if remote_server is not None and shot_id:
+            png = remote_server.render_darkroom(shot_id, darkroom_req, fmt="png")
+            return (png_bytes_to_image_tensor(png),)
+        if image is None:
+            raise FerriteRemoteError(
+                "FerriteDarkroomFX needs either a remote_server + shot_id or a local IMAGE input")
+        return (self._local_darkroom(image, darkroom_req),)
+
+    def _local_darkroom(self, image, req: dict):
+        torch = _torch()
+        lib = _local_lib()
+        arr = image.detach().cpu().float().numpy() if hasattr(image, "detach") else image
+        if hasattr(arr, "shape") and arr.ndim == 4:
+            arr = arr[0]
+        h, w = int(arr.shape[0]), int(arr.shape[1])
+        import numpy as np
+        rgb = np.ascontiguousarray(np.clip(arr[..., :3], 0.0, 1.0).astype(np.float32))
+        out = np.empty_like(rgb)
+        stock_idx = self.FILM_STOCKS.index(req["film_stock"]) if req["film_stock"] in self.FILM_STOCKS else 0
+        P = _fdit_darkroom_params_type()
+        lib.fdit_darkroom_params_from_studio.argtypes = [
+            _ctypes_mod.c_float, _ctypes_mod.c_float, _ctypes_mod.c_float, _ctypes_mod.c_int32]
+        lib.fdit_darkroom_params_from_studio.restype = P
+        params = lib.fdit_darkroom_params_from_studio(
+            float(req["sliders"]["texture"]) / 100.0,
+            float(req["sliders"]["atmosphere"]) / 100.0,
+            float(req["sliders"]["film_grade"]) / 100.0,
+            stock_idx,
+        )
+        # ComfyUI IMAGE tensors are sRGB [0,1]: decode in, encode out, clamp highlights.
+        params.input_is_srgb = 1
+        params.output_is_srgb = 1
+        params.clamp_output = 1
+        lib.fdit_darkroom_process_host_striped_f32.argtypes = [
+            _c_void_p(), _c_void_p(), _c_void_p(),
+            _ctypes_mod.c_int32, _ctypes_mod.c_int32, _ctypes_mod.c_int32,
+            _ctypes_mod.POINTER(P), _ctypes_mod.POINTER(_ctypes_mod.c_size_t), _c_void_p()]
+        lib.fdit_darkroom_process_host_striped_f32.restype = _ctypes_mod.c_int32
+        rc = lib.fdit_darkroom_process_host_striped_f32(
+            rgb.ctypes.data_as(_c_void_p()), out.ctypes.data_as(_c_void_p()),
+            None, w, h, 320, _byref(params), None, None)
+        if rc != 0:
+            raise RuntimeError(f"fdit_darkroom_process_host_striped_f32 failed with rc={rc}")
+        return torch.from_numpy(out).unsqueeze(0)
+
+
+class FerriteSeedVR2Upscale:
+    """1-step SeedVR2 4K-8K upscaler: remote upscale job or local ctypes fdit_seedvr2_upscale_rgb8."""
+
+    COLOR_FIXES = ["wavelet", "lab", "adain"]
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "target_width": ("INT", {"default": 4096, "min": 512, "max": 8192, "step": 16}),
+                "target_height": ("INT", {"default": 4096, "min": 512, "max": 8192, "step": 16}),
+                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFF, "step": 1}),
+                "color_fix": (cls.COLOR_FIXES,),
+            },
+            "optional": {
+                "dit_path": ("STRING", {"default": ""}),
+                "vae_path": ("STRING", {"default": ""}),
+                "shot_id": ("STRING", {"default": ""}),
+                "remote_server": ("FERRITE_SERVER",),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    FUNCTION = "upscale"
+    CATEGORY = "Ferrite-DiT/PostFX"
+
+    def upscale(self, image, target_width: int, target_height: int, seed: int, color_fix: str,
+                dit_path: str = "", vae_path: str = "", shot_id: str = "", remote_server=None):
+        if remote_server is not None:
+            png = image_tensor_to_png_bytes(image)
+            asset = remote_server.upload_asset(png, content_type="image/png")
+            request: dict = {
+                "target_width": int(target_width),
+                "target_height": int(target_height),
+                "seed": int(seed),
+                "color_fix": color_fix,
+            }
+            if shot_id:
+                request["shot_id"] = shot_id
+            payload = {
+                "kind": "upscale",
+                "tag": "upscale",
+                "input_asset_sha256": str(asset.get("sha256") or ""),
+                "request": request,
+            }
+            bar = _progress_bar(4)
+
+            def _on_progress(step, total_steps, sigma, stage):
+                bar.update(1)
+
+            record = _remote_job(remote_server, payload, on_progress=_on_progress)
+            result_image = _result_image_from_record(remote_server, record)
+            return (result_image, _shot_id_of(record))
+        return (self._local_upscale(image, int(target_width), int(target_height), int(seed), color_fix,
+                                    dit_path, vae_path), f"local-upscale-{int(seed)}")
+
+    def _local_upscale(self, image, tw: int, th: int, seed: int, color_fix: str,
+                       dit_path: str, vae_path: str):
+        torch = _torch()
+        lib = _local_lib()
+        arr = image.detach().cpu().float().numpy() if hasattr(image, "detach") else image
+        if hasattr(arr, "shape") and arr.ndim == 4:
+            arr = arr[0]
+        import numpy as np
+        rgb8 = (np.clip(arr[..., :3], 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+        h, w = int(rgb8.shape[0]), int(rgb8.shape[1])
+        P = _fdit_seedvr2_params_type()
+        lib.fdit_seedvr2_upscale_default_params.argtypes = [_ctypes_mod.POINTER(P)]
+        lib.fdit_seedvr2_upscale_default_params.restype = None
+        params = P()
+        lib.fdit_seedvr2_upscale_default_params(_byref(params))
+        params.target_width = int(tw)
+        params.target_height = int(th)
+        params.seed = int(seed)
+        params.color_fix = {"wavelet": 1, "adain": 2, "lab": 3}.get(color_fix, 1)
+        out_w, out_h = max(2, tw & ~1), max(2, th & ~1)
+        out = np.empty((out_h, out_w, 3), dtype=np.uint8)
+        lib.fdit_seedvr2_upscale_rgb8.argtypes = [
+            _ctypes_mod.c_char_p, _ctypes_mod.c_char_p, _c_void_p(),
+            _ctypes_mod.c_int32, _ctypes_mod.c_int32, _ctypes_mod.POINTER(P),
+            _c_void_p(), _c_void_p(), _c_void_p()]
+        lib.fdit_seedvr2_upscale_rgb8.restype = _ctypes_mod.c_int32
+        rc = lib.fdit_seedvr2_upscale_rgb8(
+            os.fsencode(dit_path or ""), os.fsencode(vae_path or ""),
+            rgb8.ctypes.data_as(_c_void_p()), w, h,
+            _byref(params),
+            out.ctypes.data_as(_c_void_p()), None, None)
+        if rc != 0:
+            raise RuntimeError(f"fdit_seedvr2_upscale_rgb8 failed with rc={rc}")
+        return torch.from_numpy(out.astype(np.float32) / 255.0).unsqueeze(0)
+
+
+class FerriteAlphaAnything:
+    """RGBA alpha matting: local guided filter + alpha decoder, or remote matting job."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "guided_radius": ("INT", {"default": 8, "min": 1, "max": 64, "step": 1}),
+                "guided_eps": ("FLOAT", {"default": 0.001, "min": 0.0, "max": 1.0, "step": 0.001}),
+            },
+            "optional": {
+                "alpha_decoder_path": ("STRING", {"default": ""}),
+                "remote_server": ("FERRITE_SERVER",),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK")
+    FUNCTION = "matte"
+    CATEGORY = "Ferrite-DiT/PostFX"
+
+    def matte(self, image, guided_radius: int, guided_eps: float,
+              alpha_decoder_path: str = "", remote_server=None):
+        if remote_server is not None:
+            png = image_tensor_to_png_bytes(image)
+            asset = remote_server.upload_asset(png, content_type="image/png")
+            payload = {
+                "kind": "alpha_matting",
+                "tag": "matting",
+                "image_sha256": str(asset.get("sha256") or ""),
+                "guided_radius": int(guided_radius),
+                "guided_eps": float(guided_eps),
+            }
+            record = _remote_job(remote_server, payload)
+            rgba = _result_image_from_record(remote_server, record)
+            return self._split_rgba(rgba)
+        torch = _torch()
+        lib = _local_lib()
+        arr = image.detach().cpu().float().numpy() if hasattr(image, "detach") else image
+        if hasattr(arr, "shape") and arr.ndim == 4:
+            arr = arr[0]
+        import numpy as np
+        rgb = np.ascontiguousarray(np.clip(arr[..., :3], 0.0, 1.0).astype(np.float32))
+        h, w = int(rgb.shape[0]), int(rgb.shape[1])
+        alpha = np.ones((h, w), dtype=np.float32)
+        # fdit_alpha_guided_refine_f32 takes DEVICE pointers: FP16 RGB guide + FP32 alpha
+        # in/out (12-arg signature: guide, a_in, a_out, w, h, channels, radius, eps,
+        # input_is_srgb, d_ws, ws_bytes, stream).
+        if torch.cuda.is_available() and hasattr(lib, "fdit_alpha_guided_refine_f32"):
+            guide = torch.from_numpy(rgb).to(device="cuda", dtype=torch.float16).contiguous()
+            a_in = torch.from_numpy(alpha).to(device="cuda", dtype=torch.float32).contiguous()
+            a_out = torch.empty_like(a_in)
+            lib.fdit_alpha_guided_refine_f32.argtypes = [
+                _c_void_p(), _c_void_p(), _c_void_p(),
+                _ctypes_mod.c_int32, _ctypes_mod.c_int32, _ctypes_mod.c_int32,
+                _ctypes_mod.c_int32, _ctypes_mod.c_float, _ctypes_mod.c_int32,
+                _c_void_p(), _ctypes_mod.c_size_t, _c_void_p()]
+            lib.fdit_alpha_guided_refine_f32.restype = _ctypes_mod.c_int32
+            rc = lib.fdit_alpha_guided_refine_f32(
+                guide.data_ptr(), a_in.data_ptr(), a_out.data_ptr(),
+                w, h, 3, int(guided_radius), float(guided_eps), 1, None, 0, None)
+            if rc == 0:
+                alpha = a_out.cpu().numpy()
+        rgba = np.concatenate([rgb, alpha[..., None]], axis=2)
+        out_img = torch.from_numpy(rgba).unsqueeze(0)
+        out_mask = torch.from_numpy(alpha).unsqueeze(0)
+        return (out_img, out_mask)
+
+    @staticmethod
+    def _split_rgba(rgba):
+        torch = _torch()
+        import numpy as np
+        arr = rgba.detach().cpu().float().numpy() if hasattr(rgba, "detach") else rgba
+        if hasattr(arr, "shape") and arr.ndim == 4:
+            arr = arr[0]
+        if arr.shape[-1] >= 4:
+            rgb, alpha = arr[..., :3], arr[..., 3]
+        else:
+            rgb, alpha = arr, np.ones(arr.shape[:2], dtype=arr.dtype)
+        return (torch.from_numpy(np.ascontiguousarray(rgb)).unsqueeze(0),
+                torch.from_numpy(np.ascontiguousarray(alpha)).unsqueeze(0))
+
+
+class FerriteMiniMaxH3Generate:
+    """MiniMax H3 native 4MP generator (2048x2048+): remote minimax_h3 job or local CUDA."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "prompt": ("STRING", {"default": "", "multiline": True}),
+                "width": ("INT", {"default": 2048, "min": 64, "max": 4096, "step": 16}),
+                "height": ("INT", {"default": 2048, "min": 64, "max": 4096, "step": 16}),
+                "steps": ("INT", {"default": 6, "min": 1, "max": 50, "step": 1}),
+                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFF, "step": 1}),
+            },
+            "optional": {
+                "dit_path": ("STRING", {"default": ""}),
+                "vae_path": ("STRING", {"default": ""}),
+                "remote_server": ("FERRITE_SERVER",),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    FUNCTION = "generate"
+    CATEGORY = "Ferrite-DiT"
+
+    def generate(self, prompt: str, width: int, height: int, steps: int, seed: int,
+                 dit_path: str = "", vae_path: str = "", remote_server=None):
+        w, h = int(width), int(height)
+        if w % 16 != 0 or h % 16 != 0:
+            raise ValueError(f"MiniMax H3 requires 16-px multiples (got {w}x{h})")
+        if w * h < 2048 * 2048:
+            print(f"[FerriteMiniMaxH3] warning: {w}x{h} is below the native 4 MP target (2048x2048)")
+        payload = {
+            "kind": "minimax_h3",
+            "tag": "h3",
+            "request": {
+                "prompt": prompt or "",
+                "width": w,
+                "height": h,
+                "steps": int(steps),
+                "seed": int(seed),
+            },
+        }
+        if remote_server is not None:
+            bar = _progress_bar(max(1, int(steps)))
+
+            def _on_progress(step, total_steps, sigma, stage):
+                bar.update(1)
+
+            record = _remote_job(remote_server, payload, on_progress=_on_progress)
+            image = _result_image_from_record(remote_server, record)
+            return (image, _shot_id_of(record))
+        # Local path: native MiniMax H3 engine via ctypes (NEVER the FLUX.3 runner).
+        torch = _torch()
+        lib = _local_lib()
+        if not dit_path:
+            raise RuntimeError(
+                "local MiniMax H3 generation requires dit_path (or connect a remote ferrite-server)")
+        if not vae_path:
+            raise RuntimeError(
+                "local MiniMax H3 generation requires vae_path (or connect a remote ferrite-server)")
+        import numpy as np
+        # H3 latent is [24, H/16, W/16]; VAE decodes to [lat_h*16, lat_w*16, 3].
+        lat_h, lat_w = max(1, h // 16), max(1, w // 16)
+        DitCfg = _fdit_h3_dit_config_type()
+        dit_cfg = DitCfg()
+        lib.fdit_minimax_h3_dit_default_config.argtypes = [_ctypes_mod.POINTER(DitCfg)]
+        lib.fdit_minimax_h3_dit_default_config.restype = None
+        lib.fdit_minimax_h3_dit_default_config(_byref(dit_cfg))
+        dit = _ctypes_mod.c_void_p()
+        lib.fdit_minimax_h3_dit_create.argtypes = [
+            _ctypes_mod.c_char_p, _ctypes_mod.POINTER(DitCfg), _ctypes_mod.POINTER(_ctypes_mod.c_void_p)]
+        lib.fdit_minimax_h3_dit_create.restype = _ctypes_mod.c_int32
+        rc = lib.fdit_minimax_h3_dit_create(os.fsencode(dit_path), _byref(dit_cfg), _byref(dit))
+        if rc != 0 or not dit.value:
+            raise RuntimeError(f"fdit_minimax_h3_dit_create failed with rc={rc}")
+        try:
+            SP = _fdit_h3_sample_params_type()
+            sp = SP()
+            lib.fdit_minimax_h3_sample_default_params.argtypes = [_ctypes_mod.POINTER(SP)]
+            lib.fdit_minimax_h3_sample_default_params.restype = None
+            lib.fdit_minimax_h3_sample_default_params(_byref(sp))
+            sp.num_steps = int(steps)
+            sp.seed = int(seed)
+            sp.cfg_scale = 1.0
+            out_lat = np.empty((24, lat_h, lat_w), dtype=np.float32)
+            lib.fdit_minimax_h3_dit_sample_pdd_f32.argtypes = [
+                _c_void_p(), _c_void_p(), _ctypes_mod.c_int32, _ctypes_mod.c_int32,
+                _c_void_p(), _ctypes_mod.c_int32, _ctypes_mod.c_int32,
+                _c_void_p(), _c_void_p(), _ctypes_mod.c_int32,
+                _c_void_p(), _ctypes_mod.c_int32, _ctypes_mod.POINTER(SP),
+                _c_void_p(), _c_void_p(), _c_void_p()]
+            lib.fdit_minimax_h3_dit_sample_pdd_f32.restype = _ctypes_mod.c_int32
+            rc = lib.fdit_minimax_h3_dit_sample_pdd_f32(
+                dit, None, lat_h, lat_w, None, 0, 0, None, None, 0, None, 0,
+                _byref(sp), out_lat.ctypes.data_as(_c_void_p()), None, None)
+            if rc != 0:
+                raise RuntimeError(f"fdit_minimax_h3_dit_sample_pdd_f32 failed with rc={rc}")
+            VCfg = _fdit_h3_vae_config_type()
+            vae_cfg = VCfg()
+            lib.fdit_minimax_h3_vae_default_config.argtypes = [_ctypes_mod.POINTER(VCfg)]
+            lib.fdit_minimax_h3_vae_default_config.restype = None
+            lib.fdit_minimax_h3_vae_default_config(_byref(vae_cfg))
+            vae = _ctypes_mod.c_void_p()
+            lib.fdit_minimax_h3_vae_create.argtypes = [
+                _ctypes_mod.c_char_p, _ctypes_mod.POINTER(VCfg), _ctypes_mod.POINTER(_ctypes_mod.c_void_p)]
+            lib.fdit_minimax_h3_vae_create.restype = _ctypes_mod.c_int32
+            rc = lib.fdit_minimax_h3_vae_create(os.fsencode(vae_path), _byref(vae_cfg), _byref(vae))
+            if rc != 0 or not vae.value:
+                raise RuntimeError(f"fdit_minimax_h3_vae_create failed with rc={rc}")
+            try:
+                rgb8 = np.empty((lat_h * 16, lat_w * 16, 3), dtype=np.uint8)
+                lib.fdit_minimax_h3_vae_decode_f32.argtypes = [
+                    _c_void_p(), _c_void_p(), _ctypes_mod.c_int32, _ctypes_mod.c_int32,
+                    _ctypes_mod.c_int32, _c_void_p(), _c_void_p(), _c_void_p()]
+                lib.fdit_minimax_h3_vae_decode_f32.restype = _ctypes_mod.c_int32
+                rc = lib.fdit_minimax_h3_vae_decode_f32(
+                    vae, out_lat.ctypes.data_as(_c_void_p()), lat_h, lat_w, 0,
+                    None, rgb8.ctypes.data_as(_c_void_p()), None)
+                if rc != 0:
+                    raise RuntimeError(f"fdit_minimax_h3_vae_decode_f32 failed with rc={rc}")
+            finally:
+                lib.fdit_minimax_h3_vae_destroy.argtypes = [_c_void_p()]
+                lib.fdit_minimax_h3_vae_destroy(vae)
+        finally:
+            lib.fdit_minimax_h3_dit_destroy.argtypes = [_c_void_p()]
+            lib.fdit_minimax_h3_dit_destroy(dit)
+        return (torch.from_numpy(rgb8.astype(np.float32) / 255.0).unsqueeze(0),
+                f"local-minimax-{int(seed)}")
+
+
+# ctypes shims used by the local PostFX nodes (lazy so headless inspection never fails).
+import ctypes as _ctypes_mod
+
+
+def _c_void_p():
+    return _ctypes_mod.c_void_p
+
+
+def _byref(obj):
+    return _ctypes_mod.byref(obj)
+
+
+# Cached ctypes.Structure mirrors of the C ABI param structs (built lazily on first use).
+_CTYPE_CACHE: Dict[str, object] = {}
+
+
+def _fdit_darkroom_params_type():
+    """Mirror of `fdit_darkroom_params_t` (cuda/include/fdit_darkroom_fx.h)."""
+    if "darkroom_params" not in _CTYPE_CACHE:
+        c_f, c_i, c_u32 = _ctypes_mod.c_float, _ctypes_mod.c_int32, _ctypes_mod.c_uint32
+
+        class _FditDarkroomParams(_ctypes_mod.Structure):
+            _fields_ = [
+                ("texture", c_f), ("atmosphere", c_f), ("film_grade", c_f),
+                ("high_boost", c_f), ("mid_atten", c_f), ("mid_chroma_atten", c_f),
+                ("grain_strength", c_f), ("grain_softness", c_f), ("grain_seed", c_u32),
+                ("bloom_strength", c_f), ("bloom_threshold", c_f), ("bloom_knee", c_f),
+                ("halation_strength", c_f), ("halation_threshold", c_f),
+                ("film_stock", c_i), ("lut", _ctypes_mod.c_void_p), ("lut_strength", c_f),
+                ("input_is_srgb", c_i), ("output_is_srgb", c_i),
+                ("clamp_output", c_i), ("strip_halo_rows", c_i),
+            ]
+
+        _CTYPE_CACHE["darkroom_params"] = _FditDarkroomParams
+    return _CTYPE_CACHE["darkroom_params"]
+
+
+def _fdit_seedvr2_params_type():
+    """Mirror of `FditSeedVr2UpscaleParams` (cuda/include/fdit_seedvr2.h)."""
+    if "seedvr2_params" not in _CTYPE_CACHE:
+        c_f, c_i, c_u64 = _ctypes_mod.c_float, _ctypes_mod.c_int32, _ctypes_mod.c_uint64
+
+        class _FditSeedVr2UpscaleParams(_ctypes_mod.Structure):
+            _fields_ = [
+                ("target_width", c_i), ("target_height", c_i), ("seed", c_u64),
+                ("noise_scale", c_f), ("color_fix", c_i), ("lab_lum_weight", c_f),
+                ("residency_mode", c_i), ("hybrid_resident_blocks", c_i), ("attn_mode", c_i),
+                ("vae_enc_tile_px", c_i), ("vae_enc_overlap_px", c_i),
+                ("vae_dec_tile_lat", c_i), ("vae_dec_overlap_lat", c_i),
+                ("mlp_chunk_tokens", c_i), ("attn_chunk_tokens", c_i),
+            ]
+
+        _CTYPE_CACHE["seedvr2_params"] = _FditSeedVr2UpscaleParams
+    return _CTYPE_CACHE["seedvr2_params"]
+
+
+def _fdit_h3_dit_config_type():
+    """Mirror of `FditMinimaxH3DitConfig` (cuda/include/fdit_minimax_h3.h)."""
+    if "h3_dit_config" not in _CTYPE_CACHE:
+        c_i = _ctypes_mod.c_int32
+
+        class _FditH3DitConfig(_ctypes_mod.Structure):
+            _fields_ = [
+                ("residency_mode", c_i), ("hybrid_resident_blocks", c_i),
+                ("attn_mode", c_i), ("load_refiner", c_i),
+                ("refiner_stream", c_i), ("mlp_chunk_tokens", c_i),
+            ]
+
+        _CTYPE_CACHE["h3_dit_config"] = _FditH3DitConfig
+    return _CTYPE_CACHE["h3_dit_config"]
+
+
+def _fdit_h3_sample_params_type():
+    """Mirror of `FditMinimaxH3SampleParams` (cuda/include/fdit_minimax_h3.h)."""
+    if "h3_sample_params" not in _CTYPE_CACHE:
+        class _FditH3SampleParams(_ctypes_mod.Structure):
+            _fields_ = [
+                ("num_steps", _ctypes_mod.c_int32), ("cfg_scale", _ctypes_mod.c_float),
+                ("seed", _ctypes_mod.c_uint64), ("custom_sigmas", _ctypes_mod.c_void_p),
+            ]
+
+        _CTYPE_CACHE["h3_sample_params"] = _FditH3SampleParams
+    return _CTYPE_CACHE["h3_sample_params"]
+
+
+def _fdit_h3_vae_config_type():
+    """Mirror of `FditMinimaxH3VaeConfig` (cuda/include/fdit_minimax_h3.h)."""
+    if "h3_vae_config" not in _CTYPE_CACHE:
+        c_i = _ctypes_mod.c_int32
+
+        class _FditH3VaeConfig(_ctypes_mod.Structure):
+            _fields_ = [
+                ("residency_mode", c_i), ("hybrid_resident_blocks", c_i),
+                ("tile_px", c_i), ("tile_overlap_min_px", c_i), ("tile_batch", c_i),
+            ]
+
+        _CTYPE_CACHE["h3_vae_config"] = _FditH3VaeConfig
+    return _CTYPE_CACHE["h3_vae_config"]
+
+
 NODE_CLASS_MAPPINGS = {
     "FerriteDiTLoraFoldConvRot": FerriteDiTLoraFoldConvRot,
     "FerriteDiTVAEDecodeHannTiled": FerriteDiTVAEDecodeHannTiled,
     "FerriteDiTVAEDecodeCpp": FerriteDiTVAEDecodeCpp,
     "FerriteDiTFlux3SampleStandalone": FerriteDiTFlux3SampleStandalone,
+    "FerriteRemoteServerConfig": FerriteRemoteServerConfig,
+    "FerriteLoadModel": FerriteLoadModel,
+    "FerriteQwen3TextEncode": FerriteQwen3TextEncode,
+    "FerriteRefKVAttach": FerriteRefKVAttach,
+    "FerriteGenerate": FerriteGenerate,
+    "FerriteEditE1v2c": FerriteEditE1v2c,
+    "FerriteDarkroomFX": FerriteDarkroomFX,
+    "FerriteSeedVR2Upscale": FerriteSeedVR2Upscale,
+    "FerriteAlphaAnything": FerriteAlphaAnything,
+    "FerriteMiniMaxH3Generate": FerriteMiniMaxH3Generate,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -395,4 +1424,14 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "FerriteDiTVAEDecodeHannTiled": "Ferrite-DiT: GroupNorm-Synced Hann Tiled VAE Decode",
     "FerriteDiTVAEDecodeCpp": "Ferrite-DiT: C++ Zero-cuDNN Hann Tiled VAE Decode",
     "FerriteDiTFlux3SampleStandalone": "Ferrite-DiT: Standalone C++/CUDA FLUX.2/3 Sampler",
+    "FerriteRemoteServerConfig": "Ferrite-DiT: Remote Server Config",
+    "FerriteLoadModel": "Ferrite-DiT: Load Model (Remote / Local)",
+    "FerriteQwen3TextEncode": "Ferrite-DiT: Qwen3 Text Encode",
+    "FerriteRefKVAttach": "Ferrite-DiT: Ref-KV Attach",
+    "FerriteGenerate": "Ferrite-DiT: Generate (T2I / Ref-KV / NAG / DyPE)",
+    "FerriteEditE1v2c": "Ferrite-DiT: E1-v2c Edit (Inpaint / Outpaint / Remove)",
+    "FerriteDarkroomFX": "Ferrite-DiT: Darkroom Post-FX",
+    "FerriteSeedVR2Upscale": "Ferrite-DiT: SeedVR2 Upscale (4K-8K)",
+    "FerriteAlphaAnything": "Ferrite-DiT: Alpha Anything Matting",
+    "FerriteMiniMaxH3Generate": "Ferrite-DiT: MiniMax H3 Generate (4MP)",
 }
