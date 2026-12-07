@@ -55,7 +55,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits.h>
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -169,22 +171,32 @@ static inline void swap_nvfp4_nibbles_copy(uint8_t* dst, const uint8_t* src, siz
     }
 }
 
-static inline void copy_as_bf16_host(uint16_t* dst, const uint8_t* src, const std::string& dtype, size_t n_elems) {
+static inline bool is_f16_bf16_f32(const std::string& dtype) {
+    return dtype == "BF16" || dtype == "F16" || dtype == "F32";
+}
+
+static inline bool copy_as_bf16_host(uint16_t* dst, const uint8_t* src, const std::string& dtype, size_t n_elems) {
     if (dtype == "BF16") {
         memcpy(dst, src, n_elems * 2u);
-    } else if (dtype == "F16") {
+        return true;
+    }
+    if (dtype == "F16") {
         for (size_t i = 0; i < n_elems; ++i) {
             uint16_t h = 0;
             memcpy(&h, src + i * 2u, 2u);
             dst[i] = f32_to_bf16_rn_host(f16_to_f32_host(h));
         }
-    } else if (dtype == "F32") {
+        return true;
+    }
+    if (dtype == "F32") {
         for (size_t i = 0; i < n_elems; ++i) {
             float f = 0.0f;
             memcpy(&f, src + i * 4u, 4u);
             dst[i] = f32_to_bf16_rn_host(f);
         }
+        return true;
     }
+    return false;
 }
 
 static inline bool read_scalar_f32_host(const uint8_t* src, const std::string& dtype, size_t bytes, float& out) {
@@ -207,22 +219,28 @@ static inline bool read_scalar_f32_host(const uint8_t* src, const std::string& d
     return false;
 }
 
-static inline void copy_as_f32_host(float* dst, const uint8_t* src, const std::string& dtype, size_t n_elems) {
+static inline bool copy_as_f32_host(float* dst, const uint8_t* src, const std::string& dtype, size_t n_elems) {
     if (dtype == "F32") {
         memcpy(dst, src, n_elems * 4u);
-    } else if (dtype == "BF16") {
+        return true;
+    }
+    if (dtype == "BF16") {
         for (size_t i = 0; i < n_elems; ++i) {
             uint16_t b = 0;
             memcpy(&b, src + i * 2u, 2u);
             dst[i] = bf16_to_f32_host(b);
         }
-    } else if (dtype == "F16") {
+        return true;
+    }
+    if (dtype == "F16") {
         for (size_t i = 0; i < n_elems; ++i) {
             uint16_t h = 0;
             memcpy(&h, src + i * 2u, 2u);
             dst[i] = f16_to_f32_host(h);
         }
+        return true;
     }
+    return false;
 }
 
 static inline int64_t tensor_numel(const fdit::StTensorInfo& info) {
@@ -601,8 +619,8 @@ __global__ void q3_qknorm_rope_neox_bf16_kernel(
 {
     const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
     const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
-    const int32_t h_idx = static_cast<int32_t>(blockIdx.x) * 4 + warp;
-    const int32_t tok   = static_cast<int32_t>(blockIdx.y);
+    const int32_t tok   = static_cast<int32_t>(blockIdx.x);
+    const int32_t h_idx = static_cast<int32_t>(blockIdx.y) * 4 + warp;
     if (tok >= M || h_idx >= q_heads + kv_heads) return;
 
     __nv_bfloat16* ptr = nullptr;
@@ -752,7 +770,7 @@ q3_causal_gqa_flash_attn_bf16_kernel(
             int gr = k_row0 + r;
             uint4 kv = make_uint4(0u, 0u, 0u, 0u);
             uint4 vv = make_uint4(0u, 0u, 0u, 0u);
-            if (gr < M) {
+            if (gr < M && (attn_mask == nullptr || s_mask[r] != 0u)) {
                 int64_t off = static_cast<int64_t>(gr) * kv_dim + kvh * kQ3FA_D + c;
                 kv = *reinterpret_cast<const uint4*>(k + off);
                 vv = *reinterpret_cast<const uint4*>(v + off);
@@ -1452,9 +1470,24 @@ static size_t tensor_bytes(const fdit::StTensorInfo& info) {
     return static_cast<size_t>(info.end - info.begin);
 }
 
+static inline bool tensor_bytes_match(const fdit::StTensorInfo& info) {
+    const size_t eb = dtype_elem_bytes(info.dtype);
+    if (eb == 0u) return false;
+    uint64_t n = 1ULL;
+    for (int64_t d : info.shape) {
+        if (d < 0) return false;
+        uint64_t du = static_cast<uint64_t>(d);
+        if (du > 0ULL && n > UINT64_MAX / du) return false;
+        n *= du;
+    }
+    if (n > UINT64_MAX / static_cast<uint64_t>(eb)) return false;
+    return (info.end - info.begin) == n * static_cast<uint64_t>(eb);
+}
+
 static const fdit::StTensorInfo* find_tensor(const fdit_qwen3_te* te, const std::string& key) {
     auto it = te->tmap.find(key);
-    return (it != te->tmap.end()) ? &it->second : nullptr;
+    if (it == te->tmap.end()) return nullptr;
+    return tensor_bytes_match(it->second) ? &it->second : nullptr;
 }
 
 static bool parse_linear_spec(
@@ -1675,9 +1708,8 @@ static bool pack_linear_into(const fdit_qwen3_te* te, const LinearSpec& s, uint8
         memcpy(base + s.off_s, tensor_ptr(te, *bsi), s.bytes_s);
         if (s.has_inv_smooth) {
             const auto* isi = find_tensor(te, s.k_inv_smooth);
-            if (!isi) return false;
-            copy_as_bf16_host(reinterpret_cast<uint16_t*>(base + s.off_inv_smooth),
-                              tensor_ptr(te, *isi), isi->dtype, static_cast<size_t>(s.K));
+            if (!isi || !copy_as_bf16_host(reinterpret_cast<uint16_t*>(base + s.off_inv_smooth),
+                                           tensor_ptr(te, *isi), isi->dtype, static_cast<size_t>(s.K))) return false;
         }
     } else if (s.fmt == FDIT_TE_DTYPE_W4A8) {
         memcpy(base + s.off_w, wp, s.bytes_w);
@@ -1685,43 +1717,39 @@ static bool pack_linear_into(const fdit_qwen3_te* te, const LinearSpec& s, uint8
         const auto* sci = find_tensor(te, s.k_sch);
         if (!sri || !sci) return false;
         memcpy(base + s.off_s, tensor_ptr(te, *sri), s.bytes_s);
-        copy_as_f32_host(reinterpret_cast<float*>(base + s.off_sch),
-                         tensor_ptr(te, *sci), sci->dtype, static_cast<size_t>(s.N));
+        if (!copy_as_f32_host(reinterpret_cast<float*>(base + s.off_sch),
+                              tensor_ptr(te, *sci), sci->dtype, static_cast<size_t>(s.N))) return false;
         if (s.has_codebook) {
             const auto* cbi = find_tensor(te, s.k_cb);
-            if (!cbi) return false;
-            copy_as_f32_host(reinterpret_cast<float*>(base + s.off_cb),
-                             tensor_ptr(te, *cbi), cbi->dtype, 16u);
+            if (!cbi || !copy_as_f32_host(reinterpret_cast<float*>(base + s.off_cb),
+                                          tensor_ptr(te, *cbi), cbi->dtype, 16u)) return false;
         }
     } else if (s.fmt == FDIT_TE_DTYPE_FP8) {
         memcpy(base + s.off_w, wp, s.bytes_w);
         if (s.has_row_scale) {
             const auto* si = find_tensor(te, s.k_s);
-            if (!si) return false;
-            copy_as_f32_host(reinterpret_cast<float*>(base + s.off_s),
-                             tensor_ptr(te, *si), si->dtype, static_cast<size_t>(s.N));
+            if (!si || !copy_as_f32_host(reinterpret_cast<float*>(base + s.off_s),
+                                         tensor_ptr(te, *si), si->dtype, static_cast<size_t>(s.N))) return false;
         }
     } else if (s.fmt == FDIT_TE_DTYPE_INT8) {
         memcpy(base + s.off_w, wp, s.bytes_w);
         float* sd = reinterpret_cast<float*>(base + s.off_s);
         if (s.has_row_scale) {
             const auto* si = find_tensor(te, s.k_s);
-            if (!si) return false;
-            copy_as_f32_host(sd, tensor_ptr(te, *si), si->dtype, static_cast<size_t>(s.N));
+            if (!si || !copy_as_f32_host(sd, tensor_ptr(te, *si), si->dtype, static_cast<size_t>(s.N))) return false;
         } else {
             for (int32_t r = 0; r < s.N; ++r) sd[r] = s.scalar_scale;
         }
     } else {
         /* BF16 or FP16 -> packed BF16 */
-        copy_as_bf16_host(reinterpret_cast<uint16_t*>(base + s.off_w),
-                          wp, wi->dtype, static_cast<size_t>(s.N) * static_cast<size_t>(s.K));
+        if (!copy_as_bf16_host(reinterpret_cast<uint16_t*>(base + s.off_w),
+                               wp, wi->dtype, static_cast<size_t>(s.N) * static_cast<size_t>(s.K))) return false;
     }
 
     if (s.has_bias) {
         const auto* bi = find_tensor(te, s.k_bias);
-        if (!bi) return false;
-        copy_as_bf16_host(reinterpret_cast<uint16_t*>(base + s.off_bias),
-                          tensor_ptr(te, *bi), bi->dtype, static_cast<size_t>(s.N));
+        if (!bi || !copy_as_bf16_host(reinterpret_cast<uint16_t*>(base + s.off_bias),
+                                      tensor_ptr(te, *bi), bi->dtype, static_cast<size_t>(s.N))) return false;
     }
     return true;
 }
@@ -1731,19 +1759,23 @@ static bool pack_layer_into(const fdit_qwen3_te* te, const LayerSpec& ls, uint8_
     const int32_t D = te->info.head_dim;
     const auto* in_n = find_tensor(te, ls.k_in_norm);
     const auto* po_n = find_tensor(te, ls.k_post_norm);
-    if (!in_n || !po_n) return false;
-    copy_as_bf16_host(reinterpret_cast<uint16_t*>(base + ls.off_in_norm),
-                      tensor_ptr(te, *in_n), in_n->dtype, static_cast<size_t>(H));
-    copy_as_bf16_host(reinterpret_cast<uint16_t*>(base + ls.off_post_norm),
-                      tensor_ptr(te, *po_n), po_n->dtype, static_cast<size_t>(H));
+    if (!in_n || !po_n ||
+        !copy_as_bf16_host(reinterpret_cast<uint16_t*>(base + ls.off_in_norm),
+                           tensor_ptr(te, *in_n), in_n->dtype, static_cast<size_t>(H)) ||
+        !copy_as_bf16_host(reinterpret_cast<uint16_t*>(base + ls.off_post_norm),
+                           tensor_ptr(te, *po_n), po_n->dtype, static_cast<size_t>(H))) {
+        return false;
+    }
     if (ls.has_qk_norm) {
         const auto* qn = find_tensor(te, ls.k_q_norm);
         const auto* kn = find_tensor(te, ls.k_k_norm);
-        if (!qn || !kn) return false;
-        copy_as_bf16_host(reinterpret_cast<uint16_t*>(base + ls.off_q_norm),
-                          tensor_ptr(te, *qn), qn->dtype, static_cast<size_t>(D));
-        copy_as_bf16_host(reinterpret_cast<uint16_t*>(base + ls.off_k_norm),
-                          tensor_ptr(te, *kn), kn->dtype, static_cast<size_t>(D));
+        if (!qn || !kn ||
+            !copy_as_bf16_host(reinterpret_cast<uint16_t*>(base + ls.off_q_norm),
+                               tensor_ptr(te, *qn), qn->dtype, static_cast<size_t>(D)) ||
+            !copy_as_bf16_host(reinterpret_cast<uint16_t*>(base + ls.off_k_norm),
+                               tensor_ptr(te, *kn), kn->dtype, static_cast<size_t>(D))) {
+            return false;
+        }
     }
     return pack_linear_into(te, ls.q_proj, base) &&
            pack_linear_into(te, ls.k_proj, base) &&
@@ -1992,6 +2024,7 @@ static int32_t ensure_scratch(fdit_qwen3_te* te, int32_t seq_len, bool need_out_
     if (cudaMalloc(&te->d_scratch, cur) != cudaSuccess) {
         te->scratch_seq_cap = 0;
         te->scratch_has_out_stage = false;
+        te->info.scratch_vram_bytes = kLtWsBytes + static_cast<size_t>(te->info.head_dim / 2) * sizeof(float);
         return -20;
     }
     te->scratch_bytes = cur;
@@ -2252,6 +2285,7 @@ FDIT_API int32_t fdit_qwen3_te_create(
     if ((extract_layers == nullptr) != (num_extract == 0)) return -2;
     if (num_extract < 0 || num_extract > kMaxExtractLayers) return -2;
 
+    try {
     std::unique_ptr<fdit_qwen3_te> te(new (std::nothrow) fdit_qwen3_te());
     if (!te) return -3;
     te->requested_mode = mode;
@@ -2311,7 +2345,7 @@ FDIT_API int32_t fdit_qwen3_te_create(
                     te->embed.k_s = ks;
                     te->embed.s_dtype = si->dtype;
                     te->embed.s_off = static_cast<size_t>(si->begin);
-                    if (dtype_elem_bytes(si->dtype) == 0u) return -6;
+                    if (!is_f16_bf16_f32(si->dtype)) return -6;
                 } else {
                     return -6;
                 }
@@ -2381,7 +2415,7 @@ FDIT_API int32_t fdit_qwen3_te_create(
     }
     const int32_t q_heads  = q_dim / head_dim;
     const int32_t kv_heads = kv_dim / head_dim;
-    if ((q_heads % kv_heads) != 0) return -7;
+    if (q_heads <= 0 || q_heads > 65535 || kv_heads <= 0 || (q_heads % kv_heads) != 0) return -7;
 
     te->info.vocab_size        = vocab;
     te->info.hidden_size       = H;
@@ -2398,9 +2432,16 @@ FDIT_API int32_t fdit_qwen3_te_create(
     te->info.out_dim           = k_ext * H;
     te->info.embed_dtype       = te->embed.fmt;
     te->info.embed_convrot     = te->embed.convrot ? 1 : 0;
+    /* Smart STREAM auto-W4A16: on PCIe-bound streaming links, W4A16 hides behind H2D prefetch
+     * (+2.1-4.6 ms) while lifting NVFP4 parity from 0.987 to 0.99995. Override via
+     * FDIT_TE_NVFP4_W4A4=1 or FDIT_TE_NVFP4_W4A16=0|1. */
     const char* w4a16_env = getenv("FDIT_TE_NVFP4_W4A16");
-    const bool force_w4a16 = (w4a16_env && w4a16_env[0] == '1' && w4a16_env[1] == '\0');
-    te->info.native_nvfp4_hw   = force_w4a16 ? 0 : fdit_nvfp4_is_supported();
+    const char* w4a4_env  = getenv("FDIT_TE_NVFP4_W4A4");
+    bool use_w4a16 = (mode == FDIT_TE_MODE_STREAM);
+    if (w4a4_env && w4a4_env[0] == '1' && w4a4_env[1] == '\0') use_w4a16 = false;
+    if (w4a16_env && w4a16_env[0] == '0' && w4a16_env[1] == '\0') use_w4a16 = false;
+    if (w4a16_env && w4a16_env[0] == '1' && w4a16_env[1] == '\0') use_w4a16 = true;
+    te->info.native_nvfp4_hw   = use_w4a16 ? 0 : fdit_nvfp4_is_supported();
     te->info.rope_theta        = env_f32_or("FDIT_TE_ROPE_THETA", 1000000.0f);
     te->info.rms_norm_eps      = env_f32_or("FDIT_TE_RMS_EPS", 1e-6f);
 
@@ -2417,7 +2458,8 @@ FDIT_API int32_t fdit_qwen3_te_create(
         ls.k_post_norm = lp + "post_attention_layernorm.weight";
         const auto* in_ni = find_tensor(te.get(), ls.k_in_norm);
         const auto* po_ni = find_tensor(te.get(), ls.k_post_norm);
-        if (!in_ni || !po_ni || tensor_numel(*in_ni) != H || tensor_numel(*po_ni) != H) return -9;
+        if (!in_ni || !po_ni || tensor_numel(*in_ni) != H || tensor_numel(*po_ni) != H ||
+            !is_f16_bf16_f32(in_ni->dtype) || !is_f16_bf16_f32(po_ni->dtype)) return -9;
 
         size_t cur = 0;
         ls.off_in_norm = cur;
@@ -2430,7 +2472,8 @@ FDIT_API int32_t fdit_qwen3_te_create(
             ls.k_k_norm = lp + "self_attn.k_norm.weight";
             const auto* qni = find_tensor(te.get(), ls.k_q_norm);
             const auto* kni = find_tensor(te.get(), ls.k_k_norm);
-            if (!qni || !kni || tensor_numel(*qni) != head_dim || tensor_numel(*kni) != head_dim) return -9;
+            if (!qni || !kni || tensor_numel(*qni) != head_dim || tensor_numel(*kni) != head_dim ||
+                !is_f16_bf16_f32(qni->dtype) || !is_f16_bf16_f32(kni->dtype)) return -9;
             ls.off_q_norm = cur;
             cur = align_up(cur + static_cast<size_t>(head_dim) * 2u);
             ls.off_k_norm = cur;
@@ -2466,6 +2509,9 @@ FDIT_API int32_t fdit_qwen3_te_create(
 
     *out_te = te.release();
     return 0;
+    } catch (...) {
+        return -99;
+    }
 }
 
 FDIT_API int32_t fdit_qwen3_te_get_info(
@@ -2489,6 +2535,21 @@ FDIT_API int32_t fdit_qwen3_te_encode_ids(
     if (!te || !token_ids_host || !out_bf16) return -1;
     if (seq_len <= 0 || seq_len > kMaxSeqLen) return -2;
     if (out_is_device != 0 && (reinterpret_cast<uintptr_t>(out_bf16) & 15u) != 0u) return -2;
+    if (static_cast<int64_t>(seq_len) * static_cast<int64_t>(te->info.hidden_size) > static_cast<int64_t>(INT32_MAX))
+        return -2;
+
+    try {
+    struct SyncOnErr {
+        fdit_qwen3_te* te;
+        cudaStream_t s;
+        bool active = false;
+        ~SyncOnErr() {
+            if (active) {
+                (void)cudaStreamSynchronize(s);
+                if (te->info.active_mode == FDIT_TE_MODE_STREAM) te->streamer.reset_idle();
+            }
+        }
+    } err_guard{te, stream, false};
 
     if (!te->info.is_loaded) {
         int32_t lrc = load_gpu_resources(te);
@@ -2525,7 +2586,8 @@ FDIT_API int32_t fdit_qwen3_te_encode_ids(
 
     /* Zero-VRAM CPU mmap embed_tokens lookup + optional GPU Regular FWHT-256 un-rotate. */
     int32_t erc = gather_and_upload_embeddings(te, token_ids_host, M, M_pad16, stream);
-    if (erc != 0) return erc;
+    if (erc != 0) { (void)cudaStreamSynchronize(stream); return erc; }
+    err_guard.active = true;
 
     /* Extract hidden_states[0] if requested (raw embed_tokens). */
     pack_matching_extracts(te, 0, d_out, M, stream);
@@ -2552,7 +2614,7 @@ FDIT_API int32_t fdit_qwen3_te_encode_ids(
     }
 
     const uint32_t fa_grid_x = static_cast<uint32_t>((M + kQ3FA_Br - 1) / kQ3FA_Br);
-    const dim3 rope_grid(static_cast<uint32_t>((q_h + kv_h + 3) / 4), static_cast<uint32_t>(M));
+    const dim3 rope_grid(static_cast<uint32_t>(M), static_cast<uint32_t>((q_h + kv_h + 3) / 4));
     const dim3 fa_grid(fa_grid_x, static_cast<uint32_t>(q_h));
 
     for (int32_t i = 0; i < n_act; ++i) {
@@ -2608,11 +2670,15 @@ FDIT_API int32_t fdit_qwen3_te_encode_ids(
             return (s.fmt == FDIT_TE_DTYPE_W4A8 || s.fmt == FDIT_TE_DTYPE_INT8) && !s.convrot;
         };
 
+        const bool qkv_any_smooth_nv =
+            (hw_fp4 && ls.q_proj.fmt == FDIT_TE_DTYPE_NVFP4 && ls.q_proj.has_inv_smooth) ||
+            (hw_fp4 && ls.k_proj.fmt == FDIT_TE_DTYPE_NVFP4 && ls.k_proj.has_inv_smooth) ||
+            (hw_fp4 && ls.v_proj.fmt == FDIT_TE_DTYPE_NVFP4 && ls.v_proj.has_inv_smooth);
         const bool qkv_has_cr = is_shared_i8_cr(ls.q_proj) || is_shared_i8_cr(ls.k_proj) || is_shared_i8_cr(ls.v_proj);
         const bool qkv_has_pl = is_shared_i8_pl(ls.q_proj) || is_shared_i8_pl(ls.k_proj) || is_shared_i8_pl(ls.v_proj);
         bool qkv_nv_ok = false, qkv_cr_ok = false, qkv_pl_ok = false;
         cudaError_t ce = cudaSuccess;
-        if (is_shared_nv(ls.q_proj) || is_shared_nv(ls.k_proj) || is_shared_nv(ls.v_proj)) {
+        if (!qkv_any_smooth_nv && (is_shared_nv(ls.q_proj) || is_shared_nv(ls.k_proj) || is_shared_nv(ls.v_proj))) {
             ce = fdit_nvfp4_quant_bf16(te->d_norm, nullptr, te->d_qx, te->d_bsx, te->d_tsx, M, H, stream);
             qkv_nv_ok = (ce == cudaSuccess);
         }
@@ -2653,10 +2719,13 @@ FDIT_API int32_t fdit_qwen3_te_encode_ids(
             te->d_x, te->d_delta, post_nw, te->d_norm, H, eps);
 
         /* 7. Shared activation quantization ONCE across (gate_proj, up_proj)! */
+        const bool gu_any_smooth_nv =
+            (hw_fp4 && ls.gate_proj.fmt == FDIT_TE_DTYPE_NVFP4 && ls.gate_proj.has_inv_smooth) ||
+            (hw_fp4 && ls.up_proj.fmt == FDIT_TE_DTYPE_NVFP4 && ls.up_proj.has_inv_smooth);
         const bool gu_has_cr = is_shared_i8_cr(ls.gate_proj) || is_shared_i8_cr(ls.up_proj);
         const bool gu_has_pl = is_shared_i8_pl(ls.gate_proj) || is_shared_i8_pl(ls.up_proj);
         bool gu_nv_ok = false, gu_cr_ok = false, gu_pl_ok = false;
-        if (is_shared_nv(ls.gate_proj) || is_shared_nv(ls.up_proj)) {
+        if (!gu_any_smooth_nv && (is_shared_nv(ls.gate_proj) || is_shared_nv(ls.up_proj))) {
             ce = fdit_nvfp4_quant_bf16(te->d_norm, nullptr, te->d_qx, te->d_bsx, te->d_tsx, M, H, stream);
             gu_nv_ok = (ce == cudaSuccess);
         }
@@ -2738,8 +2807,12 @@ FDIT_API int32_t fdit_qwen3_te_encode_ids(
     }
 
     if (cudaStreamSynchronize(stream) != cudaSuccess) return -36;
+    err_guard.active = false;
     te->info.encode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return 0;
+    } catch (...) {
+        return -99;
+    }
 }
 
 FDIT_API void fdit_qwen3_te_unload(fdit_qwen3_te_t* te) {
