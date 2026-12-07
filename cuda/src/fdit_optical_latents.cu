@@ -1156,9 +1156,10 @@ __global__ void concept_norm_scale_f32_kernel(
     int64_t total,
     float scale)
 {
+    const float sc = (isfinite(scale) && scale >= 0.0f) ? scale : 0.0f;
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += stride) {
-        out[i] = finite_or_zero(accum[i]) * scale;
+        out[i] = finite_or_zero(finite_or_zero(accum[i]) * sc);
     }
 }
 
