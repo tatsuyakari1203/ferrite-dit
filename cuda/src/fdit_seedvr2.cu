@@ -38,6 +38,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <memory>
 #include <new>
 #include <string>
@@ -52,16 +53,49 @@ constexpr int32_t kMaxWarps      = 16;
 constexpr int32_t kHeadDim       = 128;
 constexpr int32_t kSinDim        = 256;
 constexpr float   kNormEps       = 1e-5f;
-constexpr float   kPiF           = 3.14159265358979323846f;
 constexpr double  kPiD           = 3.14159265358979323846;
 constexpr double  k720pRefArea   = 45.0 * 80.0; /* 3600 */
 constexpr size_t  kAlign256      = 256u;
 constexpr size_t  kLtWsBytes     = 8u * 1024u * 1024u;
 constexpr int32_t kWaveletLevels = 5;
+constexpr int32_t kMaxImgDim     = 32768;
+constexpr int32_t kMaxLatDim     = 4096;
+constexpr int32_t kMaxTxtLen     = 4096;
 constexpr float   kD65X          = 0.95047f;
 constexpr float   kD65Z          = 1.08883f;
 constexpr float   kLabDelta      = 6.0f / 29.0f;
 constexpr float   kLabKappa      = (29.0f / 3.0f) * (29.0f / 3.0f) * (29.0f / 3.0f);
+
+static inline bool ptr_ranges_overlap(const void* a, size_t an, const void* b, size_t bn) {
+    if (!a || !b || an == 0u || bn == 0u) return false;
+    const uintptr_t aa = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t bb = reinterpret_cast<uintptr_t>(b);
+    return (aa < bb) ? ((bb - aa) < an) : ((aa - bb) < bn);
+}
+
+static inline float clamp01_safe(float v) {
+    if (!std::isfinite(v) || v <= 0.0f) return 0.0f;
+    return (v >= 1.0f) ? 1.0f : v;
+}
+
+static inline float clamp11_safe(float v) {
+    if (!std::isfinite(v)) return 0.0f;
+    if (v <= -1.0f) return -1.0f;
+    return (v >= 1.0f) ? 1.0f : v;
+}
+
+struct SyncOnErr {
+    cudaStream_t stream = nullptr;
+    fdit::DoubleBufBlockStreamer* streamer = nullptr;
+    bool armed = false;
+    bool streamer_active = false;
+    ~SyncOnErr() {
+        if (armed) {
+            (void)cudaStreamSynchronize(stream);
+            if (streamer && streamer_active) streamer->reset_idle();
+        }
+    }
+};
 
 static inline size_t align_up(size_t x, size_t a = kAlign256) {
     return (x + a - 1u) & ~(a - 1u);
@@ -360,7 +394,7 @@ __global__ static void svr2_adarms_convrot_i8_kernel(
     for (int r = 0; r < 8; ++r) amax = fmaxf(amax, fabsf(v[r]));
     __syncthreads(); /* separate s_red reuse from block_sum */
     const float row_max = svr2_block_max(amax, warp, lane, n_warps, s_red);
-    const float sc = fmaxf(row_max * (1.0f / 127.0f), 1e-30f);
+    const float sc = isfinite(row_max) ? fmaxf(row_max * (1.0f / 127.0f), 1e-30f) : 1.0f;
     const float inv_sc = 1.0f / sc;
     if (threadIdx.x == 0) scale_out[out_row] = sc;
 
@@ -403,8 +437,12 @@ __global__ static void svr2_bias_gelu_convrot_i8_kernel(
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             const float xv = v[r];
-            const float inner = kSqrt2OverPi * fmaf(kGeluCoeff, xv * xv * xv, xv);
-            v[r] = 0.5f * xv * (1.0f + tanhf(inner));
+            if (!isfinite(xv)) {
+                v[r] = (xv > 0.0f) ? xv : 0.0f;
+            } else {
+                const float inner = kSqrt2OverPi * fmaf(kGeluCoeff, xv * xv * xv, xv);
+                v[r] = 0.5f * xv * (1.0f + tanhf(inner));
+            }
         }
         svr2_fwht256_regular_warp(v);
         #pragma unroll
@@ -414,7 +452,7 @@ __global__ static void svr2_bias_gelu_convrot_i8_kernel(
     }
 
     const float row_max = svr2_block_max(amax, warp, lane, n_warps, s_red);
-    const float sc = fmaxf(row_max * (1.0f / 127.0f), 1e-30f);
+    const float sc = isfinite(row_max) ? fmaxf(row_max * (1.0f / 127.0f), 1e-30f) : 1.0f;
     const float inv_sc = 1.0f / sc;
     if (threadIdx.x == 0) scale_out[row] = sc;
 
@@ -555,8 +593,9 @@ __global__ static void svr2_combine_ada_kernel(
  *   rope_mode == 2: 3B mmrope3d txt (21 freqs repeated x3 = 63 pairs = 126 dims; pos=tok)
  *   rope_mode == 3: 7B rope3d pixel vid (10 freqs/axis = 30 pairs = 60 dims; t=-1.0, h/w linspace[-1,1]) */
 struct RopeFreqLut {
-    float f[24];
+    float f[32];
 };
+static_assert(sizeof(RopeFreqLut) == 32u * sizeof(float), "RopeFreqLut must hold 32 floats");
 
 __global__ static void svr2_qknorm_rope3d_kernel(
     __nv_bfloat16* __restrict__ qkv_bf16,
@@ -725,7 +764,7 @@ __global__ static void svr2_wavelet_reconstruct_kernel(
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) {
         float v = (content[i] - low_c[i]) + low_s[i];
-        out[i] = fminf(fmaxf(v, -1.0f), 1.0f);
+        out[i] = isfinite(v) ? fminf(fmaxf(v, -1.0f), 1.0f) : 0.0f;
     }
 }
 
@@ -851,7 +890,11 @@ static bool copy_tensor_f32(const uint8_t* fd, uint64_t db,
     if (it == tm.end()) return false;
     const auto& ti = it->second;
     const size_t bs = dt_bytes(ti.dtype);
-    if (bs < 2u || (ti.end - ti.begin) != static_cast<uint64_t>(n) * bs) return false;
+    const uint64_t n64 = static_cast<uint64_t>(n);
+    if (bs < 2u || ti.end < ti.begin || n64 > UINT64_MAX / static_cast<uint64_t>(bs) ||
+        (ti.end - ti.begin) != n64 * static_cast<uint64_t>(bs)) {
+        return false;
+    }
     const uint8_t* src = fd + db + ti.begin;
     if (ti.dtype == "F32") {
         memcpy(dst, src, n * 4u);
@@ -867,7 +910,7 @@ static bool copy_tensor_i8(const uint8_t* fd, uint64_t db,
     auto it = tm.find(name);
     if (it == tm.end()) return false;
     const auto& ti = it->second;
-    if (ti.dtype != "I8" || (ti.end - ti.begin) != static_cast<uint64_t>(n)) return false;
+    if (ti.dtype != "I8" || ti.end < ti.begin || (ti.end - ti.begin) != static_cast<uint64_t>(n)) return false;
     memcpy(dst, fd + db + ti.begin, n);
     return true;
 }
@@ -983,6 +1026,7 @@ struct HostTimeEmb {
  * ============================================================================ */
 
 static inline uint32_t f32_to_sort_key(float v) {
+    if (v == 0.0f) v = 0.0f; /* canonicalize -0.0f -> +0.0f */
     uint32_t u = 0u;
     memcpy(&u, &v, 4u);
     const uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
@@ -1061,7 +1105,9 @@ static void histogram_match_channel_inplace(float* src, const float* ref, size_t
     } else {
         std::vector<size_t> si(n);
         for (size_t i = 0; i < n; ++i) si[i] = i;
-        std::sort(si.begin(), si.end(), [&](size_t a, size_t b) { return src[a] < src[b]; });
+        std::sort(si.begin(), si.end(), [&](size_t a, size_t b) {
+            return f32_to_sort_key(src[a]) < f32_to_sort_key(src[b]);
+        });
         const float bw = 1.0f - blend_orig;
         for (size_t r = 0; r < n; ++r) {
             const size_t p = si[r];
@@ -1087,11 +1133,23 @@ static int32_t run_wavelet_gpu(
         halo += radii[i];
     }
     const size_t plane = static_cast<size_t>(H) * W;
-    /* Keep strip buffer <= ~16 MiB per plane (4 planes = 64 MiB total max!). */
-    const int32_t max_strip_rows = std::max(64, static_cast<int32_t>((4u * 1024u * 1024u) / std::max(1, W)));
+    /* Keep strip buffer <= ~16 MiB per plane (4 planes = 64 MiB total max!) and grd.y <= 65535. */
+    const int32_t grid_y_cap = std::max(1, 65535 * 8 - 2 * halo);
+    int32_t max_strip_rows = std::max(64, static_cast<int32_t>((4u * 1024u * 1024u) / std::max(1, W)));
+    if (max_strip_rows > grid_y_cap) max_strip_rows = grid_y_cap;
     const int32_t strip_core = std::min(H, max_strip_rows);
     const int32_t max_sh = std::min(H, strip_core + 2 * halo);
     const size_t buf_elems = static_cast<size_t>(max_sh) * W;
+
+    /* For in-place multi-strip mode (out == content), preserve unmodified bottom `halo` rows
+     * before D2H overwrites them so the next strip's top halo stays exact! */
+    const bool in_place_multi = (out_nchw == content_nchw) && (H > strip_core) && (halo > 0);
+    std::vector<float> halo_prev, halo_next;
+    if (in_place_multi) {
+        const size_t halo_elems = static_cast<size_t>(halo) * static_cast<size_t>(W);
+        halo_prev.resize(halo_elems);
+        halo_next.resize(halo_elems);
+    }
 
     float *d_a = nullptr, *d_b = nullptr, *d_orig = nullptr, *d_lowc = nullptr;
     if (cudaMalloc(&d_a,    buf_elems * 4u) != cudaSuccess ||
@@ -1117,15 +1175,37 @@ static int32_t run_wavelet_gpu(
             const size_t s_elems = static_cast<size_t>(sh) * W;
             const dim3 grd(static_cast<uint32_t>((W + 31) / 32), static_cast<uint32_t>((sh + 7) / 8));
 
-            /* Blur content strip 5 levels (note: replicate border at sy0==0 / sy1==H is exact!). */
-            ce = cudaMemcpyAsync(d_orig, cp + static_cast<size_t>(sy0) * W, s_elems * 4u, cudaMemcpyHostToDevice, stream);
+            /* Blur content strip 5 levels (replicate border at sy0==0 / sy1==H is exact). */
+            const int32_t top_n = y0 - sy0;
+            if (in_place_multi && top_n > 0) {
+                const size_t top_elems = static_cast<size_t>(top_n) * W;
+                const size_t rem_elems = static_cast<size_t>(sy1 - y0) * W;
+                ce = cudaMemcpyAsync(d_orig, halo_prev.data(), top_elems * 4u, cudaMemcpyHostToDevice, stream);
+                if (ce == cudaSuccess) {
+                    ce = cudaMemcpyAsync(d_orig + top_elems, cp + static_cast<size_t>(y0) * W,
+                                         rem_elems * 4u, cudaMemcpyHostToDevice, stream);
+                }
+            } else {
+                ce = cudaMemcpyAsync(d_orig, cp + static_cast<size_t>(sy0) * W,
+                                     s_elems * 4u, cudaMemcpyHostToDevice, stream);
+            }
             if (ce != cudaSuccess) break;
+
+            if (in_place_multi && y1 < H) {
+                /* strip_core >= 64 > max(halo)=31, so [y1 - halo, y1) lies inside unmodified [y0, y1). */
+                const int32_t save_n = std::min(halo, y1 - y0);
+                memcpy(halo_next.data(), cp + static_cast<size_t>(y1 - save_n) * W,
+                       static_cast<size_t>(save_n) * W * sizeof(float));
+            }
+
             ce = cudaMemcpyAsync(d_a, d_orig, s_elems * 4u, cudaMemcpyDeviceToDevice, stream);
             if (ce != cudaSuccess) break;
             for (int lv = 0; lv < kWaveletLevels; ++lv) {
                 svr2_wavelet_blur_h_kernel<<<grd, blk, 0, stream>>>(d_a, d_b, sh, W, radii[lv]);
                 svr2_wavelet_blur_v_kernel<<<grd, blk, 0, stream>>>(d_b, d_a, sh, W, radii[lv]);
             }
+            ce = cudaGetLastError();
+            if (ce != cudaSuccess) break;
             std::swap(d_lowc, d_a);
 
             /* Blur style strip 5 levels. */
@@ -1135,16 +1215,28 @@ static int32_t run_wavelet_gpu(
                 svr2_wavelet_blur_h_kernel<<<grd, blk, 0, stream>>>(d_a, d_b, sh, W, radii[lv]);
                 svr2_wavelet_blur_v_kernel<<<grd, blk, 0, stream>>>(d_b, d_a, sh, W, radii[lv]);
             }
+            ce = cudaGetLastError();
+            if (ce != cudaSuccess) break;
 
             /* Reconstruct core rows [y0, y1). */
             const size_t core_off = static_cast<size_t>(y0 - sy0) * W;
             const size_t core_n   = static_cast<size_t>(y1 - y0) * W;
             svr2_wavelet_reconstruct_kernel<<<static_cast<uint32_t>((core_n + 255u) / 256u), 256, 0, stream>>>(
                 d_orig + core_off, d_lowc + core_off, d_a + core_off, d_b, core_n);
+            ce = cudaGetLastError();
+            if (ce != cudaSuccess) break;
             ce = cudaMemcpyAsync(op + static_cast<size_t>(y0) * W, d_b, core_n * 4u, cudaMemcpyDeviceToHost, stream);
+            if (ce != cudaSuccess) break;
+            if (in_place_multi) {
+                /* Drain H2D(halo_prev) & D2H(op) before swapping/reusing strip halo buffers. */
+                ce = cudaStreamSynchronize(stream);
+                if (ce != cudaSuccess) break;
+                halo_prev.swap(halo_next);
+            }
         }
     }
-    if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+    const cudaError_t sync_ce = cudaStreamSynchronize(stream);
+    if (ce == cudaSuccess) ce = sync_ce;
     cudaFree(d_a); cudaFree(d_b); cudaFree(d_orig); cudaFree(d_lowc);
     return (ce == cudaSuccess) ? FDIT_SVR2_OK : FDIT_SVR2_ERR_CUDA;
 }
@@ -1394,13 +1486,15 @@ struct DitScratch {
                   int32_t num_heads, int32_t s_attn, int32_t s_mlp, int32_t max_win, bool need_sage) {
         free_all();
         const int32_t in_rows = is_swiglu ? (2 * H) : H;
-        const int32_t s_max = std::max(std::max(s_attn, s_mlp), txt_len);
+        const int32_t s_attn_t = std::max(s_attn, txt_len);
+        const int32_t s_mlp_t  = std::max(s_mlp, txt_len);
+        const int32_t s_max = std::max(s_attn_t, s_mlp_t);
         const size_t big_elems = std::max(
-            static_cast<size_t>(s_attn) * (3 * D),
-            static_cast<size_t>(s_mlp) * in_rows);
+            static_cast<size_t>(s_attn_t) * (3u * static_cast<size_t>(D)),
+            static_cast<size_t>(s_mlp_t) * static_cast<size_t>(in_rows));
         const size_t qx_elems = std::max(
-            static_cast<size_t>(s_attn) * D,
-            static_cast<size_t>(s_mlp) * std::max(D, H));
+            static_cast<size_t>(s_attn_t) * static_cast<size_t>(D),
+            static_cast<size_t>(s_mlp_t) * static_cast<size_t>(std::max(D, H)));
         const int32_t win_seq = max_win + txt_len;
         const size_t i32_m = static_cast<size_t>(std::max(255, txt_len));
         const size_t i32_n = static_cast<size_t>(std::max(3 * D, in_rows));
@@ -1473,6 +1567,11 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
     if (!safetensors_path || !out_dit) return FDIT_SVR2_ERR_ARG;
     *out_dit = nullptr;
 
+    try {
+    struct DitDeleter {
+        void operator()(FditSeedVr2Dit* p) const noexcept { fdit_seedvr2_dit_destroy(p); }
+    };
+
     FditSeedVr2DitConfig cfg{};
     fdit_seedvr2_dit_default_config(&cfg);
     if (cfg_in) cfg = *cfg_in;
@@ -1484,7 +1583,7 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
     std::unordered_map<std::string, fdit::StTensorInfo> tm;
     if (!fdit::parse_safetensors_header(mf.data, mf.size, db, tm)) return FDIT_SVR2_ERR_FORMAT;
 
-    FditSeedVr2Dit* dit = new (std::nothrow) FditSeedVr2Dit();
+    std::unique_ptr<FditSeedVr2Dit, DitDeleter> dit(new (std::nothrow) FditSeedVr2Dit());
     if (!dit) return FDIT_SVR2_ERR_OOM;
 
     /* Auto-detect variant from safetensors keys. */
@@ -1507,7 +1606,6 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
         dit->is_swiglu = true; dit->has_mlp_bias = false;
         dit->rope_pixel = false; dit->is_last_vid_only = true;
     } else {
-        delete dit;
         return FDIT_SVR2_ERR_FORMAT;
     }
     dit->has_out_norm = (tm.count("vid_out_norm.weight") > 0u);
@@ -1516,7 +1614,6 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
     dit->attn_chunk = (cfg.attn_chunk_tokens > 0) ? cfg.attn_chunk_tokens : 4096;
 
     if (cublasLtCreate(&dit->lt) != CUBLAS_STATUS_SUCCESS) {
-        delete dit;
         return FDIT_SVR2_ERR_CUDA;
     }
 
@@ -1536,18 +1633,24 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
         }
     }
 
-    /* Load embedded positive / negative conditioning [58 or 64, 5120]. */
+    /* Load embedded positive / negative conditioning [1..kMaxTxtLen, 5120]; validate before resize! */
     const std::string ckey = cfg.use_negative_cond ? "negative_conditioning" : "positive_conditioning";
     auto itc = tm.find(ckey);
-    if (itc != tm.end() && itc->second.shape.size() == 2 && itc->second.shape[1] == 5120) {
-        dit->emb_txt_len = static_cast<int32_t>(itc->second.shape[0]);
-        dit->default_txt_f32.resize(static_cast<size_t>(dit->emb_txt_len) * 5120u);
-        if (!copy_tensor_f32(mf.data, db, tm, ckey, dit->default_txt_f32.size(), dit->default_txt_f32.data())) {
-            fdit_seedvr2_dit_destroy(dit);
-            return FDIT_SVR2_ERR_FORMAT;
-        }
-    } else {
-        fdit_seedvr2_dit_destroy(dit);
+    if (itc == tm.end() || itc->second.shape.size() != 2 || itc->second.shape[1] != 5120) {
+        return FDIT_SVR2_ERR_FORMAT;
+    }
+    const int64_t cond_rows = itc->second.shape[0];
+    const size_t cond_bs = dt_bytes(itc->second.dtype);
+    if (cond_rows < 1 || cond_rows > kMaxTxtLen || cond_bs < 2u || itc->second.end < itc->second.begin) {
+        return FDIT_SVR2_ERR_FORMAT;
+    }
+    const uint64_t cond_elems = static_cast<uint64_t>(cond_rows) * 5120ULL;
+    if ((itc->second.end - itc->second.begin) != cond_elems * static_cast<uint64_t>(cond_bs)) {
+        return FDIT_SVR2_ERR_FORMAT;
+    }
+    dit->emb_txt_len = static_cast<int32_t>(cond_rows);
+    dit->default_txt_f32.resize(static_cast<size_t>(cond_elems));
+    if (!copy_tensor_f32(mf.data, db, tm, ckey, dit->default_txt_f32.size(), dit->default_txt_f32.data())) {
         return FDIT_SVR2_ERR_FORMAT;
     }
 
@@ -1564,13 +1667,12 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
         !copy_tensor_f32(mf.data, db, tm, "emb_in.proj_hid.weight", dit->time_emb.w_hid.size(), dit->time_emb.w_hid.data()) ||
         !copy_tensor_f32(mf.data, db, tm, "emb_in.proj_hid.bias",   dit->time_emb.b_hid.size(), dit->time_emb.b_hid.data()) ||
         !copy_tensor_f32(mf.data, db, tm, "emb_in.proj_out.bias",   dit->time_emb.b_out.size(), dit->time_emb.b_out.data())) {
-        fdit_seedvr2_dit_destroy(dit);
         return FDIT_SVR2_ERR_FORMAT;
     }
     auto iteo = tm.find("emb_in.proj_out.weight");
     if (iteo == tm.end() || (iteo->second.dtype != "F16" && iteo->second.dtype != "BF16") ||
+        iteo->second.end < iteo->second.begin ||
         (iteo->second.end - iteo->second.begin) != static_cast<uint64_t>(6 * D) * D * 2u) {
-        fdit_seedvr2_dit_destroy(dit);
         return FDIT_SVR2_ERR_FORMAT;
     }
     dit->time_emb.w_out_dt = iteo->second.dtype;
@@ -1594,7 +1696,7 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
     const size_t o_onw = dit->has_out_norm ? salloc(static_cast<size_t>(D) * 4u) : 0u;
     const size_t o_osc = dit->has_out_norm ? salloc(static_cast<size_t>(D) * 4u) : 0u;
     const size_t o_osh = dit->has_out_norm ? salloc(static_cast<size_t>(D) * 4u) : 0u;
-    const size_t o_rfq = salloc(32u * 4u);
+    const size_t o_rfq = salloc(sizeof(dit->rope_lut.f));
     const size_t o_emb = salloc(static_cast<size_t>(6 * D) * 4u);
     const size_t o_ms  = salloc(static_cast<size_t>(D) * 4u);
     const size_t o_mc  = salloc(static_cast<size_t>(D) * 4u);
@@ -1604,11 +1706,16 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
     const size_t o_mgt = salloc(static_cast<size_t>(D) * 4u);
 
     auto load_bf16_mat = [&](const std::string& k, int32_t rows, int32_t cols, int32_t cols_pad, size_t off) -> bool {
+        if (rows < 0 || cols < 0 || cols_pad < cols) return false;
         auto it = tm.find(k);
         if (it == tm.end()) return false;
         const auto& ti = it->second;
         const size_t bs = dt_bytes(ti.dtype);
-        if (bs < 2u || (ti.end - ti.begin) != static_cast<uint64_t>(rows) * cols * bs) return false;
+        const uint64_t r64 = static_cast<uint64_t>(rows);
+        const uint64_t c64 = static_cast<uint64_t>(cols);
+        if (bs < 2u || ti.end < ti.begin) return false;
+        if (r64 != 0u && c64 > (UINT64_MAX / static_cast<uint64_t>(bs)) / r64) return false;
+        if ((ti.end - ti.begin) != r64 * c64 * static_cast<uint64_t>(bs)) return false;
         uint16_t* dst = reinterpret_cast<uint16_t*>(small_h.data() + off);
         const uint8_t* src = mf.data + db + ti.begin;
         for (int32_t r = 0; r < rows; ++r) {
@@ -1626,24 +1733,21 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
         !copy_tensor_f32(mf.data, db, tm, "txt_in.bias",       D, reinterpret_cast<float*>(small_h.data() + o_tib)) ||
         !load_bf16_mat("vid_out.proj.weight", 64, D, D, o_vow) ||
         !copy_tensor_f32(mf.data, db, tm, "vid_out.proj.bias", 64, reinterpret_cast<float*>(small_h.data() + o_vob))) {
-        fdit_seedvr2_dit_destroy(dit);
         return FDIT_SVR2_ERR_FORMAT;
     }
     if (dit->has_out_norm) {
         if (!copy_tensor_f32(mf.data, db, tm, "vid_out_norm.weight",   D, reinterpret_cast<float*>(small_h.data() + o_onw)) ||
             !copy_tensor_f32(mf.data, db, tm, "vid_out_ada.out_scale", D, reinterpret_cast<float*>(small_h.data() + o_osc)) ||
             !copy_tensor_f32(mf.data, db, tm, "vid_out_ada.out_shift", D, reinterpret_cast<float*>(small_h.data() + o_osh))) {
-            fdit_seedvr2_dit_destroy(dit);
             return FDIT_SVR2_ERR_FORMAT;
         }
     }
 
-    memcpy(small_h.data() + o_rfq, dit->rope_lut.f, 32u * sizeof(float));
+    memcpy(small_h.data() + o_rfq, dit->rope_lut.f, sizeof(dit->rope_lut.f));
 
     dit->small_arena_bytes = align_up(small_h.size());
     if (cudaMalloc(&dit->small_arena, dit->small_arena_bytes) != cudaSuccess ||
         cudaMemcpy(dit->small_arena, small_h.data(), small_h.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
-        fdit_seedvr2_dit_destroy(dit);
         return FDIT_SVR2_ERR_OOM;
     }
     uint8_t* sb = static_cast<uint8_t*>(dit->small_arena);
@@ -1687,13 +1791,14 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
         size_t free_b = 0u, total_b = 0u;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             const size_t reserve = 2048ULL * 1024ULL * 1024ULL;
-            if (free_b >= total_blk_bytes + reserve) {
+            if (free_b >= reserve && free_b - reserve >= total_blk_bytes) {
                 res_n = dit->num_layers;
             } else {
                 const size_t stream_buf = 2u * align_up(max_blk_bytes);
-                size_t budget = (free_b > reserve + stream_buf) ? (free_b - reserve - stream_buf) : 0u;
+                const size_t budget = (free_b > reserve && free_b - reserve > stream_buf)
+                                          ? (free_b - reserve - stream_buf) : 0u;
                 size_t used = 0u;
-                while (res_n < dit->num_layers && used + dit->layouts[res_n].total_bytes <= budget) {
+                while (res_n < dit->num_layers && dit->layouts[res_n].total_bytes <= budget - used) {
                     used += dit->layouts[res_n].total_bytes;
                     ++res_n;
                 }
@@ -1718,7 +1823,6 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
         } else {
             auto pb = std::make_unique<fdit::PinnedHostBlock>();
             if (pb->alloc(bl.total_bytes) != cudaSuccess) {
-                fdit_seedvr2_dit_destroy(dit);
                 return FDIT_SVR2_ERR_OOM;
             }
             dst = static_cast<uint8_t*>(pb->ptr);
@@ -1733,7 +1837,6 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
                  pack_branch(dst, bl.txt, mf.data, db, tm, i, "txt", D, dit->mlp_hidden, dit->is_swiglu, dit->has_mlp_bias);
         }
         if (!ok) {
-            fdit_seedvr2_dit_destroy(dit);
             return FDIT_SVR2_ERR_FORMAT;
         }
         if (i < res_n) {
@@ -1741,7 +1844,6 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
             if (cudaMalloc(&dp, bl.total_bytes) != cudaSuccess ||
                 cudaMemcpy(dp, dst, bl.total_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                 if (dp) cudaFree(dp);
-                fdit_seedvr2_dit_destroy(dit);
                 return FDIT_SVR2_ERR_OOM;
             }
             dit->resident_dev[i] = dp;
@@ -1752,7 +1854,6 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
     size_t streamer_bytes = 0u;
     if (res_n < dit->num_layers) {
         if (dit->streamer.init(max_blk_bytes) != cudaSuccess) {
-            fdit_seedvr2_dit_destroy(dit);
             return FDIT_SVR2_ERR_OOM;
         }
         streamer_bytes = 2u * dit->streamer.slot_bytes();
@@ -1772,8 +1873,13 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
     dit->stats.resident_blocks = res_n;
     dit->stats.streamed_blocks = dit->num_layers - res_n;
     dit->stats.txt_len = dit->emb_txt_len;
-    *out_dit = dit;
+    *out_dit = dit.release();
     return FDIT_SVR2_OK;
+    } catch (const std::bad_alloc&) {
+        return FDIT_SVR2_ERR_OOM;
+    } catch (...) {
+        return FDIT_SVR2_ERR_CUDA;
+    }
 }
 
 FDIT_API void fdit_seedvr2_dit_set_attn_mode(FditSeedVr2Dit* dit, int32_t attn_mode) {
@@ -1795,12 +1901,15 @@ FDIT_API int32_t fdit_seedvr2_dit_forward_f32(
 {
     if (!dit || !x_t_nchw_f32_host || !z_cond_nchw_f32_host || !out_vel_nchw_f32_host)
         return FDIT_SVR2_ERR_ARG;
-    if (lat_h <= 0 || lat_w <= 0 || (lat_h & 1) != 0 || (lat_w & 1) != 0)
+    if (lat_h <= 0 || lat_w <= 0 || lat_h > kMaxLatDim || lat_w > kMaxLatDim ||
+        (lat_h & 1) != 0 || (lat_w & 1) != 0)
         return FDIT_SVR2_ERR_ARG;
+    if (!std::isfinite(timestep)) return FDIT_SVR2_ERR_ARG;
     const float* txt_src = optional_txt_f32_host ? optional_txt_f32_host : dit->default_txt_f32.data();
     const int32_t txt_len = optional_txt_f32_host ? optional_txt_len : dit->emb_txt_len;
-    if (txt_len <= 0) return FDIT_SVR2_ERR_ARG;
+    if (txt_len <= 0 || txt_len > kMaxTxtLen) return FDIT_SVR2_ERR_ARG;
 
+    try {
     const double t0 = now_ms();
     const int32_t ph = lat_h / 2;
     const int32_t pw = lat_w / 2;
@@ -1828,6 +1937,7 @@ FDIT_API int32_t fdit_seedvr2_dit_forward_f32(
     /* Evaluate TimeEmbedding in FP32 on CPU & upload [6*D] floats. */
     std::vector<float> emb_h;
     dit->time_emb.eval(timestep, emb_h);
+    SyncOnErr sync_guard{stream, nullptr, true, false};
     cudaError_t ce = cudaMemcpyAsync(dit->d_emb, emb_h.data(), static_cast<size_t>(6 * D) * 4u,
                                      cudaMemcpyHostToDevice, stream);
     if (ce != cudaSuccess) return FDIT_SVR2_ERR_CUDA;
@@ -1847,8 +1957,10 @@ FDIT_API int32_t fdit_seedvr2_dit_forward_f32(
         if (ce == cudaSuccess) {
             svr2_add_bias_bf16_kernel<<<div_up_u32(static_cast<int64_t>(txt_len) * (D >> 3), 256), 256, 0, stream>>>(
                 sc.txt, dit->d_txt_in_b, txt_len, D);
-            ce = cudaStreamSynchronize(stream);
+            ce = cudaGetLastError();
         }
+        const cudaError_t sc_ce = cudaStreamSynchronize(stream);
+        if (ce == cudaSuccess) ce = sc_ce;
         cudaFree(d_tin);
         if (ce != cudaSuccess) return FDIT_SVR2_ERR_CUDA;
     }
@@ -1877,7 +1989,7 @@ FDIT_API int32_t fdit_seedvr2_dit_forward_f32(
                 }
                 dst[132] = dst[133] = dst[134] = dst[135] = 0u;
             }
-            /* Reuse sc.chunk_big as temporary patch upload buffer (m * 136 << s_attn * 3*D!). */
+            /* Reuse sc.chunk_big as temporary patch upload buffer (m * 136 << big_elems). */
             ce = cudaMemcpyAsync(sc.chunk_big, pin_h.data(), static_cast<size_t>(m) * 136u * 2u,
                                  cudaMemcpyHostToDevice, stream);
             if (ce == cudaSuccess) {
@@ -1888,8 +2000,10 @@ FDIT_API int32_t fdit_seedvr2_dit_forward_f32(
             if (ce == cudaSuccess) {
                 svr2_add_bias_bf16_kernel<<<div_up_u32(static_cast<int64_t>(m) * (D >> 3), 256), 256, 0, stream>>>(
                     sc.vid + static_cast<size_t>(t0_p) * D, dit->d_vid_in_b, m, D);
-                ce = cudaStreamSynchronize(stream);
+                ce = cudaGetLastError();
             }
+            const cudaError_t sc_ce = cudaStreamSynchronize(stream);
+            if (ce == cudaSuccess) ce = sc_ce;
             if (ce != cudaSuccess) return FDIT_SVR2_ERR_CUDA;
         }
     }
@@ -1933,11 +2047,14 @@ FDIT_API int32_t fdit_seedvr2_dit_forward_f32(
     };
     auto batches_even = make_batches(wins_even);
     auto batches_odd  = make_batches(wins_odd);
+    /* Drain stream before batches_even / batches_odd unwind on any early error or throw! */
+    SyncOnErr batch_sync_guard{stream, &dit->streamer, true, false};
 
     /* Prime async double-buffered streamer if any blocks are streamed. */
     const int32_t res_n = dit->resident_count;
     if (res_n < dit->num_layers) {
         dit->streamer.reset_idle();
+        batch_sync_guard.streamer_active = true;
         ce = dit->streamer.prefetch(0, dit->streamed_host[0]->ptr, dit->layouts[res_n].total_bytes);
         if (ce != cudaSuccess) return FDIT_SVR2_ERR_CUDA;
     }
@@ -2170,7 +2287,8 @@ FDIT_API int32_t fdit_seedvr2_dit_forward_f32(
                 ce = cudaMemcpyAsync(pout_h.data(), sc.chunk_big, static_cast<size_t>(m) * 64u * 2u,
                                      cudaMemcpyDeviceToHost, stream);
             }
-            if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+            const cudaError_t sc_ce = cudaStreamSynchronize(stream);
+            if (ce == cudaSuccess) ce = sc_ce;
             if (ce != cudaSuccess) return FDIT_SVR2_ERR_CUDA;
 
             for (int32_t r = 0; r < m; ++r) {
@@ -2191,11 +2309,18 @@ FDIT_API int32_t fdit_seedvr2_dit_forward_f32(
         }
     }
 
+    batch_sync_guard.armed = false;
+    sync_guard.armed = false;
     if (res_n < dit->num_layers) dit->streamer.reset_idle();
     dit->stats.last_forward_ms = now_ms() - t0;
     dit->stats.last_num_windows_even = static_cast<int32_t>(wins_even.size());
     dit->stats.last_num_windows_odd  = static_cast<int32_t>(wins_odd.size());
     return FDIT_SVR2_OK;
+    } catch (const std::bad_alloc&) {
+        return FDIT_SVR2_ERR_OOM;
+    } catch (...) {
+        return FDIT_SVR2_ERR_CUDA;
+    }
 }
 
 FDIT_API int32_t fdit_seedvr2_dit_get_stats(const FditSeedVr2Dit* dit, FditSeedVr2DitStats* out_stats) {
@@ -2229,13 +2354,26 @@ FDIT_API int32_t fdit_seedvr2_color_fix_f32(
     float* out_nchw_f32_host,
     cudaStream_t stream)
 {
-    if (!content_nchw_f32_host || !out_nchw_f32_host || height <= 0 || width <= 0)
+    if (!content_nchw_f32_host || !out_nchw_f32_host ||
+        height <= 0 || width <= 0 || height > kMaxImgDim || width > kMaxImgDim)
         return FDIT_SVR2_ERR_ARG;
+
+    try {
     const size_t plane = static_cast<size_t>(height) * static_cast<size_t>(width);
+    const size_t total_bytes = 3u * plane * sizeof(float);
+
+    if (out_nchw_f32_host != content_nchw_f32_host &&
+        ptr_ranges_overlap(out_nchw_f32_host, total_bytes, content_nchw_f32_host, total_bytes)) {
+        return FDIT_SVR2_ERR_ARG;
+    }
+    if (style_nchw_f32_host != nullptr &&
+        ptr_ranges_overlap(out_nchw_f32_host, total_bytes, style_nchw_f32_host, total_bytes)) {
+        return FDIT_SVR2_ERR_ARG;
+    }
 
     if (method == FDIT_SVR2_COLOR_NONE) {
         if (out_nchw_f32_host != content_nchw_f32_host) {
-            memcpy(out_nchw_f32_host, content_nchw_f32_host, 3u * plane * sizeof(float));
+            memcpy(out_nchw_f32_host, content_nchw_f32_host, total_bytes);
         }
         return FDIT_SVR2_OK;
     }
@@ -2252,29 +2390,43 @@ FDIT_API int32_t fdit_seedvr2_color_fix_f32(
             const float* sp = style_nchw_f32_host   + ch * plane;
             float*       op = out_nchw_f32_host     + ch * plane;
             double cm = 0.0, sm = 0.0;
-            for (size_t i = 0; i < plane; ++i) { cm += cp[i]; sm += sp[i]; }
+            for (size_t i = 0; i < plane; ++i) {
+                const float cv_f = cp[i];
+                const float sv_f = sp[i];
+                cm += std::isfinite(cv_f) ? static_cast<double>(cv_f) : 0.0;
+                sm += std::isfinite(sv_f) ? static_cast<double>(sv_f) : 0.0;
+            }
             cm /= static_cast<double>(plane);
             sm /= static_cast<double>(plane);
+            if (!std::isfinite(cm)) cm = 0.0;
+            if (!std::isfinite(sm)) sm = 0.0;
             double cv = 0.0, sv = 0.0;
             for (size_t i = 0; i < plane; ++i) {
-                const double dc = cp[i] - cm;
-                const double ds = sp[i] - sm;
+                const float cv_f = cp[i];
+                const float sv_f = sp[i];
+                const double dc = (std::isfinite(cv_f) ? static_cast<double>(cv_f) : 0.0) - cm;
+                const double ds = (std::isfinite(sv_f) ? static_cast<double>(sv_f) : 0.0) - sm;
                 cv += dc * dc;
                 sv += ds * ds;
             }
-            const double cstd = sqrt(cv / static_cast<double>(plane) + eps);
-            const double sstd = sqrt(sv / static_cast<double>(plane) + eps);
-            const float scale = static_cast<float>(sstd / cstd);
-            const float shift = static_cast<float>(sm - cm * (sstd / cstd));
+            const double cvar = (std::isfinite(cv) && cv >= 0.0) ? (cv / static_cast<double>(plane)) : 0.0;
+            const double svar = (std::isfinite(sv) && sv >= 0.0) ? (sv / static_cast<double>(plane)) : 0.0;
+            const double cstd = sqrt(cvar + eps);
+            const double sstd = sqrt(svar + eps);
+            const double ratio = (std::isfinite(cstd) && std::isfinite(sstd) && cstd > 0.0) ? (sstd / cstd) : 1.0;
+            const float scale = std::isfinite(ratio) ? static_cast<float>(ratio) : 1.0f;
+            const double sh_d = sm - cm * ratio;
+            const float shift = std::isfinite(sh_d) ? static_cast<float>(sh_d) : 0.0f;
             for (size_t i = 0; i < plane; ++i) {
-                float v = cp[i] * scale + shift;
-                op[i] = std::min(1.0f, std::max(-1.0f, v));
+                const float x = std::isfinite(cp[i]) ? cp[i] : 0.0f;
+                op[i] = clamp11_safe(x * scale + shift);
             }
         }
         return FDIT_SVR2_OK;
     }
 
     if (method == FDIT_SVR2_COLOR_LAB) {
+        if (!std::isfinite(lab_lum_weight)) return FDIT_SVR2_ERR_ARG;
         const float lw = (lab_lum_weight < 0.0f) ? 0.8f : std::min(1.0f, lab_lum_weight);
         /* Step 1: exact wavelet_reconstruction first! */
         std::vector<float> wav(3u * plane);
@@ -2287,13 +2439,13 @@ FDIT_API int32_t fdit_seedvr2_color_fix_f32(
         const float *wr = wav.data(), *wg = wr + plane, *wb = wg + plane;
         const float *sr = style_nchw_f32_host, *sg = sr + plane, *sbl = sg + plane;
         for (size_t i = 0; i < plane; ++i) {
-            const float r0 = std::min(1.0f, std::max(0.0f, (wr[i] + 1.0f) * 0.5f));
-            const float g0 = std::min(1.0f, std::max(0.0f, (wg[i] + 1.0f) * 0.5f));
-            const float b0 = std::min(1.0f, std::max(0.0f, (wb[i] + 1.0f) * 0.5f));
+            const float r0 = clamp01_safe((wr[i] + 1.0f) * 0.5f);
+            const float g0 = clamp01_safe((wg[i] + 1.0f) * 0.5f);
+            const float b0 = clamp01_safe((wb[i] + 1.0f) * 0.5f);
             rgb01_to_lab(r0, g0, b0, cL[i], ca[i], cb[i]);
-            const float r1 = std::min(1.0f, std::max(0.0f, (sr[i]  + 1.0f) * 0.5f));
-            const float g1 = std::min(1.0f, std::max(0.0f, (sg[i]  + 1.0f) * 0.5f));
-            const float b1 = std::min(1.0f, std::max(0.0f, (sbl[i] + 1.0f) * 0.5f));
+            const float r1 = clamp01_safe((sr[i]  + 1.0f) * 0.5f);
+            const float g1 = clamp01_safe((sg[i]  + 1.0f) * 0.5f);
+            const float b1 = clamp01_safe((sbl[i] + 1.0f) * 0.5f);
             rgb01_to_lab(r1, g1, b1, sL[i], sa[i], sb[i]);
         }
         wav.clear(); wav.shrink_to_fit();
@@ -2321,6 +2473,11 @@ FDIT_API int32_t fdit_seedvr2_color_fix_f32(
     }
 
     return FDIT_SVR2_ERR_ARG;
+    } catch (const std::bad_alloc&) {
+        return FDIT_SVR2_ERR_OOM;
+    } catch (...) {
+        return FDIT_SVR2_ERR_CUDA;
+    }
 }
 
 /* ============================================================================
@@ -2357,21 +2514,34 @@ FDIT_API int32_t fdit_seedvr2_upscale_rgb8(
 {
     if (!dit_safetensors_path || !vae_safetensors_path || !in_rgb8_hwc_host || !out_rgb8_hwc_host)
         return FDIT_SVR2_ERR_ARG;
-    if (in_width < 2 || in_height < 2) return FDIT_SVR2_ERR_ARG;
+    if (in_width < 2 || in_height < 2 || in_width > kMaxImgDim || in_height > kMaxImgDim)
+        return FDIT_SVR2_ERR_ARG;
+
+    try {
+    struct VaeDeleter {
+        void operator()(FditSeedVr2Vae* p) const noexcept { fdit_seedvr2_vae_destroy(p); }
+    };
+    struct DitDeleter {
+        void operator()(FditSeedVr2Dit* p) const noexcept { fdit_seedvr2_dit_destroy(p); }
+    };
 
     FditSeedVr2UpscaleParams p{};
     fdit_seedvr2_upscale_default_params(&p);
     if (params_in) p = *params_in;
 
+    if (!std::isfinite(p.noise_scale)) return FDIT_SVR2_ERR_ARG;
+    if (p.color_fix == FDIT_SVR2_COLOR_LAB && !std::isfinite(p.lab_lum_weight)) return FDIT_SVR2_ERR_ARG;
+
     const int32_t tw = (p.target_width  > 0) ? p.target_width  : in_width;
     const int32_t th = (p.target_height > 0) ? p.target_height : in_height;
-    if (tw < 2 || th < 2) return FDIT_SVR2_ERR_ARG;
+    if (tw < 2 || th < 2 || tw > kMaxImgDim || th > kMaxImgDim) return FDIT_SVR2_ERR_ARG;
     const int32_t ow = tw & ~1; /* exact nodes_seedvr.py:219-221 floor to even */
     const int32_t oh = th & ~1;
     const int32_t pw = (tw + 15) & ~15;
     const int32_t ph = (th + 15) & ~15;
     const int32_t lat_w = pw / 8;
     const int32_t lat_h = ph / 8;
+    if (lat_w > kMaxLatDim || lat_h > kMaxLatDim) return FDIT_SVR2_ERR_ARG;
     const float noise_scale = (p.noise_scale > 0.0f) ? p.noise_scale : 1.0f;
 
     FditSeedVr2UpscaleStats st{};
@@ -2409,19 +2579,19 @@ FDIT_API int32_t fdit_seedvr2_upscale_rgb8(
     const size_t lat_n = 16u * static_cast<size_t>(lat_h) * lat_w;
     std::vector<float> z_cond(lat_n);
     {
-        FditSeedVr2Vae* enc = nullptr;
-        int32_t rc = fdit_seedvr2_vae_create(vae_safetensors_path, FDIT_SVR2_VAE_LOAD_ENC, &enc);
+        FditSeedVr2Vae* enc_raw = nullptr;
+        int32_t rc = fdit_seedvr2_vae_create(vae_safetensors_path, FDIT_SVR2_VAE_LOAD_ENC, &enc_raw);
         if (rc != FDIT_SVR2_OK) return rc;
+        std::unique_ptr<FditSeedVr2Vae, VaeDeleter> enc(enc_raw);
         FditSeedVr2VaeStats vs{};
-        fdit_seedvr2_vae_get_stats(enc, &vs);
+        fdit_seedvr2_vae_get_stats(enc.get(), &vs);
         st.vae_enc_load_ms = vs.load_ms;
-        rc = fdit_seedvr2_vae_encode_f32(enc, pad_raw.data(), ph, pw,
+        rc = fdit_seedvr2_vae_encode_f32(enc.get(), pad_raw.data(), ph, pw,
                                          p.vae_enc_tile_px, p.vae_enc_overlap_px,
                                          z_cond.data(), nullptr, stream);
-        fdit_seedvr2_vae_get_stats(enc, &vs);
+        fdit_seedvr2_vae_get_stats(enc.get(), &vs);
         st.vae_enc_ms = vs.last_encode_ms;
         st.peak_vram_enc_bytes = vs.enc_weights_vram_bytes + vs.peak_scratch_vram_bytes;
-        fdit_seedvr2_vae_destroy(enc);
         if (rc != FDIT_SVR2_OK) return rc;
     }
     pad_raw.clear(); pad_raw.shrink_to_fit();
@@ -2439,20 +2609,20 @@ FDIT_API int32_t fdit_seedvr2_upscale_rgb8(
         dc.mlp_chunk_tokens = p.mlp_chunk_tokens;
         dc.attn_chunk_tokens = p.attn_chunk_tokens;
 
-        FditSeedVr2Dit* dit = nullptr;
-        int32_t rc = fdit_seedvr2_dit_create(dit_safetensors_path, &dc, &dit);
+        FditSeedVr2Dit* dit_raw = nullptr;
+        int32_t rc = fdit_seedvr2_dit_create(dit_safetensors_path, &dc, &dit_raw);
         if (rc != FDIT_SVR2_OK) return rc;
-        rc = fdit_seedvr2_dit_forward_f32(dit, x_1.data(), z_cond.data(), lat_h, lat_w,
+        std::unique_ptr<FditSeedVr2Dit, DitDeleter> dit(dit_raw);
+        rc = fdit_seedvr2_dit_forward_f32(dit.get(), x_1.data(), z_cond.data(), lat_h, lat_w,
                                           FDIT_SVR2_DEFAULT_T, nullptr, 0, vel.data(), stream);
         FditSeedVr2DitStats ds{};
-        fdit_seedvr2_dit_get_stats(dit, &ds);
+        fdit_seedvr2_dit_get_stats(dit.get(), &ds);
         st.dit_load_ms = ds.load_ms;
         st.dit_forward_ms = ds.last_forward_ms;
         st.dit_arch = ds.arch;
         st.resident_blocks = ds.resident_blocks;
         st.streamed_blocks = ds.streamed_blocks;
         st.peak_vram_dit_bytes = ds.weights_vram_bytes + ds.streamer_vram_bytes + ds.scratch_vram_bytes;
-        fdit_seedvr2_dit_destroy(dit);
         if (rc != FDIT_SVR2_OK) return rc;
     }
     z_cond.clear(); z_cond.shrink_to_fit();
@@ -2466,11 +2636,12 @@ FDIT_API int32_t fdit_seedvr2_upscale_rgb8(
     std::vector<float> dec_raw;
     if (p.color_fix != FDIT_SVR2_COLOR_NONE) dec_raw.resize(3u * t_plane);
     {
-        FditSeedVr2Vae* dec = nullptr;
-        int32_t rc = fdit_seedvr2_vae_create(vae_safetensors_path, FDIT_SVR2_VAE_LOAD_DEC, &dec);
+        FditSeedVr2Vae* dec_raw_h = nullptr;
+        int32_t rc = fdit_seedvr2_vae_create(vae_safetensors_path, FDIT_SVR2_VAE_LOAD_DEC, &dec_raw_h);
         if (rc != FDIT_SVR2_OK) return rc;
+        std::unique_ptr<FditSeedVr2Vae, VaeDeleter> dec(dec_raw_h);
         FditSeedVr2VaeStats vs{};
-        fdit_seedvr2_vae_get_stats(dec, &vs);
+        fdit_seedvr2_vae_get_stats(dec.get(), &vs);
         st.vae_dec_load_ms = vs.load_ms;
 
         struct UnpadCtx {
@@ -2491,16 +2662,18 @@ FDIT_API int32_t fdit_seedvr2_upscale_rgb8(
                     float* d1 = d0 + c->t_plane;
                     float* d2 = d1 + c->t_plane;
                     for (int32_t x = 0; x < c->tw; ++x) {
+                        const size_t x3 = static_cast<size_t>(x) * 3u;
                         /* Clamp decoded image to [-1, 1] matching ComfyUI IMAGE [0,1] -> 2x-1 boundary. */
-                        d0[x] = std::min(1.0f, std::max(-1.0f, sp[x * 3 + 0]));
-                        d1[x] = std::min(1.0f, std::max(-1.0f, sp[x * 3 + 1]));
-                        d2[x] = std::min(1.0f, std::max(-1.0f, sp[x * 3 + 2]));
+                        d0[x] = clamp11_safe(sp[x3 + 0u]);
+                        d1[x] = clamp11_safe(sp[x3 + 1u]);
+                        d2[x] = clamp11_safe(sp[x3 + 2u]);
                     }
                 } else {
                     if (y >= c->oh) break;
                     uint8_t* dp = c->out_rgb8 + static_cast<size_t>(y) * c->ow * 3u;
-                    for (int32_t x = 0; x < c->ow * 3; ++x) {
-                        float v = std::min(1.0f, std::max(0.0f, (sp[x] + 1.0f) * 0.5f));
+                    const size_t ow3 = static_cast<size_t>(c->ow) * 3u;
+                    for (size_t x = 0; x < ow3; ++x) {
+                        const float v = clamp01_safe((sp[x] + 1.0f) * 0.5f);
                         dp[x] = static_cast<uint8_t>(lroundf(v * 255.0f));
                     }
                 }
@@ -2508,13 +2681,12 @@ FDIT_API int32_t fdit_seedvr2_upscale_rgb8(
             return FDIT_SVR2_OK;
         };
 
-        rc = fdit_seedvr2_vae_decode_stream(dec, x_1.data(), lat_h, lat_w,
+        rc = fdit_seedvr2_vae_decode_stream(dec.get(), x_1.data(), lat_h, lat_w,
                                             p.vae_dec_tile_lat, p.vae_dec_overlap_lat,
                                             ucb, &uctx, stream);
-        fdit_seedvr2_vae_get_stats(dec, &vs);
+        fdit_seedvr2_vae_get_stats(dec.get(), &vs);
         st.vae_dec_ms = vs.last_decode_ms;
         st.peak_vram_dec_bytes = vs.dec_weights_vram_bytes + vs.peak_scratch_vram_bytes;
-        fdit_seedvr2_vae_destroy(dec);
         if (rc != FDIT_SVR2_OK) return rc;
     }
     x_1.clear(); x_1.shrink_to_fit();
@@ -2533,12 +2705,13 @@ FDIT_API int32_t fdit_seedvr2_upscale_rgb8(
             uint8_t* dp = out_rgb8_hwc_host + static_cast<size_t>(y) * ow * 3u;
             const size_t row = static_cast<size_t>(y) * tw;
             for (int32_t x = 0; x < ow; ++x) {
-                const float vr = std::min(1.0f, std::max(0.0f, (r0[row + x] + 1.0f) * 0.5f));
-                const float vg = std::min(1.0f, std::max(0.0f, (r1[row + x] + 1.0f) * 0.5f));
-                const float vb = std::min(1.0f, std::max(0.0f, (r2[row + x] + 1.0f) * 0.5f));
-                dp[x * 3 + 0] = static_cast<uint8_t>(lroundf(vr * 255.0f));
-                dp[x * 3 + 1] = static_cast<uint8_t>(lroundf(vg * 255.0f));
-                dp[x * 3 + 2] = static_cast<uint8_t>(lroundf(vb * 255.0f));
+                const size_t x3 = static_cast<size_t>(x) * 3u;
+                const float vr = clamp01_safe((r0[row + x] + 1.0f) * 0.5f);
+                const float vg = clamp01_safe((r1[row + x] + 1.0f) * 0.5f);
+                const float vb = clamp01_safe((r2[row + x] + 1.0f) * 0.5f);
+                dp[x3 + 0u] = static_cast<uint8_t>(lroundf(vr * 255.0f));
+                dp[x3 + 1u] = static_cast<uint8_t>(lroundf(vg * 255.0f));
+                dp[x3 + 2u] = static_cast<uint8_t>(lroundf(vb * 255.0f));
             }
         }
     }
@@ -2549,6 +2722,11 @@ FDIT_API int32_t fdit_seedvr2_upscale_rgb8(
     st.total_ms = now_ms() - t_all;
     if (out_stats) *out_stats = st;
     return FDIT_SVR2_OK;
+    } catch (const std::bad_alloc&) {
+        return FDIT_SVR2_ERR_OOM;
+    } catch (...) {
+        return FDIT_SVR2_ERR_CUDA;
+    }
 }
 
 } /* extern "C" */

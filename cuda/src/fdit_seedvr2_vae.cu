@@ -23,6 +23,7 @@
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -33,6 +34,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <exception>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -48,6 +51,23 @@ constexpr size_t  kAlign256  = 256u;
 constexpr size_t  kIm2ColCap = 32u * 1024u * 1024u;
 constexpr size_t  kLtWsBytes = 8u * 1024u * 1024u;
 constexpr int32_t kAttnTile  = 512;
+constexpr int32_t kMaxImgDim = 32768;
+constexpr int32_t kMaxLatDim = 4096;
+constexpr int32_t kMaxConvKt = 16;
+
+static inline bool mul_u64_checked(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a != 0u && b > UINT64_MAX / a) return false;
+    out = a * b;
+    return true;
+}
+
+struct VaeSyncOnErr {
+    cudaStream_t stream = nullptr;
+    bool armed = false;
+    ~VaeSyncOnErr() {
+        if (armed) (void)cudaStreamSynchronize(stream);
+    }
+};
 
 static inline size_t align_up(size_t x, size_t a = kAlign256) {
     return (x + a - 1u) & ~(a - 1u);
@@ -153,9 +173,15 @@ __device__ __forceinline__ float vae_warp_sum_f32(float v) {
 }
 
 __device__ __forceinline__ __half vae_f32_to_f16_sat(float v) {
-    if (v > 65504.0f) v = 65504.0f;
+    if (!isfinite(v)) v = (v > 0.0f) ? 65504.0f : ((v < 0.0f) ? -65504.0f : 0.0f);
+    else if (v > 65504.0f) v = 65504.0f;
     else if (v < -65504.0f) v = -65504.0f;
     return __float2half_rn(v);
+}
+
+__device__ __forceinline__ float vae_silu_safe(float x) {
+    if (!isfinite(x)) return (x > 0.0f) ? x : 0.0f;
+    return x / (1.0f + expf(-x));
 }
 
 /* Deterministic single-CTA-per-group FP64 GroupNorm(32) moments on NHWC FP16 [HW, C].
@@ -222,9 +248,10 @@ __global__ static void svr2_vae_gn32_stats_kernel(
         bq = vae_warp_sum_f64(bq);
         if (lane == 0) {
             const double n = static_cast<double>(hw) * static_cast<double>(cpg);
-            const double mean = (n > 0.0) ? (bs / n) : 0.0;
+            double mean = (n > 0.0) ? (bs / n) : 0.0;
             double var = (n > 0.0) ? (bq / n - mean * mean) : 0.0;
-            if (var < 0.0) var = 0.0;
+            if (!isfinite(mean)) mean = 0.0;
+            if (!isfinite(var) || var < 0.0) var = 0.0;
             out_mean[g] = static_cast<float>(mean);
             out_inv_std[g] = static_cast<float>(1.0 / sqrt(var + static_cast<double>(eps)));
         }
@@ -267,10 +294,10 @@ __global__ static void svr2_vae_gn32_apply_kernel(
     float v2 = fmaf((f1.x - mu) * is, gv.z, bv.z);
     float v3 = fmaf((f1.y - mu) * is, gv.w, bv.w);
     if constexpr (APPLY_SILU) {
-        v0 = v0 / (1.0f + expf(-v0));
-        v1 = v1 / (1.0f + expf(-v1));
-        v2 = v2 / (1.0f + expf(-v2));
-        v3 = v3 / (1.0f + expf(-v3));
+        v0 = vae_silu_safe(v0);
+        v1 = vae_silu_safe(v1);
+        v2 = vae_silu_safe(v2);
+        v3 = vae_silu_safe(v3);
     }
     const __half2 o0 = __halves2half2(vae_f32_to_f16_sat(v0), vae_f32_to_f16_sat(v1));
     const __half2 o1 = __halves2half2(vae_f32_to_f16_sat(v2), vae_f32_to_f16_sat(v3));
@@ -508,11 +535,12 @@ __global__ static void svr2_vae_attn_online_softmax_kernel(
 
     const float prev_max = is_first ? tile_max : row_max[row];
     const float new_max = fmaxf(prev_max, tile_max);
-    const float rescale = is_first ? 0.0f : expf(prev_max - new_max);
+    const float rescale = (!is_first && isfinite(prev_max) && isfinite(new_max)) ? expf(prev_max - new_max) : 0.0f;
 
     float lsum = 0.0f;
     for (int32_t k = tid; k < bk; k += 256) {
-        const float e = expf(srow[k] - new_max);
+        const float sk = srow[k];
+        const float e = (isfinite(sk) && isfinite(new_max)) ? expf(sk - new_max) : 0.0f;
         lsum += e;
         prow[k] = __float2half_rn(e);
     }
@@ -545,7 +573,8 @@ __global__ static void svr2_vae_attn_norm_out_kernel(
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     const int32_t r = static_cast<int32_t>(idx >> 9);
-    const float inv_l = 1.0f / fmaxf(row_sum[r], 1e-12f);
+    const float rs = row_sum[r];
+    const float inv_l = isfinite(rs) ? (1.0f / fmaxf(rs, 1e-12f)) : 0.0f;
     out_f16[idx] = vae_f32_to_f16_sat(o_acc[idx] * inv_l);
 }
 
@@ -704,11 +733,15 @@ struct ArenaBuilder {
     bool add_f32(const uint8_t* file_data, uint64_t data_base,
                  const std::unordered_map<std::string, fdit::StTensorInfo>& tmap,
                  const std::string& name, int32_t count, int32_t pad_count, size_t& out_off) {
+        if (count < 0 || pad_count < count) return false;
         auto it = tmap.find(name);
         if (it == tmap.end()) return false;
         const auto& ti = it->second;
         size_t db = dtype_bytes(ti.dtype);
-        if (db == 0u || (ti.end - ti.begin) != static_cast<uint64_t>(count) * db) return false;
+        uint64_t expect_bytes = 0u;
+        if (db == 0u || ti.end < ti.begin ||
+            !mul_u64_checked(static_cast<uint64_t>(count), static_cast<uint64_t>(db), expect_bytes) ||
+            (ti.end - ti.begin) != expect_bytes) return false;
         out_off = alloc_off(static_cast<size_t>(pad_count) * sizeof(float));
         float* dst = reinterpret_cast<float*>(host.data() + out_off);
         const uint8_t* src = file_data + data_base + ti.begin;
@@ -723,27 +756,47 @@ struct ArenaBuilder {
                             const std::string& wname, const std::string& bname,
                             int32_t expect_co, int32_t expect_ci, int32_t expect_k,
                             size_t& w_off, size_t& b_off, Conv2dWeights& meta) {
+        if (expect_co <= 0 || expect_ci <= 0 || expect_k <= 0) return false;
         auto it = tmap.find(wname);
         if (it == tmap.end()) return false;
         const auto& ti = it->second;
         size_t db = dtype_bytes(ti.dtype);
-        if (db == 0u) return false;
-        int32_t co = 0, ci = 0, kt = 1, kh = 1, kw = 1;
+        if (db == 0u || ti.end < ti.begin) return false;
+        int64_t co64 = 0, ci64 = 0, kt64 = 1, kh64 = 1, kw64 = 1;
         if (ti.shape.size() == 5) {
-            co = static_cast<int32_t>(ti.shape[0]);
-            ci = static_cast<int32_t>(ti.shape[1]);
-            kt = static_cast<int32_t>(ti.shape[2]);
-            kh = static_cast<int32_t>(ti.shape[3]);
-            kw = static_cast<int32_t>(ti.shape[4]);
+            co64 = ti.shape[0];
+            ci64 = ti.shape[1];
+            kt64 = ti.shape[2];
+            kh64 = ti.shape[3];
+            kw64 = ti.shape[4];
         } else if (ti.shape.size() == 2) {
-            co = static_cast<int32_t>(ti.shape[0]);
-            ci = static_cast<int32_t>(ti.shape[1]);
+            co64 = ti.shape[0];
+            ci64 = ti.shape[1];
         } else {
             return false;
         }
-        if (co != expect_co || ci != expect_ci || kh != expect_k || kw != expect_k) return false;
-        const uint64_t n_elem = static_cast<uint64_t>(co) * ci * kt * kh * kw;
-        if ((ti.end - ti.begin) != n_elem * db) return false;
+        if (co64 != static_cast<int64_t>(expect_co) ||
+            ci64 != static_cast<int64_t>(expect_ci) ||
+            kh64 != static_cast<int64_t>(expect_k) ||
+            kw64 != static_cast<int64_t>(expect_k) ||
+            kt64 < 1 || kt64 > kMaxConvKt) {
+            return false;
+        }
+        const int32_t co = expect_co;
+        const int32_t ci = expect_ci;
+        const int32_t kt = static_cast<int32_t>(kt64);
+        const int32_t kh = expect_k;
+        const int32_t kw = expect_k;
+        uint64_t n_elem = 1u, expect_bytes = 0u;
+        if (!mul_u64_checked(n_elem, static_cast<uint64_t>(co), n_elem) ||
+            !mul_u64_checked(n_elem, static_cast<uint64_t>(ci), n_elem) ||
+            !mul_u64_checked(n_elem, static_cast<uint64_t>(kt), n_elem) ||
+            !mul_u64_checked(n_elem, static_cast<uint64_t>(kh), n_elem) ||
+            !mul_u64_checked(n_elem, static_cast<uint64_t>(kw), n_elem) ||
+            !mul_u64_checked(n_elem, static_cast<uint64_t>(db), expect_bytes) ||
+            (ti.end - ti.begin) != expect_bytes) {
+            return false;
+        }
 
         const int32_t co_pad = align8_i32(co);
         const int32_t k_pad  = align8_i32(kh * kw * ci);
@@ -787,13 +840,18 @@ struct ArenaBuilder {
         if (itw == tmap.end() || itb == tmap.end()) return false;
         const auto& tw = itw->second;
         const auto& tb = itb->second;
+        if (c <= 0 || tr <= 0) return false;
         size_t dbw = dtype_bytes(tw.dtype), dbb = dtype_bytes(tb.dtype);
         const int32_t full_co = 4 * tr * c;
-        if (dbw == 0u || dbb == 0u || tw.shape.size() != 5 ||
+        uint64_t w_elems = 0u, w_bytes = 0u, b_bytes = 0u;
+        if (dbw == 0u || dbb == 0u || tw.end < tw.begin || tb.end < tb.begin || tw.shape.size() != 5 ||
             tw.shape[0] != full_co || tw.shape[1] != c ||
             tw.shape[2] != 1 || tw.shape[3] != 1 || tw.shape[4] != 1) return false;
-        if ((tw.end - tw.begin) != static_cast<uint64_t>(full_co) * c * dbw) return false;
-        if ((tb.end - tb.begin) != static_cast<uint64_t>(full_co) * dbb) return false;
+        if (!mul_u64_checked(static_cast<uint64_t>(full_co), static_cast<uint64_t>(c), w_elems) ||
+            !mul_u64_checked(w_elems, static_cast<uint64_t>(dbw), w_bytes) ||
+            !mul_u64_checked(static_cast<uint64_t>(full_co), static_cast<uint64_t>(dbb), b_bytes)) return false;
+        if ((tw.end - tw.begin) != w_bytes) return false;
+        if ((tb.end - tb.begin) != b_bytes) return false;
 
         const int32_t co = 4 * c;
         w_off = alloc_off(static_cast<size_t>(co) * c * sizeof(uint16_t));
@@ -1106,6 +1164,7 @@ struct FditSeedVr2Vae {
 
     cudaError_t run_conv1x1(const __half* x, __half* y, const Conv2dWeights& cw,
                             const __half* res, int64_t hw, VaeScratch& sc, cudaStream_t stm) {
+        if (hw <= 0 || hw > static_cast<int64_t>(INT32_MAX)) return cudaErrorInvalidValue;
         cudaError_t ce = lt_gemm_f16_tn(
             lt, algo_cache, sc.lt_ws, kLtWsBytes, x, cw.w, y,
             static_cast<int32_t>(hw), cw.cout_pad, cw.k_pad, true, false, 1.0f, 0.0f, stm);
@@ -1192,7 +1251,10 @@ struct FditSeedVr2Vae {
     cudaError_t run_mid_attn(__half*& x, __half*& tmp1, __half*& tmp2,
                              const MidAttnWeights& aw, int32_t h, int32_t w,
                              VaeScratch& sc, cudaStream_t stm) {
-        const int32_t n = h * w;
+        if (h <= 0 || w <= 0) return cudaErrorInvalidValue;
+        const int64_t n64 = static_cast<int64_t>(h) * static_cast<int64_t>(w);
+        if (n64 > static_cast<int64_t>(INT32_MAX)) return cudaErrorInvalidValue;
+        const int32_t n = static_cast<int32_t>(n64);
         const size_t mat_bytes = static_cast<size_t>(n) * 512u * sizeof(__half);
         __half* qkv_buf = nullptr;
         /* Use im2col buffer for K & V if it fits, else tiny temporary device alloc. */
@@ -1244,7 +1306,10 @@ struct FditSeedVr2Vae {
                 ce = cudaGetLastError();
             }
         }
-        if (temp_alloc) cudaFree(qkv_buf);
+        if (temp_alloc) {
+            (void)cudaStreamSynchronize(stm);
+            cudaFree(qkv_buf);
+        }
         if (ce != cudaSuccess) return ce;
 
         ce = run_conv1x1(tmp1, tmp2, aw.to_out, x, n, sc, stm);
@@ -1350,6 +1415,11 @@ FDIT_API int32_t fdit_seedvr2_vae_create(
         return FDIT_SVR2_ERR_ARG;
     *out_vae = nullptr;
 
+    try {
+    struct VaeDeleter {
+        void operator()(FditSeedVr2Vae* p) const noexcept { fdit_seedvr2_vae_destroy(p); }
+    };
+
     const double t0 = now_ms();
     fdit::MappedFile mf;
     if (!mf.open_ro(safetensors_path)) return FDIT_SVR2_ERR_IO;
@@ -1358,30 +1428,34 @@ FDIT_API int32_t fdit_seedvr2_vae_create(
     if (!fdit::parse_safetensors_header(mf.data, mf.size, data_base, tmap))
         return FDIT_SVR2_ERR_FORMAT;
 
-    FditSeedVr2Vae* vae = new (std::nothrow) FditSeedVr2Vae();
+    std::unique_ptr<FditSeedVr2Vae, VaeDeleter> vae(new (std::nothrow) FditSeedVr2Vae());
     if (!vae) return FDIT_SVR2_ERR_OOM;
 
     if (cublasLtCreate(&vae->lt) != CUBLAS_STATUS_SUCCESS) {
-        delete vae;
         return FDIT_SVR2_ERR_CUDA;
     }
 
     int32_t rc = FDIT_SVR2_OK;
     if (load_flags & FDIT_SVR2_VAE_LOAD_ENC) {
         rc = load_encoder(mf.data, data_base, tmap, vae->enc);
-        if (rc != FDIT_SVR2_OK) { fdit_seedvr2_vae_destroy(vae); return rc; }
+        if (rc != FDIT_SVR2_OK) return rc;
     }
     if (load_flags & FDIT_SVR2_VAE_LOAD_DEC) {
         rc = load_decoder(mf.data, data_base, tmap, vae->dec);
-        if (rc != FDIT_SVR2_OK) { fdit_seedvr2_vae_destroy(vae); return rc; }
+        if (rc != FDIT_SVR2_OK) return rc;
     }
 
     vae->stats.load_ms = now_ms() - t0;
     vae->stats.enc_weights_vram_bytes = vae->enc.bytes;
     vae->stats.dec_weights_vram_bytes = vae->dec.bytes;
     vae->stats.loaded_flags = load_flags & FDIT_SVR2_VAE_LOAD_BOTH;
-    *out_vae = vae;
+    *out_vae = vae.release();
     return FDIT_SVR2_OK;
+    } catch (const std::bad_alloc&) {
+        return FDIT_SVR2_ERR_OOM;
+    } catch (...) {
+        return FDIT_SVR2_ERR_CUDA;
+    }
 }
 
 FDIT_API int32_t fdit_seedvr2_vae_encode_f32(
@@ -1397,11 +1471,14 @@ FDIT_API int32_t fdit_seedvr2_vae_encode_f32(
 {
     if (!vae || !vae->enc.arena || !img_nchw_f32_host || !out_mean_nchw_f32_host)
         return FDIT_SVR2_ERR_ARG;
-    if (height <= 0 || width <= 0 || (height & 7) != 0 || (width & 7) != 0)
+    if (height <= 0 || width <= 0 || height > kMaxImgDim || width > kMaxImgDim ||
+        (height & 7) != 0 || (width & 7) != 0)
         return FDIT_SVR2_ERR_ARG;
 
+    try {
     const double t0 = now_ms();
-    int32_t ti = (tile_px <= 0) ? 512 : ((tile_px + 7) & ~7);
+    const int32_t ti_clamped = std::min(tile_px, kMaxImgDim);
+    int32_t ti = (tile_px <= 0) ? 512 : ((ti_clamped + 7) & ~7);
     int32_t ov = (overlap_px < 0) ? 64 : (overlap_px & ~7);
     ov = std::max(0, std::min(ov, ti - 8));
 
@@ -1432,6 +1509,7 @@ FDIT_API int32_t fdit_seedvr2_vae_encode_f32(
 
     std::vector<float> tile_in(static_cast<size_t>(max_th) * max_tw * 3u);
     std::vector<float> tile_out(static_cast<size_t>(max_th / 8) * (max_tw / 8) * 32u);
+    VaeSyncOnErr sync_guard{stream, true};
 
     const bool single_tile = (ys.size() == 1u && xs.size() == 1u);
     const int32_t out_ch = out_logvar_nchw_f32_host ? 32 : 16;
@@ -1489,6 +1567,7 @@ FDIT_API int32_t fdit_seedvr2_vae_encode_f32(
                     const float wr = wh[r];
                     for (int32_t col = 0; col < lw; ++col) {
                         const float wt = wr * ww[col];
+                        if (wt == 0.0f) continue;
                         const float* sp = tile_out.data() + (static_cast<size_t>(r) * lw + col) * 32u;
                         const size_t dp = static_cast<size_t>(ly0 + r) * lat_w + (lx0 + col);
                         wsum[dp] += wt;
@@ -1509,10 +1588,16 @@ FDIT_API int32_t fdit_seedvr2_vae_encode_f32(
         }
     }
 
+    sync_guard.armed = false;
     vae->stats.last_encode_ms = now_ms() - t0;
     vae->stats.last_tiles_y = static_cast<int32_t>(ys.size());
     vae->stats.last_tiles_x = static_cast<int32_t>(xs.size());
     return FDIT_SVR2_OK;
+    } catch (const std::bad_alloc&) {
+        return FDIT_SVR2_ERR_OOM;
+    } catch (...) {
+        return FDIT_SVR2_ERR_CUDA;
+    }
 }
 
 FDIT_API int32_t fdit_seedvr2_vae_decode_stream(
@@ -1526,11 +1611,13 @@ FDIT_API int32_t fdit_seedvr2_vae_decode_stream(
     void* user_ctx,
     cudaStream_t stream)
 {
-    if (!vae || !vae->dec.arena || !lat_nchw_f32_host || !row_cb || lat_h <= 0 || lat_w <= 0)
+    if (!vae || !vae->dec.arena || !lat_nchw_f32_host || !row_cb ||
+        lat_h <= 0 || lat_w <= 0 || lat_h > kMaxLatDim || lat_w > kMaxLatDim)
         return FDIT_SVR2_ERR_ARG;
 
+    try {
     const double t0 = now_ms();
-    const int32_t ti = (tile_lat <= 0) ? 64 : tile_lat;
+    const int32_t ti = (tile_lat <= 0) ? 64 : std::min(tile_lat, kMaxLatDim);
     const int32_t ov = (overlap_lat < 0) ? std::min(8, std::max(0, ti - 1)) : std::max(0, std::min(overlap_lat, ti - 1));
     const int32_t out_h = lat_h * 8;
     const int32_t out_w = lat_w * 8;
@@ -1563,6 +1650,7 @@ FDIT_API int32_t fdit_seedvr2_vae_decode_stream(
 
     std::vector<float> tile_in(static_cast<size_t>(max_lh) * max_lw * 16u);
     std::vector<float> tile_out(static_cast<size_t>(max_lh * 8) * (max_lw * 8) * 3u);
+    VaeSyncOnErr sync_guard{stream, true};
 
     /* O(1) rolling row-strip accumulator on host (height = max_lh * 8, NEVER full out_h!). */
     const int32_t strip_h = max_lh * 8;
@@ -1620,10 +1708,12 @@ FDIT_API int32_t fdit_seedvr2_vae_decode_stream(
                 const float* s_px = tile_out.data() + static_cast<size_t>(r) * pw * 3u;
                 for (int32_t col = 0; col < pw; ++col) {
                     const float wt = wr * ww[col];
+                    if (wt == 0.0f) continue;
+                    const size_t c3 = static_cast<size_t>(col) * 3u;
                     d_w[col] += wt;
-                    d_sum[col * 3 + 0] += s_px[col * 3 + 0] * wt;
-                    d_sum[col * 3 + 1] += s_px[col * 3 + 1] * wt;
-                    d_sum[col * 3 + 2] += s_px[col * 3 + 2] * wt;
+                    d_sum[c3 + 0u] += s_px[c3 + 0u] * wt;
+                    d_sum[c3 + 1u] += s_px[c3 + 1u] * wt;
+                    d_sum[c3 + 2u] += s_px[c3 + 2u] * wt;
                 }
             }
         }
@@ -1639,9 +1729,10 @@ FDIT_API int32_t fdit_seedvr2_vae_decode_stream(
                     float* dst      = flush_buf.data() + static_cast<size_t>(r) * out_w * 3u;
                     for (int32_t col = 0; col < out_w; ++col) {
                         const float inv = 1.0f / std::max(sw[col], 1e-6f);
-                        dst[col * 3 + 0] = ss[col * 3 + 0] * inv;
-                        dst[col * 3 + 1] = ss[col * 3 + 1] * inv;
-                        dst[col * 3 + 2] = ss[col * 3 + 2] * inv;
+                        const size_t c3 = static_cast<size_t>(col) * 3u;
+                        dst[c3 + 0u] = ss[c3 + 0u] * inv;
+                        dst[c3 + 1u] = ss[c3 + 1u] * inv;
+                        dst[c3 + 2u] = ss[c3 + 2u] * inv;
                     }
                 }
                 int32_t cb_rc = row_cb(strip_y0, n_flush, out_w, flush_buf.data(), user_ctx);
@@ -1666,10 +1757,16 @@ FDIT_API int32_t fdit_seedvr2_vae_decode_stream(
         }
     }
 
+    sync_guard.armed = false;
     vae->stats.last_decode_ms = now_ms() - t0;
     vae->stats.last_tiles_y = static_cast<int32_t>(ys.size());
     vae->stats.last_tiles_x = static_cast<int32_t>(xs.size());
     return FDIT_SVR2_OK;
+    } catch (const std::bad_alloc&) {
+        return FDIT_SVR2_ERR_OOM;
+    } catch (...) {
+        return FDIT_SVR2_ERR_CUDA;
+    }
 }
 
 FDIT_API int32_t fdit_seedvr2_vae_decode_f32(
@@ -1683,7 +1780,11 @@ FDIT_API int32_t fdit_seedvr2_vae_decode_f32(
     uint8_t* out_rgb8_hwc_host,
     cudaStream_t stream)
 {
-    if (!out_nchw_f32_host && !out_rgb8_hwc_host) return FDIT_SVR2_ERR_ARG;
+    if ((!out_nchw_f32_host && !out_rgb8_hwc_host) ||
+        lat_h <= 0 || lat_w <= 0 || lat_h > kMaxLatDim || lat_w > kMaxLatDim)
+        return FDIT_SVR2_ERR_ARG;
+
+    try {
     struct Ctx {
         float* nchw;
         uint8_t* rgb8;
@@ -1700,16 +1801,19 @@ FDIT_API int32_t fdit_seedvr2_vae_decode_f32(
                 float* r1 = r0 + c->plane;
                 float* r2 = r1 + c->plane;
                 for (int32_t x = 0; x < w; ++x) {
-                    r0[x] = sp[x * 3 + 0];
-                    r1[x] = sp[x * 3 + 1];
-                    r2[x] = sp[x * 3 + 2];
+                    const size_t x3 = static_cast<size_t>(x) * 3u;
+                    r0[x] = sp[x3 + 0u];
+                    r1[x] = sp[x3 + 1u];
+                    r2[x] = sp[x3 + 2u];
                 }
             }
             if (c->rgb8) {
                 uint8_t* dp = c->rgb8 + row_off * 3u;
-                for (int32_t x = 0; x < w * 3; ++x) {
+                const size_t w3 = static_cast<size_t>(w) * 3u;
+                for (size_t x = 0; x < w3; ++x) {
                     float v = (sp[x] + 1.0f) * 0.5f;
-                    if (v < 0.0f) v = 0.0f;
+                    if (!std::isfinite(v)) v = 0.0f;
+                    else if (v < 0.0f) v = 0.0f;
                     else if (v > 1.0f) v = 1.0f;
                     dp[x] = static_cast<uint8_t>(lroundf(v * 255.0f));
                 }
@@ -1719,6 +1823,11 @@ FDIT_API int32_t fdit_seedvr2_vae_decode_f32(
     };
     return fdit_seedvr2_vae_decode_stream(vae, lat_nchw_f32_host, lat_h, lat_w,
                                           tile_lat, overlap_lat, cb, &ctx, stream);
+    } catch (const std::bad_alloc&) {
+        return FDIT_SVR2_ERR_OOM;
+    } catch (...) {
+        return FDIT_SVR2_ERR_CUDA;
+    }
 }
 
 FDIT_API int32_t fdit_seedvr2_vae_get_stats(
