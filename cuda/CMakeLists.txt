@@ -32,6 +32,8 @@ add_library(ferrite_dit SHARED
   src/fdit_seedvr2.cu
   src/fdit_edit_ops.cu
   src/fdit_alpha_decoder.cu
+  src/fdit_minimax_vae.cu
+  src/fdit_minimax_h3.cu
   src/fdit_flux3_engine.cpp
 )
 target_include_directories(ferrite_dit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
