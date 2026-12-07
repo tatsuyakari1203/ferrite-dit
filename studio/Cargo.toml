@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/ferrite-studio-core",
+]
+# `src-tauri` is intentionally excluded from the headless workspace root so
+# `cargo test --manifest-path studio/Cargo.toml -p ferrite-studio-core` builds
+# and tests 100% cleanly on headless Linux without pulling in `webkit2gtk` or
+# GTK system libraries. Desktop builds invoke `studio/src-tauri/Cargo.toml`
+# directly via `cargo tauri build` / `tauri.conf.json`.
+exclude = [
+  "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+authors = ["Ferrite-DiT Contributors"]
+repository = "https://github.com/tatsuyakari1203/ferrite-dit"
