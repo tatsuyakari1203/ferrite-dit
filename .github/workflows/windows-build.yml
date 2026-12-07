@@ -47,7 +47,7 @@ jobs:
       CUDA_VERSION: ${{ inputs.cuda_version || '12.8.1' }}
       CUDA_ARCHS: ${{ inputs.cuda_archs || '86;89;120' }}
       BUILD_CONFIG: ${{ inputs.build_config || 'Release' }}
-      EXPECTED_EXPORTS: '151'
+      EXPECTED_EXPORTS: '170'
 
     steps:
       - name: Checkout repository

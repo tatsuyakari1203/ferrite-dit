@@ -629,5 +629,6 @@ FDIT_API void fdit_qwen3_te_destroy(fdit_qwen3_te_t* te);
 #include "fdit_edit_ops.h"
 #include "fdit_alpha_decoder.h"
 #include "fdit_minimax_h3.h"
+#include "fdit_samplers.h"
 
 #endif /* FERRITE_DIT_API_H */
