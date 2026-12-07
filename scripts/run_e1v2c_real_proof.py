@@ -98,14 +98,14 @@ class FditLanPaintStepPlan(ctypes.Structure):
 
 class FditAttentiveEraserConfig(ctypes.Structure):
     _fields_ = [
-        ("suppress_bias", ctypes.c_float),     # [0, 80] default 12.0f
-        ("activate_bias", ctypes.c_float),     # [0, 40] default 1.5f
-        ("ss_scale", ctypes.c_float),          # [0, 10] default 0.35f
+        ("suppress_bias", ctypes.c_float),     # [0, 80] default 10.0f (x_t self-keys 0.15x when ref[0] aligned)
+        ("activate_bias", ctypes.c_float),     # [0, 40] default 1.0f
+        ("ss_scale", ctypes.c_float),          # [0, 10] default 0.15f
         ("bg_to_fg_bias", ctypes.c_float),     # [0, 80] default 0.0f
         ("txt_suppress_bias", ctypes.c_float), # [0, 80] default 0.0f
         ("suppress_ref", ctypes.c_int32),      # FDIT_ERASER_REF_* default AUTO_ALIGNED(1)
         ("mask_threshold", ctypes.c_float),    # [0, 1] default 0.0f
-        ("t_min", ctypes.c_float),             # default 0.25f
+        ("t_min", ctypes.c_float),             # default 0.60f
         ("t_max", ctypes.c_float),             # default 1.0f
         ("layer_mask", ctypes.c_uint64),       # 0 = auto
         ("early_layer_mask", ctypes.c_uint64), # 0 = off
@@ -662,8 +662,7 @@ def cmd_erase_luna(lib, cudart, out_dir: Path, variant=None, attn_mode=1):
     mask_lat = _luna_mask(lat_h, lat_w)
 
     ecfg = FditAttentiveEraserConfig()
-    lib.fdit_eraser_default_config(ctypes.byref(ecfg))
-    ecfg.suppress_bias, ecfg.activate_bias, ecfg.ss_scale = 12.0, 1.5, 0.35
+    lib.fdit_eraser_default_config(ctypes.byref(ecfg))  # honors calibrated fdit_eraser_default_config()
 
     lp = FditLanPaintConfig()
     lib.fdit_lanpaint_default_config(ctypes.byref(lp))
@@ -744,9 +743,11 @@ def cmd_outpaint_cuna(lib, cudart, out_dir: Path, attn_mode=1):
     for r in range(1024 // 16):
         for c in list(range(256 // 16)) + list(range(1280 // 16, lw)):
             mask_lat[r * lw + c] = 1.0
+    ecfg = _default_eraser(lib)
+    ecfg.t_min = 0.75  # fires 10/16 structural steps at 1536x1024 (< 65s burst budget)
     u8 = _sample_and_decode(lib, cudart, F3_SD, canvas, txt_bin, txt_len, 16, 42,
                             stats_out={},  # enforce applied_steps>0 & vram==0 assertions
-                            lanpaint=lp, eraser={"cfg": _default_eraser(lib), "mask_lat": mask_lat},
+                            lanpaint=lp, eraser={"cfg": ecfg, "mask_lat": mask_lat},
                             attn_mode=attn_mode)
     Image.fromarray(u8).save(out_dir / "e1v2c_cuna_outpaint_1536x1024.png")
 

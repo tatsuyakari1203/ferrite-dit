@@ -65,14 +65,14 @@ static void test_defaults_and_null_contracts() {
     FditAttentiveEraserConfig cfg{};
     fdit_eraser_default_config(nullptr); /* must not crash */
     fdit_eraser_default_config(&cfg);
-    CHECK(std::fabs(cfg.suppress_bias - 12.0f) < 1e-6f, "default suppress_bias");
-    CHECK(std::fabs(cfg.activate_bias - 1.5f) < 1e-6f, "default activate_bias");
-    CHECK(std::fabs(cfg.ss_scale - 0.35f) < 1e-6f, "default ss_scale");
+    CHECK(std::fabs(cfg.suppress_bias - 10.0f) < 1e-6f, "default suppress_bias");
+    CHECK(std::fabs(cfg.activate_bias - 1.0f) < 1e-6f, "default activate_bias");
+    CHECK(std::fabs(cfg.ss_scale - 0.15f) < 1e-6f, "default ss_scale");
     CHECK(std::fabs(cfg.bg_to_fg_bias - 0.0f) < 1e-6f, "default bg_to_fg_bias");
     CHECK(std::fabs(cfg.txt_suppress_bias - 0.0f) < 1e-6f, "default txt_suppress_bias");
     CHECK(cfg.suppress_ref == FDIT_ERASER_REF_AUTO_ALIGNED, "default suppress_ref");
     CHECK(std::fabs(cfg.mask_threshold - 0.0f) < 1e-6f, "default mask_threshold");
-    CHECK(std::fabs(cfg.t_min - 0.25f) < 1e-6f, "default t_min");
+    CHECK(std::fabs(cfg.t_min - 0.60f) < 1e-6f, "default t_min");
     CHECK(std::fabs(cfg.t_max - 1.0f) < 1e-6f, "default t_max");
     CHECK(cfg.layer_mask == 0ULL, "default layer_mask");
     CHECK(cfg.early_layer_mask == 0ULL, "default early_layer_mask");
@@ -136,11 +136,11 @@ static void run_engine_suite(const char* label, const char* ckpt_path) {
     }
     CHECK(bufs_ok, "forward scratch alloc");
 
-    /* auto_forward: runs one step at t=0.5 and verifies finite output. */
+    /* auto_forward: runs one step at t=0.80 (>= default t_min=0.60) and verifies finite output. */
     auto auto_forward = [&](int32_t fh, int32_t fw) -> int32_t {
         if (!bufs_ok) return -98;
         (void)cudaMemset(d_out, 0, n_tok * 256u * sizeof(__nv_bfloat16));
-        const int32_t frc = fdit_flux3_forward(eng, d_x, fh, fw, 0.5f, 0.0f, d_txt, txt_len, 0, d_out, nullptr);
+        const int32_t frc = fdit_flux3_forward(eng, d_x, fh, fw, 0.80f, 0.0f, d_txt, txt_len, 0, d_out, nullptr);
         if (frc != 0) return frc;
         std::vector<__nv_bfloat16> h_back(fh * fw * 256u);
         if (cudaMemcpy(h_back.data(), d_out, h_back.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost) != cudaSuccess)
@@ -161,11 +161,11 @@ static void run_engine_suite(const char* label, const char* ckpt_path) {
         CHECK(fdit_flux3_eraser_enable(eng, &cfg, mask.data(), lat_h, -1, 0, nullptr) == -7, "lat_w<0");
         cfg.suppress_bias = 81.0f;
         CHECK(fdit_flux3_eraser_enable(eng, &cfg, mask.data(), lat_h, lat_w, 0, nullptr) == -2, "suppress>80");
-        cfg.suppress_bias = 12.0f; cfg.activate_bias = 41.0f;
+        cfg.suppress_bias = 10.0f; cfg.activate_bias = 41.0f;
         CHECK(fdit_flux3_eraser_enable(eng, &cfg, mask.data(), lat_h, lat_w, 0, nullptr) == -2, "activate>40");
-        cfg.activate_bias = 1.5f; cfg.ss_scale = 11.0f;
+        cfg.activate_bias = 1.0f; cfg.ss_scale = 11.0f;
         CHECK(fdit_flux3_eraser_enable(eng, &cfg, mask.data(), lat_h, lat_w, 0, nullptr) == -2, "ss>10");
-        cfg.ss_scale = 0.35f; cfg.bg_to_fg_bias = 81.0f;
+        cfg.ss_scale = 0.15f; cfg.bg_to_fg_bias = 81.0f;
         CHECK(fdit_flux3_eraser_enable(eng, &cfg, mask.data(), lat_h, lat_w, 0, nullptr) == -2, "bg2fg>80");
         cfg.bg_to_fg_bias = 0.0f; cfg.txt_suppress_bias = -1.0f;
         CHECK(fdit_flux3_eraser_enable(eng, &cfg, mask.data(), lat_h, lat_w, 0, nullptr) == -2, "txt<0");
@@ -173,7 +173,7 @@ static void run_engine_suite(const char* label, const char* ckpt_path) {
         CHECK(fdit_flux3_eraser_enable(eng, &cfg, mask.data(), lat_h, lat_w, 0, nullptr) == -2, "thr>1");
         cfg.mask_threshold = 0.0f; cfg.t_min = 0.9f; cfg.t_max = 0.1f;
         CHECK(fdit_flux3_eraser_enable(eng, &cfg, mask.data(), lat_h, lat_w, 0, nullptr) == -2, "t_min>t_max");
-        cfg.t_min = 0.25f; cfg.t_max = 1.0f; cfg.suppress_ref = 7;
+        cfg.t_min = 0.60f; cfg.t_max = 1.0f; cfg.suppress_ref = 7;
         CHECK(fdit_flux3_eraser_enable(eng, &cfg, mask.data(), lat_h, lat_w, 0, nullptr) == -2, "bad suppress_ref");
         cfg.suppress_ref = FDIT_ERASER_REF_AUTO_ALIGNED;
         /* Bit 63 is valid iff total_layers >= 64 (deterministic expectation). */
@@ -211,7 +211,7 @@ static void run_engine_suite(const char* label, const char* ckpt_path) {
         CHECK(fdit_flux3_eraser_get_stats(eng, &es) == 0 && es.fg_tokens == static_cast<int32_t>(n_tok),
               "all-ones fg_tokens=%d", es.fg_tokens);
         CHECK(auto_forward(lat_h, lat_w) == 0, "all-ones zero-NaN forward");
-        cfg.suppress_bias = 12.0f; cfg.activate_bias = 1.5f; cfg.ss_scale = 0.35f;
+        cfg.suppress_bias = 10.0f; cfg.activate_bias = 1.0f; cfg.ss_scale = 0.15f;
         cfg.bg_to_fg_bias = 0.0f; cfg.txt_suppress_bias = 0.0f;
     } catch (...) { CHECK(false, "all-ones threw"); }
 
@@ -254,6 +254,17 @@ static void run_engine_suite(const char* label, const char* ckpt_path) {
         CHECK(frc == 0, "eraser forward rc=%d", frc);
         CHECK(fdit_flux3_eraser_get_stats(eng, &es) == 0 && es.applied_steps >= 1 && es.applied_blocks >= 1,
               "eraser fired (steps=%d blocks=%d)", es.applied_steps, es.applied_blocks);
+
+        /* t_min gate boundary: a step below t_min (0.45 < 0.60) skips the eraser cleanly --
+         * applied_steps must NOT advance while the forward still succeeds. */
+        {
+            const int32_t steps_pre = es.applied_steps;
+            (void)cudaMemset(d_out, 0, n_tok * 256u * sizeof(__nv_bfloat16));
+            CHECK(fdit_flux3_forward(eng, d_x, lat_h, lat_w, 0.45f, 0.0f, d_txt, txt_len, 0, d_out, nullptr) == 0,
+                  "sub-t_min forward rc");
+            CHECK(fdit_flux3_eraser_get_stats(eng, &es) == 0 && es.applied_steps == steps_pre,
+                  "sub-t_min step skipped (steps=%d)", es.applied_steps);
+        }
 
         /* Resolution mismatch while bound -> fail closed -7 (no OOB on d_mask). */
         CHECK(auto_forward(4, 4) == -7, "mismatched latent dims -> -7");

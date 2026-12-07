@@ -555,19 +555,27 @@ static __device__ __forceinline__ float eraser_qtag(
  * weight wk and the SS activation by (1 - wk). FM-36 P0-2: ss_scale is a TEMPERATURE on the
  * fg pre-softmax logits (scaled by 1/(1+ss_scale) in the kernel), NOT a divisor on act_bias. */
 static __device__ __forceinline__ float eraser_bias(
-    float qm, float kt, float sup_bias, float act_ss, float bg2fg_bias, float txt_sup_bias)
+    float qm, float kt, float sup_bias, float act_ss, float bg2fg_bias, float txt_sup_bias,
+    bool has_ref0)
 {
     constexpr float kEraserLog2E = 1.4426950408889634f;
     if (qm < 0.0f) return 0.0f;                                 /* non-target query rows */
     if (kt == -2.0f) return 0.0f;                               /* neutral / OOB columns */
     if (kt == -1.0f) return (qm > 0.0f) ? (-txt_sup_bias * kEraserLog2E) : 0.0f; /* fg query -> text key */
-    const float wk = (kt >= 2.0f) ? (kt - 2.0f) : kt;           /* erased-object weight of the key in [0,1] */
+    const bool is_ref0 = (kt >= 2.0f);                          /* aligned ref[0] source-object key */
+    const float wk = is_ref0 ? (kt - 2.0f) : kt;                /* erased-object weight of the key in [0,1] */
     /* FM-36 hop-6 P1-1b: AAS decrement + SS activation COMBINED into one continuous function of
      * wk -- the old `if (wk > 0.0f)` split jumped at wk=0+ (bias -> 0 vs act_ss) and made the
      * (1 - wk) SS term dead for every partial key. Now bias(wk) = -sup*wk + act*(1-wk) is exact
-     * at wk=0 (pure activation) and wk=1 (pure suppression), and stays live in between. */
-    if (qm > 0.0f)
-        return (-sup_bias * wk + act_ss * (1.0f - wk)) * kEraserLog2E;
+     * at wk=0 (pure activation) and wk=1 (pure suppression), and stays live in between.
+     * FM-36 E1-v2c calib: when an aligned ref[0] exists, target x_t self-keys get a 0.15x
+     * attenuated suppression so intra-mask texture coherence survives; ref[0] object keys keep
+     * the FULL -sup*wk to stop copy-pasting the erased object, and ref-less erasure
+     * (r0_hi == r0_lo) keeps full suppression on x_t. */
+    if (qm > 0.0f) {
+        const float eff_sup = (has_ref0 && !is_ref0) ? (0.15f * sup_bias) : sup_bias;
+        return (-eff_sup * wk + act_ss * (1.0f - wk)) * kEraserLog2E;
+    }
     return -bg2fg_bias * wk * kEraserLog2E;                     /* bg2fg>0 full-pass rows (qm == 0) */
 }
 
@@ -716,6 +724,7 @@ flash_attn_mma_eraser_qkv_bf16_kernel(
             float v1a = (c_a < N_kv) ? (s_reg[jb][2] * scale_log2) : -INFINITY;
             float v1b = (c_b < N_kv) ? (s_reg[jb][3] * scale_log2) : -INFINITY;
             /* FM-36 additive bias: exact identity (skipped entirely) when every bias is 0. */
+            const bool has_ref0 = (r0_hi > r0_lo); /* aligned ref[0] present -> attenuate x_t self-suppression */
             if (sup_bias != 0.0f || act_bias != 0.0f || ss_scale != 0.0f ||
                 bg2fg_bias != 0.0f || txt_sup_bias != 0.0f) {
                 const float ta = s_kmask[jb * 8 + t];
@@ -723,10 +732,10 @@ flash_attn_mma_eraser_qkv_bf16_kernel(
                 /* FM-36 P0-2: temperature-scale the fg pre-softmax logits BEFORE any bias. */
                 if (qm0 > 0.0f) { v0a *= ss_temp; v0b *= ss_temp; }
                 if (qm1 > 0.0f) { v1a *= ss_temp; v1b *= ss_temp; }
-                v0a += eraser_bias(qm0, ta, sup_bias, act_bias, bg2fg_bias, txt_sup_bias);
-                v0b += eraser_bias(qm0, tb, sup_bias, act_bias, bg2fg_bias, txt_sup_bias);
-                v1a += eraser_bias(qm1, ta, sup_bias, act_bias, bg2fg_bias, txt_sup_bias);
-                v1b += eraser_bias(qm1, tb, sup_bias, act_bias, bg2fg_bias, txt_sup_bias);
+                v0a += eraser_bias(qm0, ta, sup_bias, act_bias, bg2fg_bias, txt_sup_bias, has_ref0);
+                v0b += eraser_bias(qm0, tb, sup_bias, act_bias, bg2fg_bias, txt_sup_bias, has_ref0);
+                v1a += eraser_bias(qm1, ta, sup_bias, act_bias, bg2fg_bias, txt_sup_bias, has_ref0);
+                v1b += eraser_bias(qm1, tb, sup_bias, act_bias, bg2fg_bias, txt_sup_bias, has_ref0);
             }
             s_reg[jb][0] = v0a; s_reg[jb][1] = v0b; s_reg[jb][2] = v1a; s_reg[jb][3] = v1b;
             rm0 = fmaxf(rm0, fmaxf(v0a, v0b));

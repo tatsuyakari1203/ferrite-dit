@@ -316,14 +316,14 @@ FDIT_API int32_t fdit_edit_eval_seam_metrics_f16(
 #define FDIT_ERASER_REF_FORCE_FIRST  2  /* always tag the first ref image tokens as aligned ref[0] */
 
 typedef struct FditAttentiveEraserConfig {
-    float    suppress_bias;      /* [0, 80]  AAS logit decrement on FOREGROUND (erased-object) keys for fg queries (default 12.0f) */
-    float    activate_bias;      /* [0, 40]  logit increment on BACKGROUND keys for fg queries (default 1.5f) */
-    float    ss_scale;           /* [0, 10]  SS temperature divisor: act_bias is scaled by 1/(1+ss_scale) (default 0.35f) */
+    float    suppress_bias;      /* [0, 80]  AAS logit decrement on FOREGROUND (erased-object) keys for fg queries (default 10.0f; x_t self-keys attenuated to 0.15x when an aligned ref[0] exists) */
+    float    activate_bias;      /* [0, 40]  logit increment on BACKGROUND keys for fg queries (default 1.0f) */
+    float    ss_scale;           /* [0, 10]  SS temperature divisor: act_bias is scaled by 1/(1+ss_scale) (default 0.15f) */
     float    bg_to_fg_bias;      /* [0, 80]  bg-query -> fg-key decrement (>0 forces full-pass kernel; default 0.0f) */
     float    txt_suppress_bias;  /* [0, 80]  fg-query -> text-key decrement       (default 0.0f) */
     int32_t  suppress_ref;       /* FDIT_ERASER_REF_{OFF,AUTO_ALIGNED,FORCE_FIRST} (default AUTO_ALIGNED) */
     float    mask_threshold;     /* [0, 1]   sanitize threshold: values < thr -> 0; thr > 0 also binarizes fg at >= thr (default 0.0f = hard 0.5 midpoint) */
-    float    t_min;              /* inclusive min timestep window (default 0.25f) */
+    float    t_min;              /* inclusive min timestep window (default 0.60f) */
     float    t_max;              /* inclusive max timestep window (default 1.0f) */
     uint64_t layer_mask;         /* 0 = auto: F3 single blocks 4..23;
                                    *   F2 double blocks 2..D-1 + single blocks 0..(3*S/4 - 1) */
@@ -344,9 +344,11 @@ typedef struct FditAttentiveEraserStats {
     size_t   extra_vram_bytes;    /* exact VRAM for d_eraser_mask (0 B when disabled!) */
 } FditAttentiveEraserStats;
 
-/* Populate calibrated production defaults (suppress=12.0, activate=1.5, ss=0.35,
+/* Populate calibrated production defaults (suppress=10.0, activate=1.0, ss=0.15,
  * bg_to_fg=0.0, txt_suppress=0.0, suppress_ref=AUTO_ALIGNED, threshold=0.0,
- * t in [0.25, 1.0], layer_mask=auto, early_layer_mask=0). Safe on NULL. */
+ * t in [0.60, 1.0], layer_mask=auto, early_layer_mask=0). When an aligned ref[0]
+ * exists, target x_t self-keys get a 0.15x attenuated suppression (ref[0] object
+ * keys and ref-less erasure keep the full suppress_bias). Safe on NULL. */
 FDIT_API void fdit_eraser_default_config(FditAttentiveEraserConfig* out_cfg);
 
 /* Bind (or rebind) an immutable sanitized latent mask [lat_h*lat_w] f32 on the engine.

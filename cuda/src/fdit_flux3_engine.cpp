@@ -5810,14 +5810,14 @@ FDIT_API int32_t fdit_flux3_concept_get_maps_f32(
 
 FDIT_API void fdit_eraser_default_config(FditAttentiveEraserConfig* out_cfg) {
     if (!out_cfg) return;
-    out_cfg->suppress_bias     = 12.0f;
-    out_cfg->activate_bias     = 1.5f;
-    out_cfg->ss_scale          = 0.35f;
+    out_cfg->suppress_bias     = 10.0f;   /* ref[0] -10.0; x_t self-keys -1.5 via 0.15x attenuation */
+    out_cfg->activate_bias     = 1.0f;
+    out_cfg->ss_scale          = 0.15f;
     out_cfg->bg_to_fg_bias     = 0.0f;
     out_cfg->txt_suppress_bias = 0.0f;
     out_cfg->suppress_ref      = FDIT_ERASER_REF_AUTO_ALIGNED;
     out_cfg->mask_threshold    = 0.0f;
-    out_cfg->t_min             = 0.25f;
+    out_cfg->t_min             = 0.60f;   /* unlocks final fine-detail steps across T=4/8/16 sigmas */
     out_cfg->t_max             = 1.0f;
     out_cfg->layer_mask        = 0ULL;
     out_cfg->early_layer_mask  = 0ULL;
