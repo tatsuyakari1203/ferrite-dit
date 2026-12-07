@@ -289,10 +289,29 @@ impl FerriteRecipe {
         {
             return Err(RecipeError::InvalidField("sliders must be finite".into()));
         }
+        if !self.advanced.untwist.is_finite() {
+            return Err(RecipeError::InvalidField(
+                "advanced.untwist must be finite".into(),
+            ));
+        }
         if !self.advanced.detail_daemon.is_finite() {
             return Err(RecipeError::InvalidField(
                 "detail_daemon must be finite".into(),
             ));
+        }
+        for (idx, lora) in self.loras.iter().enumerate() {
+            if !lora.strength.is_finite() {
+                return Err(RecipeError::InvalidField(format!(
+                    "loras[{idx}].strength must be finite"
+                )));
+            }
+        }
+        for (idx, r) in self.refs.iter().enumerate() {
+            if !r.weight.is_finite() {
+                return Err(RecipeError::InvalidField(format!(
+                    "refs[{idx}].weight must be finite"
+                )));
+            }
         }
         Ok(())
     }
@@ -315,7 +334,24 @@ impl FerriteRecipe {
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, RecipeError> {
-        let raw = std::fs::read_to_string(path)?;
+        const MAX_RECIPE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+        let f = File::open(path)?;
+        if let Ok(meta) = f.metadata()
+            && meta.len() > MAX_RECIPE_FILE_BYTES
+        {
+            return Err(RecipeError::InvalidField(
+                "recipe file exceeds 4 MiB limit".into(),
+            ));
+        }
+        let mut buf = Vec::new();
+        f.take(MAX_RECIPE_FILE_BYTES + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_RECIPE_FILE_BYTES {
+            return Err(RecipeError::InvalidField(
+                "recipe file exceeds 4 MiB limit".into(),
+            ));
+        }
+        let raw = String::from_utf8(buf)
+            .map_err(|_| RecipeError::InvalidField("recipe file must be valid UTF-8".into()))?;
         Self::from_json_str(&raw)
     }
 }
@@ -576,7 +612,7 @@ pub struct CubeLutMeta {
 /// Lightweight header-only parser for Adobe `.cube` 3D LUT metadata (`LUT_3D_SIZE 2..=129`).
 pub fn parse_cube_metadata(path: &Path) -> Option<CubeLutMeta> {
     let f = File::open(path).ok()?;
-    let reader = BufReader::new(f);
+    let reader = BufReader::new(f.take(64 * 1024));
     let mut title = None;
     let mut size: Option<u32> = None;
     let mut domain_min = [0.0f32; 3];
@@ -743,6 +779,40 @@ mod tests {
         assert_eq!(classified.kind, DroppedFileKind::LoraAdapter);
         assert_eq!(classified.confidence, "header");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recipe_validation_rejects_non_finite_and_oversized_files() {
+        let mut r = FerriteRecipe::default();
+        r.advanced.untwist = f32::NAN;
+        assert!(r.validate().is_err());
+
+        let mut r2 = FerriteRecipe::default();
+        r2.loras.push(LoraEntry {
+            path: "a.safetensors".into(),
+            name: "a".into(),
+            strength: f32::INFINITY,
+            folded: false,
+        });
+        assert!(r2.validate().is_err());
+
+        let mut r3 = FerriteRecipe::default();
+        r3.refs.push(RefEntry {
+            path: "ref.png".into(),
+            name: "ref".into(),
+            kind: RefKind::Image,
+            weight: f32::NEG_INFINITY,
+        });
+        assert!(r3.validate().is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("ferrite-studio-big-recipe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("huge.ferrite.json");
+        std::fs::write(&big, vec![b' '; 4 * 1024 * 1024 + 16]).unwrap();
+        let err = FerriteRecipe::load_from_file(&big).unwrap_err();
+        assert!(err.to_string().contains("4 MiB"), "unexpected err: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

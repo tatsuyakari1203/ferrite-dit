@@ -264,9 +264,21 @@ impl Default for FditDarkroomParams {
 impl FditDarkroomParams {
     /// Deterministic CPU fallback mirror of `fdit_darkroom_params_from_studio` when offline.
     pub fn from_studio_cpu(texture: f32, atmosphere: f32, film_grade: f32, stock: i32) -> Self {
-        let t = texture.clamp(0.0, 1.0);
-        let a = atmosphere.clamp(0.0, 1.0);
-        let g = film_grade.clamp(0.0, 1.0);
+        let t = if texture.is_finite() {
+            texture.clamp(0.0, 1.0)
+        } else {
+            0.35
+        };
+        let a = if atmosphere.is_finite() {
+            atmosphere.clamp(0.0, 1.0)
+        } else {
+            0.30
+        };
+        let g = if film_grade.is_finite() {
+            film_grade.clamp(0.0, 1.0)
+        } else {
+            0.35
+        };
         let s = stock.clamp(0, FDIT_STOCK_COUNT - 1);
         Self {
             texture: t,
@@ -769,6 +781,8 @@ pub enum FfiError {
     MissingCapability(&'static str),
     #[error("invalid interior NUL byte in path/string argument")]
     InteriorNul(#[from] std::ffi::NulError),
+    #[error("invalid FFI argument: {0}")]
+    InvalidArgument(&'static str),
     #[error("C ABI call '{func}' returned error code {code}{detail}")]
     CallFailed {
         func: &'static str,
@@ -1151,6 +1165,8 @@ impl DynamicEngine {
         loras: &[(String, f32)],
     ) -> Result<(i32, i32), FfiError> {
         let lf = self.lora_fold()?;
+        let num_loras = i32::try_from(loras.len())
+            .map_err(|_| FfiError::InvalidArgument("LoRA list length exceeds i32::MAX"))?;
         let c_base = CString::new(base_path)?;
         let c_paths: Vec<CString> = loras
             .iter()
@@ -1167,7 +1183,7 @@ impl DynamicEngine {
                 c_base.as_ptr(),
                 ptrs.as_ptr(),
                 strengths.as_ptr(),
-                loras.len() as i32,
+                num_loras,
                 &mut mapped,
                 &mut unmapped,
                 err_buf.as_mut_ptr(),
@@ -1199,6 +1215,8 @@ impl DynamicEngine {
         opts: Option<FditLoraFoldOptions>,
     ) -> Result<FditLoraFoldStats, FfiError> {
         let lf = self.lora_fold()?;
+        let num_loras = i32::try_from(loras.len())
+            .map_err(|_| FfiError::InvalidArgument("LoRA list length exceeds i32::MAX"))?;
         let c_base = CString::new(base_path)?;
         let c_out = CString::new(out_path)?;
         let c_paths: Vec<CString> = loras
@@ -1221,7 +1239,7 @@ impl DynamicEngine {
                 c_base.as_ptr(),
                 ptrs.as_ptr(),
                 strengths.as_ptr(),
-                loras.len() as i32,
+                num_loras,
                 c_out.as_ptr(),
                 &effective_opts,
                 None,
@@ -1391,5 +1409,12 @@ mod tests {
         assert_eq!(p.film_grade, 0.75);
         assert_eq!(p.film_stock, FDIT_STOCK_COUNT - 1);
         assert!(p.lut.is_null());
+
+        let nan_p =
+            FditDarkroomParams::from_studio_cpu(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -3);
+        assert_eq!(nan_p.texture, 0.35);
+        assert_eq!(nan_p.atmosphere, 0.30);
+        assert_eq!(nan_p.film_grade, 0.35);
+        assert_eq!(nan_p.film_stock, 0);
     }
 }

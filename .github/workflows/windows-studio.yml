@@ -46,6 +46,8 @@ jobs:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: '1'
       BUNDLES: ${{ inputs.bundles || 'nsis' }}
+      CUDA_VERSION: ${{ inputs.cuda_version || '12.8.1' }}
+      CUDA_ARCHS: ${{ inputs.cuda_archs || '86;89;120' }}
 
     steps:
       - name: Checkout repository
@@ -77,11 +79,11 @@ jobs:
         with:
           arch: x64
 
-      - name: Install CUDA Toolkit (${{ inputs.cuda_version || '12.8.1' }})
+      - name: Install CUDA Toolkit
         if: ${{ inputs.build_cuda_dll == true }}
         uses: Jimver/cuda-toolkit@v0.2.26
         with:
-          cuda: ${{ inputs.cuda_version || '12.8.1' }}
+          cuda: ${{ env.CUDA_VERSION }}
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "visual_studio_integration"]'
           method: 'network'
 
@@ -90,14 +92,20 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          if ($env:CUDA_ARCHS -notmatch '^[0-9;]+$') {
+            throw "Invalid CUDA_ARCHS value: expected semicolon-separated numeric SM versions"
+          }
+          if ($env:CUDA_VERSION -notmatch '^[0-9.]+$') {
+            throw "Invalid CUDA_VERSION value: expected dotted numeric version"
+          }
           if (Test-Path ".\scripts\build_windows.ps1") {
             .\scripts\build_windows.ps1 `
-              -Archs "${{ inputs.cuda_archs || '86;89;120' }}" `
+              -Archs $env:CUDA_ARCHS `
               -BuildDir "cuda/build-win" `
               -Config "Release"
           } else {
             cmake -S cuda -B cuda/build-win -G "Visual Studio 17 2022" -A x64 `
-              "-DCMAKE_CUDA_ARCHITECTURES=${{ inputs.cuda_archs || '86;89;120' }}"
+              "-DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCHS"
             cmake --build cuda/build-win --config Release --parallel
           }
           $dll = Get-ChildItem -Path "cuda/build-win" -Filter "ferrite_dit.dll" -Recurse | Select-Object -First 1
@@ -149,11 +157,16 @@ jobs:
           $dllPath = "src-tauri/resources/ferrite_dit.dll"
           if (Test-Path $dllPath) {
             Write-Host "Bundling ferrite_dit.dll inside installer resources"
-            $cfg = '{"bundle":{"resources":["resources/ferrite_dit.dll"]}}'
-            cargo tauri build --bundles "$env:BUNDLES" --config $cfg
+            $overlayPath = "src-tauri/tauri.cuda.conf.json"
+            '{"bundle":{"resources":["resources/ferrite_dit.dll"]}}' | Set-Content -Path $overlayPath -Encoding utf8NoBOM
+            try {
+              cargo tauri build --bundles $env:BUNDLES --config $overlayPath
+            } finally {
+              Remove-Item -Path $overlayPath -ErrorAction SilentlyContinue
+            }
           } else {
             Write-Host "Building standalone shell installer (drop ferrite_dit.dll beside exe or set FERRITE_DIT_LIB)"
-            cargo tauri build --bundles "$env:BUNDLES"
+            cargo tauri build --bundles $env:BUNDLES
           }
 
       - name: Report installer sizes

@@ -52,23 +52,66 @@ const OFFLINE_CAPS: EngineCapabilities = {
   platform_library_name: 'ferrite_dit.dll',
 };
 
-async function httpJson<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
-  const ctrl = new AbortController();
-  const timer = window.setTimeout(() => ctrl.abort(), 3000);
+export class HttpStatusError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'HttpStatusError';
+    this.status = status;
+  }
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+function extractServerError(status: number, raw: string, fallback: string): string {
+  const trimmed = raw.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: unknown };
+      if (typeof parsed?.error === 'string' && parsed.error.trim()) {
+        return `HTTP ${status}: ${parsed.error.trim()}`;
+      }
+    } catch {
+      // Plain-text body — return verbatim.
+    }
+    return `HTTP ${status}: ${trimmed}`;
+  }
+  return fallback ? `HTTP ${status}: ${fallback}` : `HTTP ${status}`;
+}
+
+const PROBE_TIMEOUT_MS = 3000;
+const LORA_DRY_RUN_TIMEOUT_MS = 60_000;
+
+async function httpJson<T>(
+  method: 'GET' | 'POST',
+  path: string,
+  body?: unknown,
+  timeoutMs: number | null = PROBE_TIMEOUT_MS,
+): Promise<T> {
+  const ctrl = timeoutMs !== null ? new AbortController() : null;
+  const timer =
+    ctrl !== null && timeoutMs !== null
+      ? window.setTimeout(() => ctrl.abort(), timeoutMs)
+      : null;
   try {
     const res = await fetch(`${API_BASE}${path}`, {
       method,
-      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      headers:
+        method === 'POST' || body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: ctrl.signal,
+      signal: ctrl?.signal,
     });
     if (!res.ok) {
-      const txt = await res.text().catch(() => res.statusText);
-      throw new Error(txt || `HTTP ${res.status}`);
+      const txt = await res.text().catch(() => '');
+      throw new HttpStatusError(res.status, extractServerError(res.status, txt, res.statusText));
     }
     return (await res.json()) as T;
   } finally {
-    window.clearTimeout(timer);
+    if (timer !== null) window.clearTimeout(timer);
   }
 }
 
@@ -163,13 +206,16 @@ export async function fetchCapabilities(): Promise<EngineCapabilities> {
   if (tauri?.core) {
     try {
       return await tauri.core.invoke<EngineCapabilities>('get_capabilities');
-    } catch {
-      return OFFLINE_CAPS;
+    } catch (err) {
+      return { ...OFFLINE_CAPS, load_error: errorMessage(err) };
     }
   }
   try {
-    return await httpJson<EngineCapabilities>('GET', '/api/capabilities');
-  } catch {
+    return await httpJson<EngineCapabilities>('GET', '/api/capabilities', undefined, PROBE_TIMEOUT_MS);
+  } catch (err) {
+    if (err instanceof HttpStatusError) {
+      return { ...OFFLINE_CAPS, load_error: err.message };
+    }
     return OFFLINE_CAPS;
   }
 }
@@ -184,7 +230,7 @@ export async function fetchModels(): Promise<ModelDescriptor[]> {
     }
   }
   try {
-    return await httpJson<ModelDescriptor[]>('GET', '/api/models');
+    return await httpJson<ModelDescriptor[]>('GET', '/api/models', undefined, PROBE_TIMEOUT_MS);
   } catch {
     return DEFAULT_MODELS;
   }
@@ -193,11 +239,16 @@ export async function fetchModels(): Promise<ModelDescriptor[]> {
 export async function classifyFilesApi(paths: string[]): Promise<ClassifiedFile[]> {
   const tauri = getTauri();
   if (tauri?.core) {
-    return tauri.core.invoke<ClassifiedFile[]>('classify_files', { paths });
+    try {
+      return await tauri.core.invoke<ClassifiedFile[]>('classify_files', { paths });
+    } catch {
+      return paths.map(classifyFileClient);
+    }
   }
   try {
-    return await httpJson<ClassifiedFile[]>('POST', '/api/classify', { paths });
-  } catch {
+    return await httpJson<ClassifiedFile[]>('POST', '/api/classify', { paths }, PROBE_TIMEOUT_MS);
+  } catch (err) {
+    if (err instanceof HttpStatusError) throw err;
     return paths.map(classifyFileClient);
   }
 }
@@ -205,7 +256,11 @@ export async function classifyFilesApi(paths: string[]): Promise<ClassifiedFile[
 export async function attachLibraryApi(path: string): Promise<EngineCapabilities> {
   const tauri = getTauri();
   if (tauri?.core) {
-    return tauri.core.invoke<EngineCapabilities>('attach_library', { path });
+    try {
+      return await tauri.core.invoke<EngineCapabilities>('attach_library', { path });
+    } catch (err) {
+      return { ...OFFLINE_CAPS, load_error: errorMessage(err) };
+    }
   }
   return OFFLINE_CAPS;
 }
@@ -213,7 +268,11 @@ export async function attachLibraryApi(path: string): Promise<EngineCapabilities
 export async function loadTokenizerApi(path: string): Promise<string> {
   const tauri = getTauri();
   if (tauri?.core) {
-    return tauri.core.invoke<string>('load_tokenizer', { path });
+    try {
+      return await tauri.core.invoke<string>('load_tokenizer', { path });
+    } catch (err) {
+      return `error: ${errorMessage(err)}`;
+    }
   }
   return 'unloaded';
 }
@@ -221,7 +280,11 @@ export async function loadTokenizerApi(path: string): Promise<string> {
 export async function registerModelApi(id: string, path: string): Promise<ModelDescriptor[]> {
   const tauri = getTauri();
   if (tauri?.core) {
-    return tauri.core.invoke<ModelDescriptor[]>('register_model_path', { id, path });
+    try {
+      return await tauri.core.invoke<ModelDescriptor[]>('register_model_path', { id, path });
+    } catch (err) {
+      throw new Error(errorMessage(err));
+    }
   }
   return DEFAULT_MODELS.map((m) =>
     m.id === id ? { ...m, local_path: path, registered: true } : m,
@@ -236,11 +299,17 @@ export async function generateShotApi(recipe: FerriteRecipe): Promise<GenerateRe
   };
   const tauri = getTauri();
   if (tauri?.core) {
-    return tauri.core.invoke<GenerateResponse>('generate_shot', { recipe: clean });
+    try {
+      return await tauri.core.invoke<GenerateResponse>('generate_shot', { recipe: clean });
+    } catch (err) {
+      throw new Error(errorMessage(err));
+    }
   }
   try {
-    return await httpJson<GenerateResponse>('POST', '/api/generate', clean);
-  } catch {
+    // Disable short probe timeout for generation; CUDA denoising may run for seconds/minutes.
+    return await httpJson<GenerateResponse>('POST', '/api/generate', clean, null);
+  } catch (err) {
+    if (err instanceof HttpStatusError) throw err;
     const t = Math.min(1, Math.max(0, recipe.sliders.texture / 100));
     const a = Math.min(1, Math.max(0, recipe.sliders.atmosphere / 100));
     const g = Math.min(1, Math.max(0, recipe.sliders.film_grade / 100));
@@ -276,7 +345,7 @@ export async function generateShotApi(recipe: FerriteRecipe): Promise<GenerateRe
         used_bytes: 0,
         max_bytes: 256 * 1024 * 1024,
         hits: 0,
-        misses: 1,
+        misses: 0,
         evictions: 0,
         oversized_skips: 0,
       },
@@ -294,10 +363,19 @@ export async function darkroomPreviewApi(
   const req = { sliders, film_stock, beauty_preset, lut_cube, lut_strength: 1.0 };
   const tauri = getTauri();
   if (tauri?.core) {
-    return tauri.core.invoke<DarkroomParamsDto>('darkroom_preview', { req });
+    try {
+      return await tauri.core.invoke<DarkroomParamsDto>('darkroom_preview', { req });
+    } catch {
+      return null;
+    }
   }
   try {
-    return await httpJson<DarkroomParamsDto>('POST', '/api/darkroom/preview', req);
+    return await httpJson<DarkroomParamsDto>(
+      'POST',
+      '/api/darkroom/preview',
+      req,
+      PROBE_TIMEOUT_MS,
+    );
   } catch {
     return null;
   }
@@ -310,11 +388,35 @@ export async function loraDryRunApi(
   const req = { base_path, loras };
   const tauri = getTauri();
   if (tauri?.core) {
-    return tauri.core.invoke<LoraDryRunResponse>('lora_dry_run', { req });
+    try {
+      return await tauri.core.invoke<LoraDryRunResponse>('lora_dry_run', { req });
+    } catch (err) {
+      return {
+        ok: false,
+        engine_mode: 'offline',
+        mapped_count: null,
+        unmapped_count: null,
+        message: errorMessage(err),
+      };
+    }
   }
   try {
-    return await httpJson<LoraDryRunResponse>('POST', '/api/lora/dry-run', req);
-  } catch {
+    return await httpJson<LoraDryRunResponse>(
+      'POST',
+      '/api/lora/dry-run',
+      req,
+      LORA_DRY_RUN_TIMEOUT_MS,
+    );
+  } catch (err) {
+    if (err instanceof HttpStatusError) {
+      return {
+        ok: false,
+        engine_mode: 'offline',
+        mapped_count: null,
+        unmapped_count: null,
+        message: err.message,
+      };
+    }
     return {
       ok: false,
       engine_mode: 'offline',
@@ -333,11 +435,41 @@ export async function loraFoldApi(
   const req = { base_path, loras, out_path, allow_unmapped: false, force_cpu: false, seed: 0 };
   const tauri = getTauri();
   if (tauri?.core) {
-    return tauri.core.invoke<LoraFoldResponse>('lora_fold', { req });
+    try {
+      return await tauri.core.invoke<LoraFoldResponse>('lora_fold', { req });
+    } catch (err) {
+      return {
+        ok: false,
+        engine_mode: 'offline',
+        out_path,
+        mapped_count: null,
+        unmapped_count: null,
+        i8_layers_folded: null,
+        min_cos: null,
+        elapsed_ms: null,
+        out_size_bytes: null,
+        message: errorMessage(err),
+      };
+    }
   }
   try {
-    return await httpJson<LoraFoldResponse>('POST', '/api/lora/fold', req);
-  } catch {
+    // Disable short timeout: full safetensors FWHT-256 ConvRot folding can take > 3 s.
+    return await httpJson<LoraFoldResponse>('POST', '/api/lora/fold', req, null);
+  } catch (err) {
+    if (err instanceof HttpStatusError) {
+      return {
+        ok: false,
+        engine_mode: 'offline',
+        out_path,
+        mapped_count: null,
+        unmapped_count: null,
+        i8_layers_folded: null,
+        min_cos: null,
+        elapsed_ms: null,
+        out_size_bytes: null,
+        message: err.message,
+      };
+    }
     return {
       ok: false,
       engine_mode: 'offline',

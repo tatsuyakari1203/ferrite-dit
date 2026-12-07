@@ -19,15 +19,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ffi::{DynamicEngine, EngineCapabilities, EngineMode, FditLoraFoldOptions};
-use crate::prompt_cache::{
-    CachedEmbedding, DEFAULT_PROMPT_CACHE_BYTES, PromptCacheKey, PromptCacheStats,
-    PromptEmbeddingCache,
-};
+use crate::prompt_cache::{DEFAULT_PROMPT_CACHE_BYTES, PromptCacheStats, PromptEmbeddingCache};
 use crate::recipe::{
     BeautyPreset, ClassifiedFile, DarkroomSliders, FerriteRecipe, FilmStock, RecipeError,
     classify_dropped_file,
 };
-use crate::tokenizer::{DEFAULT_KLEIN_SEQ_LEN, PromptTemplate, TokenizerBridge, TokenizerMode};
+use crate::tokenizer::{PromptTemplate, TokenizerBridge, TokenizerMode};
 
 pub const STUDIO_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -412,14 +409,6 @@ impl StudioService {
         st.seq_counter += 1;
         let shot_id = format!("shot-{:04}-{}", st.seq_counter, recipe.seed % 100_000);
 
-        let cache_key = PromptCacheKey::new(
-            format!("{}-te", recipe.model),
-            vec![9, 18, 27],
-            &recipe.prompt,
-            DEFAULT_KLEIN_SEQ_LEN as u32,
-        );
-        let cache_hit = st.prompt_cache.get(&cache_key).is_some();
-
         let darkroom = build_darkroom_dto(
             &st.engine,
             recipe.sliders,
@@ -449,7 +438,7 @@ impl StudioService {
             return Ok(GenerateResponse {
                 id: shot_id,
                 engine_mode: EngineMode::Offline,
-                prompt_cache_hit: cache_hit,
+                prompt_cache_hit: false,
                 elapsed_ms: None,
                 te_elapsed_ms: None,
                 recipe,
@@ -478,14 +467,8 @@ impl StudioService {
         } else if !caps.qwen3_te {
             "CUDA library loaded without optional fdit_qwen3_te_* exports; rebuild with Phase S0-a enabled.".into()
         } else {
-            if !cache_hit {
-                // Placeholder hook: full device-resident TE -> DiT -> VAE loop runs once checkpoint
-                // handles are mounted via `fdit_qwen3_te_create` / `fdit_flux3_create`.
-                st.prompt_cache.insert(
-                    cache_key,
-                    CachedEmbedding::new(Vec::new(), DEFAULT_KLEIN_SEQ_LEN as u32, 0, 0),
-                );
-            }
+            // Leave prompt cache untouched (`prompt_cache_hit: false`, `te_elapsed_ms: None`)
+            // until full device-resident TE encoding runs via `fdit_qwen3_te_encode_ids`.
             "CUDA engine & checkpoint registered; ready for native device pipeline execution."
                 .into()
         };
@@ -493,9 +476,9 @@ impl StudioService {
         Ok(GenerateResponse {
             id: shot_id,
             engine_mode: caps.engine_mode,
-            prompt_cache_hit: cache_hit,
+            prompt_cache_hit: false,
             elapsed_ms: None,
-            te_elapsed_ms: if cache_hit { Some(0.0) } else { None },
+            te_elapsed_ms: None,
             recipe,
             darkroom,
             prompt_cache: cache_stats,

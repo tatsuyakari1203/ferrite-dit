@@ -82,17 +82,71 @@ export function App() {
   const recipeInputRef = useRef<HTMLInputElement>(null);
   const toastTimer = useRef<number | null>(null);
   const dragDepth = useRef(0);
+  const trackedBlobUrls = useRef<Set<string>>(new Set());
 
   const showToast = useCallback((msg: string, ms = 4200) => {
     setStatusMessage(msg);
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setStatusMessage(null), ms);
+    toastTimer.current = window.setTimeout(() => {
+      toastTimer.current = null;
+      setStatusMessage(null);
+    }, ms);
+  }, []);
+
+  // Reclaim any tracked `blob:` URL no longer referenced by canvas, filmstrip, or recipe refs.
+  useEffect(() => {
+    const active = new Set<string>();
+    if (beforeUrl) active.add(beforeUrl);
+    if (afterUrl) active.add(afterUrl);
+    for (const r of recipe.refs) {
+      if (r.previewUrl) active.add(r.previewUrl);
+    }
+    for (const shot of shots) {
+      if (shot.beforeUrl) active.add(shot.beforeUrl);
+      if (shot.afterUrl) active.add(shot.afterUrl);
+      for (const r of shot.recipe.refs) {
+        if (r.previewUrl) active.add(r.previewUrl);
+      }
+    }
+    for (const url of Array.from(trackedBlobUrls.current)) {
+      if (!active.has(url)) {
+        URL.revokeObjectURL(url);
+        trackedBlobUrls.current.delete(url);
+      }
+    }
+  }, [beforeUrl, afterUrl, shots, recipe.refs]);
+
+  // Revoke all remaining `blob:` URLs and cancel pending toast timer on unmount.
+  useEffect(() => {
+    const blobs = trackedBlobUrls.current;
+    return () => {
+      if (toastTimer.current !== null) {
+        window.clearTimeout(toastTimer.current);
+        toastTimer.current = null;
+      }
+      for (const url of Array.from(blobs)) {
+        URL.revokeObjectURL(url);
+      }
+      blobs.clear();
+    };
   }, []);
 
   // Probe live Tauri IPC / local HTTP API on mount.
   useEffect(() => {
-    void fetchCapabilities().then(setCapabilities);
-    void fetchModels().then(setModels);
+    let cancelled = false;
+    void fetchCapabilities()
+      .then((caps) => {
+        if (!cancelled) setCapabilities(caps);
+      })
+      .catch(() => {});
+    void fetchModels()
+      .then((list) => {
+        if (!cancelled) setModels(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Debounced Darkroom preview call when sliders / film stock / skin preset move.
@@ -103,7 +157,7 @@ export function App() {
         recipe.film_stock,
         recipe.beauty_preset,
         recipe.lut_cube,
-      );
+      ).catch(() => {});
     }, 60);
     return () => window.clearTimeout(id);
   }, [recipe.sliders, recipe.film_stock, recipe.beauty_preset, recipe.lut_cube]);
@@ -112,7 +166,15 @@ export function App() {
   const ingestOsPaths = useCallback(
     async (paths: string[]) => {
       if (paths.length === 0) return;
-      const items = await classifyFilesApi(paths);
+      let items;
+      try {
+        items = await classifyFilesApi(paths);
+      } catch (err) {
+        showToast(
+          `Failed to classify dropped files: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return;
+      }
       const summary: string[] = [];
 
       for (const item of items) {
@@ -128,14 +190,22 @@ export function App() {
             break;
           }
           case 'tokenizer': {
-            const mode = await loadTokenizerApi(item.path).catch(() => 'error');
+            const mode = await loadTokenizerApi(item.path).catch((err) =>
+              `error: ${err instanceof Error ? err.message : String(err)}`,
+            );
             summary.push(`Tokenizer ${item.file_name} (${mode})`);
             break;
           }
           case 'model_checkpoint': {
-            const updated = await registerModelApi(recipe.model, item.path);
-            setModels(updated);
-            summary.push(`Registered model ${item.file_name}`);
+            try {
+              const updated = await registerModelApi(recipe.model, item.path);
+              setModels(updated);
+              summary.push(`Registered model ${item.file_name}`);
+            } catch (err) {
+              summary.push(
+                `Failed to register ${item.file_name}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
             break;
           }
           case 'lora_adapter': {
@@ -198,18 +268,33 @@ export function App() {
 
   // Subscribe to Tauri v2 native window drag-drop events when inside desktop shell.
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     void subscribeTauriDrop(
       () => setDragVisible(true),
       () => setDragVisible(false),
-      (paths) => void ingestOsPaths(paths),
-    ).then((fn) => {
-      unlisten = fn;
-    });
+      (paths) => {
+        void ingestOsPaths(paths).catch((err) =>
+          showToast(`Drop failed: ${err instanceof Error ? err.message : String(err)}`),
+        );
+      },
+    )
+      .then((fn) => {
+        if (cancelled) {
+          fn?.();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
     return () => {
-      if (unlisten) unlisten();
+      cancelled = true;
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
     };
-  }, [ingestOsPaths]);
+  }, [ingestOsPaths, showToast]);
 
   // Handle browser FileList (HTML5 drag-and-drop or hidden <input type="file">).
   const ingestBrowserFiles = useCallback(
@@ -222,19 +307,40 @@ export function App() {
         const cls = classifyFileClient(file.name);
         if (cls.kind === 'recipe') {
           try {
-            const parsed = JSON.parse(await file.text()) as FerriteRecipe;
-            if (typeof parsed.schema_version !== 'number' || !parsed.model) {
+            const raw: unknown = JSON.parse(await file.text());
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+              throw new Error('recipe root must be a JSON object');
+            }
+            const parsed = raw as Partial<FerriteRecipe>;
+            if (typeof parsed.schema_version !== 'number' || typeof parsed.model !== 'string' || !parsed.model.trim()) {
               throw new Error('missing schema_version or model');
             }
+            if (parsed.loras !== undefined && !Array.isArray(parsed.loras)) {
+              throw new Error('loras must be an array');
+            }
+            if (parsed.refs !== undefined && !Array.isArray(parsed.refs)) {
+              throw new Error('refs must be an array');
+            }
+            const defaults = createDefaultRecipe();
             setRecipe({
-              ...createDefaultRecipe(),
+              ...defaults,
               ...parsed,
-              sliders: { ...createDefaultRecipe().sliders, ...parsed.sliders },
-              advanced: { ...createDefaultRecipe().advanced, ...parsed.advanced },
+              loras: Array.isArray(parsed.loras) ? parsed.loras : defaults.loras,
+              refs: Array.isArray(parsed.refs) ? parsed.refs : defaults.refs,
+              sliders: {
+                ...defaults.sliders,
+                ...(parsed.sliders && typeof parsed.sliders === 'object' ? parsed.sliders : {}),
+              },
+              advanced: {
+                ...defaults.advanced,
+                ...(parsed.advanced && typeof parsed.advanced === 'object' ? parsed.advanced : {}),
+              },
             });
             summary.push(`Restored recipe ${file.name}`);
           } catch (err) {
-            summary.push(`Invalid recipe ${file.name}: ${(err as Error).message}`);
+            summary.push(
+              `Invalid recipe ${file.name}: ${err instanceof Error ? err.message : String(err)}`,
+            );
           }
         } else if (cls.kind === 'image_reference') {
           if (file.name.toLowerCase().endsWith('.exr')) {
@@ -248,6 +354,7 @@ export function App() {
             summary.push(`Registered OpenEXR ${file.name} (attach DLL for 16-bit view)`);
           } else {
             const url = URL.createObjectURL(file);
+            trackedBlobUrls.current.add(url);
             setBeforeUrl(url);
             setAfterUrl(url);
             setSourceLabel(file.name);
@@ -448,11 +555,17 @@ export function App() {
       setLoraStatus('Drop a base .safetensors checkpoint first to run compatibility check.');
       return;
     }
-    const res = await loraDryRunApi(
-      baseModel.local_path,
-      recipe.loras.map((l) => ({ path: l.path, strength: l.strength })),
-    );
-    setLoraStatus(res.message);
+    try {
+      const res = await loraDryRunApi(
+        baseModel.local_path,
+        recipe.loras.map((l) => ({ path: l.path, strength: l.strength })),
+      );
+      setLoraStatus(res.message);
+    } catch (err) {
+      setLoraStatus(
+        `Compatibility check failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   };
 
   const handleLoraFold = async () => {
@@ -461,18 +574,24 @@ export function App() {
       setLoraStatus('Drop a base .safetensors checkpoint first to fold ConvRot LoRA.');
       return;
     }
-    const outPath = baseModel.local_path.replace(/\.safetensors$/i, '_folded.safetensors');
-    const res = await loraFoldApi(
-      baseModel.local_path,
-      recipe.loras.map((l) => ({ path: l.path, strength: l.strength })),
-      outPath,
-    );
-    setLoraStatus(res.message);
-    if (res.ok) {
-      setRecipe((prev) => ({
-        ...prev,
-        loras: prev.loras.map((l) => ({ ...l, folded: true })),
-      }));
+    const outPath = /\.safetensors$/i.test(baseModel.local_path)
+      ? baseModel.local_path.replace(/\.safetensors$/i, '_folded.safetensors')
+      : `${baseModel.local_path}_folded.safetensors`;
+    try {
+      const res = await loraFoldApi(
+        baseModel.local_path,
+        recipe.loras.map((l) => ({ path: l.path, strength: l.strength })),
+        outPath,
+      );
+      setLoraStatus(res.message);
+      if (res.ok) {
+        setRecipe((prev) => ({
+          ...prev,
+          loras: prev.loras.map((l) => ({ ...l, folded: true })),
+        }));
+      }
+    } catch (err) {
+      setLoraStatus(`LoRA fold failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 

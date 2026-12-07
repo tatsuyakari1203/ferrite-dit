@@ -2,6 +2,7 @@
 name = "ferrite-studio-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Headless pure-Rust core for Ferrite Studio: dynamic C ABI loader, Prompt Embedding LRU cache, HuggingFace tokenizer bridge, .ferrite.json recipes, and 127.0.0.1 local HTTP API."
 

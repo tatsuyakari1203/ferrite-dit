@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 /// Default byte budget (`256 MiB` — holds ~21 FLUX.2 Klein 9B `512 × 12288` BF16 prompts).
 pub const DEFAULT_PROMPT_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Default sanity cap on resident entries to bound metadata memory regardless of entry size.
+pub const DEFAULT_PROMPT_CACHE_MAX_ENTRIES: usize = 512;
 
 /// Normalize prompt text for cache key stability (consistent CRLF -> LF, trimmed outer whitespace).
 /// Preserves interior punctuation, casing, and Unicode verbatim so semantically distinct prompts
@@ -92,6 +94,7 @@ struct CacheEntry {
 /// evicting any existing resident entries.
 pub struct PromptEmbeddingCache {
     max_bytes: usize,
+    max_entries: usize,
     used_bytes: usize,
     tick: u64,
     map: HashMap<PromptCacheKey, CacheEntry>,
@@ -109,8 +112,13 @@ impl Default for PromptEmbeddingCache {
 
 impl PromptEmbeddingCache {
     pub fn new(max_bytes: usize) -> Self {
+        Self::with_limits(max_bytes, DEFAULT_PROMPT_CACHE_MAX_ENTRIES)
+    }
+
+    pub fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             max_bytes,
+            max_entries,
             used_bytes: 0,
             tick: 0,
             map: HashMap::new(),
@@ -140,10 +148,13 @@ impl PromptEmbeddingCache {
         None
     }
 
-    /// Insert or replace `key`. Returns `true` if cached, `false` if `value.byte_len() > max_bytes`
-    /// (leaving existing entries untouched).
+    /// Insert or replace `key`. Returns `true` if cached, `false` if `value.byte_len() == 0`,
+    /// `max_entries == 0`, or `value.byte_len() > max_bytes` (leaving existing entries untouched).
     pub fn insert(&mut self, key: PromptCacheKey, value: CachedEmbedding) -> bool {
         let new_bytes = value.byte_len();
+        if new_bytes == 0 || self.max_entries == 0 {
+            return false;
+        }
         if new_bytes > self.max_bytes {
             self.oversized_skips += 1;
             return false;
@@ -153,7 +164,9 @@ impl PromptEmbeddingCache {
             self.used_bytes = self.used_bytes.saturating_sub(old.value.byte_len());
         }
 
-        while self.used_bytes.saturating_add(new_bytes) > self.max_bytes {
+        while self.used_bytes.saturating_add(new_bytes) > self.max_bytes
+            || self.map.len() >= self.max_entries
+        {
             let Some(victim_key) = self
                 .map
                 .iter()
@@ -263,5 +276,38 @@ mod tests {
         assert_eq!(cache.stats().entries, 1);
         assert_eq!(cache.stats().used_bytes, 30);
         assert_eq!(cache.get(&k).unwrap().bf16_bytes[0], 2);
+    }
+
+    #[test]
+    fn zero_byte_entry_rejected_without_evicting() {
+        let mut cache = PromptEmbeddingCache::new(100);
+        assert!(cache.insert(mk_key("resident"), mk_emb(64, 5)));
+        assert!(!cache.insert(mk_key("empty"), CachedEmbedding::new(Vec::new(), 512, 0, 0)));
+        let st = cache.stats();
+        assert_eq!(st.entries, 1);
+        assert_eq!(st.used_bytes, 64);
+        assert_eq!(st.evictions, 0);
+        assert_eq!(st.oversized_skips, 0);
+        assert!(cache.get(&mk_key("empty")).is_none());
+        assert!(cache.get(&mk_key("resident")).is_some());
+    }
+
+    #[test]
+    fn max_entries_cap_evicts_lru_even_within_byte_budget() {
+        let mut cache = PromptEmbeddingCache::with_limits(1024, 2);
+        let k1 = mk_key("one");
+        let k2 = mk_key("two");
+        let k3 = mk_key("three");
+        assert!(cache.insert(k1.clone(), mk_emb(8, 1)));
+        assert!(cache.insert(k2.clone(), mk_emb(8, 2)));
+        // Touch k1 so k2 is LRU.
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.insert(k3.clone(), mk_emb(8, 3)));
+        assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.stats().used_bytes, 16);
+        assert_eq!(cache.stats().evictions, 1);
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k3).is_some());
     }
 }
