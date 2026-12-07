@@ -28,6 +28,10 @@ add_library(ferrite_dit SHARED
   src/fdit_qwen3_te.cu
   src/fdit_darkroom_fx.cu
   src/fdit_lora_fold.cpp
+  src/fdit_seedvr2_vae.cu
+  src/fdit_seedvr2.cu
+  src/fdit_edit_ops.cu
+  src/fdit_alpha_decoder.cu
   src/fdit_flux3_engine.cpp
 )
 target_include_directories(ferrite_dit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

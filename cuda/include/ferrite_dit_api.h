@@ -625,5 +625,8 @@ FDIT_API void fdit_qwen3_te_destroy(fdit_qwen3_te_t* te);
 #include "fdit_vae_ext.h"
 #include "fdit_darkroom_fx.h"
 #include "fdit_lora_fold.h"
+#include "fdit_seedvr2.h"
+#include "fdit_edit_ops.h"
+#include "fdit_alpha_decoder.h"
 
 #endif /* FERRITE_DIT_API_H */
