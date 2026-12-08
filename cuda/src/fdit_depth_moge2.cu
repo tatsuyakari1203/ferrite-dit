@@ -374,20 +374,43 @@ __global__ void k_softmax(const float* __restrict__ scores, float* out,
 /* Kernels: encoder taps / projections / uv / concat                   */
 /* ------------------------------------------------------------------ */
 
-__global__ void k_enc_proj(const float* __restrict__ tap5, const float* __restrict__ tap11,
-                           const float* __restrict__ w0, const float* __restrict__ b0,
-                           const float* __restrict__ w1, const float* __restrict__ b1,
-                           float* __restrict__ enc, int P) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= P * kDim) return;
-    int c = idx % kDim, t = idx / kDim;
-    const float* f5 = tap5 + (t + 1) * kDim;
-    const float* f11 = tap11 + (t + 1) * kDim;
-    const float* r0 = w0 + c * kDim;
-    const float* r1 = w1 + c * kDim;
-    float acc = b0[c] + b1[c];
-    for (int k = 0; k < kDim; ++k) acc += r0[k] * f5[k] + r1[k] * f11[k];
-    enc[idx] = acc;
+/* Tiled dual-GEMM: enc[t,c] = b0[c]+b1[c]+ sum_k tap5[t+1,k]*w0[c,k]
+ *                                          + tap11[t+1,k]*w1[c,k].
+ * Grid (ceildiv(kDim,16), ceildiv(P,16)), block (16,16). K chunked by 16;
+ * every load walks contiguous global memory (fully coalesced). smem padded
+ * [16][17] to kill bank conflicts on sw*[tx][kk]. All __syncthreads() are
+ * uniform (no early returns before/inside the K loop). */
+static __global__ void k_enc_proj(const float* __restrict__ tap5, const float* __restrict__ tap11,
+                                  const float* __restrict__ w0, const float* __restrict__ b0,
+                                  const float* __restrict__ w1, const float* __restrict__ b1,
+                                  float* __restrict__ enc, int P) {
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int c0 = blockIdx.x * 16;   /* column block over kDim */
+    const int t0 = blockIdx.y * 16;   /* row block over P       */
+    const int t   = t0 + ty;
+    const int c   = c0 + tx;
+    const int cw  = c0 + ty;   /* weight-tile ROW index (warp loads one row) */
+
+    __shared__ float s5[16][17], s11[16][17];   /* [t][k] tiles (+pad) */
+    __shared__ float sw0[16][17], sw1[16][17];  /* [c][k] tiles (+pad) */
+
+    float acc = 0.0f;
+    for (int k0 = 0; k0 < kDim; k0 += 16) {
+        /* Coalesced loads along contiguous k: taps tile rows use ty, weight
+         * tile rows use ty too (each warp loads ONE weight row across tx),
+         * so every access walks a contiguous 64B segment of global memory. */
+        s5[ty][tx]  = (t < P)       ? tap5[(t + 1) * kDim + k0 + tx]  : 0.0f;
+        s11[ty][tx] = (t < P)       ? tap11[(t + 1) * kDim + k0 + tx] : 0.0f;
+        sw0[ty][tx] = (cw < kDim)   ? w0[cw * kDim + k0 + tx] : 0.0f;
+        sw1[ty][tx] = (cw < kDim)   ? w1[cw * kDim + k0 + tx] : 0.0f;
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk)
+            acc += s5[ty][kk] * sw0[tx][kk] + s11[ty][kk] * sw1[tx][kk];
+        __syncthreads();
+    }
+    if (t < P && c < kDim)
+        enc[t * kDim + c] = acc + b0[c] + b1[c];
 }
 
 __global__ void k_uv(float* __restrict__ uv, int Wl, int Hl, float span_x, float span_y) {
@@ -1171,7 +1194,7 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
     const float* op0b = handle->wp("encoder.output_projections.0.bias");
     const float* op1w = handle->wp("encoder.output_projections.1.weight");
     const float* op1b = handle->wp("encoder.output_projections.1.bias");
-    k_enc_proj<<<ceildiv(P0 * kDim, 256), 256, 0, st>>>(tap5, tap11, op0w, op0b, op1w, op1b, enc, P0);
+    k_enc_proj<<<dim3(ceildiv(kDim, 16), ceildiv(P0, 16)), dim3(16, 16), 0, st>>>(tap5, tap11, op0w, op0b, op1w, op1b, enc, P0);
 
     /* 7) scale_head MLP on cls_tok -> ms_raw (metric_scale = exp(ms_raw)). */
     GemmSpec m0{tap11, handle->wp("scale_head.0.weight"), handle->wp("scale_head.0.bias"),
