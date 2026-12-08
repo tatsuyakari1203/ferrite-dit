@@ -10,7 +10,8 @@
 //! - `cuda/include/fdit_edit_ops.h` (15 exports: FLUX.3 `image_cond`, ROI planner, outpaint pad modes, E1-v2b 5-stage seamless optical composer, seam rubric)
 //! - `cuda/include/fdit_alpha_decoder.h` (16 exports: AlphaAnything RGBA decoder, E1-c Germer MLFE v2 foreground unmixing, He Guided Filter refine, RGBA packers)
 //! - `cuda/include/fdit_optical_latents.h` (6 Wave 2-D exports: zero-pollution `FditFlux3Engine` ConceptAttention probe wiring)
-//! - `cuda/include/fdit_depth.h` (6 exports: MoGe-2 metric depth/normal engine + physical linear-light optical bokeh; 253 total)
+//! - `cuda/include/fdit_depth.h` (6 exports: MoGe-2 metric depth/normal engine + physical linear-light optical bokeh)
+//! - `cuda/include/fdit_ben3.h` (4 exports: PramaLLC/BEN3 DINOv3 ViT-B/16 + DPT multi-hypothesis matting; 257 total)
 //!
 //! Optional extension groups are resolved individually via capability flags (`EngineCapabilities`),
 //! so partial DLL builds degrade gracefully without crashing.
@@ -255,6 +256,13 @@ pub const FDIT_DEPTH_ERR_LOAD: i32 = -3;
 pub const FDIT_DEPTH_ERR_OOM: i32 = -4;
 pub const FDIT_DEPTH_ERR_WS: i32 = -5;
 
+// ---- Constants from fdit_ben3.h (Wave FD-W11b) ----
+pub const FDIT_BEN3_OK: i32 = 0;
+pub const FDIT_BEN3_ERR_ARG: i32 = -1;
+pub const FDIT_BEN3_ERR_CUDA: i32 = -2;
+pub const FDIT_BEN3_ERR_LOAD: i32 = -3;
+pub const FDIT_BEN3_ERR_OOM: i32 = -4;
+
 // ---- Opaque C handles ----
 #[repr(C)]
 pub struct FditFlux3Engine {
@@ -313,6 +321,11 @@ pub struct FditZImage {
 
 #[repr(C)]
 pub struct FditDepthMoge2 {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct FditBen3 {
     _private: [u8; 0],
 }
 
@@ -3308,6 +3321,8 @@ pub struct EngineCapabilities {
     pub has_z_image: bool,
     #[serde(default)]
     pub has_depth: bool,
+    #[serde(default)]
+    pub has_ben3: bool,
     pub nvfp4_hw_supported: Option<bool>,
     pub resolved_core_kernels: usize,
     pub total_core_kernels: usize,
@@ -3336,6 +3351,7 @@ impl EngineCapabilities {
             has_minimax_h3: false,
             has_z_image: false,
             has_depth: false,
+            has_ben3: false,
             nvfp4_hw_supported: None,
             resolved_core_kernels: 0,
             total_core_kernels: CORE_KERNEL_EXPORTS.len(),
@@ -3903,8 +3919,7 @@ impl Default for FditDepthBokehConfig {
 /// Resolved function pointers for the 6 `fdit_depth_*` C ABI exports (fdit_depth.h).
 #[derive(Clone, Copy)]
 pub struct DepthSymbols {
-    pub moge2_create:
-        unsafe extern "C" fn(*const c_char, *mut *mut FditDepthMoge2) -> i32,
+    pub moge2_create: unsafe extern "C" fn(*const c_char, *mut *mut FditDepthMoge2) -> i32,
     pub moge2_destroy: unsafe extern "C" fn(*mut FditDepthMoge2),
     pub infer_rgb_f32: unsafe extern "C" fn(
         *mut FditDepthMoge2,
@@ -3946,6 +3961,45 @@ unsafe fn probe_depth(lib: &Library) -> Option<DepthSymbols> {
     }
 }
 
+/// Resolved function pointers for the 4 `fdit_ben3_*` C ABI exports (fdit_ben3.h).
+#[derive(Clone, Copy)]
+pub struct Ben3Symbols {
+    pub create: unsafe extern "C" fn(*const c_char, *mut *mut FditBen3) -> i32,
+    pub destroy: unsafe extern "C" fn(*mut FditBen3),
+    pub infer_alpha_f32: unsafe extern "C" fn(
+        *mut FditBen3,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        *mut f32,
+        *mut i32,
+        CudaStream,
+    ) -> i32,
+    pub cutout_rgba8_f32: unsafe extern "C" fn(
+        *mut FditBen3,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *mut u8,
+        CudaStream,
+    ) -> i32,
+}
+
+unsafe fn probe_ben3(lib: &Library) -> Option<Ben3Symbols> {
+    unsafe {
+        Some(Ben3Symbols {
+            create: load_sym(lib, b"fdit_ben3_create\0")?,
+            destroy: load_sym(lib, b"fdit_ben3_destroy\0")?,
+            infer_alpha_f32: load_sym(lib, b"fdit_ben3_infer_alpha_f32\0")?,
+            cutout_rgba8_f32: load_sym(lib, b"fdit_ben3_cutout_rgba8_f32\0")?,
+        })
+    }
+}
+
 /// Dynamically loaded `ferrite_dit` shared library with graceful optional extension probing.
 ///
 /// Field drop order note: all resolved function pointers are raw `Copy` pointers invalidated when
@@ -3969,6 +4023,7 @@ pub struct DynamicEngine {
     minimax_h3: Option<MinimaxH3Symbols>,
     z_image: Option<ZImageSymbols>,
     depth: Option<DepthSymbols>,
+    ben3: Option<Ben3Symbols>,
     caps: EngineCapabilities,
     _library: Option<Library>,
 }
@@ -4007,6 +4062,7 @@ impl DynamicEngine {
             minimax_h3: None,
             z_image: None,
             depth: None,
+            ben3: None,
             caps: EngineCapabilities::offline(Vec::new(), Some(reason.into())),
         }
     }
@@ -4053,6 +4109,7 @@ impl DynamicEngine {
                         minimax_h3,
                         zimage,
                         depth,
+                        ben3,
                         resolved_kernels,
                     ) = unsafe {
                         let ck = probe_core_kernels(&lib);
@@ -4073,6 +4130,7 @@ impl DynamicEngine {
                         let mmh3 = probe_minimax_h3(&lib);
                         let zi = probe_zimage(&lib);
                         let dp = probe_depth(&lib);
+                        let bn3 = probe_ben3(&lib);
                         let rk = CORE_KERNEL_EXPORTS
                             .iter()
                             .filter(|sym| {
@@ -4083,7 +4141,7 @@ impl DynamicEngine {
                             .count();
                         (
                             ck, c, te, ve, fx, lf, ov4, smp, eo, am, froi, ca, e1, frnd, sv2, mmh3,
-                            zi, dp, rk,
+                            zi, dp, bn3, rk,
                         )
                     };
                     // Avoid invoking CUDA device queries if core_dit failed to resolve.
@@ -4107,7 +4165,8 @@ impl DynamicEngine {
                         || seedvr2.is_some()
                         || minimax_h3.is_some()
                         || zimage.is_some()
-                        || depth.is_some();
+                        || depth.is_some()
+                        || ben3.is_some();
                     let caps = EngineCapabilities {
                         engine_mode: if any_group {
                             EngineMode::Cuda
@@ -4136,6 +4195,7 @@ impl DynamicEngine {
                         has_minimax_h3: minimax_h3.is_some(),
                         has_z_image: zimage.is_some(),
                         has_depth: depth.is_some(),
+                        has_ben3: ben3.is_some(),
                         nvfp4_hw_supported: nvfp4_hw,
                         resolved_core_kernels: resolved_kernels,
                         total_core_kernels: CORE_KERNEL_EXPORTS.len(),
@@ -4161,6 +4221,7 @@ impl DynamicEngine {
                         minimax_h3,
                         z_image: zimage,
                         depth,
+                        ben3,
                         caps,
                     };
                 }
@@ -4196,6 +4257,7 @@ impl DynamicEngine {
             minimax_h3: None,
             z_image: None,
             depth: None,
+            ben3: None,
             caps: EngineCapabilities::offline(searched, Some(msg)),
         }
     }
@@ -4344,7 +4406,17 @@ impl DynamicEngine {
 
     pub fn depth(&self) -> Result<&DepthSymbols, FfiError> {
         self.require_lib()?;
-        self.depth.as_ref().ok_or(FfiError::MissingCapability("depth"))
+        self.depth
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("depth"))
+    }
+
+    /// Resolved `fdit_ben3_*` symbol group (Wave FD-W11b BEN3 matting engine).
+    pub fn ben3(&self) -> Result<&Ben3Symbols, FfiError> {
+        self.require_lib()?;
+        self.ben3
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("ben3"))
     }
 
     /// Resolve `FditDepthBokehConfig` via live C ABI when loaded, else exact CPU mirror.

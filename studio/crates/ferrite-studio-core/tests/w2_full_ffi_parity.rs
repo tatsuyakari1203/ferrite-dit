@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (253/253, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (257/257, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_253_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_257_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,10 +87,66 @@ fn all_253_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 253,
-        "expected exactly 253 FDIT_API fdit_* declarations across headers"
+        total, 257,
+        "expected exactly 257 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
+}
+
+#[test]
+fn wave_w11b_ben3_symbols_bound_with_zero_missing_and_zero_stale() {
+    // Wave FD-W11b: all four `fdit_ben3_*` exports from fdit_ben3.h must be bound.
+    let src = ffi_source();
+    let expected = [
+        "fdit_ben3_create",
+        "fdit_ben3_destroy",
+        "fdit_ben3_infer_alpha_f32",
+        "fdit_ben3_cutout_rgba8_f32",
+    ];
+    let mut missing: Vec<String> = Vec::new();
+    for name in expected {
+        if !src.contains(&format!("b\"{name}\\0\"")) {
+            missing.push(name.to_string());
+        }
+    }
+    assert!(missing.is_empty(), "unbound BEN3 symbols: {missing:?}");
+
+    // Zero stale entries: every `fdit_ben3_*` needle in ffi.rs must be declared
+    // in fdit_ben3.h, and no BEN3 symbol may be bound more than once.
+    let header = fs::read_to_string(include_dir().join("fdit_ben3.h")).expect("read fdit_ben3.h");
+    let declared: Vec<String> = fdit_api_names(&header);
+    assert_eq!(
+        declared.len(),
+        4,
+        "fdit_ben3.h must declare exactly 4 FDIT_API exports"
+    );
+    let mut bound: Vec<String> = Vec::new();
+    let mut rest = src.as_str();
+    while let Some(idx) = rest.find("b\"fdit_ben3_") {
+        let tail = &rest[idx + 2..];
+        let end = tail
+            .find("\\0\"")
+            .unwrap_or_else(|| panic!("unterminated fdit_ben3 needle in src/ffi.rs"));
+        bound.push(tail[..end].to_string());
+        rest = &tail[end + 3..];
+    }
+    assert_eq!(
+        bound.len(),
+        4,
+        "expected exactly 4 fdit_ben3_* needles in src/ffi.rs"
+    );
+    for name in &bound {
+        assert!(
+            declared.contains(name),
+            "stale BEN3 binding '{name}' has no fdit_ben3.h declaration"
+        );
+    }
+    for name in &declared {
+        assert!(
+            bound.iter().any(|b| b == name),
+            "missing BEN3 needle '{name}'"
+        );
+    }
 }
 
 // ---- (b) repr(C) layout verification for every newly added C ABI struct ----
@@ -395,10 +451,7 @@ fn offline_engine_degrades_gracefully_with_cpu_default_configs() {
     // Negative dims are rejected (mirror of the C `w <= 0 || h <= 0` guard).
     assert_eq!(eng.depth_bokeh_ws_bytes(-1, 32), 0);
     // Overflow dims clamp instead of panicking/wrapping in debug builds.
-    assert_eq!(
-        eng.depth_bokeh_ws_bytes(i32::MAX, i32::MAX),
-        usize::MAX
-    );
+    assert_eq!(eng.depth_bokeh_ws_bytes(i32::MAX, i32::MAX), usize::MAX);
 }
 
 #[test]
