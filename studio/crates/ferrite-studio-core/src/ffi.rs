@@ -3059,6 +3059,72 @@ pub struct MinimaxH3Symbols {
     ) -> i32,
 }
 
+// ---- fdit_face_roi.h (Wave FD-W8): BlazeFaceFullRange face ROI detection ----
+
+/// Status codes mirroring `cuda/include/fdit_face_roi.h`.
+pub const FDIT_FACE_ROI_OK: i32 = 0;
+pub const FDIT_FACE_ROI_ERR_ARG: i32 = -1;
+pub const FDIT_FACE_ROI_ERR_CUDA: i32 = -2;
+pub const FDIT_FACE_ROI_ERR_LOAD: i32 = -3;
+pub const FDIT_FACE_ROI_ERR_OOM: i32 = -4;
+pub const FDIT_FACE_ROI_ERR_INTERNAL: i32 = -5;
+
+/// Opaque detector handle (weights + pre-allocated scratch live inside).
+#[repr(C)]
+pub struct FditFaceRoiDetector {
+    _private: [u8; 0],
+}
+
+/// One detected face in full-image pixel coordinates. `kp` holds 6 (x,y) pairs:
+/// left_eye, right_eye, nose, mouth, left_ear, right_ear.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditFaceDetection {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub score: f32,
+    pub kp: [f32; 12],
+}
+
+#[derive(Clone, Copy)]
+pub struct FaceRoiSymbols {
+    pub create: unsafe extern "C" fn(*const c_char, *mut *mut FditFaceRoiDetector) -> i32,
+    pub destroy: unsafe extern "C" fn(*mut FditFaceRoiDetector),
+    pub detect_rgb_f32: unsafe extern "C" fn(
+        *mut FditFaceRoiDetector,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        f32,
+        *mut FditFaceDetection,
+        i32,
+        *mut i32,
+        CudaStream,
+    ) -> i32,
+    pub to_optical_rois:
+        unsafe extern "C" fn(*const FditFaceDetection, i32, *mut FditFaceRoi, i32) -> i32,
+    pub dcr_d2s_index: unsafe extern "C" fn(i32, i32, i32, i32) -> i32,
+    pub nms_f32: unsafe extern "C" fn(
+        *const FditFaceDetection,
+        i32,
+        f32,
+        *mut FditFaceDetection,
+        i32,
+    ) -> i32,
+    pub render_mask_f32: unsafe extern "C" fn(
+        *const FditFaceDetection,
+        i32,
+        i32,
+        i32,
+        i32,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+}
+
 /// Complete runtime export names across the 11 headers for diagnostics and probe reporting.
 pub const CORE_KERNEL_EXPORTS: &[&str] = &[
     "fdit_fwht256_f32",
@@ -3133,6 +3199,8 @@ pub struct EngineCapabilities {
     pub has_seedvr2: bool,
     #[serde(default)]
     pub has_minimax_h3: bool,
+    #[serde(default)]
+    pub has_face_roi: bool,
     pub nvfp4_hw_supported: Option<bool>,
     pub resolved_core_kernels: usize,
     pub total_core_kernels: usize,
@@ -3159,6 +3227,7 @@ impl EngineCapabilities {
             has_flux_ref_nag_dype: false,
             has_seedvr2: false,
             has_minimax_h3: false,
+            has_face_roi: false,
             nvfp4_hw_supported: None,
             resolved_core_kernels: 0,
             total_core_kernels: CORE_KERNEL_EXPORTS.len(),
@@ -3595,6 +3664,20 @@ unsafe fn probe_minimax_h3(lib: &Library) -> Option<MinimaxH3Symbols> {
     }
 }
 
+unsafe fn probe_face_roi(lib: &Library) -> Option<FaceRoiSymbols> {
+    unsafe {
+        Some(FaceRoiSymbols {
+            create: load_sym(lib, b"fdit_face_roi_create\0")?,
+            destroy: load_sym(lib, b"fdit_face_roi_destroy\0")?,
+            detect_rgb_f32: load_sym(lib, b"fdit_face_roi_detect_rgb_f32\0")?,
+            to_optical_rois: load_sym(lib, b"fdit_face_roi_to_optical_rois\0")?,
+            dcr_d2s_index: load_sym(lib, b"fdit_face_roi_dcr_d2s_index\0")?,
+            nms_f32: load_sym(lib, b"fdit_face_roi_nms_f32\0")?,
+            render_mask_f32: load_sym(lib, b"fdit_face_roi_render_mask_f32\0")?,
+        })
+    }
+}
+
 /// Dynamically loaded `ferrite_dit` shared library with graceful optional extension probing.
 ///
 /// Field drop order note: all resolved function pointers are raw `Copy` pointers invalidated when
@@ -3615,6 +3698,7 @@ pub struct DynamicEngine {
     flux_ref_nag_dype: Option<FluxRefNagDypeSymbols>,
     seedvr2: Option<SeedVr2Symbols>,
     minimax_h3: Option<MinimaxH3Symbols>,
+    face_roi: Option<FaceRoiSymbols>,
     caps: EngineCapabilities,
     _library: Option<Library>,
 }
@@ -3650,6 +3734,7 @@ impl DynamicEngine {
             flux_ref_nag_dype: None,
             seedvr2: None,
             minimax_h3: None,
+            face_roi: None,
             caps: EngineCapabilities::offline(Vec::new(), Some(reason.into())),
         }
     }
@@ -3693,6 +3778,7 @@ impl DynamicEngine {
                         flux_ref_nag_dype,
                         seedvr2,
                         minimax_h3,
+                        face_roi,
                         resolved_kernels,
                     ) = unsafe {
                         let ck = probe_core_kernels(&lib);
@@ -3710,6 +3796,7 @@ impl DynamicEngine {
                         let frnd = probe_flux_ref_nag_dype(&lib);
                         let sv2 = probe_seedvr2(&lib);
                         let mmh3 = probe_minimax_h3(&lib);
+                        let face_roi = probe_face_roi(&lib);
                         let rk = CORE_KERNEL_EXPORTS
                             .iter()
                             .filter(|sym| {
@@ -3719,7 +3806,8 @@ impl DynamicEngine {
                             })
                             .count();
                         (
-                            ck, c, te, ve, fx, lf, ov4, smp, eo, am, ca, e1, frnd, sv2, mmh3, rk,
+                            ck, c, te, ve, fx, lf, ov4, smp, eo, am, ca, e1, frnd, sv2, mmh3,
+                            face_roi, rk,
                         )
                     };
                     // Avoid invoking CUDA device queries if core_dit failed to resolve.
@@ -3741,7 +3829,8 @@ impl DynamicEngine {
                         || e1v2c_edit.is_some()
                         || flux_ref_nag_dype.is_some()
                         || seedvr2.is_some()
-                        || minimax_h3.is_some();
+                        || minimax_h3.is_some()
+                        || face_roi.is_some();
                     let caps = EngineCapabilities {
                         engine_mode: if any_group {
                             EngineMode::Cuda
@@ -3768,6 +3857,7 @@ impl DynamicEngine {
                         has_flux_ref_nag_dype: flux_ref_nag_dype.is_some(),
                         has_seedvr2: seedvr2.is_some(),
                         has_minimax_h3: minimax_h3.is_some(),
+                        has_face_roi: face_roi.is_some(),
                         nvfp4_hw_supported: nvfp4_hw,
                         resolved_core_kernels: resolved_kernels,
                         total_core_kernels: CORE_KERNEL_EXPORTS.len(),
@@ -3790,6 +3880,7 @@ impl DynamicEngine {
                         flux_ref_nag_dype,
                         seedvr2,
                         minimax_h3,
+                        face_roi,
                         caps,
                     };
                 }
@@ -3822,6 +3913,7 @@ impl DynamicEngine {
             flux_ref_nag_dype: None,
             seedvr2: None,
             minimax_h3: None,
+            face_roi: None,
             caps: EngineCapabilities::offline(searched, Some(msg)),
         }
     }
@@ -3941,6 +4033,13 @@ impl DynamicEngine {
         self.minimax_h3
             .as_ref()
             .ok_or(FfiError::MissingCapability("minimax_h3"))
+    }
+
+    pub fn face_roi(&self) -> Result<&FaceRoiSymbols, FfiError> {
+        self.require_lib()?;
+        self.face_roi
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("face_roi"))
     }
 
     /// Resolve `FditAttentiveEraserConfig` via live C ABI when loaded, else exact CPU mirror.
