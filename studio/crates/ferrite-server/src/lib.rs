@@ -26,8 +26,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use ferrite_studio_core::pipeline::{
-    DepthBokehRequest, DepthEstimateRequest, SeedVr2UpscaleOptRequest, depth_stats,
-    normalize_depth_to_rgb8,
+    Ben3MattingRequest, DepthBokehRequest, DepthEstimateRequest, SeedVr2UpscaleOptRequest,
+    depth_stats, normalize_depth_to_rgb8,
 };
 use ferrite_studio_core::shot_store::{encode_jpeg_rgb8, encode_png_rgb8, encode_webp_rgb8};
 use ferrite_studio_core::{
@@ -181,6 +181,8 @@ pub fn build_router(state: ServerState) -> Router {
         // Wave FD-W10c2: MoGe-2 metric depth estimate + physical optical bokeh
         .route("/v1/depth/estimate", post(depth_estimate))
         .route("/v1/depth/bokeh", post(depth_bokeh))
+        // Wave FD-W11d: PramaLLC/BEN3 foreground matting
+        .route("/v1/matting/ben3", post(matting_ben3))
         // lora + export
         .route("/v1/lora/dry-run", post(lora_dry_run))
         .route("/v1/lora/fold", post(lora_fold))
@@ -195,6 +197,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/darkroom/preview", post(darkroom_preview))
         .route("/api/depth/estimate", post(depth_estimate))
         .route("/api/depth/bokeh", post(depth_bokeh))
+        .route("/api/matting/ben3", post(matting_ben3))
         .route("/api/lora/dry-run", post(lora_dry_run))
         .route("/api/lora/fold", post(lora_fold))
         .route("/api/recipe/export", post(recipe_export))
@@ -897,6 +900,98 @@ async fn depth_bokeh(
 ) -> ApiResult<Json<serde_json::Value>> {
     let st = Arc::clone(&state);
     let v = tokio::task::spawn_blocking(move || depth_bokeh_core(&st, &body))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(Json(v))
+}
+
+// Wave FD-W11d: PramaLLC/BEN3 foreground matting.
+
+/// `POST /v1/matting/ben3` body: asset-SHA or inline-base64 image plus BEN3 knobs.
+#[derive(Deserialize)]
+pub(crate) struct MattingBen3Body {
+    #[serde(default, alias = "asset_id")]
+    pub image_sha256: Option<String>,
+    #[serde(default, alias = "image_b64")]
+    pub image_png_b64: Option<String>,
+    #[serde(default)]
+    pub image_bytes_b64: Option<String>,
+    /// Explicit BEN3 checkpoint override; service-resolved checkpoint when absent.
+    #[serde(default)]
+    pub model_path: Option<String>,
+    #[serde(default)]
+    pub refine_guided: bool,
+    #[serde(default)]
+    pub estimate_fg_ml: bool,
+    #[serde(default)]
+    pub output_rgba_png: bool,
+}
+
+/// Run REAL PramaLLC/BEN3 foreground matting, store the alpha (+ optional RGBA) PNGs as assets,
+/// and return matte metadata mirroring the depth endpoint conventions.
+pub(crate) fn matting_ben3_core(
+    state: &ServerState,
+    body: &MattingBen3Body,
+) -> Result<serde_json::Value, ApiError> {
+    let input_bytes = resolve_depth_image_bytes(
+        &state.assets,
+        body.image_sha256.clone(),
+        body.image_png_b64.clone(),
+        body.image_bytes_b64.clone(),
+    )?;
+    let req = Ben3MattingRequest {
+        image_bytes: input_bytes,
+        model_path: body.model_path.clone(),
+        refine_guided: body.refine_guided,
+        estimate_fg_ml: body.estimate_fg_ml,
+        output_rgba_png: body.output_rgba_png,
+    };
+    // Fail-closed validation BEFORE any GPU touch (empty image bytes -> honest 400).
+    req.validate().map_err(map_depth_error)?;
+    // Reject '..' traversal in the explicit checkpoint override (same convention as model paths).
+    if let Some(p) = body.model_path.as_deref() {
+        reject_parent_dir("model_path", p)?;
+    }
+    // Shared ServiceError -> HTTP mapping (same conventions as the depth endpoints): client
+    // mistakes are 400s; an offline engine / missing BEN3 checkpoint is an honest 503.
+    let resp = state.service.matting_ben3(req).map_err(map_depth_error)?;
+
+    use base64::Engine as _;
+    let mut out = serde_json::json!({
+        "ok": true,
+        "kind": "matting_ben3",
+        "tag": "ben3",
+        "width": resp.width,
+        "height": resp.height,
+        "best_hypothesis": resp.best_hypothesis,
+        "fg_fraction": resp.fg_fraction,
+        "wall_ms": resp.wall_ms,
+        "alpha_png_b64": base64::engine::general_purpose::STANDARD.encode(&resp.alpha_png_bytes),
+    });
+    // Alpha matte PNG -> asset (ComfyUI nodes download it by SHA), mirroring depth conventions.
+    let meta = state
+        .assets
+        .put(&resp.alpha_png_bytes, "image/png")
+        .map_err(|e| ApiError::Internal(format!("asset store put failed: {e}")))?;
+    out["alpha_asset_sha256"] = serde_json::json!(meta.sha256);
+    if let Some(rgba) = resp.rgba_png_bytes.as_deref() {
+        out["rgba_png_b64"] =
+            serde_json::json!(base64::engine::general_purpose::STANDARD.encode(rgba));
+        let meta = state
+            .assets
+            .put(rgba, "image/png")
+            .map_err(|e| ApiError::Internal(format!("asset store put failed: {e}")))?;
+        out["rgba_asset_sha256"] = serde_json::json!(meta.sha256);
+    }
+    Ok(out)
+}
+
+async fn matting_ben3(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<MattingBen3Body>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let v = tokio::task::spawn_blocking(move || matting_ben3_core(&st, &body))
         .await
         .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
     Ok(Json(v))
@@ -2036,5 +2131,60 @@ mod tests {
         let mut k0 = k;
         k0.aperture_radius_px = 0.0;
         assert!(focus_mask_u8(&plane, &k0).iter().all(|&m| m == 255));
+    }
+
+    #[test]
+    fn matting_ben3_body_defaults_aliases_and_fail_closed_validation() {
+        // Empty body parses with every field defaulted (missing image source fails closed later).
+        let body: MattingBen3Body =
+            serde_json::from_value(serde_json::json!({})).expect("empty body parses");
+        assert!(body.image_sha256.is_none());
+        assert!(body.image_png_b64.is_none());
+        assert!(body.image_bytes_b64.is_none());
+        assert!(body.model_path.is_none());
+        assert!(!body.refine_guided && !body.estimate_fg_ml && !body.output_rgba_png);
+
+        // Contract aliases (`asset_id` / `image_b64`) feed the canonical fields.
+        let sha = "a".repeat(64);
+        let aliased: MattingBen3Body = serde_json::from_value(serde_json::json!({
+            "asset_id": sha,
+            "image_b64": "AAAA",
+            "model_path": "/tmp/ben3.safetensors",
+            "refine_guided": true,
+            "estimate_fg_ml": true,
+            "output_rgba_png": true,
+        }))
+        .expect("aliased body parses");
+        assert_eq!(aliased.image_sha256.as_deref(), Some(sha.as_str()));
+        assert_eq!(aliased.image_png_b64.as_deref(), Some("AAAA"));
+        assert_eq!(aliased.model_path.as_deref(), Some("/tmp/ben3.safetensors"));
+        assert!(aliased.refine_guided && aliased.estimate_fg_ml && aliased.output_rgba_png);
+
+        // Fail-closed BEFORE any GPU touch: empty image bytes are rejected by core validation.
+        let req = Ben3MattingRequest {
+            image_bytes: vec![],
+            model_path: None,
+            refine_guided: false,
+            estimate_fg_ml: false,
+            output_rgba_png: false,
+        };
+        assert!(
+            req.validate().is_err(),
+            "empty image bytes must fail validation"
+        );
+
+        // Shared ServiceError -> HTTP mapping conventions (same as the depth endpoints).
+        assert!(matches!(
+            map_depth_error(ServiceError::InvalidRequest("x".into())),
+            ApiError::BadRequest(_)
+        ));
+        assert!(matches!(
+            map_depth_error(ServiceError::Engine("x".into())),
+            ApiError::ServiceUnavailable(_)
+        ));
+        assert!(matches!(
+            map_depth_error(ServiceError::MissingAsset("x".into())),
+            ApiError::ServiceUnavailable(_)
+        ));
     }
 }

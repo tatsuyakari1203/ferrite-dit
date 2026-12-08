@@ -93,8 +93,9 @@ pub fn handle_rpc(state: &ServerState, req: &Value) -> (axum::http::StatusCode, 
     }
 }
 
-/// The crisp tools advertised by `tools/list` (Wave FD-W10c2 adds the two MoGe-2 depth tools).
-const TOOL_NAMES: [&str; 13] = [
+/// The crisp tools advertised by `tools/list` (Wave FD-W10c2 adds the two MoGe-2 depth tools;
+/// Wave FD-W11d adds the PramaLLC/BEN3 foreground-matting tool).
+const TOOL_NAMES: [&str; 14] = [
     "ferrite_health",
     "ferrite_list_models",
     "ferrite_generate",
@@ -105,6 +106,7 @@ const TOOL_NAMES: [&str; 13] = [
     "ferrite_darkroom",
     "ferrite_depth_estimate",
     "ferrite_depth_bokeh",
+    "ferrite_matting_ben3",
     "ferrite_job_status",
     "ferrite_job_cancel",
     "ferrite_unload_models",
@@ -311,6 +313,28 @@ fn tool_defs() -> Value {
                     "cats_eye": { "anyOf": [ { "type": "boolean" }, { "type": "integer" } ] },
                     "input_is_srgb": { "anyOf": [ { "type": "boolean" }, { "type": "integer" } ] },
                     "output_as_srgb": { "anyOf": [ { "type": "boolean" }, { "type": "integer" } ] }
+                },
+                "anyOf": [
+                    { "required": ["image_sha256"] },
+                    { "required": ["image_png_b64"] },
+                    { "required": ["image_bytes_b64"] }
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ferrite_matting_ben3",
+            "description": "Run PramaLLC/BEN3 foreground matting (Wave FD-W11d) on an image (asset SHA or inline base64); returns best-hypothesis alpha stats plus stored alpha/RGBA PNG asset SHAs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "image_sha256": { "type": "string" },
+                    "image_png_b64": { "type": "string" },
+                    "image_bytes_b64": { "type": "string" },
+                    "model_path": { "type": "string", "description": "Explicit BEN3 checkpoint override" },
+                    "refine_guided": { "type": "boolean", "description": "Color Guided Filter edge refine inside the cutout pass" },
+                    "estimate_fg_ml": { "type": "boolean", "description": "Germer 2020 multi-level foreground estimation" },
+                    "output_rgba_png": { "type": "boolean", "description": "Also return a straight-alpha RGBA8 cutout PNG" }
                 },
                 "anyOf": [
                     { "required": ["image_sha256"] },
@@ -548,6 +572,14 @@ fn call_tool(state: &ServerState, name: &str, args: &Value) -> Result<String, St
             let body: crate::DepthBokehBody =
                 serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
             let v = crate::depth_bokeh_core(state, &body).map_err(|e| e.to_string())?;
+            serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
+        }
+        // Wave FD-W11d: PramaLLC/BEN3 foreground matting shares the HTTP handler core
+        // (identical validation + AssetStore wiring as POST /v1/matting/ben3).
+        "ferrite_matting_ben3" => {
+            let body: crate::MattingBen3Body =
+                serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+            let v = crate::matting_ben3_core(state, &body).map_err(|e| e.to_string())?;
             serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown tool: {other}")),

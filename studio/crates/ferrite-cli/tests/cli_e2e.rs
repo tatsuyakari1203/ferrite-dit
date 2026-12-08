@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use ferrite_cli::cli::{
     AlphaModeArg, Cli, ColorFixArg, Command, DepthBokehArgs, DepthCmd, DepthEstimateArgs,
-    EditModeArg, GenArgs, GuidanceModeArg, LoraCmd, ModelsCmd, SamplerArg, ScheduleArg,
-    StepCacheArg, UpscaleArgs,
+    EditModeArg, GenArgs, GuidanceModeArg, LoraCmd, MattingBen3Args, MattingCmd, ModelsCmd,
+    SamplerArg, ScheduleArg, StepCacheArg, UpscaleArgs,
 };
 use ferrite_cli::{
     CliError, RecipeArgs, build_recipe, dispatch_generate, generate_job_body, run,
@@ -949,4 +949,140 @@ async fn wave_w10c2_depth_remote_offline_503_and_moge2_load() {
         .await
         .expect("remote models load moge2");
     assert_eq!(v.get("ok").and_then(Value::as_bool), Some(true));
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-W11d: ferrite matting ben3 arg parsing + offline handling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wave_w11d_matting_ben3_subcommand_args_parse() {
+    let cli = Cli::try_parse_from([
+        "ferrite",
+        "matting",
+        "ben3",
+        "--input",
+        "/tmp/a.png",
+        "--output-alpha",
+        "/tmp/alpha.png",
+        "--output-rgba",
+        "/tmp/rgba.png",
+        "--model-path",
+        "/tmp/ben3.safetensors",
+        "--refine-guided",
+        "--estimate-fg-ml",
+    ])
+    .expect("parse matting ben3");
+    match &cli.command {
+        Command::Matting {
+            cmd: MattingCmd::Ben3(a),
+        } => {
+            assert_eq!(a.input, PathBuf::from("/tmp/a.png"));
+            assert_eq!(a.output_alpha.as_deref(), Some(Path::new("/tmp/alpha.png")));
+            assert_eq!(a.output_rgba.as_deref(), Some(Path::new("/tmp/rgba.png")));
+            assert_eq!(
+                a.model_path.as_deref(),
+                Some(Path::new("/tmp/ben3.safetensors"))
+            );
+            assert!(a.refine_guided && a.estimate_fg_ml);
+        }
+        other => panic!("expected matting ben3 command: {other:?}"),
+    }
+
+    // Minimal form: flags default off, outputs/checkpoint unset.
+    let cli = Cli::try_parse_from(["ferrite", "matting", "ben3", "--input", "/tmp/a.png"])
+        .expect("parse minimal matting ben3");
+    match &cli.command {
+        Command::Matting {
+            cmd: MattingCmd::Ben3(a),
+        } => {
+            assert!(a.output_alpha.is_none() && a.output_rgba.is_none());
+            assert!(a.model_path.is_none());
+            assert!(!a.refine_guided && !a.estimate_fg_ml);
+        }
+        other => panic!("expected matting ben3 command: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w11d_matting_local_offline_and_empty_input_fail_closed() {
+    // Empty input file fails closed as a config error BEFORE any engine touch.
+    let (_guard, empty_path) = write_temp_file("matting-empty-input.png", &[]);
+    let err = run(cli(
+        None,
+        None,
+        Command::Matting {
+            cmd: MattingCmd::Ben3(MattingBen3Args {
+                input: empty_path,
+                output_alpha: None,
+                output_rgba: None,
+                model_path: None,
+                refine_guided: false,
+                estimate_fg_ml: false,
+            }),
+        },
+    ))
+    .await
+    .expect_err("empty local matting input must fail");
+    assert!(err.to_string().contains("non-empty"), "{err}");
+
+    // Local matting without a live engine fails honestly (offline -> 503-class error).
+    let (_guard2, png_path) = write_temp_file("matting-local-input.png", &tiny_png());
+    let err = run(cli(
+        None,
+        None,
+        Command::Matting {
+            cmd: MattingCmd::Ben3(MattingBen3Args {
+                input: png_path,
+                output_alpha: None,
+                output_rgba: None,
+                model_path: None,
+                refine_guided: false,
+                estimate_fg_ml: false,
+            }),
+        },
+    ))
+    .await
+    .expect_err("offline local matting must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("BEN3") || msg.contains("matting") || msg.contains("library"),
+        "{msg}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w11d_matting_remote_offline_503() {
+    let env = TestEnv::new(None).await;
+    let (_guard, png_path) = write_temp_file("matting-remote-input.png", &tiny_png());
+
+    // Remote matting against an offline server -> honest HTTP 503 with the server message.
+    let err = run(cli(
+        Some(env.url()),
+        None,
+        Command::Matting {
+            cmd: MattingCmd::Ben3(MattingBen3Args {
+                input: png_path,
+                output_alpha: None,
+                output_rgba: None,
+                model_path: None,
+                refine_guided: true,
+                estimate_fg_ml: false,
+            }),
+        },
+    ))
+    .await
+    .expect_err("offline remote matting must fail");
+    match err {
+        CliError::Http { status, message } => {
+            assert_eq!(status, 503, "{message}");
+            assert!(
+                message.contains("BEN3")
+                    || message.contains("matting")
+                    || message.contains("library"),
+                "{message}"
+            );
+        }
+        other => panic!("expected Http 503, got {other:?}"),
+    }
 }

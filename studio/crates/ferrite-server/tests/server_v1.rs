@@ -607,7 +607,7 @@ async fn mcp_jsonrpc() {
     );
     assert_eq!(r.json()["result"], json!({}));
 
-    // tools/list -> 8 tools.
+    // tools/list -> every advertised tool.
     let r = post_json(
         &env,
         "/v1/mcp",
@@ -616,7 +616,7 @@ async fn mcp_jsonrpc() {
     );
     let rpc = r.json();
     let tools = rpc["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 13, "expected exactly 13 tools");
+    assert_eq!(tools.len(), 14, "expected exactly 14 tools");
     for t in tools {
         assert!(
             t["inputSchema"].is_object(),
@@ -1692,4 +1692,180 @@ fn tokenizer_load_failure_exits_nonzero_with_message() {
         stderr.contains("tokenizer load failed"),
         "stderr must report the tokenizer load failure: {stderr}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-W11d: PramaLLC/BEN3 foreground matting endpoint + MCP tool
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w11d_matting_ben3_endpoint_validation_and_offline_503() {
+    let env = TestEnv::new(None, false).await;
+
+    // Missing image source -> 400 on both /v1 and /api aliases.
+    for path in ["/v1/matting/ben3", "/api/matting/ben3"] {
+        let r = post_json(&env, path, None, &json!({}));
+        assert_eq!(r.status, 400, "{path}: {:?}", r.json());
+    }
+
+    // Invalid base64 payload -> 400; empty inline image fails closed BEFORE any engine touch.
+    let r = post_json(
+        &env,
+        "/v1/matting/ben3",
+        None,
+        &json!({ "image_png_b64": "not-base64!!" }),
+    );
+    assert_eq!(r.status, 400, "{:?}", r.json());
+    let r = post_json(
+        &env,
+        "/v1/matting/ben3",
+        None,
+        &json!({ "image_png_b64": "" }),
+    );
+    assert_eq!(
+        r.status,
+        400,
+        "empty image must fail closed: {:?}",
+        r.json()
+    );
+
+    // Malformed sha -> 400; well-formed but unknown sha -> 404.
+    let r = post_json(
+        &env,
+        "/v1/matting/ben3",
+        None,
+        &json!({ "image_sha256": "nope" }),
+    );
+    assert_eq!(r.status, 400, "{:?}", r.json());
+    let r = post_json(
+        &env,
+        "/v1/matting/ben3",
+        None,
+        &json!({ "image_sha256": "a".repeat(64) }),
+    );
+    assert_eq!(r.status, 404, "{:?}", r.json());
+
+    // Contract aliases (`asset_id` / `image_b64`) are honoured by the same validation.
+    let r = post_json(
+        &env,
+        "/v1/matting/ben3",
+        None,
+        &json!({ "asset_id": "nope" }),
+    );
+    assert_eq!(r.status, 400, "{:?}", r.json());
+
+    // '..' traversal in model_path is rejected fail-closed BEFORE any engine touch.
+    let r = post_json(
+        &env,
+        "/v1/matting/ben3",
+        None,
+        &json!({ "image_png_b64": TINY_PNG_B64, "model_path": "../evil.safetensors" }),
+    );
+    assert_eq!(
+        r.status,
+        400,
+        "traversal model_path must 400: {:?}",
+        r.json()
+    );
+
+    // Offline engine: validation passes first, then an honest 503 (never a panic / 500).
+    let r = post_json(
+        &env,
+        "/v1/matting/ben3",
+        None,
+        &json!({ "image_png_b64": TINY_PNG_B64 }),
+    );
+    assert_eq!(r.status, 503, "{:?}", r.json());
+    let msg = r.json()["error"].as_str().unwrap_or(".").to_string();
+    assert!(
+        msg.contains("BEN3") || msg.contains("matting") || msg.contains("library"),
+        "offline matting error must be honest: {msg}"
+    );
+
+    // Auth enforcement covers the new route too.
+    let auth_env = TestEnv::new(Some("secret-key"), false).await;
+    let r = post_json(&auth_env, "/v1/matting/ben3", None, &json!({}));
+    assert_eq!(r.status, 401, "missing token must 401: {:?}", r.json());
+    let r = post_json(&auth_env, "/v1/matting/ben3", Some("wrong"), &json!({}));
+    assert_eq!(r.status, 401, "wrong token must 401: {:?}", r.json());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w11d_mcp_matting_ben3_tool_listed_and_validated() {
+    let env = TestEnv::new(None, false).await;
+
+    // tools/list advertises the matting tool with a strict schema.
+    let r = post_json(
+        &env,
+        "/v1/mcp",
+        None,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    );
+    let resp = r.json();
+    let tools = resp["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 14, "expected exactly 14 tools");
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == Value::String("ferrite_matting_ben3".into()))
+        .unwrap_or_else(|| panic!("tool ferrite_matting_ben3 missing from tools/list"));
+    let schema = &tool["inputSchema"];
+    assert_eq!(
+        schema["additionalProperties"],
+        Value::Bool(false),
+        "ferrite_matting_ben3 schema loose"
+    );
+    assert!(
+        schema["anyOf"].is_array(),
+        "ferrite_matting_ben3 schema lacks image-source anyOf"
+    );
+
+    // Invocation without an image source -> isError content block (strict validation).
+    let r = post_json(
+        &env,
+        "/v1/mcp",
+        None,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                  "params": { "name": "ferrite_matting_ben3", "arguments": {} } }),
+    );
+    let body = r.json();
+    assert_eq!(body["result"]["isError"], Value::Bool(true));
+    let text = body["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error text");
+    assert!(
+        text.contains("image"),
+        "missing-image error must mention image: {text}"
+    );
+
+    // Valid inline image on an offline service -> honest isError (never a panic).
+    let r = post_json(
+        &env,
+        "/v1/mcp",
+        None,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                  "params": { "name": "ferrite_matting_ben3",
+                              "arguments": { "image_png_b64": TINY_PNG_B64 } } }),
+    );
+    let body = r.json();
+    assert_eq!(body["result"]["isError"], Value::Bool(true));
+    let text = body["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error text");
+    assert!(
+        text.contains("BEN3") || text.contains("matting") || text.contains("library"),
+        "offline matting tool error must be honest: {text}"
+    );
+
+    // '..' traversal in model_path is rejected through the MCP surface too (isError, no panic).
+    let r = post_json(
+        &env,
+        "/v1/mcp",
+        None,
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                  "params": { "name": "ferrite_matting_ben3",
+                              "arguments": { "image_png_b64": TINY_PNG_B64,
+                                             "model_path": "../evil.safetensors" } } }),
+    );
+    let body = r.json();
+    assert_eq!(body["result"]["isError"], Value::Bool(true));
 }

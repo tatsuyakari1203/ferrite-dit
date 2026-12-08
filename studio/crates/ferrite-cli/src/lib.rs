@@ -22,12 +22,12 @@ use serde_json::{Value, json};
 
 use ferrite_studio_core::ServiceError;
 use ferrite_studio_core::StudioService;
-use ferrite_studio_core::pipeline::{DepthBokehRequest, DepthEstimateRequest};
+use ferrite_studio_core::pipeline::{Ben3MattingRequest, DepthBokehRequest, DepthEstimateRequest};
 use ferrite_studio_core::recipe::{FerriteRecipe, StudioMode};
 
 use crate::cli::{
     AlphaModeArg, Cli, ColorFixArg, Command, DepthCmd, EditArgs, EditModeArg, GenArgs,
-    GuidanceModeArg, SamplerArg, ScheduleArg, StepCacheArg,
+    GuidanceModeArg, MattingCmd, SamplerArg, ScheduleArg, StepCacheArg,
 };
 
 /// CLI failure. Error strings never contain API keys or credentials.
@@ -88,6 +88,7 @@ pub async fn run(cli: Cli) -> Result<Value, CliError> {
         Command::Upscale(args) => dispatch_upscale(&cli, &remote, args).await?,
         Command::Darkroom(args) => dispatch_darkroom(&cli, &remote, args).await?,
         Command::Depth { cmd } => dispatch_depth(&cli, &remote, cmd).await?,
+        Command::Matting { cmd } => dispatch_matting(&cli, &remote, cmd).await?,
         Command::Lora { cmd } => match (&remote, cmd) {
             (Some(c), cli::LoraCmd::DryRun { path, scale, model }) => {
                 c.lora_dry_run(path, *scale, model.as_deref()).await?
@@ -848,6 +849,101 @@ pub async fn dispatch_depth(
             }
         },
     }
+}
+
+/// Wave FD-W11d: PramaLLC/BEN3 foreground matting over either execution mode.
+pub async fn dispatch_matting(
+    cli: &Cli,
+    remote: &Option<remote::RemoteClient>,
+    cmd: &MattingCmd,
+) -> Result<Value, CliError> {
+    match cmd {
+        MattingCmd::Ben3(args) => match remote {
+            Some(c) => {
+                let meta = c.upload_asset(&args.input).await?;
+                let sha = asset_sha(&meta)?;
+                let body = json!({
+                    "image_sha256": sha,
+                    "model_path": args.model_path.as_ref().map(|p| p.display().to_string()),
+                    "refine_guided": args.refine_guided,
+                    "estimate_fg_ml": args.estimate_fg_ml,
+                    "output_rgba_png": args.output_rgba.is_some(),
+                });
+                let mut value =
+                    post_server_json(c.base(), cli.api_key.as_deref(), "/v1/matting/ben3", body)
+                        .await?;
+                write_b64_field_output(&value, "alpha_png_b64", args.output_alpha.as_deref())?;
+                write_b64_field_output(&value, "rgba_png_b64", args.output_rgba.as_deref())?;
+                if let Some(p) = &args.output_alpha {
+                    value["output_alpha"] = json!(p.display().to_string());
+                }
+                if let Some(p) = &args.output_rgba {
+                    value["output_rgba"] = json!(p.display().to_string());
+                }
+                Ok(value)
+            }
+            None => {
+                let service = local_service(cli)?;
+                let bytes = fs::read(&args.input)
+                    .map_err(|e| CliError::Io(format!("read {}: {e}", args.input.display())))?;
+                let req = Ben3MattingRequest {
+                    image_bytes: bytes,
+                    model_path: args.model_path.as_ref().map(|p| p.display().to_string()),
+                    refine_guided: args.refine_guided,
+                    estimate_fg_ml: args.estimate_fg_ml,
+                    output_rgba_png: args.output_rgba.is_some(),
+                };
+                // Shared ServiceError -> CLI mapping (same conventions as the depth modes).
+                let resp = service.matting_ben3(req).map_err(map_depth_service_error)?;
+                let mut out = json!({
+                    "ok": true,
+                    "kind": "matting_ben3",
+                    "tag": "ben3",
+                    "width": resp.width,
+                    "height": resp.height,
+                    "best_hypothesis": resp.best_hypothesis,
+                    "fg_fraction": resp.fg_fraction,
+                    "wall_ms": resp.wall_ms,
+                });
+                write_or_report(&resp.alpha_png_bytes, args.output_alpha.as_deref())?;
+                if let Some(p) = &args.output_alpha {
+                    out["output_alpha"] = json!(p.display().to_string());
+                }
+                match (args.output_rgba.as_deref(), resp.rgba_png_bytes.as_deref()) {
+                    (Some(p), Some(rgba)) => {
+                        atomic_write(p, rgba)?;
+                        out["output_rgba"] = json!(p.display().to_string());
+                    }
+                    (Some(_), None) => {
+                        return Err(CliError::Io(
+                            "BEN3 response lacks RGBA cutout despite --output-rgba".into(),
+                        ));
+                    }
+                    (None, _) => {}
+                }
+                Ok(out)
+            }
+        },
+    }
+}
+
+/// Decode a server base64 PNG field (`key`) and atomically write it when `path` is set.
+fn write_b64_field_output(value: &Value, key: &str, path: Option<&Path>) -> Result<(), CliError> {
+    let Some(p) = path else {
+        return Ok(());
+    };
+    let b64 = value
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| CliError::Http {
+            status: 500,
+            message: format!("server response lacks {key}"),
+        })?;
+    use base64::Engine;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| CliError::Io(format!("base64 {key} decode: {e}")))?;
+    atomic_write(p, &png)
 }
 
 /// Decode a server `preview_png_b64` payload and atomically write it when `--output` is set.

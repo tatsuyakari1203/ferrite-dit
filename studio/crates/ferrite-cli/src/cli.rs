@@ -91,6 +91,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: DepthCmd,
     },
+    /// PramaLLC/BEN3 foreground matting (Wave FD-W11d).
+    Matting {
+        #[command(subcommand)]
+        cmd: MattingCmd,
+    },
     /// LoRA dry-run / fold.
     Lora {
         #[command(subcommand)]
@@ -767,4 +772,33 @@ pub struct DepthBokehArgs {
     /// Linear-light luma threshold for the specular boost; server default 0.8 when unset.
     #[arg(long = "highlight-thresh")]
     pub highlight_thresh: Option<f32>,
+}
+
+/// Wave FD-W11d matting modes: PramaLLC/BEN3 foreground matting.
+#[derive(Subcommand, Debug)]
+pub enum MattingCmd {
+    /// Run PramaLLC/BEN3 foreground matting on an input image.
+    Ben3(MattingBen3Args),
+}
+
+#[derive(clap::Args, Debug)]
+pub struct MattingBen3Args {
+    /// Input image path (PNG/JPEG/WebP).
+    #[arg(long)]
+    pub input: PathBuf,
+    /// Write the alpha matte PNG here.
+    #[arg(short = 'o', long = "output-alpha")]
+    pub output_alpha: Option<PathBuf>,
+    /// Also write the straight-alpha RGBA cutout PNG here.
+    #[arg(long = "output-rgba")]
+    pub output_rgba: Option<PathBuf>,
+    /// Explicit BEN3 checkpoint override (service-resolved checkpoint when unset).
+    #[arg(long = "model-path")]
+    pub model_path: Option<PathBuf>,
+    /// Run Color Guided Filter edge refine on the matte inside the cutout pass.
+    #[arg(long = "refine-guided")]
+    pub refine_guided: bool,
+    /// Run Germer 2020 multi-level foreground estimation before packing RGBA.
+    #[arg(long = "estimate-fg-ml")]
+    pub estimate_fg_ml: bool,
 }
