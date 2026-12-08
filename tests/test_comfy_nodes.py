@@ -3,7 +3,7 @@
 Spins up a real `http.server.ThreadingHTTPServer` mock implementing the exact locked
 `/v1/*` wire protocol (Bearer auth, health, models/load, assets upload/download, jobs +
 SSE multi-step progress, darkroom/render, depth estimate/bokeh) and exercises all
-17 nodes end-to-end.
+18 nodes end-to-end.
 
 Run with: python3 -m pytest tests/test_comfy_nodes.py   (or python3 -m unittest)
 """
@@ -320,11 +320,11 @@ class ComfyNodeSuiteTest(unittest.TestCase):
 
     # -- 1. Node registry ----------------------------------------------------
 
-    def test_exactly_17_nodes_with_legacy_names_preserved(self):
+    def test_exactly_18_nodes_with_legacy_names_preserved(self):
         mappings = comfy_node.NODE_CLASS_MAPPINGS
         displays = comfy_node.NODE_DISPLAY_NAME_MAPPINGS
-        self.assertEqual(len(mappings), 17)
-        self.assertEqual(len(displays), 17)
+        self.assertEqual(len(mappings), 18)
+        self.assertEqual(len(displays), 18)
         self.assertEqual(set(mappings), set(displays))
         legacy = ["FerriteDiTLoraFoldConvRot", "FerriteDiTVAEDecodeHannTiled",
                   "FerriteDiTVAEDecodeCpp", "FerriteDiTFlux3SampleStandalone"]
@@ -334,7 +334,7 @@ class ComfyNodeSuiteTest(unittest.TestCase):
                      "FerriteRefKVAttach", "FerriteGenerate", "FerriteEditE1v2c",
                      "FerriteDarkroomFX", "FerriteSeedVR2Upscale", "FerriteAlphaAnything",
                      "FerriteMiniMaxH3Generate", "FerriteZImageGenerate",
-                      "FerriteDepthMoGe2", "FerriteDepthBokeh"]
+                      "FerriteDepthMoGe2", "FerriteDepthBokeh", "FerriteMattingBEN3"]
         for name in new_nodes:
             self.assertIn(name, mappings)
 
@@ -858,6 +858,283 @@ class ComfyNodeSuiteTest(unittest.TestCase):
             self.assertIn("fdit_depth_bokeh_ws_bytes", str(ctx.exception))
         finally:
             fnodes._local_lib = orig
+
+    # -- Wave FD-W11c: BEN3 matting node ---------------------------------------
+
+    def test_matting_ben3_registry_and_input_types(self):
+        ben3 = comfy_node.NODE_CLASS_MAPPINGS["FerriteMattingBEN3"]
+        self.assertEqual(ben3.CATEGORY, "Ferrite-DiT/PostFX")
+        self.assertEqual(ben3.RETURN_TYPES, ("IMAGE", "MASK", "INT"))
+        self.assertEqual(ben3.RETURN_NAMES, ("rgba_fg", "alpha", "best_hypothesis"))
+        self.assertEqual(ben3.FUNCTION, "cutout")
+        it = ben3.INPUT_TYPES()
+        req = it["required"]
+        self.assertEqual(req["image"][0], "IMAGE")
+        self.assertEqual(req["model_path"][0], "STRING")
+        self.assertEqual(req["model_path"][1]["default"], "")
+        self.assertEqual(req["refine_guided"][0], "BOOLEAN")
+        self.assertTrue(req["refine_guided"][1]["default"])
+        self.assertEqual(req["estimate_fg_ml"][0], "BOOLEAN")
+        self.assertTrue(req["estimate_fg_ml"][1]["default"])
+        display = comfy_node.NODE_DISPLAY_NAME_MAPPINGS["FerriteMattingBEN3"]
+        self.assertTrue(display.startswith("Ferrite-DiT:"))
+        self.assertIn("BEN3", display)
+
+    def test_matting_ben3_bad_model_paths_rejected_before_any_cuda_work(self):
+        import numpy as np
+
+        node = fnodes.FerriteMattingBEN3()
+        image = np.zeros((1, 8, 8, 3), dtype=np.float32)
+
+        orig_lib = fnodes._local_lib
+
+        def _boom():
+            raise AssertionError("library must not even load for an invalid model_path")
+
+        try:
+            # Any lib load / torch probe / GPU alloc before path validation fails loudly.
+            fnodes._local_lib = _boom
+            with self.assertRaises(ValueError) as ctx:
+                node.cutout(image)                       # empty default path
+            self.assertIn("model_path", str(ctx.exception))
+            with self.assertRaises(ValueError) as ctx:
+                node.cutout(image, model_path="   ")     # whitespace-only path
+            self.assertIn("model_path", str(ctx.exception))
+            with self.assertRaises(FileNotFoundError):
+                node.cutout(image, model_path="/nonexistent/ben3_base.safetensors")
+        finally:
+            fnodes._local_lib = orig_lib
+
+    def test_matting_ben3_local_success_forwards_stream_fsencode_and_outputs(self):
+        import numpy as np
+        import tempfile
+
+        node = fnodes.FerriteMattingBEN3()
+        image = np.zeros((1, 6, 5, 3), dtype=np.float32)  # odd H=6 / W=5 catches transposition bugs
+
+        fd, tmp_ckpt = tempfile.mkstemp(suffix=".safetensors")
+        os.close(fd)
+        orig_lib, orig_torch = fnodes._local_lib, fnodes._torch
+        try:
+            lib, fake_torch, rec = _make_fake_ben3_env()
+            fnodes._local_lib = lambda: lib
+            fnodes._torch = lambda: fake_torch
+
+            rgba_img, mask_t, best_hyp = node.cutout(image, model_path=tmp_ckpt)
+
+            # os.fsencode path encoding + non-null CUDA stream forwarding (both C calls).
+            self.assertEqual(len(rec["create"]), 1)
+            self.assertIsInstance(rec["create"][0], bytes)
+            self.assertEqual(rec["create"][0], os.fsencode(tmp_ckpt))
+            self.assertEqual(len(rec["cutout"]), 1)
+            self.assertNotEqual(rec["cutout"][0]["stream"], 0)  # non-null stream handle forwarded
+            self.assertEqual(rec["cutout"][0]["stream"], _FAKE_BEN3_STREAM_PTR)
+            self.assertEqual(rec["cutout"][0]["w"], 5)
+            self.assertEqual(rec["cutout"][0]["h"], 6)
+            self.assertEqual(rec["cutout"][0]["srgb"], 1)           # ComfyUI IMAGE arrives sRGB-encoded
+            self.assertEqual(rec["cutout"][0]["refine_guided"], 1)  # BOOLEAN defaults True -> int 1
+            self.assertEqual(rec["cutout"][0]["estimate_fg_ml"], 1)
+            self.assertEqual(len(rec["infer"]), 1)
+            self.assertEqual(rec["infer"][0]["stream"], _FAKE_BEN3_STREAM_PTR)
+
+            # RGBA output: [1, H, W, 4] float32 in [0, 1] (uint8 / 255 conversion).
+            rgba_np = rgba_img.numpy()
+            self.assertEqual(rgba_np.shape, (1, 6, 5, 4))
+            self.assertEqual(rgba_np.dtype, np.float32)
+            expected_rgba = (np.arange(6 * 5 * 4, dtype=np.uint64) % 251).reshape(6, 5, 4) / 255.0
+            self.assertTrue(np.allclose(rgba_np[0], expected_rgba.astype(np.float32)))
+
+            # MASK output: [1, H, W] float32 alpha matte in [0, 1].
+            mask_np = mask_t.numpy()
+            self.assertEqual(mask_np.shape, (1, 6, 5))
+            self.assertEqual(mask_np.dtype, np.float32)
+            expected_alpha = np.linspace(0.0, 1.0, 30, dtype=np.float32).reshape(6, 5)
+            self.assertTrue(np.allclose(mask_np[0], expected_alpha))
+
+            # best_hypothesis: plain Python int from the DPT classifier-head argmax.
+            self.assertIsInstance(best_hyp, int)
+            self.assertNotIsInstance(best_hyp, bool)
+            self.assertEqual(best_hyp, 2)
+
+            # Clean exit still destroys the handle exactly once (zero VRAM leak).
+            self.assertEqual(rec["destroy"], [0xBEEF])
+
+            # Boolean flags forward as ints when disabled.
+            rec["cutout"] = []
+            rec["infer"] = []
+            node.cutout(image, model_path=tmp_ckpt, refine_guided=False, estimate_fg_ml=False)
+            self.assertEqual(rec["cutout"][0]["refine_guided"], 0)
+            self.assertEqual(rec["cutout"][0]["estimate_fg_ml"], 0)
+        finally:
+            fnodes._local_lib = orig_lib
+            fnodes._torch = orig_torch
+            os.unlink(tmp_ckpt)
+
+    def test_matting_ben3_null_handle_guard_and_destroy_on_error(self):
+        import numpy as np
+        import tempfile
+
+        node = fnodes.FerriteMattingBEN3()
+        image = np.zeros((1, 8, 8, 3), dtype=np.float32)
+
+        fd, tmp_ckpt = tempfile.mkstemp(suffix=".safetensors")
+        os.close(fd)
+        orig_lib, orig_torch = fnodes._local_lib, fnodes._torch
+        try:
+            # (a) create reports OK but leaves the out-handle NULL -> guarded RuntimeError.
+            lib, fake_torch, rec = _make_fake_ben3_env(set_handle=False)
+            fnodes._local_lib = lambda: lib
+            fnodes._torch = lambda: fake_torch
+            with self.assertRaises(RuntimeError) as ctx:
+                node.cutout(image, model_path=tmp_ckpt)
+            self.assertIn("fdit_ben3_create failed", str(ctx.exception))
+            self.assertEqual(rec["destroy"], [])   # nothing to destroy when the handle is NULL
+            self.assertEqual(rec["cutout"], [])    # never reached inference
+
+            # (b) checkpoint load failure maps FDIT_BEN3_ERR_LOAD descriptively.
+            lib2, torch2, rec2 = _make_fake_ben3_env(create_rc=-3, set_handle=False)
+            fnodes._local_lib = lambda: lib2
+            fnodes._torch = lambda: torch2
+            with self.assertRaises(RuntimeError) as ctx:
+                node.cutout(image, model_path=tmp_ckpt)
+            self.assertIn("FDIT_BEN3_ERR_LOAD", str(ctx.exception))
+
+            # (c) inference failure AFTER a live handle -> destroy still runs in finally.
+            lib3, torch3, rec3 = _make_fake_ben3_env(infer_rc=-2)
+            fnodes._local_lib = lambda: lib3
+            fnodes._torch = lambda: torch3
+            with self.assertRaises(RuntimeError) as ctx:
+                node.cutout(image, model_path=tmp_ckpt)
+            self.assertIn("FDIT_BEN3_ERR_CUDA", str(ctx.exception))
+            self.assertEqual(len(rec3["cutout"]), 1)     # cutout ran before infer failed
+            self.assertEqual(rec3["destroy"], [0xBEEF])  # clean destructor on the error path
+
+            # (d) pre-Wave-FD-W11c .so without BEN3 exports -> descriptive symbol error.
+            class _OldLib:
+                pass
+
+            fnodes._local_lib = lambda: _OldLib()
+            with self.assertRaises(RuntimeError) as ctx:
+                node.cutout(image, model_path=tmp_ckpt)
+            self.assertIn("fdit_ben3_create", str(ctx.exception))
+        finally:
+            fnodes._local_lib = orig_lib
+            fnodes._torch = orig_torch
+            os.unlink(tmp_ckpt)
+
+
+_FAKE_BEN3_STREAM_PTR = 0xABCDEF01  # non-null sentinel CUDA stream handle for mocked tests
+
+
+def _make_fake_ben3_env(create_rc=0, set_handle=True, cutout_rc=0, infer_rc=0):
+    """Mocked libferrite_dit + torch namespace exercising FerriteMattingBEN3 local mode.
+
+    Returns ``(lib, fake_torch, rec)`` where ``rec`` records every C-ABI call so tests can
+    assert os.fsencode encoding, non-null stream forwarding, flag ints and destroy behavior.
+    Fake device buffers are registered by ``data_ptr()`` identity so the mock kernels can
+    write results the node reads back via ``.cpu().numpy()``.
+    """
+    import numpy as np
+
+    rec = {"create": [], "cutout": [], "infer": [], "destroy": []}
+    ptr_map = {}
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self._arr = np.asarray(arr)
+
+        @property
+        def shape(self):
+            return self._arr.shape
+
+        @property
+        def dtype(self):
+            return self._arr.dtype
+
+        def data_ptr(self):
+            return id(self)
+
+        def to(self, **_kwargs):
+            return self
+
+        def contiguous(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self._arr
+
+        def unsqueeze(self, axis):
+            t = _FakeTensor(np.expand_dims(self._arr, axis))
+            ptr_map[id(t)] = t
+            return t
+
+    class _FakeStream:
+        cuda_stream = _FAKE_BEN3_STREAM_PTR  # non-null: honors non-default ComfyUI streams
+
+    class _FakeCuda:
+        @staticmethod
+        def is_available():
+            return True
+
+        @staticmethod
+        def current_stream():
+            return _FakeStream()
+
+    class _FakeTorch:
+        cuda = _FakeCuda()
+        float32 = np.float32
+        uint8 = np.uint8
+
+        @staticmethod
+        def from_numpy(a):
+            t = _FakeTensor(a)
+            ptr_map[id(t)] = t
+            return t
+
+        @staticmethod
+        def empty(shape, device=None, dtype=None):
+            t = _FakeTensor(np.zeros(tuple(shape), dtype=dtype or np.float32))
+            ptr_map[id(t)] = t
+            return t
+
+    def _create(path_b, out_ref):
+        rec["create"].append(path_b)
+        if set_handle:
+            out_ref._obj.value = 0xBEEF  # ctypes byref write-through: fake VRAM handle pointer
+        return create_rc
+
+    def _destroy(handle_p):
+        rec["destroy"].append(getattr(handle_p, "value", handle_p))
+
+    def _cutout(handle_p, rgb_ptr, w, h, srgb, refine_guided, estimate_fg_ml, out_ptr, stream):
+        rec["cutout"].append({"w": int(w), "h": int(h), "srgb": int(srgb),
+                              "refine_guided": int(refine_guided),
+                              "estimate_fg_ml": int(estimate_fg_ml), "stream": stream})
+        if cutout_rc == 0:
+            hh, ww = int(h), int(w)
+            ptr_map[out_ptr]._arr = (
+                (np.arange(hh * ww * 4, dtype=np.uint64) % 251).reshape(hh, ww, 4).astype(np.uint8))
+        return cutout_rc
+
+    def _infer(handle_p, rgb_ptr, w, h, srgb, alpha_ptr, hyp_ref, stream):
+        rec["infer"].append({"w": int(w), "h": int(h), "srgb": int(srgb), "stream": stream})
+        if infer_rc == 0:
+            hh, ww = int(h), int(w)
+            ptr_map[alpha_ptr]._arr = np.linspace(
+                0.0, 1.0, hh * ww, dtype=np.float32).reshape(hh, ww)
+            hyp_ref._obj.value = 2  # DPT classifier-head argmax in [0, num_outputs)
+        return infer_rc
+
+    # Plain functions (not bound methods) so the node can set .argtypes/.restype on them.
+    lib = type("FakeBen3Lib", (), {})()
+    lib.fdit_ben3_create = _create
+    lib.fdit_ben3_destroy = _destroy
+    lib.fdit_ben3_cutout_rgba8_f32 = _cutout
+    lib.fdit_ben3_infer_alpha_f32 = _infer
+    return lib, _FakeTorch(), rec
 
 
 if __name__ == "__main__":

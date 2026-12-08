@@ -2098,6 +2098,143 @@ class FerriteDepthBokeh:
                 torch.from_numpy(np.ascontiguousarray(mask_np)).unsqueeze(0))
 
 
+# ---------------------------------------------------------------------------
+# Wave FD-W11c: BEN3 matting node (PramaLLC/BEN3 DINOv3 multi-hypothesis cutout)
+# ---------------------------------------------------------------------------
+
+_BEN3_STATUS_TEXT = {
+    -1: "FDIT_BEN3_ERR_ARG (NULL / out-of-range argument)",
+    -2: "FDIT_BEN3_ERR_CUDA (CUDA runtime / cuBLASLt failure)",
+    -3: "FDIT_BEN3_ERR_LOAD (safetensors open/parse/shape failure)",
+    -4: "FDIT_BEN3_ERR_OOM (host or device allocation failure)",
+}
+
+
+def _ben3_status_text(rc) -> str:
+    return _BEN3_STATUS_TEXT.get(int(rc), f"unknown fdit_ben3 status code {int(rc)}")
+
+
+class FerriteMattingBEN3:
+    """BEN3 (PramaLLC/BEN3) DINOv3 multi-hypothesis matting cutout: local CUDA only.
+
+    Loads ben3_base.safetensors through the ``fdit_ben3`` C ABI exports from
+    cuda/include/fdit_ben3.h: one-shot straight-alpha RGBA8 cutout
+    (``fdit_ben3_cutout_rgba8_f32``, optional Color Guided Filter refine via
+    ``refine_guided`` + Germer 2020 multi-level foreground estimation via
+    ``estimate_fg_ml``) plus DPT classifier-head best-hypothesis selection and the
+    caller-resolution alpha matte (``fdit_ben3_infer_alpha_f32``). The handle is
+    created per call and ALWAYS destroyed in ``finally`` (zero VRAM leak); inference
+    honors the current ComfyUI CUDA stream via ``torch.cuda.current_stream()``.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "model_path": ("STRING", {"default": ""}),
+                "refine_guided": ("BOOLEAN", {"default": True}),
+                "estimate_fg_ml": ("BOOLEAN", {"default": True}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK", "INT")
+    RETURN_NAMES = ("rgba_fg", "alpha", "best_hypothesis")
+    FUNCTION = "cutout"
+    CATEGORY = "Ferrite-DiT/PostFX"
+
+    def cutout(self, image, model_path: str = "", refine_guided: bool = True,
+               estimate_fg_ml: bool = True):
+        # Path validation FIRST: an empty/missing checkpoint must fail BEFORE any
+        # library load, CUDA availability probe or device allocation happens.
+        ckpt_path = os.path.expanduser(str(model_path or ""))
+        if not ckpt_path.strip():
+            raise ValueError(
+                "FerriteMattingBEN3 needs a BEN3 checkpoint path "
+                "(ben3_base.safetensors): pass model_path.")
+        if not os.path.isfile(ckpt_path):
+            raise FileNotFoundError(
+                f"BEN3 checkpoint not found at {ckpt_path} (expected ben3_base.safetensors)")
+
+        lib = _local_lib()
+        for sym in ("fdit_ben3_create", "fdit_ben3_destroy",
+                    "fdit_ben3_infer_alpha_f32", "fdit_ben3_cutout_rgba8_f32"):
+            if getattr(lib, sym, None) is None:
+                raise RuntimeError(
+                    f"libferrite_dit does not expose {sym}; rebuild the CUDA library with the "
+                    "Wave FD-W11c BEN3 exports.")
+        torch = _torch()
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "FerriteMattingBEN3 requires CUDA (BEN3 kernels); no remote fallback exists.")
+        stream_ptr = torch.cuda.current_stream().cuda_stream  # honor non-default streams
+
+        import numpy as np
+        arr = image.detach().cpu().float().numpy() if hasattr(image, "detach") else np.asarray(image)
+        if arr.ndim == 4:
+            arr = arr[0]
+        rgb = np.ascontiguousarray(np.clip(arr[..., :3], 0.0, 1.0).astype(np.float32))
+        h, w = int(rgb.shape[0]), int(rgb.shape[1])
+        d_rgb = torch.from_numpy(rgb).to(device="cuda", dtype=torch.float32).contiguous()
+
+        create = lib.fdit_ben3_create
+        create.argtypes = [_ctypes_mod.c_char_p, _ctypes_mod.POINTER(_ctypes_mod.c_void_p)]
+        create.restype = _ctypes_mod.c_int32
+        handle_p = _ctypes_mod.c_void_p()
+        rc = create(os.fsencode(ckpt_path), _byref(handle_p))
+        if rc != 0 or not handle_p.value:
+            raise RuntimeError(
+                f"fdit_ben3_create failed for {ckpt_path}: {_ben3_status_text(rc)} (rc={rc})")
+
+        try:
+            # One-shot straight-alpha RGBA8 cutout (PNG-8 ready uint8 buffer).
+            d_rgba = torch.empty((h, w, 4), device="cuda", dtype=torch.uint8)
+            cutout_fn = lib.fdit_ben3_cutout_rgba8_f32
+            cutout_fn.argtypes = [
+                _c_void_p(), _c_void_p(), _ctypes_mod.c_int32, _ctypes_mod.c_int32,
+                _ctypes_mod.c_int32, _ctypes_mod.c_int32, _ctypes_mod.c_int32,
+                _c_void_p(), _c_void_p()]
+            cutout_fn.restype = _ctypes_mod.c_int32
+            rc = cutout_fn(handle_p, d_rgb.data_ptr(), w, h, 1,  # ComfyUI IMAGE arrives sRGB-encoded
+                           1 if refine_guided else 0, 1 if estimate_fg_ml else 0,
+                           d_rgba.data_ptr(), stream_ptr)
+            if rc != 0:
+                raise RuntimeError(
+                    f"fdit_ben3_cutout_rgba8_f32 failed ({_ben3_status_text(rc)}, rc={rc})")
+
+            # Caller-resolution alpha matte + DPT classifier-head best hypothesis.
+            d_alpha = torch.empty((h, w), device="cuda", dtype=torch.float32)
+            best_hyp = _ctypes_mod.c_int32(-1)
+            infer_fn = lib.fdit_ben3_infer_alpha_f32
+            infer_fn.argtypes = [
+                _c_void_p(), _c_void_p(), _ctypes_mod.c_int32, _ctypes_mod.c_int32,
+                _ctypes_mod.c_int32, _c_void_p(), _ctypes_mod.POINTER(_ctypes_mod.c_int32),
+                _c_void_p()]
+            infer_fn.restype = _ctypes_mod.c_int32
+            rc = infer_fn(handle_p, d_rgb.data_ptr(), w, h, 1,
+                          d_alpha.data_ptr(), _byref(best_hyp), stream_ptr)
+            if rc != 0:
+                raise RuntimeError(
+                    f"fdit_ben3_infer_alpha_f32 failed ({_ben3_status_text(rc)}, rc={rc})")
+
+            rgba_np = d_rgba.cpu().numpy()
+            alpha_np = d_alpha.cpu().numpy()
+            rgba_img = torch.from_numpy(
+                np.ascontiguousarray(rgba_np.astype(np.float32) / 255.0)).unsqueeze(0)
+            mask_t = torch.from_numpy(np.ascontiguousarray(alpha_np)[np.newaxis, ...])
+            return (rgba_img, mask_t, int(best_hyp.value))
+        finally:
+            # Clean destructor on EVERY exit path (success OR failure): 0 B VRAM leak.
+            destroy_fn = getattr(lib, "fdit_ben3_destroy", None)
+            if destroy_fn is not None and handle_p.value:
+                try:
+                    destroy_fn.argtypes = [_c_void_p()]
+                    destroy_fn.restype = None
+                    destroy_fn(handle_p)
+                except Exception:
+                    pass
+
+
 NODE_CLASS_MAPPINGS = {
     "FerriteDiTLoraFoldConvRot": FerriteDiTLoraFoldConvRot,
     "FerriteDiTVAEDecodeHannTiled": FerriteDiTVAEDecodeHannTiled,
@@ -2116,6 +2253,7 @@ NODE_CLASS_MAPPINGS = {
     "FerriteZImageGenerate": FerriteZImageGenerate,
     "FerriteDepthMoGe2": FerriteDepthMoGe2,
     "FerriteDepthBokeh": FerriteDepthBokeh,
+    "FerriteMattingBEN3": FerriteMattingBEN3,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -2136,4 +2274,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "FerriteZImageGenerate": "Ferrite-DiT: Z-Image Turbo / Base / Edit Generate",
     "FerriteDepthMoGe2": "Ferrite-DiT: MoGe-2 Metric Depth (Normal + Mask)",
     "FerriteDepthBokeh": "Ferrite-DiT: Optical Depth Bokeh",
+    "FerriteMattingBEN3": "Ferrite-DiT: BEN3 Matting Cutout (RGBA + Alpha + Hypothesis)",
 }
