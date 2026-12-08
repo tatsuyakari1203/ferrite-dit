@@ -1146,6 +1146,281 @@ static __global__ void sarg_guidance_kernel(
     }
 }
 
+/* ---- Wave FD-W13: FCEdit — Frequency-Calibrated Endpoint Correction
+ *      (arXiv:2611.37258) — pure-CUDA zero-cuFFT exact separable 2D DCT-II path.
+ *      The orthonormal DCT-II matrix F is orthogonal (F^T F == I), so its exact
+ *      inverse is the transposed operator (orthonormal DCT-III):
+ *        forward:  X[k] = s_k * sum_n x[n] * cos(pi*(2n+1)*k / (2N)),
+ *                  s_0 = sqrt(1/N), s_k = sqrt(2/N)
+ *        inverse:  x[n] = sum_k s_k * X[k] * cos(pi*(2n+1)*k / (2N))
+ *      i.e. identical angle kernel with the Neumann factor moved from the output
+ *      bin onto the input coefficient -- exact real-to-real invertibility for ALL
+ *      even/odd latent sizes <= 256 with STACK:0 LOCAL:0 (dynamic SMEM only,
+ *      per-thread register accumulation). ---- */
+
+constexpr double kFcEditRMin = 1.0e-3; /* radial clamp r_min for spectral normalization */
+
+/* Device-side double-precision cosine without libdevice trig calls (nvcc gives
+ * cos()/sin() a 40-byte stack frame here, violating STACK:0). Pure arithmetic:
+ * 2*pi range reduction + fold to [0, pi] + degree-16 Chebyshev series in
+ * u = 2r/pi - 1 evaluated by Clenshaw's recurrence (coefficients fitted to
+ * cos on [0, pi]; max abs error 4.5e-15 over the full domain, so the DCT-II
+ * matches an exact-cos reference to ~W * 5e-15 << 1e-4 parity tolerance). */
+__device__ __forceinline__ double fcedit_cos(double x) {
+    static constexpr double kCheb[17] = {
+        -8.445600738296754e-17, -1.133648177811748,
+         3.330669073875470e-16,  1.380717765871913e-01,
+        -2.220446049250313e-16, -4.490714246555430e-03,
+         1.110223024625157e-16,  6.770127584148408e-05,
+        -2.220446049250313e-16, -5.891295329872011e-07,
+        -2.220446049250313e-16,  3.338058794616451e-09,
+        -1.665334536937735e-16, -1.329758870521415e-11,
+         1.665334536937735e-16,  3.888908901889411e-14,
+         0.0
+    };
+    const double two_pi     = 6.283185307179586;
+    const double inv_two_pi = 0.1591549430918953;
+    const double kr = rint(x * inv_two_pi);
+    double r = x - kr * two_pi;          /* [-pi, pi] */
+    if (r < 0.0) r = -r;                 /* [0, pi]   */
+    const double u = r * (2.0 / kPiD) - 1.0;
+    double b1 = 0.0, b2 = 0.0;
+#pragma unroll
+    for (int k = 16; k >= 1; --k) {
+        const double t = b1;
+        b1 = kCheb[k] + 2.0 * u * b1 - b2;
+        b2 = t;
+    }
+    return kCheb[0] + u * b1 - b2;
+}
+
+/* One axis of the separable orthonormal 2D DCT-II / IDCT-II pair (FP32 rotation
+ * recurrence). blockIdx.x selects the vector; srow holds N samples in dynamic
+ * SMEM; every thread owns one output index and advances a unit-step cosine/sine
+ * rotation along the sample axis, hoisting ALL trig out of the inner loop:
+ *   forward DCT-II : out[j] = s_j * sum_n x[n]*cos(pi*(2n+1)*j/(2N)),
+ *                    seed angle pi*j/(2N) in [0,pi/2), step pi*j/N in [0,pi)
+ *   inverse DCT-III: out[j] = sum_i s_i*x[i]*cos(pi*(2j+1)*i/(2N)),
+ *                    start angle 0 (c=1,s=0 exact), step pi*(2j+1)/(2N) < pi
+ * Seed/step sine terms are computed IN FP64 via sin(a) = cos(pi/2 - a) BEFORE
+ * the float cast -- sqrt(1-cd*cd) suffers 163x small-angle cancellation at N=256
+ * (round-trip error 1.13e-3 > 1e-4); the phase-shifted cosine drops it to ~1.7e-5.
+ * Exact transpose inverse: C^T C == I. STACK:0 LOCAL:0 (no libdevice trig). */
+template <bool kInverse>
+__global__ void fcedit_row_dct_kernel(const float* in, float* out, int32_t W) {
+    extern __shared__ float srow[];
+    const int64_t base = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(W);
+    const float Wf = static_cast<float>(W);
+    const double inv2W = 1.0 / (2.0 * static_cast<double>(W));
+    const double stepW = kPiD / static_cast<double>(W);
+    if (!kInverse) {
+        for (int32_t i = threadIdx.x; i < W; i += blockDim.x) srow[i] = in[base + i];
+        __syncthreads();
+        for (int32_t j = threadIdx.x; j < W; j += blockDim.x) {
+            const double jd = static_cast<double>(j);
+            const double a_seed = jd * inv2W * kPiD; /* [0, pi/2) */
+            const double a_step = jd * stepW;        /* [0, pi)   */
+            const float cd = static_cast<float>(fcedit_cos(a_seed));
+            const float sd = static_cast<float>(fcedit_cos(0.5 * kPiD - a_seed));
+            const float wd = static_cast<float>(fcedit_cos(a_step));
+            const float ws = static_cast<float>(fcedit_cos(0.5 * kPiD - a_step));
+            float c = cd, s = sd, acc = 0.0f;
+            for (int32_t n = 0; n < W; ++n) {
+                acc += c * srow[n];
+                const float nc = c * wd - s * ws;
+                s = c * ws + s * wd;
+                c = nc;
+            }
+            const float sc = (j == 0) ? (1.0f / sqrtf(Wf)) : (sqrtf(2.0f / Wf));
+            out[base + j] = acc * sc;
+        }
+    } else {
+        /* Inverse folds the Neumann factor onto the gathered coefficients (s_i*X[i]). */
+        for (int32_t i = threadIdx.x; i < W; i += blockDim.x) {
+            const float sc = (i == 0) ? (1.0f / sqrtf(Wf)) : (sqrtf(2.0f / Wf));
+            srow[i] = in[base + i] * sc;
+        }
+        __syncthreads();
+        for (int32_t j = threadIdx.x; j < W; j += blockDim.x) {
+            const double jd = static_cast<double>(j);
+            const double a_inv = (2.0 * jd + 1.0) * inv2W * kPiD; /* (0, pi) */
+            const float wd = static_cast<float>(fcedit_cos(a_inv));
+            const float ws = static_cast<float>(fcedit_cos(0.5 * kPiD - a_inv));
+            float c = 1.0f, s = 0.0f, acc = 0.0f; /* exact start at angle 0 */
+            for (int32_t i = 0; i < W; ++i) {
+                acc += c * srow[i];
+                const float nc = c * wd - s * ws;
+                s = c * ws + s * wd;
+                c = nc;
+            }
+            out[base + j] = acc;
+        }
+    }
+}
+
+/* Column-axis variant: blockIdx.x enumerates (channel c, column x); samples are
+ * gathered strided (stride W) into dynamic SMEM, transformed along y, scattered
+ * back. Same FP32 rotation-recurrence forward/inverse semantics as the row kernel. */
+template <bool kInverse>
+__global__ void fcedit_col_dct_kernel(const float* in, float* out, int32_t H, int32_t W) {
+    extern __shared__ float scol[];
+    const int32_t c = blockIdx.x / W;
+    const int32_t x = blockIdx.x - c * W;
+    const int64_t cbase = static_cast<int64_t>(c) * static_cast<int64_t>(H) * W + x;
+    const float Hf = static_cast<float>(H);
+    const double inv2H = 1.0 / (2.0 * static_cast<double>(H));
+    const double stepH = kPiD / static_cast<double>(H);
+    if (!kInverse) {
+        for (int32_t y = threadIdx.x; y < H; y += blockDim.x) {
+            scol[y] = in[cbase + static_cast<int64_t>(y) * W];
+        }
+        __syncthreads();
+        for (int32_t jy = threadIdx.x; jy < H; jy += blockDim.x) {
+            const double jdy = static_cast<double>(jy);
+            const double a_seed = jdy * inv2H * kPiD; /* [0, pi/2) */
+            const double a_step = jdy * stepH;        /* [0, pi)   */
+            const float cd = static_cast<float>(fcedit_cos(a_seed));
+            const float sd = static_cast<float>(fcedit_cos(0.5 * kPiD - a_seed));
+            const float wd = static_cast<float>(fcedit_cos(a_step));
+            const float ws = static_cast<float>(fcedit_cos(0.5 * kPiD - a_step));
+            float cc = cd, ss = sd, acc = 0.0f;
+            for (int32_t j = 0; j < H; ++j) {
+                acc += cc * scol[j];
+                const float nc = cc * wd - ss * ws;
+                ss = cc * ws + ss * wd;
+                cc = nc;
+            }
+            const float sc = (jy == 0) ? (1.0f / sqrtf(Hf)) : (sqrtf(2.0f / Hf));
+            out[cbase + static_cast<int64_t>(jy) * W] = acc * sc;
+        }
+    } else {
+        for (int32_t y = threadIdx.x; y < H; y += blockDim.x) {
+            const float sc = (y == 0) ? (1.0f / sqrtf(Hf)) : (sqrtf(2.0f / Hf));
+            scol[y] = in[cbase + static_cast<int64_t>(y) * W] * sc;
+        }
+        __syncthreads();
+        for (int32_t jy = threadIdx.x; jy < H; jy += blockDim.x) {
+            const double jdy = static_cast<double>(jy);
+            const double a_inv = (2.0 * jdy + 1.0) * inv2H * kPiD; /* (0, pi) */
+            const float wd = static_cast<float>(fcedit_cos(a_inv));
+            const float ws = static_cast<float>(fcedit_cos(0.5 * kPiD - a_inv));
+            float cc = 1.0f, ss = 0.0f, acc = 0.0f; /* exact start at angle 0 */
+            for (int32_t i = 0; i < H; ++i) {
+                acc += cc * scol[i];
+                const float nc = cc * wd - ss * ws;
+                ss = cc * ws + ss * wd;
+                cc = nc;
+            }
+            out[cbase + static_cast<int64_t>(jy) * W] = acc;
+        }
+    }
+}
+
+/* Elementwise endpoint discrepancy: delta_i = x_src - Z_edit + t_i*(v_tar_cfg - v_src_cond). */
+__global__ void fcedit_prep_kernel(
+    const float* x_src, const float* z_edit,
+    const float* v_tar_cfg, const float* v_src_cond,
+    float* delta_out, int64_t n, float t_i) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const double td = static_cast<double>(t_i);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const double d = static_cast<double>(x_src[i]) - static_cast<double>(z_edit[i])
+                       + td * (static_cast<double>(v_tar_cfg[i]) - static_cast<double>(v_src_cond[i]));
+        delta_out[i] = static_cast<float>(d);
+    }
+}
+
+/* Frequency-wise Wiener weight applied to DCT coefficients (in place):
+ *   S(r) = (r_min / max(r,r_min))^beta  (ratio form: normalized so DC S(0)=1 and
+ *          immune to 0/0=NaN underflow at large beta)
+ *   W(t,r) = ((1-t)^2 S) / ((1-t)^2 S + n0 t^tau max(r,r_min)^-nu)
+ *   coef <- coef * W(t_i,r) / max(c_w, 1e-6)
+ * Noise term is short-circuited when n0 == 0 or t^tau == 0 to avoid 0*Inf=NaN. */
+__global__ void fcedit_wiener_kernel(
+    float* coef, int32_t H, int32_t W, int64_t n,
+    float t_i, float beta_, float n0_, float tau_, float nu_, float cw_) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const double bd = static_cast<double>(beta_);
+    const double nd = static_cast<double>(n0_);
+    const double tud = static_cast<double>(tau_);
+    const double nud = static_cast<double>(nu_);
+    const double td = static_cast<double>(t_i);
+    const double tpow = (td > 0.0) ? pow(td, tud) : 0.0; /* guard non-finite t^tau */
+    const double om2 = (1.0 - td) * (1.0 - td);
+    const double cw_eff = fmax(static_cast<double>(cw_), 1.0e-6);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const int32_t kx = static_cast<int32_t>(i % W);
+        const int32_t ky = static_cast<int32_t>((i / W) % H);
+        const double fx = static_cast<double>(kx) / static_cast<double>(W);
+        const double fy = static_cast<double>(ky) / static_cast<double>(H);
+        const double r = hypot(fy, fx);
+        const double rcl = fmax(r, kFcEditRMin);
+        const double S = pow(kFcEditRMin / rcl, bd); /* ratio form: no 0/0 at large beta */
+        const double noise = (nd == 0.0 || tpow == 0.0) ? 0.0 : nd * tpow * pow(rcl, -nud);
+        const double num = om2 * S;
+        const double den = num + noise;
+        const double wt = (den > 0.0) ? (num / den) : 0.0;
+        coef[i] = static_cast<float>(static_cast<double>(coef[i]) * wt / cw_eff);
+    }
+}
+
+/* Mask-free soft gate decomposition + in-place endpoint update.
+ * One thread per spatial pixel p; FP64 accumulation over channels.
+ * kSgd=false -> G(p) = 1.0 everywhere (paper ablation path). */
+template <bool kSgd>
+__global__ void fcedit_gate_update_kernel(
+    float* z_edit, const float* v_src_cfg, const float* v_tar_cfg,
+    const float* delta_bar, float* gate_opt,
+    int32_t channels, int64_t hw, float dt_i, float alpha, float eps) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const double dtd = static_cast<double>(dt_i);
+    const double ald = static_cast<double>(alpha);
+    const double epsd = static_cast<double>(eps);
+    for (int64_t p = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; p < hw; p += stride) {
+        double dot = 0.0, n2 = 0.0, e_edit_sq = 0.0, e_corr_sq = 0.0;
+        if (kSgd) {
+            for (int32_t c = 0; c < channels; ++c) {
+                const int64_t idx = static_cast<int64_t>(c) * hw + p;
+                const double vt = static_cast<double>(v_tar_cfg[idx]);
+                const double vs = static_cast<double>(v_src_cfg[idx]);
+                dot += vt * vs;
+                n2 += vs * vs;
+            }
+        }
+        /* norm2_c == squared L2 norm; proj = <vtar,vsrc> / max(||vsrc||^2, eps) -> exact
+         * orthogonal decomposition v_tar_perp = v_tar_cfg - proj * v_src_cfg. */
+        const double proj = kSgd ? (dot / fmax(n2, epsd)) : 0.0;
+        for (int32_t c = 0; c < channels; ++c) {
+            const int64_t idx = static_cast<int64_t>(c) * hw + p;
+            if (kSgd) {
+                const double vt = static_cast<double>(v_tar_cfg[idx]);
+                const double vs = static_cast<double>(v_src_cfg[idx]);
+                const double ue = dtd * (vt - proj * vs);
+                e_edit_sq += ue * ue;
+            }
+            const double db = static_cast<double>(delta_bar[idx]);
+            e_corr_sq += db * db;
+        }
+        double G;
+        if (kSgd) {
+            const double e_edit = sqrt(e_edit_sq / static_cast<double>(channels));
+            const double e_corr = sqrt(e_corr_sq / static_cast<double>(channels));
+            G = e_edit / (e_edit + ald * e_corr + epsd);
+        } else {
+            G = 1.0;
+        }
+        if (gate_opt != nullptr) gate_opt[p] = static_cast<float>(G);
+        for (int32_t c = 0; c < channels; ++c) {
+            const int64_t idx = static_cast<int64_t>(c) * hw + p;
+            const double ue = dtd * (static_cast<double>(v_tar_cfg[idx]) - static_cast<double>(v_src_cfg[idx]));
+            const double db = static_cast<double>(delta_bar[idx]);
+            /* SGD on: gated blend; SGD off (ablation): full u_edit + u_corr. */
+            const double upd = kSgd ? (G * ue + (1.0 - G) * (ald * db)) : (ue + ald * db);
+            z_edit[idx] = static_cast<float>(static_cast<double>(z_edit[idx]) + upd);
+        }
+    }
+}
+
 } /* anonymous namespace */
 
 struct fdit_sampler_state {
@@ -2871,6 +3146,143 @@ FDIT_API int32_t fdit_guidance_sarg_f32(
             }
         }
         return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+    } catch (...) {
+        return -99;
+    }
+}
+
+/* ---- 6. Wave FD-W13: FCEdit — Frequency-Calibrated Endpoint Correction ---- */
+
+FDIT_API void fdit_fcedit_default_config(FditFcEditConfig* out) {
+    if (out == nullptr) return;
+    out->alpha      = 0.25f;
+    out->beta       = 2.0f;
+    out->n0         = 0.05f;
+    out->tau        = 2.0f;
+    out->nu         = 1.0f;
+    out->eps        = 1e-6f;
+    out->enable_sgd = 1;
+    out->reserved   = 0;
+}
+
+FDIT_API int32_t fdit_fcedit_step_f32(
+    const FditFcEditConfig* cfg,
+    float* d_z_edit,
+    const float* d_x_src,
+    const float* d_v_src_cfg,
+    const float* d_v_tar_cfg,
+    const float* d_v_src_cond,
+    float* d_out_gate_opt,
+    int32_t channels,
+    int32_t height,
+    int32_t width,
+    float t_i,
+    float dt_i,
+    float c_w,
+    void* d_workspace_opt,
+    size_t ws_bytes,
+    cudaStream_t stream) {
+    try {
+        if (cfg == nullptr || d_z_edit == nullptr || d_x_src == nullptr ||
+            d_v_src_cfg == nullptr || d_v_tar_cfg == nullptr || d_v_src_cond == nullptr) {
+            return -1;
+        }
+        if (channels <= 0 || height <= 0 || width <= 0 ||
+            height > FDIT_FCEDIT_MAX_SPATIAL_DIM || width > FDIT_FCEDIT_MAX_SPATIAL_DIM) {
+            return -2;
+        }
+        if (!std::isfinite(cfg->alpha) || !std::isfinite(cfg->beta) || !std::isfinite(cfg->n0) ||
+            !std::isfinite(cfg->tau)  || !std::isfinite(cfg->nu)   || !std::isfinite(cfg->eps) ||
+            !std::isfinite(t_i) || !std::isfinite(dt_i) || !std::isfinite(c_w)) {
+            return -2;
+        }
+        /* Domain validation: reject parameter ranges that can produce NaN/pole
+         * blowups inside the Wiener/gate math (eps<=0 divides by eps; negative
+         * exponents under/overflow; reserved must stay 0; t_i outside [0,1]). */
+        if (!(cfg->eps > 0.0f) || cfg->alpha < 0.0f || cfg->n0 < 0.0f ||
+            cfg->beta < 0.0f || cfg->tau < 0.0f || cfg->nu < 0.0f ||
+            cfg->reserved != 0 || !(t_i >= 0.0f && t_i <= 1.0f)) {
+            return -2;
+        }
+        const int64_t ch64 = channels;
+        if (ch64 * height > static_cast<int64_t>(INT32_MAX) ||
+            ch64 * width  > static_cast<int64_t>(INT32_MAX)) {
+            return -2; /* grid-dim overflow */
+        }
+        const int64_t m = ch64 * height * width;
+        if (m <= 0 || static_cast<uint64_t>(m) > (static_cast<uint64_t>(SIZE_MAX) / sizeof(float)) / 2u) {
+            return -2;
+        }
+        const size_t plane_bytes = static_cast<size_t>(m) * sizeof(float);
+        const size_t ws_required = plane_bytes * 2u; /* workA (delta/delta_bar) + workB (coeffs) */
+
+        /* Alignment + alias hygiene: every non-null device pointer must be
+         * 4-byte aligned (misaligned bases fault with cudaErrorMisalignedAddress),
+         * and no two distinct buffers may overlap (ws==x_src / gate==z_edit would
+         * corrupt the in-place pipeline). is_aligned() treats NULL as aligned. */
+        const int64_t hw_chk = static_cast<int64_t>(height) * width;
+        const void* rp[7] = { d_z_edit, d_x_src, d_v_src_cfg, d_v_tar_cfg,
+                              d_v_src_cond, d_out_gate_opt, d_workspace_opt };
+        const size_t rb[7] = { plane_bytes, plane_bytes, plane_bytes, plane_bytes,
+                               plane_bytes, static_cast<size_t>(hw_chk) * sizeof(float),
+                               ws_required };
+        for (int32_t pi = 0; pi < 7; ++pi) {
+            if (!is_aligned(rp[pi], 4u)) return -2;
+        }
+        /* Overlap hygiene applies ONLY to mutable buffers {z_edit[0], gate_opt[5],
+         * workspace[6]} against every other buffer: read-only const-const aliasing
+         * (e.g. d_v_src_cfg == d_v_src_cond used by CFG=1.0 distilled callers) is
+         * harmless and must stay accepted. */
+        for (int32_t mi : {0, 5, 6}) {
+            if (rp[mi] == nullptr) continue;
+            for (int32_t pi2 = 0; pi2 < 7; ++pi2) {
+                if (pi2 == mi || rp[pi2] == nullptr) continue;
+                if (ptr_ranges_overlap(rp[mi], rb[mi], rp[pi2], rb[pi2])) return -2;
+            }
+        }
+
+        DevBuf local_ws;                 /* declared FIRST so its destructor frees AFTER sync */
+        StreamSyncGuard sync_guard(stream, d_workspace_opt == nullptr);
+        float* work_a = nullptr;
+        float* work_b = nullptr;
+        if (d_workspace_opt == nullptr) {
+            if (local_ws.alloc(ws_required) != cudaSuccess) return -4;
+            work_a = static_cast<float*>(local_ws.ptr);
+            work_b = work_a + m;
+        } else {
+            if (ws_bytes < ws_required) return -3;
+            work_a = static_cast<float*>(d_workspace_opt);
+            work_b = work_a + m;
+        }
+
+        const int64_t hw = static_cast<int64_t>(height) * width;
+        fcedit_prep_kernel<<<grid1d(m), 256, 0, stream>>>(
+            d_x_src, d_z_edit, d_v_tar_cfg, d_v_src_cond, work_a, m, t_i);
+        fcedit_row_dct_kernel<false><<<static_cast<uint32_t>(ch64 * height), 256,
+                                       static_cast<size_t>(width) * sizeof(float), stream>>>(
+            work_a, work_b, width);
+        fcedit_col_dct_kernel<false><<<static_cast<uint32_t>(ch64 * width), 256,
+                                       static_cast<size_t>(height) * sizeof(float), stream>>>(
+            work_b, work_a, height, width);
+        fcedit_wiener_kernel<<<grid1d(m), 256, 0, stream>>>(
+            work_a, height, width, m, t_i, cfg->beta, cfg->n0, cfg->tau, cfg->nu, c_w);
+        fcedit_col_dct_kernel<true><<<static_cast<uint32_t>(ch64 * width), 256,
+                                      static_cast<size_t>(height) * sizeof(float), stream>>>(
+            work_a, work_b, height, width);
+        fcedit_row_dct_kernel<true><<<static_cast<uint32_t>(ch64 * height), 256,
+                                      static_cast<size_t>(width) * sizeof(float), stream>>>(
+            work_b, work_a, width);
+        if (cfg->enable_sgd != 0) {
+            fcedit_gate_update_kernel<true><<<grid1d(hw), 256, 0, stream>>>(
+                d_z_edit, d_v_src_cfg, d_v_tar_cfg, work_a, d_out_gate_opt,
+                channels, hw, dt_i, cfg->alpha, cfg->eps);
+        } else {
+            fcedit_gate_update_kernel<false><<<grid1d(hw), 256, 0, stream>>>(
+                d_z_edit, d_v_src_cfg, d_v_tar_cfg, work_a, d_out_gate_opt,
+                channels, hw, dt_i, cfg->alpha, cfg->eps);
+        }
+        if (cudaGetLastError() != cudaSuccess) return -4;
+        return 0;
     } catch (...) {
         return -99;
     }

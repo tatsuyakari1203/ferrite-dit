@@ -427,6 +427,67 @@ FDIT_API int32_t fdit_guidance_sarg_f32(
     int64_t n,
     cudaStream_t stream);
 
+/* ---- 6. Wave FD-W13: FCEdit — Frequency-Calibrated Endpoint Correction
+ *       (arXiv:2611.37258, "Frequency-Calibrated Endpoint Correction for
+ *       Source-Consistent Inversion-Free Flow Editing") — pure CUDA, ZERO cuFFT ---- */
+
+/* Pure-C11 FCEdit config. Paper defaults via fdit_fcedit_default_config:
+ *   alpha=0.25f, beta=2.0f, n0=0.05f, tau=2.0f, nu=1.0f, eps=1e-6f,
+ *   enable_sgd=1, reserved=0. */
+typedef struct FditFcEditConfig {
+    float   alpha;       /* correction gain u_corr = alpha * delta_bar          */
+    float   beta;        /* signal spectrum exponent S_beta(r) ~ r^-beta        */
+    float   n0;          /* noise floor scale                                   */
+    float   tau;         /* noise time exponent (t^tau)                         */
+    float   nu;          /* noise radial exponent (r^-nu)                       */
+    float   eps;         /* numerical epsilon                                   */
+    int32_t enable_sgd;  /* mask-free soft gate decomposition (!=0 enables SGD) */
+    int32_t reserved;    /* must be 0                                           */
+} FditFcEditConfig;
+
+/* Max supported latent spatial dimension for the exact separable 2D DCT-II path. */
+#define FDIT_FCEDIT_MAX_SPATIAL_DIM 256
+
+FDIT_API void fdit_fcedit_default_config(FditFcEditConfig* out);
+
+/* Zero-cuFFT FCEdit step on CHW FP32 [C, H, W] latents (exact orthonormal separable
+ * 2D DCT-II / IDCT-II in dynamic SMEM — real-to-real, works for ALL even/odd H,W <= 256):
+ *   delta_i   = x_src - Z_edit + t_i * (v_tar_cfg - v_src_cond)
+ *   u_edit    = dt_i * (v_tar_cfg - v_src_cfg)
+ *   W(t,r)    = ((1-t)^2 S_beta(r)) / ((1-t)^2 S_beta(r) + n0 t^tau max(r,r_min)^-nu),
+ *               S_beta normalized so DC S_beta(0) = 1, r = hypot(ky/H, kx/W)
+ *   delta_bar = IDCT2( (W(t_i,r)/max(c_w,1e-6)) * DCT2(delta_i) );  u_corr = alpha*delta_bar
+ *   SGD (enable_sgd != 0): per pixel p over channels c:
+ *     proj = <v_tar_cfg,v_src_cfg> / max(||v_src_cfg||_2^2, eps); v_perp = v_tar_cfg - proj*v_src_cfg
+ *     E_edit = sqrt(mean_c((dt_i*v_perp)^2)); E_corr = sqrt(mean_c(delta_bar^2))
+ *     G(p) = E_edit / (E_edit + alpha*E_corr + eps)  (written to d_out_gate_opt[p] if non-NULL)
+ *   enable_sgd == 0 -> G(p) = 1.0 recorded in the gate buffer and the full
+ *   paper-ablation update applied: Z_edit <- Z_edit + u_edit + u_corr.
+ *   Otherwise (in place): Z_edit <- Z_edit + G*u_edit + (1-G)*u_corr.
+ *
+ * Returns: 0 success; -1 NULL/bad args; -2 invalid dims (C<=0 or H/W outside
+ * [1, FDIT_FCEDIT_MAX_SPATIAL_DIM]) / non-finite scalar; -3 insufficient workspace
+ * (ws_bytes < 2*C*H*W*sizeof(float)); -4 internal CUDA error (launch / temp alloc).
+ * d_workspace_opt == NULL -> clean internal temp alloc + stream sync (0 B leak,
+ * CUDA-Graph capture-safe when a workspace of >= the size above is supplied). */
+FDIT_API int32_t fdit_fcedit_step_f32(
+    const FditFcEditConfig* cfg,
+    float* d_z_edit,
+    const float* d_x_src,
+    const float* d_v_src_cfg,
+    const float* d_v_tar_cfg,
+    const float* d_v_src_cond,
+    float* d_out_gate_opt,
+    int32_t channels,
+    int32_t height,
+    int32_t width,
+    float t_i,
+    float dt_i,
+    float c_w,
+    void* d_workspace_opt,
+    size_t ws_bytes,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif
