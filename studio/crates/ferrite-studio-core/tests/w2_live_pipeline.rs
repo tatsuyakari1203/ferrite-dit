@@ -10,8 +10,9 @@ use image::GenericImageView;
 
 use ferrite_studio_core::ffi::{DynamicEngine, EngineMode};
 use ferrite_studio_core::pipeline::{
-    LATENT_CHANNELS, MinimaxH3Request, SeedVr2UpscaleOptRequest, SeedVr2UpscaleRequest,
-    select_template, validate_upscale_dims,
+    DepthBokehRequest, DepthEstimateRequest, GpuSession, LATENT_CHANNELS, MinimaxH3Request,
+    SeedVr2UpscaleOptRequest, SeedVr2UpscaleRequest, select_template, validate_depth_frame_dims,
+    validate_upscale_dims,
 };
 use ferrite_studio_core::recipe::{FerriteRecipe, FilmStock, SamplerKind};
 use ferrite_studio_core::shot_store::StoredShot;
@@ -706,4 +707,238 @@ fn minimax_empty_embeddings_missing_te_fail_closed() {
         })
         .expect_err("missing TE checkpoint must error");
     assert!(matches!(err, ServiceError::MissingAsset(_)));
+}
+
+// ---- Wave FD-W10c1: MoGe-2 depth + physical optical bokeh request bounds -------------------------
+
+#[test]
+fn depth_request_validation_bounds() {
+    let base_est = DepthEstimateRequest {
+        input_bytes: vec![7u8; 4],
+        want_normal_png: false,
+        want_mask_png: false,
+    };
+    base_est.validate().expect("valid estimate request");
+    assert!(
+        DepthEstimateRequest {
+            input_bytes: Vec::new(),
+            ..base_est.clone()
+        }
+        .validate()
+        .is_err(),
+        "empty input bytes rejected"
+    );
+
+    let base = DepthBokehRequest {
+        input_bytes: vec![7u8; 4],
+        depth_f32: None,
+        focus_depth: 2.0,
+        aperture_radius_px: 18.0,
+        near_scale: 18.0,
+        far_scale: 24.0,
+        blades: 6,
+        highlight_gain: 1.5,
+        highlight_thresh: 0.8,
+        cats_eye: true,
+        input_is_srgb: true,
+        output_as_srgb: true,
+    };
+    base.validate().expect("valid bokeh request");
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(
+            DepthBokehRequest {
+                focus_depth: bad,
+                ..base.clone()
+            }
+            .validate()
+            .is_err(),
+            "focus_depth {bad} rejected"
+        );
+        assert!(
+            DepthBokehRequest {
+                aperture_radius_px: bad,
+                ..base.clone()
+            }
+            .validate()
+            .is_err(),
+            "aperture_radius_px {bad} rejected"
+        );
+        assert!(
+            DepthBokehRequest {
+                near_scale: bad,
+                ..base.clone()
+            }
+            .validate()
+            .is_err(),
+            "near_scale {bad} rejected"
+        );
+        assert!(
+            DepthBokehRequest {
+                far_scale: bad,
+                ..base.clone()
+            }
+            .validate()
+            .is_err(),
+            "far_scale {bad} rejected"
+        );
+        assert!(
+            DepthBokehRequest {
+                highlight_gain: bad,
+                ..base.clone()
+            }
+            .validate()
+            .is_err(),
+            "highlight_gain {bad} rejected"
+        );
+        assert!(
+            DepthBokehRequest {
+                highlight_thresh: bad,
+                ..base.clone()
+            }
+            .validate()
+            .is_err(),
+            "highlight_thresh {bad} rejected"
+        );
+    }
+    assert!(
+        DepthBokehRequest {
+            aperture_radius_px: -0.5,
+            ..base.clone()
+        }
+        .validate()
+        .is_err(),
+        "negative aperture rejected"
+    );
+    assert!(
+        DepthBokehRequest {
+            aperture_radius_px: 128.5,
+            ..base.clone()
+        }
+        .validate()
+        .is_err(),
+        "aperture > 128 rejected"
+    );
+    assert!(
+        DepthBokehRequest {
+            aperture_radius_px: 128.0,
+            ..base.clone()
+        }
+        .validate()
+        .is_ok(),
+        "aperture == 128 accepted"
+    );
+    assert!(
+        DepthBokehRequest {
+            aperture_radius_px: 0.0,
+            ..base.clone()
+        }
+        .validate()
+        .is_ok(),
+        "identity aperture accepted"
+    );
+    for blades in [1, 2, 3, 4] {
+        assert!(
+            DepthBokehRequest {
+                blades,
+                ..base.clone()
+            }
+            .validate()
+            .is_err(),
+            "blades {blades} rejected"
+        );
+    }
+    for blades in [0, 5, 6, 12] {
+        assert!(
+            DepthBokehRequest {
+                blades,
+                ..base.clone()
+            }
+            .validate()
+            .is_ok(),
+            "blades {blades} accepted"
+        );
+    }
+    assert!(
+        DepthBokehRequest {
+            input_bytes: Vec::new(),
+            ..base.clone()
+        }
+        .validate()
+        .is_err(),
+        "empty input bytes rejected"
+    );
+    let nan_depth = vec![1.0f32, f32::NAN];
+    assert!(
+        DepthBokehRequest {
+            depth_f32: Some(nan_depth),
+            ..base.clone()
+        }
+        .validate()
+        .is_err(),
+        "non-finite depth plane rejected"
+    );
+    // Frame-dim bounds helper (zero + overflow rejection before any device planning).
+    assert!(validate_depth_frame_dims(0, 64).is_err());
+    assert!(validate_depth_frame_dims(64, 0).is_err());
+    assert!(validate_depth_frame_dims(u32::MAX, u32::MAX).is_err());
+    assert_eq!(validate_depth_frame_dims(64, 64).ok(), Some(64 * 64));
+}
+
+#[test]
+fn depth_offline_service_errors_without_panic() {
+    let svc = offline_service();
+    let err = svc
+        .depth_estimate(&DepthEstimateRequest {
+            input_bytes: vec![0u8; 16],
+            want_normal_png: false,
+            want_mask_png: false,
+        })
+        .expect_err("offline depth estimate must error honestly");
+    assert!(matches!(err, ServiceError::Engine(_)), "got {err}");
+    let err = svc
+        .depth_bokeh(&DepthBokehRequest {
+            input_bytes: vec![0u8; 16],
+            depth_f32: None,
+            focus_depth: 2.0,
+            aperture_radius_px: 18.0,
+            near_scale: 18.0,
+            far_scale: 24.0,
+            blades: 6,
+            highlight_gain: 1.5,
+            highlight_thresh: 0.8,
+            cats_eye: true,
+            input_is_srgb: true,
+            output_as_srgb: true,
+        })
+        .expect_err("offline depth bokeh must error honestly");
+    assert!(matches!(err, ServiceError::Engine(_)), "got {err}");
+}
+
+#[test]
+fn register_moge2_path_round_trip() {
+    let svc = offline_service();
+    assert_eq!(svc.moge2_path(), None);
+    svc.register_moge2_path("/models/moge2_vits_fp16.safetensors".into());
+    assert_eq!(
+        svc.moge2_path().as_deref(),
+        Some("/models/moge2_vits_fp16.safetensors")
+    );
+}
+
+#[test]
+fn depth_unload_and_drop_are_safe_offline() {
+    let svc = offline_service();
+    svc.register_moge2_path("/models/moge2_vits_fp16.safetensors".into());
+    // Offline engine exports no fdit_depth_* symbols — unload must skip the destroy cleanly.
+    svc.unload_models();
+    // Path registration survives unload (paths are config, not VRAM state).
+    assert_eq!(
+        svc.moge2_path().as_deref(),
+        Some("/models/moge2_vits_fp16.safetensors")
+    );
+    drop(svc); // ServiceState Drop runs unload_all against the offline engine — no panic.
+
+    // Direct GpuSession contract: empty session + offline engine is a no-op, never a panic.
+    let mut session = GpuSession::default();
+    session.unload_all(&DynamicEngine::offline("no dll for tests"));
 }

@@ -1274,6 +1274,25 @@ impl StudioService {
         st.aux_paths.zimage_vae_path.clone()
     }
 
+    /// Register the MoGe-2 depth checkpoint path (Wave FD-W10c1; overrides `FERRITE_DIT_MOGE2`).
+    /// Recovers from mutex poisoning instead of panicking.
+    pub fn register_moge2_path(&self, path: String) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.aux_paths.moge2_path = Some(path);
+    }
+
+    /// Currently registered MoGe-2 depth checkpoint override (if any).
+    pub fn moge2_path(&self) -> Option<String> {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.aux_paths.moge2_path.clone()
+    }
+
     /// Free every resident DiT / VAE / TE handle through the live engine symbols.
     pub fn unload_models(&self) {
         let mut st = self.state.lock().expect("studio state poisoned");
@@ -1430,6 +1449,51 @@ impl StudioService {
             Some(tokenizer),
             seq,
         )
+    }
+
+    /// Run REAL MoGe-2 monocular depth estimation (Wave FD-W10c1): decode `req.input_bytes` to RGB8,
+    /// run the full device forward through the resident MoGe-2 handle, and return metric depth
+    /// statistics plus a normalized 8-bit preview PNG (optionally normal/mask PNGs). Fail-closed on
+    /// invalid params / missing checkpoints — never panics.
+    pub fn depth_estimate(
+        &self,
+        req: &pipeline::DepthEstimateRequest,
+    ) -> Result<pipeline::DepthEstimateResponse, ServiceError> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ServiceState {
+            engine,
+            gpu_session,
+            aux_paths,
+            ..
+        } = &mut *st;
+        pipeline::run_depth_estimate(engine, gpu_session, aux_paths, req)
+    }
+
+    /// Run REAL physical linear-light optical depth bokeh (Wave FD-W10c1): MoGe-2 depth (explicit
+    /// plane or inferred via the resident handle), signed-CoC polygonal-iris blur with specular
+    /// boost + cat's-eye vignette, storing the result as a [`StoredShot`] and returning its metadata
+    /// + PNG b64. Fail-closed on invalid params / missing checkpoints — never panics.
+    pub fn depth_bokeh(
+        &self,
+        req: &pipeline::DepthBokehRequest,
+    ) -> Result<pipeline::DepthBokehResponse, ServiceError> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.seq_counter += 1;
+        let seq = st.seq_counter;
+        let ServiceState {
+            engine,
+            gpu_session,
+            aux_paths,
+            shot_store,
+            ..
+        } = &mut *st;
+        pipeline::run_depth_bokeh(engine, gpu_session, aux_paths, shot_store, req, seq)
     }
 }
 

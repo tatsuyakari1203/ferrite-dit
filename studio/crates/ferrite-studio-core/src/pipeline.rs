@@ -25,17 +25,18 @@ use crate::ffi::{
     AlphaMattingSymbols, CoreDitSymbols, DynamicEngine, EditOpsSymbols, EngineMode,
     FDIT_ARCH_FLUX2, FDIT_GUIDANCE_SCRATCH_BYTES, FDIT_NOISE_WHITE, FDIT_STEP_CACHE_OFF,
     FDIT_SVR2_COLOR_ADAIN, FDIT_SVR2_COLOR_LAB, FDIT_SVR2_COLOR_NONE, FDIT_SVR2_COLOR_WAVELET,
-    FDIT_TE_MODE_STREAM, FDIT_ZI_CAP_FEAT_DIM, FditAlphaDecoder, FditDarkroomParams, FditEditRoi,
-    FditFlux2Vae, FditFlux3Engine, FditFlux3Stats, FditLanPaintStepPlan, FditLut3d,
-    FditMinimaxH3E2EStats, FditMinimaxH3SampleParams, FditQwen3Te, FditQwen3TeInfo,
-    FditSamplerConfig, FditSamplerState, FditSamplerStepPlan, FditSeedVr2UpscaleParams,
-    FditSeedVr2UpscaleStats, FditSeedvr2OptConfig, FditVaeDespikeConfig, FditZImage,
-    FluxRefNagDypeSymbols, Qwen3TeSymbols, SamplersSymbols,
+    FDIT_TE_MODE_STREAM, FDIT_ZI_CAP_FEAT_DIM, FditAlphaDecoder, FditDarkroomParams,
+    FditDepthBokehConfig, FditDepthMoge2, FditEditRoi, FditFlux2Vae, FditFlux3Engine,
+    FditFlux3Stats, FditLanPaintStepPlan, FditLut3d, FditMinimaxH3E2EStats,
+    FditMinimaxH3SampleParams, FditQwen3Te, FditQwen3TeInfo, FditSamplerConfig, FditSamplerState,
+    FditSamplerStepPlan, FditSeedVr2UpscaleParams, FditSeedVr2UpscaleStats, FditSeedvr2OptConfig,
+    FditVaeDespikeConfig, FditZImage, FluxRefNagDypeSymbols, Qwen3TeSymbols, SamplersSymbols,
 };
 use crate::prompt_cache::PromptEmbeddingCache;
 use crate::recipe::{E1v2cEditMode, FerriteRecipe, GuidanceMode, RefKind};
 use crate::shot_store::{
-    ShotStore, StoredShot, decode_image_luma8, decode_image_rgb8, validate_rgb_dims,
+    ShotStore, StoredShot, decode_image_luma8, decode_image_rgb8, encode_png_b64,
+    f32_linear_to_srgb_rgb8, validate_rgb_dims,
 };
 use crate::tokenizer::{DEFAULT_KLEIN_SEQ_LEN, PromptTemplate, TokenizerBridge};
 
@@ -72,6 +73,10 @@ pub struct AuxPaths {
     pub minimax_vae_path: Option<String>,
     /// 16-ch FLUX.1 / Z-Image-Turbo VAE checkpoint (Wave W7a1) for the Z-Image branch.
     pub zimage_vae_path: Option<String>,
+    /// MoGe-2 depth checkpoint (`moge2_vits_fp16.safetensors`, Wave FD-W10c1). Falls back to the
+    /// `FERRITE_DIT_MOGE2` environment variable when `None`; legacy payloads deserialize to `None`.
+    #[serde(default)]
+    pub moge2_path: Option<String>,
 }
 
 impl AuxPaths {
@@ -100,6 +105,14 @@ impl AuxPaths {
     pub fn resolve_tokenizer(&self) -> Option<String> {
         std::env::var("FERRITE_DIT_TOKENIZER").ok()
     }
+
+    /// Resolve the MoGe-2 depth checkpoint path from an explicit override or the
+    /// `FERRITE_DIT_MOGE2` env var.
+    pub fn resolve_moge2(&self) -> Option<String> {
+        self.moge2_path
+            .clone()
+            .or_else(|| std::env::var("FERRITE_DIT_MOGE2").ok())
+    }
 }
 
 /// Snapshot of which models are currently resident in VRAM (paths only).
@@ -121,6 +134,8 @@ pub struct GpuSession {
     vae: Option<(String, *mut FditFlux2Vae)>,
     te: Option<(String, *mut FditQwen3Te)>,
     zimage: Option<(String, *mut FditZImage)>,
+    /// Lazily-created MoGe-2 depth handle (path-keyed, Wave FD-W10c1); destroyed in `unload_all`.
+    depth_moge2: Option<(String, *mut FditDepthMoge2)>,
 }
 
 // SAFETY: all raw pointers are created/freed through the still-live engine and never escape the
@@ -152,6 +167,12 @@ impl GpuSession {
         {
             // SAFETY: `ptr` was produced by `fdit_zimage_create` on this same library.
             unsafe { (zi_syms.destroy)(ptr) };
+        }
+        if let Ok(d_syms) = engine.depth()
+            && let Some((_, ptr)) = self.depth_moge2.take()
+        {
+            // SAFETY: `ptr` was produced by `fdit_depth_moge2_create` on this same library.
+            unsafe { (d_syms.moge2_destroy)(ptr) };
         }
     }
 
@@ -208,6 +229,38 @@ impl GpuSession {
             )));
         }
         self.zimage = Some((key, ptr));
+        Ok(ptr)
+    }
+
+    /// Ensure a MoGe-2 depth handle for `path`, evicting any stale handle before re-creating so two
+    /// checkpoints never co-reside in VRAM (Wave FD-W10c1).
+    pub fn ensure_moge2(
+        &mut self,
+        engine: &DynamicEngine,
+        path: &str,
+    ) -> Result<*mut FditDepthMoge2, ServiceError> {
+        let syms = engine.depth()?;
+        if let Some((cached, ptr)) = &self.depth_moge2
+            && cached == path
+        {
+            return Ok(*ptr);
+        }
+        // Path change: destroy the previous MoGe-2 handle before creating the new one.
+        if let Some((_, old)) = self.depth_moge2.take() {
+            // SAFETY: `old` was produced by `fdit_depth_moge2_create` on this library and not yet freed.
+            unsafe { (syms.moge2_destroy)(old) };
+        }
+        let c_path = CString::new(path).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+        let mut ptr: *mut FditDepthMoge2 = std::ptr::null_mut();
+        // SAFETY: `c_path` is NUL-terminated; `ptr` is an out-param.
+        let rc = unsafe { (syms.moge2_create)(c_path.as_ptr(), &mut ptr) };
+        if rc != 0 || ptr.is_null() {
+            return Err(ServiceError::Engine(format!(
+                "fdit_depth_moge2_create failed (rc={}) for {}",
+                rc, path
+            )));
+        }
+        self.depth_moge2 = Some((path.to_string(), ptr));
         Ok(ptr)
     }
 
@@ -3978,4 +4031,672 @@ pub fn now_unix_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+// ---- Wave FD-W10c1: MoGe-2 monocular depth estimation + physical linear-light optical bokeh -------
+
+/// Per-side frame bound for depth inference/bokeh frames (keeps every device planning bounded).
+pub const DEPTH_MAX_FRAME_DIM: u32 = 8192;
+
+/// Total pixel cap for depth frames: 16 MiB px * 16 B/px bokeh workspace = 256 MiB device worst case.
+pub const DEPTH_MAX_FRAME_PIXELS: usize = 1 << 24;
+
+/// Validate depth-frame dimensions: non-zero, per-side bound, and overflow-safe total pixel count.
+/// Returns the exact `w * h` pixel count on success so callers size device buffers without re-checking.
+pub fn validate_depth_frame_dims(width: u32, height: u32) -> Result<usize, ServiceError> {
+    if width == 0 || height == 0 {
+        return Err(ServiceError::InvalidRequest(
+            "depth frame dimensions must be non-zero".into(),
+        ));
+    }
+    if width > DEPTH_MAX_FRAME_DIM || height > DEPTH_MAX_FRAME_DIM {
+        return Err(ServiceError::InvalidRequest(format!(
+            "depth frame dims must be <= {DEPTH_MAX_FRAME_DIM} per side, got {width}x{height}"
+        )));
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .filter(|p| *p <= DEPTH_MAX_FRAME_PIXELS)
+        .ok_or_else(|| {
+            ServiceError::InvalidRequest(format!(
+                "depth frame {width}x{height} exceeds the {DEPTH_MAX_FRAME_PIXELS}-pixel budget"
+            ))
+        })?;
+    Ok(pixels)
+}
+
+/// Map `fdit_depth_*` status codes to honest human-readable messages.
+fn depth_status_msg(rc: i32) -> &'static str {
+    match rc {
+        -1 => "invalid argument (NULL / out-of-range)",
+        -2 => "CUDA runtime failure",
+        -3 => "safetensors open/parse/shape failure",
+        -4 => "host or device allocation failure",
+        -5 => "bokeh workspace NULL or too small",
+        _ => "unknown error",
+    }
+}
+
+/// Wave FD-W10c1 MoGe-2 depth estimation request: raw encoded image bytes (any format the PNG/JPEG/
+/// WebP decoders accept), decoded to RGB8 on device upload. Optional normal/mask PNG outputs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepthEstimateRequest {
+    /// Encoded input image bytes (non-empty; decoded via [`decode_image_rgb8`]).
+    pub input_bytes: Vec<u8>,
+    /// Also return an L2-normalized surface-normal PNG.
+    #[serde(default)]
+    pub want_normal_png: bool,
+    /// Also return a sigmoid confidence-mask PNG.
+    #[serde(default)]
+    pub want_mask_png: bool,
+}
+
+impl DepthEstimateRequest {
+    /// Fail-closed validation BEFORE any GPU touch: reject empty input bytes.
+    pub fn validate(&self) -> Result<(), ServiceError> {
+        if self.input_bytes.is_empty() {
+            return Err(ServiceError::InvalidRequest(
+                "depth estimate requires non-empty input bytes".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Wave FD-W10c1 MoGe-2 depth estimation response: metric depth statistics + normalized preview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepthEstimateResponse {
+    pub width: u32,
+    pub height: u32,
+    pub elapsed_ms: f64,
+    /// Metric depth in meters (full [H, W] plane, D2H'd from the device).
+    pub depth_f32: Vec<f32>,
+    pub min_depth_m: f32,
+    pub max_depth_m: f32,
+    pub median_depth_m: f32,
+    /// Min/max-normalized 8-bit grayscale depth preview as base64 PNG.
+    pub preview_png_b64: String,
+    /// Optional L2-normalized normal map as base64 PNG (`want_normal_png`).
+    #[serde(default)]
+    pub normal_png_b64: Option<String>,
+    /// Optional sigmoid confidence mask as base64 PNG (`want_mask_png`).
+    #[serde(default)]
+    pub mask_png_b64: Option<String>,
+}
+
+/// Wave FD-W10c1 physical optical depth-bokeh request. When `depth_f32` is `None` the MoGe-2
+/// checkpoint is inferred on device first; otherwise a caller-provided metric depth plane of exactly
+/// `w * h` finite floats is used.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepthBokehRequest {
+    /// Encoded input image bytes (non-empty; decoded via [`decode_image_rgb8`]).
+    pub input_bytes: Vec<u8>,
+    /// Optional explicit metric depth plane ([H, W] row-major, len == w*h); inferred when `None`.
+    #[serde(default)]
+    pub depth_f32: Option<Vec<f32>>,
+    /// Metric depth plane rendered sharp (m).
+    pub focus_depth: f32,
+    /// Max |CoC| radius in pixels; `0.0` => identity pass-through; hard cap 128.0 px.
+    pub aperture_radius_px: f32,
+    /// CoC slope for depth < focus_depth (near side).
+    pub near_scale: f32,
+    /// CoC slope for depth > focus_depth (far side).
+    pub far_scale: f32,
+    /// Polygonal iris blades; `0` => circular aperture; 1..=4 rejected (physically degenerate).
+    pub blades: i32,
+    /// Specular boost multiplier added above `highlight_thresh`.
+    pub highlight_gain: f32,
+    /// Linear-light luma threshold for the specular boost.
+    pub highlight_thresh: f32,
+    /// Cat's-eye optical vignette near frame corners.
+    #[serde(default)]
+    pub cats_eye: bool,
+    /// Decode sRGB transfer to linear light on input.
+    #[serde(default = "default_true")]
+    pub input_is_srgb: bool,
+    /// Encode linear light back to sRGB on output.
+    #[serde(default = "default_true")]
+    pub output_as_srgb: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl DepthBokehRequest {
+    /// Fail-closed validation of every knob BEFORE any GPU touch: finite floats only, aperture in
+    /// `[0.0, 128.0]`, blades outside the degenerate `1..=4` band, non-empty input, finite depth plane.
+    pub fn validate(&self) -> Result<(), ServiceError> {
+        if self.input_bytes.is_empty() {
+            return Err(ServiceError::InvalidRequest(
+                "depth bokeh requires non-empty input bytes".into(),
+            ));
+        }
+        for (name, v) in [
+            ("focus_depth", self.focus_depth),
+            ("aperture_radius_px", self.aperture_radius_px),
+            ("near_scale", self.near_scale),
+            ("far_scale", self.far_scale),
+            ("highlight_gain", self.highlight_gain),
+            ("highlight_thresh", self.highlight_thresh),
+        ] {
+            if !v.is_finite() {
+                return Err(ServiceError::InvalidRequest(format!(
+                    "{name} must be finite, got {v}"
+                )));
+            }
+        }
+        if !(0.0..=128.0).contains(&self.aperture_radius_px) {
+            return Err(ServiceError::InvalidRequest(format!(
+                "aperture_radius_px must be in [0.0, 128.0], got {}",
+                self.aperture_radius_px
+            )));
+        }
+        if self.blades < 0 || (1..=4).contains(&self.blades) || self.blades > 32 {
+            return Err(ServiceError::InvalidRequest(format!(
+                "blades must be 0 (circular) or >= 5 and <= 32, got {}",
+                self.blades
+            )));
+        }
+        if let Some(plane) = &self.depth_f32
+            && (plane.is_empty() || !plane.iter().all(|v| v.is_finite()))
+        {
+            return Err(ServiceError::InvalidRequest(
+                "depth_f32 plane must be non-empty and contain only finite floats".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Build the exact C ABI `FditDepthBokehConfig` from this request.
+    fn to_cabi_config(&self) -> FditDepthBokehConfig {
+        FditDepthBokehConfig {
+            focus_depth: self.focus_depth,
+            aperture_radius_px: self.aperture_radius_px,
+            near_scale: self.near_scale,
+            far_scale: self.far_scale,
+            blades: self.blades,
+            highlight_gain: self.highlight_gain,
+            highlight_thresh: self.highlight_thresh,
+            cats_eye: i32::from(self.cats_eye),
+            input_is_srgb: i32::from(self.input_is_srgb),
+            output_as_srgb: i32::from(self.output_as_srgb),
+        }
+    }
+}
+
+/// Wave FD-W10c1 physical optical depth-bokeh response: stored-shot metadata + PNG b64.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepthBokehResponse {
+    /// [`StoredShot`] id inserted into the studio ShotStore.
+    pub shot_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub elapsed_ms: f64,
+    /// Final bokeh frame as base64 PNG.
+    pub preview_png_b64: String,
+}
+
+/// Run REAL MoGe-2 monocular depth estimation end-to-end: decode RGB8 -> upload `[H, W, 3]` f32
+/// `[0,1]` device buffer -> full device forward -> D2H metric depth + stats + normalized preview PNG
+/// (+ optional normal/mask PNGs). Fail-closed; never panics.
+pub fn run_depth_estimate(
+    engine: &DynamicEngine,
+    gpu_session: &mut GpuSession,
+    aux: &AuxPaths,
+    req: &DepthEstimateRequest,
+) -> Result<DepthEstimateResponse, ServiceError> {
+    let started = Instant::now();
+    req.validate()?;
+    if engine.capabilities().engine_mode == EngineMode::Offline {
+        return Err(ServiceError::Engine(
+            "depth estimation requires a live ferrite_dit library".into(),
+        ));
+    }
+    let moge2_path = require_asset("moge2 depth checkpoint", aux.resolve_moge2())?;
+    let handle = gpu_session.ensure_moge2(engine, &moge2_path)?;
+
+    let (w, h, rgb8) = decode_image_rgb8(&req.input_bytes)
+        .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+    validate_depth_frame_dims(w, h)?;
+
+    // sRGB-encoded PNG/JPEG/WebP bytes -> linear-light-free [0,1] f32 HWC; the C ABI's
+    // `input_is_srgb = 1` flag applies the sRGB transfer curve device-side.
+    let rgb_f32: Vec<f32> = rgb8.iter().map(|&v| v as f32 / 255.0).collect();
+    let depth = infer_moge2_depth_on_device(
+        engine,
+        handle,
+        w,
+        h,
+        &rgb_f32,
+        req.want_normal_png,
+        req.want_mask_png,
+    )?;
+
+    let (min_depth, max_depth, median_depth) = depth_stats(&depth.depth_f32);
+    let preview_rgb8 = normalize_depth_to_rgb8(&depth.depth_f32, min_depth, max_depth);
+    let preview_png_b64 = encode_png_b64(&preview_rgb8, w, h)
+        .map_err(|e| ServiceError::Engine(format!("depth preview PNG encode failed: {e}")))?;
+    let normal_png_b64 = match depth.normal_rgb8.as_ref() {
+        Some(buf) => Some(
+            encode_png_b64(buf, w, h)
+                .map_err(|e| ServiceError::Engine(format!("normal PNG encode failed: {e}")))?,
+        ),
+        None => None,
+    };
+    let mask_png_b64 = match depth.mask_u8.as_ref() {
+        Some(buf) => {
+            // The mask is a single-channel [H, W] sigmoid buffer; expand gray -> RGB triplets so the
+            // RGB8 PNG encoder sees exactly `w * h * 3` bytes.
+            let rgb = buf.iter().flat_map(|&g| [g, g, g]).collect::<Vec<u8>>();
+            Some(
+                encode_png_b64(&rgb, w, h)
+                    .map_err(|e| ServiceError::Engine(format!("mask PNG encode failed: {e}")))?,
+            )
+        }
+        None => None,
+    };
+
+    Ok(DepthEstimateResponse {
+        width: w,
+        height: h,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        depth_f32: depth.depth_f32,
+        min_depth_m: min_depth,
+        max_depth_m: max_depth,
+        median_depth_m: median_depth,
+        preview_png_b64,
+        normal_png_b64,
+        mask_png_b64,
+    })
+}
+
+/// D2H'd MoGe-2 outputs plus optional host-side normal/mask encodings for PNG export.
+struct Moge2DepthOutputs {
+    depth_f32: Vec<f32>,
+    normal_rgb8: Option<Vec<u8>>,
+    mask_u8: Option<Vec<u8>>,
+}
+
+/// Shared device-side MoGe-2 forward used by both `run_depth_estimate` and `run_depth_bokeh`.
+fn infer_moge2_depth_on_device(
+    _engine: &DynamicEngine,
+    handle: *mut FditDepthMoge2,
+    w: u32,
+    h: u32,
+    rgb_f32: &[f32],
+    want_normal: bool,
+    want_mask: bool,
+) -> Result<Moge2DepthOutputs, ServiceError> {
+    let syms = _engine.depth()?;
+    let rt = global_cuda_runtime()
+        .ok_or_else(|| ServiceError::Engine("no libcudart runtime resolved".into()))?;
+
+    let rgb_bytes = rgb_f32
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| ServiceError::InvalidRequest("rgb buffer overflows usize".into()))?;
+    let mut d_rgb = DeviceBuf::alloc(rt.clone(), rgb_bytes.max(1)).map_err(map_cuda)?;
+    // SAFETY: `d_rgb` is a live allocation of exactly `rgb_bytes` bytes; `rgb_f32` is a host slice of
+    // that exact length (len == w*h*3 verified by the caller's frame-dim validation).
+    unsafe {
+        rt.memcpy(
+            d_rgb.as_mut_ptr(),
+            rgb_f32.as_ptr() as *const c_void,
+            rgb_bytes,
+            MEMCPY_HOST_TO_DEVICE,
+        )
+    }
+    .map_err(map_cuda)?;
+
+    let depth_elems = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| ServiceError::InvalidRequest("depth plane overflows usize".into()))?;
+    let mut d_depth = DeviceBuf::alloc(
+        rt.clone(),
+        depth_elems
+            .checked_mul(4)
+            .ok_or_else(|| ServiceError::InvalidRequest("depth plane overflows usize".into()))?,
+    )
+    .map_err(map_cuda)?;
+    let mut d_normal = if want_normal {
+        Some(
+            DeviceBuf::alloc(
+                rt.clone(),
+                depth_elems.checked_mul(12).ok_or_else(|| {
+                    ServiceError::InvalidRequest("normal buffer overflows usize".into())
+                })?,
+            )
+            .map_err(map_cuda)?,
+        )
+    } else {
+        None
+    };
+    let mut d_mask = if want_mask {
+        Some(
+            DeviceBuf::alloc(
+                rt.clone(),
+                depth_elems.checked_mul(4).ok_or_else(|| {
+                    ServiceError::InvalidRequest("mask buffer overflows usize".into())
+                })?,
+            )
+            .map_err(map_cuda)?,
+        )
+    } else {
+        None
+    };
+
+    // SAFETY: every pointer is a live device allocation of at least the documented element count;
+    // NULL out-params skip the optional normal/mask outputs per fdit_depth.h.
+    let rc = unsafe {
+        (syms.infer_rgb_f32)(
+            handle,
+            d_rgb.as_ptr() as *const f32,
+            w as i32,
+            h as i32,
+            1, // input is sRGB-encoded [0,1] floats
+            d_depth.as_mut_ptr() as *mut f32,
+            d_normal
+                .as_mut()
+                .map_or(std::ptr::null_mut(), |b| b.as_mut_ptr() as *mut f32),
+            d_mask
+                .as_mut()
+                .map_or(std::ptr::null_mut(), |b| b.as_mut_ptr() as *mut f32),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(ServiceError::Engine(format!(
+            "fdit_depth_moge2_infer_rgb_f32 failed (rc={rc}): {}",
+            depth_status_msg(rc)
+        )));
+    }
+
+    let mut depth_host = vec![0.0f32; depth_elems];
+    // SAFETY: `d_depth` holds at least `depth_elems` f32s written by the kernel above.
+    unsafe {
+        rt.memcpy(
+            depth_host.as_mut_ptr() as *mut c_void,
+            d_depth.as_ptr(),
+            depth_elems * 4,
+            MEMCPY_DEVICE_TO_HOST,
+        )
+    }
+    .map_err(map_cuda)?;
+
+    let normal_rgb8 = if want_normal {
+        let buf = d_normal.take().ok_or_else(|| {
+            ServiceError::Engine("normal device buffer vanished after infer".into())
+        })?;
+        let mut n_host = vec![0.0f32; depth_elems * 3];
+        // SAFETY: `buf` holds at least `depth_elems * 3` f32s written by the kernel above.
+        unsafe {
+            rt.memcpy(
+                n_host.as_mut_ptr() as *mut c_void,
+                buf.as_ptr(),
+                depth_elems * 3 * 4,
+                MEMCPY_DEVICE_TO_HOST,
+            )
+        }
+        .map_err(map_cuda)?;
+        Some(
+            n_host
+                .iter()
+                .map(|v| (((*v + 1.0) * 127.5).clamp(0.0, 255.0)).round() as u8)
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let mask_u8 = if want_mask {
+        let buf = d_mask.take().ok_or_else(|| {
+            ServiceError::Engine("mask device buffer vanished after infer".into())
+        })?;
+        let mut m_host = vec![0.0f32; depth_elems];
+        // SAFETY: `buf` holds at least `depth_elems` f32 sigmoid values written by the kernel above.
+        unsafe {
+            rt.memcpy(
+                m_host.as_mut_ptr() as *mut c_void,
+                buf.as_ptr(),
+                depth_elems * 4,
+                MEMCPY_DEVICE_TO_HOST,
+            )
+        }
+        .map_err(map_cuda)?;
+        Some(
+            m_host
+                .iter()
+                .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    Ok(Moge2DepthOutputs {
+        depth_f32: depth_host,
+        normal_rgb8,
+        mask_u8,
+    })
+}
+
+/// Min / max / median of a metric-depth plane (median via sorted copy; empty planes report 0.0).
+pub fn depth_stats(depth: &[f32]) -> (f32, f32, f32) {
+    if depth.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    for &v in depth {
+        if v.is_finite() {
+            min = min.min(v);
+            max = max.max(v);
+        }
+    }
+    if !min.is_finite() || !max.is_finite() {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut sorted: Vec<f32> = depth.iter().copied().filter(|v| v.is_finite()).collect();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let median = if sorted.is_empty() {
+        0.0
+    } else {
+        sorted[sorted.len() / 2]
+    };
+    (min, max, median)
+}
+
+/// Min/max-normalize a metric-depth plane to an interleaved sRGB u8 gray preview (NaN -> black).
+pub fn normalize_depth_to_rgb8(depth: &[f32], min_depth: f32, max_depth: f32) -> Vec<u8> {
+    let span = if max_depth > min_depth && (max_depth - min_depth).is_finite() {
+        max_depth - min_depth
+    } else {
+        1.0
+    };
+    let mut out = Vec::with_capacity(depth.len());
+    for &v in depth {
+        let t = if v.is_finite() {
+            ((v - min_depth) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let g = (t * 255.0).round() as u8;
+        out.push(g);
+        out.push(g);
+        out.push(g);
+    }
+    out
+}
+
+/// Run REAL physical linear-light optical depth bokeh end-to-end: resolve depth (explicit plane or
+/// MoGe-2 inference), allocate the exact `engine.depth_bokeh_ws_bytes(w, h)` workspace (rejecting
+/// `0` / `usize::MAX` overflow before any allocation), run `fdit_depth_bokeh_apply_f32`, store the
+/// bokeh shot in the [`ShotStore`], and return shot metadata + PNG b64. Fail-closed; never panics.
+pub fn run_depth_bokeh(
+    engine: &DynamicEngine,
+    gpu_session: &mut GpuSession,
+    aux: &AuxPaths,
+    store: &mut ShotStore,
+    req: &DepthBokehRequest,
+    seq: u64,
+) -> Result<DepthBokehResponse, ServiceError> {
+    let started = Instant::now();
+    req.validate()?;
+    if engine.capabilities().engine_mode == EngineMode::Offline {
+        return Err(ServiceError::Engine(
+            "depth bokeh requires a live ferrite_dit library".into(),
+        ));
+    }
+
+    let (w, h, rgb8) = decode_image_rgb8(&req.input_bytes)
+        .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+    let pixels = validate_depth_frame_dims(w, h)?;
+
+    // Depth source: explicit caller plane (length must match w*h exactly) or MoGe-2 inference.
+    let depth_f32: Vec<f32> = match &req.depth_f32 {
+        Some(plane) => {
+            if plane.len() != pixels {
+                return Err(ServiceError::InvalidRequest(format!(
+                    "depth_f32 length {} does not match frame pixel count {pixels}",
+                    plane.len()
+                )));
+            }
+            plane.clone()
+        }
+        None => {
+            let moge2_path = require_asset("moge2 depth checkpoint", aux.resolve_moge2())?;
+            let handle = gpu_session.ensure_moge2(engine, &moge2_path)?;
+            let rgb_f32: Vec<f32> = rgb8.iter().map(|&v| v as f32 / 255.0).collect();
+            infer_moge2_depth_on_device(engine, handle, w, h, &rgb_f32, false, false)?.depth_f32
+        }
+    };
+
+    // Exact workspace sizing with overflow rejection BEFORE any DeviceBuf allocation.
+    let ws_bytes = engine.depth_bokeh_ws_bytes(w as i32, h as i32);
+    if ws_bytes == 0 || ws_bytes == usize::MAX || ws_bytes < pixels.saturating_mul(16) {
+        return Err(ServiceError::Engine(format!(
+            "fdit_depth_bokeh_ws_bytes({w}, {h}) returned invalid/overflow value {ws_bytes}"
+        )));
+    }
+
+    let rt = global_cuda_runtime()
+        .ok_or_else(|| ServiceError::Engine("no libcudart runtime resolved".into()))?;
+    let syms = engine.depth()?;
+
+    let rgb_f32: Vec<f32> = rgb8.iter().map(|&v| v as f32 / 255.0).collect();
+    let rgb_bytes = pixels
+        .checked_mul(12)
+        .ok_or_else(|| ServiceError::InvalidRequest("bokeh rgb buffer overflows usize".into()))?;
+    let depth_bytes = pixels
+        .checked_mul(4)
+        .ok_or_else(|| ServiceError::InvalidRequest("bokeh depth buffer overflows usize".into()))?;
+    let out_bytes = pixels.checked_mul(12).ok_or_else(|| {
+        ServiceError::InvalidRequest("bokeh output buffer overflows usize".into())
+    })?;
+
+    let mut d_rgb = DeviceBuf::alloc(rt.clone(), rgb_bytes.max(1)).map_err(map_cuda)?;
+    let mut d_depth = DeviceBuf::alloc(rt.clone(), depth_bytes.max(1)).map_err(map_cuda)?;
+    let mut d_out = DeviceBuf::alloc(rt.clone(), out_bytes.max(1)).map_err(map_cuda)?;
+    let mut d_ws = DeviceBuf::alloc(rt.clone(), ws_bytes).map_err(map_cuda)?;
+
+    // SAFETY: each destination is a live device allocation of at least the source slice length.
+    unsafe {
+        rt.memcpy(
+            d_rgb.as_mut_ptr(),
+            rgb_f32.as_ptr() as *const c_void,
+            rgb_bytes,
+            MEMCPY_HOST_TO_DEVICE,
+        )
+    }
+    .map_err(map_cuda)?;
+    // SAFETY: `d_depth` is a live allocation of exactly `depth_bytes` bytes.
+    unsafe {
+        rt.memcpy(
+            d_depth.as_mut_ptr(),
+            depth_f32.as_ptr() as *const c_void,
+            depth_bytes,
+            MEMCPY_HOST_TO_DEVICE,
+        )
+    }
+    .map_err(map_cuda)?;
+
+    let cfg = req.to_cabi_config();
+    // SAFETY: every pointer is a live device allocation; `cfg` is a live stack value; NULL focus-mask
+    // out-param skips the optional in-focus mask per fdit_depth.h; NULL stream => default stream.
+    let rc = unsafe {
+        (syms.bokeh_apply_f32)(
+            d_rgb.as_ptr() as *const f32,
+            d_depth.as_ptr() as *const f32,
+            d_out.as_mut_ptr() as *mut f32,
+            std::ptr::null_mut(),
+            w as i32,
+            h as i32,
+            &cfg,
+            d_ws.as_mut_ptr(),
+            ws_bytes,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(ServiceError::Engine(format!(
+            "fdit_depth_bokeh_apply_f32 failed (rc={rc}): {}",
+            depth_status_msg(rc)
+        )));
+    }
+
+    let mut out_linear = vec![0.0f32; pixels * 3];
+    // SAFETY: `d_out` holds at least `pixels * 3` f32s written by the kernel above.
+    unsafe {
+        rt.memcpy(
+            out_linear.as_mut_ptr() as *mut c_void,
+            d_out.as_ptr(),
+            out_linear.len() * 4,
+            MEMCPY_DEVICE_TO_HOST,
+        )
+    }
+    .map_err(map_cuda)?;
+
+    // The device already applies the linear -> sRGB transfer itself when `output_as_srgb` is set
+    // (fdit_depth.h), so quantize those samples straight to u8 — re-encoding host-side would be a
+    // double-gamma. When the device emitted plain linear light, apply the transfer here so the
+    // stored preview stays display-referred.
+    let preview_rgb8 = if req.output_as_srgb {
+        out_linear
+            .iter()
+            .map(|v| {
+                (if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                } * 255.0)
+                    .round() as u8
+            })
+            .collect()
+    } else {
+        f32_linear_to_srgb_rgb8(&out_linear, w, h)
+            .map_err(|e| ServiceError::Engine(format!("bokeh preview encode failed: {e}")))?
+    };
+
+    let shot_id = format!("depth-bokeh-{seq:04}");
+    let shot = StoredShot::new(
+        shot_id.clone(),
+        w,
+        h,
+        None, // preview-only bokeh shot (linear raw stays on device; bokeh output is display-referred)
+        preview_rgb8.clone(),
+        FerriteRecipe::default(),
+        now_unix_ms(),
+    );
+    store.insert(shot);
+
+    let preview_png_b64 = encode_png_b64(&preview_rgb8, w, h)
+        .map_err(|e| ServiceError::Engine(format!("bokeh PNG encode failed: {e}")))?;
+
+    Ok(DepthBokehResponse {
+        shot_id,
+        width: w,
+        height: h,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        preview_png_b64,
+    })
 }
