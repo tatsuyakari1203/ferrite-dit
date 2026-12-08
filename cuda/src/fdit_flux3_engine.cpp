@@ -199,6 +199,118 @@ static bool env_flag_enabled(const char* name) {
 #endif
 }
 
+/* ---- ComfyUI single-file checkpoint normalization (Flux2-Klein-9B-True-V3-INT8-ConvRot et al.) ---- */
+
+/* Strip the optional leading "model.diffusion_model." prefix and map QK-norm gain aliases: any key ending in
+ * ".norm.query_norm.weight" / ".norm.key_norm.weight" also gets a matching ".scale" twin. Aliases share the
+ * exact StTensorInfo (same file offsets), so every existing loader finds ComfyUI-exported tensors unchanged.
+ * New entries are collected into a temporary vector FIRST and inserted afterwards — never mutate the
+ * unordered_map during range-for iteration. Unprefixed Flux2/Flux3 checkpoints match nothing and stay identical. */
+static void comfyui_normalize_hdr(std::unordered_map<std::string, StTensorInfo>& hdr) {
+    static const char kPrefix[] = "model.diffusion_model.";
+    const size_t plen = sizeof(kPrefix) - 1u;
+    auto ends_norm_weight = [](const std::string& s) -> bool {
+        return (s.size() >= 23u && s.compare(s.size() - 23u, 23u, ".norm.query_norm.weight") == 0) ||
+               (s.size() >= 21u && s.compare(s.size() - 21u, 21u, ".norm.key_norm.weight") == 0);
+    };
+    std::vector<std::pair<std::string, StTensorInfo>> extra;
+    for (const auto& kv : hdr) {
+        std::vector<std::string> cands;
+        cands.push_back(kv.first);
+        if (kv.first.size() > plen && kv.first.compare(0, plen, kPrefix) == 0) cands.push_back(kv.first.substr(plen));
+        for (const std::string& c : cands) {
+            if (c != kv.first && hdr.find(c) == hdr.end()) extra.emplace_back(c, kv.second);
+            if (ends_norm_weight(c)) {
+                const std::string sc = c.substr(0, c.size() - 7u) + ".scale"; /* strip full ".weight" (7 chars) */
+                if (sc != kv.first && hdr.find(sc) == hdr.end()) extra.emplace_back(sc, kv.second);
+            }
+        }
+    }
+    for (const auto& e : extra) {
+        if (hdr.find(e.first) == hdr.end()) hdr.emplace(e.first, e.second);
+    }
+}
+
+/* Exact Regular Radix-4 Hadamard butterfly on CPU — byte-for-byte mirror of fwht_regular_radix4_cpu in
+ * fdit_lora_fold.cpp (NOT Sylvester): s=(x0+x3)+(x1+x2); v0=s-2*x3; v1=s-2*x2; v2=s-2*x1; v3=s-2*x0;
+ * row *= 1/sqrt(group_size). Symmetric & involutory for power-of-4 groups (group 256 -> *= 1/16). */
+static void fwht_regular_radix4_rows_cpu(float* x, int64_t rows, int64_t K, int32_t group_size) {
+    const int64_t groups = K / group_size;
+    const float inv_sqrt_g = 1.0f / std::sqrt(static_cast<float>(group_size));
+    for (int64_t r = 0; r < rows; ++r) {
+        float* row = x + r * K;
+        for (int64_t g = 0; g < groups; ++g) {
+            float* v = row + g * group_size;
+            for (int32_t stride = 1; stride < group_size; stride *= 4) {
+                const int32_t step = stride * 4;
+                for (int32_t base = 0; base < group_size; base += step) {
+                    for (int32_t j = 0; j < stride; ++j) {
+                        float x0 = v[base + j];
+                        float x1 = v[base + j + stride];
+                        float x2 = v[base + j + stride * 2];
+                        float x3 = v[base + j + stride * 3];
+                        float s = (x0 + x3) + (x1 + x2);
+                        v[base + j]              = s - 2.0f * x3;
+                        v[base + j + stride]     = s - 2.0f * x2;
+                        v[base + j + stride * 2] = s - 2.0f * x1;
+                        v[base + j + stride * 3] = s - 2.0f * x0;
+                    }
+                }
+            }
+            for (int32_t i = 0; i < group_size; ++i) {
+                v[i] *= inv_sqrt_g;
+            }
+        }
+    }
+}
+
+/* Portable IEEE-754 round-to-nearest-even F32 -> BF16 bit conversion. This TU is compiled by the g++/MSVC
+ * host C++ compiler (NOT nvcc), so avoid device intrinsics; Inf/NaN classes are preserved by truncation. */
+static inline uint16_t f32_to_bf16_rne_bits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    if (((u >> 23) & 0xFFu) == 0xFFu) return static_cast<uint16_t>(u >> 16); /* Inf/NaN: truncate safely */
+    const uint32_t lsb = (u >> 16) & 1u;
+    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+}
+
+/* Parse ComfyUI "*.comfy_quant" U8 JSON metadata (mirror of parse_comfy_quant_json in fdit_lora_fold.cpp).
+ * Returns false on invalid/truncated buffers so callers can reject them safely instead of guessing. */
+static bool parse_comfy_quant_flags(const uint8_t* ptr, size_t len, bool& convrot, int32_t& group_size) {
+    convrot = false;
+    group_size = 256;
+    if (!ptr || len == 0) return false;
+    fdit::JsonCursor cur{reinterpret_cast<const char*>(ptr), len, 0};
+    if (!cur.consume('{')) return false;
+    if (cur.consume('}')) return true; /* empty object: defaults (convrot=false, group 256) */
+    while (true) {
+        std::string key;
+        if (!cur.parse_string(key) || !cur.consume(':')) return false;
+        cur.skip_ws();
+        if (key == "convrot") {
+            if (cur.pos + 4 <= cur.len && std::memcmp(cur.s + cur.pos, "true", 4) == 0) {
+                convrot = true;
+                cur.pos += 4;
+            } else if (cur.pos + 5 <= cur.len && std::memcmp(cur.s + cur.pos, "false", 5) == 0) {
+                convrot = false;
+                cur.pos += 5;
+            } else {
+                uint64_t bv = 0;
+                if (!cur.parse_u64(bv)) return false;
+                convrot = (bv != 0);
+            }
+        } else if (key == "convrot_groupsize") {
+            uint64_t gv = 0;
+            if (!cur.parse_u64(gv) || gv == 0 || gv > static_cast<uint64_t>(INT32_MAX)) return false;
+            group_size = static_cast<int32_t>(gv);
+        } else {
+            if (!cur.skip_value()) return false;
+        }
+        if (cur.consume('}')) return true;
+        if (!cur.consume(',')) return false;
+    }
+}
+
 /* Phase F2-bidir: FDIT_FLUX2_REF_MODE=bidir (case-insensitive) opts FLUX.2 reference conditioning into
  * the ComfyUI default_ref_method="index" mode: full bidirectional attention over [txt, img, ref] at
  * t=timestep. Read DYNAMICALLY (not static const) so callers can flip it per-process. Default (unset
@@ -3614,6 +3726,12 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
         file_size = mf.size;
 #endif
 
+        /* ComfyUI single-file exports (Flux2-Klein-9B-True-V3-INT8-ConvRot.safetensors et al.) prefix every
+         * tensor with "model.diffusion_model." and name QK-norm gains *.norm.{query,key}_norm.weight instead
+         * of *.scale. Insert non-destructive alias entries right after header parsing (covers BOTH the _WIN32
+         * win_rf.parse_header and POSIX parse_safetensors_header paths) so every loader below finds them. */
+        comfyui_normalize_hdr(hdr);
+
         eng = new (std::nothrow) FditFlux3Engine();
         if (!eng) return -4;
         if (cublasLtCreate(&eng->lt) != CUBLAS_STATUS_SUCCESS) { delete eng; return -4; }
@@ -3755,6 +3873,17 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             return arena_upload(mf.data + data_base + rel_off, nbytes, dst_out);
         };
 
+        /* Read an exact tensor span into a host buffer: _WIN32 win_rf.pread_exact when pread mode is active,
+         * otherwise direct mmap access (mf is alive for the whole create call). Header parsing already bounded
+         * begin/end within [data_base, file_size], so nb == end-begin is always in range. */
+        auto read_span = [&](const StTensorInfo& ti, void* dst, uint64_t nb) -> bool {
+#ifdef _WIN32
+            if (use_win_pread) return win_rf.pread_exact(data_base + ti.begin, dst, static_cast<size_t>(nb));
+#endif
+            memcpy(dst, mf.data + data_base + ti.begin, static_cast<size_t>(nb));
+            return true;
+        };
+
         auto valid_dim = [](int64_t d, int64_t max_d = 1LL << 20) -> bool {
             return d > 0 && d <= max_d;
         };
@@ -3762,12 +3891,71 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
         auto load_bf16 = [&](const std::string& key, Bf16Linear& dst,
                              int32_t exp_out = -1, int32_t exp_in = -1) -> bool {
             auto it = hdr.find(key);
-            if (it == hdr.end() || it->second.dtype != "BF16" || it->second.shape.size() != 2) return false;
+            if (it == hdr.end() || it->second.shape.size() != 2) return false;
             int64_t s0 = it->second.shape[0], s1 = it->second.shape[1];
             if (!valid_dim(s0) || !valid_dim(s1)) return false;
             dst.out_f = static_cast<int32_t>(s0);
             dst.in_f  = static_cast<int32_t>(s1);
             if ((exp_out > 0 && dst.out_f != exp_out) || (exp_in > 0 && dst.in_f != exp_in)) return false;
+            if (it->second.dtype == "I8") {
+                /* ComfyUI INT8 export fallback (Flux2-Klein-9B-True-V3-INT8-ConvRot): dequantize I8 * per-row
+                 * F32 weight_scale on host (+ optional Regular Radix-4 FWHT-256 un-rotation when stem+
+                 * ".comfy_quant" says convrot=true with group_size=256 and in_f%256==0), convert to BF16 with
+                 * IEEE-754 RNE and upload through arena_upload's synchronous host-buffer branch. Invalid or
+                 * truncated metadata buffers are rejected safely (false) instead of guessing. */
+                const std::string stem = (key.size() >= 7 && key.compare(key.size() - 7, 7, ".weight") == 0)
+                                             ? key.substr(0, key.size() - 7) : key;
+                auto isc = hdr.find(stem + ".weight_scale");
+                if (isc == hdr.end() || isc->second.dtype != "F32") return false;
+                const uint64_t n_out = static_cast<uint64_t>(s0);
+                const uint64_t nb_sc = isc->second.end - isc->second.begin;
+                const bool rowwise = (nb_sc == n_out * 4ULL); /* per-row [out_f,1]/[out_f] ... */
+                if (!rowwise && nb_sc != 4ULL) return false;   /* ... or scalar broadcast */
+
+                bool convrot = false;
+                auto icq = hdr.find(stem + ".comfy_quant");
+                if (icq != hdr.end()) {
+                    if (icq->second.dtype != "U8") return false;
+                    const uint64_t nbq = icq->second.end - icq->second.begin;
+                    if (nbq == 0ULL || nbq > 4096ULL) return false; /* JSON metadata is tiny; reject absurd/truncated buffers */
+                    std::vector<uint8_t> cq(static_cast<size_t>(nbq));
+                    if (!read_span(icq->second, cq.data(), nbq)) return false;
+                    bool cq_convrot = false;
+                    int32_t cq_gsize = 256;
+                    if (!parse_comfy_quant_flags(cq.data(), cq.size(), cq_convrot, cq_gsize)) return false;
+                    convrot = cq_convrot;
+                    if (convrot && (cq_gsize != 256 || (s1 % 256) != 0)) return false; /* cannot un-rotate exactly */
+                }
+
+                const uint64_t nb_w = it->second.end - it->second.begin;
+                if (nb_w != n_out * static_cast<uint64_t>(s1)) return false; /* I8 = 1 byte/elem */
+                std::vector<int8_t> w_i8(static_cast<size_t>(nb_w));
+                if (!read_span(it->second, w_i8.data(), nb_w)) return false;
+                std::vector<float> sc(rowwise ? static_cast<size_t>(n_out) : 1u);
+                if (!read_span(isc->second, sc.data(), nb_sc)) return false;
+                for (float v : sc) { if (!std::isfinite(v)) return false; }
+
+                const size_t R = static_cast<size_t>(n_out);
+                const size_t Kc = static_cast<size_t>(s1);
+                std::vector<float> f32(R * Kc);
+                for (size_t r = 0; r < R; ++r) {
+                    const float sr = rowwise ? sc[r] : sc[0];
+                    const int8_t* wr = w_i8.data() + r * Kc;
+                    float* fr = f32.data() + r * Kc;
+                    for (size_t c = 0; c < Kc; ++c) fr[c] = static_cast<float>(wr[c]) * sr;
+                }
+                if (convrot) fwht_regular_radix4_rows_cpu(f32.data(), static_cast<int64_t>(R), s1, 256);
+
+                std::vector<uint16_t> bf16(f32.size());
+                for (size_t i = 0; i < f32.size(); ++i) bf16[i] = f32_to_bf16_rne_bits(f32[i]);
+
+                void* dw = nullptr;
+                if (!arena_upload(bf16.data(), bf16.size() * sizeof(uint16_t), &dw)) return false; /* sync host-buffer branch! */
+                dst.w = dw;
+                eng->bf16_count++;
+                return true;
+            }
+            if (it->second.dtype != "BF16") return false;
             uint64_t nb = it->second.end - it->second.begin;
             uint64_t exp_nb = static_cast<uint64_t>(s0) * static_cast<uint64_t>(s1) * 2ULL;
             if (nb != exp_nb) return false;
@@ -3981,7 +4169,7 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             const uint64_t payload_bytes = (file_size > data_base) ? static_cast<uint64_t>(file_size - data_base) : 0ULL;
             uint64_t raw_sum = 0ULL;
             size_t exact_bytes = 0u;
-            auto add_exact_key = [&](const std::string& key) -> bool {
+            auto add_exact_key_native = [&](const std::string& key) -> bool {
                 auto it = hdr.find(key);
                 if (it == hdr.end()) return false;
                 const uint64_t nb = it->second.end - it->second.begin;
@@ -3993,24 +4181,45 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                 exact_bytes += aln;
                 return true;
             };
-            auto add_exact_opt = [&](const std::string& key) -> bool {
-                return (hdr.find(key) == hdr.end()) ? true : add_exact_key(key);
+            auto add_exact_opt_native = [&](const std::string& key) -> bool {
+                return (hdr.find(key) == hdr.end()) ? true : add_exact_key_native(key);
+            };
+            /* ComfyUI INT8 exports store BF16-target tensors (final_layer.*, modulation / time / patch-input
+             * linears loaded via load_bf16) as I8: they are dequantized to BF16 on host, so the GPU upload is
+             * 2*s0*s1 bytes — NOT the raw I8 s0*s1 file bytes. Quantized block tensors keep their native layout
+             * and are accounted via *_native inside add_exact_i8 below (zero change for existing checkpoints). */
+            auto add_exact_key = [&](const std::string& key) -> bool {
+                auto it = hdr.find(key);
+                if (it == hdr.end()) return false;
+                const uint64_t nb = it->second.end - it->second.begin;
+                if (nb > payload_bytes || raw_sum > payload_bytes - nb) return false;
+                raw_sum += nb; /* payload sanity guard stays file-bytes based */
+                uint64_t up = nb;
+                if (it->second.dtype == "I8" && it->second.shape.size() == 2 &&
+                    valid_dim(it->second.shape[0]) && valid_dim(it->second.shape[1])) {
+                    up = 2ULL * static_cast<uint64_t>(it->second.shape[0]) * static_cast<uint64_t>(it->second.shape[1]);
+                }
+                if (up > static_cast<uint64_t>(SIZE_MAX - 255u)) return false;
+                const size_t aln = (up == 0ULL) ? 256u : ((static_cast<size_t>(up) + 255u) & ~size_t(255u));
+                if (aln > SIZE_MAX - exact_bytes) return false;
+                exact_bytes += aln;
+                return true;
             };
             auto add_exact_i8 = [&](const std::string& stem) -> bool {
                 if (hdr.find(stem + ".qdata_nvfp4") != hdr.end()) {
                     if (fdit_nvfp4_is_supported() == 0) return false;
-                    return add_exact_key(stem + ".qdata_nvfp4") &&
-                           add_exact_key(stem + ".bscale_nvfp4") &&
-                           add_exact_opt(stem + ".smooth_inv");
+                    return add_exact_key_native(stem + ".qdata_nvfp4") &&
+                           add_exact_key_native(stem + ".bscale_nvfp4") &&
+                           add_exact_opt_native(stem + ".smooth_inv");
                 }
                 if (hdr.find(stem + ".weight_s_rel") != hdr.end() &&
                     hdr.find(stem + ".weight_s_channel") != hdr.end()) {
-                    return add_exact_key(stem + ".weight") &&
-                           add_exact_key(stem + ".weight_s_rel") &&
-                           add_exact_key(stem + ".weight_s_channel") &&
-                           add_exact_opt(stem + ".weight_codebook");
+                    return add_exact_key_native(stem + ".weight") &&
+                           add_exact_key_native(stem + ".weight_s_rel") &&
+                           add_exact_key_native(stem + ".weight_s_channel") &&
+                           add_exact_opt_native(stem + ".weight_codebook");
                 }
-                return add_exact_key(stem + ".weight") && add_exact_key(stem + ".weight_scale");
+                return add_exact_key_native(stem + ".weight") && add_exact_key_native(stem + ".weight_scale");
             };
 
             bool ok_exact = (payload_bytes > 0ULL);
