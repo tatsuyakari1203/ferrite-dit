@@ -6031,3 +6031,287 @@ FDIT_API int32_t fdit_optical_rubric_eval_rgb_f32(
 }
 
 } // extern "C"
+
+/* ============================================================================
+ * Wave FD-W13b: AutoLumNet (arXiv:2608.19860) Monotone Optimal Transport Tone Curve
+ *     + Bounded Local Residual -- zero-dependency pure-CUDA single-pass operator.
+ * Static __global__ kernels live at file scope (outside every anonymous namespace);
+ * the three FDIT_API entry points re-open extern "C" below. STACK:0 LOCAL:0 across
+ * sm_80/86/89/120 via fixed __shared__ float[260] knot/tangent staging (K <= 256).
+ * ============================================================================ */
+
+namespace {
+
+/* FP64 numerically stable softplus: log1p(exp(-|x|)) + max(x, 0). */
+static inline double ot_tone_softplus_stable(double x) {
+    return std::log1p(std::exp(-std::fabs(x))) + std::fmax(x, 0.0);
+}
+
+} // namespace
+
+FDIT_DEV float ot_tone_clamp01(float v) {
+    return fminf(fmaxf(v, 0.0f), 1.0f);
+}
+
+FDIT_DEV float ot_tone_sanitize(float v) {
+    return isfinite(v) ? ot_tone_clamp01(v) : 0.0f;
+}
+
+/* Evaluate the monotone tone curve T at y in [0,1] from staged knots/tangents.
+ * Knot values s_knots[0..K] are strictly increasing; domain knots are uniform i/K. */
+FDIT_DEV float ot_tone_eval_curve(const float* s_knots, const float* s_m, int K, int interp_mode, float y) {
+    const float yk = y * static_cast<float>(K);
+    int i = static_cast<int>(yk);
+    if (i < 0) i = 0;
+    if (i > K - 1) i = K - 1;
+    const float t = yk - static_cast<float>(i);
+    const float v0 = s_knots[i];
+    const float v1 = s_knots[i + 1];
+    if (interp_mode == 0) {
+        return v0 + t * (v1 - v0);
+    }
+    /* Monotone cubic Hermite with precomputed Fritsch-Carlson tangents (s_m). */
+    const float dx = 1.0f / static_cast<float>(K);
+    const float t2 = t * t;
+    const float h00 = t2 * (2.0f * t - 3.0f) + 1.0f;
+    const float h10 = t * (t - 1.0f) * (t - 1.0f);
+    const float h01 = t2 * (3.0f - 2.0f * t);
+    const float h11 = t2 * (t - 1.0f);
+    return h00 * v0 + h01 * v1 + dx * (h10 * s_m[i] + h11 * s_m[i + 1]);
+}
+
+static __global__ void fdit_ot_tone_curve_kernel(
+    const float* __restrict__ d_in,
+    float* __restrict__ d_out,
+    const float* __restrict__ d_knots,
+    const float* __restrict__ d_resid,
+    int res_w, int res_h,
+    const float* __restrict__ d_skin,
+    int width, int height,
+    FditOtToneCurveConfig cfg) {
+    __shared__ float s_knots[260];   /* K+1 <= 257 entries */
+    __shared__ float s_m[260];       /* Fritsch-Carlson tangents (PCHIP mode only) */
+
+    const int K = cfg.num_knots;     /* validated to [4,256] host-side */
+    const int tid = threadIdx.x;
+
+    for (int i = tid; i <= K; i += blockDim.x) {
+        s_knots[i] = d_knots[i];
+    }
+    __syncthreads();
+
+    if (cfg.interp_mode == 1 && tid == 0) {
+        const float inv_dx = static_cast<float>(K);   /* uniform domain spacing dx = 1/K */
+        for (int i = 0; i <= K; ++i) {                /* initial Fritsch-Carlson slopes */
+            if (i == 0) {
+                s_m[i] = inv_dx * (s_knots[1] - s_knots[0]);
+            } else if (i == K) {
+                s_m[i] = inv_dx * (s_knots[K] - s_knots[K - 1]);
+            } else {
+                const float dl = inv_dx * (s_knots[i] - s_knots[i - 1]);
+                const float dr = inv_dx * (s_knots[i + 1] - s_knots[i]);
+                s_m[i] = (dl * dr > 0.0f) ? (0.5f * (dl + dr)) : 0.0f;
+            }
+        }
+        for (int i = 0; i < K; ++i) {                 /* monotonicity limiter (alpha^2+beta^2 <= 9) */
+            const float dsec = inv_dx * (s_knots[i + 1] - s_knots[i]);
+            if (dsec == 0.0f) { s_m[i] = 0.0f; s_m[i + 1] = 0.0f; continue; }
+            const float phi = s_m[i] / dsec;
+            const float psi = s_m[i + 1] / dsec;
+            const float r2 = phi * phi + psi * psi;
+            if (r2 > 9.0f) {
+                const float tau = 3.0f / sqrtf(r2);
+                s_m[i]     = tau * phi * dsec;
+                s_m[i + 1] = tau * psi * dsec;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int64_t total = static_cast<int64_t>(width) * static_cast<int64_t>(height);
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const int xpix = static_cast<int>(idx % width);
+        const int ypix = static_cast<int>(idx / width);
+        const int64_t p = idx * 3;
+
+        /* Read-before-write: exact in-place aliasing (d_in == d_out) is safe. */
+        const float orig_r = ot_tone_sanitize(d_in[p]);
+        const float orig_g = ot_tone_sanitize(d_in[p + 1]);
+        const float orig_b = ot_tone_sanitize(d_in[p + 2]);
+
+        /* Bounded local residual r(p): half-pixel-center bilinear sampling. */
+        float rres = 0.0f;
+        if (d_resid != nullptr) {
+            float fx = (static_cast<float>(xpix) + 0.5f) * static_cast<float>(res_w) / static_cast<float>(width) - 0.5f;
+            float fy = (static_cast<float>(ypix) + 0.5f) * static_cast<float>(res_h) / static_cast<float>(height) - 0.5f;
+            fx = fminf(fmaxf(fx, 0.0f), static_cast<float>(res_w - 1));   /* edge-clamp BEFORE floor */
+            fy = fminf(fmaxf(fy, 0.0f), static_cast<float>(res_h - 1));
+            const float flx = floorf(fx);
+            const float fly = floorf(fy);
+            int ix0 = static_cast<int>(flx); if (ix0 < 0) ix0 = 0; if (ix0 > res_w - 1) ix0 = res_w - 1;
+            int iy0 = static_cast<int>(fly); if (iy0 < 0) iy0 = 0; if (iy0 > res_h - 1) iy0 = res_h - 1;
+            const int ix1 = (ix0 + 1 < res_w) ? (ix0 + 1) : (res_w - 1);
+            const int iy1 = (iy0 + 1 < res_h) ? (iy0 + 1) : (res_h - 1);
+            const float txw = fx - flx;
+            const float tyw = fy - fly;
+            const float r00 = d_resid[iy0 * res_w + ix0];
+            const float r10 = d_resid[iy0 * res_w + ix1];
+            const float r01 = d_resid[iy1 * res_w + ix0];
+            const float r11 = d_resid[iy1 * res_w + ix1];
+            const float ra = r00 + (r10 - r00) * txw;
+            const float rb = r01 + (r11 - r01) * txw;
+            rres = ra + (rb - ra) * tyw;
+            rres = fminf(fmaxf(isfinite(rres) ? rres : 0.0f, -cfg.residual_bound), cfg.residual_bound);
+        }
+
+        /* Input domain conversion to linear RGB. */
+        float lr, lg, lb;
+        if (cfg.input_is_linear == 0) {
+            lr = srgb_to_linear_d(orig_r); lg = srgb_to_linear_d(orig_g); lb = srgb_to_linear_d(orig_b);
+        } else {
+            lr = orig_r; lg = orig_g; lb = orig_b;
+        }
+
+        float graded_r, graded_g, graded_b;   /* graded result stays in the linear domain */
+        if (cfg.color_mode == 0) {
+            /* Rec.709 luminance-ratio optimal-transport tone curve. */
+            const float Y = ot_tone_clamp01(0.2126f * lr + 0.7152f * lg + 0.0722f * lb);
+            const float T_Y = ot_tone_eval_curve(s_knots, s_m, K, cfg.interp_mode, Y);
+            const float Y_out = ot_tone_clamp01(T_Y + rres);
+            const float scale = Y_out / fmaxf(Y, cfg.eps_ratio);
+            graded_r = fminf(fmaxf(lr * scale, 0.0f), 1.0f);
+            graded_g = fminf(fmaxf(lg * scale, 0.0f), 1.0f);
+            graded_b = fminf(fmaxf(lb * scale, 0.0f), 1.0f);
+        } else {
+            /* Oklab L* warp with gamut-safe chroma scaling (hue preserving). */
+            const float3 lab = rgb_to_oklab_d(make_float3(lr, lg, lb));
+            const float Lc = ot_tone_clamp01(lab.x);
+            const float T_L = ot_tone_eval_curve(s_knots, s_m, K, cfg.interp_mode, Lc);
+            const float L_out = ot_tone_clamp01(T_L + rres);
+            const float c_scale = fminf(1.0f, L_out / fmaxf(lab.x, cfg.eps_ratio));
+            const float3 lab2 = make_float3(L_out, lab.y * c_scale, lab.z * c_scale);
+            const float3 rgbl = oklab_to_rgb_d(lab2);
+            graded_r = ot_tone_clamp01(rgbl.x); graded_g = ot_tone_clamp01(rgbl.y); graded_b = ot_tone_clamp01(rgbl.z);
+        }
+
+        /* Encode back to the display domain when the input was sRGB. */
+        if (cfg.input_is_linear == 0) {
+            graded_r = linear_to_srgb_d(graded_r);
+            graded_g = linear_to_srgb_d(graded_g);
+            graded_b = linear_to_srgb_d(graded_b);
+        }
+
+        /* Skin protection & dry/wet blend against the original samples. */
+        float skinv = 0.0f;
+        if (d_skin != nullptr) { skinv = ot_tone_sanitize(d_skin[idx]); }
+        const float wgt = cfg.strength * (1.0f - skinv);
+        d_out[p]     = orig_r + (graded_r - orig_r) * wgt;
+        d_out[p + 1] = orig_g + (graded_g - orig_g) * wgt;
+        d_out[p + 2] = orig_b + (graded_b - orig_b) * wgt;
+    }
+}
+
+extern "C" {
+
+FDIT_API void fdit_ot_tone_curve_default_config(FditOtToneCurveConfig* out_cfg) {
+    if (out_cfg == nullptr) return;
+    out_cfg->num_knots = 16;
+    out_cfg->eps_density = 1e-3f;
+    out_cfg->eps_ratio = 1e-4f;
+    out_cfg->residual_bound = 0.15f;
+    out_cfg->interp_mode = 1;      /* monotone Fritsch-Carlson PCHIP */
+    out_cfg->color_mode = 0;       /* Rec.709 luminance ratio */
+    out_cfg->input_is_linear = 0;  /* sRGB input domain */
+    out_cfg->strength = 1.0f;
+}
+
+FDIT_API int32_t fdit_ot_tone_curve_build_knots_f32(
+    const float* logits_k, int32_t num_knots, float eps_density, float* out_knots_kp1) {
+    if (logits_k == nullptr || out_knots_kp1 == nullptr) return -1;
+    if (num_knots < 4 || num_knots > 256) return -2;
+    if (!std::isfinite(eps_density) || eps_density <= 0.0f) return -2;
+    for (int32_t i = 0; i < num_knots; ++i) {
+        if (!std::isfinite(logits_k[i])) return -2;
+    }
+    std::vector<double> wgt(static_cast<size_t>(num_knots), 0.0);
+    double total = 0.0;
+    for (int32_t i = 0; i < num_knots; ++i) {
+        wgt[i] = ot_tone_softplus_stable(static_cast<double>(logits_k[i])) + static_cast<double>(eps_density);
+        total += wgt[i];
+    }
+    if (!(total > 0.0)) return -2;   /* defensive: unreachable for validated finite inputs */
+
+    const int32_t K = num_knots;
+    std::vector<float> kv(static_cast<size_t>(K) + 1u, 0.0f);
+    kv[0] = 0.0f;                    /* c_0 == 0 exactly */
+    double acc = 0.0;
+    for (int32_t i = 1; i < K; ++i) {          /* interior knots only */
+        acc += wgt[static_cast<size_t>(i - 1)] / total;
+        kv[i] = static_cast<float>(acc);
+    }
+    kv[K] = 1.0f;                              /* c_K == 1 exactly */
+    for (int32_t i = 1; i < K; ++i) {          /* enforce strict f32 increase */
+        if (!(kv[i] > kv[i - 1])) {
+            kv[i] = std::nextafterf(kv[i - 1], 1.0f);
+            if (!(kv[i] > kv[i - 1])) return -2;   /* defensive saturation guard */
+        }
+    }
+    if (!(kv[K - 1] < kv[K])) return -2;       /* defensive: never triggers for K <= 256 */
+    for (int32_t i = 0; i <= K; ++i) out_knots_kp1[i] = kv[i];
+    return FDIT_OPT_OK;
+}
+
+FDIT_API int32_t fdit_ot_tone_curve_rgb_f32(
+    const float* d_in_rgb_f32, float* d_out_rgb_f32, int32_t width, int32_t height,
+    const float* d_knots_kp1, const float* d_local_residual_hw, int32_t res_w, int32_t res_h,
+    const float* d_skin_protect_hw, const FditOtToneCurveConfig* cfg, cudaStream_t stream) {
+    if (d_in_rgb_f32 == nullptr || d_out_rgb_f32 == nullptr || d_knots_kp1 == nullptr || cfg == nullptr) return -2;
+    if (width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim) return -2;
+
+    const size_t npix = static_cast<size_t>(width) * static_cast<size_t>(height);
+    const size_t img_bytes = npix * 3u * sizeof(float);
+
+    /* 4-byte alignment for every device float pointer. */
+    if ((reinterpret_cast<uintptr_t>(d_in_rgb_f32) & 3u) != 0u) return -2;
+    if ((reinterpret_cast<uintptr_t>(d_out_rgb_f32) & 3u) != 0u) return -2;
+    if ((reinterpret_cast<uintptr_t>(d_knots_kp1) & 3u) != 0u) return -2;
+    if (d_local_residual_hw != nullptr && (reinterpret_cast<uintptr_t>(d_local_residual_hw) & 3u) != 0u) return -2;
+    if (d_skin_protect_hw != nullptr && (reinterpret_cast<uintptr_t>(d_skin_protect_hw) & 3u) != 0u) return -2;
+
+    /* Exact full aliasing (in-place) accepted; partial overlap rejected. */
+    if (d_in_rgb_f32 != d_out_rgb_f32 && ptr_ranges_overlap(d_in_rgb_f32, img_bytes, d_out_rgb_f32, img_bytes)) return -2;
+
+    /* Residual dimensions validated only when the residual buffer is provided. */
+    if (d_local_residual_hw != nullptr &&
+        (res_w <= 0 || res_h <= 0 || res_w > kMaxImageDim || res_h > kMaxImageDim)) return -2;
+
+    /* Fail-closed cfg validation. */
+    if (cfg->num_knots < 4 || cfg->num_knots > 256) return -2;
+    if (!std::isfinite(cfg->eps_density) || cfg->eps_density <= 0.0f) return -2;
+    if (!std::isfinite(cfg->eps_ratio) || cfg->eps_ratio <= 0.0f) return -2;
+    if (!std::isfinite(cfg->residual_bound) || cfg->residual_bound < 0.0f) return -2;
+    if (cfg->interp_mode != 0 && cfg->interp_mode != 1) return -2;
+    if (cfg->color_mode != 0 && cfg->color_mode != 1) return -2;
+    if (cfg->input_is_linear != 0 && cfg->input_is_linear != 1) return -2;
+    if (!std::isfinite(cfg->strength) || cfg->strength < 0.0f || cfg->strength > 1.0f) return -2;
+
+    /* Reject d_out overlapping any auxiliary device buffer (-2). */
+    if (ptr_ranges_overlap(d_out_rgb_f32, img_bytes, d_knots_kp1, (static_cast<size_t>(cfg->num_knots) + 1u) * sizeof(float))) return -2;
+    if (d_local_residual_hw != nullptr && ptr_ranges_overlap(d_out_rgb_f32, img_bytes, d_local_residual_hw, static_cast<size_t>(res_w) * static_cast<size_t>(res_h) * sizeof(float))) return -2;
+    if (d_skin_protect_hw != nullptr && ptr_ranges_overlap(d_out_rgb_f32, img_bytes, d_skin_protect_hw, npix * sizeof(float))) return -2;
+
+    dim3 block(256);
+    const int64_t total = static_cast<int64_t>(width) * static_cast<int64_t>(height);
+    unsigned grid_blocks = static_cast<unsigned>((total + 255LL) / 256LL);
+    if (grid_blocks > 4096u) grid_blocks = 4096u;   /* cap grid; grid-stride loop covers the rest */
+    const unsigned grid = grid_blocks;
+
+    fdit_ot_tone_curve_kernel<<<grid, block, 0, stream>>>(
+        d_in_rgb_f32, d_out_rgb_f32, d_knots_kp1, d_local_residual_hw, res_w, res_h,
+        d_skin_protect_hw, width, height, *cfg);
+    return (cudaGetLastError() == cudaSuccess) ? FDIT_OPT_OK : FDIT_OPT_ERR_CUDA;
+}
+
+} // extern "C"
+

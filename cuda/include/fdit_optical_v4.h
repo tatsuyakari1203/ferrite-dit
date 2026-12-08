@@ -413,6 +413,56 @@ FDIT_API int32_t fdit_optical_rubric_eval_rgb_f32(
     int32_t num_face_rois,
     FditOpticalRubric* out_rubric);
 
+/* ============================================================================
+ * Wave FD-W13b: AutoLumNet (arXiv:2608.19860) Monotone Optimal Transport Tone Curve
+ *     + Bounded Local Residual -- zero-dep, pure-CUDA, single-pass 26MP operator.
+ * Interleaved HWC RGB f32 [H*W*3]; supports exact in-place aliasing (d_in == d_out);
+ * partial pointer overlap and 4-byte misalignment are rejected with -2.
+ * 0 B workspace; CUDA-Graph capture-safe; STACK:0 LOCAL:0 across sm_80/86/89/120
+ * (fixed __shared__ float[260] knot + tangent staging).
+ * ============================================================================ */
+
+typedef struct FditOtToneCurveConfig {
+    int32_t num_knots;       /* K in [4, 256] (default 16) */
+    float   eps_density;     /* positive floor eps > 0 (default 1e-3f) */
+    float   eps_ratio;       /* luminance ratio floor eps0 > 0 (default 1e-4f) */
+    float   residual_bound;  /* rho >= 0 clamp on optional local residual r(p) (default 0.15f) */
+    int32_t interp_mode;     /* 0 = piecewise-linear, 1 = monotone Fritsch-Carlson PCHIP */
+    int32_t color_mode;      /* 0 = Rec.709 luminance ratio, 1 = Oklab L* + gamut-safe chroma */
+    int32_t input_is_linear; /* 1 = linear RGB, 0 = sRGB */
+    float   strength;        /* [0, 1] dry/wet blend (default 1.0f) */
+} FditOtToneCurveConfig;
+
+/* Fills out_cfg with documented defaults (K=16, eps=1e-3f, eps0=1e-4f, rho=0.15f,
+ * PCHIP interp, Rec.709 color mode, sRGB input domain, strength=1.0f). NULL-safe. */
+FDIT_API void fdit_ot_tone_curve_default_config(FditOtToneCurveConfig* out_cfg);
+
+/* Builds the monotone OT knot partition from per-interval logits using FP64 numerically
+ * stable softplus log1p(exp(-|x|)) + max(x,0) + eps_density and normalized prefix sums
+ * yielding 0 = c_0 < c_1 < ... < c_K = 1 (strictly increasing in f32). Fail-closed:
+ * -1 on NULL arguments, -2 on out-of-range num_knots / non-finite or non-positive inputs. */
+FDIT_API int32_t fdit_ot_tone_curve_build_knots_f32(
+    const float* logits_k, int32_t num_knots, float eps_density, float* out_knots_kp1);
+
+/* Single-pass tone-curve grading of an interleaved HWC RGB f32 image. d_knots_kp1 must
+ * hold cfg->num_knots + 1 device floats produced by fdit_ot_tone_curve_build_knots_f32.
+ * d_local_residual_hw (optional, res_w x res_h) is bilinearly sampled at half-pixel
+ * centers and clamped to +/- cfg->residual_bound; d_skin_protect_hw (optional, H x W)
+ * attenuates the effect weight per pixel. Returns 0 on success, -2 on any invalid
+ * argument / cfg field / misalignment / partial overlap / launch failure. */
+FDIT_API int32_t fdit_ot_tone_curve_rgb_f32(
+    const float* d_in_rgb_f32,
+    float* d_out_rgb_f32,
+    int32_t width,
+    int32_t height,
+    const float* d_knots_kp1,
+    const float* d_local_residual_hw,
+    int32_t res_w,
+    int32_t res_h,
+    const float* d_skin_protect_hw,
+    const FditOtToneCurveConfig* cfg,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif
