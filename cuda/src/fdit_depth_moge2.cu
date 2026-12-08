@@ -1,0 +1,1355 @@
+/*
+ * Copyright 2026 Ferrite-DiT Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Wave FD-W10a: Native zero-cuDNN CUDA MoGe-2-ViT-S metric depth/normal engine.
+ * Matches the verified checkpoint moge2_vits_fp16.safetensors (337 tensors,
+ * DINOv2 ViT-S/14 encoder + 5-level ConvStack neck/points/normal/mask heads +
+ * scale_head MLP, remap_output='exp'). All math is fp32 on device; F16 weights
+ * are decoded to fp32 once at load time into a single contiguous arena.
+ *
+ * Zero cuDNN. Zero per-call cudaMalloc (scratch grows on demand inside the
+ * handle; destroy() frees every byte -> 0 B leak across create/infer cycles).
+ * Every kernel is STACK:0 LOCAL:0 (tiled shared-memory GEMM with register
+ * accumulators; no dynamic-indexed local arrays anywhere).
+ */
+
+#include "fdit_depth.h"
+#include "fdit_safetensors.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+constexpr int kDim = 384;       /* ViT embed dim            */
+constexpr int kHeads = 6;       /* attention heads          */
+constexpr int kHeadDim = 64;    /* head_dim                 */
+constexpr int kBlocks = 12;     /* transformer blocks       */
+constexpr int kMlpDim = 1536;   /* mlp hidden               */
+constexpr int kNumTokens = 1369;/* token budget (37x37)     */
+constexpr int kLevels = 5;      /* ConvStack levels         */
+constexpr int kCH[kLevels] = {384, 256, 128, 64, 32};    /* res-block channels   */
+constexpr int kInCH[kLevels] = {386, 2, 2, 2, 2};        /* neck input channels  */
+constexpr float kLnEps = 1e-6f;
+
+/* Scratch slot indices (grown on demand; freed in destroy()). Explicit
+ * per-level names: implicit +0..4 arithmetic would alias neighbouring
+ * slots (S_UV0+4 == S_NOUT0 etc.) and corrupt shared scratch. */
+enum Slot {
+    S_IMG = 0, S_XA, S_XB, S_LN, S_QKV, S_ATT, S_MID, S_QH, S_KH, S_VH, S_SC,
+    S_TAP5, S_TAP11, S_ENC, S_FEAT0, S_POS, S_H1, S_H2, S_MS,
+    S_UV0, S_UV1, S_UV2, S_UV3, S_UV4,     /* uv levels            */
+    S_NOUT0, S_NOUT1, S_NOUT2, S_NOUT3, S_NOUT4,  /* neck level outputs */
+    S_NHID, S_RTA, S_RTB,
+    S_HX0, S_HX1, S_HX2, S_HX3, S_HX4,     /* head chain buffers   */
+    S_MASK_TMP,
+    S_RAW, S_RESP, S_PTS_LR, S_MK_LR,
+    S_COUNT
+};
+
+/* ------------------------------------------------------------------ */
+/* Small device helpers                                                 */
+/* ------------------------------------------------------------------ */
+
+__device__ __forceinline__ float dev_gelu(float x) {
+    return 0.5f * x * (1.0f + erff(x * 0.70710678118654752f));
+}
+
+__device__ __forceinline__ float dev_lin_to_srgb(float c) {
+    c = fminf(fmaxf(c, 0.0f), 1.0f);
+    return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * powf(c, 1.0f / 2.4f) - 0.055f);
+}
+
+__device__ __forceinline__ float warp_reduce_max(float v) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ __forceinline__ float warp_reduce_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    return v;
+}
+
+/* Cubic convolution kernel (torch bicubic, a = -0.75). */
+__device__ __forceinline__ float cubic_w(float t) {
+    float a = fabsf(t);
+    if (a <= 1.0f) return ((1.5f * a - 2.5f) * a) * a + 1.0f;
+    if (a < 2.0f) return ((-0.5f * a + 2.5f) * a - 4.0f) * a + 2.0f;
+    return 0.0f;
+}
+
+/* Bilinear sample of an HWC image with clamped coordinates. */
+__device__ __forceinline__ float bilinear_hwc(const float* img, int W, int H, int c,
+                                              float fx, float fy) {
+    fx = fminf(fmaxf(fx, 0.0f), (float)(W - 1));
+    fy = fminf(fmaxf(fy, 0.0f), (float)(H - 1));
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    int x1 = (x0 + 1 < W) ? x0 + 1 : W - 1;
+    int y1 = (y0 + 1 < H) ? y0 + 1 : H - 1;
+    float tx = fx - (float)x0, ty = fy - (float)y0;
+    float p00 = img[(y0 * W + x0) * 3 + c], p10 = img[(y0 * W + x1) * 3 + c];
+    float p01 = img[(y1 * W + x0) * 3 + c], p11 = img[(y1 * W + x1) * 3 + c];
+    return (p00 * (1.0f - tx) + p10 * tx) * (1.0f - ty) +
+           (p01 * (1.0f - tx) + p11 * tx) * ty;
+}
+
+/* ------------------------------------------------------------------ */
+/* Kernels: input resize + normalize -> NCHW                           */
+/* ------------------------------------------------------------------ */
+
+__global__ void k_resize_norm(const float* __restrict__ src, const float* __restrict__ mean,
+                              const float* __restrict__ std, float* __restrict__ dst,
+                              int H, int W, int TH, int TW, int srgb) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= TH * TW * 3) return;
+    int c = idx % 3;
+    int x = (idx / 3) % TW;
+    int y = idx / (3 * TW);
+    float sy = (float)H / (float)TH, sx = (float)W / (float)TW;
+    float cy = ((float)y + 0.5f) * sy - 0.5f;
+    float cx = ((float)x + 0.5f) * sx - 0.5f;
+    float v;
+    if (sy <= 1.0f && sx <= 1.0f) {
+        /* Upscale / identity: plain bilinear align_corners=False. */
+        v = bilinear_hwc(src, W, H, c, cx, cy);
+    } else {
+        /* Antialiased downscale: box-average the bilinear signal over the
+         * output pixel's source-space footprint [c - s/2, c + s/2]. */
+        float lo_y = cy - 0.5f * sy, hi_y = cy + 0.5f * sy;
+        float lo_x = cx - 0.5f * sx, hi_x = cx + 0.5f * sx;
+        int ky = (sy > 1.0f) ? (int)fminf(fmaxf((float)(int)ceilf(sy), 2.0f), 16.0f) : 1;
+        int kx = (sx > 1.0f) ? (int)fminf(fmaxf((float)(int)ceilf(sx), 2.0f), 16.0f) : 1;
+        float acc = 0.0f;
+        for (int j = 0; j < ky; ++j) {
+            float fy = lo_y + ((float)j + 0.5f) * (hi_y - lo_y) / (float)ky;
+            for (int i = 0; i < kx; ++i) {
+                float fx = lo_x + ((float)i + 0.5f) * (hi_x - lo_x) / (float)kx;
+                acc += bilinear_hwc(src, W, H, c, fx, fy);
+            }
+        }
+        v = acc / (float)(ky * kx);
+    }
+    if (!srgb) v = dev_lin_to_srgb(v);
+    dst[(c * TH + y) * TW + x] = (v - mean[c]) / std[c];
+}
+
+/* ------------------------------------------------------------------ */
+/* Kernels: patch embed + cls token + positional embedding             */
+/* ------------------------------------------------------------------ */
+
+__global__ void k_patch_embed(const float* __restrict__ img, const float* __restrict__ w,
+                              const float* __restrict__ b, float* __restrict__ out,
+                              int bh, int bw) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int tot = bh * bw * kDim;
+    if (idx >= tot) return;
+    int co = idx % kDim;
+    int t = idx / kDim;                 /* patch index 0..bh*bw-1 */
+    int r = t / bw, c = t % bw;
+    const int H14 = 14 * bh, W14 = 14 * bw;
+    float acc = b[co];
+    const float* wp = w + co * 588;     /* OIHW [384,3,14,14] */
+    for (int ci = 0; ci < 3; ++ci) {
+        const float* ip = img + ci * H14 * W14 + (r * 14) * W14 + c * 14;
+        const float* wrow = wp + ci * 196;
+        for (int ky = 0; ky < 14; ++ky) {
+            const float* ipr = ip + ky * W14;
+            const float* wr = wrow + ky * 14;
+            for (int kx = 0; kx < 14; ++kx) acc += wr[kx] * ipr[kx];
+        }
+    }
+    out[(t + 1) * kDim + co] = acc;     /* row 0 reserved for cls */
+}
+
+__global__ void k_pos_bicubic(const float* __restrict__ pe, float* __restrict__ out,
+                              int bh, int bw) {
+    /* pe: [1370, 384]; patch part reshaped to (37, 37, 384). Interpolate the
+     * patch grid to (bh, bw) with torch bicubic align_corners=False and
+     * scale_factor=((d+0.1)/37); row 0 (cls pos) is copied verbatim. */
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int tot = (bh * bw + 1) * kDim;
+    if (idx >= tot) return;
+    int c = idx % kDim;
+    int t = idx / kDim;
+    if (t == 0) { out[c] = pe[c]; return; }
+    int r = (t - 1) / bw, cc = (t - 1) % bw;
+    float sfy = ((float)bh + 0.1f) / 37.0f, sfx = ((float)bw + 0.1f) / 37.0f;
+    /* torch bicubic align_corners=False: src = (dst + 0.5) / scale - 0.5. */
+    float sy = ((float)r + 0.5f) / sfy - 0.5f;
+    float sx = ((float)cc + 0.5f) / sfx - 0.5f;
+    int y0 = (int)floorf(sy), x0 = (int)floorf(sx);
+    const float* src = pe + kDim;       /* skip cls row */
+    float acc = 0.0f;
+    for (int j = 0; j < 4; ++j) {
+        int yy = y0 - 1 + j;
+        yy = (yy < 0) ? 0 : ((yy > 36) ? 36 : yy);
+        float wy = cubic_w(sy - (float)(y0 - 1 + j));
+        for (int i = 0; i < 4; ++i) {
+            int xx = x0 - 1 + i;
+            xx = (xx < 0) ? 0 : ((xx > 36) ? 36 : xx);
+            acc += wy * cubic_w(sx - (float)(x0 - 1 + i)) * src[(yy * 37 + xx) * kDim + c];
+        }
+    }
+    out[t * kDim + c] = acc;
+}
+
+__global__ void k_add_cls_pos(const float* __restrict__ patch, const float* __restrict__ pos,
+                              const float* __restrict__ cls, float* __restrict__ out, int T) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * kDim) return;
+    int t = idx / kDim, c = idx % kDim;
+    float p = (t == 0) ? cls[c] : patch[idx];
+    out[idx] = p + pos[idx];
+}
+
+/* ------------------------------------------------------------------ */
+/* Kernels: LayerNorm / GEMM / attention                               */
+/* ------------------------------------------------------------------ */
+
+__global__ void k_ln(const float* __restrict__ x, const float* __restrict__ w,
+                     const float* __restrict__ b, float* __restrict__ out, int T, float eps) {
+    __shared__ float sx[kDim];
+    __shared__ float red[8];
+    int row = blockIdx.x;
+    int tid = threadIdx.x;                 /* 128 threads, 3 elems each */
+    float s = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        float v = x[row * kDim + tid + i * 128];
+        sx[tid + i * 128] = v;
+        s += v;
+    }
+    s = warp_reduce_sum(s);
+    if ((tid & 31) == 0) red[tid >> 5] = s;
+    __syncthreads();
+    if (tid < 32) { float t2 = (tid < 4 ? red[tid] : 0.0f); t2 = warp_reduce_sum(t2); if (tid == 0) red[0] = t2; }
+    __syncthreads();
+    float mean = red[0] / (float)kDim;
+    float var = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        float d = sx[tid + i * 128] - mean;
+        var += d * d;
+    }
+    var = warp_reduce_sum(var);
+    if ((tid & 31) == 0) red[tid >> 5] = var;
+    __syncthreads();
+    if (tid < 32) { float t2 = (tid < 4 ? red[tid] : 0.0f); t2 = warp_reduce_sum(t2); if (tid == 0) red[0] = t2; }
+    __syncthreads();
+    float rstd = rsqrtf(red[0] / (float)kDim + eps);
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        int col = tid + i * 128;
+        out[row * kDim + col] = (sx[col] - mean) * rstd * w[col] + b[col];
+    }
+}
+
+struct GemmSpec {
+    const float* A;       /* [M, K] row-major             */
+    const float* W;       /* [N, K] row-major (out-major) */
+    const float* bias;    /* [N] or null                  */
+    const float* res;     /* [M, ldc] residual (mode 2/3) or null */
+    const float* gamma;   /* [N] scale (mode 2) or null   */
+    int M, N, K;
+    int ldc;              /* output row stride            */
+    int mode;             /* 0 bias | 1 gelu | 2 ls_res | 3 res | 4 relu */
+};
+
+__global__ void k_gemm(const GemmSpec s, float* __restrict__ C) {
+    __shared__ float As[64][9];
+    __shared__ float Ws[64][9];
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 64;
+    const int tx = threadIdx.x, ty = threadIdx.y;   /* (16,16) -> 4x4 microtiles */
+    float acc[4][4];
+    #pragma unroll
+    for (int a = 0; a < 4; ++a)
+        #pragma unroll
+        for (int bb = 0; bb < 4; ++bb) acc[a][bb] = 0.0f;
+    for (int k0 = 0; k0 < s.K; k0 += 8) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int idx = ty * 16 + tx + i * 256;
+            int row = idx >> 3, col = idx & 7;
+            int gm = m0 + row, gk = k0 + col;
+            As[row][col] = (gm < s.M && gk < s.K) ? s.A[gm * s.K + gk] : 0.0f;
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int idx = ty * 16 + tx + i * 256;
+            int row = idx >> 3, col = idx & 7;
+            int gn = n0 + row, gk = k0 + col;
+            Ws[row][col] = (gn < s.N && gk < s.K) ? s.W[gn * s.K + gk] : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            float a[4], b[4];
+            #pragma unroll
+            for (int tm = 0; tm < 4; ++tm) a[tm] = As[ty * 4 + tm][kk];
+            #pragma unroll
+            for (int tn = 0; tn < 4; ++tn) b[tn] = Ws[tx * 4 + tn][kk];
+            #pragma unroll
+            for (int tm = 0; tm < 4; ++tm)
+                #pragma unroll
+                for (int tn = 0; tn < 4; ++tn) acc[tm][tn] += a[tm] * b[tn];
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int tm = 0; tm < 4; ++tm) {
+        int m = m0 + ty * 4 + tm;
+        if (m >= s.M) continue;
+        #pragma unroll
+        for (int tn = 0; tn < 4; ++tn) {
+            int n = n0 + tx * 4 + tn;
+            if (n >= s.N) continue;
+            float v = acc[tm][tn];
+            if (s.bias) v += s.bias[n];
+            switch (s.mode) {
+                case 1: v = dev_gelu(v); break;
+                case 2: v = (s.gamma ? s.gamma[n] : 1.0f) * v + s.res[m * s.ldc + n]; break;
+                case 3: v += s.res[m * s.ldc + n]; break;
+                case 4: v = fmaxf(v, 0.0f); break;
+                default: break;
+            }
+            C[m * s.ldc + n] = v;
+        }
+    }
+}
+
+__global__ void k_split_qkv(const float* __restrict__ qkv, float* __restrict__ Qh,
+                            float* __restrict__ Kh, float* __restrict__ VTh, int T) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * kDim) return;
+    int t = idx / kDim, c = idx % kDim;
+    int h = c >> 6, d = c & 63;
+    const float* row = qkv + t * (3 * kDim);
+    Qh[(h * T + t) * kHeadDim + d] = row[c];
+    Kh[(h * T + t) * kHeadDim + d] = row[kDim + c];
+    VTh[(h * kHeadDim + d) * T + t] = row[2 * kDim + c];
+}
+
+__global__ void k_softmax(const float* __restrict__ scores, float* out,
+                          int T, float scale) {
+    extern __shared__ float sm[];
+    __shared__ float red[8];
+    int row = blockIdx.x;
+    int tid = threadIdx.x;                 /* 256 threads */
+    float mx = -1e30f;
+    for (int s = tid; s < T; s += 256) {
+        float v = scores[row * T + s] * scale;
+        sm[s] = v;
+        mx = fmaxf(mx, v);
+    }
+    mx = warp_reduce_max(mx);
+    if ((tid & 31) == 0) red[tid >> 5] = mx;
+    __syncthreads();
+    if (tid < 32) { float t2 = (tid < 8 ? red[tid] : -1e30f); t2 = warp_reduce_max(t2); if (tid == 0) red[0] = t2; }
+    __syncthreads();
+    mx = red[0];
+    float sum = 0.0f;
+    for (int s = tid; s < T; s += 256) {
+        float e = expf(sm[s] - mx);
+        sm[s] = e;
+        sum += e;
+    }
+    sum = warp_reduce_sum(sum);
+    if ((tid & 31) == 0) red[tid >> 5] = sum;
+    __syncthreads();
+    if (tid < 32) { float t2 = (tid < 8 ? red[tid] : 0.0f); t2 = warp_reduce_sum(t2); if (tid == 0) red[0] = t2; }
+    __syncthreads();
+    float inv = 1.0f / red[0];
+    for (int s = tid; s < T; s += 256) out[row * T + s] = sm[s] * inv;
+}
+
+/* ------------------------------------------------------------------ */
+/* Kernels: encoder taps / projections / uv / concat                   */
+/* ------------------------------------------------------------------ */
+
+__global__ void k_enc_proj(const float* __restrict__ tap5, const float* __restrict__ tap11,
+                           const float* __restrict__ w0, const float* __restrict__ b0,
+                           const float* __restrict__ w1, const float* __restrict__ b1,
+                           float* __restrict__ enc, int P) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= P * kDim) return;
+    int c = idx % kDim, t = idx / kDim;
+    const float* f5 = tap5 + (t + 1) * kDim;
+    const float* f11 = tap11 + (t + 1) * kDim;
+    const float* r0 = w0 + c * kDim;
+    const float* r1 = w1 + c * kDim;
+    float acc = b0[c] + b1[c];
+    for (int k = 0; k < kDim; ++k) acc += r0[k] * f5[k] + r1[k] * f11[k];
+    enc[idx] = acc;
+}
+
+__global__ void k_uv(float* __restrict__ uv, int Wl, int Hl, float span_x, float span_y) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= Wl * Hl) return;
+    int x = idx % Wl, y = idx / Wl;
+    float u = (Wl > 1) ? (-span_x * (float)(Wl - 1) / (float)Wl +
+                          (float)x * (2.0f * span_x * (float)(Wl - 1) / (float)Wl) / (float)(Wl - 1))
+                       : 0.0f;
+    float v = (Hl > 1) ? (-span_y * (float)(Hl - 1) / (float)Hl +
+                          (float)y * (2.0f * span_y * (float)(Hl - 1) / (float)Hl) / (float)(Hl - 1))
+                       : 0.0f;
+    uv[idx * 2] = u;
+    uv[idx * 2 + 1] = v;
+}
+
+__global__ void k_concat_enc_uv(const float* __restrict__ enc, const float* __restrict__ uv,
+                                float* __restrict__ out, int P) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= P * 386) return;
+    int c = idx % 386, p = idx / 386;
+    out[idx] = (c < kDim) ? enc[p * kDim + c] : uv[p * 2 + (c - kDim)];
+}
+
+/* ------------------------------------------------------------------ */
+/* Kernels: ConvStack (NHWC)                                           */
+/* ------------------------------------------------------------------ */
+
+/* 3x3 replicate-pad conv. Weight OHWI [co][ky][kx][ci]; input has Ci channels,
+ * output has Co channels (resampler 3 is non-square: 64 -> 32). Optional
+ * pre-activation ReLU on the INPUT (pre_relu), output ReLU (relu), and
+ * residual add (out = conv(...) [+ res]). ResidualConvBlock is
+ * pre-activation: x + Conv5(ReLU(Conv2(ReLU(x)))). */
+__global__ void k_conv3x3(const float* __restrict__ in, const float* __restrict__ w,
+                          const float* __restrict__ b, const float* __restrict__ res,
+                          float* __restrict__ out, int P, int Hh, int Ww, int Ci, int Co,
+                          int relu, int add_res, int pre_relu) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= P * Co) return;
+    int co = idx % Co;
+    int p = idx / Co;
+    int y = p / Ww, x = p % Ww;
+    const float* wp = w + co * 9 * Ci;
+    float acc = b ? b[co] : 0.0f;
+    const int C4 = Ci >> 2;
+    for (int ky = 0; ky < 3; ++ky) {
+        int yy = y + ky - 1;
+        yy = (yy < 0) ? 0 : ((yy >= Hh) ? Hh - 1 : yy);
+        for (int kx = 0; kx < 3; ++kx) {
+            int xx = x + kx - 1;
+            xx = (xx < 0) ? 0 : ((xx >= Ww) ? Ww - 1 : xx);
+            const float4* ip4 = reinterpret_cast<const float4*>(in + (yy * Ww + xx) * Ci);
+            const float4* wp4 = reinterpret_cast<const float4*>(wp + (ky * 3 + kx) * Ci);
+            for (int i = 0; i < C4; ++i) {
+                float4 a = ip4[i], wv = wp4[i];
+                if (pre_relu) {
+                    a.x = fmaxf(a.x, 0.0f); a.y = fmaxf(a.y, 0.0f);
+                    a.z = fmaxf(a.z, 0.0f); a.w = fmaxf(a.w, 0.0f);
+                }
+                acc += a.x * wv.x + a.y * wv.y + a.z * wv.z + a.w * wv.w;
+            }
+        }
+    }
+    if (relu) acc = fmaxf(acc, 0.0f);
+    if (add_res && res) acc += res[idx];
+    out[idx] = acc;
+}
+
+/* ConvTranspose2d(k=2, s=2): out[2y+a, 2x+b] = WT_{a,b} x[y,x] where the
+ * four 2x2 weight slices are DISTINCT. Weight layout [s][co][ci],
+ * s = a*2 + b (row-major over output parity). */
+__global__ void k_convt2x2(const float* __restrict__ in, const float* __restrict__ wt,
+                           const float* __restrict__ b, float* __restrict__ out,
+                           int Po, int Hi, int Wi, int Ci, int Co) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= Po * Co) return;
+    int co = idx % Co;
+    int p = idx / Co;
+    int Wo = Wi << 1;
+    int oy = p / Wo, ox = p % Wo;
+    int iy = oy >> 1, ix = ox >> 1;
+    const float* ip = in + (iy * Wi + ix) * Ci;
+    const float* wr = wt + (static_cast<size_t>((oy & 1) * 2 + (ox & 1)) * Co + co) * Ci;
+    float acc = b ? b[co] : 0.0f;
+    const int Ci4 = Ci >> 2;
+    const float4* ip4 = reinterpret_cast<const float4*>(ip);
+    const float4* wr4 = reinterpret_cast<const float4*>(wr);
+    for (int i = 0; i < Ci4; ++i) {
+        float4 a = ip4[i], wv = wr4[i];
+        acc += a.x * wv.x + a.y * wv.y + a.z * wv.z + a.w * wv.w;
+    }
+    out[idx] = acc;
+}
+
+/* 2x bilinear upsample align_corners=False (NHWC). */
+__global__ void k_up2(const float* __restrict__ in, float* __restrict__ out,
+                      int Po, int Hi, int Wi, int C) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= Po * C) return;
+    int c = idx % C;
+    int p = idx / C;
+    int Wo = Wi << 1;
+    int y = p / Wo, x = p % Wo;
+    float cy = (float)y * 0.5f - 0.25f, cx = (float)x * 0.5f - 0.25f;
+    cy = fminf(fmaxf(cy, 0.0f), (float)(Hi - 1));
+    cx = fminf(fmaxf(cx, 0.0f), (float)(Wi - 1));
+    int y0 = (int)floorf(cy), x0 = (int)floorf(cx);
+    int y1 = (y0 + 1 < Hi) ? y0 + 1 : Hi - 1;
+    int x1 = (x0 + 1 < Wi) ? x0 + 1 : Wi - 1;
+    float ty = cy - (float)y0, tx = cx - (float)x0;
+    const float* p00 = in + (y0 * Wi + x0) * C;
+    const float* p10 = in + (y0 * Wi + x1) * C;
+    const float* p01 = in + (y1 * Wi + x0) * C;
+    const float* p11 = in + (y1 * Wi + x1) * C;
+    out[idx] = (p00[c] * (1.0f - tx) + p10[c] * tx) * (1.0f - ty) +
+               (p01[c] * (1.0f - tx) + p11[c] * tx) * ty;
+}
+
+__global__ void k_copy(const float* __restrict__ in, float* __restrict__ out, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = in[idx];
+}
+
+/* ------------------------------------------------------------------ */
+/* Kernels: output resize / remap / normalize / downsample / depth     */
+/* ------------------------------------------------------------------ */
+
+/* Bilinear align_corners=False resize of an NHWC tensor (C channels). */
+__global__ void k_resize_out(const float* __restrict__ src, float* __restrict__ dst,
+                             int Sh, int Sw, int H, int W, int C) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= H * W * C) return;
+    int c = idx % C;
+    int x = (idx / C) % W;
+    int y = idx / (C * W);
+    float sy = (float)Sh / (float)H, sx = (float)Sw / (float)W;
+    float cy = fminf(fmaxf(((float)y + 0.5f) * sy - 0.5f, 0.0f), (float)(Sh - 1));
+    float cx = fminf(fmaxf(((float)x + 0.5f) * sx - 0.5f, 0.0f), (float)(Sw - 1));
+    int y0 = (int)floorf(cy), x0 = (int)floorf(cx);
+    int y1 = (y0 + 1 < Sh) ? y0 + 1 : Sh - 1;
+    int x1 = (x0 + 1 < Sw) ? x0 + 1 : Sw - 1;
+    float ty = cy - (float)y0, tx = cx - (float)x0;
+    const float* p00 = src + (y0 * Sw + x0) * C;
+    const float* p10 = src + (y0 * Sw + x1) * C;
+    const float* p01 = src + (y1 * Sw + x0) * C;
+    const float* p11 = src + (y1 * Sw + x1) * C;
+    dst[idx] = (p00[c] * (1.0f - tx) + p10[c] * tx) * (1.0f - ty) +
+               (p01[c] * (1.0f - tx) + p11[c] * tx) * ty;
+}
+
+__global__ void k_remap_points(float* __restrict__ pts, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;   /* over H*W pixels */
+    if (idx >= n) return;
+    float z = expf(pts[idx * 3 + 2]);
+    pts[idx * 3] *= z;
+    pts[idx * 3 + 1] *= z;
+    pts[idx * 3 + 2] = z;
+}
+
+__global__ void k_normalize_l2(float* __restrict__ nrm, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;   /* over H*W pixels */
+    if (idx >= n) return;
+    float x = nrm[idx * 3], y = nrm[idx * 3 + 1], z = nrm[idx * 3 + 2];
+    float inv = 1.0f / sqrtf(x * x + y * y + z * z + 1e-12f);
+    nrm[idx * 3] = x * inv; nrm[idx * 3 + 1] = y * inv; nrm[idx * 3 + 2] = z * inv;
+}
+
+__global__ void k_sigmoid(float* __restrict__ m, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) m[idx] = 1.0f / (1.0f + expf(-m[idx]));
+}
+
+/* Nearest downsample to 64x64 (torch align_corners=False nearest mapping). */
+__global__ void k_ds_nearest(const float* __restrict__ src, float* __restrict__ dst,
+                             int H, int W, int C) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= 64 * 64 * C) return;
+    int c = idx % C;
+    int dx = (idx / C) % 64;
+    int dy = idx / (C * 64);
+    float sy = (float)H / 64.0f, sx = (float)W / 64.0f;
+    int syy = (int)((dy + 0.5f) * sy - 0.5f);
+    int sxx = (int)((dx + 0.5f) * sx - 0.5f);
+    syy = (syy < 0) ? 0 : ((syy >= H) ? H - 1 : syy);
+    sxx = (sxx < 0) ? 0 : ((sxx >= W) ? W - 1 : sxx);
+    dst[idx] = src[(syy * W + sxx) * C + c];
+}
+
+__global__ void k_final_depth(const float* __restrict__ pts, const float* __restrict__ ms,
+                              float shift, float* __restrict__ out, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = (pts[idx * 3 + 2] + shift) * expf(ms[0]);
+}
+
+/* ------------------------------------------------------------------ */
+/* Host: decode / transform helpers                                    */
+/* ------------------------------------------------------------------ */
+
+static inline size_t shape_numel(const std::vector<int64_t>& sh) {
+    size_t n = 1;
+    for (int64_t d : sh) n *= static_cast<size_t>(d);
+    return n;
+}
+
+/* Portable IEEE-754 half -> float decode (no cuda_fp16 dependency). */
+static inline float f16_to_f32(uint16_t hv) {
+    const uint32_t sign = static_cast<uint32_t>(hv & 0x8000u) << 16;
+    const uint32_t exp = (hv >> 10) & 0x1Fu;
+    const uint32_t mant = hv & 0x3FFu;
+    uint32_t bits;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;                                   /* +/- zero */
+        } else {
+            int k = 0;
+            uint32_t m = mant;
+            while (m > 1u) { m >>= 1; ++k; }               /* k = floor(log2(mant)) */
+            bits = sign | ((103u + static_cast<uint32_t>(k)) << 23) |
+                   ((mant & ((1u << k) - 1u)) << (23 - k));
+        }
+    } else if (exp == 0x1Fu) {
+        bits = sign | 0x7F800000u | (mant << 13);          /* inf / nan */
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13); /* 127 - 15 bias delta */
+    }
+    float f;
+    std::memcpy(&f, &bits, sizeof(float));
+    return f;
+}
+
+static bool tensor_to_f32(const uint8_t* src, const std::string& dtype, size_t n,
+                          std::vector<float>& out) {
+    out.resize(n);
+    if (dtype == "F32") {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, src + i * 4u, 4u);
+            bits = __builtin_bswap32(bits);
+            std::memcpy(&out[i], &bits, 4u);
+        }
+#else
+        std::memcpy(out.data(), src, n * sizeof(float));
+#endif
+        return true;
+    }
+    if (dtype == "F16") {
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t hv = 0;
+            std::memcpy(&hv, src + i * 2u, 2u);
+            out[i] = f16_to_f32(hv);
+        }
+        return true;
+    }
+    return false;
+}
+
+/* OIHW [co][ci][kh][kw] -> OHWI [co][kh][kw][ci] (3x3 conv weight). */
+static void transpose_oihw_ohwi(const std::vector<float>& in, int co, int ci,
+                                std::vector<float>& out) {
+    out.assign(in.begin(), in.end());
+    for (int a = 0; a < co; ++a)
+        for (int c = 0; c < ci; ++c)
+            for (int k = 0; k < 9; ++k)
+                out[a * 9 * ci + k * ci + c] = in[a * ci * 9 + c * 9 + k];
+}
+
+/* ConvTranspose weight [ci][co][2][2] -> 4 distinct WT slices [s][co][ci],
+ * s = kh*2 + kw. Stride-2 transposed conv: out[2y+kh, 2x+kw] uses slice s
+ * (all four 2x2 slices are distinct -- never collapse to one). */
+static void transpose_convt(const std::vector<float>& in, int ci, int co,
+                            std::vector<float>& out) {
+    out.assign(static_cast<size_t>(4) * co * ci, 0.0f);
+    for (int a = 0; a < ci; ++a)          /* ci index */
+        for (int b = 0; b < co; ++b)      /* co index */
+            for (int s = 0; s < 4; ++s)   /* kh*2 + kw */
+                out[static_cast<size_t>(s) * co * ci + static_cast<size_t>(b) * ci + a] =
+                    in[(static_cast<size_t>(a) * co + b) * 4 + s];
+}
+
+/* Structural shape validation for every required tensor of the verified
+ * MoGe-2-ViT-S checkpoint. Returns false on any mismatch. */
+static bool validate_shape(const std::string& name, const std::vector<int64_t>& sh) {
+    auto d = [&](size_t i) -> int64_t { return i < sh.size() ? sh[i] : -1; };
+    if (name == "encoder.image_mean" || name == "encoder.image_std")
+        return sh.size() == 4 && d(0) == 1 && d(1) == 3 && d(2) == 1 && d(3) == 1;
+    if (name == "encoder.backbone.cls_token")
+        return sh.size() == 3 && d(0) == 1 && d(1) == 1 && d(2) == kDim;
+    if (name == "encoder.backbone.pos_embed")
+        return sh.size() == 3 && d(0) == 1 && d(1) == 1370 && d(2) == kDim;
+    if (name == "encoder.backbone.patch_embed.proj.weight")
+        return sh.size() == 4 && d(0) == kDim && d(1) == 3 && d(2) == 14 && d(3) == 14;
+    if (name == "encoder.backbone.patch_embed.proj.bias" ||
+        name == "encoder.backbone.norm.weight" || name == "encoder.backbone.norm.bias")
+        return sh.size() == 1 && d(0) == kDim;
+    if (name.find("encoder.backbone.blocks.") != std::string::npos) {
+        if (name.find(".attn.qkv.weight") != std::string::npos)
+            return sh.size() == 2 && d(0) == 3 * kDim && d(1) == kDim;
+        if (name.find(".attn.qkv.bias") != std::string::npos)
+            return sh.size() == 1 && d(0) == 3 * kDim;
+        if (name.find(".attn.proj.weight") != std::string::npos)
+            return sh.size() == 2 && d(0) == kDim && d(1) == kDim;
+        if (name.find(".attn.proj.bias") != std::string::npos ||
+            name.find(".ls1.gamma") != std::string::npos ||
+            name.find(".ls2.gamma") != std::string::npos ||
+            name.find(".norm1.weight") != std::string::npos ||
+            name.find(".norm1.bias") != std::string::npos ||
+            name.find(".norm2.weight") != std::string::npos ||
+            name.find(".norm2.bias") != std::string::npos)
+            return sh.size() == 1 && d(0) == kDim;
+        if (name.find(".mlp.fc1.weight") != std::string::npos)
+            return sh.size() == 2 && d(0) == kMlpDim && d(1) == kDim;
+        if (name.find(".mlp.fc1.bias") != std::string::npos)
+            return sh.size() == 1 && d(0) == kMlpDim;
+        if (name.find(".mlp.fc2.weight") != std::string::npos)
+            return sh.size() == 2 && d(0) == kDim && d(1) == kMlpDim;
+        if (name.find(".mlp.fc2.bias") != std::string::npos)
+            return sh.size() == 1 && d(0) == kDim;
+        return false;
+    }
+    if (name.find("encoder.output_projections.") != std::string::npos) {
+        if (name.find(".weight") != std::string::npos)
+            return sh.size() == 4 && d(0) == kDim && d(1) == kDim && d(2) == 1 && d(3) == 1;
+        return sh.size() == 1 && d(0) == kDim;
+    }
+    if (name.find("scale_head.") != std::string::npos) {
+        if (name.find(".4.weight") != std::string::npos)
+            return sh.size() == 2 && d(0) == 1 && d(1) == kDim;
+        if (name.find(".4.bias") != std::string::npos)
+            return sh.size() == 1 && d(0) == 1;
+        if (name.find(".weight") != std::string::npos)
+            return sh.size() == 2 && d(0) == kDim && d(1) == kDim;
+        return sh.size() == 1 && d(0) == kDim;
+    }
+    /* ConvStack stems: neck / points_head / normal_head / mask_head. */
+    size_t sp = name.find('.');
+    std::string stem = name.substr(0, sp);
+    int si = -1;
+    for (int i = 0; i < 4; ++i)
+        if (stem == (const char* const[]){"neck", "points_head", "normal_head", "mask_head"}[i]) si = i;
+    if (si < 0) return false;
+    bool is_neck = (si == 0);
+    const char* rest = name.c_str() + sp + 1;
+    std::string tail(rest);
+    if (tail.find("input_blocks.") == 0) {
+        int i = atoi(tail.c_str() + 13);
+        if (i < 0 || i >= kLevels) return false;
+        int exp_out = kCH[i];
+        int exp_in = is_neck ? kInCH[i] : kCH[i];
+        if (tail.find(".weight") != std::string::npos)
+            return sh.size() == 4 && d(0) == exp_out && d(1) == exp_in && d(2) == 1 && d(3) == 1;
+        return sh.size() == 1 && d(0) == exp_out;
+    }
+    if (tail.find("resamplers.") == 0) {
+        int r = atoi(tail.c_str() + 11);   /* strlen("resamplers.") == 11 */
+        if (r < 0 || r > 3) return false;
+        if (tail.find(".0.weight") != std::string::npos) {   /* conv_transpose */
+            if (r > 2) return false;
+            return sh.size() == 4 && d(0) == kCH[r] && d(1) == kCH[r + 1] && d(2) == 2 && d(3) == 2;
+        }
+        if (tail.find(".0.bias") != std::string::npos) {
+            if (r > 2) return false;
+            return sh.size() == 1 && d(0) == kCH[r + 1];
+        }
+        if (tail.find(".1.weight") != std::string::npos) {   /* post conv3x3 */
+            int ci = (r < 3) ? kCH[r + 1] : kCH[3];
+            int co = (r < 3) ? kCH[r + 1] : kCH[4];
+            return sh.size() == 4 && d(0) == co && d(1) == ci && d(2) == 3 && d(3) == 3;
+        }
+        if (tail.find(".1.bias") != std::string::npos) {
+            int co = (r < 3) ? kCH[r + 1] : kCH[4];
+            return sh.size() == 1 && d(0) == co;
+        }
+        return false;
+    }
+    if (tail.find("res_blocks.") == 0) {
+        int i = atoi(tail.c_str() + 11);   /* strlen("res_blocks.") == 11 */
+        if (i < 1 || i > 3) return false;
+        if (tail.find(".weight") != std::string::npos)
+            return sh.size() == 4 && d(0) == kCH[i] && d(1) == kCH[i] && d(2) == 3 && d(3) == 3;
+        return sh.size() == 1 && d(0) == kCH[i];
+    }
+    if (tail.find("output_blocks.4") == 0) {
+        if (is_neck) return false;
+        int cout = (si == 3) ? 1 : 3;   /* mask_head -> 1, points/normal -> 3 */
+        if (tail.find(".weight") != std::string::npos)
+            return sh.size() == 4 && d(0) == cout && d(1) == kCH[4] && d(2) == 1 && d(3) == 1;
+        return sh.size() == 1 && d(0) == cout;
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Host: Levenberg-Marquardt focal-shift solver                        */
+/* ------------------------------------------------------------------ */
+
+/* Solve min_s sum_i || f(s)*xy_i/(z_i+s) - uv_i ||^2 with closed-form f(s)
+ * (damped Gauss-Newton / LM, <= 30 iterations, x0 = 0). uv/xy are 2*n
+ * (u,v and x,y per sample); z is n (one depth per sample). */
+static float lm_solve_shift(const float* uv, const float* xy, const float* z, int n) {
+    if (n < 2) return 0.0f;
+    std::vector<double> p(2 * n), dp(2 * n);
+    auto eval = [&](float s, float& cost, float& jtj, float& jtr) -> bool {
+        cost = 0.0f; jtj = 0.0f; jtr = 0.0f;
+        double sp_uv = 0.0, sp_p = 0.0, sp_uv_p = 0.0, sp_pp = 0.0;
+        for (int i = 0; i < n; ++i) {
+            float d = z[i] + s;
+            if (d <= 1e-4f) return false;
+            for (int k = 0; k < 2; ++k) {
+                int j = 2 * i + k;
+                p[j] = static_cast<double>(xy[j]) / d;
+                dp[j] = -static_cast<double>(xy[j]) / (double)(d * d);
+                sp_uv += p[j] * uv[j];
+                sp_p += p[j] * p[j];
+                sp_uv_p += dp[j] * uv[j];
+                sp_pp += dp[j] * p[j];
+            }
+        }
+        if (sp_p <= 1e-12) return false;
+        double f = sp_uv / sp_p;
+        double fp = (sp_uv_p * sp_p - sp_uv * sp_pp) / (sp_p * sp_p);
+        for (int j = 0; j < 2 * n; ++j) {
+            double r = f * p[j] - uv[j];
+            double jac = fp * p[j] + f * dp[j];
+            cost += static_cast<float>(r * r);
+            jtj += static_cast<float>(jac * jac);
+            jtr += static_cast<float>(jac * r);
+        }
+        return true;
+    };
+    float s = 0.0f, lam = 1e-3f;
+    float cost = 0.0f, jtj = 0.0f, jtr = 0.0f;
+    if (!eval(s, cost, jtj, jtr)) return 0.0f;
+    float prev = cost;
+    for (int it = 0; it < 30; ++it) {
+        float ds = -jtr / (jtj + lam);
+        float s_new = s + ds;
+        float c2 = 0.0f, j2 = 0.0f, jr2 = 0.0f;
+        if (eval(s_new, c2, j2, jr2) && c2 < cost) {
+            s = s_new; cost = c2; jtj = j2; jtr = jr2;
+            if (lam > 1e-6f) lam /= 3.0f;
+            if (fabsf(prev - cost) <= 1e-3f * cost || fabsf(ds) < 1e-7f) break;
+            prev = cost;
+        } else {
+            lam *= 10.0f;
+            if (lam > 1e7f) break;
+        }
+    }
+    return s;
+}
+
+/* ------------------------------------------------------------------ */
+/* Host: launch helpers                                                */
+/* ------------------------------------------------------------------ */
+
+static inline void launch_gemm(const GemmSpec& s, float* C, cudaStream_t st) {
+    dim3 grid((s.N + 63) / 64, (s.M + 63) / 64);
+    k_gemm<<<grid, dim3(16, 16), 0, st>>>(s, C);
+}
+
+static inline int ceildiv(int a, int b) { return (a + b - 1) / b; }
+
+} /* namespace */
+
+/* ---------------------------------------------------------------------- */
+/* Handle                                                                  */
+/* ---------------------------------------------------------------------- */
+
+struct FditDepthMoge2 {
+    float* arena = nullptr;                       /* all weights (fp32) */
+    std::unordered_map<std::string, const float*> w;
+    struct Scratch { float* ptr = nullptr; size_t cap = 0; };
+    Scratch scr[S_COUNT];
+    std::vector<float> h_pts_lr, h_mk_lr;         /* host D2H scratch */
+
+    ~FditDepthMoge2() { destroy_impl(); }
+
+    void destroy_impl() {
+        if (arena) { (void)cudaFree(arena); arena = nullptr; }
+        for (auto& sc : scr) {
+            if (sc.ptr) { (void)cudaFree(sc.ptr); sc.ptr = nullptr; sc.cap = 0; }
+        }
+        w.clear();
+    }
+
+    float* ensure(int slot, size_t floats) {
+        Scratch& sc = scr[slot];
+        if (sc.cap >= floats) return sc.ptr;
+        if (sc.ptr) { (void)cudaFree(sc.ptr); sc.ptr = nullptr; sc.cap = 0; }
+        if (cudaMalloc(reinterpret_cast<void**>(&sc.ptr), floats * sizeof(float)) != cudaSuccess)
+            return nullptr;
+        sc.cap = floats;
+        return sc.ptr;
+    }
+
+    const float* wp(const char* name) const {
+        auto it = w.find(name);
+        return (it == w.end()) ? nullptr : it->second;
+    }
+};
+
+/* ---------------------------------------------------------------------- */
+/* Public API                                                              */
+/* ---------------------------------------------------------------------- */
+
+FDIT_API int fdit_depth_moge2_create(const char* safetensors_path,
+                                     FditDepthMoge2** out) {
+    if (!safetensors_path || !safetensors_path[0] || !out) return FDIT_DEPTH_ERR_ARG;
+    *out = nullptr;
+
+    fdit::MappedFile mf;
+    if (!mf.open_ro(safetensors_path)) return FDIT_DEPTH_ERR_LOAD;
+    uint64_t db = 0;
+    std::unordered_map<std::string, fdit::StTensorInfo> tm;
+    if (!fdit::parse_safetensors_header(mf.data, mf.size, db, tm)) return FDIT_DEPTH_ERR_LOAD;
+
+    /* Required tensor list (336 entries; backbone mask_token is unused). */
+    std::vector<std::string> req;
+    req.reserve(340);
+    req.push_back("encoder.image_mean");
+    req.push_back("encoder.image_std");
+    req.push_back("encoder.backbone.cls_token");
+    req.push_back("encoder.backbone.pos_embed");
+    req.push_back("encoder.backbone.patch_embed.proj.weight");
+    req.push_back("encoder.backbone.patch_embed.proj.bias");
+    for (int b = 0; b < kBlocks; ++b) {
+        std::string p = "encoder.backbone.blocks." + std::to_string(b) + ".";
+        req.push_back(p + "norm1.weight");    req.push_back(p + "norm1.bias");
+        req.push_back(p + "attn.qkv.weight"); req.push_back(p + "attn.qkv.bias");
+        req.push_back(p + "attn.proj.weight"); req.push_back(p + "attn.proj.bias");
+        req.push_back(p + "ls1.gamma");
+        req.push_back(p + "norm2.weight");    req.push_back(p + "norm2.bias");
+        req.push_back(p + "mlp.fc1.weight");  req.push_back(p + "mlp.fc1.bias");
+        req.push_back(p + "mlp.fc2.weight");  req.push_back(p + "mlp.fc2.bias");
+        req.push_back(p + "ls2.gamma");
+    }
+    req.push_back("encoder.backbone.norm.weight");
+    req.push_back("encoder.backbone.norm.bias");
+    for (int j = 0; j < 2; ++j) {
+        req.push_back("encoder.output_projections." + std::to_string(j) + ".weight");
+        req.push_back("encoder.output_projections." + std::to_string(j) + ".bias");
+    }
+    const char* stems[4] = {"neck", "points_head", "normal_head", "mask_head"};
+    for (int si = 0; si < 4; ++si) {
+        std::string stem = stems[si];
+        bool is_neck = (si == 0);
+        for (int i = 0; i < kLevels; ++i) {
+            req.push_back(stem + ".input_blocks." + std::to_string(i) + ".weight");
+            req.push_back(stem + ".input_blocks." + std::to_string(i) + ".bias");
+        }
+        for (int i = 0; i < 3; ++i) {
+            req.push_back(stem + ".resamplers." + std::to_string(i) + ".0.weight");
+            req.push_back(stem + ".resamplers." + std::to_string(i) + ".0.bias");
+        }
+        for (int i = 0; i < 4; ++i) {
+            req.push_back(stem + ".resamplers." + std::to_string(i) + ".1.weight");
+            req.push_back(stem + ".resamplers." + std::to_string(i) + ".1.bias");
+        }
+        for (int i = 1; i < 4; ++i) {
+            for (int l : {2, 5}) {
+                req.push_back(stem + ".res_blocks." + std::to_string(i) + ".0.layers." +
+                              std::to_string(l) + ".weight");
+                req.push_back(stem + ".res_blocks." + std::to_string(i) + ".0.layers." +
+                              std::to_string(l) + ".bias");
+            }
+        }
+        if (!is_neck) {
+            req.push_back(stem + ".output_blocks.4.weight");
+            req.push_back(stem + ".output_blocks.4.bias");
+        }
+    }
+    for (int i : {0, 2, 4}) {
+        req.push_back("scale_head." + std::to_string(i) + ".weight");
+        req.push_back("scale_head." + std::to_string(i) + ".bias");
+    }
+
+    FditDepthMoge2* h = new (std::nothrow) FditDepthMoge2();
+    if (!h) return FDIT_DEPTH_ERR_OOM;
+
+    /* Decode + transform every required tensor into one contiguous arena. */
+    std::vector<float> arena;
+    arena.reserve(36u << 20);
+    std::vector<std::pair<size_t, std::string>> offsets;  /* (elem offset, name) */
+    offsets.reserve(req.size());
+    bool load_ok = true;
+    for (const std::string& name : req) {
+        auto it = tm.find(name);
+        if (it == tm.end() || !validate_shape(name, it->second.shape)) { load_ok = false; break; }
+        const fdit::StTensorInfo& ti = it->second;
+        size_t n = shape_numel(ti.shape);
+        if (ti.end > mf.size || ti.begin > ti.end) { load_ok = false; break; }
+        std::vector<float> tmp;
+        const uint8_t* src = mf.data + db + ti.begin;
+        if (!tensor_to_f32(src, ti.dtype, n, tmp)) { load_ok = false; break; }
+
+        std::vector<float> stored;
+        bool is_resblock_w = (name.find(".res_blocks.") != std::string::npos &&
+                              name.find(".weight") != std::string::npos);
+        bool is_resamp_w = (name.find(".resamplers.") != std::string::npos &&
+                            (name.find(".1.weight") != std::string::npos ||
+                             name.find(".0.weight") != std::string::npos));
+        if (is_resblock_w || (is_resamp_w && name.find(".1.weight") != std::string::npos)) {
+            int co = static_cast<int>(ti.shape[0]);
+            int ci = static_cast<int>(ti.shape[1]);
+            transpose_oihw_ohwi(tmp, co, ci, stored);
+        } else if (is_resamp_w && name.find(".0.weight") != std::string::npos) {
+            int ci = static_cast<int>(ti.shape[0]);
+            int co = static_cast<int>(ti.shape[1]);
+            transpose_convt(tmp, ci, co, stored);
+        } else {
+            stored.swap(tmp);
+        }
+        /* Pad to 4-float (16B) alignment so every tensor offset is
+         * float4-safe (kernels reinterpret weights as float4; the leading
+         * image_mean/std tensors are n=3 and would otherwise shift all
+         * later offsets -> MisalignedAddress). */
+        while ((arena.size() & 3u) != 0u) arena.push_back(0.0f);
+        offsets.emplace_back(arena.size(), name);
+        arena.insert(arena.end(), stored.begin(), stored.end());
+    }
+    if (!load_ok || arena.empty()) { delete h; mf.close_file(); return FDIT_DEPTH_ERR_LOAD; }
+
+    if (cudaMalloc(reinterpret_cast<void**>(&h->arena), arena.size() * sizeof(float)) != cudaSuccess) {
+        delete h; mf.close_file(); return FDIT_DEPTH_ERR_CUDA;
+    }
+    if (cudaMemcpy(h->arena, arena.data(), arena.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        delete h; mf.close_file(); return FDIT_DEPTH_ERR_CUDA;
+    }
+    for (const auto& kv : offsets) h->w[kv.second] = h->arena + kv.first;
+    mf.close_file();
+
+    /* Pre-allocate host D2H scratch (64x64). */
+    h->h_pts_lr.resize(64 * 64 * 3);
+    h->h_mk_lr.resize(64 * 64);
+
+    *out = h;
+    return FDIT_DEPTH_OK;
+}
+
+FDIT_API void fdit_depth_moge2_destroy(FditDepthMoge2* handle) {
+    if (!handle) return;
+    handle->destroy_impl();
+    delete handle;
+}
+
+FDIT_API int fdit_depth_moge2_infer_rgb_f32(
+    FditDepthMoge2* handle, const float* d_rgb_hwc, int w, int h, int input_is_srgb,
+    float* d_out_depth_f32, float* d_out_normal_f32_opt, float* d_out_mask_f32_opt,
+    void* cuda_stream) {
+    if (!handle || !d_rgb_hwc || w <= 0 || h <= 0 || !d_out_depth_f32) return FDIT_DEPTH_ERR_ARG;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(cuda_stream);
+
+    const float aspect = static_cast<float>(w) / static_cast<float>(h);
+    int bh = static_cast<int>(nearbyint(std::sqrt(static_cast<float>(kNumTokens) / aspect)));
+    int bw = static_cast<int>(nearbyint(std::sqrt(static_cast<float>(kNumTokens) * aspect)));
+    if (bh < 1) bh = 1;
+    if (bw < 1) bw = 1;
+    const int P0 = bh * bw;
+    const int T = P0 + 1;
+    if (T * 4 > 48000) return FDIT_DEPTH_ERR_ARG;   /* softmax smem cap */
+    const int TH = 14 * bh, TW = 14 * bw;
+
+    /* ---- ensure scratch ---- */
+    float* img   = handle->ensure(S_IMG, (size_t)3 * TH * TW);
+    float* xa    = handle->ensure(S_XA, (size_t)T * kDim);
+    float* xb    = handle->ensure(S_XB, (size_t)T * kDim);
+    float* ln    = handle->ensure(S_LN, (size_t)T * kDim);
+    float* qkv   = handle->ensure(S_QKV, (size_t)T * 3 * kDim);
+    float* att   = handle->ensure(S_ATT, (size_t)T * kDim);
+    float* mid   = handle->ensure(S_MID, (size_t)T * kMlpDim);
+    float* qh    = handle->ensure(S_QH, (size_t)T * kDim);
+    float* kh    = handle->ensure(S_KH, (size_t)T * kDim);
+    float* vh    = handle->ensure(S_VH, (size_t)T * kDim);
+    float* sc    = handle->ensure(S_SC, (size_t)T * T);
+    float* tap5  = handle->ensure(S_TAP5, (size_t)T * kDim);
+    float* tap11 = handle->ensure(S_TAP11, (size_t)T * kDim);
+    float* enc   = handle->ensure(S_ENC, (size_t)P0 * kDim);
+    float* feat0 = handle->ensure(S_FEAT0, (size_t)P0 * 386);
+    float* pos   = handle->ensure(S_POS, (size_t)T * kDim);
+    float* h1    = handle->ensure(S_H1, kDim);
+    float* h2    = handle->ensure(S_H2, kDim);
+    float* ms    = handle->ensure(S_MS, 4);
+    float* uv[kLevels]; float* nout[kLevels]; float* hx[kLevels];
+    for (int i = 0; i < kLevels; ++i) {
+        int pi = (bh << i) * (bw << i);
+        uv[i]   = handle->ensure(S_UV0 + i, (size_t)pi * 2);
+        nout[i] = handle->ensure(S_NOUT0 + i, (size_t)pi * kCH[i]);
+        hx[i]   = handle->ensure(S_HX0 + i, (size_t)pi * kCH[i]);
+    }
+    int p3 = (bh << 3) * (bw << 3), p4 = (bh << 4) * (bw << 4);
+    float* nhid = handle->ensure(S_NHID, (size_t)p3 * kCH[3]);
+    /* Level-4 resampler uses k_up2 (channels preserved: kCH[3]=64), so rta
+     * must hold p4*kCH[3] floats -- not p4*kCH[4]. */
+    float* rta  = handle->ensure(S_RTA, (size_t)p4 * kCH[3]);
+    float* rtb  = handle->ensure(S_RTB, (size_t)p4 * kCH[4]);
+    float* raw  = handle->ensure(S_RAW, (size_t)p4 * 3);
+    float* resp = handle->ensure(S_RESP, (size_t)h * w * 3);
+    float* pts_lr = handle->ensure(S_PTS_LR, 64 * 64 * 3);
+    float* mk_lr  = handle->ensure(S_MK_LR, 64 * 64);
+    if (!img || !xa || !xb || !ln || !qkv || !att || !mid || !qh || !kh || !vh || !sc ||
+        !tap5 || !tap11 || !enc || !feat0 || !pos || !h1 || !h2 || !ms || !nhid ||
+        !rta || !rtb || !raw || !resp || !pts_lr || !mk_lr)
+        return FDIT_DEPTH_ERR_OOM;
+    for (int i = 0; i < kLevels; ++i)
+        if (!uv[i] || !nout[i] || !hx[i]) return FDIT_DEPTH_ERR_OOM;
+
+    const float* mean_p = handle->wp("encoder.image_mean");
+    const float* std_p  = handle->wp("encoder.image_std");
+
+    /* 1) resize + normalize -> NCHW [3, TH, TW]. */
+    k_resize_norm<<<ceildiv(TH * TW * 3, 256), 256, 0, st>>>(
+        d_rgb_hwc, mean_p, std_p, img, h, w, TH, TW, input_is_srgb ? 1 : 0);
+
+    /* 2) patch embed -> tokens rows 1..T-1. */
+    const float* pe_w = handle->wp("encoder.backbone.patch_embed.proj.weight");
+    const float* pe_b = handle->wp("encoder.backbone.patch_embed.proj.bias");
+    k_patch_embed<<<ceildiv(P0 * kDim, 256), 256, 0, st>>>(img, pe_w, pe_b, xa, bh, bw);
+
+    /* 3) positional embedding (direct when 37x37, else bicubic). */
+    const float* pos_pe = handle->wp("encoder.backbone.pos_embed");
+    const float* pos_ptr = pos_pe;
+    if (!(bh == 37 && bw == 37)) {
+        k_pos_bicubic<<<ceildiv(T * kDim, 256), 256, 0, st>>>(pos_pe, pos, bh, bw);
+        pos_ptr = pos;
+    }
+    const float* cls_tok = handle->wp("encoder.backbone.cls_token");
+
+    /* 4) prepend cls + add pos -> xb. */
+    k_add_cls_pos<<<ceildiv(T * kDim, 256), 256, 0, st>>>(xa, pos_ptr, cls_tok, xb, T);
+
+    /* 5) transformer blocks. */
+    for (int b = 0; b < kBlocks; ++b) {
+        std::string p = "encoder.backbone.blocks." + std::to_string(b) + ".";
+        const float* n1w = handle->wp((p + "norm1.weight").c_str());
+        const float* n1b = handle->wp((p + "norm1.bias").c_str());
+        const float* qkvw = handle->wp((p + "attn.qkv.weight").c_str());
+        const float* qkvb = handle->wp((p + "attn.qkv.bias").c_str());
+        const float* pw = handle->wp((p + "attn.proj.weight").c_str());
+        const float* pb = handle->wp((p + "attn.proj.bias").c_str());
+        const float* ls1 = handle->wp((p + "ls1.gamma").c_str());
+        const float* n2w = handle->wp((p + "norm2.weight").c_str());
+        const float* n2b = handle->wp((p + "norm2.bias").c_str());
+        const float* f1w = handle->wp((p + "mlp.fc1.weight").c_str());
+        const float* f1b = handle->wp((p + "mlp.fc1.bias").c_str());
+        const float* f2w = handle->wp((p + "mlp.fc2.weight").c_str());
+        const float* f2b = handle->wp((p + "mlp.fc2.bias").c_str());
+        const float* ls2 = handle->wp((p + "ls2.gamma").c_str());
+
+        k_ln<<<T, 128, 0, st>>>(xb, n1w, n1b, ln, T, kLnEps);
+        GemmSpec g{ln, qkvw, qkvb, nullptr, nullptr, T, 3 * kDim, kDim, 3 * kDim, 0};
+        launch_gemm(g, qkv, st);
+        k_split_qkv<<<ceildiv(T * kDim, 256), 256, 0, st>>>(qkv, qh, kh, vh, T);
+        for (int hh = 0; hh < kHeads; ++hh) {
+            GemmSpec gs{qh + (size_t)hh * T * kHeadDim, kh + (size_t)hh * T * kHeadDim,
+                        nullptr, nullptr, nullptr, T, T, kHeadDim, T, 0};
+            launch_gemm(gs, sc, st);
+            k_softmax<<<T, 256, (size_t)T * sizeof(float), st>>>(sc, sc, T, 1.0f / 8.0f);
+            GemmSpec gp{sc, vh + (size_t)hh * kHeadDim * T, nullptr, nullptr, nullptr,
+                        T, kHeadDim, T, kDim, 0};
+            launch_gemm(gp, att + hh * kHeadDim, st);
+        }
+        GemmSpec gj{att, pw, pb, xb, ls1, T, kDim, kDim, kDim, 2};
+        launch_gemm(gj, xa, st);
+        std::swap(xa, xb);
+
+        k_ln<<<T, 128, 0, st>>>(xb, n2w, n2b, ln, T, kLnEps);
+        GemmSpec g1{ln, f1w, f1b, nullptr, nullptr, T, kMlpDim, kDim, kMlpDim, 1};
+        launch_gemm(g1, mid, st);
+        GemmSpec g2{mid, f2w, f2b, xb, ls2, T, kDim, kMlpDim, kDim, 2};
+        launch_gemm(g2, xa, st);
+        std::swap(xa, xb);
+
+        if (b == 5)  k_ln<<<T, 128, 0, st>>>(xb, handle->wp("encoder.backbone.norm.weight"),
+                                             handle->wp("encoder.backbone.norm.bias"), tap5, T, kLnEps);
+        if (b == 11) k_ln<<<T, 128, 0, st>>>(xb, handle->wp("encoder.backbone.norm.weight"),
+                                             handle->wp("encoder.backbone.norm.bias"), tap11, T, kLnEps);
+    }
+
+    /* 6) encoder feature = op0(tap5) + op1(tap11) over patch tokens. */
+    const float* op0w = handle->wp("encoder.output_projections.0.weight");
+    const float* op0b = handle->wp("encoder.output_projections.0.bias");
+    const float* op1w = handle->wp("encoder.output_projections.1.weight");
+    const float* op1b = handle->wp("encoder.output_projections.1.bias");
+    k_enc_proj<<<ceildiv(P0 * kDim, 256), 256, 0, st>>>(tap5, tap11, op0w, op0b, op1w, op1b, enc, P0);
+
+    /* 7) scale_head MLP on cls_tok -> ms_raw (metric_scale = exp(ms_raw)). */
+    GemmSpec m0{tap11, handle->wp("scale_head.0.weight"), handle->wp("scale_head.0.bias"),
+                nullptr, nullptr, 1, kDim, kDim, kDim, 4};
+    launch_gemm(m0, h1, st);
+    GemmSpec m1{h1, handle->wp("scale_head.2.weight"), handle->wp("scale_head.2.bias"),
+                nullptr, nullptr, 1, kDim, kDim, kDim, 4};
+    launch_gemm(m1, h2, st);
+    GemmSpec m2{h2, handle->wp("scale_head.4.weight"), handle->wp("scale_head.4.bias"),
+                nullptr, nullptr, 1, 1, kDim, 1, 0};
+    launch_gemm(m2, ms, st);
+
+    /* 8) UV levels + level-0 concat. */
+    float span_x = aspect / sqrtf(1.0f + aspect * aspect);
+    float span_y = 1.0f / sqrtf(1.0f + aspect * aspect);
+    for (int i = 0; i < kLevels; ++i) {
+        int wl = bw << i, hl = bh << i;
+        k_uv<<<ceildiv(wl * hl, 256), 256, 0, st>>>(uv[i], wl, hl, span_x, span_y);
+    }
+    k_concat_enc_uv<<<ceildiv(P0 * 386, 256), 256, 0, st>>>(enc, uv[0], feat0, P0);
+
+    /* 9) neck ConvStack. */
+    std::string nk = "neck.";
+    GemmSpec nb{feat0, handle->wp((nk + "input_blocks.0.weight").c_str()),
+                handle->wp((nk + "input_blocks.0.bias").c_str()), nullptr, nullptr,
+                P0, kCH[0], kInCH[0], kCH[0], 0};
+    launch_gemm(nb, nout[0], st);
+    for (int i = 1; i < kLevels; ++i) {
+        int pi = (bh << i) * (bw << i);
+        int rs_ci = (i < 4) ? kCH[i] : kCH[3];   /* resampler-3 conv: 64 -> 32 */
+        std::string rs = nk + "resamplers." + std::to_string(i - 1) + ".";
+        if (i < 4) {
+            k_convt2x2<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+                nout[i - 1], handle->wp((rs + "0.weight").c_str()),
+                handle->wp((rs + "0.bias").c_str()), rta, pi,
+                bh << (i - 1), bw << (i - 1), kCH[i - 1], kCH[i]);
+        } else {
+            k_up2<<<ceildiv(pi * kCH[i - 1], 256), 256, 0, st>>>(
+                nout[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
+        }
+        std::string rc = nk + "resamplers." + std::to_string(i - 1) + ".1.";
+        k_conv3x3<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+            rta, handle->wp((rc + "weight").c_str()), handle->wp((rc + "bias").c_str()),
+            nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0);
+        GemmSpec ib{uv[i], handle->wp((nk + "input_blocks." + std::to_string(i) + ".weight").c_str()),
+                    handle->wp((nk + "input_blocks." + std::to_string(i) + ".bias").c_str()),
+                    rtb, nullptr, pi, kCH[i], kInCH[i], kCH[i], 3};
+        launch_gemm(ib, rtb, st);
+        if (i < 4) {
+            std::string rb = nk + "res_blocks." + std::to_string(i) + ".0.layers.";
+            /* Pre-activation block: nhid = ReLU(Conv2(ReLU(rtb))); ... */
+            k_conv3x3<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+                rtb, handle->wp((rb + "2.weight").c_str()), handle->wp((rb + "2.bias").c_str()),
+                nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1);
+            /* ... out = rtb + Conv5(nhid) -- NO output ReLU (pre-activation). */
+            k_conv3x3<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+                nhid, handle->wp((rb + "5.weight").c_str()), handle->wp((rb + "5.bias").c_str()),
+                rtb, nout[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0);
+        } else {
+            k_copy<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(rtb, nout[i], pi * kCH[i]);
+        }
+    }
+
+    /* 10) heads: points / normal / mask (consume neck outputs). */
+    const char* head_stems[3] = {"points_head", "normal_head", "mask_head"};
+    for (int hs = 0; hs < 3; ++hs) {
+        if (hs == 1 && !d_out_normal_f32_opt) continue;   /* skip unused normal head */
+        std::string hk = head_stems[hs];
+        GemmSpec hb{nout[0], handle->wp((hk + ".input_blocks.0.weight").c_str()),
+                    handle->wp((hk + ".input_blocks.0.bias").c_str()), nullptr, nullptr,
+                    P0, kCH[0], kCH[0], kCH[0], 0};
+        launch_gemm(hb, hx[0], st);
+        for (int i = 1; i < kLevels; ++i) {
+            int pi = (bh << i) * (bw << i);
+            int rs_ci = (i < 4) ? kCH[i] : kCH[3];   /* resampler-3 conv: 64 -> 32 */
+            std::string rs = hk + ".resamplers." + std::to_string(i - 1) + ".";
+            if (i < 4) {
+                k_convt2x2<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+                    hx[i - 1], handle->wp((rs + "0.weight").c_str()),
+                    handle->wp((rs + "0.bias").c_str()), rta, pi,
+                    bh << (i - 1), bw << (i - 1), kCH[i - 1], kCH[i]);
+            } else {
+                k_up2<<<ceildiv(pi * kCH[i - 1], 256), 256, 0, st>>>(
+                    hx[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
+            }
+            std::string rc = hk + ".resamplers." + std::to_string(i - 1) + ".1.";
+            k_conv3x3<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+                rta, handle->wp((rc + "weight").c_str()), handle->wp((rc + "bias").c_str()),
+                nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0);
+            GemmSpec ib{nout[i], handle->wp((hk + ".input_blocks." + std::to_string(i) + ".weight").c_str()),
+                        handle->wp((hk + ".input_blocks." + std::to_string(i) + ".bias").c_str()),
+                        rtb, nullptr, pi, kCH[i], kCH[i], kCH[i], 3};
+            launch_gemm(ib, rtb, st);
+            if (i < 4) {
+                std::string rb = hk + ".res_blocks." + std::to_string(i) + ".0.layers.";
+                /* Pre-activation: hx[i] = rtb + Conv5(ReLU(Conv2(ReLU(rtb)))). */
+                k_conv3x3<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+                    rtb, handle->wp((rb + "2.weight").c_str()), handle->wp((rb + "2.bias").c_str()),
+                    nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1);
+                k_conv3x3<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+                    nhid, handle->wp((rb + "5.weight").c_str()), handle->wp((rb + "5.bias").c_str()),
+                    rtb, hx[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0);
+            } else {
+                k_copy<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(rtb, hx[i], pi * kCH[i]);
+            }
+        }
+        int cout = (hs == 2) ? 1 : 3;   /* mask -> 1ch, points/normal -> 3ch */
+        GemmSpec ob{hx[4], handle->wp((hk + ".output_blocks.4.weight").c_str()),
+                    handle->wp((hk + ".output_blocks.4.bias").c_str()), nullptr, nullptr,
+                    p4, cout, kCH[4], cout, 0};
+        launch_gemm(ob, raw, st);
+
+        const int sh4 = bh << 4, sw4 = bw << 4;
+        if (hs == 0) {   /* points: resize -> remap(exp) */
+            k_resize_out<<<ceildiv(h * w * 3, 256), 256, 0, st>>>(raw, resp, sh4, sw4, h, w, 3);
+            k_remap_points<<<ceildiv(h * w, 256), 256, 0, st>>>(resp, h * w);
+        } else if (hs == 1 && d_out_normal_f32_opt) {
+            k_resize_out<<<ceildiv(h * w * 3, 256), 256, 0, st>>>(raw, d_out_normal_f32_opt,
+                                                                  sh4, sw4, h, w, 3);
+            k_normalize_l2<<<ceildiv(h * w, 256), 256, 0, st>>>(d_out_normal_f32_opt, h * w);
+        } else if (hs == 2 && d_out_mask_f32_opt) {
+            k_resize_out<<<ceildiv(h * w, 256), 256, 0, st>>>(raw, d_out_mask_f32_opt,
+                                                              sh4, sw4, h, w, 1);
+            k_sigmoid<<<ceildiv(h * w, 256), 256, 0, st>>>(d_out_mask_f32_opt, h * w);
+        }
+    }
+
+    /* 11) recover_focal_shift: ALWAYS run. When the caller did not request
+     *     the mask output, compute it into S_MASK_TMP so the LM shift is
+     *     applied regardless. Nearest-downsample masked samples to 64x64,
+     *     D2H, LM solve on host. */
+    float shift = 0.0f;
+    {
+        const float* mask_src = d_out_mask_f32_opt;
+        if (!mask_src) {
+            float* mt = handle->ensure(S_MASK_TMP, (size_t)h * w);
+            if (!mt) return FDIT_DEPTH_ERR_OOM;
+            k_resize_out<<<ceildiv(h * w, 256), 256, 0, st>>>(raw, mt, bh << 4, bw << 4, h, w, 1);
+            k_sigmoid<<<ceildiv(h * w, 256), 256, 0, st>>>(mt, h * w);
+            mask_src = mt;
+        }
+        k_ds_nearest<<<ceildiv(64 * 64 * 3, 256), 256, 0, st>>>(resp, pts_lr, h, w, 3);
+        k_ds_nearest<<<ceildiv(64 * 64, 256), 256, 0, st>>>(mask_src, mk_lr, h, w, 1);
+        if (cudaMemcpyAsync(handle->h_pts_lr.data(), pts_lr, handle->h_pts_lr.size() * sizeof(float),
+                            cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+            cudaMemcpyAsync(handle->h_mk_lr.data(), mk_lr, handle->h_mk_lr.size() * sizeof(float),
+                            cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+            cudaStreamSynchronize(st) == cudaSuccess) {
+            /* gather masked samples + analytic uv at nearest source coords */
+            std::vector<float> uv_s, xy_s, z_s;
+            uv_s.reserve(4096); xy_s.reserve(4096); z_s.reserve(4096);
+            float u_step_x = (w > 1) ? (2.0f * span_x * (float)(w - 1) / (float)w) / (float)(w - 1) : 0.0f;
+            float u_base_x = -span_x * (float)(w - 1) / (float)w;
+            float v_step_y = (h > 1) ? (2.0f * span_y * (float)(h - 1) / (float)h) / (float)(h - 1) : 0.0f;
+            float v_base_y = -span_y * (float)(h - 1) / (float)h;
+            for (int dy = 0; dy < 64; ++dy) {
+                for (int dx = 0; dx < 64; ++dx) {
+                    int li = dy * 64 + dx;
+                    if (handle->h_mk_lr[li] <= 0.5f) continue;
+                    int syy = (int)floorf((dy + 0.5f) * ((float)h / 64.0f) - 0.5f);
+                    int sxx = (int)floorf((dx + 0.5f) * ((float)w / 64.0f) - 0.5f);
+                    syy = (syy < 0) ? 0 : ((syy >= h) ? h - 1 : syy);
+                    sxx = (sxx < 0) ? 0 : ((sxx >= w) ? w - 1 : sxx);
+                    uv_s.push_back(u_base_x + u_step_x * (float)sxx);
+                    uv_s.push_back(v_base_y + v_step_y * (float)syy);
+                    const float* pp = &handle->h_pts_lr[li * 3];
+                    xy_s.push_back(pp[0]); xy_s.push_back(pp[1]);
+                    z_s.push_back(pp[2]);
+                }
+            }
+            int n = static_cast<int>(z_s.size());
+            shift = lm_solve_shift(uv_s.data(), xy_s.data(), z_s.data(), n);
+        }
+    }
+
+    /* 12) final metric depth = (points.z + shift) * metric_scale. */
+    k_final_depth<<<ceildiv(h * w, 256), 256, 0, st>>>(resp, ms, shift, d_out_depth_f32, h * w);
+
+    cudaError_t err = cudaGetLastError();
+    return (err == cudaSuccess) ? FDIT_DEPTH_OK : FDIT_DEPTH_ERR_CUDA;
+}

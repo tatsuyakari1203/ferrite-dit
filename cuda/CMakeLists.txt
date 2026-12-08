@@ -39,10 +39,20 @@ add_library(ferrite_dit SHARED
   src/fdit_face_roi.cu
   src/fdit_zimage.cu
   src/fdit_flux3_engine.cpp
+  src/fdit_depth_moge2.cu
+  src/fdit_depth_bokeh.cu
 )
 target_include_directories(ferrite_dit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_definitions(ferrite_dit PRIVATE FERRITE_DIT_BUILD_DLL)
 target_link_libraries(ferrite_dit PRIVATE CUDA::cudart CUDA::cublasLt)
+
+# Mirror the shared library at the top level of the build tree as well (the
+# Wave FD-W10 runtime gate inspects <build>/libferrite_dit.so directly while
+# consumers keep resolving it from bin/ via BUILD_RPATH).
+add_custom_command(TARGET ferrite_dit POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          $<TARGET_FILE:ferrite_dit>
+          ${CMAKE_BINARY_DIR}/$<TARGET_FILE_NAME:ferrite_dit>)
 
 if(MSVC)
   target_compile_definitions(ferrite_dit PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -100,10 +110,22 @@ add_executable(test_zimage tests/test_zimage.cu)
 target_link_libraries(test_zimage PRIVATE ferrite_dit CUDA::cudart)
 if(MSVC)
   target_compile_definitions(test_zimage PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
-  target_compile_options(test_zimage PRIVATE /W4 /EHsc /utf-8)
+  target_compile_options(test_zimage PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:/W4 /EHsc /utf-8>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/W4,/utf-8>)
 else()
-  target_compile_options(test_zimage PRIVATE -Wall -Wextra)
+  target_compile_options(test_zimage PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+endif()
+add_executable(test_depth_bokeh tests/test_depth_bokeh.cpp)
+target_link_libraries(test_depth_bokeh PRIVATE ferrite_dit CUDA::cudart)
+if(MSVC)
+  target_compile_definitions(test_depth_bokeh PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(test_depth_bokeh PRIVATE /W4 /EHsc /utf-8)
+else()
+  target_compile_options(test_depth_bokeh PRIVATE -Wall -Wextra)
 endif()
 if(UNIX)
-  set_target_properties(test_fwht256 ferrite_dit_cli test_samplers test_optical_v4 test_face_roi test_zimage PROPERTIES BUILD_RPATH "$ORIGIN")
+  set_target_properties(test_fwht256 ferrite_dit_cli test_samplers test_optical_v4 test_face_roi test_zimage test_depth_bokeh PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()
