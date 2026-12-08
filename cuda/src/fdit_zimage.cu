@@ -158,6 +158,7 @@ struct fdit_zimage {
     void* d_vel_bf16 = nullptr; size_t vel_cap      = 0;  /* [16, h, w] BF16 */
     void* d_vel_f32  = nullptr; size_t vel32_cap    = 0;  /* [16, h, w] F32 velocity */
     void* d_vel_u    = nullptr; size_t velu_cap     = 0;  /* [16, h, w] F32 CFG-uncond velocity */
+    void* d_zero_cap = nullptr; size_t zero_cap_cap = 0;  /* [cap_len, kCapDim] BF16 CFG zero-caption */
 
     /* Resident quantized-GEMM scratch (INT8 ConvRot IMMA + NVFP4 block-scaled TC). */
     void*   d_xq_i8  = nullptr; size_t xq_cap       = 0;  /* [M, K] INT8 rotated act quant */
@@ -974,7 +975,7 @@ int32_t zi_free_all(fdit_zimage* z) {
     FREE(z->d_qkv); FREE(z->d_attn_out); FREE(z->d_gu); FREE(z->d_tmp); FREE(z->d_tmp2); FREE(z->d_c);
     FREE(z->d_f32); FREE(z->d_attn_ws); FREE(z->d_latent); FREE(z->d_vel_bf16); FREE(z->d_vel_f32); FREE(z->d_vel_u);
     FREE(z->d_trio); FREE(z->d_xq_i8); FREE(z->d_xsc); FREE(z->d_i32_acc); FREE(z->d_xq_u8); FREE(z->d_nv_bs);
-    FREE(z->d_fbtile); FREE(z->d_fbout);
+    FREE(z->d_fbtile); FREE(z->d_fbout); FREE(z->d_zero_cap); z->zero_cap_cap = 0;
     if (z->d_nv_ts != nullptr) { ACC(cudaFree(z->d_nv_ts)); z->d_nv_ts = nullptr; }
     if (z->d_nv_ab != nullptr) { ACC(cudaFree(z->d_nv_ab)); z->d_nv_ab = nullptr; }
     auto free_lin = [&e, &ACC](ZiLinear& l) {
@@ -1858,6 +1859,9 @@ FDIT_API int32_t fdit_zimage_sample_f32(fdit_zimage_t* z, const void* cap_emb_bf
     if (zi_ensure(&z->d_vel_f32, &z->vel32_cap, static_cast<size_t>(n) * sizeof(float)) != FDIT_ZI_OK) return FDIT_ZI_ERR_OOM;
     if (z->cfg_scale > 1.0f && cap_len > 0) {
         if (zi_ensure(&z->d_vel_u, &z->velu_cap, static_cast<size_t>(n) * sizeof(float)) != FDIT_ZI_OK) return FDIT_ZI_ERR_OOM;
+        const size_t zero_bytes = static_cast<size_t>(cap_len) * kCapDim * sizeof(__nv_bfloat16);
+        if (zi_ensure(&z->d_zero_cap, &z->zero_cap_cap, zero_bytes) != FDIT_ZI_OK) return FDIT_ZI_ERR_OOM;
+        if (cudaMemsetAsync(z->d_zero_cap, 0, zero_bytes, stream) != cudaSuccess) return FDIT_ZI_ERR_CUDA;
     }
 
     /* Initial latent: caller-provided (I2I / Edit renoise) or seeded Gaussian noise. */
@@ -1894,15 +1898,9 @@ FDIT_API int32_t fdit_zimage_sample_f32(fdit_zimage_t* z, const void* cap_emb_bf
         if (z->cfg_scale > 1.0f && cap_len > 0) {
             /* Zero-caption uncond pass into a DEDICATED device velocity buffer — d_tmp is
              * block scratch and would be overwritten inside forward (UAF/corruption)! */
-            std::vector<__nv_bfloat16> zero_cap(static_cast<size_t>(cap_len) * kCapDim, __float2bfloat16_rn(0.0f));
-            void* d_zero = nullptr;
-            if (cudaMalloc(&d_zero, static_cast<size_t>(cap_len) * kCapDim * sizeof(__nv_bfloat16)) != cudaSuccess) return FDIT_ZI_ERR_OOM;
-            if (cudaMemcpy(d_zero, zero_cap.data(), static_cast<size_t>(cap_len) * kCapDim * sizeof(__nv_bfloat16),
-                           cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(d_zero); return FDIT_ZI_ERR_CUDA; }
-            rc = zi_forward_impl(z, d_zero, 1, cap_len,
+            rc = zi_forward_impl(z, z->d_zero_cap, 1, cap_len,
                                  static_cast<const float*>(z->d_latent), lat_h, lat_w,
                                  sigma_cur, static_cast<float*>(z->d_vel_u), stream);
-            cudaFree(d_zero);
             if (rc != FDIT_ZI_OK) return rc;
             zi_cfg_blend_f32<<<(n + 255) / 256, 256, 0, stream>>>(
                 static_cast<float*>(z->d_vel_f32), static_cast<const float*>(z->d_vel_u), z->cfg_scale, n);
@@ -1967,7 +1965,8 @@ FDIT_API int32_t fdit_zimage_get_stats(const fdit_zimage_t* z, FditZImageStats* 
     out_stats->scratch_vram_bytes = z->cap_in_cap + z->cap_ref_cap + z->x_tok_cap + z->seq_cap +
         z->pos_cap + z->qkv_cap + z->attn_cap + z->gu_cap + z->tmp_cap + z->tmp2_cap + z->c_cap +
         z->latent_cap + z->vel_cap + z->vel32_cap + z->velu_cap + z->attn_ws_bytes + z->lt_ws_bytes +
-        z->trio_cap + z->xq_cap + z->xsc_cap + z->i32_cap + z->xqu_cap + z->nvbs_cap + z->fbt_cap + z->fbout_cap;
+                z->trio_cap + z->xq_cap + z->xsc_cap + z->i32_cap + z->xqu_cap + z->nvbs_cap + z->fbt_cap + z->fbout_cap +
+        z->zero_cap_cap;
     out_stats->fmt = z->fmt;
     out_stats->variant = z->variant;
     out_stats->n_layers = z->n_layers;
