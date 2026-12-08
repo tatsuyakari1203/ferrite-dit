@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (239/239, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (247/247, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_239_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_247_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,8 +87,8 @@ fn all_239_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 239,
-        "expected exactly 239 FDIT_API fdit_* declarations across headers"
+        total, 247,
+        "expected exactly 247 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
 }
@@ -248,6 +248,38 @@ fn wave_2a_struct_layouts_match_c_headers() {
         56
     );
     assert_eq!(offset_of!(FditMinimaxH3E2EStats, steps_run), 104);
+
+    // fdit_zimage.h — Wave FD-W7a2 Z-Image S3-DiT engine
+    assert_eq!(size_of::<FditZImageConfig>(), 24);
+    assert_eq!(align_of::<FditZImageConfig>(), 8);
+    assert_eq!(offset_of!(FditZImageConfig, shift), 0);
+    assert_eq!(offset_of!(FditZImageConfig, steps), 4);
+    assert_eq!(offset_of!(FditZImageConfig, cfg_scale), 8);
+    assert_eq!(offset_of!(FditZImageConfig, attn_mode), 12);
+    assert_eq!(offset_of!(FditZImageConfig, vae_path), 16);
+
+    assert_eq!(size_of::<FditZImageStats>(), 104);
+    assert_eq!(align_of::<FditZImageStats>(), 8);
+    assert_eq!(offset_of!(FditZImageStats, load_ms), 0);
+    assert_eq!(offset_of!(FditZImageStats, fwd_ms), 8);
+    assert_eq!(offset_of!(FditZImageStats, sample_ms), 16);
+    assert_eq!(offset_of!(FditZImageStats, decode_ms), 24);
+    assert_eq!(offset_of!(FditZImageStats, weights_vram_bytes), 32);
+    assert_eq!(offset_of!(FditZImageStats, scratch_vram_bytes), 40);
+    assert_eq!(offset_of!(FditZImageStats, fmt), 48);
+    assert_eq!(offset_of!(FditZImageStats, variant), 52);
+    assert_eq!(offset_of!(FditZImageStats, n_layers), 56);
+    assert_eq!(offset_of!(FditZImageStats, n_refiner_layers), 60);
+    assert_eq!(offset_of!(FditZImageStats, n_heads), 64);
+    assert_eq!(offset_of!(FditZImageStats, head_dim), 68);
+    assert_eq!(offset_of!(FditZImageStats, dim), 72);
+    assert_eq!(offset_of!(FditZImageStats, bf16_linears), 76);
+    assert_eq!(offset_of!(FditZImageStats, nvfp4_linears), 80);
+    assert_eq!(offset_of!(FditZImageStats, w4a8_linears), 84);
+    assert_eq!(offset_of!(FditZImageStats, int8_linears), 88);
+    assert_eq!(offset_of!(FditZImageStats, attn_mode), 92);
+    assert_eq!(offset_of!(FditZImageStats, native_nvfp4_hw), 96);
+    assert_eq!(offset_of!(FditZImageStats, is_loaded), 100);
 }
 
 // ---- (c) offline defaults, graceful errors, capability serialization ----
@@ -261,11 +293,13 @@ fn offline_engine_degrades_gracefully_with_cpu_default_configs() {
     assert!(!caps.has_flux_ref_nag_dype);
     assert!(!caps.has_seedvr2);
     assert!(!caps.has_minimax_h3);
+    assert!(!caps.has_z_image);
 
     // Graceful SymbolMissing-style errors: offline engine rejects group accessors.
     assert!(matches!(eng.e1v2c_edit(), Err(FfiError::Offline(_))));
     assert!(matches!(eng.flux_ref_nag_dype(), Err(FfiError::Offline(_))));
     assert!(matches!(eng.seedvr2(), Err(FfiError::Offline(_))));
+    assert!(matches!(eng.z_image(), Err(FfiError::Offline(_))));
     assert!(matches!(eng.minimax_h3(), Err(FfiError::Offline(_))));
 
     // CPU-default fallbacks mirror the C headers exactly.

@@ -484,6 +484,27 @@ fn builtin_models() -> Vec<ModelDescriptor> {
     ]
 }
 
+/// Z-Image Turbo catalog entry (Wave FD-W7b): appended to the model catalog whenever the
+/// attached `ferrite_dit` library exports the `fdit_zimage_*` capability group, keeping the
+/// offline built-in catalog at the six historical presets while still registering Z-Image
+/// Turbo (Apache-2.0, 8 CFG-free Turbo steps, Qwen3-4B TE, 16-ch FLUX.1/Z-Image VAE) cleanly.
+fn zimage_model_descriptor() -> ModelDescriptor {
+    ModelDescriptor {
+        id: "z-image-turbo".into(),
+        label: "Z-Image Turbo · 6B S3-DiT".into(),
+        license: "Apache-2.0".into(),
+        default_quant: "sage_int8".into(),
+        default_steps: 8,
+        default_width: 1024,
+        default_height: 1024,
+        min_recommended_px: None,
+        arch: "z-image".into(),
+        supports_kv_ref: false,
+        local_path: None,
+        registered: false,
+    }
+}
+
 impl StudioService {
     /// Create a service that auto-probes `ferrite_dit.dll` / `libferrite_dit.so` and degrades
     /// transparently to `engine_mode: "offline"` if unavailable.
@@ -496,13 +517,18 @@ impl StudioService {
     }
 
     pub fn with_engine_and_cache_bytes(engine: DynamicEngine, cache_bytes: usize) -> Self {
+        // Register Z-Image Turbo in the model catalog only when the live library exports it.
+        let mut models = builtin_models();
+        if engine.capabilities().has_z_image {
+            models.push(zimage_model_descriptor());
+        }
         Self {
             state: Mutex::new(ServiceState {
                 gpu_session: GpuSession::default(),
                 engine,
                 prompt_cache: PromptEmbeddingCache::new(cache_bytes),
                 tokenizer: TokenizerBridge::unloaded(),
-                models: builtin_models(),
+                models,
                 seq_counter: 0,
                 shot_store: ShotStore::default_sized(),
                 aux_paths: AuxPaths::default(),
@@ -812,6 +838,31 @@ impl StudioService {
                 &mm_req,
                 Some(&dit_path),
                 vae_path.as_deref(),
+                te_path.as_deref(),
+                Some(tokenizer),
+                seq,
+            );
+        }
+
+        // ---- Z-Image Turbo routing: native fdit_zimage S3-DiT branch (Wave FD-W7b) -------------
+        if recipe.model == "z-image-turbo" || recipe.model.starts_with("z-image") {
+            // Evict any resident FLUX handles so the Z-Image DiT never co-resides in VRAM.
+            gpu_session.unload_all(engine);
+            let te_path = aux_paths.resolve_te();
+            // Z-Image decodes via the 16-ch FLUX.1/Z-Image VAE (Wave W7a1): fail closed if absent.
+            let zvae = aux_paths
+                .resolve_zimage_vae()
+                .or_else(|| aux_paths.resolve_vae())
+                .ok_or(ServiceError::MissingAsset(
+                    "z-image-turbo 16-ch FLUX.1/Z-Image VAE checkpoint".to_string(),
+                ))?;
+            return pipeline::generate_z_image(
+                engine,
+                gpu_session,
+                shot_store,
+                &recipe,
+                &dit_path,
+                &zvae,
                 te_path.as_deref(),
                 Some(tokenizer),
                 seq,
