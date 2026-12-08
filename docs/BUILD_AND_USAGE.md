@@ -38,10 +38,10 @@ cmake --build /tmp/ferrite-dit-build -j"$(nproc)"
 ```
 
 Build outputs are placed under `<build_dir>/bin/`:
-- `libferrite_dit.so` — Shared library exporting exactly **`229`** `FDIT_API` C ABI functions across **`11` public headers** (`cuda/include/*.h`).
+- `libferrite_dit.so` — Shared library exporting exactly **`247`** `FDIT_API` C ABI functions across **`13` public headers** (`cuda/include/*.h`; parity gate `w2_full_ffi_parity.rs`: `247/247`, `0` missing).
 - `ferrite_dit_cli` — Standalone zero-Python T2I / I2I / VAE-only CLI (`RFC-2083` PNG & `P6` PPM output).
 - `test_fwht256` — Unit parity & HBM bandwidth benchmark for Regular FWHT-256 ConvRot kernels.
-- `test_samplers` — Unified sampler/scheduler/guidance unit suite (6 samplers · 6 schedulers · CFG-Zero\* / APG / FreSca).
+- `test_samplers` — Unified sampler/scheduler/guidance unit suite (8 samplers · 7 schedulers · CFG-Zero\* / APG / FreSca).
 - `test_optical_v4` — Optical V4.1/V4.2 pipeline & rubric unit suite.
 
 ### Windows 10 / 11 (MSVC 2022 + CUDA 12.8+/13.x)
@@ -51,7 +51,7 @@ Build outputs are placed under `<build_dir>/bin/`:
 .\scripts\build_windows.ps1 -Archs "86;120" -Config Release
 ```
 
-Produces `ferrite_dit.dll`, `ferrite_dit_cli.exe`, `test_fwht256.exe`, `test_samplers.exe`, and `test_optical_v4.exe` in the same `bin\Release` directory (no `PATH` changes needed) and verifies `dumpbin /exports` contains exact **`229 / 229`** `fdit_*` entry points. Optional flags: `-BuildDir <path>`, `-Generator Ninja`, `-CudaVersion 12.8`.
+Produces `ferrite_dit.dll`, `ferrite_dit_cli.exe`, `test_fwht256.exe`, `test_samplers.exe`, and `test_optical_v4.exe` in the same `bin\Release` directory (no `PATH` changes needed) and verifies `dumpbin /exports` contains exact **`247 / 247`** `fdit_*` entry points. Optional flags: `-BuildDir <path>`, `-Generator Ninja`, `-CudaVersion 12.8`.
 
 #### Windows Silicon Tuning Guide (WDDM & ComfyUI)
 
@@ -332,7 +332,7 @@ cargo test --manifest-path studio/Cargo.toml
 - **`ferrite` CLI** — Dual-mode: local CUDA `StudioService` mode or remote `--server /v1/*` mode (`health`, `models`, `generate`, `edit`, `upscale`, `darkroom`, `lora`, `serve`).
 - **`ferrite-mcp`** — Dual-mode MCP server: `--stdio` JSON-RPC 2.0 or the server's `/v1/mcp` endpoint.
 
-> **Wave 6B status:** native CUDA engines supported for MiniMax H3 (`fdit_minimax_h3.cu` / `fdit_minimax_vae.cu`, `20B W4A8` Image T2I), E1-v2c edit ops, Optical V4.2, and AlphaAnything; full Studio/Server wiring for these engines is in progress.
+> **Wave FD-W6b–W9 status (2026-12-08):** Studio/Server/CLI/ComfyUI wiring is complete for MiniMax H3 (`fdit_minimax_h3.cu` / `fdit_minimax_vae.cu`, `20B W4A8` + Qwen3-VL-32B TE + 24L ViT VAE), E1-v2c edit ops, Optical V4.2 Face-ROI (BlazeFaceFullRange, IoU `0.9981`), AlphaAnything RGBA matting, Sovereign Guidance (CFG-Zero\* / APG / FreSca), Step-Caching (TaylorSeer / MagCache / FBC), High-Order Samplers & Schedules (Heun\+\+, `res_3s`, GITS), `.fditkv` multi-ref KV persistence, and SeedVR2 options (`color_fix` / `latent_noise` / `tile_overlap`). The Z-Image-Turbo 6B S3-DiT engine (`fdit_zimage.cu`) is bound at `247/247` FFI parity with the native 16-ch FLUX.1/Z-Image VAE, awaiting official-weight live bench.
 
 ### Studio UI & `--serve-ui`
 

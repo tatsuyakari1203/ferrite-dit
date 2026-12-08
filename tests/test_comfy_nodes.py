@@ -2,7 +2,7 @@
 
 Spins up a real `http.server.ThreadingHTTPServer` mock implementing the exact locked
 `/v1/*` wire protocol (Bearer auth, health, models/load, assets upload/download, jobs +
-SSE multi-step progress, darkroom/render) and exercises all 14 nodes end-to-end.
+SSE multi-step progress, darkroom/render) and exercises all 15 nodes end-to-end.
 
 Run with: python3 -m pytest tests/test_comfy_nodes.py   (or python3 -m unittest)
 """
@@ -279,11 +279,11 @@ class ComfyNodeSuiteTest(unittest.TestCase):
 
     # -- 1. Node registry ----------------------------------------------------
 
-    def test_exactly_14_nodes_with_legacy_names_preserved(self):
+    def test_exactly_15_nodes_with_legacy_names_preserved(self):
         mappings = comfy_node.NODE_CLASS_MAPPINGS
         displays = comfy_node.NODE_DISPLAY_NAME_MAPPINGS
-        self.assertEqual(len(mappings), 14)
-        self.assertEqual(len(displays), 14)
+        self.assertEqual(len(mappings), 15)
+        self.assertEqual(len(displays), 15)
         self.assertEqual(set(mappings), set(displays))
         legacy = ["FerriteDiTLoraFoldConvRot", "FerriteDiTVAEDecodeHannTiled",
                   "FerriteDiTVAEDecodeCpp", "FerriteDiTFlux3SampleStandalone"]
@@ -292,7 +292,7 @@ class ComfyNodeSuiteTest(unittest.TestCase):
         new_nodes = ["FerriteRemoteServerConfig", "FerriteLoadModel", "FerriteQwen3TextEncode",
                      "FerriteRefKVAttach", "FerriteGenerate", "FerriteEditE1v2c",
                      "FerriteDarkroomFX", "FerriteSeedVR2Upscale", "FerriteAlphaAnything",
-                     "FerriteMiniMaxH3Generate"]
+                     "FerriteMiniMaxH3Generate", "FerriteZImageGenerate"]
         for name in new_nodes:
             self.assertIn(name, mappings)
 
@@ -350,6 +350,48 @@ class ComfyNodeSuiteTest(unittest.TestCase):
         self.assertEqual(pipeline["model_id"], "flux3")
         self.assertEqual(_SERVER.state.last_load_payload["id"], "flux3")
         self.assertEqual(_SERVER.state.last_load_payload["path"], "/m/dit.safetensors")
+
+    def test_zimage_generate_registration_and_input_types(self):
+        self.assertIn("FerriteZImageGenerate", comfy_node.NODE_CLASS_MAPPINGS)
+        self.assertIn("FerriteZImageGenerate", comfy_node.NODE_DISPLAY_NAME_MAPPINGS)
+        node = fnodes.FerriteZImageGenerate()
+        self.assertEqual(node.RETURN_TYPES, ("IMAGE",))
+        self.assertEqual(node.FUNCTION, "generate")
+        req = fnodes.FerriteZImageGenerate.INPUT_TYPES()["required"]
+        self.assertEqual(sorted(req), sorted([
+            "zimage_path", "qwen3_te_path", "vae_path", "prompt", "negative_prompt",
+            "width", "height", "steps", "cfg_scale", "shift", "seed", "variant"]))
+        self.assertEqual(req["width"][1]["default"], 1024)
+        self.assertEqual(req["width"][1]["step"], 16)
+        self.assertEqual(req["width"][1]["min"], 256)
+        self.assertEqual(req["width"][1]["max"], 4096)
+        self.assertEqual(req["height"][1]["default"], 1024)
+        self.assertEqual(req["steps"][1]["default"], 8)
+        self.assertEqual(req["cfg_scale"][1]["default"], 1.0)
+        self.assertEqual(req["shift"][1]["default"], 3.0)
+        self.assertEqual(req["seed"][1]["default"], 42)
+        self.assertEqual(req["variant"][0], ["turbo", "base", "edit"])
+        self.assertEqual(req["negative_prompt"][1]["default"], "")
+
+    def test_zimage_config_ctypes_struct_matches_c_header(self):
+        import ctypes as cm
+        ZCfg = fnodes._fdit_zimage_config_type()
+        # FditZImageConfig: float shift, int32 steps, float cfg_scale, int32 attn_mode,
+        # const char* vae_path -> exactly 24 bytes (4+4+4+4+8).
+        self.assertEqual(cm.sizeof(ZCfg), 24)
+        names = [f[0] for f in ZCfg._fields_]
+        self.assertEqual(names, ["shift", "steps", "cfg_scale", "attn_mode", "vae_path"])
+        types = [f[1] for f in ZCfg._fields_]
+        self.assertEqual(types, [cm.c_float, cm.c_int32, cm.c_float, cm.c_int32, cm.c_char_p])
+
+    def test_zimage_generate_rejects_non_16px_dims(self):
+        node = fnodes.FerriteZImageGenerate()
+        with self.assertRaises(ValueError):
+            node.generate("z.safetensors", "te.safetensors", "vae.safetensors",
+                          "a cat", "", 1023, 1024, 8, 1.0, 3.0, 42, "turbo")
+        with self.assertRaises(ValueError):
+            node.generate("z.safetensors", "te.safetensors", "vae.safetensors",
+                          "a cat", "", 1024, 1025, 8, 1.0, 3.0, 42, "turbo")
 
     def test_qwen3_text_encode_structured_payload(self):
         node = fnodes.FerriteQwen3TextEncode()

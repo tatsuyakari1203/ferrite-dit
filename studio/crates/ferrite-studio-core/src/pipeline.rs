@@ -3843,9 +3843,12 @@ pub fn generate_z_image(
     drop(_te_guard);
 
     // ---- Z-Image S3-DiT engine (cached in the session, evicted on path/config change) ----
+    // `vae_path` is deliberately NOT wired into the engine config: decode below goes through
+    // `session.ensure_vae` (16-ch `fdit_flux2_vae_decode_hann_f16`), so passing it here would
+    // load a second VAE copy for nothing.
     let zi_syms = engine.z_image()?;
     let steps = recipe.steps.max(1) as i32;
-    let zi = session.ensure_zimage(engine, dit_path, Some(zvae_path), steps)?;
+    let zi = session.ensure_zimage(engine, dit_path, None, steps)?;
 
     let started = Instant::now();
     // ---- RF Euler sampling: x_init = NULL => internally seeded Gaussian from `seed` ----
@@ -3875,10 +3878,8 @@ pub fn generate_z_image(
 
     // ---- F32 x_0 latent -> BF16 (round-to-nearest-even) for the 16-ch VAE (Wave W7a1) ----
     let mut latent_bf16 = vec![0u8; n_lat * 2];
-    for (i, v) in out_latent_f32.iter().enumerate() {
-        let bits = v.to_bits();
-        let rounded = bits.wrapping_add(0x7FFF).wrapping_add((bits >> 16) & 1);
-        let bf = (rounded >> 16) as u16;
+    for (i, &v) in out_latent_f32.iter().enumerate() {
+        let bf = f32_to_bf16_bits(v);
         latent_bf16[i * 2] = (bf & 0xFF) as u8;
         latent_bf16[i * 2 + 1] = (bf >> 8) as u8;
     }

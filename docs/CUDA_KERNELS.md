@@ -9,7 +9,7 @@ All CUDA kernels in `cuda/src/` compile cleanly with zero warnings across `sm_80
 | `sm_80;86;89;120` (quad-arch, `5d22da7`) | A100 · RTX 30 / 40 / 50 series | **`1716`** | **`1716 / 1716` (100%)** | Zero local-memory spills across all kernel instances |
 | Historical triple-arch audit (`c0edc7a`, `sm_80;86;120`) | A100 · RTX 30 · RTX 50 | `128` | `128 / 128` (100%) | `STACK:0`: `128/128` on `sm_80` & `sm_86`; `122/128` on `sm_120` (`12/12` GEMM + `3/4` Sol/SpargeAttn `STACK:0`) |
 
-Dynamic symbol table (`nm -D --defined-only libferrite_dit.so`): **exact `229 / 229` `FDIT_API` `T` symbols** across `11` public headers (`0` leaked internal symbols), `1716 / 1716 LOCAL:0` kernel instances on `sm_80;86;89;120`.
+Dynamic symbol table (`nm -D --defined-only libferrite_dit.so`): **exact `247 / 247` `FDIT_API` `T` symbols** across `13` public headers (`0` leaked internal symbols; Rust parity gate `w2_full_ffi_parity.rs`: `247/247`, `0` missing, `0` local/stack spills), `1716 / 1716 LOCAL:0` kernel instances on `sm_80;86;89;120`.
 
 ---
 
@@ -82,9 +82,9 @@ Zero-dependency, deterministic FlashAttention-2 with quantized inner loops (`hea
 
 ---
 
-## New Kernel Modules (Waves 1–6, `5d22da7`)
+## New Kernel Modules (Waves 1–9, `5d22da7` .. `988d181`)
 
-Quad-arch build (`sm_80;86;89;120`), exact `229/229` `FDIT_API` exports across `11` public headers, `1716/1716 LOCAL:0`:
+Quad-arch build (`sm_80;86;89;120`), exact `247/247` `FDIT_API` exports across `13` public headers (parity gate `w2_full_ffi_parity.rs`, `0` missing), `1716/1716 LOCAL:0` (quad-arch audit at `5d22da7`; Waves FD-W7–W9 kernels keep `STACK:0`/`LOCAL:0`):
 
 | Module | File(s) | Role |
 |---|---|---|
@@ -96,7 +96,9 @@ Quad-arch build (`sm_80;86;89;120`), exact `229/229` `FDIT_API` exports across `
 | `fdit_optical_latents` | `fdit_optical_latents.cu` | FK Steering, FluxSpace, ConceptAttention latent kernels |
 | `fdit_edit_ops` | `fdit_edit_ops.cu` | E1-v2c Inpaint / Outpaint / Attentive Eraser / LanPaint-RF |
 | `fdit_alpha_decoder` | `fdit_alpha_decoder.cu` | AlphaAnything + MLFE matting decoder (FP16 NHWC) |
-| `fdit_samplers` | `fdit_samplers.cu` | 6 samplers / 6 schedulers / CFG-Zero* / APG / FreSca guidance |
+| `fdit_samplers` | `fdit_samplers.cu` | 8 samplers / 7 schedulers / CFG-Zero* / APG / FreSca guidance + TaylorSeer / MagCache step-cache + Heun\+\+ / `res_3s` / GITS (Wave FD-W9) |
+| `fdit_face_roi` | `fdit_face_roi.cu` | BlazeFaceFullRange face+landmark detector & Optical V4.2 Face-ROI emitter (IoU `0.9981`, `STACK:0`) |
+| `fdit_zimage` | `fdit_zimage.cu` | Z-Image-Turbo / Base / Edit 6B S3-DiT engine (Apache-2.0; native engine + `247/247` FFI parity, awaiting official-weight live bench) |
 | `fdit_lora_fold` | `fdit_lora_fold.cpp` | ConvRot LoRA folder runtime |
 
 Plus: **S=4608 token-chunked SwiGLU MLP** scratch (Wave 2B, `kMlpChunkRows=4608` across FLUX.3/FLUX.2 double, single, and Ref-KV blocks; `1024²` stays unchunked, bit-exact), native **VAE encoder**, and **O(1) 8K row-strip** streaming (`0.889 GiB`).

@@ -547,6 +547,13 @@ impl StudioService {
         } = &mut *st;
         gpu_session.unload_all(engine);
         st.engine = DynamicEngine::probe_explicit(path);
+        // Register Z-Image Turbo in the catalog when the newly attached library exports the
+        // `fdit_zimage_*` capability group (idempotent: never duplicates an existing entry).
+        if st.engine.capabilities().has_z_image
+            && !st.models.iter().any(|m| m.id == "z-image-turbo")
+        {
+            st.models.push(zimage_model_descriptor());
+        }
         st.engine.capabilities().clone()
     }
 
@@ -846,8 +853,9 @@ impl StudioService {
 
         // ---- Z-Image Turbo routing: native fdit_zimage S3-DiT branch (Wave FD-W7b) -------------
         if recipe.model == "z-image-turbo" || recipe.model.starts_with("z-image") {
-            // Evict any resident FLUX handles so the Z-Image DiT never co-resides in VRAM.
-            gpu_session.unload_all(engine);
+            // No `unload_all` here: `ensure_zimage` already evicts resident FLUX handles on a
+            // cache miss, and a cache HIT must keep the Z-Image handle alive so consecutive
+            // identical Z-Image shots skip the (expensive) reload entirely.
             let te_path = aux_paths.resolve_te();
             // Z-Image decodes via the 16-ch FLUX.1/Z-Image VAE (Wave W7a1): fail closed if absent.
             let zvae = aux_paths
@@ -1245,6 +1253,25 @@ impl StudioService {
     pub fn register_minimax_vae_path(&self, path: String) {
         let mut st = self.state.lock().expect("studio state poisoned");
         st.aux_paths.minimax_vae_path = Some(path);
+    }
+
+    /// Register the 16-ch FLUX.1 / Z-Image-Turbo VAE checkpoint path (Wave FD-W7c; overrides
+    /// `FERRITE_DIT_ZIMAGE_VAE`). Recovers from mutex poisoning instead of panicking.
+    pub fn register_zimage_vae_path(&self, path: String) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.aux_paths.zimage_vae_path = Some(path);
+    }
+
+    /// Currently registered Z-Image 16-ch VAE override (if any).
+    pub fn zimage_vae_path(&self) -> Option<String> {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.aux_paths.zimage_vae_path.clone()
     }
 
     /// Free every resident DiT / VAE / TE handle through the live engine symbols.

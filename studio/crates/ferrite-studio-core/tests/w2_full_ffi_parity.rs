@@ -345,6 +345,12 @@ fn offline_engine_degrades_gracefully_with_cpu_default_configs() {
     assert_eq!(mp.num_steps, FDIT_H3_DEFAULT_PDD_STEPS);
     assert_eq!(mp.cfg_scale, 1.0);
     assert_eq!(mp.seed, 42);
+
+    // Wave FD-W7a2: Z-Image Turbo defaults mirror fdit_zimage.h (shift=3.0, 8 CFG-free steps).
+    let zi = eng.zimage_default_config();
+    assert_eq!(zi.steps, 8);
+    assert_eq!(zi.shift, 3.0);
+    assert_eq!(zi.cfg_scale, 1.0);
 }
 
 #[test]

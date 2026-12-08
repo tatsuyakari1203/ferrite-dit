@@ -2,6 +2,23 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W6b – FD-W9 — Full Surface Sync & Native Engines (2026-12-08, `9a518d4` .. `988d181`)
+
+### Added
+- **FD-W6b — Studio-core wiring (`9a518d4` / `298bced` / `88e9427`):** Real I2I renoise, Optical V4.2 / Despike / TPDF, SeedVR2 options (`color_fix` / `latent_noise` / `tile_overlap`), MiniMax H3 STREAM TE; E1-v2c inpaint / eraser / outpaint, AlphaAnything RGBA & BlazeFace FFI; Sovereign Guidance (CFG-Zero\* / APG / FreSca), Step-Cache, Samplers, Detail Daemon, `.fditkv` multi-ref KV persistence.
+- **FD-W6c — Server & MCP exposure (`988d181`):** ferrite-server `/v1/*` + `/v1/mcp` expose guidance / step-cache / samplers / E1-v2c / Alpha / SeedVR2-opt with path-traversal guards and recipe validation (`reject_write_traversal`, percent-decode traversal defense).
+- **FD-W6d — ComfyUI & CLI exposure (`f52f098`):** `comfy_node/nodes.py` and `ferrite-cli` expose the same guidance / step-cache / sampler / edit / Alpha / SeedVR2-opt surface.
+- **FD-W7a1 — Native 16-ch VAE (`9b397db`):** Native zero-cuDNN 16-channel FLUX.1 / Z-Image-Turbo VAE decode / encode / strip support inside `fdit_flux2_vae.cu`.
+- **FD-W7a2 — Z-Image-Turbo engine (`141fd0a`):** Native zero-cuDNN CUDA Z-Image-Turbo / Base / Edit 6B S3-DiT engine (`fdit_zimage.cu`, Tongyi-MAI Apache-2.0; dim=3840, 30 layers + 2 refiner layers, 3D RoPE `[32,48,48]`, RF Euler with static shift `3.0`, 8 Turbo CFG-free steps). Native engine + synthetic/unit parity verified; official-weight live bench on RTX 5060 Ti pending.
+- **FD-W7b — Studio-core Z-Image binding (`537e0d4`):** `ferrite-studio-core` binds the full C ABI at **`247/247` FFI parity** (`w2_full_ffi_parity.rs`, `0` missing) incl. Z-Image-Turbo 6B S3-DiT, Qwen3-4B TE, 16-ch VAE, and Darkroom.
+- **FD-W8 — BlazeFaceFullRange Face-ROI (`67b3b2b`):** Native zero-cuDNN CUDA BlazeFaceFullRange detector & Optical V4.2 Face-ROI emitter (`fdit_face_roi.cu`; IoU `0.9981`, `STACK:0`, zero per-call allocations in steady state).
+- **FD-W9 — Step-cache & high-order samplers (`3a34393`):** TaylorSeer / MagCache zero-training multi-step caching + GITS / Heun\+\+ / `res_3s` samplers & schedules; bound in studio-core at `239/239` FFI parity (`fcb0683`) before the final `247/247` gate.
+
+### Verified
+- C ABI surface: **`247` `FDIT_API` exports across `13` public headers**, `247/247` Rust FFI parity, `0` local/stack spills on quad-arch `sm_80;86;89;120`.
+- Five native zero-cuDNN model families: (a) FLUX.2 Klein 4B / 9B / 9B-KV Multi-Ref (NVFP4/W4A8/W6A8/INT8), (b) FLUX.3 Klein / Klein-SD flow_map / E1-v2c Inpaint-Eraser-Outpaint, (c) MiniMax H3 20B (W4A8 + Qwen3-VL-32B TE + 24L ViT VAE), (d) SeedVR2 3B & 7B-sharp 2K/4K Upscaler, (e) Z-Image-Turbo / Base / Edit 6B S3-DiT + native 16-ch FLUX.1/Z-Image VAE.
+- Live-benchmarked on RTX 5060 Ti with official weights: FLUX.2 Klein 4B/9B/KV, FLUX.3 Klein/SD, MiniMax H3 20B, SeedVR2 3B/7B, BlazeFaceFullRange (IoU `0.9981`). Awaiting official-weight live bench: Z-Image-Turbo 6B S3-DiT (native CUDA engine + synthetic/unit parity verified).
+
 ## Wave 1–6 — Unified Ecosystem (`c0edc7a` .. `5d22da7`)
 
 ### Added

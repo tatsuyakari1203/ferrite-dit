@@ -1447,5 +1447,46 @@ async fn wave_w6c_traversal_and_ref_cap_rejected() {
     assert_eq!(r.status, 400);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w7c_zimage_model_and_vae_path_forwarding() {
+    let env = TestEnv::new(None, false).await;
+
+    // model="z-image-turbo" forwards cleanly into the recipe (offline engine echoes it).
+    let r = post_json(
+        &env,
+        "/v1/images/generations",
+        None,
+        &json!({ "prompt": "a red fox", "model": "z-image-turbo", "steps": 8 }),
+    );
+    assert_eq!(r.status, 200, "{:?}", String::from_utf8_lossy(&r.body));
+    let rec = &r.json()["recipe"];
+    assert_eq!(rec["model"], json!("z-image-turbo"));
+    assert_eq!(rec["steps"], json!(8));
+
+    // zimage_vae_path with '..' traversal rejected with 400.
+    let r = post_json(
+        &env,
+        "/v1/images/generations",
+        None,
+        &json!({ "prompt": "x", "model": "z-image-turbo", "zimage_vae_path": "../vae.safetensors" }),
+    );
+    assert_eq!(r.status, 400, "{:?}", String::from_utf8_lossy(&r.body));
+    assert!(
+        r.json()["error"].as_str().unwrap_or("").contains(".."),
+        "traversal error missing: {:?}",
+        r.json()
+    );
+
+    // A clean zimage_vae_path is accepted (registered into AuxPaths, recipe still echoes).
+    let r = post_json(
+        &env,
+        "/v1/images/generations",
+        None,
+        &json!({ "prompt": "x", "model": "z-image-turbo", "zimage_vae_path": "/tmp/zvae.safetensors" }),
+    );
+    assert_eq!(r.status, 200, "{:?}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["recipe"]["model"], json!("z-image-turbo"));
+}
+
 // Keep `Path` import used for signature clarity in helpers.
 const _: fn(&Path) -> () = |_| ();

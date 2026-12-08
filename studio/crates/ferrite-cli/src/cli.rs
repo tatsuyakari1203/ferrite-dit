@@ -389,9 +389,12 @@ pub struct GenArgs {
     /// Negative prompt text.
     #[arg(long, default_value_t = String::new())]
     pub negative: String,
-    /// Model id.
+    /// Model id (e.g. klein-4b, flux3, z-image-turbo, z-image-base, z-image-edit).
     #[arg(long, default_value_t = String::from("klein-4b"))]
     pub model: String,
+    /// Z-Image 16-ch VAE checkpoint override (for z-image-* models).
+    #[arg(long = "zimage-vae-path", value_name = "PATH")]
+    pub zimage_vae_path: Option<PathBuf>,
     /// Output width in pixels.
     #[arg(long, default_value_t = 1024)]
     pub width: u32,
@@ -481,6 +484,7 @@ impl Default for GenArgs {
             prompt: String::new(),
             negative: String::new(),
             model: String::from("klein-4b"),
+            zimage_vae_path: None,
             width: 1024,
             height: 1024,
             steps: 4,
