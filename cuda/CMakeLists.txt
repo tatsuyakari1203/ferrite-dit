@@ -36,6 +36,7 @@ add_library(ferrite_dit SHARED
   src/fdit_minimax_h3.cu
   src/fdit_samplers.cu
   src/fdit_optical_latents.cu
+  src/fdit_face_roi.cu
   src/fdit_flux3_engine.cpp
 )
 target_include_directories(ferrite_dit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -86,6 +87,14 @@ if(MSVC)
 else()
   target_compile_options(test_optical_v4 PRIVATE -Wall -Wextra)
 endif()
+add_executable(test_face_roi tests/test_face_roi.cpp)
+target_link_libraries(test_face_roi PRIVATE ferrite_dit CUDA::cudart)
+if(MSVC)
+  target_compile_definitions(test_face_roi PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(test_face_roi PRIVATE /W4 /EHsc /utf-8)
+else()
+  target_compile_options(test_face_roi PRIVATE -Wall -Wextra)
+endif()
 if(UNIX)
-  set_target_properties(test_fwht256 ferrite_dit_cli test_samplers test_optical_v4 PROPERTIES BUILD_RPATH "$ORIGIN")
+  set_target_properties(test_fwht256 ferrite_dit_cli test_samplers test_optical_v4 test_face_roi PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()
