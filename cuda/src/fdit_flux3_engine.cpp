@@ -1269,6 +1269,231 @@ struct FditFlux3Engine {
         return true;
     }
 
+    /* Wave FD-W9: native TaylorSeer + MagCache zero-training step cache.
+     * Cache ONLY the final DiT output velocity/residual in a fixed pre-allocated BF16 ring
+     * (<= 3 latent-sized buffers, ZERO per-step cudaMalloc, 100% CUDA-Graph safe once the
+     * ring is sized). NEVER allocates per-block FP32 derivative rings. mode == 0 (OFF) is a
+     * 100% bit-exact zero-overhead no-op vs the existing engine. Auto-bypass (force full
+     * forward + reset derivative history) on warmup steps, shape/batch change, LanPaint /
+     * concept / eraser inner steps, new-texture boundaries, or while an outer CUDA Graph
+     * capture is active (host-side gate fills must not run inside a capture). */
+    int32_t sc_mode = 0;            /* 0=OFF, 1=TAYLOR_SEER, 2=MAG_CACHE */
+    int32_t sc_interval = 1;        /* apply cache every N steps (MagCache cadence) */
+    int32_t sc_warmup_steps = 0;    /* steps < warmup always bypass */
+    float   sc_mag_thresh = 0.0f;   /* MagCache magnitude-ratio skip threshold */
+    int64_t sc_step = 0;            /* cached-forward step counter */
+    int32_t sc_lat_h = -1;          /* shape-change detector */
+    int32_t sc_lat_w = -1;
+    bool    sc_valid = false;       /* derivative / residual history present */
+    int64_t sc_applied = 0;         /* stats: forwards where the cache path ran */
+    int64_t sc_bypassed = 0;        /* stats: forwards forced through full forward */
+    int32_t sc_cap_img = 0;
+    void*   d_sc_ring[3] = {nullptr, nullptr, nullptr}; /* BF16 [cap_img*in_ch] x 3 */
+    __nv_bfloat16* d_sc_gate = nullptr;                 /* BF16 [in_ch] scalar-gate buffer */
+    float*  d_sc_sums2 = nullptr;                      /* F32 [2] MagCache magnitude sums */
+    /* P0 fix: persistent host gate buffers (rotating pool) so the async H2D copy in fill_sc_gate
+     * never references a destroyed stack vector (async DMA UAF). The forward ends with a full
+     * stream sync, so a slot is never overwritten while its copy is still queued. */
+    std::vector<std::vector<__nv_bfloat16>> sc_gate_pool;
+    int32_t sc_gate_slot = 0;
+    /* MagCache deferred magnitude sums: the D2H copy is queued async at the END of apply and
+     * consumed by the NEXT step's decision (the forward's final stream sync guarantees
+     * completion), so no mid-step host sync is ever needed. */
+    float  h_sc_sums2[2] = {0.0f, 0.0f};
+    bool   sc_sums_valid = false;
+    /* P0 fix (hop-4): ring history depth (true DiT outputs recorded, 0..2) and consecutive-HIT
+     * cap -- a refresh (MISS) is forced after (interval - 1) hits so a stale forecast can never
+     * run forever; both reset on every bypass. */
+    int32_t sc_hist_cnt = 0;
+    int32_t sc_consec_hits = 0;
+
+    void free_step_cache() {
+        /* Drain any queued async ring/gate copies before releasing the buffers so the
+         * free/realloc path is deterministic under stream_sync_mode == false. */
+        (void)cudaDeviceSynchronize();
+        for (int32_t i = 0; i < 3; ++i) {
+            if (d_sc_ring[i]) { cudaFree(d_sc_ring[i]); d_sc_ring[i] = nullptr; }
+        }
+        if (d_sc_gate) { cudaFree(d_sc_gate); d_sc_gate = nullptr; }
+        if (d_sc_sums2) { cudaFree(d_sc_sums2); d_sc_sums2 = nullptr; }
+        sc_cap_img = 0;
+        sc_valid = false;
+    }
+
+    bool ensure_step_cache(int32_t n_img) {
+        if (n_img <= sc_cap_img && d_sc_ring[0] && d_sc_ring[1] && d_sc_ring[2] &&
+            d_sc_gate && d_sc_sums2) return true;
+        free_step_cache();
+        const size_t nb = static_cast<size_t>(n_img) * static_cast<size_t>(in_ch) * 2u;
+        bool ok = (cudaMalloc(&d_sc_ring[0], nb) == cudaSuccess) &&
+                  (cudaMalloc(&d_sc_ring[1], nb) == cudaSuccess) &&
+                  (cudaMalloc(&d_sc_ring[2], nb) == cudaSuccess) &&
+                  (cudaMalloc(&d_sc_gate, static_cast<size_t>(in_ch) * 2u) == cudaSuccess) &&
+                  (cudaMalloc(&d_sc_sums2, 2u * sizeof(float)) == cudaSuccess);
+        if (!ok) { (void)cudaGetLastError(); free_step_cache(); return false; }
+        /* P0 fix: zero the ring so a !sc_valid step never reads uninit d_sc_ring[0..2]. */
+        for (int32_t i = 0; i < 3; ++i) {
+            if (cudaMemset(d_sc_ring[i], 0, nb) != cudaSuccess) {
+                (void)cudaGetLastError(); free_step_cache(); return false;
+            }
+        }
+        sc_cap_img = n_img;
+        return true;
+    }
+
+    /* Fill the BF16 per-channel gate buffer with a constant scalar (host-side fill + async H2D;
+     * only called when no outer CUDA Graph capture is active). */
+    bool fill_sc_gate(float alpha, cudaStream_t st) {
+        /* P0 fix: use a persistent pooled host buffer (outlives the async H2D copy). */
+        if (sc_gate_pool.size() < 4u) sc_gate_pool.assign(4u, std::vector<__nv_bfloat16>());
+        std::vector<__nv_bfloat16>& host = sc_gate_pool[static_cast<size_t>(sc_gate_slot)];
+        sc_gate_slot = (sc_gate_slot + 1) & 3;
+        if (host.size() != static_cast<size_t>(in_ch)) host.resize(static_cast<size_t>(in_ch));
+        const __nv_bfloat16 ab = __float2bfloat16(alpha);
+        for (size_t i = 0; i < host.size(); ++i) host[i] = ab;
+        return cudaMemcpyAsync(d_sc_gate, host.data(), host.size() * sizeof(__nv_bfloat16),
+                               cudaMemcpyHostToDevice, st) == cudaSuccess;
+    }
+
+    /* Wave FD-W9 P0-1: pre-block step-cache probe, called BEFORE the DiT blocks so a HIT skips
+     * the forward entirely. Gating runs ONCE per forward here (sc_step / bypass counters are not
+     * touched again by apply_step_cache). Returns:
+     *   0 = bypass (warmup / shape change / force / capture / interval) -> full DiT, no ring work
+     *   1 = HIT: prediction written into d_patch_tmp from history alone -> caller SKIPS the DiT
+     *   2 = MISS: caller runs the full DiT, then apply_step_cache seeds / refreshes the ring.
+     * force_bypass marks non-smooth transitions (LanPaint / concept / eraser inner steps, new
+     * texture); graph_safe == false disables the host-side gate fill during outer captures. */
+    int32_t step_cache_probe(int32_t lat_h_, int32_t lat_w_, int32_t n_img, bool force_bypass,
+                             bool graph_safe, cudaStream_t st) {
+        if (sc_mode == 0) return 0; /* OFF: bit-exact zero-overhead */
+        ++sc_step;
+        /* P1 fix: int32 overflow guard on ne = n_img * in_ch (BF16 element count). */
+        const int64_t ne64 = static_cast<int64_t>(n_img) * static_cast<int64_t>(in_ch);
+        if (ne64 > static_cast<int64_t>(INT32_MAX)) {
+            ++sc_bypassed;
+            sc_valid = false;
+            sc_hist_cnt = 0;
+            sc_consec_hits = 0;
+            return 0;
+        }
+        const int32_t ne = static_cast<int32_t>(ne64);
+        const bool shape_change = (lat_h_ != sc_lat_h || lat_w_ != sc_lat_w);
+        const bool warmup = (sc_step <= static_cast<int64_t>(sc_warmup_steps));
+        if (shape_change || warmup || force_bypass || !graph_safe || !ensure_step_cache(n_img)) {
+            ++sc_bypassed;
+            sc_valid = false; /* reset derivative history */
+            sc_hist_cnt = 0; /* P0 fix: bypass resets the ring history + hit streak */
+            sc_consec_hits = 0;
+            /* P1 fix: a forced bypass (LanPaint / inpaint / CFG-Zero* / need_ref / FBC /
+             * final-step boundary) restarts the sticky step counter so warmup re-applies. */
+            if (force_bypass) sc_step = 0;
+            sc_lat_h = lat_h_;
+            sc_lat_w = lat_w_;
+            return 0;
+        }
+        sc_lat_h = lat_h_;
+        sc_lat_w = lat_w_;
+        const int32_t iv = (sc_interval > 0) ? sc_interval : 1;
+        /* P0 fix: the cadence applies to BOTH modes -- off-cadence steps are bypasses (return 0)
+         * so a HIT can never be reported on a non-cached step. */
+        if ((sc_step % iv) != 0) {
+            ++sc_bypassed;
+            return 0;
+        }
+        if (!sc_valid || sc_hist_cnt == 0) return 2; /* no history yet: full DiT, then seed the ring */
+        /* P0 fix (hop-4): cap consecutive hits -- after (iv - 1) hits force a refresh (MISS) so
+         * a stale forecast can never run forever. */
+        if (sc_consec_hits >= iv - 1) { ++sc_bypassed; return 2; }
+        /* P0 fix (MagCache): the HIT/MISS decision happens HERE from the PREVIOUS miss's
+         * deferred magnitude sums -- below threshold -> HIT (skip the DiT), otherwise MISS
+         * (full DiT, then apply_step_cache refreshes the ring). */
+        if (sc_mode == FDIT_STEP_CACHE_MAG_CACHE) {
+            bool mag_hit = false;
+            if (sc_mag_thresh > 0.0f && sc_sums_valid &&
+                std::isfinite(h_sc_sums2[0]) && std::isfinite(h_sc_sums2[1]) && h_sc_sums2[1] > 1e-6f) {
+                mag_hit = (h_sc_sums2[0] / h_sc_sums2[1]) < sc_mag_thresh;
+            }
+            if (!mag_hit) { ++sc_bypassed; return 2; }
+        } else if (sc_hist_cnt < 2) {
+            /* TaylorSeer order-1 FD needs TWO recorded outputs before it can forecast. */
+            ++sc_bypassed;
+            return 2;
+        }
+        void* prev_out = d_sc_ring[0];
+        void* hist2 = d_sc_ring[1];
+        void* scratch = d_sc_ring[2];
+        /* HIT: forecast the output from the ring WITHOUT running the DiT blocks. The ring is NOT
+         * rotated here -- it is only refreshed after a real DiT miss. P1 fix: compute the
+         * forecast into SCRATCH first and copy/add into d_patch_tmp LAST, so an error return 0
+         * never leaves d_patch_tmp (the DiT input) corrupted. */
+        if (sc_mode == FDIT_STEP_CACHE_TAYLOR_SEER) {
+            /* Order-1 FD forecast from history: out = prev_out + (prev_out - hist2). */
+            if (fdit_sub_bf16(prev_out, hist2, scratch, ne, st) != cudaSuccess) { ++sc_bypassed; return 0; }
+            if (!fill_sc_gate(1.0f, st)) { ++sc_bypassed; return 0; }
+            if (cudaMemcpyAsync(d_patch_tmp, prev_out, static_cast<size_t>(ne) * 2u, cudaMemcpyDeviceToDevice, st) != cudaSuccess) { ++sc_bypassed; return 0; }
+            if (fdit_gated_residual_add_bf16(d_patch_tmp, scratch, d_sc_gate, n_img, in_ch, st) != cudaSuccess) { ++sc_bypassed; return 0; }
+        } else {
+            /* MagCache: carry the cached residual forward: out = prev_out + hist2. */
+            if (!fill_sc_gate(1.0f, st)) { ++sc_bypassed; return 0; }
+            if (cudaMemcpyAsync(d_patch_tmp, prev_out, static_cast<size_t>(ne) * 2u, cudaMemcpyDeviceToDevice, st) != cudaSuccess) { ++sc_bypassed; return 0; }
+            if (fdit_gated_residual_add_bf16(d_patch_tmp, hist2, d_sc_gate, n_img, in_ch, st) != cudaSuccess) { ++sc_bypassed; return 0; }
+        }
+        ++sc_consec_hits;
+        ++sc_applied; /* P1 fix: applied counts HITs ONLY (misses are counted once via bypassed) */
+        return 1;
+    }
+
+    /* Apply the step cache AFTER a real DiT miss (probe returned 2): correct the final DiT output
+     * residual held in d_patch_tmp [n_img, in_ch] and refresh the ring. Gating already ran in
+     * step_cache_probe (no counter re-increments here). */
+    void apply_step_cache(int32_t lat_h_, int32_t lat_w_, int32_t n_img, cudaStream_t st) {
+        (void)lat_h_; (void)lat_w_; /* shape tracking lives in the probe */
+        if (sc_mode == 0) return;
+        /* P1 fix: int32 overflow guard on ne = n_img * in_ch. */
+        const int64_t ne64 = static_cast<int64_t>(n_img) * static_cast<int64_t>(in_ch);
+        if (ne64 > static_cast<int64_t>(INT32_MAX)) { ++sc_bypassed; sc_valid = false; return; }
+        const int32_t ne = static_cast<int32_t>(ne64);
+        void* cur = d_patch_tmp;
+        void* prev_out = d_sc_ring[0];
+        void* hist2 = d_sc_ring[1];
+        void* scratch = d_sc_ring[2];
+        if (!sc_valid) {
+            /* P0 fix (MagCache seed): prev_out <- cur and hist2 <- ZERO (the cached residual is
+             * the DELTA, not the output), so a HIT forecasts prev_out + hist2 == cur -- never
+             * 2*cur. */
+            if (cudaMemcpyAsync(prev_out, cur, static_cast<size_t>(ne) * 2u, cudaMemcpyDeviceToDevice, st) != cudaSuccess) { ++sc_bypassed; return; }
+            if (cudaMemsetAsync(hist2, 0, static_cast<size_t>(ne) * 2u, st) != cudaSuccess) { ++sc_bypassed; return; }
+            sc_valid = true;
+            sc_hist_cnt = 1;
+            sc_consec_hits = 0;
+            sc_sums_valid = false; /* no magnitude history yet */
+            return;
+        }
+        if (sc_mode == FDIT_STEP_CACHE_TAYLOR_SEER) {
+            /* P0 fix: on a real DiT MISS the exact output in d_patch_tmp is NEVER overwritten --
+             * only record it: rotate the history (hist2 <- old prev_out, prev_out <- cur) so the
+             * next HIT forecasts out = prev_out + (prev_out - hist2) from true outputs. */
+            if (cudaMemcpyAsync(hist2, prev_out, static_cast<size_t>(ne) * 2u, cudaMemcpyDeviceToDevice, st) != cudaSuccess) { ++sc_bypassed; return; }
+            if (cudaMemcpyAsync(prev_out, cur, static_cast<size_t>(ne) * 2u, cudaMemcpyDeviceToDevice, st) != cudaSuccess) { ++sc_bypassed; return; }
+            sc_valid = true;
+            sc_hist_cnt = (sc_hist_cnt < 2) ? (sc_hist_cnt + 1) : 2;
+            sc_consec_hits = 0;
+            return;
+        }
+        /* MagCache MISS: cache the DELTA (cur - prev_out) as the new residual and queue the
+         * magnitude sums for the NEXT step's deferred hit decision (async D2H -- no mid-step
+         * cudaStreamSynchronize; the forward's final stream sync guarantees completion). */
+        if (fdit_sub_bf16(cur, prev_out, scratch, ne, st) != cudaSuccess) { ++sc_bypassed; sc_valid = false; return; }
+        if (fdit_fbc_delta_l1_bf16(cur, prev_out, hist2, d_sc_sums2, ne, st) != cudaSuccess) { ++sc_bypassed; sc_valid = false; return; }
+        sc_sums_valid = (cudaMemcpyAsync(h_sc_sums2, d_sc_sums2, sizeof(h_sc_sums2),
+                                         cudaMemcpyDeviceToHost, st) == cudaSuccess);
+        if (cudaMemcpyAsync(hist2, scratch, static_cast<size_t>(ne) * 2u, cudaMemcpyDeviceToDevice, st) != cudaSuccess) { ++sc_bypassed; return; }
+        if (cudaMemcpyAsync(prev_out, cur, static_cast<size_t>(ne) * 2u, cudaMemcpyDeviceToDevice, st) != cudaSuccess) { ++sc_bypassed; return; }
+        sc_valid = true;
+        sc_hist_cnt = (sc_hist_cnt < 2) ? (sc_hist_cnt + 1) : 2;
+        sc_consec_hits = 0;
+    }
+
     /* Small fixed modulation scratch (~1 MiB); 3 separate d_temb slots avoid NonBlocking stream race (#282 P1-1)! */
     void* d_temb[3] = {nullptr, nullptr, nullptr}; /* BF16 [256] x 3 */
     __nv_bfloat16* h_temb_pinned[3] = {nullptr, nullptr, nullptr};
@@ -1983,6 +2208,7 @@ struct FditFlux3Engine {
     void free_scratch() {
         invalidate_graph();
         free_fbc();
+        free_step_cache();
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         cf(d_xq); cf(d_xsc); cf(d_qkv); cf(d_mlp); cf(d_ada_tmp); cf(d_attn); cf(d_out);
         cf(d_x_joint); cf(d_img_tok); cf(d_txt_states); cf(d_txt_in_cache); cf(d_patch_tmp);
@@ -4647,6 +4873,51 @@ FDIT_API float fdit_flux3_get_fbc_last_l1(const FditFlux3Engine* engine) {
     return engine ? engine->fbc_last_l1 : -1.0f;
 }
 
+/* Wave FD-W9: TaylorSeer + MagCache step-cache controls (see ferrite_dit_api.h). */
+FDIT_API void fdit_flux3_set_step_cache(FditFlux3Engine* engine, int32_t mode, int32_t interval, int32_t warmup_steps, float mag_thresh) {
+    if (!engine) return;
+    int32_t m = (mode < FDIT_STEP_CACHE_OFF) ? FDIT_STEP_CACHE_OFF
+              : ((mode > FDIT_STEP_CACHE_MAG_CACHE) ? FDIT_STEP_CACHE_MAG_CACHE : mode);
+    engine->sc_mode = m;
+    engine->sc_interval = (interval > 0) ? interval : 1;
+    engine->sc_warmup_steps = (warmup_steps > 0) ? warmup_steps : 0;
+    engine->sc_mag_thresh = (std::isfinite(mag_thresh) && mag_thresh > 0.0f) ? mag_thresh : 0.0f;
+    /* Mode changes / reconfig reset the cached history so a stale residual can never leak. */
+    engine->sc_valid = false;
+    engine->sc_step = 0;
+    engine->sc_lat_h = -1;
+    engine->sc_lat_w = -1;
+    engine->sc_hist_cnt = 0;
+    engine->sc_consec_hits = 0;
+    if (m == FDIT_STEP_CACHE_OFF) engine->free_step_cache();
+}
+
+FDIT_API void fdit_flux3_step_cache_boundary(FditFlux3Engine* engine) {
+    if (!engine) return;
+    /* LanPaint / inpaint-renoise / CFG-Zero* boundaries applied OUTSIDE the engine: force a full
+     * forward + history reset and restart the sticky step counter so warmup re-applies. */
+    engine->sc_valid = false;
+    engine->sc_step = 0;
+    engine->sc_lat_h = -1;
+    engine->sc_lat_w = -1;
+    engine->sc_hist_cnt = 0;
+    engine->sc_consec_hits = 0;
+}
+
+FDIT_API int32_t fdit_flux3_get_step_cache_stats(const FditFlux3Engine* engine, FditStepCacheStats* out_stats) {
+    if (!engine || !out_stats) return -1;
+    out_stats->mode = engine->sc_mode;
+    out_stats->interval = engine->sc_interval;
+    out_stats->warmup_steps = engine->sc_warmup_steps;
+    out_stats->mag_thresh = engine->sc_mag_thresh;
+    out_stats->applied = engine->sc_applied;
+    out_stats->bypassed = engine->sc_bypassed;
+    out_stats->ring_vram_bytes = (engine->d_sc_ring[0] && engine->sc_cap_img > 0)
+        ? static_cast<size_t>(engine->sc_cap_img) * static_cast<size_t>(engine->in_ch) * 2u * 3u
+        : 0u;
+    return 0;
+}
+
 FDIT_API int32_t fdit_flux3_get_stats(const FditFlux3Engine* engine, FditFlux3Stats* out_stats) {
     if (!engine || !out_stats) return -1;
     out_stats->load_ms = engine->load_ms;
@@ -5379,10 +5650,23 @@ FDIT_API int32_t fdit_flux3_forward(
                 eng->nv_1pass_active = eng->nv_ts_valid && !need_txt;
                 eng->nv_1pass_record = !eng->nv_1pass_active;
             }
-            int32_t brc = run_body_with_optional_graph(can_graph && (!want_nv_1pass || eng->nv_1pass_active), f2_body);
-            if (brc != 0) return brc;
-            if (eng->nv_1pass_record) eng->nv_ts_valid = true;
-
+            /* Wave FD-W9 P0-1: probe the step cache BEFORE the DiT blocks -- a HIT forecasts the
+             * output from the ring and skips the forward entirely; the ring is refreshed only
+             * after a real miss. force_bypass covers LanPaint / concept / eraser inner steps +
+             * new-texture boundaries + FBC conflicts + the final denoise step. */
+            /* P1 fix: the terminal step is signalled by sig_next == 0 in BOTH modes (callers
+             * pass sigmas[i+1], whose last entry is 0); timestep_f32 never reaches 0. */
+            const bool sc_final_step = (next_sigma_f32 <= 0.0f);
+            const int32_t sc_probe = eng->step_cache_probe(lat_h, lat_w, n_img,
+                                                           concept_step_active || eraser_step_active || need_txt ||
+                                                           fbc_active || sc_final_step,
+                                                           !outer_capturing, stream);
+            if (sc_probe != 1) {
+                int32_t brc = run_body_with_optional_graph(can_graph && (!want_nv_1pass || eng->nv_1pass_active), f2_body);
+                if (brc != 0) return brc;
+                if (eng->nv_1pass_record) eng->nv_ts_valid = true;
+                if (sc_probe == 2) eng->apply_step_cache(lat_h, lat_w, n_img, stream);
+            }
             e = fdit_transpose_2d_bf16(eng->d_patch_tmp, out_bf16, n_img, eng->in_ch, stream);
             if (e != cudaSuccess) return -203;
 
@@ -5821,10 +6105,23 @@ FDIT_API int32_t fdit_flux3_forward(
             eng->nv_1pass_active = eng->nv_ts_valid && !need_txt && !need_ref;
             eng->nv_1pass_record = !eng->nv_1pass_active;
         }
-        int32_t brc = run_body_with_optional_graph(can_graph && (!want_nv_1pass || eng->nv_1pass_active), f3_body);
-        if (brc != 0) return brc;
-        if (eng->nv_1pass_record) eng->nv_ts_valid = true;
-
+        /* Wave FD-W9 P0-1: probe the step cache BEFORE the DiT blocks -- a HIT forecasts the
+         * output from the ring and skips the forward entirely; the ring is refreshed only
+         * after a real miss. force_bypass covers LanPaint / concept / eraser inner steps +
+         * new-texture boundaries + need_ref + FBC conflicts + the final denoise step. */
+        /* P1 fix: the terminal step is signalled by sig_next == 0 in BOTH modes (callers
+         * pass sigmas[i+1], whose last entry is 0); timestep_f32 never reaches 0. */
+        const bool sc_final_step = (next_sigma_f32 <= 0.0f);
+        const int32_t sc_probe = eng->step_cache_probe(lat_h, lat_w, n_img,
+                                                       concept_step_active || eraser_step_active || need_txt ||
+                                                       need_ref || fbc_active || sc_final_step,
+                                                       !outer_capturing, stream);
+        if (sc_probe != 1) {
+            int32_t brc = run_body_with_optional_graph(can_graph && (!want_nv_1pass || eng->nv_1pass_active), f3_body);
+            if (brc != 0) return brc;
+            if (eng->nv_1pass_record) eng->nv_ts_valid = true;
+            if (sc_probe == 2) eng->apply_step_cache(lat_h, lat_w, n_img, stream);
+        }
         e = fdit_transpose_2d_bf16(eng->d_patch_tmp, out_bf16, n_img, eng->in_ch, stream);
         if (e != cudaSuccess) return -203;
 

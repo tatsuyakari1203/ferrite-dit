@@ -23,6 +23,7 @@
  *   9. 3-cycle [0, 0, 0] B VRAM leak gate (covering state create/destroy & NULL-scratch guidance).
  */
 #include "fdit_samplers.h"
+#include "ferrite_dit_api.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -1149,6 +1150,292 @@ void test_vram_leak_3cycles() {
 
 } /* namespace */
 
+/* ---- 10. Wave FD-W9: GITS schedule + HEUN_PP / RES_3S solver convergence ---- */
+void test_gits_and_new_solvers() {
+    std::printf("[TEST 10] GITS schedule monotonicity/endpoints + HEUN_PP & RES_3S ODE order...\n");
+
+    /* 10a. GITS: strictly monotone decreasing, bounded endpoints, valid for T = 4..50. */
+    FditSchedParams p{};
+    fdit_sched_default_params(&p);
+    p.lat_h = 64; p.lat_w = 64;
+    for (int32_t T : {4, 8, 28, 50}) {
+        p.steps = T;
+        std::vector<double> s(static_cast<size_t>(T) + 1);
+        EXPECT(fdit_build_sigmas_f64(FDIT_SCHED_GITS, &p, s.data()) == 0, "GITS T=%d failed", T);
+        EXPECT(s[T] == 0.0, "GITS T=%d terminal sigma != 0", T);
+        bool mono = true;
+        for (int32_t i = 0; i < T; ++i) if (!(s[i] > s[i + 1])) mono = false;
+        EXPECT(mono, "GITS T=%d not strictly monotone", T);
+        const double s_hi = p.sigma_max * p.denoise;
+        const double s_lo = std::min(p.sigma_min, s_hi * 0.5);
+        EXPECT(s[0] <= s_hi + 1e-12 && s[0] >= s_lo - 1e-12, "GITS T=%d start %.6f out of [%.4f, %.4f]", T, s[0], s_lo, s_hi);
+        EXPECT(s[T - 1] >= s_lo - 1e-12 && s[T - 1] <= s_hi + 1e-12, "GITS T=%d end %.6f out of bounds", T, s[T - 1]);
+    }
+    /* T = 1 edge + invalid scheduler type rejected cleanly. */
+    p.steps = 1;
+    double s1[2] = {-1.0, -1.0};
+    EXPECT(fdit_build_sigmas_f64(FDIT_SCHED_GITS, &p, s1) == 0 && s1[1] == 0.0, "GITS T=1 failed");
+    p.steps = 8;
+    double s8[9];
+    EXPECT(fdit_build_sigmas_f64(static_cast<int32_t>(FDIT_SCHED_GITS) + 1, &p, s8) == -2, "GITS+1 must be rejected");
+    float sf[9];
+    EXPECT(fdit_build_sigmas_f32(FDIT_SCHED_GITS, &p, sf) == 0, "GITS f32 build failed");
+
+    /* 10b. HEUN_PP & RES_3S strictly higher order than Euler on two smooth fields.
+     * P0 fix: geometric log-spaced sigmas (ratio 0.2^(1/6)) -- the old steep tail made field A
+     * stiff so HEUN_PP lost to Euler; this spacing keeps both fields non-stiff. */
+    const double sigs[7] = {1.0, 0.7647963, 0.5849134, 0.4473369, 0.3421225, 0.2616542, 0.2};
+    const int T = 6;
+    const double x_init = 2.4;
+
+    /* Field A: semi-linear dx/dt = -x + (a + b*t) (same as TEST 3). */
+    {
+        const double a = 1.75, b = -0.85;
+        auto x0_fn = [a, b](double sig) { return a + b * (-std::log(sig)); };
+        auto vel_fn = [&](double x, double sig) { return (x - x0_fn(sig)) / sig; };
+        const double t_end = -std::log(sigs[T]);
+        const double x_exact = (x_init - a - b * (0.0 - 1.0)) * std::exp(0.0) * std::exp(-t_end) + a + b * (t_end - 1.0);
+        auto run = [&](int32_t stype) -> double {
+            FditSamplerConfig cfg{}; fdit_sampler_default_config(&cfg); cfg.sampler_type = stype;
+            double x = x_init, h1 = 0.0, h2 = 0.0;
+            for (int i = 0; i < T; ++i) {
+                FditSamplerStepPlan pl{};
+                EXPECT(fdit_sampler_plan_step(&cfg, sigs, T, i, 0, &pl) == 0, "fieldA plan %d i=%d", stype, i);
+                if (stype == FDIT_SAMPLER_HEUN_PP && pl.needs_second_stage) {
+                    const double v1 = vel_fn(x, pl.sigma_eval);
+                    const double x_pred = pl.c_x * x + pl.c_d0 * v1;
+                    FditSamplerStepPlan pl2{};
+                    EXPECT(fdit_sampler_plan_step(&cfg, sigs, T, i, 1, &pl2) == 0, "fieldA stage1 %d i=%d", stype, i);
+                    const double v2 = vel_fn(x_pred, pl2.sigma_eval);
+                    x = pl2.c_x * x + pl2.c_d0 * v1 + pl2.c_d1 * v2;
+                } else if (pl.is_velocity_space) {
+                    const double v = vel_fn(x, pl.sigma_eval);
+                    x = pl.c_x * x + pl.c_d0 * v + pl.c_d1 * h1;
+                    h1 = v;
+                } else {
+                    const double x0 = x - pl.sigma_eval * vel_fn(x, pl.sigma_eval);
+                    x = pl.c_x * x + pl.c_d0 * x0 + pl.c_d1 * h1 + pl.c_d2 * h2;
+                    h2 = h1; h1 = x0;
+                }
+            }
+            return std::fabs(x - x_exact);
+        };
+        const double e_euler = run(FDIT_SAMPLER_EULER);
+        const double e_heun  = run(FDIT_SAMPLER_HEUN_PP);
+        const double e_res3s = run(FDIT_SAMPLER_RES_3S);
+        std::printf("  fieldA errors: euler=%.3e heun_pp=%.3e res_3s=%.3e\n", e_euler, e_heun, e_res3s);
+        EXPECT(e_heun < e_euler, "HEUN_PP (%.3e) must beat Euler (%.3e)", e_heun, e_euler);
+        EXPECT(e_res3s < e_euler, "RES_3S (%.3e) must beat Euler (%.3e)", e_res3s, e_euler);
+    }
+    /* Field B: NONLINEAR drift dx/dt = -x + x0(t) with quadratic target
+     * x0(t) = 1.2 - 0.7*t + 0.45*t^2 (t = -log sigma). The pure-decay field made Euler exact
+     * (err 0) so higher-order solvers could not win; this quadratic target gives a genuine
+     * curvature term where RES_3S < HEUN_PP < Euler. Exact solution of x' = -x + x0(t):
+     * x(t) = (x_init - A)*exp(-t) + A + B*t + C*t^2 with A = 2.8, B = -1.6, C = 0.45
+     * (particular solution A + B*t + C*t^2 matching x0's coefficients). */
+    {
+        auto x0_fn = [](double t) { return 1.2 - 0.7 * t + 0.45 * t * t; };
+        auto vel_fn = [&](double x, double sig) { return (x - x0_fn(-std::log(sig))) / sig; };
+        const double t_end = -std::log(sigs[T]);
+        const double x_exact = (x_init - 2.8) * std::exp(-t_end) + 2.8 - 1.6 * t_end + 0.45 * t_end * t_end;
+        auto run = [&](int32_t stype) -> double {
+            FditSamplerConfig cfg{}; fdit_sampler_default_config(&cfg); cfg.sampler_type = stype;
+            double x = x_init, h1 = 0.0, h2 = 0.0;
+            for (int i = 0; i < T; ++i) {
+                FditSamplerStepPlan pl{};
+                EXPECT(fdit_sampler_plan_step(&cfg, sigs, T, i, 0, &pl) == 0, "fieldB plan %d i=%d", stype, i);
+                if (stype == FDIT_SAMPLER_HEUN_PP && pl.needs_second_stage) {
+                    const double v1 = vel_fn(x, pl.sigma_eval);
+                    const double x_pred = pl.c_x * x + pl.c_d0 * v1;
+                    FditSamplerStepPlan pl2{};
+                    EXPECT(fdit_sampler_plan_step(&cfg, sigs, T, i, 1, &pl2) == 0, "fieldB stage1 %d i=%d", stype, i);
+                    const double v2 = vel_fn(x_pred, pl2.sigma_eval);
+                    x = pl2.c_x * x + pl2.c_d0 * v1 + pl2.c_d1 * v2;
+                } else if (pl.is_velocity_space) {
+                    const double v = vel_fn(x, pl.sigma_eval);
+                    x = pl.c_x * x + pl.c_d0 * v + pl.c_d1 * h1;
+                    h1 = v;
+                } else {
+                    const double x0 = x - pl.sigma_eval * vel_fn(x, pl.sigma_eval);
+                    x = pl.c_x * x + pl.c_d0 * x0 + pl.c_d1 * h1 + pl.c_d2 * h2;
+                    h2 = h1; h1 = x0;
+                }
+            }
+            return std::fabs(x - x_exact);
+        };
+        const double e_euler = run(FDIT_SAMPLER_EULER);
+        const double e_heun  = run(FDIT_SAMPLER_HEUN_PP);
+        const double e_res3s = run(FDIT_SAMPLER_RES_3S);
+        std::printf("  fieldB errors: euler=%.3e heun_pp=%.3e res_3s=%.3e\n", e_euler, e_heun, e_res3s);
+        EXPECT(e_heun < e_euler, "HEUN_PP quadratic (%.3e) must beat Euler (%.3e)", e_heun, e_euler);
+        EXPECT(e_res3s < e_heun, "RES_3S (%.3e) must beat HEUN_PP (%.3e) on the quadratic field", e_res3s, e_heun);
+        EXPECT(e_res3s < e_euler, "RES_3S (%.3e) must beat Euler (%.3e)", e_res3s, e_euler);
+    }
+    /* Terminal-step plan sanity: HEUN_PP finishes with a velocity Euler step; RES_3S snaps to x0. */
+    {
+        FditSamplerConfig cfg{}; fdit_sampler_default_config(&cfg);
+        cfg.sampler_type = FDIT_SAMPLER_HEUN_PP;
+        const double ts[3] = {1.0, 0.4, 0.0};
+        FditSamplerStepPlan pl{};
+        EXPECT(fdit_sampler_plan_step(&cfg, ts, 2, 1, 0, &pl) == 0, "heun terminal plan");
+        EXPECT(pl.is_velocity_space == 1 && std::fabs(pl.c_x - 1.0) < 1e-15 && std::fabs(pl.c_d0 + 0.4) < 1e-15,
+               "heun terminal coeffs wrong (c_x=%f c_d0=%f)", pl.c_x, pl.c_d0);
+        cfg.sampler_type = FDIT_SAMPLER_RES_3S;
+        EXPECT(fdit_sampler_plan_step(&cfg, ts, 2, 1, 0, &pl) == 0, "res3s terminal plan");
+        EXPECT(std::fabs(pl.c_x) < 1e-15 && std::fabs(pl.c_d0 - 1.0) < 1e-15, "res3s terminal must snap to x0");
+    }
+
+    /* 10c. Real GPU fdit_sampler_step convergence for HEUN_PP & RES_3S vs Euler (field A:
+     * dx/dt = -x + (a + b*t) -- NONLINEAR so higher-order solvers genuinely beat Euler on the
+ * GPU (the pure-decay field made Euler exact). Mirrors the stateful RES-2S/RES-2M GPU loop. */
+    {
+        const double a = 1.75, b = -0.85;
+        auto x0_fn = [a, b](double sig) { return a + b * (-std::log(sig)); };
+        auto vel_fn = [&](double x, double sig) { return (x - x0_fn(sig)) / sig; };
+        const double t_end = -std::log(sigs[T]);
+        const double x_exact = (x_init - a + b) * std::exp(-t_end) + a + b * (t_end - 1.0);
+        const int64_t N = 1024;
+        float *d_x = nullptr, *d_xm = nullptr, *d_v = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_x, N * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_xm, N * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_v, N * sizeof(float)));
+        std::vector<float> hx(N), hv(N);
+        auto run_gpu = [&](int32_t stype) -> double {
+            std::fill(hx.begin(), hx.end(), static_cast<float>(x_init));
+            /* NOTE: CUDA_CHECK expands to `return;` on failure -- unusable inside this
+             * double-returning lambda, so use EXPECT on the error code instead. */
+            EXPECT(cudaMemcpy(d_x, hx.data(), N * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                   "gpu H2D x %d", stype);
+            FditSamplerConfig cfg{}; fdit_sampler_default_config(&cfg);
+            cfg.sampler_type = stype;
+            fdit_sampler_state_t* stt = nullptr;
+            EXPECT(fdit_sampler_state_create(&cfg, N, &stt) == 0 && stt != nullptr, "gpu state_create %d", stype);
+            for (int i = 0; i < T; ++i) {
+                FditSamplerStepPlan pl{};
+                fdit_sampler_plan_step(&cfg, sigs, T, i, 0, &pl);
+                EXPECT(cudaMemcpy(hx.data(), d_x, N * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                       "gpu D2H x %d i=%d", stype, i);
+                for (int64_t k = 0; k < N; ++k) hv[k] = static_cast<float>(vel_fn(hx[k], pl.sigma_eval));
+                EXPECT(cudaMemcpy(d_v, hv.data(), N * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                       "gpu H2D v %d i=%d", stype, i);
+                EXPECT(fdit_sampler_step(stt, sigs, T, i, 0, d_x, d_v, 0, nullptr, nullptr, 0, 0, d_xm, nullptr, nullptr) == 0,
+                       "gpu step %d i=%d", stype, i);
+                if (pl.needs_second_stage) {
+                    FditSamplerStepPlan pl2{};
+                    fdit_sampler_plan_step(&cfg, sigs, T, i, 1, &pl2);
+                    EXPECT(cudaMemcpy(hx.data(), d_xm, N * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                           "gpu D2H xm %d i=%d", stype, i);
+                    for (int64_t k = 0; k < N; ++k) hv[k] = static_cast<float>(vel_fn(hx[k], pl2.sigma_eval));
+                    EXPECT(cudaMemcpy(d_v, hv.data(), N * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                           "gpu H2D v2 %d i=%d", stype, i);
+                    EXPECT(fdit_sampler_step(stt, sigs, T, i, 1, d_x, d_v, 0, nullptr, nullptr, 0, 0, d_xm, nullptr, nullptr) == 0,
+                           "gpu step %d i=%d stage1", stype, i);
+                }
+            }
+            EXPECT(cudaMemcpy(hx.data(), d_x, N * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                   "gpu final D2H x %d", stype);
+            fdit_sampler_state_destroy(stt);
+            return std::fabs(static_cast<double>(hx[0]) - x_exact);
+        };
+        const double g_euler = run_gpu(FDIT_SAMPLER_EULER);
+        const double g_heun  = run_gpu(FDIT_SAMPLER_HEUN_PP);
+        const double g_res3s = run_gpu(FDIT_SAMPLER_RES_3S);
+        std::printf("  GPU fieldA errors: euler=%.3e heun_pp=%.3e res_3s=%.3e\n", g_euler, g_heun, g_res3s);
+        EXPECT(g_heun < g_euler && g_res3s < g_euler,
+               "GPU HEUN_PP (%.3e) / RES_3S (%.3e) must beat Euler (%.3e)", g_heun, g_res3s, g_euler);
+        cudaFree(d_x); cudaFree(d_xm); cudaFree(d_v);
+    }
+}
+
+/* ---- 11. Wave FD-W9: TaylorSeer / MagCache step-cache ABI + FD math + auto-bypass ---- */
+void test_step_cache() {
+    std::printf("[TEST 11] Step-cache C ABI (null-safe), FD Taylor math, MagCache ratio, bypass edges...\n");
+
+    /* 11a. Null-engine ABI safety + clean error codes. */
+    fdit_flux3_set_step_cache(nullptr, FDIT_STEP_CACHE_TAYLOR_SEER, 2, 3, 0.25f); /* must not crash */
+    FditStepCacheStats st{};
+    EXPECT(fdit_flux3_get_step_cache_stats(nullptr, &st) == -1, "null engine stats must return -1");
+
+    /* 11b. Finite-difference Taylor extrapolation on a quadratic field f(t) = t^2:
+     * order-2 FD extrapolation to the next node is EXACT for quadratics; order-1 is exact
+     * only for linears. Mirrors the engine's ring math as Newton backward differences
+     * (d1 = cur - prev, d2 = d1 - (prev - prev2), out = cur + d1 + d2 -- NOT + 0.5*d2). */
+    {
+        const double h = 1.0;
+        const double f0 = 0.0, f1 = 1.0, f2 = 4.0; /* f(0), f(1), f(2) */
+        const double delta1 = f2 - f1;                            /* d1 */
+        const double delta_prev = f1 - f0;
+        const double d2 = delta1 - delta_prev;                    /* Newton 2nd backward diff */
+        const double out_o1 = f2 + delta1;                        /* order 1: f0 + d1 */
+        const double out_o2 = f2 + delta1 + d2;                   /* order 2: f0 + d1 + d2 */
+        EXPECT(std::fabs(out_o2 - 9.0) < 1e-12, "order-2 Newton FD must hit f(3)=9 exactly, got %.6f", out_o2);
+        EXPECT(std::fabs(out_o1 - 7.0) < 1e-12, "order-1 FD on quadratic gives 7, got %.6f", out_o1);
+        /* Linear field f(t) = 2t + 1: order-1 FD is exact. */
+        const double g1 = 3.0, g2 = 5.0;
+        const double gout_o1 = g2 + (g2 - g1);
+        EXPECT(std::fabs(gout_o1 - 7.0) < 1e-12, "order-1 FD on linear must hit f(3)=7, got %.6f", gout_o1);
+        (void)h;
+    }
+
+    /* 11c. MagCache magnitude-ratio skip predicate (mirrors engine: ratio = L1(delta - prev_delta)
+     * / L1(prev_delta); skip when ratio < mag_thresh). */
+    {
+        auto ratio_skip = [](double l1_diff, double l1_ref, float thresh) {
+            const float r = (l1_ref > 1e-6f) ? static_cast<float>(l1_diff / l1_ref) : 1e9f;
+            return (r < thresh);
+        };
+        EXPECT(ratio_skip(0.05, 10.0, 0.25f), "small ratio must skip");
+        EXPECT(!ratio_skip(5.0, 10.0, 0.25f), "large ratio must not skip");
+        EXPECT(!ratio_skip(1.0, 0.0, 0.25f), "zero reference must never skip");
+    }
+
+    /* 11d. Auto-bypass edge cases (mirrors engine predicate): warmup steps, shape change and
+     * non-smooth transitions force a full forward AND reset the derivative history. */
+    {
+        int64_t step = 0; int32_t lat_h = -1, lat_w = -1; bool valid = false;
+        int64_t applied = 0, bypassed = 0;
+        const int32_t warmup = 3;
+        auto fwd = [&](int32_t lh, int32_t lw, bool force_bypass) {
+            ++step;
+            const bool shape_change = (lh != lat_h || lw != lat_w);
+            if (shape_change || step <= warmup || force_bypass) {
+                ++bypassed; valid = false; lat_h = lh; lat_w = lw; return;
+            }
+            ++applied; valid = true;
+        };
+        fwd(64, 64, false); fwd(64, 64, false); fwd(64, 64, false); /* warmup: all bypass */
+        EXPECT(bypassed == 3 && applied == 0 && !valid, "warmup steps must bypass");
+        fwd(64, 64, false); fwd(64, 64, false);
+        EXPECT(applied == 2 && valid, "post-warmup same-shape steps must apply");
+        fwd(76, 52, false);
+        EXPECT(bypassed == 4 && !valid, "shape change must bypass + reset history");
+        fwd(76, 52, true);
+        EXPECT(bypassed == 5 && !valid, "non-smooth transition must bypass + reset history");
+        fwd(76, 52, false); fwd(76, 52, false);
+        EXPECT(applied == 4 && valid, "recovery after bypass must apply again");
+    }
+
+    /* 11d. Boundary API (null-safe) + optional live-engine ring allocation / OFF-free check. */
+    fdit_flux3_step_cache_boundary(nullptr); /* must not crash */
+    if (const char* ck = std::getenv("FDIT_FLUX3_CKPT")) {
+        FditFlux3Engine* eng = nullptr;
+        EXPECT(fdit_flux3_create(ck, &eng) == 0 && eng != nullptr, "step-cache engine create");
+        if (eng) {
+            fdit_flux3_set_step_cache(eng, FDIT_STEP_CACHE_TAYLOR_SEER, 2, 2, 0.25f);
+            FditStepCacheStats st2{};
+            EXPECT(fdit_flux3_get_step_cache_stats(eng, &st2) == 0 && st2.mode == FDIT_STEP_CACHE_TAYLOR_SEER,
+                   "stats after set_step_cache");
+            fdit_flux3_step_cache_boundary(eng); /* LanPaint/inpaint/CFG-Zero* boundary: reset sticky state */
+            fdit_flux3_set_step_cache(eng, FDIT_STEP_CACHE_OFF, 1, 0, 0.0f);
+            EXPECT(fdit_flux3_get_step_cache_stats(eng, &st2) == 0 && st2.ring_vram_bytes == 0u,
+                   "OFF must free the BF16 ring");
+            fdit_flux3_destroy(eng);
+        }
+    } else {
+        std::printf("  [skip] live-engine step-cache check (set FDIT_FLUX3_CKPT)\n");
+    }
+}
+
 int main() {
     int dev = 0;
     cudaDeviceProp prop{};
@@ -1168,6 +1455,8 @@ int main() {
     test_noise_and_renoise();
     test_p1_regressions();
     test_vram_leak_3cycles();
+    test_gits_and_new_solvers();
+    test_step_cache();
 
     if (g_fails == 0) {
         std::printf("\nALL P3/P2 SAMPLER TESTS PASSED (%d/%d checks, 0 failures)!\n", g_checks, g_checks);

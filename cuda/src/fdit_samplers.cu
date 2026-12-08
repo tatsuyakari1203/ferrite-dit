@@ -857,7 +857,7 @@ __global__ void p2_rf_renoise_kernel(
 }
 
 static bool validate_sampler_config(const FditSamplerConfig& c) {
-    if (c.sampler_type < FDIT_SAMPLER_EULER || c.sampler_type > FDIT_SAMPLER_DPMPP_2M) return false;
+    if (c.sampler_type < FDIT_SAMPLER_EULER || c.sampler_type > FDIT_SAMPLER_RES_3S) return false;
     if (!std::isfinite(c.res2s_c2) || c.res2s_c2 < 1e-6 || c.res2s_c2 > 1.0) return false;
     if (c.er_sde_max_stage < 1 || c.er_sde_max_stage > 3) return false;
     if (!std::isfinite(c.er_sde_s_noise) || c.er_sde_s_noise < 0.0) return false;
@@ -1203,7 +1203,7 @@ FDIT_API int32_t fdit_build_sigmas_f64(
     double* out_sigmas)
 {
     if (!params || !out_sigmas) return -1;
-    if (scheduler_type < FDIT_SCHED_FLUX2 || scheduler_type > FDIT_SCHED_KL_OPTIMAL) return -2;
+    if (scheduler_type < FDIT_SCHED_FLUX2 || scheduler_type > FDIT_SCHED_GITS) return -2;
     const int32_t T = params->steps;
     if (T < 1 || T > kMaxSteps) return -2;
     if (!std::isfinite(params->denoise) || params->denoise <= 0.0 || params->denoise > 1.0) return -2;
@@ -1332,6 +1332,38 @@ FDIT_API int32_t fdit_build_sigmas_f64(
                     for (int32_t i = 0; i < T; ++i) {
                         const double u = static_cast<double>(i) * inv_tm1;
                         double s = std::tan(u * a_min + (1.0 - u) * a_max);
+                        if (do_shift) s = apply_mu_shift(std::min(1.0, std::max(0.0, s / smax)), emu) * smax;
+                        out_sigmas[i] = s;
+                    }
+                    out_sigmas[T] = 0.0;
+                }
+                break;
+            }
+            case FDIT_SCHED_GITS: {
+                /* Optimal GITS schedule: coefficient-based DP allocation of the log-sigma interval
+                 * [log s_lo, log s_hi]. Minimizing sum_i w_i * d_i^2 with per-step weights
+                 * w_i = 1/(i+1) (early steps dominate the ODE discretization error) has the
+                 * closed-form DP optimum d_i proportional to (i+1), i.e. the cumulative log
+                 * decrement grows as i*(i+1)/2 -- a strictly monotone, endpoint-exact upgrade of
+                 * the plain geometric ramp. Optional FLUX mu-shift applied like KL_OPTIMAL. */
+                const double smin = params->sigma_min;
+                if (!std::isfinite(smin) || smin <= 0.0 || smin >= smax) return -2;
+                if (T == 1) {
+                    out_sigmas[0] = (do_shift ? apply_mu_shift(params->denoise, emu) : params->denoise) * smax;
+                    out_sigmas[1] = 0.0;
+                } else {
+                    const double s_hi = smax * params->denoise;
+                    const double s_lo = std::min(smin, s_hi * 0.5);
+                    const double lhi = std::log(s_hi);
+                    const double span = std::log(s_lo) - lhi; /* < 0 */
+                    const double dT = static_cast<double>(T);
+                    /* P1 fix: normalize by sum_{i<T-1} (i+1) = (T-1)*T/2 so the LAST step
+                     * (i = T-1) lands exactly on s_lo. */
+                    const double denom = dT * (dT - 1.0) / 2.0;
+                    for (int32_t i = 0; i < T; ++i) {
+                        const double di = static_cast<double>(i);
+                        const double frac = (di * (di + 1.0) / 2.0) / denom; /* in [0, 1) */
+                        double s = std::exp(lhi + span * frac);
                         if (do_shift) s = apply_mu_shift(std::min(1.0, std::max(0.0, s / smax)), emu) * smax;
                         out_sigmas[i] = s;
                     }
@@ -1490,8 +1522,38 @@ FDIT_API int32_t fdit_sampler_plan_step(
         const bool use_2s = (sig_nxt > 0.0) &&
             (cfg->sampler_type == FDIT_SAMPLER_RES_2S ||
              (cfg->sampler_type == FDIT_SAMPLER_RES_2M && cfg->res2m_bootstrap_2s != 0 && step_idx == 0));
+        /* Heun++ predictor-corrector: 2 NFE/step in VELOCITY space (stage 0 predicts the
+         * endpoint state, stage 1 averages v_cur + v_pred -- classic improved-Euler corrector). */
+        const bool use_heun_pp = (sig_nxt > 0.0) && (cfg->sampler_type == FDIT_SAMPLER_HEUN_PP);
 
-        if (!use_2s && stage_idx != 0) return -2;
+        if (!use_2s && !use_heun_pp && stage_idx != 0) return -2;
+
+        if (use_heun_pp) {
+            const double h = sig_nxt - sig_cur; /* < 0 (sigma decreases) */
+            p.is_velocity_space  = 1;
+            p.needs_second_stage = 1;
+            if (stage_idx == 0) {
+                /* Predictor: x_pred = x + h * v(x, sig_cur). */
+                p.is_midpoint_stage = 1;
+                p.sigma_mid         = sig_nxt;
+                p.sigma_eval        = sig_cur;
+                p.sigma_next        = sig_nxt;
+                p.c_x               = 1.0;
+                p.c_d0              = h;
+            } else {
+                /* Corrector: x_next = x + (h/2) * (v_cur + v_pred). */
+                p.is_midpoint_stage = 0;
+                p.sigma_mid         = sig_nxt;
+                p.sigma_eval        = sig_nxt;
+                p.sigma_next        = sig_nxt;
+                p.c_x               = 1.0;
+                p.c_d0              = 0.5 * h; /* v_cur saved in history (p_h1) */
+                p.c_d1              = 0.5 * h; /* v_pred at the predicted endpoint */
+            }
+            if (!plan_coeffs_fit_f32(p)) return -2;
+            *out_plan = p;
+            return 0;
+        }
 
         if (use_2s) {
             const double c2 = cfg->res2s_c2;
@@ -1545,6 +1607,13 @@ FDIT_API int32_t fdit_sampler_plan_step(
                 }
                 break;
             }
+            case FDIT_SAMPLER_HEUN_PP: {
+                /* Terminal step (sig_nxt == 0.0): 1-NFE velocity Euler finish x_next = x - sig_cur * v. */
+                p.is_velocity_space = 1;
+                p.c_x  = 1.0;
+                p.c_d0 = -sig_cur;
+                break;
+            }
             case FDIT_SAMPLER_RES_2S: {
                 /* Terminal step shortcut (sig_nxt == 0.0): 1 NFE x_{i+1} = x0_1! */
                 p.is_velocity_space = 0;
@@ -1575,6 +1644,68 @@ FDIT_API int32_t fdit_sampler_plan_step(
                     p.c_x  = sig_nxt / sig_cur;
                     p.c_d0 = h * b1; /* x0_cur */
                     p.c_d1 = h * b2; /* x0_prev */
+                }
+                break;
+            }
+            case FDIT_SAMPLER_RES_3S: {
+                /* RES4LYF res_3s: 3rd-order exponential integrator. x0(lambda) is interpolated
+                 * quadratically over the lambda-nodes {t, t_prev, t_prev2} and integrated exactly
+                 * against the EI kernel e^{-(h-s)}: w_k = a_k*J2 + (-2h*a_k - b_k)*J1 +
+                 * (a_k*h^2 + b_k*h + c_k)*J0 with Lagrange coefficients (a_k, b_k, c_k) of the
+                 * s-nodes {0, -h0, -(h0+h1)}. Degrades to RES-2M-parity weights at step 1 and to
+                 * the exact terminal shortcut x_next = x0_cur when sig_nxt <= 0. */
+                p.is_velocity_space = 0;
+                if (sig_nxt <= 0.0) {
+                    p.c_x  = 0.0;
+                    p.c_d0 = 1.0;
+                    break;
+                }
+                if (step_idx == 0) {
+                    const double r = sig_nxt / sig_cur;
+                    p.c_x  = r;
+                    p.c_d0 = 1.0 - r;
+                    break;
+                }
+                const double sig_prev = sigmas[step_idx - 1];
+                if (!std::isfinite(sig_prev) || sig_prev <= sig_cur) return -2;
+                const double t      = -std::log(sig_cur);
+                const double t_prev = -std::log(sig_prev);
+                const double t_next = -std::log(sig_nxt);
+                const double h      = t_next - t;   /* > 0 */
+                const double h0     = t - t_prev;   /* > 0 */
+                const double e      = std::exp(-h);
+                const double J0     = 1.0 - e;                                  /* int e^-u du */
+                const double J1     = (h < 1e-4)
+                    ? (h * h * (0.5 - h * (1.0 / 3.0 - h * 0.125)))             /* int u e^-u du */
+                    : (1.0 - (1.0 + h) * e);
+                const double J2     = (h < 1e-4)
+                    ? (h * h * h * (1.0 / 3.0 - h * 0.25 + h * h * 0.1))        /* int u^2 e^-u du */
+                    : (2.0 - (h * h + 2.0 * h + 2.0) * e);
+                if (step_idx >= 2) {
+                    const double sig_prev2 = sigmas[step_idx - 2];
+                    if (!std::isfinite(sig_prev2) || sig_prev2 <= sig_prev) return -2;
+                    const double h1 = t_prev + std::log(sig_prev2); /* = t_prev - (-log sig_prev2) > 0 */
+                    const double dA = h0 * (h0 + h1);
+                    const double a0 = 1.0 / dA;
+                    const double b0 = (2.0 * h0 + h1) / dA;
+                    const double a1 = -1.0 / (h0 * h1);
+                    const double b1 = -(h0 + h1) / (h0 * h1);
+                    const double a2 = 1.0 / (h1 * (h0 + h1));
+                    const double b2 = h0 / (h1 * (h0 + h1));
+                    p.c_x  = e;
+                    p.c_d0 = a0 * J2 + (-2.0 * h * a0 - b0) * J1 + (a0 * h * h + b0 * h + 1.0) * J0;
+                    p.c_d1 = a1 * J2 + (-2.0 * h * a1 - b1) * J1 + (a1 * h * h + b1 * h + 0.0) * J0;
+                    p.c_d2 = a2 * J2 + (-2.0 * h * a2 - b2) * J1 + (a2 * h * h + b2 * h + 0.0) * J0;
+                } else {
+                    /* Two-point fallback: identical to the RES-2M / DPM++(2M) weight structure. */
+                    const double p1 = phi1_neg(h);
+                    const double p2 = phi2_neg(h);
+                    const double c2 = -h0 / h; /* < 0 */
+                    const double b2 = p2 / c2;
+                    const double b1 = p1 - b2;
+                    p.c_x  = e;
+                    p.c_d0 = h * b1;
+                    p.c_d1 = h * b2;
                 }
                 break;
             }
@@ -1846,7 +1977,8 @@ FDIT_API int32_t fdit_sampler_state_create(
 
         const bool need_cur = (cfg->sampler_type != FDIT_SAMPLER_EULER);
         const bool need_h1  = (cfg->sampler_type != FDIT_SAMPLER_EULER);
-        const bool need_h2  = (cfg->sampler_type == FDIT_SAMPLER_ER_SDE && cfg->er_sde_max_stage >= 3);
+        const bool need_h2  = ((cfg->sampler_type == FDIT_SAMPLER_ER_SDE && cfg->er_sde_max_stage >= 3) ||
+                               cfg->sampler_type == FDIT_SAMPLER_RES_3S);
         if (need_cur) {
             if (st->buf_cur.alloc(nb) != cudaSuccess) return -3;
             st->p_cur = static_cast<float*>(st->buf_cur.ptr);
@@ -1949,6 +2081,68 @@ FDIT_API int32_t fdit_sampler_step(
             std::swap(state->p_h1, state->p_cur);
             state->history_len = std::min(state->history_len + 1, 1);
             return 0;
+        }
+
+        if (state->cfg.sampler_type == FDIT_SAMPLER_HEUN_PP) {
+            /* P0 fix: honor plan.needs_second_stage. The terminal step (sig_nxt == 0.0) is a
+             * 1-NFE velocity Euler finish (c_x = 1, c_d0 = -sig_cur) with NO second stage --
+             * running the predictor-corrector there would demand x_stage_out and fail (-1). */
+            if (!plan.needs_second_stage) {
+                return fdit_sampler_affine_step_f32(
+                    x_f32, x_f32, static_cast<float>(plan.c_x),
+                    v_ptr, v_is_bf16, static_cast<float>(plan.c_d0),
+                    nullptr, 0.0f, nullptr, 0.0f, nullptr, 0.0f,
+                    spatial_mask_f32, mask_hw, channels, x_next_bf16, n, stream);
+            }
+            /* Heun++ predictor-corrector in VELOCITY space: stage 0 saves v_cur and writes the
+             * predicted endpoint x_pred into x_stage_out; stage 1 evaluates v_pred there and
+             * averages both velocities (plan.c_d0 == plan.c_d1 == h/2). */
+            if (!x_stage_out_f32 || x_stage_out_f32 == x_f32) return -1;
+            size_t f32_b = 0;
+            if (!check_n_bytes(n, sizeof(float), f32_b)) return -2;
+            if (ptr_ranges_overlap(x_f32, f32_b, x_stage_out_f32, f32_b)) return -2;
+            if (stage_idx == 0) {
+                /* v_cur -> p_h1 (affine c_x=0 trick), then x_pred = x + h * v_cur. */
+                rc = fdit_sampler_affine_step_f32(
+                    x_f32, state->p_h1, 0.0f,
+                    v_ptr, v_is_bf16, 1.0f,
+                    nullptr, 0.0f, nullptr, 0.0f, nullptr, 0.0f,
+                    nullptr, 0, 0, nullptr, n, stream);
+                if (rc != 0) return rc;
+                /* P1 fix: stage 0 must also emit the optional fused BF16 endpoint output
+                 * (API contract: "writes midpoint into x_stage_out_f32 ... and optional
+                 * x_next_bf16"), not nullptr. */
+                rc = fdit_sampler_affine_step_f32(
+                    x_f32, x_stage_out_f32, static_cast<float>(plan.c_x),
+                    state->p_h1, 0, static_cast<float>(plan.c_d0),
+                    nullptr, 0.0f, nullptr, 0.0f, nullptr, 0.0f,
+                    spatial_mask_f32, mask_hw, channels, x_next_bf16, n, stream);
+                if (rc != 0) return rc;
+                state->mid_pending = true;
+                state->mid_step    = step_idx;
+                return 0;
+            } else {
+                if (!state->mid_pending || state->mid_step != step_idx) return -5;
+                /* v_pred(x_pred, sig_nxt) -> p_cur, then x_next = x + (h/2)(v_cur + v_pred). */
+                rc = fdit_sampler_affine_step_f32(
+                    x_stage_out_f32, state->p_cur, 0.0f,
+                    v_ptr, v_is_bf16, 1.0f,
+                    nullptr, 0.0f, nullptr, 0.0f, nullptr, 0.0f,
+                    nullptr, 0, 0, nullptr, n, stream);
+                if (rc != 0) return rc;
+                rc = fdit_sampler_affine_step_f32(
+                    x_f32, x_f32, static_cast<float>(plan.c_x),
+                    state->p_h1, 0, static_cast<float>(plan.c_d0),
+                    state->p_cur, static_cast<float>(plan.c_d1),
+                    nullptr, 0.0f, nullptr, 0.0f,
+                    spatial_mask_f32, mask_hw, channels, x_next_bf16, n, stream);
+                if (rc != 0) return rc;
+                std::swap(state->p_h1, state->p_cur);
+                state->history_len = std::min(state->history_len + 1, 1);
+                state->mid_pending = false;
+                state->mid_step    = -1;
+                return 0;
+            }
         }
 
         /* 2-stage flow (RES_2S or RES_2M step-0 bootstrap). */
