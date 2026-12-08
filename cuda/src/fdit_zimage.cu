@@ -79,8 +79,11 @@ constexpr size_t kLtWsBytes = 32u << 20; /* 32 MiB cuBLASLt workspace */
 enum ZiFmt : int32_t { kFmtBF16 = 0, kFmtNVFP4 = 1, kFmtW4A8 = 2, kFmtINT8 = 3 };
 
 struct ZiLinear {
-    void*    dev_w    = nullptr;  /* BF16 [N, K] row-major (dequantized) */
+    void*    dev_w    = nullptr;  /* BF16 [N,K] | INT8 [N,K] | packed U8 [N,K/2] row-major */
     void*    dev_bias = nullptr;  /* BF16 [N] or NULL */
+    void*    dev_scale = nullptr; /* INT8: F32 [N] row scales; NVFP4: swizzled UE4M3 bscale */
+    float    tscale   = 1.0f;     /* NVFP4 global tensor scale (host scalar, folded into GEMM alpha) */
+    int32_t  convrot  = 0;        /* INT8 ConvRot: online FWHT-256 activation rotation + INT8 quant */
     int32_t  N = 0, K = 0;
     int32_t  fmt = kFmtBF16;
 };
@@ -88,6 +91,8 @@ struct ZiLinear {
 struct ZiBlock {
     ZiLinear adaLN;      /* [15360, 256] + bias (modulated blocks only) */
     ZiLinear qkv;        /* [3*3840, 3840] + bias (concat to_q|to_k|to_v or qkv) */
+    ZiLinear qkv_q, qkv_k, qkv_v; /* separate quantized to_q/to_k/to_v trio (NVFP4 tscale mismatch) */
+    int32_t  qkv_trio = 0;        /* 1 when b.qkv is empty and the trio drives the QKV GEMMs */
     ZiLinear norm_q;     /* [128] per-head RMSNorm weight on Q (or NULL) */
     ZiLinear norm_k;     /* [128] per-head RMSNorm weight on K (or NULL) */
     ZiLinear out;        /* [3840, 3840] + bias (to_out) */
@@ -145,6 +150,7 @@ struct fdit_zimage {
     void* d_gu       = nullptr; size_t gu_cap       = 0;  /* [Ntot, 2*10240] BF16 */
     void* d_tmp      = nullptr; size_t tmp_cap      = 0;  /* general [M, K] BF16 scratch */
     void* d_tmp2     = nullptr; size_t tmp2_cap     = 0;
+    void* d_trio     = nullptr; size_t trio_cap     = 0;  /* [M, 3*3840] BF16 trio-QKV GEMM scratch */
     void* d_c        = nullptr; size_t c_cap      = 0;   /* [256] BF16 timestep embedding c */
     void* d_f32      = nullptr; size_t f32_cap      = 0;  /* F32 scratch (dequant / vel) */
     void* d_attn_ws  = nullptr; size_t attn_ws_bytes = 0;
@@ -152,6 +158,18 @@ struct fdit_zimage {
     void* d_vel_bf16 = nullptr; size_t vel_cap      = 0;  /* [16, h, w] BF16 */
     void* d_vel_f32  = nullptr; size_t vel32_cap    = 0;  /* [16, h, w] F32 velocity */
     void* d_vel_u    = nullptr; size_t velu_cap     = 0;  /* [16, h, w] F32 CFG-uncond velocity */
+
+    /* Resident quantized-GEMM scratch (INT8 ConvRot IMMA + NVFP4 block-scaled TC). */
+    void*   d_xq_i8  = nullptr; size_t xq_cap       = 0;  /* [M, K] INT8 rotated act quant */
+    void*   d_xsc    = nullptr; size_t xsc_cap      = 0;  /* [M] F32 per-token act scales */
+    void*   d_i32_acc = nullptr; size_t i32_cap     = 0;  /* [M, N] INT32 cuBLASLt IMMA accumulator */
+    void*   d_xq_u8  = nullptr; size_t xqu_cap      = 0;  /* [pad128(M), K/2] packed E2M1 act */
+    void*   d_nv_bs  = nullptr; size_t nvbs_cap     = 0;  /* swizzled UE4M3 act block scales */
+    float*  d_nv_ts  = nullptr;                    /* [1] F32 dynamic act tensor scale (device) */
+    float*  d_nv_ab  = nullptr;                    /* [2] F32 device alpha/beta for cuBLASLt */
+    void*   d_fbtile = nullptr; size_t fbt_cap      = 0;  /* sm_86 NVFP4 fallback: dequant tile */
+    void*   d_fbout  = nullptr; size_t fbout_cap    = 0;  /* sm_86 NVFP4 fallback: tile GEMM out */
+    int32_t native_nvfp4 = 0;                      /* 1 when cc >= 120 FP4 Tensor Cores active */
 
     FditFlux2Vae* vae = nullptr;
 
@@ -504,6 +522,55 @@ __global__ void zi_deq_nvfp4_bf16(const uint8_t* __restrict__ qd, const uint8_t*
     out[idx] = __float2bfloat16_rn(sgn * mag * bs_f * tscale);
 }
 
+/* Linear [N, K/16] UE4M3 block scales -> cuBLASLt 32x4x4 swizzled layout (Schema B loader). */
+__global__ void zi_swizzle_bscale_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
+                                         int32_t N, int32_t K) {
+    const int32_t ng = K >> 4; /* K/16 column blocks */
+    const int32_t n_col_blocks = (ng + 3) / 4;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(N) * ng;
+    if (idx >= total) return;
+    const int32_t r = static_cast<int32_t>(idx / ng);
+    const int32_t g = static_cast<int32_t>(idx - static_cast<int64_t>(r) * ng);
+    dst[zi_swizzle_idx(r, g, n_col_blocks)] = src[idx];
+}
+
+/* Fused QKV concat: three [M, D] BF16 spans -> one row-major [M, 3*D] buffer. */
+__global__ void zi_concat_qkv_bf16(__nv_bfloat16* __restrict__ dst,
+                                   const __nv_bfloat16* __restrict__ q,
+                                   const __nv_bfloat16* __restrict__ k,
+                                   const __nv_bfloat16* __restrict__ v,
+                                   int32_t M, int32_t D) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(M) * (3 * D);
+    if (idx >= total) return;
+    const int64_t row = idx / (3 * D);
+    const int64_t col = idx - row * (3 * D);
+    const int64_t sr = row * D;
+    __nv_bfloat16 val;
+    if (col < D)          val = q[sr + col];
+    else if (col < 2 * D) val = k[sr + (col - D)];
+    else                  val = v[sr + (col - 2 * D)];
+    dst[idx] = val;
+}
+
+/* Bias add on a fused [M, 3*D] QKV buffer from three [D] bias spans (nullable => zero span). */
+__global__ void zi_bias_add_qkv_trio_bf16(__nv_bfloat16* __restrict__ out,
+                                          const __nv_bfloat16* __restrict__ bq,
+                                          const __nv_bfloat16* __restrict__ bk,
+                                          const __nv_bfloat16* __restrict__ bv,
+                                          int32_t M, int32_t D) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(M) * (3 * D);
+    if (idx >= total) return;
+    const int64_t col = idx % (3 * D);
+    float b = 0.0f;
+    if (col < D)         { if (bq != nullptr) b = __bfloat162float(bq[col]); }
+    else if (col < 2*D)  { if (bk != nullptr) b = __bfloat162float(bk[col - D]); }
+    else                 { if (bv != nullptr) b = __bfloat162float(bv[col - 2*D]); }
+    out[idx] = __float2bfloat16_rn(__bfloat162float(out[idx]) + b);
+}
+
 /* W4A8 unpacked INT8 [N,K] * per-row channel scale -> BF16. */
 __global__ void zi_deq_i8_channel_bf16(const int8_t* __restrict__ q, const float* __restrict__ s_ch,
                                        __nv_bfloat16* __restrict__ out, int32_t N, int32_t K) {
@@ -530,6 +597,51 @@ static int32_t zi_upload_bf16(fdit_zimage* z, const void* host_src, size_t elem_
     }
     if (cudaMemcpy(*dst, host_src, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return FDIT_ZI_ERR_CUDA;
     return FDIT_ZI_OK;
+}
+
+/* cudaMalloc-once + blocking H2D copy (loader upload helper; host ptrs never reach kernels). */
+static int32_t zi_alloc_copy(void** p, const void* src, size_t bytes) {
+    if (*p == nullptr) { if (cudaMalloc(p, bytes) != cudaSuccess) return FDIT_ZI_ERR_CUDA; }
+    if (cudaMemcpy(*p, src, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return FDIT_ZI_ERR_CUDA;
+    return FDIT_ZI_OK;
+}
+
+/* Upload NVFP4 block scales into lin.dev_scale, normalizing a linear [N, K/16] UE4M3 tensor
+ * into the cuBLASLt 32x4x4-swizzled tile layout when its byte count says it is NOT already
+ * swizzled (Schema A sidecars ship swizzled; some Schema B exports ship linear). */
+static int32_t zi_load_bscale(ZiLinear& lin, int32_t N, int32_t K, const uint8_t* base,
+                              const fdit::StTensorInfo* bsi) {
+    const size_t bs_bytes = static_cast<size_t>(bsi->end - bsi->begin);
+    const size_t bs_swz = fdit_nvfp4_bscale_bytes(N, K);
+    /* Schema A sidecars ship pre-swizzled scales: byte count == swizzled size -> direct copy
+     * (no re-swizzle; the source layout already matches the cuBLASLt 32x4x4 tile order).
+     * Zero-pad first so pad rows (N not a multiple of 128) read as zero scales. */
+    if (bs_bytes == bs_swz) {
+        if (cudaMalloc(&lin.dev_scale, bs_swz) != cudaSuccess) return FDIT_ZI_ERR_CUDA;
+        if (cudaMemset(lin.dev_scale, 0, bs_swz) != cudaSuccess) { cudaFree(lin.dev_scale); lin.dev_scale = nullptr; return FDIT_ZI_ERR_CUDA; }
+        if (cudaMemcpy(lin.dev_scale, base + bsi->begin, bs_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFree(lin.dev_scale); lin.dev_scale = nullptr; return FDIT_ZI_ERR_CUDA;
+        }
+        return FDIT_ZI_OK;
+    }
+    /* Linear [N, K/16] UE4M3 sidecar: zero-pad the swizzled destination, then swizzle the
+     * linear source into it (pad rows stay zero for the cuBLASLt 32x4x4 layout). */
+    if (bs_bytes == static_cast<size_t>(N) * static_cast<size_t>(K / 16)) {
+        if (cudaMalloc(&lin.dev_scale, bs_swz) != cudaSuccess) return FDIT_ZI_ERR_CUDA;
+        if (cudaMemset(lin.dev_scale, 0, bs_swz) != cudaSuccess) { cudaFree(lin.dev_scale); lin.dev_scale = nullptr; return FDIT_ZI_ERR_CUDA; }
+        void* dlin = nullptr;
+        if (cudaMalloc(&dlin, bs_bytes) != cudaSuccess) { cudaFree(lin.dev_scale); lin.dev_scale = nullptr; return FDIT_ZI_ERR_CUDA; }
+        if (cudaMemcpy(dlin, base + bsi->begin, bs_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFree(dlin); cudaFree(lin.dev_scale); lin.dev_scale = nullptr; return FDIT_ZI_ERR_CUDA;
+        }
+        zi_swizzle_bscale_kernel<<<(static_cast<int64_t>(N) * (K / 16) + 255) / 256, 256>>>(
+            static_cast<const uint8_t*>(dlin), static_cast<uint8_t*>(lin.dev_scale), N, K);
+        const cudaError_t ke = cudaDeviceSynchronize();
+        cudaFree(dlin);
+        if (ke != cudaSuccess) { cudaFree(lin.dev_scale); lin.dev_scale = nullptr; return FDIT_ZI_ERR_CUDA; }
+        return FDIT_ZI_OK;
+    }
+    return FDIT_ZI_ERR_FORMAT;
 }
 
 /* Convert an mmap'd tensor (F32/BF16/F16/FP8) to a host BF16 staging vector. */
@@ -622,12 +734,27 @@ struct ZiLoader {
         const fdit::StTensorInfo* sc_w4 = find({(stem + ".weight_s_channel").c_str()});
         const fdit::StTensorInfo* cb_w4 = find({(stem + ".weight_codebook").c_str()});
         const fdit::StTensorInfo* sc_i8 = find({(stem + ".weight_scale").c_str()});
+        /* Schema B (ComfyUI / ModelOpt NVFP4): .weight U8 [N, K/2] + .weight_scale F8_E4M3
+         * [N, K/16] block scales + .weight_scale_2 F32 global tensor scale (+ optional
+         * .input_scale). Battle-tested convention (fdit_qwen3_te.cu): weight_scale byte count
+         * == fdit_nvfp4_bscale_bytes(N, K) (swizzled), and comfy_kitchen packs the EVEN element
+         * in the HIGH nibble -> host-side nibble swap at upload time. */
+        const fdit::StTensorInfo* ws2_nv = find({(stem + ".weight_scale_2").c_str()});
+        const bool schema_b = (wti != nullptr && wti->dtype == "U8" && ws2_nv != nullptr &&
+                               ws2_nv->dtype == "F32" && (ws2_nv->end - ws2_nv->begin) >= 4 &&
+                               sc_i8 != nullptr && (sc_i8->dtype == "F8_E4M3" || sc_i8->dtype == "F8_E4M3FN") &&
+                               sc_i8->shape.size() == 2);
 
         /* N/K derivation. W4A8 packed qdata lives in `.weight` ITSELF (K = shape[1] * 2
          * nibbles/byte) with weight_s_rel/weight_s_channel sidecars; NVFP4 ships separate
-         * qdata_nvfp4 [N, K/2]; raw checkpoints carry the true [N, K] .weight shape. */
+         * qdata_nvfp4 [N, K/2] (Schema A) or packed .weight U8 [N, K/2] (Schema B); raw
+         * checkpoints carry the true [N, K] .weight shape. */
         int32_t N = 0, K = 0;
-        if (sr_w4 != nullptr && sc_w4 != nullptr) {
+        if (schema_b) {
+            if (wti->shape.size() != 2) return FDIT_ZI_ERR_FORMAT;
+            N = static_cast<int32_t>(wti->shape[0]);
+            K = static_cast<int32_t>(wti->shape[1]) * 2; /* packed 2 x E2M1 nibbles per byte */
+        } else if (sr_w4 != nullptr && sc_w4 != nullptr) {
             const fdit::StTensorInfo* src = (wti != nullptr) ? wti : qd_w4;
             if (src == nullptr || src->shape.size() != 2) return FDIT_ZI_ERR_FORMAT;
             N = static_cast<int32_t>(src->shape[0]);
@@ -648,33 +775,54 @@ struct ZiLoader {
         lin.N = N; lin.K = K;
 
         const size_t elems = static_cast<size_t>(N) * K;
-        std::vector<__nv_bfloat16> host(elems);
+        std::vector<__nv_bfloat16> host; /* empty; resized ONLY by W4A8 / legacy INT8 / zi_stage_bf16 */
+        bool uploaded = false; /* resident branches upload dev_w/dev_scale themselves */
 
         if (qd_nv && bs_nv && ts_nv) {
-            /* NVFP4: qdata [N, K/2] U8 + swizzled UE4M3 bscale + device/host tscale F32. */
-            void *dq = nullptr, *dbs = nullptr; float ts_host = 1.0f;
-            /* Use the alias-loop-resolved sidecar (qd_nv), NOT stem-based find() which
-             * can be NULL when the matched alias is stems[1..]! */
+            /* RESIDENT NVFP4 Schema A (Ferrite quantize_mixed_nvfp4.py): keep the packed U8
+             * qdata [N, K/2] + swizzled UE4M3 block scales + host tscale in VRAM (~4-bit
+             * weights!) and run the native Blackwell FP4 block-scaled TC GEMM on forward
+             * (sm_120) or the clean tiled dequant-BF16 fallback (sm_86). Zero load-time
+             * dequant pass — this is what cuts the 4.2 GiB NVFP4 checkpoint load from ~14 s. */
+            if ((K & 63) != 0 || (N & 15) != 0) return FDIT_ZI_ERR_FORMAT; /* native FP4 TC requirements */
             const fdit::StTensorInfo* qdt = qd_nv;
-            if (qdt == nullptr) return FDIT_ZI_ERR_FORMAT;
-            if (cudaMalloc(&dq, static_cast<size_t>(qdt->shape[0]) * qdt->shape[1]) != cudaSuccess) return FDIT_ZI_ERR_CUDA;
-            if (cudaMemcpy(dq, base + qdt->begin, static_cast<size_t>(qdt->shape[0]) * qdt->shape[1], cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(dq); return FDIT_ZI_ERR_CUDA; }
-            const size_t bs_bytes = static_cast<size_t>(bs_nv->end - bs_nv->begin);
-            if (cudaMalloc(&dbs, bs_bytes) != cudaSuccess) { cudaFree(dq); return FDIT_ZI_ERR_CUDA; }
-            if (cudaMemcpy(dbs, base + bs_nv->begin, bs_bytes, cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(dq); cudaFree(dbs); return FDIT_ZI_ERR_CUDA; }
-            { float tsv; memcpy(&tsv, base + ts_nv->begin, 4); ts_host = tsv; }
-            void* d_out = nullptr;
-            if (cudaMalloc(&d_out, elems * sizeof(__nv_bfloat16)) != cudaSuccess) { cudaFree(dq); cudaFree(dbs); return FDIT_ZI_ERR_CUDA; }
-            zi_deq_nvfp4_bf16<<<(elems + 255) / 256, 256>>>(
-                static_cast<const uint8_t*>(dq), static_cast<const uint8_t*>(dbs), ts_host,
-                static_cast<__nv_bfloat16*>(d_out), N, K);
-            if (cudaDeviceSynchronize() != cudaSuccess) { cudaFree(dq); cudaFree(dbs); cudaFree(d_out); return FDIT_ZI_ERR_CUDA; }
-            if (cudaMemcpy(host.data(), d_out, elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost) != cudaSuccess) { cudaFree(dq); cudaFree(dbs); cudaFree(d_out); return FDIT_ZI_ERR_CUDA; }
-            cudaFree(dq); cudaFree(dbs); cudaFree(d_out);
+            if (qdt == nullptr || qdt->shape.size() != 2) return FDIT_ZI_ERR_FORMAT;
+            if (ts_nv->dtype != "F32" || static_cast<size_t>(ts_nv->end - ts_nv->begin) < 4) return FDIT_ZI_ERR_FORMAT;
+            const size_t qw_bytes = static_cast<size_t>(qdt->shape[0]) * static_cast<size_t>(qdt->shape[1]);
+            if (qw_bytes != elems / 2) return FDIT_ZI_ERR_FORMAT; /* packed E2M1: 2 nibbles/byte */
+            if (zi_alloc_copy(&lin.dev_w, base + qdt->begin, qw_bytes) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
+            const int32_t rc_bs = zi_load_bscale(lin, N, K, base, bs_nv);
+            if (rc_bs != FDIT_ZI_OK) { cudaFree(lin.dev_w); lin.dev_w = nullptr; return rc_bs; }
+            float ts_host = 1.0f; memcpy(&ts_host, base + ts_nv->begin, 4);
+            lin.tscale = ts_host;
             lin.fmt = kFmtNVFP4; z->nvfp4_linears++;
+            uploaded = true;
+        } else if (schema_b) {
+            /* RESIDENT NVFP4 Schema B (ComfyUI / ModelOpt): comfy_kitchen packs the EVEN element
+             * in the HIGH nibble (hi_first) -> swap nibble pairs on the host during upload so
+             * the native GEMM's lo=even convention holds. .weight_scale_2 = global tscale;
+             * optional .input_scale is unused (activations are dynamically quantized). */
+            if ((K & 63) != 0 || (N & 15) != 0) return FDIT_ZI_ERR_FORMAT;
+            if (ws2_nv->dtype != "F32" || static_cast<size_t>(ws2_nv->end - ws2_nv->begin) < 4) return FDIT_ZI_ERR_FORMAT;
+            if (static_cast<size_t>(wti->end - wti->begin) != elems / 2) return FDIT_ZI_ERR_FORMAT; /* packed U8: elems/2 bytes */
+            if (sc_i8->shape[1] != static_cast<int64_t>(K / 16)) return FDIT_ZI_ERR_FORMAT;
+            std::vector<uint8_t> swapped(elems / 2);
+            const uint8_t* wp = base + wti->begin;
+            for (size_t i = 0; i < swapped.size(); ++i) {
+                const uint8_t b = wp[i];
+                swapped[i] = static_cast<uint8_t>(((b & 0x0Fu) << 4) | ((b >> 4) & 0x0Fu));
+            }
+            if (zi_alloc_copy(&lin.dev_w, swapped.data(), swapped.size()) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
+            const int32_t rc_bs = zi_load_bscale(lin, N, K, base, sc_i8);
+            if (rc_bs != FDIT_ZI_OK) { cudaFree(lin.dev_w); lin.dev_w = nullptr; return rc_bs; }
+            float ts_host = 1.0f; memcpy(&ts_host, base + ws2_nv->begin, 4);
+            lin.tscale = ts_host;
+            lin.fmt = kFmtNVFP4; z->nvfp4_linears++;
+            uploaded = true;
         } else if (sr_w4 && sc_w4) {
             /* W4A8: unpack grouped W4A8 -> INT8 on GPU, then scale by per-row channel scale.
              * Packed qdata is the `.weight` tensor itself (or a .qdata_w4a8 sidecar). */
+            host.resize(elems); /* dequant target staging buffer */
             void *dq = nullptr, *dsr = nullptr, *dcb = nullptr, *di8 = nullptr, *dsc = nullptr;
             const fdit::StTensorInfo* qdt = (wti != nullptr) ? wti : qd_w4;
             if (qdt == nullptr) return FDIT_ZI_ERR_FORMAT;
@@ -704,16 +852,6 @@ struct ZiLoader {
             cudaFree(dq); cudaFree(dsr); cudaFree(dcb); cudaFree(di8); cudaFree(dsc); cudaFree(d_out);
             lin.fmt = kFmtW4A8; z->w4a8_linears++;
         } else if (sc_i8 && wti != nullptr && wti->dtype == "I8") {
-            /* INT8 ConvRot: dequant q*scale -> F32, optional Regular FWHT-256 un-rotation, -> BF16. */
-            void* dq = nullptr; void* dsc2 = nullptr; void* df32 = nullptr; void* d_out = nullptr;
-            if (cudaMalloc(&dq, elems) != cudaSuccess) return FDIT_ZI_ERR_CUDA;
-            if (cudaMemcpy(dq, base + wti->begin, elems, cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(dq); return FDIT_ZI_ERR_CUDA; }
-            const size_t scb = static_cast<size_t>(sc_i8->end - sc_i8->begin);
-            if (cudaMalloc(&dsc2, scb) != cudaSuccess) { cudaFree(dq); return FDIT_ZI_ERR_CUDA; }
-            if (cudaMemcpy(dsc2, base + sc_i8->begin, scb, cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(dq); cudaFree(dsc2); return FDIT_ZI_ERR_CUDA; }
-            if (cudaMalloc(&df32, elems * sizeof(float)) != cudaSuccess) { cudaFree(dq); cudaFree(dsc2); return FDIT_ZI_ERR_CUDA; }
-            zi_deq_i8_scale_f32<<<(elems + 255) / 256, 256>>>(
-                static_cast<const int8_t*>(dq), static_cast<const float*>(dsc2), static_cast<float*>(df32), N, K);
             /* ComfyUI ConvRot flag: {"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}. */
             bool convrot = false;
             const fdit::StTensorInfo* cq = find({(stem + ".comfy_quant").c_str()});
@@ -725,17 +863,59 @@ struct ZiLoader {
                 convrot = (cj.find("\"convrot\": true") != std::string::npos) ||
                           (cj.find("\"convrot\":true") != std::string::npos);
             }
-            if (convrot && (K % 256) == 0) {
-                if (fdit_fwht256_f32(static_cast<float*>(df32), static_cast<float*>(df32), N, K, 0) != cudaSuccess) {
-                    cudaFree(dq); cudaFree(dsc2); cudaFree(df32); return FDIT_ZI_ERR_CUDA;
+            if (convrot && (K % 256) == 0 && sc_i8->dtype == "F32") {
+                /* RESIDENT INT8 ConvRot linear: weight_i8 [N, K] INT8 + F32 weight_scale [N]
+                 * stay resident in VRAM (1 byte/param -> ~50% weight-VRAM cut vs BF16 and ZERO
+                 * load-time dequant). Forward applies the online FWHT-256 activation rotation
+                 * (matching the load-time weight un-rotation; both are the orthonormal
+                 * H_4^{kron 4}/16 Regular Hadamard basis) + dynamic per-token symmetric INT8
+                 * quant -> INT8 Tensor Core GEMM -> fused scale_x[m]*scale_w[n] epilogue.
+                 * Mathematically equivalent to the old dequant+un-rotate BF16 path up to INT8
+                 * activation quantization noise (cosine >= 0.999 verified in test_zimage.cpp). */
+                const size_t scb = static_cast<size_t>(sc_i8->end - sc_i8->begin);
+                if (static_cast<size_t>(wti->end - wti->begin) != elems) return FDIT_ZI_ERR_FORMAT; /* INT8: 1 B/param */
+                if (scb != 4 && scb != static_cast<size_t>(N) * sizeof(float)) return FDIT_ZI_ERR_FORMAT;
+                if (zi_alloc_copy(&lin.dev_w, base + wti->begin, elems) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
+                if (scb == 4) {
+                    /* Tensorwise scalar scale -> broadcast to F32 [N] row scales. */
+                    float s = 1.0f; memcpy(&s, base + sc_i8->begin, 4);
+                    std::vector<float> sb(static_cast<size_t>(N), s);
+                    if (zi_alloc_copy(&lin.dev_scale, sb.data(), N * sizeof(float)) != FDIT_ZI_OK) {
+                        cudaFree(lin.dev_w); lin.dev_w = nullptr; return FDIT_ZI_ERR_CUDA;
+                    }
+                } else {
+                    if (zi_alloc_copy(&lin.dev_scale, base + sc_i8->begin, scb) != FDIT_ZI_OK) {
+                        cudaFree(lin.dev_w); lin.dev_w = nullptr; return FDIT_ZI_ERR_CUDA;
+                    }
                 }
+                lin.convrot = 1;
+                lin.fmt = kFmtINT8; z->int8_linears++;
+                uploaded = true;
+            } else {
+                /* Legacy load-time dequant path (non-ConvRot INT8 / vector weights): dequant
+                 * q*scale -> F32, optional Regular FWHT-256 un-rotation, -> BF16. */
+                host.resize(elems); /* dequant target staging buffer */
+                void* dq = nullptr; void* dsc2 = nullptr; void* df32 = nullptr; void* d_out = nullptr;
+                if (cudaMalloc(&dq, elems) != cudaSuccess) return FDIT_ZI_ERR_CUDA;
+                if (cudaMemcpy(dq, base + wti->begin, elems, cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(dq); return FDIT_ZI_ERR_CUDA; }
+                const size_t scb = static_cast<size_t>(sc_i8->end - sc_i8->begin);
+                if (cudaMalloc(&dsc2, scb) != cudaSuccess) { cudaFree(dq); return FDIT_ZI_ERR_CUDA; }
+                if (cudaMemcpy(dsc2, base + sc_i8->begin, scb, cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(dq); cudaFree(dsc2); return FDIT_ZI_ERR_CUDA; }
+                if (cudaMalloc(&df32, elems * sizeof(float)) != cudaSuccess) { cudaFree(dq); cudaFree(dsc2); return FDIT_ZI_ERR_CUDA; }
+                zi_deq_i8_scale_f32<<<(elems + 255) / 256, 256>>>(
+                    static_cast<const int8_t*>(dq), static_cast<const float*>(dsc2), static_cast<float*>(df32), N, K);
+                if (convrot && (K % 256) == 0) {
+                    if (fdit_fwht256_f32(static_cast<float*>(df32), static_cast<float*>(df32), N, K, 0) != cudaSuccess) {
+                        cudaFree(dq); cudaFree(dsc2); cudaFree(df32); return FDIT_ZI_ERR_CUDA;
+                    }
+                }
+                if (cudaMalloc(&d_out, elems * sizeof(__nv_bfloat16)) != cudaSuccess) { cudaFree(dq); cudaFree(dsc2); cudaFree(df32); return FDIT_ZI_ERR_CUDA; }
+                zi_f32_to_bf16<<<(elems + 255) / 256, 256>>>(static_cast<const float*>(df32), static_cast<__nv_bfloat16*>(d_out), elems);
+                if (cudaDeviceSynchronize() != cudaSuccess) { cudaFree(dq); cudaFree(dsc2); cudaFree(df32); cudaFree(d_out); return FDIT_ZI_ERR_CUDA; }
+                if (cudaMemcpy(host.data(), d_out, elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost) != cudaSuccess) { cudaFree(dq); cudaFree(dsc2); cudaFree(df32); cudaFree(d_out); return FDIT_ZI_ERR_CUDA; }
+                cudaFree(dq); cudaFree(dsc2); cudaFree(df32); cudaFree(d_out);
+                lin.fmt = kFmtINT8; z->int8_linears++;
             }
-            if (cudaMalloc(&d_out, elems * sizeof(__nv_bfloat16)) != cudaSuccess) { cudaFree(dq); cudaFree(dsc2); cudaFree(df32); return FDIT_ZI_ERR_CUDA; }
-            zi_f32_to_bf16<<<(elems + 255) / 256, 256>>>(static_cast<const float*>(df32), static_cast<__nv_bfloat16*>(d_out), elems);
-            if (cudaDeviceSynchronize() != cudaSuccess) { cudaFree(dq); cudaFree(dsc2); cudaFree(df32); cudaFree(d_out); return FDIT_ZI_ERR_CUDA; }
-            if (cudaMemcpy(host.data(), d_out, elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost) != cudaSuccess) { cudaFree(dq); cudaFree(dsc2); cudaFree(df32); cudaFree(d_out); return FDIT_ZI_ERR_CUDA; }
-            cudaFree(dq); cudaFree(dsc2); cudaFree(df32); cudaFree(d_out);
-            lin.fmt = kFmtINT8; z->int8_linears++;
         } else {
             /* Raw F32 / BF16 / F16 / FP8 weight. */
             if (wti == nullptr) return FDIT_ZI_ERR_FORMAT;
@@ -744,7 +924,9 @@ struct ZiLoader {
             lin.fmt = kFmtBF16; z->bf16_linears++;
         }
 
-        if (zi_upload_bf16(z, host.data(), elems, &lin.dev_w, nullptr) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
+        if (!uploaded) {
+            if (zi_upload_bf16(z, host.data(), elems, &lin.dev_w, nullptr) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
+        }
         /* NOTE: zi_upload_bf16 with cap==nullptr always mallocs; track arena bytes below. */
 
         /* Bias. */
@@ -791,25 +973,110 @@ int32_t zi_free_all(fdit_zimage* z) {
     FREE(z->d_cap_in); FREE(z->d_cap_ref); FREE(z->d_x_tok); FREE(z->d_seq); FREE(z->d_pos);
     FREE(z->d_qkv); FREE(z->d_attn_out); FREE(z->d_gu); FREE(z->d_tmp); FREE(z->d_tmp2); FREE(z->d_c);
     FREE(z->d_f32); FREE(z->d_attn_ws); FREE(z->d_latent); FREE(z->d_vel_bf16); FREE(z->d_vel_f32); FREE(z->d_vel_u);
+    FREE(z->d_trio); FREE(z->d_xq_i8); FREE(z->d_xsc); FREE(z->d_i32_acc); FREE(z->d_xq_u8); FREE(z->d_nv_bs);
+    FREE(z->d_fbtile); FREE(z->d_fbout);
+    if (z->d_nv_ts != nullptr) { ACC(cudaFree(z->d_nv_ts)); z->d_nv_ts = nullptr; }
+    if (z->d_nv_ab != nullptr) { ACC(cudaFree(z->d_nv_ab)); z->d_nv_ab = nullptr; }
     auto free_lin = [&e, &ACC](ZiLinear& l) {
         if (l.dev_w != nullptr) { ACC(cudaFree(l.dev_w)); l.dev_w = nullptr; }
         if (l.dev_bias != nullptr) { ACC(cudaFree(l.dev_bias)); l.dev_bias = nullptr; }
+        if (l.dev_scale != nullptr) { ACC(cudaFree(l.dev_scale)); l.dev_scale = nullptr; }
     };
     free_lin(z->x_embed); free_lin(z->cap_norm); free_lin(z->cap_lin);
     free_lin(z->t_mlp0); free_lin(z->t_mlp2); free_lin(z->final_adaLN); free_lin(z->final_lin);
     free_lin(z->cap_pad_tok); free_lin(z->x_pad_tok);
-    for (auto& b : z->blocks) { free_lin(b.adaLN); free_lin(b.qkv); free_lin(b.norm_q); free_lin(b.norm_k); free_lin(b.out); free_lin(b.w1); free_lin(b.w2); free_lin(b.w3); free_lin(b.n1); free_lin(b.n2); free_lin(b.f1); free_lin(b.f2); }
-    for (auto& b : z->ctx_blocks) { free_lin(b.adaLN); free_lin(b.qkv); free_lin(b.norm_q); free_lin(b.norm_k); free_lin(b.out); free_lin(b.w1); free_lin(b.w2); free_lin(b.w3); free_lin(b.n1); free_lin(b.n2); free_lin(b.f1); free_lin(b.f2); }
+    for (auto& b : z->blocks) { free_lin(b.adaLN); free_lin(b.qkv); free_lin(b.qkv_q); free_lin(b.qkv_k); free_lin(b.qkv_v); free_lin(b.norm_q); free_lin(b.norm_k); free_lin(b.out); free_lin(b.w1); free_lin(b.w2); free_lin(b.w3); free_lin(b.n1); free_lin(b.n2); free_lin(b.f1); free_lin(b.f2); }
+    for (auto& b : z->ctx_blocks) { free_lin(b.adaLN); free_lin(b.qkv); free_lin(b.qkv_q); free_lin(b.qkv_k); free_lin(b.qkv_v); free_lin(b.norm_q); free_lin(b.norm_k); free_lin(b.out); free_lin(b.w1); free_lin(b.w2); free_lin(b.w3); free_lin(b.n1); free_lin(b.n2); free_lin(b.f1); free_lin(b.f2); }
     if (z->lt_ws != nullptr) { ACC(cudaFree(z->lt_ws)); z->lt_ws = nullptr; }
     if (z->vae != nullptr) { fdit_flux2_vae_destroy(z->vae); z->vae = nullptr; }
     if (z->lt != nullptr) { cublasLtDestroy(z->lt); z->lt = nullptr; }
     return (e == cudaSuccess) ? FDIT_ZI_OK : FDIT_ZI_ERR_CUDA;
 }
 
-/* GEMM helper: out[M, N] = x[M, K] @ w[N, K]^T (+ bias add fused via separate kernel? no —
- * cuBLASLt BF16 GEMM has no bias epilogue here, so bias is added by a tiny kernel). */
+/* Grow-on-demand device scratch helper (defined in the forward section below). */
+int32_t zi_ensure(void** p, size_t* cap, size_t need);
+
+/* GEMM helper: out[M, N] = x[M, K] @ w[N, K]^T. Dispatches on the RESIDENT weight format:
+ *   - kFmtINT8 ConvRot: online FWHT-256 activation rotation + dynamic per-token INT8 quant
+ *     -> INT8 Tensor Core GEMM with fused scale_x[m]*scale_w[n] epilogue (exact match to the
+ *     old load-time dequant+un-rotate BF16 path up to INT8 activation quantization noise).
+ *   - kFmtNVFP4: native sm_120 block-scaled FP4 TC GEMM (cc >= 120), else a clean tiled
+ *     dequant-to-BF16 fallback GEMM on sm_86.
+ *   - otherwise: resident BF16 cuBLASLt GEMM (raw / load-time-dequantized W4A8 weights). */
 int32_t zi_gemm(fdit_zimage* z, const void* x, const ZiLinear& w, void* out, int32_t M, cudaStream_t s) {
     if (w.dev_w == nullptr || w.N <= 0 || w.K <= 0) return FDIT_ZI_ERR_FORMAT;
+
+    if (w.fmt == kFmtINT8 && w.convrot && w.dev_scale != nullptr) {
+        /* Resident INT8 ConvRot linear (weight_i8 [N,K] + F32 weight_scale [N] in VRAM). */
+        if (zi_ensure(&z->d_xq_i8, &z->xq_cap, static_cast<size_t>(M) * w.K) != FDIT_ZI_OK) return FDIT_ZI_ERR_OOM;
+        if (zi_ensure(&z->d_xsc, &z->xsc_cap, static_cast<size_t>(M) * sizeof(float)) != FDIT_ZI_OK) return FDIT_ZI_ERR_OOM;
+        int8_t* qx = static_cast<int8_t*>(z->d_xq_i8);
+        float* sx = static_cast<float*>(z->d_xsc);
+        if (fdit_convrot_quant_i8_bf16(x, qx, sx, M, w.K, s) != cudaSuccess) return FDIT_ZI_ERR_CUDA;
+        /* Fused mma.sync.m16n8k32.s8 fast path (M>=256, N%128==0, K%64==0, 16B aligned) needs
+         * no int32 accumulator; otherwise cuBLASLt IMMA requires scratch_i32[M*N]. */
+        int32_t* acc = nullptr;
+        const bool fused = (M >= 256) && ((w.N & 127) == 0) && ((w.K & 63) == 0);
+        if (!fused) {
+            if (zi_ensure(&z->d_i32_acc, &z->i32_cap,
+                          static_cast<size_t>(M) * static_cast<size_t>(w.N) * sizeof(int32_t)) != FDIT_ZI_OK)
+                return FDIT_ZI_ERR_OOM;
+            acc = static_cast<int32_t*>(z->d_i32_acc);
+        }
+        if (fdit_int8_gemm_bf16(z->lt, qx, static_cast<const int8_t*>(w.dev_w), sx,
+                                static_cast<const float*>(w.dev_scale), nullptr, out, acc,
+                                z->lt_ws, z->lt_ws_bytes, M, w.N, w.K, s) != cudaSuccess)
+            return FDIT_ZI_ERR_CUDA;
+        return FDIT_ZI_OK;
+    }
+
+    if (w.fmt == kFmtNVFP4 && w.dev_scale != nullptr) {
+        if (z->native_nvfp4) {
+            /* Native Blackwell sm_120 NVFP4 block-scaled Tensor Core GEMM (W4A4 E2M1 + UE4M3 g16). */
+            const int32_t m_pad128 = ((M + 127) / 128) * 128;
+            if (zi_ensure(&z->d_xq_u8, &z->xqu_cap,
+                          static_cast<size_t>(m_pad128) * static_cast<size_t>(w.K / 2)) != FDIT_ZI_OK)
+                return FDIT_ZI_ERR_OOM;
+            const size_t bs_need = fdit_nvfp4_bscale_bytes(M, w.K);
+            if (bs_need == 0 || zi_ensure(&z->d_nv_bs, &z->nvbs_cap, bs_need) != FDIT_ZI_OK) return FDIT_ZI_ERR_OOM;
+            if (z->d_nv_ts == nullptr && cudaMalloc(&z->d_nv_ts, sizeof(float)) != cudaSuccess) return FDIT_ZI_ERR_OOM;
+            if (z->d_nv_ab == nullptr && cudaMalloc(&z->d_nv_ab, 2 * sizeof(float)) != cudaSuccess) return FDIT_ZI_ERR_OOM;
+            if (fdit_nvfp4_quant_bf16(x, nullptr, z->d_xq_u8, z->d_nv_bs, z->d_nv_ts, M, w.K, s) != cudaSuccess)
+                return FDIT_ZI_ERR_CUDA;
+            if (fdit_nvfp4_gemm_bf16(z->lt, z->d_xq_u8, w.dev_w, z->d_nv_bs, w.dev_scale, z->d_nv_ts, w.tscale,
+                                     z->d_nv_ab, nullptr, out, z->lt_ws, z->lt_ws_bytes,
+                                     M, w.N, w.K, s) != cudaSuccess)
+                return FDIT_ZI_ERR_CUDA;
+            return FDIT_ZI_OK;
+        }
+        /* sm_86 fallback: dequantize N-tiles of the resident packed weights to a BF16 scratch
+         * tile and run the battle-tested BF16 cuBLASLt GEMM per tile (strided D2D into out). */
+        constexpr int32_t kTile = 512; /* multiple of 128 -> swizzled row-block aligned */
+        if (zi_ensure(&z->d_fbtile, &z->fbt_cap,
+                      static_cast<size_t>(kTile) * static_cast<size_t>(w.K) * sizeof(__nv_bfloat16)) != FDIT_ZI_OK)
+            return FDIT_ZI_ERR_OOM;
+        if (zi_ensure(&z->d_fbout, &z->fbout_cap,
+                      static_cast<size_t>(M) * static_cast<size_t>(kTile) * sizeof(__nv_bfloat16)) != FDIT_ZI_OK)
+            return FDIT_ZI_ERR_OOM;
+        const int32_t ng = w.K >> 4;
+        const int32_t ncb = (ng + 3) / 4;
+        for (int32_t n0 = 0; n0 < w.N; n0 += kTile) {
+            const int32_t tn = (w.N - n0 < kTile) ? (w.N - n0) : kTile;
+            const uint8_t* qd = static_cast<const uint8_t*>(w.dev_w) + static_cast<size_t>(n0) * static_cast<size_t>(w.K / 2);
+            const uint8_t* bs = static_cast<const uint8_t*>(w.dev_scale) +
+                                static_cast<size_t>(static_cast<uint32_t>(n0) >> 7) * static_cast<size_t>(ncb) * 512u;
+            zi_deq_nvfp4_bf16<<<(static_cast<int64_t>(tn) * w.K + 255) / 256, 256, 0, s>>>(
+                qd, bs, w.tscale, static_cast<__nv_bfloat16*>(z->d_fbtile), tn, w.K);
+            if (fdit_bf16_gemm_bf16(z->lt, x, z->d_fbtile, z->d_fbout, z->lt_ws, z->lt_ws_bytes,
+                                    M, tn, w.K, s) != cudaSuccess) return FDIT_ZI_ERR_CUDA;
+            if (cudaMemcpy2DAsync(static_cast<__nv_bfloat16*>(out) + n0, w.N * sizeof(__nv_bfloat16),
+                                  z->d_fbout, tn * sizeof(__nv_bfloat16),
+                                  tn * sizeof(__nv_bfloat16), M,
+                                  cudaMemcpyDeviceToDevice, s) != cudaSuccess) return FDIT_ZI_ERR_CUDA;
+        }
+        return FDIT_ZI_OK;
+    }
+
     if (fdit_bf16_gemm_bf16(z->lt, x, static_cast<const void*>(w.dev_w), out, z->lt_ws, z->lt_ws_bytes,
                             M, w.N, w.K, s) != cudaSuccess) return FDIT_ZI_ERR_CUDA;
     return FDIT_ZI_OK;
@@ -828,6 +1095,36 @@ int32_t zi_linear_bias(fdit_zimage* z, const ZiLinear& w, void* out, int32_t M, 
     const int64_t total = static_cast<int64_t>(M) * w.N;
     zi_bias_add_bf16<<<(total + 255) / 256, 256, 0, s>>>(
         static_cast<__nv_bfloat16*>(out), static_cast<const __nv_bfloat16*>(w.dev_bias), M, w.N);
+    return FDIT_ZI_OK;
+}
+
+/* QKV GEMM: fused b.qkv linear OR the separate quantized to_q/to_k/to_v trio (three GEMMs +
+ * concat kernel into d_qkv [M, 3*3840]). Used by both zi_run_block and the context-refiner. */
+int32_t zi_qkv_gemm(fdit_zimage* z, ZiBlock& b, const void* x, int32_t M, cudaStream_t s) {
+    if (!b.qkv_trio) return zi_gemm(z, x, b.qkv, z->d_qkv, M, s);
+    const size_t need = static_cast<size_t>(M) * 3u * kDim * sizeof(__nv_bfloat16);
+    if (zi_ensure(&z->d_trio, &z->trio_cap, need) != FDIT_ZI_OK) return FDIT_ZI_ERR_OOM;
+    __nv_bfloat16* t = static_cast<__nv_bfloat16*>(z->d_trio);
+    if (zi_gemm(z, x, b.qkv_q, t, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
+    if (zi_gemm(z, x, b.qkv_k, t + static_cast<size_t>(M) * kDim, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
+    if (zi_gemm(z, x, b.qkv_v, t + static_cast<size_t>(M) * kDim * 2u, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
+    const int64_t total = static_cast<int64_t>(M) * (3 * kDim);
+    zi_concat_qkv_bf16<<<(total + 255) / 256, 256, 0, s>>>(
+        static_cast<__nv_bfloat16*>(z->d_qkv), t,
+        t + static_cast<size_t>(M) * kDim, t + static_cast<size_t>(M) * kDim * 2u, M, kDim);
+    return FDIT_ZI_OK;
+}
+
+/* QKV bias add: fused b.qkv bias OR the three per-projection bias spans of a trio. */
+int32_t zi_qkv_bias(fdit_zimage* z, ZiBlock& b, int32_t M, cudaStream_t s) {
+    if (!b.qkv_trio) return zi_linear_bias(z, b.qkv, z->d_qkv, M, s);
+    if (b.qkv_q.dev_bias == nullptr && b.qkv_k.dev_bias == nullptr && b.qkv_v.dev_bias == nullptr) return FDIT_ZI_OK;
+    const int64_t total = static_cast<int64_t>(M) * (3 * kDim);
+    zi_bias_add_qkv_trio_bf16<<<(total + 255) / 256, 256, 0, s>>>(
+        static_cast<__nv_bfloat16*>(z->d_qkv),
+        static_cast<const __nv_bfloat16*>(b.qkv_q.dev_bias),
+        static_cast<const __nv_bfloat16*>(b.qkv_k.dev_bias),
+        static_cast<const __nv_bfloat16*>(b.qkv_v.dev_bias), M, kDim);
     return FDIT_ZI_OK;
 }
 
@@ -866,8 +1163,8 @@ int32_t zi_run_block(fdit_zimage* z, ZiBlock& b, void* seq, int32_t M,
                                      static_cast<const __nv_bfloat16*>(b.n1.dev_w),
                                      (mod != nullptr) ? reinterpret_cast<const __nv_bfloat16*>(mod) : nullptr,
                                      M, kDim, kNormEps);
-    if (zi_gemm(z, scratch_a, b.qkv, z->d_qkv, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
-    zi_linear_bias(z, b.qkv, z->d_qkv, M, s);
+    if (zi_qkv_gemm(z, b, scratch_a, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
+    if (zi_qkv_bias(z, b, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
     /* positions live in d_pos [M, 3]. */
     zi_qk_headnorm_rope3d_bf16<<<dim3(M, kNHeads), 64, 0, s>>>(
         static_cast<__nv_bfloat16*>(z->d_qkv),
@@ -998,6 +1295,8 @@ FDIT_API int32_t fdit_zimage_create(const char* safetensors_path, const FditZIma
     if (cublasLtCreate(&z->lt) != CUBLAS_STATUS_SUCCESS) { z->mmap_file.close_file(); delete z; return FDIT_ZI_ERR_CUDA; }
     if (cudaMalloc(&z->lt_ws, kLtWsBytes) != cudaSuccess) { cublasLtDestroy(z->lt); z->mmap_file.close_file(); delete z; return FDIT_ZI_ERR_CUDA; }
     z->lt_ws_bytes = kLtWsBytes;
+    /* Native Blackwell sm_120 FP4 Tensor Cores active? (cached once; drives zi_gemm dispatch). */
+    z->native_nvfp4 = fdit_nvfp4_is_supported();
 
     /* 5) Load weights. */
     ZiLoader ld; ld.z = z;
@@ -1022,32 +1321,126 @@ FDIT_API int32_t fdit_zimage_create(const char* safetensors_path, const FditZIma
              * (row-major [N_out=3*DIM, K]: gemm output columns [q | k | v] per token
              * == fused qkv layout [N, 3*H*128] consumed by flash/sage attention).
              * Stage EACH projection separately then append — zi_stage_bf16 RESIZES
-             * (overwrites from index 0), so one shared vector would clobber q/k! */
+             * (overwrites from index 0), so one shared vector would clobber q/k!
+             * QUANTIZED projections (U8/I8 dtype or NVFP4/W4A8 sidecars — which may ship
+             * sidecar-only without a .weight tensor) go through the FULL loader and are
+             * either fused device-side (compatible resident formats) or kept as a trio for
+             * forward-time three-GEMM + concat (NVFP4 per-projection tscale mismatch!). */
             const fdit::StTensorInfo* a = ld.find({tq.c_str(), tq2.c_str()});
             const fdit::StTensorInfo* c = ld.find({tk.c_str(), tk2.c_str()});
             const fdit::StTensorInfo* d = ld.find({tv.c_str(), tv2.c_str()});
-            if (a == nullptr || c == nullptr || d == nullptr) return FDIT_ZI_ERR_FORMAT;
-            if (a->shape.size() != 2) return FDIT_ZI_ERR_FORMAT;
-            const int32_t Kq = static_cast<int32_t>(a->shape[1]);
-            std::vector<__nv_bfloat16> qa, ka, va;
-            if (zi_stage_bf16(*a, base, qa) != FDIT_ZI_OK) return FDIT_ZI_ERR_FORMAT;
-            if (zi_stage_bf16(*c, base, ka) != FDIT_ZI_OK) return FDIT_ZI_ERR_FORMAT;
-            if (zi_stage_bf16(*d, base, va) != FDIT_ZI_OK) return FDIT_ZI_ERR_FORMAT;
-            if (qa.size() != static_cast<size_t>(kDim) * Kq ||
-                ka.size() != static_cast<size_t>(kDim) * Kq ||
-                va.size() != static_cast<size_t>(kDim) * Kq) return FDIT_ZI_ERR_FORMAT;
-            std::vector<__nv_bfloat16> cat;
-            cat.reserve(qa.size() + ka.size() + va.size());
-            cat.insert(cat.end(), qa.begin(), qa.end());
-            cat.insert(cat.end(), ka.begin(), ka.end());
-            cat.insert(cat.end(), va.begin(), va.end());
-            ZiLinear tmp;
-            tmp.N = static_cast<int32_t>(cat.size()) / Kq; /* 3*DIM rows */
-            tmp.K = Kq;
-            tmp.fmt = kFmtBF16;
-            z->bf16_linears++;
-            if (zi_upload_bf16(z, cat.data(), cat.size(), &tmp.dev_w, nullptr) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
-            b.qkv = tmp;
+            auto has_q_side = [&ld](const std::string& stem_w) {
+                std::string s = stem_w;
+                if (s.size() > 7 && s.compare(s.size() - 7, 7, ".weight") == 0) s = s.substr(0, s.size() - 7);
+                return ld.find({(s + ".qdata_nvfp4").c_str(), (s + ".weight_scale_2").c_str(),
+                                (s + ".weight_s_rel").c_str()}) != nullptr;
+            };
+            const bool quant_proj =
+                ((a != nullptr) && (a->dtype == "U8" || a->dtype == "I8")) ||
+                ((c != nullptr) && (c->dtype == "U8" || c->dtype == "I8")) ||
+                ((d != nullptr) && (d->dtype == "U8" || d->dtype == "I8")) ||
+                has_q_side(tq) || has_q_side(tk) || has_q_side(tv) ||
+                has_q_side(tq2) || has_q_side(tk2) || has_q_side(tv2);
+            if (!quant_proj) {
+                if (a == nullptr || c == nullptr || d == nullptr) return FDIT_ZI_ERR_FORMAT;
+                if (a->shape.size() != 2) return FDIT_ZI_ERR_FORMAT;
+                const int32_t Kq = static_cast<int32_t>(a->shape[1]);
+                std::vector<__nv_bfloat16> qa, ka, va;
+                if (zi_stage_bf16(*a, base, qa) != FDIT_ZI_OK) return FDIT_ZI_ERR_FORMAT;
+                if (zi_stage_bf16(*c, base, ka) != FDIT_ZI_OK) return FDIT_ZI_ERR_FORMAT;
+                if (zi_stage_bf16(*d, base, va) != FDIT_ZI_OK) return FDIT_ZI_ERR_FORMAT;
+                if (qa.size() != static_cast<size_t>(kDim) * Kq ||
+                    ka.size() != static_cast<size_t>(kDim) * Kq ||
+                    va.size() != static_cast<size_t>(kDim) * Kq) return FDIT_ZI_ERR_FORMAT;
+                std::vector<__nv_bfloat16> cat;
+                cat.reserve(qa.size() + ka.size() + va.size());
+                cat.insert(cat.end(), qa.begin(), qa.end());
+                cat.insert(cat.end(), ka.begin(), ka.end());
+                cat.insert(cat.end(), va.begin(), va.end());
+                ZiLinear tmp;
+                tmp.N = static_cast<int32_t>(cat.size()) / Kq; /* 3*DIM rows */
+                tmp.K = Kq;
+                tmp.fmt = kFmtBF16;
+                z->bf16_linears++;
+                if (zi_upload_bf16(z, cat.data(), cat.size(), &tmp.dev_w, nullptr) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
+                b.qkv = tmp;
+            } else {
+                ZiLinear ql, kl, vl;
+                if (ld.load_linear({tq.c_str(), tq2.c_str()}, ql) != FDIT_ZI_OK) return FDIT_ZI_ERR_FORMAT;
+                if (ld.load_linear({tk.c_str(), tk2.c_str()}, kl) != FDIT_ZI_OK) return FDIT_ZI_ERR_FORMAT;
+                if (ld.load_linear({tv.c_str(), tv2.c_str()}, vl) != FDIT_ZI_OK) return FDIT_ZI_ERR_FORMAT;
+                if (ql.N <= 0 || ql.N != kl.N || kl.N != vl.N || ql.K != kl.K || kl.K != vl.K)
+                    return FDIT_ZI_ERR_FORMAT;
+                const int32_t Np = ql.N;
+                const bool fuse_ok =
+                    (ql.fmt == kFmtBF16 && kl.fmt == kFmtBF16 && vl.fmt == kFmtBF16) ||
+                    (ql.fmt == kFmtINT8 && kl.fmt == kFmtINT8 && vl.fmt == kFmtINT8 &&
+                     ql.convrot == 1 && kl.convrot == 1 && vl.convrot == 1) ||
+                    (ql.fmt == kFmtNVFP4 && kl.fmt == kFmtNVFP4 && vl.fmt == kFmtNVFP4 &&
+                     (Np % 128) == 0 && ql.tscale == kl.tscale && kl.tscale == vl.tscale);
+                if (fuse_ok) {
+                    /* Device-side row-major concat of the three projections into one fused
+                     * linear. NVFP4 bscale concat is valid because every Np is a multiple of
+                     * 128 -> each projection's swizzled buffer starts/ends on a row-block
+                     * boundary, so sequential D2D copies tile the fused swizzle exactly. */
+                    ZiLinear fused;
+                    fused.N = 3 * Np; fused.K = ql.K; fused.fmt = ql.fmt;
+                    fused.convrot = ql.convrot; fused.tscale = ql.tscale;
+                    auto fail_fuse = [&]() -> int32_t {
+                        cudaFree(fused.dev_w); cudaFree(fused.dev_scale); cudaFree(fused.dev_bias);
+                        cudaFree(ql.dev_w); cudaFree(kl.dev_w); cudaFree(vl.dev_w);
+                        if (ql.dev_scale != nullptr) { cudaFree(ql.dev_scale); cudaFree(kl.dev_scale); cudaFree(vl.dev_scale); }
+                        cudaFree(ql.dev_bias); cudaFree(kl.dev_bias); cudaFree(vl.dev_bias);
+                        return FDIT_ZI_ERR_CUDA;
+                    };
+                    size_t prow = 0; /* per-projection weight bytes */
+                    if (ql.fmt == kFmtBF16)      prow = static_cast<size_t>(Np) * ql.K * sizeof(__nv_bfloat16);
+                    else if (ql.fmt == kFmtINT8) prow = static_cast<size_t>(Np) * ql.K * sizeof(int8_t);
+                    else                         prow = static_cast<size_t>(Np) * (ql.K / 2);
+                    bool ok = (cudaMalloc(&fused.dev_w, 3 * prow) == cudaSuccess);
+                    if (ok) {
+                        ok = cudaMemcpy(fused.dev_w, ql.dev_w, prow, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                             cudaMemcpy(static_cast<char*>(fused.dev_w) + prow, kl.dev_w, prow, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                             cudaMemcpy(static_cast<char*>(fused.dev_w) + 2 * prow, vl.dev_w, prow, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                    }
+                    if (ok && (ql.fmt == kFmtINT8 || ql.fmt == kFmtNVFP4)) {
+                        const size_t sprow = (ql.fmt == kFmtINT8) ? static_cast<size_t>(Np) * sizeof(float)
+                                                                  : fdit_nvfp4_bscale_bytes(Np, ql.K);
+                        ok = (sprow != 0) && (cudaMalloc(&fused.dev_scale, 3 * sprow) == cudaSuccess);
+                        if (ok) {
+                            ok = cudaMemcpy(fused.dev_scale, ql.dev_scale, sprow, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                                 cudaMemcpy(static_cast<char*>(fused.dev_scale) + sprow, kl.dev_scale, sprow, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                                 cudaMemcpy(static_cast<char*>(fused.dev_scale) + 2 * sprow, vl.dev_scale, sprow, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                        }
+                    }
+                    /* Bias concat [3*Np] BF16 (nullable spans -> zero-filled). */
+                    const __nv_bfloat16* bq = static_cast<const __nv_bfloat16*>(ql.dev_bias);
+                    const __nv_bfloat16* bk = static_cast<const __nv_bfloat16*>(kl.dev_bias);
+                    const __nv_bfloat16* bv = static_cast<const __nv_bfloat16*>(vl.dev_bias);
+                    if (ok && (bq != nullptr || bk != nullptr || bv != nullptr)) {
+                        ok = (cudaMalloc(&fused.dev_bias, static_cast<size_t>(3 * Np) * sizeof(__nv_bfloat16)) == cudaSuccess);
+                        if (ok) {
+                            ok = cudaMemset(fused.dev_bias, 0, static_cast<size_t>(3 * Np) * sizeof(__nv_bfloat16)) == cudaSuccess;
+                            const size_t bb = static_cast<size_t>(Np) * sizeof(__nv_bfloat16);
+                            __nv_bfloat16* db = static_cast<__nv_bfloat16*>(fused.dev_bias);
+                            if (ok && bq) ok = cudaMemcpy(db, bq, bb, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                            if (ok && bk) ok = cudaMemcpy(db + Np, bk, bb, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                            if (ok && bv) ok = cudaMemcpy(db + 2 * Np, bv, bb, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                        }
+                    }
+                    if (!ok) return fail_fuse();
+                    b.qkv = fused;
+                    /* The per-projection buffers are now owned by `fused` — release them so
+                     * zi_free_all never double-frees (ql/kl/vl are scope-local). */
+                    cudaFree(ql.dev_w); cudaFree(kl.dev_w); cudaFree(vl.dev_w);
+                    if (ql.dev_scale != nullptr) { cudaFree(ql.dev_scale); cudaFree(kl.dev_scale); cudaFree(vl.dev_scale); }
+                    cudaFree(ql.dev_bias); cudaFree(kl.dev_bias); cudaFree(vl.dev_bias);
+                } else {
+                    /* NVFP4 per-projection tscale mismatch (or mixed formats): keep the trio;
+                     * zi_qkv_gemm runs three resident GEMMs + concat into d_qkv at forward. */
+                    b.qkv_trio = 1; b.qkv_q = ql; b.qkv_k = kl; b.qkv_v = vl;
+                }
+            }
         }
         /* Per-head QK RMSNorm weights. */
         std::string nq = prefix + "attn.norm_q.weight";
@@ -1328,8 +1721,8 @@ int32_t zi_forward_impl(fdit_zimage* z, const void* cap_emb_bf16, int32_t cap_is
         ZiBlock& b = z->ctx_blocks[i];
         zi_rmsnorm_mod_bf16<<<cap_len, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(z->d_cap_ref),
             static_cast<__nv_bfloat16*>(z->d_tmp), static_cast<const __nv_bfloat16*>(b.n1.dev_w), nullptr, cap_len, kDim, kNormEps);
-        if (zi_gemm(z, z->d_tmp, b.qkv, z->d_qkv, cap_len, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
-        zi_linear_bias(z, b.qkv, z->d_qkv, cap_len, s);
+        if (zi_qkv_gemm(z, b, z->d_tmp, cap_len, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
+        if (zi_qkv_bias(z, b, cap_len, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
         zi_qk_headnorm_rope3d_bf16<<<dim3(cap_len, kNHeads), 64, 0, s>>>(
             static_cast<__nv_bfloat16*>(z->d_qkv), static_cast<const __nv_bfloat16*>(b.norm_q.dev_w),
             static_cast<const __nv_bfloat16*>(b.norm_k.dev_w), static_cast<const float*>(z->d_pos),
@@ -1537,12 +1930,31 @@ FDIT_API int32_t fdit_zimage_get_stats(const fdit_zimage_t* z, FditZImageStats* 
     out_stats->decode_ms = z->decode_ms;
     /* VRAM stats: sum every resident ZiLinear weight (+bias) and all activation scratch. */
     auto lin_bytes = [](const ZiLinear& l) -> size_t {
-        size_t b = static_cast<size_t>(l.N) * static_cast<size_t>(l.K) * sizeof(__nv_bfloat16);
+        size_t b = 0;
+        switch (l.fmt) {
+            case kFmtINT8: /* resident ConvRot INT8: 1 byte/param + F32 [N] row scales;
+                              * legacy INT8 dequantizes to BF16 at load -> 2 bytes/param. */
+                if (l.convrot && l.dev_scale != nullptr) {
+                    b = static_cast<size_t>(l.N) * static_cast<size_t>(l.K) +
+                        static_cast<size_t>(l.N) * sizeof(float);
+                } else {
+                    b = static_cast<size_t>(l.N) * static_cast<size_t>(l.K) * sizeof(__nv_bfloat16);
+                }
+                break;
+            case kFmtNVFP4: /* resident packed E2M1: 0.5 byte/param + swizzled UE4M3 bscales */
+                b = static_cast<size_t>(l.N) * static_cast<size_t>(l.K / 2) +
+                    (l.dev_scale != nullptr ? fdit_nvfp4_bscale_bytes(l.N, l.K) : 0u);
+                break;
+            default: /* resident BF16 (raw or load-time-dequantized W4A8) */
+                b = static_cast<size_t>(l.N) * static_cast<size_t>(l.K) * sizeof(__nv_bfloat16);
+                break;
+        }
         if (l.dev_bias != nullptr) b += static_cast<size_t>(l.N) * sizeof(__nv_bfloat16);
         return b;
     };
     auto blk_bytes = [&lin_bytes](const ZiBlock& b) -> size_t {
-        return lin_bytes(b.adaLN) + lin_bytes(b.qkv) + lin_bytes(b.norm_q) + lin_bytes(b.norm_k) +
+        return lin_bytes(b.adaLN) + lin_bytes(b.qkv) + lin_bytes(b.qkv_q) + lin_bytes(b.qkv_k) + lin_bytes(b.qkv_v) +
+               lin_bytes(b.norm_q) + lin_bytes(b.norm_k) +
                lin_bytes(b.out) + lin_bytes(b.w1) + lin_bytes(b.w2) + lin_bytes(b.w3) +
                lin_bytes(b.n1) + lin_bytes(b.n2) + lin_bytes(b.f1) + lin_bytes(b.f2);
     };
@@ -1554,7 +1966,8 @@ FDIT_API int32_t fdit_zimage_get_stats(const fdit_zimage_t* z, FditZImageStats* 
     out_stats->weights_vram_bytes = wb;
     out_stats->scratch_vram_bytes = z->cap_in_cap + z->cap_ref_cap + z->x_tok_cap + z->seq_cap +
         z->pos_cap + z->qkv_cap + z->attn_cap + z->gu_cap + z->tmp_cap + z->tmp2_cap + z->c_cap +
-        z->latent_cap + z->vel_cap + z->vel32_cap + z->velu_cap + z->attn_ws_bytes + z->lt_ws_bytes;
+        z->latent_cap + z->vel_cap + z->vel32_cap + z->velu_cap + z->attn_ws_bytes + z->lt_ws_bytes +
+        z->trio_cap + z->xq_cap + z->xsc_cap + z->i32_cap + z->xqu_cap + z->nvbs_cap + z->fbt_cap + z->fbout_cap;
     out_stats->fmt = z->fmt;
     out_stats->variant = z->variant;
     out_stats->n_layers = z->n_layers;
