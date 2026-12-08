@@ -66,8 +66,39 @@ def _detect_num_single_blocks(keys: List[str], is_flux2: bool) -> int:
     return 24 if is_flux2 else 28
 
 
-def _is_block_linear_weight(weight_key: str, is_flux2: bool) -> bool:
-    """Return True if `weight_key` is a transformer block 2D Linear weight (eligible for INT8 ConvRot / NVFP4)."""
+def _strip_comfy_prefix(key: str) -> str:
+    """Strip the ComfyUI single-file `model.diffusion_model.` prefix (Z-Image / FLUX alike)."""
+    pre = "model.diffusion_model."
+    return key[len(pre):] if key.startswith(pre) else key
+
+
+def _detect_arch(keys: List[str]) -> str:
+    """Detect checkpoint family: 'zimage' (Tongyi-MAI Z-Image S3-DiT), 'flux2', or 'flux3'."""
+    pat = re.compile(r"(?:^|\.)((?:noise_refiner|context_refiner|layers)\.(\d+)\.)")
+    for k in keys:
+        ks = _strip_comfy_prefix(k)
+        if pat.search(ks):
+            return "zimage"
+        if "double_blocks." in ks:
+            return "flux2"
+    return "flux3"
+
+
+def _zimage_block_index(weight_key: str) -> Optional[int]:
+    """Return the main `layers.N` index of a Z-Image block linear weight, else None.
+
+    Only modulated main blocks (`layers.N.`) are NVFP4/W4A8 candidates; the unmodulated
+    `context_refiner.N.` and the 2 `noise_refiner.N.` refiners stay BF16/INT8."""
+    ks = _strip_comfy_prefix(weight_key)
+    m = re.search(r"(?:^|\.)layers\.(\d+)\.", ks)
+    return int(m.group(1)) if m is not None else None
+
+
+def _is_block_linear_weight(weight_key: str, is_flux2: bool, arch: str = "flux3") -> bool:
+    """Return True if `weight_key` is a transformer block 2D Linear weight (eligible for INT8 ConvRot / NVFP4).
+
+    Z-Image S3-DiT: only the 30 modulated `layers.N.` blocks qualify (qkv / to_out /
+    ffn.w1,w2,w3); adaLN_modulation, norms, embedders and refiners are excluded."""
     if not weight_key.endswith(".weight"):
         return False
     if any(p in weight_key for p in (
@@ -75,6 +106,20 @@ def _is_block_linear_weight(weight_key: str, is_flux2: bool) -> bool:
         "guidance_in.", "vector_in.", "modulation.", ".norm.",
     )):
         return False
+    if arch == "zimage":
+        ks = _strip_comfy_prefix(weight_key)
+        if _zimage_block_index(ks) is None:
+            return False
+        return any(s in ks for s in ("attn.qkv.weight", "attn.to_q.weight", "attn.to_k.weight",
+                                     "attn.to_v.weight", "attn.to_out.weight", "attn.to_out.0.weight",
+                                     "attn.out.weight",
+                                     "attention.qkv.weight", "attention.to_q.weight", "attention.to_k.weight",
+                                     "attention.to_v.weight", "attention.to_out.weight", "attention.to_out.0.weight",
+                                     "attention.out.weight",
+                                     "ffn.w1.weight", "ffn.w2.weight", "ffn.w3.weight",
+                                     "feed_forward.w1.weight", "feed_forward.w2.weight", "feed_forward.w3.weight",
+                                     "ffn.net.0.proj.weight", "ffn.net.2.weight",
+                                     "feed_forward.net.0.proj.weight", "feed_forward.net.2.weight"))
     if is_flux2:
         return ("double_blocks." in weight_key) or ("single_blocks." in weight_key)
     return ("content_mode_blocks." in weight_key) or ("single_blocks." in weight_key)
@@ -102,6 +147,8 @@ def _is_sensitive_layer(
     profile: str,
     is_flux2: bool,
     num_single: Optional[int] = None,
+    arch: str = "flux3",
+    num_layers: Optional[int] = None,
 ) -> bool:
     """Return True if this block linear layer should STAY in full INT8 ConvRot.
 
@@ -118,6 +165,19 @@ def _is_sensitive_layer(
         "txt_in.", "final_layer.", "emb_in.", "img_in.", "time_in.", "guidance_in.", "vector_in.",
     )):
         return True
+    if arch == "zimage":
+        ks = _strip_comfy_prefix(weight_key)
+        # Embedders / refiners / final layer / adaLN modulation always stay INT8 ConvRot.
+        if any(p in ks for p in ("x_embedder.", "cap_embedder.", "t_embedder.", "final_layer.",
+                                 "noise_refiner.", "context_refiner.", "adaLN_modulation.",
+                                 "all_x_embedder.", "all_final_layer.")):
+            return True
+        nl = num_layers if (num_layers is not None and num_layers > 0) else 30
+        idx = _zimage_block_index(ks)
+        if idx is None:
+            return True
+        # Boundary blocks (first + last main layer) stay INT8 for crisp edges.
+        return idx == 0 or idx == nl - 1
     ns = num_single if (num_single is not None and num_single > 0) else (24 if is_flux2 else 28)
     last_s = f"single_blocks.{ns - 1}."
     prev_s = f"single_blocks.{max(0, ns - 2)}."
@@ -358,8 +418,15 @@ def convert_int8_to_mixed_nvfp4(
     with safe_open(src_path, framework="pt", device="cpu") as sf:
         keys = list(sf.keys())
         key_set = set(keys)
-        is_flux2 = any("double_blocks." in k for k in keys)
+        arch = _detect_arch(keys)
+        is_flux2 = arch == "flux2"
         num_single = _detect_num_single_blocks(keys, is_flux2)
+        zlayer_pat = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+        num_zlayers = 0
+        for k in keys:
+            m = zlayer_pat.search(_strip_comfy_prefix(k))
+            if m is not None:
+                num_zlayers = max(num_zlayers, int(m.group(1)) + 1)
 
         # Identify block linear stems: supports BOTH INT8 ConvRot and direct BF16/F16/F32 checkpoints!
         fp4_stems = set()
@@ -374,13 +441,15 @@ def convert_int8_to_mixed_nvfp4(
             stem = k[:-len(".weight")]
             if dt == "I8" and (stem + ".weight_scale") in key_set:
                 stem_is_i8[stem] = True
-                if not _is_sensitive_layer(k, profile, is_flux2, num_single=num_single):
+                if not _is_sensitive_layer(k, profile, is_flux2, num_single=num_single,
+                                           arch=arch, num_layers=num_zlayers):
                     fp4_stems.add(stem)
-            elif dt in ("BF16", "F16", "F32") and len(shape) == 2 and _is_block_linear_weight(k, is_flux2):
+            elif dt in ("BF16", "F16", "F32") and len(shape) == 2 and _is_block_linear_weight(k, is_flux2, arch=arch):
                 if (shape[1] % 256) != 0 or (shape[0] % 16) != 0:
                     continue
                 stem_is_i8[stem] = False
-                if _is_sensitive_layer(k, profile, is_flux2, num_single=num_single):
+                if _is_sensitive_layer(k, profile, is_flux2, num_single=num_single,
+                                       arch=arch, num_layers=num_zlayers):
                     bf16_to_i8_stems.add(stem)
                 else:
                     fp4_stems.add(stem)
@@ -484,7 +553,7 @@ def convert_int8_to_mixed_nvfp4(
     sz_gib = os.path.getsize(out_path) / (1024 ** 3)
     stats = {
         "out": out_path,
-        "arch": "FLUX.2" if is_flux2 else "FLUX.3",
+        "arch": {"zimage": "Z-Image S3-DiT", "flux2": "FLUX.2"}.get(arch, "FLUX.3"),
         "profile": profile,
         "alpha": alpha,
         "n_nvfp4": n_fp4,

@@ -15,10 +15,11 @@ use crate::ffi::{
     FDIT_OPT_PRESET_V41_LEGACY, FDIT_OPT_PRESET_V42_BALANCED, FDIT_OPT_PRESET_V42_LEICA_POP,
     FDIT_OUTPAINT_PAD_GRAY_808080, FDIT_OUTPAINT_PAD_HARMONIC, FDIT_OUTPAINT_PAD_MIRROR_BLUR,
     FDIT_SAMPLER_DPMPP_2M, FDIT_SAMPLER_ER_SDE, FDIT_SAMPLER_EULER, FDIT_SAMPLER_GRAD_EST,
-    FDIT_SAMPLER_RES_2M, FDIT_SAMPLER_RES_2S, FDIT_SCHED_BETA, FDIT_SCHED_BETA57,
-    FDIT_SCHED_BONG_TANGENT, FDIT_SCHED_FLUX2, FDIT_SCHED_KL_OPTIMAL, FDIT_SCHED_LINEAR_QUADRATIC,
-    FDIT_STOCK_AGX_NEUTRAL, FDIT_STOCK_PORTRA_400, FDIT_STOCK_PROVIA_100F, FDIT_STOCK_TRIX_400,
-    FDIT_STOCK_VISION3_250D, FDIT_STOCK_VISION3_500T,
+    FDIT_SAMPLER_HEUN_PP, FDIT_SAMPLER_RES_2M, FDIT_SAMPLER_RES_2S, FDIT_SAMPLER_RES_3S,
+    FDIT_SCHED_BETA, FDIT_SCHED_BETA57, FDIT_SCHED_BONG_TANGENT, FDIT_SCHED_FLUX2, FDIT_SCHED_GITS,
+    FDIT_SCHED_KL_OPTIMAL, FDIT_SCHED_LINEAR_QUADRATIC, FDIT_STOCK_AGX_NEUTRAL,
+    FDIT_STOCK_PORTRA_400, FDIT_STOCK_PROVIA_100F, FDIT_STOCK_TRIX_400, FDIT_STOCK_VISION3_250D,
+    FDIT_STOCK_VISION3_500T,
 };
 
 /// Current `.ferrite.json` camera recipe schema version.
@@ -146,6 +147,10 @@ pub enum SamplerKind {
     GradEst,
     #[serde(rename = "dpmpp_2m")]
     Dpmpp2m,
+    #[serde(rename = "heun_pp")]
+    HeunPp,
+    #[serde(rename = "res_3s")]
+    Res3s,
 }
 
 impl SamplerKind {
@@ -157,12 +162,16 @@ impl SamplerKind {
             Self::ErSde => FDIT_SAMPLER_ER_SDE,
             Self::GradEst => FDIT_SAMPLER_GRAD_EST,
             Self::Dpmpp2m => FDIT_SAMPLER_DPMPP_2M,
+            Self::HeunPp => FDIT_SAMPLER_HEUN_PP,
+            Self::Res3s => FDIT_SAMPLER_RES_3S,
         }
     }
 
-    /// `RES-2S` uses 2 NFE/step explicit midpoint RK and is disabled on 4-step distilled runs.
+    /// `RES-2S` (2 NFE/step explicit RK-EI) and `HEUN_PP` (2 NFE/step predictor-corrector) are
+    /// disabled on 4-step distilled runs; `RES-3S` is a 1 NFE/step exponential integrator and
+    /// stays compatible.
     pub const fn is_distilled_compatible(self) -> bool {
-        !matches!(self, Self::Res2s)
+        !matches!(self, Self::Res2s | Self::HeunPp)
     }
 }
 
@@ -182,6 +191,8 @@ pub enum SchedulerKind {
     LinearQuadratic,
     #[serde(rename = "kl_optimal")]
     KlOptimal,
+    #[serde(rename = "gits")]
+    Gits,
 }
 
 impl SchedulerKind {
@@ -193,7 +204,40 @@ impl SchedulerKind {
             Self::BongTangent => FDIT_SCHED_BONG_TANGENT,
             Self::LinearQuadratic => FDIT_SCHED_LINEAR_QUADRATIC,
             Self::KlOptimal => FDIT_SCHED_KL_OPTIMAL,
+            Self::Gits => FDIT_SCHED_GITS,
         }
+    }
+}
+
+/// Wave FD-W9 step-cache modes (`fdit_flux3_set_step_cache` `mode` arg + FBC side channel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StepCacheMode {
+    #[default]
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "fbc")]
+    Fbc,
+    #[serde(rename = "taylorseer")]
+    Taylorseer,
+    #[serde(rename = "magcache")]
+    Magcache,
+}
+
+impl StepCacheMode {
+    /// Mode argument for `fdit_flux3_set_step_cache` (FBC rides the separate `flux3_set_fbc`
+    /// export, so it maps to `FDIT_STEP_CACHE_OFF` here).
+    pub const fn to_c_enum(self) -> i32 {
+        match self {
+            Self::None => crate::ffi::FDIT_STEP_CACHE_OFF,
+            Self::Fbc => crate::ffi::FDIT_STEP_CACHE_OFF,
+            Self::Taylorseer => crate::ffi::FDIT_STEP_CACHE_TAYLOR_SEER,
+            Self::Magcache => crate::ffi::FDIT_STEP_CACHE_MAG_CACHE,
+        }
+    }
+
+    /// True when the First-Block Cache side channel (`fdit_flux3_set_fbc`) should be engaged.
+    pub const fn is_fbc(self) -> bool {
+        matches!(self, Self::Fbc)
     }
 }
 
@@ -433,6 +477,67 @@ pub struct AdvancedSettings {
     pub outpaint_pad: OutpaintPadMode,
     #[serde(default)]
     pub matting: MattingSettings,
+    // ---- Wave FD-W6b3b: guidance tuning (CFG-Zero* / APG / FreSca) -----------------------------
+    /// CFG-Zero* zero-init step budget (`0` = pure projection variant).
+    #[serde(default)]
+    pub cfg_zero_init_steps: u32,
+    /// APG momentum beta in `[0.0, 1.0]` (`0.0` = no momentum buffer).
+    #[serde(default)]
+    pub apg_momentum: f32,
+    /// APG projection norm cap (`0.0` = uncapped).
+    #[serde(default)]
+    pub apg_norm_threshold: f32,
+    /// FreSca low-frequency scale.
+    #[serde(default = "default_fresca_scale")]
+    pub fresca_scale_low: f32,
+    /// FreSca high-frequency scale.
+    #[serde(default = "default_fresca_scale")]
+    pub fresca_scale_high: f32,
+    // ---- Wave FD-W6b3b: step cache (FBC / TaylorSeer / MagCache) -------------------------------
+    #[serde(default)]
+    pub step_cache_mode: StepCacheMode,
+    /// MagCache magnitude-ratio skip threshold / FBC relative-L1 threshold.
+    #[serde(default)]
+    pub step_cache_threshold: f32,
+    /// Cache cadence (`>= 1`).
+    #[serde(default = "default_step_cache_interval")]
+    pub step_cache_interval: i32,
+    /// Steps below which the cache always bypasses (`>= 0`).
+    #[serde(default)]
+    pub step_cache_warmup: i32,
+    // ---- Wave FD-W6b3b: Detail Daemon schedule -------------------------------------------------
+    /// First daemon-refined step index (inclusive).
+    #[serde(default = "default_daemon_start")]
+    pub detail_daemon_start: u32,
+    /// Last daemon-refined step index (inclusive).
+    #[serde(default = "default_daemon_end")]
+    pub detail_daemon_end: u32,
+    /// Daemon blend bias.
+    #[serde(default)]
+    pub detail_daemon_bias: f32,
+    /// Daemon high-frequency exponent.
+    #[serde(default = "default_daemon_exponent")]
+    pub detail_daemon_exponent: f32,
+}
+
+const fn default_fresca_scale() -> f32 {
+    1.0
+}
+
+const fn default_step_cache_interval() -> i32 {
+    1
+}
+
+const fn default_daemon_start() -> u32 {
+    2
+}
+
+const fn default_daemon_end() -> u32 {
+    3
+}
+
+const fn default_daemon_exponent() -> f32 {
+    1.0
 }
 
 impl Default for AdvancedSettings {
@@ -454,6 +559,19 @@ impl Default for AdvancedSettings {
             edit_blend: EditBlendMode::Poisson,
             outpaint_pad: OutpaintPadMode::Gray808080,
             matting: MattingSettings::default(),
+            cfg_zero_init_steps: 0,
+            apg_momentum: 0.0,
+            apg_norm_threshold: 0.0,
+            fresca_scale_low: default_fresca_scale(),
+            fresca_scale_high: default_fresca_scale(),
+            step_cache_mode: StepCacheMode::None,
+            step_cache_threshold: 0.0,
+            step_cache_interval: default_step_cache_interval(),
+            step_cache_warmup: 0,
+            detail_daemon_start: default_daemon_start(),
+            detail_daemon_end: default_daemon_end(),
+            detail_daemon_bias: 0.0,
+            detail_daemon_exponent: default_daemon_exponent(),
         }
     }
 }
@@ -515,6 +633,15 @@ pub struct FerriteRecipe {
     /// defaults to `"inpaint"`; `None` without a mask keeps the pure text-to-image path.
     #[serde(default)]
     pub edit_mode: Option<String>,
+    /// Optional `.fditkv` reference KV bank to LOAD before the run (`flux2_load_ref_kv`).
+    #[serde(default)]
+    pub kv_cache_load_path: Option<String>,
+    /// Optional `.fditkv` reference KV bank to SAVE after the run (`flux2_save_ref_kv`).
+    #[serde(default)]
+    pub kv_cache_save_path: Option<String>,
+    /// Multi-reference image paths (FLUX.3 `image_cond` / Klein-9B KV-ref conditioning).
+    #[serde(default)]
+    pub ref_images: Vec<String>,
 }
 
 /// Real E1-v2c edit mode parsed from [`FerriteRecipe::edit_mode`] (`"inpaint" | "outpaint" |
@@ -578,6 +705,9 @@ impl Default for FerriteRecipe {
             tpdf_quantize: false,
             mask_path: None,
             edit_mode: None,
+            kv_cache_load_path: None,
+            kv_cache_save_path: None,
+            ref_images: Vec::new(),
         }
     }
 }
@@ -648,6 +778,59 @@ impl FerriteRecipe {
         if !self.advanced.detail_daemon.is_finite() {
             return Err(RecipeError::InvalidField(
                 "detail_daemon must be finite".into(),
+            ));
+        }
+        if !self.advanced.apg_momentum.is_finite()
+            || !(0.0..=1.0).contains(&self.advanced.apg_momentum)
+        {
+            return Err(RecipeError::InvalidField(
+                "advanced.apg_momentum must be in [0.0, 1.0]".into(),
+            ));
+        }
+        if !self.advanced.apg_norm_threshold.is_finite() || self.advanced.apg_norm_threshold < 0.0 {
+            return Err(RecipeError::InvalidField(
+                "advanced.apg_norm_threshold must be >= 0".into(),
+            ));
+        }
+        if !self.advanced.fresca_scale_low.is_finite()
+            || !self.advanced.fresca_scale_high.is_finite()
+        {
+            return Err(RecipeError::InvalidField(
+                "fresca scales must be finite".into(),
+            ));
+        }
+        if self.advanced.step_cache_interval < 1 {
+            return Err(RecipeError::InvalidField(
+                "advanced.step_cache_interval must be >= 1".into(),
+            ));
+        }
+        if self.advanced.step_cache_warmup < 0 {
+            return Err(RecipeError::InvalidField(
+                "advanced.step_cache_warmup must be >= 0".into(),
+            ));
+        }
+        if !self.advanced.step_cache_threshold.is_finite()
+            || self.advanced.step_cache_threshold < 0.0
+        {
+            return Err(RecipeError::InvalidField(
+                "advanced.step_cache_threshold must be finite and >= 0".into(),
+            ));
+        }
+        if !self.advanced.detail_daemon_bias.is_finite() {
+            return Err(RecipeError::InvalidField(
+                "detail_daemon_bias must be finite".into(),
+            ));
+        }
+        if !self.advanced.detail_daemon_exponent.is_finite()
+            || self.advanced.detail_daemon_exponent <= 0.0
+        {
+            return Err(RecipeError::InvalidField(
+                "detail_daemon_exponent must be finite and > 0".into(),
+            ));
+        }
+        if self.advanced.detail_daemon_start > self.advanced.detail_daemon_end {
+            return Err(RecipeError::InvalidField(
+                "detail_daemon_start must be <= detail_daemon_end".into(),
             ));
         }
         if !self.pop_strength.is_finite() || !(0.0..=1.5).contains(&self.pop_strength) {
@@ -1375,5 +1558,69 @@ mod tests {
             OutpaintPadMode::MirrorBlur.to_c_enum(),
             FDIT_OUTPAINT_PAD_MIRROR_BLUR
         );
+    }
+
+    #[test]
+    fn w6b3b_new_fields_serde_defaults_and_round_trip() {
+        // Minimal legacy JSON still parses (backward compatibility).
+        let minimal = r#"{
+            "schema_version": 1, "model": "klein-4b", "quant": "nvfp4",
+            "prompt": "p", "seed": 7, "width": 1024, "height": 1024,
+            "steps": 4, "denoise": 1.0
+        }"#;
+        let r = FerriteRecipe::from_json_str(minimal).expect("minimal parse");
+        assert_eq!(r.advanced.step_cache_mode, StepCacheMode::None);
+        assert_eq!(r.advanced.step_cache_interval, 1);
+        assert_eq!(r.advanced.detail_daemon_start, 2);
+        assert_eq!(r.advanced.detail_daemon_end, 3);
+        assert_eq!(r.advanced.fresca_scale_low, 1.0);
+        assert!(r.kv_cache_load_path.is_none());
+        assert!(r.kv_cache_save_path.is_none());
+        assert!(r.ref_images.is_empty());
+
+        // New variants + fields round-trip through serde.
+        let full = r#"{
+            "schema_version": 1, "model": "flux3", "quant": "nvfp4",
+            "prompt": "p", "seed": 7, "width": 1024, "height": 1024,
+            "steps": 8, "denoise": 1.0,
+            "advanced": {
+                "sampler": "heun_pp", "scheduler": "gits",
+                "guidance": "apg", "cfg_zero_init_steps": 2,
+                "apg_momentum": 0.5, "apg_norm_threshold": 1.25,
+                "fresca_scale_low": 0.8, "fresca_scale_high": 1.4,
+                "step_cache_mode": "taylorseer", "step_cache_threshold": 0.3,
+                "step_cache_interval": 2, "step_cache_warmup": 1,
+                "detail_daemon_start": 3, "detail_daemon_end": 6,
+                "detail_daemon_bias": -0.1, "detail_daemon_exponent": 1.5
+            },
+            "kv_cache_load_path": "/tmp/a.fditkv",
+            "kv_cache_save_path": "/tmp/b.fditkv",
+            "ref_images": ["/tmp/r1.png", "/tmp/r2.png"]
+        }"#;
+        let r2 = FerriteRecipe::from_json_str(full).expect("full parse");
+        assert_eq!(r2.advanced.sampler, SamplerKind::HeunPp);
+        assert_eq!(r2.advanced.scheduler, SchedulerKind::Gits);
+        assert_eq!(r2.advanced.guidance, GuidanceMode::Apg);
+        assert_eq!(r2.advanced.step_cache_mode, StepCacheMode::Taylorseer);
+        assert_eq!(r2.advanced.detail_daemon_end, 6);
+        assert_eq!(r2.kv_cache_load_path.as_deref(), Some("/tmp/a.fditkv"));
+        assert_eq!(r2.ref_images.len(), 2);
+        let json = serde_json::to_value(&r2).unwrap();
+        assert_eq!(json["advanced"]["sampler"], "heun_pp");
+        assert_eq!(json["advanced"]["scheduler"], "gits");
+        assert_eq!(json["advanced"]["step_cache_mode"], "taylorseer");
+
+        // C enum mappings for the new variants.
+        assert_eq!(SamplerKind::HeunPp.to_c_enum(), FDIT_SAMPLER_HEUN_PP);
+        assert_eq!(SamplerKind::Res3s.to_c_enum(), FDIT_SAMPLER_RES_3S);
+        assert_eq!(SchedulerKind::Gits.to_c_enum(), FDIT_SCHED_GITS);
+        assert!(SamplerKind::Res3s.is_distilled_compatible());
+        assert!(!SamplerKind::HeunPp.is_distilled_compatible());
+
+        // Validation rejects bad daemon windows.
+        let mut bad = r.clone();
+        bad.advanced.detail_daemon_start = 5;
+        bad.advanced.detail_daemon_end = 2;
+        assert!(bad.validate().is_err());
     }
 }

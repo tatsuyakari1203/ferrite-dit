@@ -18,18 +18,21 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::ServiceError;
-use crate::cuda_rt::{CudaRuntime, DeviceBuf, global_cuda_runtime};
+use crate::cuda_rt::{
+    CudaRuntime, DeviceBuf, MEMCPY_DEVICE_TO_HOST, MEMCPY_HOST_TO_DEVICE, global_cuda_runtime,
+};
 use crate::ffi::{
-    AlphaMattingSymbols, DynamicEngine, EngineMode, FDIT_ARCH_FLUX2, FDIT_NOISE_WHITE,
+    AlphaMattingSymbols, CoreDitSymbols, DynamicEngine, EditOpsSymbols, EngineMode,
+    FDIT_ARCH_FLUX2, FDIT_GUIDANCE_SCRATCH_BYTES, FDIT_NOISE_WHITE, FDIT_STEP_CACHE_OFF,
     FDIT_SVR2_COLOR_ADAIN, FDIT_SVR2_COLOR_LAB, FDIT_SVR2_COLOR_NONE, FDIT_SVR2_COLOR_WAVELET,
     FDIT_TE_MODE_STREAM, FditAlphaDecoder, FditDarkroomParams, FditEditRoi, FditFlux2Vae,
     FditFlux3Engine, FditFlux3Stats, FditLanPaintStepPlan, FditLut3d, FditMinimaxH3E2EStats,
     FditMinimaxH3SampleParams, FditQwen3Te, FditQwen3TeInfo, FditSamplerConfig, FditSamplerState,
     FditSamplerStepPlan, FditSeedVr2UpscaleParams, FditSeedVr2UpscaleStats, FditSeedvr2OptConfig,
-    FditVaeDespikeConfig, FluxRefNagDypeSymbols, Qwen3TeSymbols,
+    FditVaeDespikeConfig, FluxRefNagDypeSymbols, Qwen3TeSymbols, SamplersSymbols,
 };
 use crate::prompt_cache::PromptEmbeddingCache;
-use crate::recipe::{E1v2cEditMode, FerriteRecipe, RefKind};
+use crate::recipe::{E1v2cEditMode, FerriteRecipe, GuidanceMode, RefKind};
 use crate::shot_store::{
     ShotStore, StoredShot, decode_image_luma8, decode_image_rgb8, validate_rgb_dims,
 };
@@ -362,6 +365,522 @@ fn map_ffi_err(e: crate::ffi::FfiError) -> ServiceError {
     ServiceError::Engine(e.to_string())
 }
 
+/// Default CFG scale for the training-free guidance operators (`CFG-Zero*` / `APG` / `FreSca`).
+const GUIDANCE_CFG_SCALE: f32 = 4.5;
+
+/// BF16 bits -> FP32 (exact shift; BF16 is the top half of FP32).
+const fn bf16_bits_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// FP32 -> BF16 bits (round-to-nearest-even). NaN maps to the canonical quiet NaN (never
+/// `-0.0`); wrapping arithmetic keeps -NaN / large-magnitude inputs from panicking.
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    if v.is_nan() {
+        return 0x7FC0;
+    }
+    let bits = v.to_bits();
+    let lsb = (bits >> 16) & 1;
+    (bits.wrapping_add(0x7FFF).wrapping_add(lsb) >> 16) as u16
+}
+
+/// Wave FD-W6b3b multi-ref `ref_images` RAII guard: clears the FLUX.3 `image_cond` ref latents /
+/// FLUX.2 ref KV on EVERY exit path (errors included) so cached engines never carry sticky
+/// cross-shot reference state.
+struct RefImagesGuard {
+    dit: *mut FditFlux3Engine,
+    core_syms: CoreDitSymbols,
+    edit_syms: EditOpsSymbols,
+    arch: i32,
+}
+
+impl Drop for RefImagesGuard {
+    fn drop(&mut self) {
+        // SAFETY: `dit` was created through the still-live library; clear is safe on any handle.
+        unsafe {
+            if self.arch == FDIT_ARCH_FLUX2 {
+                (self.core_syms.flux2_clear_ref_kv)(self.dit);
+            } else {
+                (self.edit_syms.flux3_clear_ref_latents)(self.dit);
+            }
+        }
+    }
+}
+
+/// Decode + VAE-encode every `recipe.ref_images` path and bind them as FLUX.3 `image_cond`
+/// (`flux3_set_ref_latents`) or Klein-9B KV refs (`flux2_set_ref_latents`). Returns an RAII guard
+/// that clears the binding on drop; `Ok(None)` when `ref_images` is empty.
+#[allow(clippy::too_many_arguments)]
+fn bind_ref_images(
+    engine: &DynamicEngine,
+    vae: *mut FditFlux2Vae,
+    dit: *mut FditFlux3Engine,
+    recipe: &FerriteRecipe,
+    rt: &Arc<CudaRuntime>,
+    arch: i32,
+) -> Result<Option<RefImagesGuard>, ServiceError> {
+    let core_syms = engine.core_dit()?;
+    let edit_syms = engine.edit_ops()?;
+    if recipe.ref_images.is_empty() {
+        // Clear sticky FLUX.3 `image_cond` refs from PREVIOUS shots even when this shot binds
+        // none (zero leaks). FLUX.2 ref KV is NOT cleared here: `recipe.refs` may have bound it
+        // earlier in this same run, so only the FLUX.3 side is safe to reset.
+        // SAFETY: `dit` was created through the still-live library.
+        unsafe { (edit_syms.flux3_clear_ref_latents)(dit) };
+        return Ok(None);
+    }
+    let vae_ext = engine.vae_ext()?;
+
+    // Clear BEFORE binding: a cached engine must never inherit a previous shot's refs.
+    // SAFETY: `dit` is live.
+    unsafe {
+        if arch == FDIT_ARCH_FLUX2 {
+            (core_syms.flux2_clear_ref_kv)(dit);
+        } else {
+            (edit_syms.flux3_clear_ref_latents)(dit);
+        }
+    }
+
+    let mut ref_bufs: Vec<DeviceBuf> = Vec::new();
+    let mut ref_ptrs: Vec<*const c_void> = Vec::new();
+    let mut ref_hs: Vec<i32> = Vec::new();
+    let mut ref_ws: Vec<i32> = Vec::new();
+    for path in &recipe.ref_images {
+        let bytes = std::fs::read(path)
+            .map_err(|e| ServiceError::InvalidRequest(format!("read ref image {path}: {e}")))?;
+        let (w, h, rgb8) =
+            decode_image_rgb8(&bytes).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+        if w % 16 != 0 || h % 16 != 0 {
+            return Err(ServiceError::InvalidRequest(format!(
+                "ref image {path} dims {w}x{h} must be multiples of 16"
+            )));
+        }
+        let lh = (h / 16) as i32;
+        let lw = (w / 16) as i32;
+        let latent_bytes = (LATENT_CHANNELS as usize) * (lh as usize) * (lw as usize) * 2; // bf16
+        let mut buf = DeviceBuf::alloc(rt.clone(), latent_bytes).map_err(map_cuda)?;
+        // SAFETY: `vae` is live; `rgb8` is `h*w*3` long; `buf` is the device latent out-param.
+        let rc = unsafe {
+            (vae_ext.encode_u8)(
+                vae,
+                rgb8.as_ptr(),
+                0, // is_device_in (host RGB)
+                h as i32,
+                w as i32,
+                0,   // tile_latent
+                -1,  // overlap_latent (auto)
+                0,   // sync_groupnorm
+                0.0, // gn_blend_alpha
+                0,   // circular_x
+                0,   // circular_y
+                buf.as_mut_ptr(),
+                1, // is_device_out
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(ServiceError::Engine(format!(
+                "fdit_flux2_vae_encode_u8 failed (rc={rc}) for ref image {path}"
+            )));
+        }
+        ref_ptrs.push(buf.as_ptr());
+        ref_hs.push(lh);
+        ref_ws.push(lw);
+        ref_bufs.push(buf);
+    }
+    // Declared AFTER the ref buffers so it drops BEFORE them: sync precedes every cudaFree.
+    let _sync_guard = SyncOnDrop(Arc::clone(rt));
+
+    // SAFETY: all pointer/dim arrays are live and parallel; `dit` is live.
+    let rc = unsafe {
+        if arch == FDIT_ARCH_FLUX2 {
+            (core_syms.flux2_set_ref_latents)(
+                dit,
+                ref_ptrs.as_ptr(),
+                ref_hs.as_ptr(),
+                ref_ws.as_ptr(),
+                ref_ptrs.len() as i32,
+                1,   // is_device_ptr (device-resident latents)
+                0.0, // ref_index_scale <= 0 -> official default 10.0
+                std::ptr::null_mut(),
+            )
+        } else {
+            (edit_syms.flux3_set_ref_latents)(
+                dit,
+                ref_ptrs.as_ptr(),
+                ref_hs.as_ptr(),
+                ref_ws.as_ptr(),
+                ref_ptrs.len() as i32,
+                1, // is_device_ptr (device-resident latents)
+                std::ptr::null_mut(),
+            )
+        }
+    };
+    if rc != 0 {
+        return Err(ServiceError::Engine(format!(
+            "ref-image bind failed (rc={rc}) on arch {arch}"
+        )));
+    }
+    rt.device_synchronize()
+        .map_err(|e| ServiceError::Engine(e.to_string()))?;
+    Ok(Some(RefImagesGuard {
+        dit,
+        core_syms: *core_syms,
+        edit_syms: *edit_syms,
+        arch,
+    }))
+}
+
+/// Wave FD-W6b3b Detail Daemon: high-frequency refinement via a CLAMPED `sigma_eval` shift on
+/// mid-steps `[detail_daemon_start, detail_daemon_end]`. `amount` scales the shift, `exponent`
+/// shapes it and `bias` offsets it — all folded into a pure FP32 sigma offset (zero D2H/H2D,
+/// zero CPU blur). `amount == 0.0` is an exact no-op (reset-to-default path).
+fn daemon_sigma_shift(sigma_eval: f32, amount: f32, bias: f32, exponent: f32) -> f32 {
+    if amount == 0.0 {
+        return sigma_eval;
+    }
+    // Clamp the shift magnitude and the resulting sigma into the valid flow window so a large
+    // daemon knob can never push sigma out of [0, 1].
+    let shift = (amount * exponent.max(0.0) + bias * amount).clamp(-1.0, 1.0);
+    (sigma_eval + shift).clamp(0.0, 1.0)
+}
+
+/// Wave FD-W6b3b per-step training-free guidance context: unconditional text embedding + device
+/// scratch, applying `fdit_guidance_cfg_zero_star_f32` / `fdit_guidance_apg_f32` /
+/// `fdit_guidance_fresca_dog_f32` to combine the cond/uncond velocities in place.
+struct GuidanceCtx {
+    mode: GuidanceMode,
+    cfg_zero_init_steps: u32,
+    apg_momentum: f32,
+    apg_norm_threshold: f32,
+    fresca_scale_low: f32,
+    fresca_scale_high: f32,
+    d_txt_uncond: DeviceBuf,
+    d_vel_uncond_bf16: DeviceBuf,
+    d_vel_cond_f32: DeviceBuf,
+    d_vel_uncond_f32: DeviceBuf,
+    d_vel_out_f32: DeviceBuf,
+    d_scratch: DeviceBuf,
+    d_momentum: Option<DeviceBuf>,
+    host_u16: Vec<u16>,
+    host_f32: Vec<f32>,
+}
+
+impl GuidanceCtx {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        _engine: &DynamicEngine,
+        te_syms: &Qwen3TeSymbols,
+        te: *mut FditQwen3Te,
+        tokenizer: &TokenizerBridge,
+        template: PromptTemplate,
+        seq_len: usize,
+        out_dim: usize,
+        recipe: &FerriteRecipe,
+        mode: GuidanceMode,
+        rt: &Arc<CudaRuntime>,
+        n_elems: usize,
+    ) -> Result<Self, ServiceError> {
+        let uncond_prompt = if recipe.negative_prompt.is_empty() {
+            ""
+        } else {
+            recipe.negative_prompt.as_str()
+        };
+        let (buf, _real) = encode_prompt_bf16(
+            te_syms,
+            te,
+            tokenizer,
+            uncond_prompt,
+            template,
+            seq_len,
+            out_dim,
+        )?;
+        let mut d_txt_uncond = DeviceBuf::alloc(rt.clone(), buf.len()).map_err(map_cuda)?;
+        d_txt_uncond.copy_from_host(&buf).map_err(map_cuda)?;
+        let vel_bytes = n_elems * 2;
+        let d_vel_uncond_bf16 = DeviceBuf::alloc(rt.clone(), vel_bytes).map_err(map_cuda)?;
+        let f32_bytes = n_elems * 4;
+        let d_vel_cond_f32 = DeviceBuf::alloc(rt.clone(), f32_bytes).map_err(map_cuda)?;
+        let d_vel_uncond_f32 = DeviceBuf::alloc(rt.clone(), f32_bytes).map_err(map_cuda)?;
+        let d_vel_out_f32 = DeviceBuf::alloc(rt.clone(), f32_bytes).map_err(map_cuda)?;
+        // FreSca needs `channels * h * w * 4` scratch; CFG-Zero*/APG need the 8 KiB guidance pad.
+        let scratch_bytes = FDIT_GUIDANCE_SCRATCH_BYTES.max(f32_bytes);
+        let d_scratch = DeviceBuf::alloc(rt.clone(), scratch_bytes).map_err(map_cuda)?;
+        let d_momentum = if recipe.advanced.apg_momentum > 0.0 {
+            let mut m = DeviceBuf::alloc(rt.clone(), f32_bytes).map_err(map_cuda)?;
+            let zeros = vec![0f32; n_elems];
+            // SAFETY: raw parts of a live `n_elems`-long f32 slice.
+            let zbytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(zeros.as_ptr() as *const u8, f32_bytes) };
+            m.copy_from_host(zbytes).map_err(map_cuda)?;
+            Some(m)
+        } else {
+            None
+        };
+        Ok(Self {
+            mode,
+            cfg_zero_init_steps: recipe.advanced.cfg_zero_init_steps,
+            apg_momentum: recipe.advanced.apg_momentum,
+            apg_norm_threshold: recipe.advanced.apg_norm_threshold,
+            fresca_scale_low: recipe.advanced.fresca_scale_low,
+            fresca_scale_high: recipe.advanced.fresca_scale_high,
+            d_txt_uncond,
+            d_vel_uncond_bf16,
+            d_vel_cond_f32,
+            d_vel_uncond_f32,
+            d_vel_out_f32,
+            d_scratch,
+            d_momentum,
+            host_u16: vec![0u16; n_elems],
+            host_f32: vec![0f32; n_elems],
+        })
+    }
+
+    /// One guided step: unconditional forward + operator combine, overwriting the cond velocity
+    /// buffer in BF16 before the sampler consumes it.
+    #[allow(clippy::too_many_arguments)]
+    fn apply(
+        &mut self,
+        smp: SamplersSymbols,
+        dit_syms: CoreDitSymbols,
+        dit: *mut FditFlux3Engine,
+        d_x_bf16: *const c_void,
+        seq_len: i32,
+        lat_h: i32,
+        lat_w: i32,
+        n_elems: usize,
+        sigma_eval: f32,
+        next_sigma: f32,
+        step: u32,
+        d_vel_cond_bf16: *mut c_void,
+    ) -> Result<(), ServiceError> {
+        // Unconditional forward into the dedicated velocity buffer. `reuse_txt = 0` ALWAYS: the
+        // engine's txt input cache holds the CONDITIONAL embedding, so an unconditional pass must
+        // re-encode from `d_txt_uncond` (never read the cached cond states).
+        let rc = unsafe {
+            (dit_syms.flux3_forward)(
+                dit,
+                d_x_bf16,
+                lat_h,
+                lat_w,
+                sigma_eval,
+                next_sigma,
+                self.d_txt_uncond.as_ptr(),
+                seq_len,
+                0,
+                self.d_vel_uncond_bf16.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(ServiceError::Engine(format!(
+                "fdit_flux3_forward (uncond) failed (rc={rc})"
+            )));
+        }
+
+        // Host round-trip: BF16 -> FP32 for both velocities (the guidance operators are FP32).
+        let vel_bytes = n_elems * 2;
+        // SAFETY: `host_u16` is `n_elems` long; device buffers hold `n_elems` BF16 values.
+        let cond_host: &mut [u8] = unsafe {
+            std::slice::from_raw_parts_mut(self.host_u16.as_mut_ptr() as *mut u8, vel_bytes)
+        };
+        self.copy_dev_to_host(d_vel_cond_bf16, cond_host)?;
+        let mut cond_f32 = vec![0f32; n_elems];
+        for (i, &bits) in self.host_u16.iter().enumerate() {
+            cond_f32[i] = bf16_bits_to_f32(bits);
+        }
+        // SAFETY: raw parts of a live `n_elems`-long f32 slice.
+        let cf32_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(cond_f32.as_ptr() as *const u8, n_elems * 4) };
+        self.d_vel_cond_f32
+            .copy_from_host(cf32_bytes)
+            .map_err(map_cuda)?;
+
+        // SAFETY: same layout for the unconditional velocity.
+        let uncond_host: &mut [u8] = unsafe {
+            std::slice::from_raw_parts_mut(self.host_u16.as_mut_ptr() as *mut u8, vel_bytes)
+        };
+        self.copy_dev_to_host(self.d_vel_uncond_bf16.as_ptr(), uncond_host)?;
+        let mut uncond_f32 = vec![0f32; n_elems];
+        for (i, &bits) in self.host_u16.iter().enumerate() {
+            uncond_f32[i] = bf16_bits_to_f32(bits);
+        }
+        // SAFETY: raw parts of a live `n_elems`-long f32 slice.
+        let uf32_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(uncond_f32.as_ptr() as *const u8, n_elems * 4) };
+        self.d_vel_uncond_f32
+            .copy_from_host(uf32_bytes)
+            .map_err(map_cuda)?;
+
+        // Apply the exact training-free guidance operator for the active mode.
+        let scratch_ptr = self.d_scratch.as_mut_ptr();
+        let scratch_bytes = FDIT_GUIDANCE_SCRATCH_BYTES.max(n_elems * 4);
+        let rc = match self.mode {
+            GuidanceMode::CfgZeroStar => unsafe {
+                (smp.guidance_cfg_zero_star_f32)(
+                    self.d_vel_cond_f32.as_ptr() as *const f32,
+                    self.d_vel_uncond_f32.as_ptr() as *const f32,
+                    self.d_vel_out_f32.as_mut_ptr() as *mut f32,
+                    n_elems as i64,
+                    GUIDANCE_CFG_SCALE,
+                    // CFG-Zero* zeroes ONLY the first `cfg_zero_init_steps` steps (per-step!),
+                    // never every step of the run.
+                    i32::from(step < self.cfg_zero_init_steps),
+                    1e-6,
+                    scratch_ptr,
+                    scratch_bytes,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            GuidanceMode::Apg => {
+                let momentum_ptr = self
+                    .d_momentum
+                    .as_mut()
+                    .map(|m| m.as_mut_ptr() as *mut f32)
+                    .unwrap_or(std::ptr::null_mut());
+                unsafe {
+                    (smp.guidance_apg_f32)(
+                        self.d_vel_cond_f32.as_ptr() as *const f32,
+                        self.d_vel_uncond_f32.as_ptr() as *const f32,
+                        momentum_ptr,
+                        self.d_vel_out_f32.as_mut_ptr() as *mut f32,
+                        n_elems as i64,
+                        GUIDANCE_CFG_SCALE,
+                        self.apg_momentum,
+                        self.apg_norm_threshold,
+                        1.0, // eta
+                        scratch_ptr,
+                        scratch_bytes,
+                        std::ptr::null_mut(),
+                    )
+                }
+            }
+            GuidanceMode::Fresca => unsafe {
+                (smp.guidance_fresca_dog_f32)(
+                    self.d_vel_cond_f32.as_ptr() as *const f32,
+                    self.d_vel_uncond_f32.as_ptr() as *const f32,
+                    self.d_vel_out_f32.as_mut_ptr() as *mut f32,
+                    LATENT_CHANNELS,
+                    lat_h,
+                    lat_w,
+                    GUIDANCE_CFG_SCALE,
+                    self.fresca_scale_low,
+                    self.fresca_scale_high,
+                    scratch_ptr,
+                    scratch_bytes,
+                    std::ptr::null_mut(),
+                )
+            },
+            GuidanceMode::Standard => return Ok(()),
+        };
+        if rc != 0 {
+            return Err(ServiceError::Engine(format!(
+                "guidance operator {:?} failed (rc={rc})",
+                self.mode
+            )));
+        }
+
+        // FP32 -> BF16 round-trip back into the sampler's velocity buffer.
+        // SAFETY: `host_f32` is `n_elems` long; device buffer holds `n_elems` FP32 values.
+        let out_host: &mut [u8] = unsafe {
+            std::slice::from_raw_parts_mut(self.host_f32.as_mut_ptr() as *mut u8, n_elems * 4)
+        };
+        self.copy_dev_to_host(self.d_vel_out_f32.as_ptr(), out_host)?;
+        for (i, &v) in self.host_f32.iter().enumerate() {
+            self.host_u16[i] = f32_to_bf16_bits(v);
+        }
+        // SAFETY: `host_u16` is `n_elems` long; device buffer holds `n_elems` BF16 values.
+        let out_bf16: &mut [u8] = unsafe {
+            std::slice::from_raw_parts_mut(self.host_u16.as_mut_ptr() as *mut u8, vel_bytes)
+        };
+        self.copy_host_to_dev(d_vel_cond_bf16, out_bf16)?;
+        Ok(())
+    }
+
+    fn copy_dev_to_host(&self, src: *const c_void, dst: &mut [u8]) -> Result<(), ServiceError> {
+        let rt = global_cuda_runtime()
+            .ok_or_else(|| ServiceError::Engine("no libcudart runtime".into()))?;
+        // SAFETY: `src` points into a live device allocation of at least `dst.len()` bytes.
+        unsafe {
+            rt.memcpy(
+                dst.as_mut_ptr() as *mut c_void,
+                src,
+                dst.len(),
+                MEMCPY_DEVICE_TO_HOST,
+            )
+        }
+        .map_err(map_cuda)?;
+        Ok(())
+    }
+
+    fn copy_host_to_dev(&self, dst: *mut c_void, src: &[u8]) -> Result<(), ServiceError> {
+        let rt = global_cuda_runtime()
+            .ok_or_else(|| ServiceError::Engine("no libcudart runtime".into()))?;
+        // SAFETY: `dst` points into a live device allocation of at least `src.len()` bytes.
+        unsafe {
+            rt.memcpy(
+                dst,
+                src.as_ptr() as *const c_void,
+                src.len(),
+                MEMCPY_HOST_TO_DEVICE,
+            )
+        }
+        .map_err(map_cuda)?;
+        Ok(())
+    }
+}
+
+/// Wave FD-W6b3b FBC RAII guard: `flux3_reset_fbc` alone keeps the sticky rel-L1 threshold, so
+/// disable it explicitly (`set_fbc(0, 0)`), reset counters and force a cache boundary on EVERY
+/// exit path — cached engines never carry a sticky FBC threshold across shots.
+struct FbcResetGuard {
+    dit: *mut FditFlux3Engine,
+    syms: CoreDitSymbols,
+}
+
+impl Drop for FbcResetGuard {
+    fn drop(&mut self) {
+        // SAFETY: `dit` was created through the still-live library.
+        unsafe {
+            // TaylorSeer / MagCache residual history must be reset too — `reset_fbc` alone only
+            // touches the FBC counters, so force the step cache back to OFF explicitly.
+            (self.syms.flux3_set_step_cache)(self.dit, FDIT_STEP_CACHE_OFF, 1, 0, 0.0);
+            (self.syms.flux3_set_fbc)(self.dit, 0.0, 0);
+            (self.syms.flux3_reset_fbc)(self.dit);
+            (self.syms.flux3_step_cache_boundary)(self.dit);
+        }
+    }
+}
+
+/// Wave FD-W6b3b NAG RAII guard: clears the FLUX.2 NAG binding on EVERY exit path so a cached
+/// engine never carries a sticky NAG negative-prompt state across shots.
+struct NagClearGuard {
+    dit: *mut FditFlux3Engine,
+    syms: FluxRefNagDypeSymbols,
+}
+
+impl Drop for NagClearGuard {
+    fn drop(&mut self) {
+        // SAFETY: `dit` was created through the still-live library.
+        unsafe { (self.syms.flux2_clear_nag)(self.dit) };
+    }
+}
+
+/// Wave FD-W6b3b Ref-KV RAII guard: clears the FLUX.2 ref KV bank on EVERY exit path so a loaded
+/// `.fditkv` bank never leaks into the next shot on a cached engine.
+struct RefKvClearGuard {
+    dit: *mut FditFlux3Engine,
+    syms: CoreDitSymbols,
+}
+
+impl Drop for RefKvClearGuard {
+    fn drop(&mut self) {
+        // SAFETY: `dit` was created through the still-live library.
+        unsafe { (self.syms.flux2_clear_ref_kv)(self.dit) };
+    }
+}
+
 /// RAII guard that clears the Attentive Eraser binding (exact 0 B VRAM + reset counters) on
 /// EVERY exit path of a mask-driven run — errors never leave a stale eraser mask bound.
 struct EraserResetGuard<'a> {
@@ -580,7 +1099,9 @@ pub fn run_flux_pipeline(
     let sampler_kind = recipe.effective_sampler();
     let needs_stage_buf = matches!(
         sampler_kind,
-        crate::recipe::SamplerKind::Res2s | crate::recipe::SamplerKind::Res2m
+        crate::recipe::SamplerKind::Res2s
+            | crate::recipe::SamplerKind::Res2m
+            | crate::recipe::SamplerKind::HeunPp
     );
     let d_x_stage_f32 = if needs_stage_buf {
         Some(DeviceBuf::alloc(rt.clone(), n_elems * 4).map_err(map_cuda)?)
@@ -594,16 +1115,57 @@ pub fn run_flux_pipeline(
         None
     };
 
+    // ---- Wave FD-W6b3b: Training-free guidance mode (computed BEFORE the NAG block: multi-pass
+    // guidance owns the negative-prompt path, so NAG must stay OFF while it is active).
+    let guidance_mode = recipe.effective_guidance();
+    let guidance_active =
+        !matches!(guidance_mode, GuidanceMode::Standard) && recipe.steps as i32 > 4;
+
+    // ---- Wave FD-W6b3b: reference-conditioning validation ---------------------------------------
+    // `.fditkv` banks only exist on FLUX.2 engines; `refs` and `ref_images` are two competing
+    // reference sources and must never both be bound in one shot.
+    let kv_path_bound = recipe
+        .kv_cache_load_path
+        .as_deref()
+        .is_some_and(|p| !p.is_empty())
+        || recipe
+            .kv_cache_save_path
+            .as_deref()
+            .is_some_and(|p| !p.is_empty());
+    if kv_path_bound && dit_stats.arch != FDIT_ARCH_FLUX2 {
+        return Err(ServiceError::InvalidRequest(
+            "kv_cache_load_path / kv_cache_save_path require a FLUX.2 (Klein) engine".into(),
+        ));
+    }
+    if !recipe.refs.is_empty() && !recipe.ref_images.is_empty() {
+        return Err(ServiceError::InvalidRequest(
+            "refs and ref_images are mutually exclusive reference sources".into(),
+        ));
+    }
+
     // ---- Optional FLUX.2 Ref-KV / NAG / DyPE --------------------------------------------------
+    // A bound `.fditkv` bank is the single source of reference conditioning: when it is loaded,
+    // generic `refs` / `ref_images` binding is skipped so the two never fight over ref state.
+    let kv_bank_bound = dit_stats.arch == FDIT_ARCH_FLUX2
+        && recipe
+            .kv_cache_load_path
+            .as_deref()
+            .is_some_and(|p| !p.is_empty());
     if dit_stats.arch == FDIT_ARCH_FLUX2 {
-        if !recipe.refs.is_empty() {
+        if !kv_bank_bound && !recipe.refs.is_empty() {
             set_ref_latents(engine, vae, dit, recipe)?;
         } else {
             // SAFETY: `dit` is live.
             unsafe { (dit_syms.flux2_clear_ref_kv)(dit) };
         }
+    } else if !recipe.refs.is_empty() || !recipe.ref_images.is_empty() {
+        // FLUX.3 `image_cond` refs must never leak across shots on a cached engine.
+        let edit_syms = engine.edit_ops()?;
+        // SAFETY: `dit` is live.
+        unsafe { (edit_syms.flux3_clear_ref_latents)(dit) };
     }
-    if let Ok(rnd) = engine.flux_ref_nag_dype() {
+    let nag_syms = engine.flux_ref_nag_dype().ok();
+    if let Some(rnd) = nag_syms {
         // DyPE: always call (enable flag toggles); zeros select C-side defaults when ON.
         // Enabled on every arch (FLUX.2 included) when the recipe asks for it.
         let dype_on = recipe.advanced.dype;
@@ -611,8 +1173,13 @@ pub fn run_flux_pipeline(
         unsafe {
             (rnd.flux3_set_dype)(dit, i32::from(dype_on), 0, 0, 0.0, 0.0, 0.0);
         }
-        // NAG is a FLUX.2-only export; only wire it on FLUX.2 engines.
-        if !recipe.negative_prompt.is_empty() && dit_stats.arch == FDIT_ARCH_FLUX2 {
+        // NAG is a FLUX.2-only export; only wire it on FLUX.2 engines. Multi-pass guidance
+        // (`CFG-Zero*` / `APG` / `FreSca`) already owns the negative-prompt path, so NAG stays
+        // OFF while guidance is active (and is cleared via RAII on every exit path).
+        if !recipe.negative_prompt.is_empty()
+            && dit_stats.arch == FDIT_ARCH_FLUX2
+            && !guidance_active
+        {
             // `pos_active_len` is the positive prompt's real (non-pad) token count.
             let pos_real_tokens = tokenizer
                 .encode(&recipe.prompt, template, seq_len as usize)
@@ -654,6 +1221,126 @@ pub fn run_flux_pipeline(
             unsafe { (rnd.flux2_clear_nag)(dit) };
         }
     }
+    // RAII: clear any NAG binding on EVERY exit path (errors included) — zero sticky NAG state.
+    let _nag_guard = (dit_stats.arch == FDIT_ARCH_FLUX2)
+        .then_some(nag_syms)
+        .flatten()
+        .map(|s| NagClearGuard { dit, syms: *s });
+
+    // ---- Wave FD-W6b3b: Step-cache + FBC configuration (always reset — never sticky) -----------
+    {
+        let sc = &recipe.advanced;
+        // Guidance operators force engine-side boundaries every step, so FBC/step-cache are
+        // disabled while multi-pass guidance is active (zero sticky residual history).
+        let cache_on = !guidance_active;
+        // `set_step_cache` is ALWAYS called: mode NONE resets the residual history + sticky step
+        // counter so cached engines carry zero cross-shot state.
+        // SAFETY: `dit` is live.
+        unsafe {
+            (dit_syms.flux3_set_step_cache)(
+                dit,
+                if cache_on {
+                    sc.step_cache_mode.to_c_enum()
+                } else {
+                    FDIT_STEP_CACHE_OFF
+                },
+                sc.step_cache_interval.max(1),
+                sc.step_cache_warmup.max(0),
+                sc.step_cache_threshold,
+            );
+        }
+        if cache_on && sc.step_cache_mode.is_fbc() {
+            // First-Block Cache rides its own export; threshold doubles as rel-L1 skip gate.
+            // SAFETY: `dit` is live.
+            unsafe {
+                (dit_syms.flux3_set_fbc)(
+                    dit,
+                    sc.step_cache_threshold,
+                    sc.step_cache_interval.max(1),
+                );
+            }
+        } else {
+            // `reset_fbc` alone keeps the sticky rel-L1 threshold — disable it explicitly.
+            // SAFETY: `dit` is live.
+            unsafe {
+                (dit_syms.flux3_set_fbc)(dit, 0.0, 0);
+                (dit_syms.flux3_reset_fbc)(dit);
+            }
+        }
+        // Force a fresh boundary so warmup re-applies on every shot (zero sticky state).
+        // SAFETY: `dit` is live.
+        unsafe { (dit_syms.flux3_step_cache_boundary)(dit) };
+    }
+    // RAII: disable the FBC threshold + reset counters on EVERY exit path (errors included).
+    let _fbc_guard = FbcResetGuard {
+        dit,
+        syms: *dit_syms,
+    };
+
+    // ---- Wave FD-W6b3b: `.fditkv` reference KV bank LOAD (FLUX.2 / Klein-9B) -------------------
+    // The clear guard lives in FUNCTION scope so the loaded bank survives the whole denoise loop
+    // and is cleared on EVERY exit path (errors included).
+    let _kv_guard: Option<RefKvClearGuard> = if kv_bank_bound {
+        let rnd = engine.flux_ref_nag_dype().map_err(map_ffi_err)?;
+        let load_path = recipe
+            .kv_cache_load_path
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| ServiceError::InvalidRequest("kv_cache_load_path is empty".into()))?;
+        let c_load = CString::new(load_path).map_err(|e| {
+            ServiceError::InvalidRequest(format!("kv_cache_load_path contains NUL: {e}"))
+        })?;
+        // SAFETY: `dit` is live; `c_load` outlives the call.
+        let rc = unsafe { (rnd.flux2_load_ref_kv)(dit, c_load.as_ptr(), std::ptr::null_mut()) };
+        if rc != 0 {
+            return Err(ServiceError::Engine(format!(
+                "fdit_flux2_load_ref_kv failed (rc={rc}) for {load_path}"
+            )));
+        }
+        Some(RefKvClearGuard {
+            dit,
+            syms: *dit_syms,
+        })
+    } else {
+        None
+    };
+
+    // ---- Wave FD-W6b3b: Multi-ref `ref_images` (image_cond / KV-ref) with RAII clear ------------
+    // Skipped when a `.fditkv` bank is bound (the bank is the single source of ref conditioning).
+    let _ref_images_guard = if kv_bank_bound {
+        None
+    } else {
+        bind_ref_images(engine, vae, dit, recipe, &rt, dit_stats.arch)?
+    };
+
+    // ---- Wave FD-W6b3b: Training-free guidance setup (CFG-Zero* / APG / FreSca) ------------------
+    // Multi-pass guidance only engages on undistilled runs (`steps > 4`) with a non-Standard mode;
+    // the distilled fallback (`effective_guidance`) keeps the byte-exact single-pass path.
+    let mut guidance_ctx = if guidance_active {
+        Some(GuidanceCtx::new(
+            engine,
+            te_syms,
+            te,
+            tokenizer,
+            template,
+            seq_len as usize,
+            out_dim,
+            recipe,
+            guidance_mode,
+            &rt,
+            n_elems,
+        )?)
+    } else {
+        None
+    };
+
+    // Detail Daemon schedule (amount 0.0 = exact no-op; steps `[start, end]` inclusive).
+    let daemon_amount = recipe.advanced.detail_daemon;
+    let daemon_start = recipe.advanced.detail_daemon_start;
+    let daemon_end = recipe.advanced.detail_daemon_end;
+    let daemon_bias = recipe.advanced.detail_daemon_bias;
+    let daemon_exponent = recipe.advanced.detail_daemon_exponent;
+
     // Sync any config-side device work before the denoise loop allocates/uses buffers.
     rt.device_synchronize()
         .map_err(|e| ServiceError::Engine(e.to_string()))?;
@@ -1176,7 +1863,10 @@ pub fn run_flux_pipeline(
             )));
         }
 
-        let reuse_txt = i32::from(step > 0);
+        // When multi-pass guidance is active the unconditional pass re-encodes its own text
+        // (`reuse_txt = 0`), which OVERWRITES the engine txt cache — so the conditional forwards
+        // must re-encode too (never read a cache that may hold the uncond states).
+        let reuse_txt = i32::from(step > 0 && guidance_ctx.is_none());
         // ErSde: re-init the stochastic renoise buffer each step (subseq = step + 1, WHITE).
         if let Some(buf) = d_noise_f32.as_mut() {
             // SAFETY: `buf` is a live device allocation of `n_elems*4` bytes.
@@ -1206,6 +1896,24 @@ pub fn run_flux_pipeline(
         // Stage 0 forward + step.
         // SAFETY: `dit`, `d_txt_bf16`, `d_x_bf16`, `d_vel_bf16` are live device allocations.
         // Two-stage steps evaluate at sigma_mid next; single-stage steps advance to sigma_next.
+        // Wave FD-W6b3b Detail Daemon: clamped `sigma_eval` shift on mid-steps (pure FP32, no
+        // D2H/H2D). `daemon_window` gates the shift to `[detail_daemon_start, detail_daemon_end]`.
+        // Mid-step gate: never shift the first or last step (boundary steps stay exact).
+        let daemon_window = daemon_amount != 0.0
+            && step > 0
+            && step < steps - 1
+            && step as u32 >= daemon_start
+            && step as u32 <= daemon_end;
+        let sigma_eval_f = if daemon_window {
+            daemon_sigma_shift(
+                plan.sigma_eval as f32,
+                daemon_amount,
+                daemon_bias,
+                daemon_exponent,
+            )
+        } else {
+            plan.sigma_eval as f32
+        };
         let next_sigma_stage0 = if plan.needs_second_stage != 0 {
             plan.sigma_mid
         } else {
@@ -1217,7 +1925,7 @@ pub fn run_flux_pipeline(
                 d_x_bf16.as_ptr(),
                 lat_h,
                 lat_w,
-                plan.sigma_eval as f32,
+                sigma_eval_f,
                 next_sigma_stage0 as f32,
                 d_txt_bf16.as_ptr(),
                 seq_len as i32,
@@ -1230,6 +1938,23 @@ pub fn run_flux_pipeline(
             return Err(ServiceError::Engine(format!(
                 "fdit_flux3_forward (stage 0) failed (rc={rc}) at step {step}"
             )));
+        }
+        // Wave FD-W6b3b: per-step guidance combine + Detail Daemon velocity blend (stage 0).
+        if let Some(gctx) = guidance_ctx.as_mut() {
+            gctx.apply(
+                *smp,
+                *dit_syms,
+                dit,
+                d_x_bf16.as_ptr(),
+                seq_len as i32,
+                lat_h,
+                lat_w,
+                n_elems,
+                sigma_eval_f,
+                next_sigma_stage0 as f32,
+                step as u32,
+                d_vel_bf16.as_mut_ptr(),
+            )?;
         }
         // SAFETY: sampler state + device buffers are live; x is updated in-place in f32, the
         // velocity is BF16, and stage-0 two-steps write the midpoint into `d_x_stage_f32`.
@@ -1276,11 +2001,20 @@ pub fn run_flux_pipeline(
                     d_x_bf16.as_ptr(),
                     lat_h,
                     lat_w,
-                    plan.sigma_mid as f32,
+                    if daemon_window {
+                        daemon_sigma_shift(
+                            plan.sigma_mid as f32,
+                            daemon_amount,
+                            daemon_bias,
+                            daemon_exponent,
+                        )
+                    } else {
+                        plan.sigma_mid as f32
+                    },
                     plan.sigma_next as f32,
                     d_txt_bf16.as_ptr(),
                     seq_len as i32,
-                    1, // reuse_txt
+                    reuse_txt,
                     d_vel_bf16.as_mut_ptr(),
                     std::ptr::null_mut(),
                 )
@@ -1289,6 +2023,32 @@ pub fn run_flux_pipeline(
                 return Err(ServiceError::Engine(format!(
                     "fdit_flux3_forward (stage 1) failed (rc={rc}) at step {step}"
                 )));
+            }
+            // Wave FD-W6b3b: per-step guidance combine + Detail Daemon velocity blend (stage 1).
+            if let Some(gctx) = guidance_ctx.as_mut() {
+                gctx.apply(
+                    *smp,
+                    *dit_syms,
+                    dit,
+                    d_x_bf16.as_ptr(),
+                    seq_len as i32,
+                    lat_h,
+                    lat_w,
+                    n_elems,
+                    if daemon_window {
+                        daemon_sigma_shift(
+                            plan.sigma_mid as f32,
+                            daemon_amount,
+                            daemon_bias,
+                            daemon_exponent,
+                        )
+                    } else {
+                        plan.sigma_mid as f32
+                    },
+                    plan.sigma_next as f32,
+                    step as u32,
+                    d_vel_bf16.as_mut_ptr(),
+                )?;
             }
             // SAFETY: sampler state + device buffers are live; stage 1 reads the midpoint from
             // `d_x_stage_f32` and updates x in-place.
@@ -1392,6 +2152,26 @@ pub fn run_flux_pipeline(
             && !cb(last)
         {
             return Err(ServiceError::Cancelled);
+        }
+    }
+
+    // ---- Wave FD-W6b3b: `.fditkv` reference KV bank SAVE (FLUX.2 / Klein-9B) --------------------
+    if dit_stats.arch == FDIT_ARCH_FLUX2
+        && let Some(save_path) = recipe
+            .kv_cache_save_path
+            .as_deref()
+            .filter(|p| !p.is_empty())
+    {
+        let rnd = engine.flux_ref_nag_dype().map_err(map_ffi_err)?;
+        let c_save = CString::new(save_path).map_err(|e| {
+            ServiceError::InvalidRequest(format!("kv_cache_save_path contains NUL: {e}"))
+        })?;
+        // SAFETY: `dit` is live; `c_save` outlives the call.
+        let rc = unsafe { (rnd.flux2_save_ref_kv)(dit, c_save.as_ptr()) };
+        if rc != 0 {
+            return Err(ServiceError::Engine(format!(
+                "fdit_flux2_save_ref_kv failed (rc={rc}) for {save_path}"
+            )));
         }
     }
 
