@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <cstdlib>
+#include <atomic>
 
 /* K-16a: internal C++ helpers shared with fdit_flux3_engine.cpp via namespace fdit_detail.
  * Hidden visibility keeps them out of the FDIT_API export table (exactly 50 fdit_* exports). */
@@ -32,9 +33,32 @@ constexpr int kSG_Br = 128;
 constexpr int kSG_Bc = 64;
 constexpr int kSG_D  = 128;
 
+/* Wave FD-W12a: SageAttention-2++ 2x-rate FP8-PV constants.
+ * S_P=64 scales the softmax probabilities into the e4m3 domain; S_V=4 bounds |vs|<=~4 so the
+ * FP16 MMA accumulator obeys |o| <= 64 * l_max(~70 after the l>64 m-shift guard) * 4.25 < 32768
+ * for ALL N (NEVER scale P*448 AND V*448 together: 448*448=200704 overflows FP16's 65504!). */
+constexpr float kSageFP8PScale = 64.0f;
+constexpr float kVMinInit = 3.402823466e+38F;   /* +FLT_MAX: partial_v_min empty-chunk sentinel */
+constexpr float kVMaxInit = -3.402823466e+38F;  /* -FLT_MAX: partial_v_max_ch empty-chunk sentinel */
+
 static __device__ __forceinline__ int swz8(int r, int c16) {
     /* For 128 B/row (8 uint4) or 256 B/row (16 uint4): XOR with r&7 eliminates all bank conflicts! */
     return c16 ^ (r & 7);
+}
+
+/* Wave FD-W12a: FP8 V-tile swizzle for 64 B/row (4 uint4) channel-major s_v rows and the
+ * matching v_fp8[H,n_kt,128,64] transpose-store / cp.async staging. */
+static __device__ __forceinline__ int swz4(int r, int c) {
+    return c ^ ((r >> 1) & 3);
+}
+
+/* Wave FD-W12a: intra-16-row permutation for FP8-PV token storage. sage_compute_qk_softmax packs
+ * the per-thread owned softmax columns {tig*2,tig*2+1} U {8+tig*2,8+tig*2+1} straight into the
+ * m16n8k32 e4m3 A-fragment registers (ZERO shuffles), which presents hardware-k h the logical
+ * column M(h)=[0,1,8,9,2,3,10,11,4,5,12,13,6,7,14,15]; storing V row r at perm16(r) makes the
+ * NON-transposed ldmatrix B-side read back exactly M(h), so the product is exact. */
+static __device__ __forceinline__ int perm16(int k) {
+    return (k & ~15) | ((k & 6) << 1) | ((k & 8) >> 2) | (k & 1);
 }
 
 static __device__ __forceinline__ float warp_sum_f(float v) {
@@ -183,6 +207,45 @@ static __device__ __forceinline__ void mma_m16n8k16_f16(
 #endif
 }
 
+/* Wave FD-W12a: SageAttention-2++ FP8-PV PTX helpers (sm_89/sm_120 native; software fallback
+ * keeps sm_80/86 compiles clean — the FP8 kernels are only ever LAUNCHED on cc>=89 devices). */
+static __device__ __forceinline__ uint32_t cvt_f32x4_e4m3x4(float a, float b, float c, float d) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    /* cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2 puts %2 in low byte [7:0] and %1 in high byte [15:8].
+     * Result byte order low->high = a,b,c,d (first logical column in the lowest byte). */
+    uint16_t lo, hi;
+    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(b), "f"(a));
+    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(d), "f"(c));
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+#else
+    auto sat8 = [](float x) -> uint8_t {
+        if (!isfinite(x)) return 0u;
+        return static_cast<uint8_t>(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3));
+    };
+    return static_cast<uint32_t>(sat8(a)) |
+           (static_cast<uint32_t>(sat8(b)) << 8) |
+           (static_cast<uint32_t>(sat8(c)) << 16) |
+           (static_cast<uint32_t>(sat8(d)) << 24);
+#endif
+}
+
+static __device__ __forceinline__ void mma_m16n8k32_fp8_f16(
+    uint32_t d[2], const uint32_t a[4], uint32_t b0, uint32_t b1, const uint32_t c[2])
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
+        "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%8, %9};\n"
+        : "=r"(d[0]), "=r"(d[1])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b0), "r"(b1),
+          "r"(c[0]), "r"(c[1]));
+#else
+    (void)a; (void)b0; (void)b1;
+    d[0] = c[0]; d[1] = c[1];
+#endif
+}
+
 static __device__ __forceinline__ uint32_t pack_f16x2_u32(float f0, float f1) {
     __half2 h = __floats2half2_rn(f0, f1);
     uint32_t u;
@@ -214,6 +277,9 @@ __global__ void sage_k_mean_parallel_kernel(
     const __nv_bfloat16* __restrict__ qkv,
     float* __restrict__ partial_k_mean, /* [n_chunks, H, 128] per-chunk partial sums */
     uint32_t* __restrict__ partial_v_max, /* [n_chunks, H] per-chunk |V| max bits (K-16a: no atomicMax!) */
+    float* __restrict__ partial_v_mean,   /* [n_chunks, H, 128] W12a: per-chunk channel V sums (*inv_N) */
+    float* __restrict__ partial_v_min,    /* [n_chunks, H, 128] W12a: per-chunk channel V min (+FLT_MAX empty) */
+    float* __restrict__ partial_v_max_ch, /* [n_chunks, H, 128] W12a: per-chunk channel V max (-FLT_MAX empty) */
     int32_t N,
     int32_t num_heads,
     float inv_N,
@@ -234,6 +300,11 @@ __global__ void sage_k_mean_parallel_kernel(
         *reinterpret_cast<float4*>(partial_k_mean + (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4)
             = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (lane == 0) partial_v_max[static_cast<int64_t>(chunk) * num_heads + head] = 0u;
+        /* W12a: empty chunks MUST write neutral per-channel V sentinels for the reduce. */
+        int64_t voff = (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4;
+        *reinterpret_cast<float4*>(partial_v_mean + voff) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        *reinterpret_cast<float4*>(partial_v_min + voff) = make_float4(kVMinInit, kVMinInit, kVMinInit, kVMinInit);
+        *reinterpret_cast<float4*>(partial_v_max_ch + voff) = make_float4(kVMaxInit, kVMaxInit, kVMaxInit, kVMaxInit);
         return;
     }
 
@@ -243,6 +314,10 @@ __global__ void sage_k_mean_parallel_kernel(
     int64_t v_col = k_col + Hdim;
     float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
     float vm = 0.0f;
+    /* W12a: per-channel V smoothing stats (isfinite-guarded; disjoint lanes -> no reduction). */
+    float vs0 = 0.0f, vs1 = 0.0f, vs2 = 0.0f, vs3 = 0.0f;
+    float nmin0 = kVMinInit, nmin1 = kVMinInit, nmin2 = kVMinInit, nmin3 = kVMinInit;
+    float nmax0 = kVMaxInit, nmax1 = kVMaxInit, nmax2 = kVMaxInit, nmax3 = kVMaxInit;
     for (int32_t t = t0; t < t1; ++t) {
         int64_t row_off = static_cast<int64_t>(t) * stride;
         uint2 kraw = *reinterpret_cast<const uint2*>(qkv + row_off + k_col);
@@ -260,6 +335,10 @@ __global__ void sage_k_mean_parallel_kernel(
         float a1 = fabsf(vf0.y); if (isfinite(a1)) vm = fmaxf(vm, a1);
         float a2 = fabsf(vf1.x); if (isfinite(a2)) vm = fmaxf(vm, a2);
         float a3 = fabsf(vf1.y); if (isfinite(a3)) vm = fmaxf(vm, a3);
+        if (isfinite(vf0.x)) { vs0 += vf0.x; nmin0 = fminf(nmin0, vf0.x); nmax0 = fmaxf(nmax0, vf0.x); }
+        if (isfinite(vf0.y)) { vs1 += vf0.y; nmin1 = fminf(nmin1, vf0.y); nmax1 = fmaxf(nmax1, vf0.y); }
+        if (isfinite(vf1.x)) { vs2 += vf1.x; nmin2 = fminf(nmin2, vf1.x); nmax2 = fmaxf(nmax2, vf1.x); }
+        if (isfinite(vf1.y)) { vs3 += vf1.y; nmin3 = fminf(nmin3, vf1.y); nmax3 = fmaxf(nmax3, vf1.y); }
     }
     float4 outv = make_float4(sum0 * inv_N, sum1 * inv_N, sum2 * inv_N, sum3 * inv_N);
     *reinterpret_cast<float4*>(partial_k_mean + (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4) = outv;
@@ -270,6 +349,10 @@ __global__ void sage_k_mean_parallel_kernel(
         memcpy(&bits, &vm, 4);
         partial_v_max[static_cast<int64_t>(chunk) * num_heads + head] = bits; /* K-16a: deterministic per-chunk slot (reduce takes max) */
     }
+    int64_t voff = (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4;
+    *reinterpret_cast<float4*>(partial_v_mean + voff) = make_float4(vs0 * inv_N, vs1 * inv_N, vs2 * inv_N, vs3 * inv_N);
+    *reinterpret_cast<float4*>(partial_v_min + voff) = make_float4(nmin0, nmin1, nmin2, nmin3);
+    *reinterpret_cast<float4*>(partial_v_max_ch + voff) = make_float4(nmax0, nmax1, nmax2, nmax3);
 }
 
 /* ---- Pass 1b: Deterministic fast reduce of per-chunk K partial sums -> k_mean [H, 128].
@@ -280,17 +363,42 @@ __global__ void sage_k_mean_reduce_kernel(
     const uint32_t* __restrict__ partial_v_max, /* [n_chunks, H] (K-16a) */
     uint32_t* __restrict__ v_max_u32,         /* [H] */
     int32_t n_chunks,
-    int32_t num_heads)
+    int32_t num_heads,
+    const float* __restrict__ partial_v_mean,   /* W12a: [n_chunks,H,128] per-chunk channel sums (*inv_N) */
+    const float* __restrict__ partial_v_min,    /* W12a: [n_chunks,H,128] (+FLT_MAX empty sentinels) */
+    const float* __restrict__ partial_v_max_ch, /* W12a: [n_chunks,H,128] (-FLT_MAX empty sentinels) */
+    float* __restrict__ v_mean,                 /* W12a: [H, 128] out */
+    float* __restrict__ v_scale)                /* W12a: [H, 128] out = max(vmax-vmean, vmean-vmin)*0.25 floor 1e-6 */
 {
     int32_t hd4 = blockIdx.x * blockDim.x + threadIdx.x; /* 0..H*32-1 */
     if (hd4 >= num_heads * (kSG_D >> 2)) return;
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    /* W12a: deterministic ascending-chunk reduce of the per-channel V smoothing stats. */
+    float4 vacc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 vmin = make_float4(kVMinInit, kVMinInit, kVMinInit, kVMinInit);
+    float4 vmax = make_float4(kVMaxInit, kVMaxInit, kVMaxInit, kVMaxInit);
     for (int32_t c = 0; c < n_chunks; ++c) {
-        float4 v = *reinterpret_cast<const float4*>(
-            partial_k_mean + (static_cast<int64_t>(c) * num_heads) * kSG_D + hd4 * 4);
+        int64_t soff = (static_cast<int64_t>(c) * num_heads) * kSG_D + hd4 * 4;
+        float4 v = *reinterpret_cast<const float4*>(partial_k_mean + soff);
         acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+        float4 vmv = *reinterpret_cast<const float4*>(partial_v_mean + soff);
+        vacc.x += vmv.x; vacc.y += vmv.y; vacc.z += vmv.z; vacc.w += vmv.w;
+        float4 vmn = *reinterpret_cast<const float4*>(partial_v_min + soff);
+        vmin.x = fminf(vmin.x, vmn.x); vmin.y = fminf(vmin.y, vmn.y);
+        vmin.z = fminf(vmin.z, vmn.z); vmin.w = fminf(vmin.w, vmn.w);
+        float4 vmx = *reinterpret_cast<const float4*>(partial_v_max_ch + soff);
+        vmax.x = fmaxf(vmax.x, vmx.x); vmax.y = fmaxf(vmax.y, vmx.y);
+        vmax.z = fmaxf(vmax.z, vmx.z); vmax.w = fmaxf(vmax.w, vmx.w);
     }
     *reinterpret_cast<float4*>(k_mean + hd4 * 4) = acc;
+    /* W12a: v_mean + per-channel FP8-PV scale (S_V=4 => |vs| <= ~4 keeps the FP16 acc safe). */
+    *reinterpret_cast<float4*>(v_mean + hd4 * 4) = vacc;
+    float4 vsc = make_float4(
+        fmaxf(fmaxf(vmax.x - vacc.x, vacc.x - vmin.x) * 0.25f, 1e-6f),
+        fmaxf(fmaxf(vmax.y - vacc.y, vacc.y - vmin.y) * 0.25f, 1e-6f),
+        fmaxf(fmaxf(vmax.z - vacc.z, vacc.z - vmin.z) * 0.25f, 1e-6f),
+        fmaxf(fmaxf(vmax.w - vacc.w, vacc.w - vmin.w) * 0.25f, 1e-6f));
+    *reinterpret_cast<float4*>(v_scale + hd4 * 4) = vsc;
 
     /* K-16a: deterministic ascending-chunk max of |V| bits (positive IEEE-754 floats are
      * monotone under unsigned uint32_t compare). hd4_total = num_heads*32 >= num_heads
@@ -316,6 +424,8 @@ __global__ void qknorm_rope_4d_qkv_sage_stats_kernel(
     const __nv_bfloat16* __restrict__ img_q_scale, const __nv_bfloat16* __restrict__ img_k_scale,
     const float* __restrict__ pos4,
     float* __restrict__ partial_k_mean, uint32_t* __restrict__ partial_v_max,
+    float* __restrict__ partial_v_mean, float* __restrict__ partial_v_min,
+    float* __restrict__ partial_v_max_ch,
     int32_t n_txt, int32_t N, int32_t num_heads, float eps, float inv_N, int32_t n_chunks,
     SageRopeOmegaLut lut,
     const float* __restrict__ d_omega_lut48 = nullptr)
@@ -335,6 +445,11 @@ __global__ void qknorm_rope_4d_qkv_sage_stats_kernel(
         *reinterpret_cast<float4*>(partial_k_mean + (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4)
             = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (lane == 0) partial_v_max[static_cast<int64_t>(chunk) * num_heads + head] = 0u;
+        /* W12a: empty-chunk neutral sentinels for the per-channel V reduce. */
+        int64_t voff = (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4;
+        *reinterpret_cast<float4*>(partial_v_mean + voff) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        *reinterpret_cast<float4*>(partial_v_min + voff) = make_float4(kVMinInit, kVMinInit, kVMinInit, kVMinInit);
+        *reinterpret_cast<float4*>(partial_v_max_ch + voff) = make_float4(kVMaxInit, kVMaxInit, kVMaxInit, kVMaxInit);
         return;
     }
 
@@ -357,6 +472,10 @@ __global__ void qknorm_rope_4d_qkv_sage_stats_kernel(
     int64_t k_col = q_col + Hdim;
     int64_t v_col = k_col + Hdim;
     float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f, vm = 0.0f;
+    /* W12a: per-channel V smoothing stats accumulators (isfinite-guarded). */
+    float vs0 = 0.0f, vs1 = 0.0f, vs2 = 0.0f, vs3 = 0.0f;
+    float nmin0 = kVMinInit, nmin1 = kVMinInit, nmin2 = kVMinInit, nmin3 = kVMinInit;
+    float nmax0 = kVMaxInit, nmax1 = kVMaxInit, nmax2 = kVMaxInit, nmax3 = kVMaxInit;
 
     auto run_span = [&](int32_t ta, int32_t tb, float2 qfs0, float2 qfs1, float2 kfs0, float2 kfs1) {
         for (int32_t t = ta; t < tb; ++t) {
@@ -422,6 +541,10 @@ __global__ void qknorm_rope_4d_qkv_sage_stats_kernel(
             float a1 = fabsf(vf0.y); if (isfinite(a1)) vm = fmaxf(vm, a1);
             float a2 = fabsf(vf1.x); if (isfinite(a2)) vm = fmaxf(vm, a2);
             float a3 = fabsf(vf1.y); if (isfinite(a3)) vm = fmaxf(vm, a3);
+            if (isfinite(vf0.x)) { vs0 += vf0.x; nmin0 = fminf(nmin0, vf0.x); nmax0 = fmaxf(nmax0, vf0.x); }
+            if (isfinite(vf0.y)) { vs1 += vf0.y; nmin1 = fminf(nmin1, vf0.y); nmax1 = fmaxf(nmax1, vf0.y); }
+            if (isfinite(vf1.x)) { vs2 += vf1.x; nmin2 = fminf(nmin2, vf1.x); nmax2 = fmaxf(nmax2, vf1.x); }
+            if (isfinite(vf1.y)) { vs3 += vf1.y; nmin3 = fminf(nmin3, vf1.y); nmax3 = fmaxf(nmax3, vf1.y); }
         }
     };
 
@@ -461,6 +584,10 @@ __global__ void qknorm_rope_4d_qkv_sage_stats_kernel(
         memcpy(&bits, &vm, 4);
         partial_v_max[static_cast<int64_t>(chunk) * num_heads + head] = bits;
     }
+    int64_t voff = (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4;
+    *reinterpret_cast<float4*>(partial_v_mean + voff) = make_float4(vs0 * inv_N, vs1 * inv_N, vs2 * inv_N, vs3 * inv_N);
+    *reinterpret_cast<float4*>(partial_v_min + voff) = make_float4(nmin0, nmin1, nmin2, nmin3);
+    *reinterpret_cast<float4*>(partial_v_max_ch + voff) = make_float4(nmax0, nmax1, nmax2, nmax3);
 }
 
 static __host__ __device__ __forceinline__ size_t align256(size_t x) { return (x + 255u) & ~size_t(255u); }
@@ -471,7 +598,7 @@ static __host__ __device__ __forceinline__ size_t align256(size_t x) { return (x
  * (first 128 B of each token-head's 256 B Q slot). Zero-atomic left/right q_summary slots handle
  * Q-tile boundary splits cleanly (since t1-t0 >= 128 whenever n_chunks > 1, at most 2 chunks touch
  * any 128-token Q-tile). ---- */
-template <bool kUseDevLut, int kMinBlks = kUseDevLut ? 12 : 14>
+template <bool kUseDevLut, int kMinBlks = 10>
 __global__ void __launch_bounds__(64, kMinBlks)
 qknorm_rope_4d_qkv_sage_stats_q_kernel(
     __nv_bfloat16* __restrict__ qkv,
@@ -479,6 +606,8 @@ qknorm_rope_4d_qkv_sage_stats_q_kernel(
     const __nv_bfloat16* __restrict__ img_q_scale, const __nv_bfloat16* __restrict__ img_k_scale,
     const float* __restrict__ pos4,
     float* __restrict__ partial_k_mean, uint32_t* __restrict__ partial_v_max,
+    float* __restrict__ partial_v_mean, float* __restrict__ partial_v_min,
+    float* __restrict__ partial_v_max_ch,
     uint8_t* __restrict__ q_meta, int32_t write_qsum,
     int32_t n_txt, int32_t N, int32_t num_heads, float eps, float inv_N, int32_t n_chunks,
     SageRopeOmegaLut lut,
@@ -498,6 +627,11 @@ qknorm_rope_4d_qkv_sage_stats_q_kernel(
         *reinterpret_cast<float4*>(partial_k_mean + (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4)
             = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (lane == 0) partial_v_max[static_cast<int64_t>(chunk) * num_heads + head] = 0u;
+        /* W12a: empty-chunk neutral sentinels for the per-channel V reduce. */
+        int64_t voff = (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4;
+        *reinterpret_cast<float4*>(partial_v_mean + voff) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        *reinterpret_cast<float4*>(partial_v_min + voff) = make_float4(kVMinInit, kVMinInit, kVMinInit, kVMinInit);
+        *reinterpret_cast<float4*>(partial_v_max_ch + voff) = make_float4(kVMaxInit, kVMaxInit, kVMaxInit, kVMaxInit);
         return;
     }
     int32_t n_qt = (N + kSG_Br - 1) / kSG_Br;
@@ -512,6 +646,10 @@ qknorm_rope_4d_qkv_sage_stats_q_kernel(
     int32_t N_pad = ((N + kSG_Bc - 1) / kSG_Bc) * kSG_Bc;
     float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f, vm = 0.0f;
     float qm0 = 0.0f, qm1 = 0.0f, qm2 = 0.0f, qm3 = 0.0f;
+    /* W12a: per-channel V smoothing stats accumulators (isfinite-guarded). */
+    float vs0 = 0.0f, vs1 = 0.0f, vs2 = 0.0f, vs3 = 0.0f;
+    float nmin0 = kVMinInit, nmin1 = kVMinInit, nmin2 = kVMinInit, nmin3 = kVMinInit;
+    float nmax0 = kVMaxInit, nmax1 = kVMaxInit, nmax2 = kVMaxInit, nmax3 = kVMaxInit;
 
     auto run_span = [&](int32_t ta, int32_t tb, uint2 sqraw, uint2 skraw) {
         float om0, om1;
@@ -604,6 +742,10 @@ qknorm_rope_4d_qkv_sage_stats_q_kernel(
             float a1 = fabsf(vf0.y); if (isfinite(a1)) vm = fmaxf(vm, a1);
             float a2 = fabsf(vf1.x); if (isfinite(a2)) vm = fmaxf(vm, a2);
             float a3 = fabsf(vf1.y); if (isfinite(a3)) vm = fmaxf(vm, a3);
+            if (isfinite(vf0.x)) { vs0 += vf0.x; nmin0 = fminf(nmin0, vf0.x); nmax0 = fmaxf(nmax0, vf0.x); }
+            if (isfinite(vf0.y)) { vs1 += vf0.y; nmin1 = fminf(nmin1, vf0.y); nmax1 = fmaxf(nmax1, vf0.y); }
+            if (isfinite(vf1.x)) { vs2 += vf1.x; nmin2 = fminf(nmin2, vf1.x); nmax2 = fmaxf(nmax2, vf1.x); }
+            if (isfinite(vf1.y)) { vs3 += vf1.y; nmin3 = fminf(nmin3, vf1.y); nmax3 = fmaxf(nmax3, vf1.y); }
         }
     };
 
@@ -652,14 +794,24 @@ qknorm_rope_4d_qkv_sage_stats_q_kernel(
         memcpy(&bits, &vm, 4);
         partial_v_max[static_cast<int64_t>(chunk) * num_heads + head] = bits;
     }
+    int64_t voff = (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4;
+    *reinterpret_cast<float4*>(partial_v_mean + voff) = make_float4(vs0 * inv_N, vs1 * inv_N, vs2 * inv_N, vs3 * inv_N);
+    *reinterpret_cast<float4*>(partial_v_min + voff) = make_float4(nmin0, nmin1, nmin2, nmin3);
+    *reinterpret_cast<float4*>(partial_v_max_ch + voff) = make_float4(nmax0, nmax1, nmax2, nmax3);
 }
 
 /* ---- Pass 2: Pre-quantize K -> INT8 [H, N_pad, 128] (smoothed by -k_mean, per-token scale)
- *              + normalize & convert V -> FP16 [H, N_pad, 128] (|V_f16| <= 4.0) + optional Sol summaries. ---- */
+ *              + normalize & convert V -> FP16 [H, N_pad, 128] (|V_f16| <= 4.0) + optional Sol summaries.
+ * Wave FD-W12a: kFp8Pv=true swaps the FP16-V output for a SageAttention-2++ e4m3 transpose:
+ * vs=(v-v_mean)*inv_v_sc quantized into s_v8[64][132] at row perm16(r), then coalesced-uint4
+ * transpose-stored into v_fp8[H,n_kt,128,64] REUSING the v_f16 workspace pointer (4x smaller). ---- */
+template <bool kFp8Pv>
 __global__ void sage_prep_kv_kernel(
     const __nv_bfloat16* __restrict__ qkv,
     const float* __restrict__ k_mean,
     const uint32_t* __restrict__ v_max_u32,
+    const float* __restrict__ v_mean_ch,   /* W12a: [H,128] per-channel V mean (kFp8Pv only) */
+    const float* __restrict__ v_scale_ch,  /* W12a: [H,128] per-channel V scale (kFp8Pv only) */
     int8_t* __restrict__ k_i8,
     float* __restrict__ k_scale,
     __half* __restrict__ v_f16,
@@ -688,6 +840,8 @@ __global__ void sage_prep_kv_kernel(
     __shared__ float s_vsum[4][kSG_D];
     __shared__ float s_knorm[4];
     __shared__ float s_kmean_sq[4];
+    /* W12a: FP8-PV staging tile — row q holds token perm16^-1(q), 132 B stride kills bank conflicts. */
+    __shared__ uint8_t s_v8[kSG_Bc][132];
     __syncthreads();
 
     uint32_t vm_bits = v_max_u32[head];
@@ -696,7 +850,23 @@ __global__ void sage_prep_kv_kernel(
     /* Scale V into [-4, +4] so FP16 PV MMA accumulator stays strictly inside sweet spot & never overflows! */
     float v_sc = fmaxf(vmax * 0.25f, 1e-6f);
     float inv_v_sc = 1.0f / v_sc;
-    if (kt == 0 && tid == 0) v_head_scale[head] = v_sc;
+    if constexpr (!kFp8Pv) {
+        if (kt == 0 && tid == 0) v_head_scale[head] = v_sc;
+    }
+    /* W12a: per-channel FP8-PV smoothing (S_V=4 => |vs| <= ~4; v_scale >= 1e-6 keeps inv finite). */
+    const int64_t vch_off = static_cast<int64_t>(head) * kSG_D + lane * 4;
+    float4 vmc4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 ivs4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if constexpr (kFp8Pv) {
+        vmc4 = *reinterpret_cast<const float4*>(v_mean_ch + vch_off);
+        float4 vsc4 = *reinterpret_cast<const float4*>(v_scale_ch + vch_off);
+        ivs4.x = 1.0f / fmaxf(vsc4.x, 1e-6f);
+        ivs4.y = 1.0f / fmaxf(vsc4.y, 1e-6f);
+        ivs4.z = 1.0f / fmaxf(vsc4.z, 1e-6f);
+        ivs4.w = 1.0f / fmaxf(vsc4.w, 1e-6f);
+    }
+    /* Silence set-but-unused across template instantiations. */
+    (void)v_sc; (void)inv_v_sc; (void)vmc4; (void)ivs4;
 
     const float km0 = s_km[lane * 4 + 0];
     const float km1 = s_km[lane * 4 + 1];
@@ -733,12 +903,23 @@ __global__ void sage_prep_kv_kernel(
             __nv_bfloat162 vh0, vh1;
             memcpy(&vh0, &vraw.x, 4); memcpy(&vh1, &vraw.y, 4);
             float2 vf0 = __bfloat1622float2(vh0), vf1 = __bfloat1622float2(vh1);
-            float vs0 = vf0.x * inv_v_sc, vs1 = vf0.y * inv_v_sc;
-            float vs2 = vf1.x * inv_v_sc, vs3 = vf1.y * inv_v_sc;
-            uint2 vo;
-            vo.x = pack_f16x2_u32(vs0, vs1);
-            vo.y = pack_f16x2_u32(vs2, vs3);
-            *reinterpret_cast<uint2*>(v_f16 + dst_row) = vo;
+            float vs0, vs1, vs2, vs3;
+            if constexpr (kFp8Pv) {
+                /* W12a: per-channel smoothed V -> e4m3 (non-finite -> 0, satfinite clamps the rest). */
+                vs0 = (vf0.x - vmc4.x) * ivs4.x; if (!isfinite(vs0)) vs0 = 0.0f;
+                vs1 = (vf0.y - vmc4.y) * ivs4.y; if (!isfinite(vs1)) vs1 = 0.0f;
+                vs2 = (vf1.x - vmc4.z) * ivs4.z; if (!isfinite(vs2)) vs2 = 0.0f;
+                vs3 = (vf1.y - vmc4.w) * ivs4.w; if (!isfinite(vs3)) vs3 = 0.0f;
+                uint32_t vp8 = cvt_f32x4_e4m3x4(vs0, vs1, vs2, vs3);
+                *reinterpret_cast<uint32_t*>(&s_v8[perm16(r)][lane * 4]) = vp8;
+            } else {
+                vs0 = vf0.x * inv_v_sc; vs1 = vf0.y * inv_v_sc;
+                vs2 = vf1.x * inv_v_sc; vs3 = vf1.y * inv_v_sc;
+                uint2 vo;
+                vo.x = pack_f16x2_u32(vs0, vs1);
+                vo.y = pack_f16x2_u32(vs2, vs3);
+                *reinterpret_cast<uint2*>(v_f16 + dst_row) = vo;
+            }
 
             if (k_summary != nullptr) {
                 acc_k0 += k0; acc_k1 += k1; acc_k2 += k2; acc_k3 += k3;
@@ -752,7 +933,35 @@ __global__ void sage_prep_kv_kernel(
         } else {
             if (lane == 0) k_scale[h_base + gr] = 0.0f;
             *reinterpret_cast<uint32_t*>(k_i8 + dst_row) = 0u;
-            *reinterpret_cast<uint2*>(v_f16 + dst_row) = make_uint2(0u, 0u);
+            if constexpr (kFp8Pv) {
+                /* W12a: padded rows quantize to exact zero in the permuted FP8 tile. */
+                *reinterpret_cast<uint32_t*>(&s_v8[perm16(r)][lane * 4]) = 0u;
+            } else {
+                *reinterpret_cast<uint2*>(v_f16 + dst_row) = make_uint2(0u, 0u);
+            }
+        }
+    }
+    if constexpr (kFp8Pv) {
+        /* W12a: coalesced-uint4 transpose s_v8[q][c] -> v_fp8[c][q] ([H,n_kt,128,64], reusing v_f16). */
+        __syncthreads();
+        const uint8_t* s_v8_b = reinterpret_cast<const uint8_t*>(s_v8);
+        uint8_t* dst = reinterpret_cast<uint8_t*>(v_f16)
+                    + (static_cast<int64_t>(head) * n_kt + kt) * static_cast<int64_t>(kSG_D) * kSG_Bc;
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int L = tid + it * 128;      /* 0..511 uint4 slots */
+            const int c = L >> 2;              /* channel row 0..127 */
+            const int q0 = (L & 3) << 4;       /* token-position start 0..48 */
+            uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) w0 |= static_cast<uint32_t>(s_v8_b[(q0 + i) * 132 + c]) << (i * 8);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) w1 |= static_cast<uint32_t>(s_v8_b[(q0 + 4 + i) * 132 + c]) << (i * 8);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) w2 |= static_cast<uint32_t>(s_v8_b[(q0 + 8 + i) * 132 + c]) << (i * 8);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) w3 |= static_cast<uint32_t>(s_v8_b[(q0 + 12 + i) * 132 + c]) << (i * 8);
+            *reinterpret_cast<uint4*>(dst + c * kSG_Bc + q0) = make_uint4(w0, w1, w2, w3);
         }
     }
     if (k_summary != nullptr) {
@@ -800,6 +1009,9 @@ __global__ void sage_k_mean_kvcache_kernel(
     const __nv_bfloat16* __restrict__ kv_ref,
     float* __restrict__ partial_k_mean,
     uint32_t* __restrict__ partial_v_max,
+    float* __restrict__ partial_v_mean,
+    float* __restrict__ partial_v_min,
+    float* __restrict__ partial_v_max_ch,
     int32_t N_q,
     int32_t N_ref,
     int32_t num_heads,
@@ -821,6 +1033,11 @@ __global__ void sage_k_mean_kvcache_kernel(
         *reinterpret_cast<float4*>(partial_k_mean + (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4)
             = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (lane == 0) partial_v_max[static_cast<int64_t>(chunk) * num_heads + head] = 0u;
+        /* W12a: empty-chunk neutral sentinels for the per-channel V reduce. */
+        int64_t voff = (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4;
+        *reinterpret_cast<float4*>(partial_v_mean + voff) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        *reinterpret_cast<float4*>(partial_v_min + voff) = make_float4(kVMinInit, kVMinInit, kVMinInit, kVMinInit);
+        *reinterpret_cast<float4*>(partial_v_max_ch + voff) = make_float4(kVMaxInit, kVMaxInit, kVMaxInit, kVMaxInit);
         return;
     }
 
@@ -830,6 +1047,10 @@ __global__ void sage_k_mean_kvcache_kernel(
     int64_t hc = static_cast<int64_t>(head) * kSG_D + lane * 4;
     float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
     float vm = 0.0f;
+    /* W12a: per-channel V smoothing stats accumulators (isfinite-guarded). */
+    float vs0 = 0.0f, vs1 = 0.0f, vs2 = 0.0f, vs3 = 0.0f;
+    float nmin0 = kVMinInit, nmin1 = kVMinInit, nmin2 = kVMinInit, nmin3 = kVMinInit;
+    float nmax0 = kVMaxInit, nmax1 = kVMaxInit, nmax2 = kVMaxInit, nmax3 = kVMaxInit;
     int32_t split = (t1 < N_q) ? t1 : N_q;
     for (int32_t t = t0; t < split; ++t) {
         const __nv_bfloat16* rp = qkv + static_cast<int64_t>(t) * stride_qkv + Hdim + hc;
@@ -845,6 +1066,10 @@ __global__ void sage_k_mean_kvcache_kernel(
         float a1 = fabsf(vf0.y); if (isfinite(a1)) vm = fmaxf(vm, a1);
         float a2 = fabsf(vf1.x); if (isfinite(a2)) vm = fmaxf(vm, a2);
         float a3 = fabsf(vf1.y); if (isfinite(a3)) vm = fmaxf(vm, a3);
+        if (isfinite(vf0.x)) { vs0 += vf0.x; nmin0 = fminf(nmin0, vf0.x); nmax0 = fmaxf(nmax0, vf0.x); }
+        if (isfinite(vf0.y)) { vs1 += vf0.y; nmin1 = fminf(nmin1, vf0.y); nmax1 = fmaxf(nmax1, vf0.y); }
+        if (isfinite(vf1.x)) { vs2 += vf1.x; nmin2 = fminf(nmin2, vf1.x); nmax2 = fmaxf(nmax2, vf1.x); }
+        if (isfinite(vf1.y)) { vs3 += vf1.y; nmin3 = fminf(nmin3, vf1.y); nmax3 = fmaxf(nmax3, vf1.y); }
     }
     int32_t r0 = (t0 > N_q) ? t0 : N_q;
     for (int32_t t = r0; t < t1; ++t) {
@@ -861,6 +1086,10 @@ __global__ void sage_k_mean_kvcache_kernel(
         float a1 = fabsf(vf0.y); if (isfinite(a1)) vm = fmaxf(vm, a1);
         float a2 = fabsf(vf1.x); if (isfinite(a2)) vm = fmaxf(vm, a2);
         float a3 = fabsf(vf1.y); if (isfinite(a3)) vm = fmaxf(vm, a3);
+        if (isfinite(vf0.x)) { vs0 += vf0.x; nmin0 = fminf(nmin0, vf0.x); nmax0 = fmaxf(nmax0, vf0.x); }
+        if (isfinite(vf0.y)) { vs1 += vf0.y; nmin1 = fminf(nmin1, vf0.y); nmax1 = fmaxf(nmax1, vf0.y); }
+        if (isfinite(vf1.x)) { vs2 += vf1.x; nmin2 = fminf(nmin2, vf1.x); nmax2 = fmaxf(nmax2, vf1.x); }
+        if (isfinite(vf1.y)) { vs3 += vf1.y; nmin3 = fminf(nmin3, vf1.y); nmax3 = fmaxf(nmax3, vf1.y); }
     }
     float4 outv = make_float4(sum0 * inv_Nkv, sum1 * inv_Nkv, sum2 * inv_Nkv, sum3 * inv_Nkv);
     *reinterpret_cast<float4*>(partial_k_mean + (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4) = outv;
@@ -870,13 +1099,20 @@ __global__ void sage_k_mean_kvcache_kernel(
         memcpy(&bits, &vm, 4);
         partial_v_max[static_cast<int64_t>(chunk) * num_heads + head] = bits;
     }
+    int64_t voff = (static_cast<int64_t>(chunk) * num_heads + head) * kSG_D + lane * 4;
+    *reinterpret_cast<float4*>(partial_v_mean + voff) = make_float4(vs0 * inv_Nkv, vs1 * inv_Nkv, vs2 * inv_Nkv, vs3 * inv_Nkv);
+    *reinterpret_cast<float4*>(partial_v_min + voff) = make_float4(nmin0, nmin1, nmin2, nmin3);
+    *reinterpret_cast<float4*>(partial_v_max_ch + voff) = make_float4(nmax0, nmax1, nmax2, nmax3);
 }
 
+template <bool kFp8Pv>
 __global__ void sage_prep_kv_kvcache_kernel(
     const __nv_bfloat16* __restrict__ qkv,
     const __nv_bfloat16* __restrict__ kv_ref,
     const float* __restrict__ k_mean,
     const uint32_t* __restrict__ v_max_u32,
+    const float* __restrict__ v_mean_ch,
+    const float* __restrict__ v_scale_ch,
     int8_t* __restrict__ k_i8,
     float* __restrict__ k_scale,
     __half* __restrict__ v_f16,
@@ -907,6 +1143,8 @@ __global__ void sage_prep_kv_kvcache_kernel(
     __shared__ float s_vsum[4][kSG_D];
     __shared__ float s_knorm[4];
     __shared__ float s_kmean_sq[4];
+    /* W12a: FP8-PV staging tile — row q holds token perm16^-1(q), 132 B stride kills bank conflicts. */
+    __shared__ uint8_t s_v8[kSG_Bc][132];
     __syncthreads();
 
     uint32_t vm_bits = v_max_u32[head];
@@ -914,7 +1152,23 @@ __global__ void sage_prep_kv_kvcache_kernel(
     memcpy(&vmax, &vm_bits, 4);
     float v_sc = fmaxf(vmax * 0.25f, 1e-6f);
     float inv_v_sc = 1.0f / v_sc;
-    if (kt == 0 && tid == 0) v_head_scale[head] = v_sc;
+    if constexpr (!kFp8Pv) {
+        if (kt == 0 && tid == 0) v_head_scale[head] = v_sc;
+    }
+    /* W12a: per-channel FP8-PV smoothing (S_V=4 => |vs| <= ~4; v_scale >= 1e-6 keeps inv finite). */
+    const int64_t vch_off = static_cast<int64_t>(head) * kSG_D + lane * 4;
+    float4 vmc4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 ivs4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if constexpr (kFp8Pv) {
+        vmc4 = *reinterpret_cast<const float4*>(v_mean_ch + vch_off);
+        float4 vsc4 = *reinterpret_cast<const float4*>(v_scale_ch + vch_off);
+        ivs4.x = 1.0f / fmaxf(vsc4.x, 1e-6f);
+        ivs4.y = 1.0f / fmaxf(vsc4.y, 1e-6f);
+        ivs4.z = 1.0f / fmaxf(vsc4.z, 1e-6f);
+        ivs4.w = 1.0f / fmaxf(vsc4.w, 1e-6f);
+    }
+    /* Silence set-but-unused across template instantiations. */
+    (void)v_sc; (void)inv_v_sc; (void)vmc4; (void)ivs4;
 
     const float km0 = s_km[lane * 4 + 0];
     const float km1 = s_km[lane * 4 + 1];
@@ -954,12 +1208,23 @@ __global__ void sage_prep_kv_kvcache_kernel(
             __nv_bfloat162 vh0, vh1;
             memcpy(&vh0, &vraw.x, 4); memcpy(&vh1, &vraw.y, 4);
             float2 vf0 = __bfloat1622float2(vh0), vf1 = __bfloat1622float2(vh1);
-            float vs0 = vf0.x * inv_v_sc, vs1 = vf0.y * inv_v_sc;
-            float vs2 = vf1.x * inv_v_sc, vs3 = vf1.y * inv_v_sc;
-            uint2 vo;
-            vo.x = pack_f16x2_u32(vs0, vs1);
-            vo.y = pack_f16x2_u32(vs2, vs3);
-            *reinterpret_cast<uint2*>(v_f16 + dst_row) = vo;
+            float vs0, vs1, vs2, vs3;
+            if constexpr (kFp8Pv) {
+                /* W12a: per-channel smoothed V -> e4m3 (non-finite -> 0, satfinite clamps the rest). */
+                vs0 = (vf0.x - vmc4.x) * ivs4.x; if (!isfinite(vs0)) vs0 = 0.0f;
+                vs1 = (vf0.y - vmc4.y) * ivs4.y; if (!isfinite(vs1)) vs1 = 0.0f;
+                vs2 = (vf1.x - vmc4.z) * ivs4.z; if (!isfinite(vs2)) vs2 = 0.0f;
+                vs3 = (vf1.y - vmc4.w) * ivs4.w; if (!isfinite(vs3)) vs3 = 0.0f;
+                uint32_t vp8 = cvt_f32x4_e4m3x4(vs0, vs1, vs2, vs3);
+                *reinterpret_cast<uint32_t*>(&s_v8[perm16(r)][lane * 4]) = vp8;
+            } else {
+                vs0 = vf0.x * inv_v_sc; vs1 = vf0.y * inv_v_sc;
+                vs2 = vf1.x * inv_v_sc; vs3 = vf1.y * inv_v_sc;
+                uint2 vo;
+                vo.x = pack_f16x2_u32(vs0, vs1);
+                vo.y = pack_f16x2_u32(vs2, vs3);
+                *reinterpret_cast<uint2*>(v_f16 + dst_row) = vo;
+            }
 
             if (k_summary != nullptr) {
                 acc_k0 += k0; acc_k1 += k1; acc_k2 += k2; acc_k3 += k3;
@@ -972,7 +1237,35 @@ __global__ void sage_prep_kv_kvcache_kernel(
         } else {
             if (lane == 0) k_scale[h_base + gr] = 0.0f;
             *reinterpret_cast<uint32_t*>(k_i8 + dst_row) = 0u;
-            *reinterpret_cast<uint2*>(v_f16 + dst_row) = make_uint2(0u, 0u);
+            if constexpr (kFp8Pv) {
+                /* W12a: padded rows quantize to exact zero in the permuted FP8 tile. */
+                *reinterpret_cast<uint32_t*>(&s_v8[perm16(r)][lane * 4]) = 0u;
+            } else {
+                *reinterpret_cast<uint2*>(v_f16 + dst_row) = make_uint2(0u, 0u);
+            }
+        }
+    }
+    if constexpr (kFp8Pv) {
+        /* W12a: coalesced-uint4 transpose s_v8[q][c] -> v_fp8[c][q] ([H,n_kt,128,64], reusing v_f16). */
+        __syncthreads();
+        const uint8_t* s_v8_b = reinterpret_cast<const uint8_t*>(s_v8);
+        uint8_t* dst = reinterpret_cast<uint8_t*>(v_f16)
+                    + (static_cast<int64_t>(head) * n_kt + kt) * static_cast<int64_t>(kSG_D) * kSG_Bc;
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int L = tid + it * 128;      /* 0..511 uint4 slots */
+            const int c = L >> 2;              /* channel row 0..127 */
+            const int q0 = (L & 3) << 4;       /* token-position start 0..48 */
+            uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) w0 |= static_cast<uint32_t>(s_v8_b[(q0 + i) * 132 + c]) << (i * 8);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) w1 |= static_cast<uint32_t>(s_v8_b[(q0 + 4 + i) * 132 + c]) << (i * 8);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) w2 |= static_cast<uint32_t>(s_v8_b[(q0 + 8 + i) * 132 + c]) << (i * 8);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) w3 |= static_cast<uint32_t>(s_v8_b[(q0 + 12 + i) * 132 + c]) << (i * 8);
+            *reinterpret_cast<uint4*>(dst + c * kSG_Bc + q0) = make_uint4(w0, w1, w2, w3);
         }
     }
     if (k_summary != nullptr) {
@@ -1020,6 +1313,13 @@ __global__ void sage_prep_kv_kvcache_kernel(
 constexpr size_t kSmemDenseBytes = 1u * 8192u + 1u * 16384u + 1u * 256u + 512u;
 constexpr size_t kSmemSolBytes   = 1u * 8192u + 1u * 16384u + 1u * 256u + 512u + 512u + 64u + 2048u;
 
+/* Wave FD-W12a: FP8-PV SMEM budgets — s_v shrinks 16384 -> 8192 B ([64 tok][64 ch] e4m3);
+ * Q staging (16,384 B) & the kEmitNvfp4 warp-private slices (max offset 16,384 B) still fit! */
+constexpr size_t kSmemDenseFp8Bytes = 1u * 8192u + 1u * 8192u + 1u * 256u + 512u;          /* 17,152 B */
+/* W12a P0: +tail so the Sol&&!kPreQuantQ per-warp q-mean scratch can alias s_ps @17,664 B and end at 21,760 B
+ * (s_ps/s_pscore/q-mean-scratch lifetimes are disjoint, separated by __syncthreads()). */
+constexpr size_t kSmemSolFp8Bytes   = kSmemDenseFp8Bytes + 512u + 4096u;                    /* 21,760 B */
+
 /* K-13b: SMEM score cache for SOL prologue (covers up to N=32768 tokens). */
 constexpr int kSolScoreCap = 512;
 static_assert((1u * (8192u + 16384u) + 1u * 256u + 512u) % 16u == 0u,
@@ -1028,8 +1328,10 @@ static_assert((1u * (8192u + 16384u) + 1u * 256u + 512u) % 16u == 0u,
 /* ---- Shared inline tile compute: QK^T (m16n8k32.s8, kd-outer 8-way ILP!)
  *      -> online softmax (exact m-shift overflow guard!)
  *      -> PV (2x-rate FP16 MMA accumulating DIRECTLY into packed FP16 o_reg[16][2], kp-outer 16-way ILP!) ---- */
-/* K-14a: QK^T + online softmax half (touches ONLY sk_stage/s_ksc — NEVER sv_stage!). */
-template <bool kCheckMask>
+/* K-14a: QK^T + online softmax half (touches ONLY sk_stage/s_ksc — NEVER sv_stage!).
+ * Wave FD-W12a: kFp8Pv=true switches the m-shift guard to l>64 (S_P=64 keeps |o_fp16|<=32768)
+ * and packs s_reg[8][4] straight into the e4m3 A-fragment p_reg[0..1][0..3] (ZERO shuffles). */
+template <bool kCheckMask, bool kFp8Pv>
 static __device__ __forceinline__ void sage_compute_qk_softmax(
     const uint4* __restrict__ sk_stage,
     const float* __restrict__ s_ksc,
@@ -1094,9 +1396,11 @@ static __device__ __forceinline__ void sage_compute_qk_softmax(
     rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
     rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
 
-    /* Exact mathematically invariant m-shift guard: keeps l0,l1 <= ~640 so |o_reg_fp16| <= 2560 << 65504! */
-    float m0_new = fmaxf(m0, rm0) + ((l0 > 512.0f) ? 4.0f : 0.0f);
-    float m1_new = fmaxf(m1, rm1) + ((l1 > 512.0f) ? 4.0f : 0.0f);
+    /* Exact mathematically invariant m-shift guard: FP16-PV keeps l <= ~640 (|o| <= 2560 << 65504);
+     * W12a FP8-PV scales P by S_P=64 -> guard at l>64 keeps |o_fp16| <= ~32768 for ALL N. */
+    const float l_shift_guard = kFp8Pv ? 64.0f : 512.0f;
+    float m0_new = fmaxf(m0, rm0) + ((l0 > l_shift_guard) ? 4.0f : 0.0f);
+    float m1_new = fmaxf(m1, rm1) + ((l1 > l_shift_guard) ? 4.0f : 0.0f);
     float a0 = (l0 > 0.0f) ? fast_exp2f(m0 - m0_new) : 0.0f;
     float a1 = (l1 > 0.0f) ? fast_exp2f(m1 - m1_new) : 0.0f;
     m0 = m0_new;
@@ -1110,25 +1414,53 @@ static __device__ __forceinline__ void sage_compute_qk_softmax(
         o_reg[od][1] = hmul2_u32(o_reg[od][1], a1_h2);
     }
 
-    /* Convert s_reg[8][4] (32 regs) -> p_reg[4][4] (16 regs) BEFORE PV so s_reg dies immediately! */
+    /* Convert s_reg[8][4] (32 regs) -> PV A-operand BEFORE PV so s_reg dies immediately! */
     float ps0 = 0.0f, ps1 = 0.0f;
-    #pragma unroll
-    for (int kp = 0; kp < 4; ++kp) {
-        int j0 = kp * 2, j1 = j0 + 1;
-        float p00 = fast_exp2f(s_reg[j0][0] - m0);
-        float p01 = fast_exp2f(s_reg[j0][1] - m0);
-        float p10 = fast_exp2f(s_reg[j0][2] - m1);
-        float p11 = fast_exp2f(s_reg[j0][3] - m1);
-        float q00 = fast_exp2f(s_reg[j1][0] - m0);
-        float q01 = fast_exp2f(s_reg[j1][1] - m0);
-        float q10 = fast_exp2f(s_reg[j1][2] - m1);
-        float q11 = fast_exp2f(s_reg[j1][3] - m1);
-        ps0 += (p00 + p01) + (q00 + q01);
-        ps1 += (p10 + p11) + (q10 + q11);
-        p_reg[kp][0] = pack_f16x2_u32(p00, p01);
-        p_reg[kp][1] = pack_f16x2_u32(p10, p11);
-        p_reg[kp][2] = pack_f16x2_u32(q00, q01);
-        p_reg[kp][3] = pack_f16x2_u32(q10, q11);
+    if constexpr (kFp8Pv) {
+        /* W12a: direct zero-shuffle pack into p_reg[2][4] with S_P=64 scaling via 8x packed
+         * cvt_f32x4_e4m3x4 (one per A-register word). perm16(k)&3 == k_bit0|(k_bit3<<1), t2 even,
+         * and cc confined to one aligned 8-block per j make word r of k-group kp take exactly
+         * q[kp*4+(r>>1)*2 .. +1][(r&1)*2 .. +1] in ascending byte order (verified vs perm_inv). */
+        #pragma unroll
+        for (int kp = 0; kp < 2; ++kp) {
+            const int jb = kp * 4;   /* first n-tile of this k-group */
+            float q[4][4];           /* q[jj][e]: softmax prob of n-tile jb+jj under m-slot e */
+            #pragma unroll
+            for (int jj = 0; jj < 4; ++jj) {
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float mv = (e < 2) ? m0 : m1;
+                    q[jj][e] = fast_exp2f(s_reg[jb + jj][e] - mv);
+                    if (e < 2) ps0 += q[jj][e]; else ps1 += q[jj][e];
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int b0 = (r >> 1) * 2, e0 = (r & 1) * 2;
+                p_reg[kp][r] = cvt_f32x4_e4m3x4(
+                    q[b0 + 0][e0]     * kSageFP8PScale, q[b0 + 0][e0 + 1] * kSageFP8PScale,
+                    q[b0 + 1][e0]     * kSageFP8PScale, q[b0 + 1][e0 + 1] * kSageFP8PScale);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int kp = 0; kp < 4; ++kp) {
+            int j0 = kp * 2, j1 = j0 + 1;
+            float p00 = fast_exp2f(s_reg[j0][0] - m0);
+            float p01 = fast_exp2f(s_reg[j0][1] - m0);
+            float p10 = fast_exp2f(s_reg[j0][2] - m1);
+            float p11 = fast_exp2f(s_reg[j0][3] - m1);
+            float q00 = fast_exp2f(s_reg[j1][0] - m0);
+            float q01 = fast_exp2f(s_reg[j1][1] - m0);
+            float q10 = fast_exp2f(s_reg[j1][2] - m1);
+            float q11 = fast_exp2f(s_reg[j1][3] - m1);
+            ps0 += (p00 + p01) + (q00 + q01);
+            ps1 += (p10 + p11) + (q10 + q11);
+            p_reg[kp][0] = pack_f16x2_u32(p00, p01);
+            p_reg[kp][1] = pack_f16x2_u32(p10, p11);
+            p_reg[kp][2] = pack_f16x2_u32(q00, q01);
+            p_reg[kp][3] = pack_f16x2_u32(q10, q11);
+        }
     }
     ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
     ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
@@ -1138,30 +1470,52 @@ static __device__ __forceinline__ void sage_compute_qk_softmax(
     l1 = l1 * a1 + ps1;
 }
 
-/* K-14a: PV half (touches ONLY sv_stage/p_reg — NEVER sk_stage/s_ksc!). */
+/* K-14a: PV half (touches ONLY sv_stage/p_reg — NEVER sk_stage/s_ksc!).
+ * Wave FD-W12a: kFp8Pv=true runs the 2x-rate e4m3 PV on the channel-major [128 ch][64 tok] tile
+ * with NON-transposed ldmatrix_x4 (NEVER .trans on FP8 — it transposes b16 pairs!). */
+template <bool kFp8Pv>
 static __device__ __forceinline__ void sage_compute_pv(
     const uint4* __restrict__ sv_stage,
     const uint32_t p_reg[4][4],
     int lane,
     uint32_t o_reg[16][2])
 {
-    const int ldm_r = lane & 15;
-    const int ldm_c = lane >> 4;
-    #pragma unroll
-    for (int kp = 0; kp < 4; ++kp) {
-        int vr = kp * 16 + ldm_r;
+    if constexpr (kFp8Pv) {
+        /* Per-lane ldmatrix addresses: lanes 0-7 -> X.b0, 8-15 -> Y.b0, 16-23 -> X.b1, 24-31 -> Y.b1
+         * (X/Y = the two adjacent n8 channel tiles of od2). */
         #pragma unroll
-        for (int od2 = 0; od2 < 8; ++od2) {
-            int c16 = od2 * 2 + ldm_c;
-            uint32_t vf[4];
-            ldmatrix_x4_trans(vf, &sv_stage[vr * 16 + swz8(vr, c16)]);
-            mma_m16n8k16_f16(o_reg[od2 * 2 + 0], p_reg[kp], vf[0], vf[1], o_reg[od2 * 2 + 0]);
-            mma_m16n8k16_f16(o_reg[od2 * 2 + 1], p_reg[kp], vf[2], vf[3], o_reg[od2 * 2 + 1]);
+        for (int kp = 0; kp < 2; ++kp) {
+            #pragma unroll
+            for (int od2 = 0; od2 < 8; ++od2) {
+                const int c0n = od2 * 16;                                        /* first channel row */
+                const int rr = c0n + (lane & 7) + (((lane >> 3) & 1) << 3);      /* channel row 0..127 */
+                const int tokoff = kp * 32 + (((lane >> 4) & 1) << 4);           /* token byte offset */
+                const int c = tokoff >> 4;                                       /* uint4 index in row */
+                uint32_t vf[4];
+                ldmatrix_x4(vf, &sv_stage[rr * 4 + swz4(rr, c)]);
+                mma_m16n8k32_fp8_f16(o_reg[od2 * 2 + 0], p_reg[kp], vf[0], vf[2], o_reg[od2 * 2 + 0]);
+                mma_m16n8k32_fp8_f16(o_reg[od2 * 2 + 1], p_reg[kp], vf[1], vf[3], o_reg[od2 * 2 + 1]);
+            }
+        }
+    } else {
+        const int ldm_r = lane & 15;
+        const int ldm_c = lane >> 4;
+        #pragma unroll
+        for (int kp = 0; kp < 4; ++kp) {
+            int vr = kp * 16 + ldm_r;
+            #pragma unroll
+            for (int od2 = 0; od2 < 8; ++od2) {
+                int c16 = od2 * 2 + ldm_c;
+                uint32_t vf[4];
+                ldmatrix_x4_trans(vf, &sv_stage[vr * 16 + swz8(vr, c16)]);
+                mma_m16n8k16_f16(o_reg[od2 * 2 + 0], p_reg[kp], vf[0], vf[1], o_reg[od2 * 2 + 0]);
+                mma_m16n8k16_f16(o_reg[od2 * 2 + 1], p_reg[kp], vf[2], vf[3], o_reg[od2 * 2 + 1]);
+            }
         }
     }
 }
 
-template <bool kCheckMask>
+template <bool kCheckMask, bool kFp8Pv>
 static __device__ __forceinline__ void sage_compute_tile(
     const uint4* __restrict__ sk_stage,
     const uint4* __restrict__ sv_stage,
@@ -1174,10 +1528,10 @@ static __device__ __forceinline__ void sage_compute_tile(
     float& l0, float& l1,
     uint32_t o_reg[16][2])
 {
-    uint32_t p_reg[4][4];
-    sage_compute_qk_softmax<kCheckMask>(sk_stage, s_ksc, q_reg, qsc0, qsc1,
-                                        k_row0, N, lane, t2, m0, m1, l0, l1, o_reg, p_reg);
-    sage_compute_pv(sv_stage, p_reg, lane, o_reg);
+    uint32_t p_reg[kFp8Pv ? 2 : 4][4];   /* W12a P1: FP8 uses only the first two A-fragments -> shrink footprint */
+    sage_compute_qk_softmax<kCheckMask, kFp8Pv>(sk_stage, s_ksc, q_reg, qsc0, qsc1,
+                                                k_row0, N, lane, t2, m0, m1, l0, l1, o_reg, p_reg);
+    sage_compute_pv<kFp8Pv>(sv_stage, p_reg, lane, o_reg);
 }
 
 /* ---- K-22b: fused NVFP4 1-pass quantization epilogue helpers (bit-exact clone of fdit_nvfp4.cu) ---- */
@@ -1315,7 +1669,8 @@ static __device__ __forceinline__ void sage_quant_smem_8x128_nvfp4(
 }
 
 /* ---- Pass 3: Br=128, Bc=64, 8-warp (256-thr) Native INT8 SageAttention Kernel ---- */
-template <bool kUseSol, bool kPreQuantQ = false, bool kEmitNvfp4 = false, bool kRect = false, bool kEmitLse = false>
+template <bool kUseSol, bool kPreQuantQ = false, bool kEmitNvfp4 = false, bool kRect = false,
+          bool kEmitLse = false, bool kFp8Pv = false>
 __global__ void __launch_bounds__(256, 2)
 sage_attn_int8_kernel(
     const __nv_bfloat16* __restrict__ qkv,
@@ -1336,13 +1691,17 @@ sage_attn_int8_kernel(
     SageNvfp4Out nv_out = {},
     [[maybe_unused]] int32_t N_kv = 0,
     [[maybe_unused]] float* __restrict__ out_lse_log2 = nullptr,
-    [[maybe_unused]] const float* __restrict__ d_sol_tau = nullptr)
+    [[maybe_unused]] const float* __restrict__ d_sol_tau = nullptr,
+    [[maybe_unused]] const float* __restrict__ v_mean_ch = nullptr,
+    [[maybe_unused]] const float* __restrict__ v_scale_ch = nullptr)
 {
     extern __shared__ uint8_t smem_raw[];
     constexpr int kBufs = 1; /* K-15a: both dense & SOL use 1-stage zero-SMEM staggered pipeline. */
     uint4* s_k = reinterpret_cast<uint4*>(smem_raw);                              /* [kBufs][64][8] uint4 */
-    uint4* s_v = reinterpret_cast<uint4*>(smem_raw + kBufs * 8192u);              /* [kBufs][64][16] uint4 */
-    float* s_ksc = reinterpret_cast<float*>(smem_raw + kBufs * (8192u + 16384u)); /* [kBufs][64] */
+    uint4* s_v = reinterpret_cast<uint4*>(smem_raw + kBufs * 8192u);   /* FP16: [kBufs][64][16] u4; W12a FP8: [kBufs][64 ch rows][4] u4 */
+    /* W12a P0: FP8-PV shrinks s_v to 8 KiB -> s_ksc must sit right behind it (NOT the FP16 24 KiB mark!). */
+    constexpr uint32_t kVSmemBytes = kFp8Pv ? 8192u : 16384u;
+    float* s_ksc = reinterpret_cast<float*>(smem_raw + kBufs * (8192u + kVSmemBytes)); /* [kBufs][64] */
     float* s_qsc = s_ksc + kBufs * kSG_Bc;                                        /* [128] */
     float* s_qmean = kUseSol ? (s_qsc + kSG_Br) : nullptr;                        /* [128] */
     float* s_ps    = kUseSol ? (s_qmean + kSG_D) : nullptr;                       /* [16]: [0..7] sum_p, [8..15] sum_p2 */
@@ -1420,10 +1779,14 @@ sage_attn_int8_kernel(
             }
         }
         if constexpr (kUseSol) {
-            /* K-1: alias the dead SMEM gap [16384, 24576) for per-warp q-mean slots (8*128*4 = 4096 B). */
-            float* s_qm_w = reinterpret_cast<float*>(smem_raw + 16384u);
-            static_assert(8192u + 16384u >= 16384u + 8u * kSG_D * sizeof(float),
-                          "s_qm_w alias must fit inside the dead SMEM gap before s_ksc");
+            /* K-1/W12a P0: per-warp q-mean slots (8*128*4 = 4096 B). FP16 aliases the dead gap
+             * [16384, 24576); FP8-Sol packs tight -> alias onto s_ps (kSmemSolFp8Bytes=21,760 B). */
+            float* s_qm_w = reinterpret_cast<float*>(kFp8Pv ? static_cast<void*>(s_ps)
+                                                            : reinterpret_cast<void*>(smem_raw + 16384u));
+            if constexpr (!kFp8Pv) {
+                static_assert(8192u + 16384u >= 16384u + 8u * kSG_D * sizeof(float),
+                              "s_qm_w alias must fit inside the dead SMEM gap before s_ksc");
+            }
             /* K-1: unconditional per-warp stores -> bit-exact q-mean (no atomicAdd race). */
             s_qm_w[warp * kSG_D + lane * 4 + 0] = qm_acc0;
             s_qm_w[warp * kSG_D + lane * 4 + 1] = qm_acc1;
@@ -1463,8 +1826,10 @@ sage_attn_int8_kernel(
                 s_qmean[tid] = (q_sum_l[qoff] + q_sum_r[qoff]) * inv_ql;
             }
         } else {
-            /* K-1: strict ascending warp-order FP32 reduction of per-warp q-mean slots. */
-            float* s_qm_w = reinterpret_cast<float*>(smem_raw + 16384u);
+            /* K-1/W12a P0: strict ascending warp-order FP32 reduction of per-warp q-mean slots
+             * (same alias as the store site: dead gap for FP16, s_ps tail for FP8-Sol). */
+            float* s_qm_w = reinterpret_cast<float*>(kFp8Pv ? static_cast<void*>(s_ps)
+                                                            : reinterpret_cast<void*>(smem_raw + 16384u));
             if (tid < kSG_D) {
                 float qs = 0.0f;
                 #pragma unroll
@@ -1548,14 +1913,29 @@ sage_attn_int8_kernel(
     };
     auto issue_v = [&](int32_t kt) {
         const int32_t k_row0 = kt * kSG_Bc;
-        const int r0 = tid >> 4, c0 = tid & 15;
-        const uint32_t sv_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&s_v[r0 * 16 + swz8(r0, c0)]));
-        const __half* vp = v_f16 + (h_base + k_row0 + r0) * kSG_D + (c0 << 3);
-        cp_async_cg_16_off<0>(sv_addr, vp);
-        cp_async_cg_16_off<4096>(sv_addr, vp);
-        cp_async_cg_16_off<8192>(sv_addr, vp);
-        cp_async_cg_16_off<12288>(sv_addr, vp);
-        cp_async_commit();
+        if constexpr (kFp8Pv) {
+            /* W12a: channel-major FP8 tile [128 ch][64 tok] e4m3 (8 KiB): r0 = channel row 0..63
+             * (+64 via the 4096 B offset on BOTH smem & gmem), swz4 kills bank conflicts. */
+            const int r0 = tid >> 2, c0 = tid & 3;
+            const uint32_t sv_addr = static_cast<uint32_t>(
+                __cvta_generic_to_shared(&s_v[r0 * 4 + swz4(r0, c0)]));
+            const uint8_t* vp = reinterpret_cast<const uint8_t*>(v_f16)
+                              + (static_cast<int64_t>(head) * n_kt + kt) * static_cast<int64_t>(kSG_D) * kSG_Bc
+                              + static_cast<int64_t>(r0) * kSG_Bc + (c0 << 4);
+            cp_async_cg_16_off<0>(sv_addr, vp);
+            cp_async_cg_16_off<4096>(sv_addr, vp);
+            cp_async_commit();
+        } else {
+            const int r0 = tid >> 4, c0 = tid & 15;
+            const uint32_t sv_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&s_v[r0 * 16 + swz8(r0, c0)]));
+            const __half* vp = v_f16 + (h_base + k_row0 + r0) * kSG_D + (c0 << 3);
+            cp_async_cg_16_off<0>(sv_addr, vp);
+            cp_async_cg_16_off<4096>(sv_addr, vp);
+            cp_async_cg_16_off<8192>(sv_addr, vp);
+            cp_async_cg_16_off<12288>(sv_addr, vp);
+            cp_async_commit();
+        }
+        (void)k_row0;
     };
 
     const int32_t k_len = kRect ? N_kv : N;
@@ -1570,12 +1950,12 @@ sage_attn_int8_kernel(
             __syncthreads();
             /* Stream V(kt) (16 KiB) into dead s_v while computing QK^T + softmax(kt). */
             issue_v(kt);
-            uint32_t p_reg[4][4];
+            uint32_t p_reg[kFp8Pv ? 2 : 4][4];
             if (k_row0 + kSG_Bc <= k_len) {
-                sage_compute_qk_softmax<false>(s_k, s_ksc, q_reg, qsc0, qsc1,
+                sage_compute_qk_softmax<false, kFp8Pv>(s_k, s_ksc, q_reg, qsc0, qsc1,
                                                k_row0, k_len, lane, t2, m0, m1, l0, l1, o_reg, p_reg);
             } else {
-                sage_compute_qk_softmax<true>(s_k, s_ksc, q_reg, qsc0, qsc1,
+                sage_compute_qk_softmax<true, kFp8Pv>(s_k, s_ksc, q_reg, qsc0, qsc1,
                                               k_row0, k_len, lane, t2, m0, m1, l0, l1, o_reg, p_reg);
             }
             /* Wait V(kt) landed AND all warps done reading s_k/s_ksc(kt). */
@@ -1583,7 +1963,7 @@ sage_attn_int8_kernel(
             __syncthreads();
             /* Stream K(kt+1) (8 KiB) + s_ksc into dead s_k/s_ksc while computing PV(kt). */
             if (kt + 1 < n_kt) issue_k(kt + 1);
-            sage_compute_pv(s_v, p_reg, lane, o_reg);
+            sage_compute_pv<kFp8Pv>(s_v, p_reg, lane, o_reg);
         }
     } else {
         /* Sol-Attn block-skipping path (force exact on diagonal pair & sink/tail text blocks!) */
@@ -1614,8 +1994,9 @@ sage_attn_int8_kernel(
                     float pscore = s_pscore[kt];
                     int32_t live = k_len - kt * kSG_Bc;
                     if (live > kSG_Bc) live = kSG_Bc;
-                    float m0_new = fmaxf(m0, pscore) + ((l0 > 512.0f) ? 4.0f : 0.0f);
-                    float m1_new = fmaxf(m1, pscore) + ((l1 > 512.0f) ? 4.0f : 0.0f);
+                    const float skip_guard = kFp8Pv ? 64.0f : 512.0f;
+                    float m0_new = fmaxf(m0, pscore) + ((l0 > skip_guard) ? 4.0f : 0.0f);
+                    float m1_new = fmaxf(m1, pscore) + ((l1 > skip_guard) ? 4.0f : 0.0f);
                     float a0 = (l0 > 0.0f) ? fast_exp2f(m0 - m0_new) : 0.0f;
                     float a1 = (l1 > 0.0f) ? fast_exp2f(m1 - m1_new) : 0.0f;
                     float w0 = static_cast<float>(live) * fast_exp2f(pscore - m0_new);
@@ -1623,6 +2004,10 @@ sage_attn_int8_kernel(
                     m0 = m0_new; m1 = m1_new;
                     l0 = l0 * a0 + w0;
                     l1 = l1 * a1 + w1;
+                    /* W12a: exact tiles carry S_P=64-scaled P in o_reg -> skipped-tile mean updates
+                     * scale w by the same factor (l/LSE stay on the UNSCALED prob scale). */
+                    const float w0s = kFp8Pv ? (w0 * kSageFP8PScale) : w0;
+                    const float w1s = kFp8Pv ? (w1 * kSageFP8PScale) : w1;
                     const int64_t soff = (static_cast<int64_t>(head) * n_kt + kt) * kSG_D;
                     #pragma unroll
                     for (int od = 0; od < 16; ++od) {
@@ -1633,8 +2018,8 @@ sage_attn_int8_kernel(
                         memcpy(&h1, &o_reg[od][1], 4);
                         float2 f0 = __half22float2(h0);
                         float2 f1 = __half22float2(h1);
-                        o_reg[od][0] = pack_f16x2_u32(fmaf(w0, vv.x, f0.x * a0), fmaf(w0, vv.y, f0.y * a0));
-                        o_reg[od][1] = pack_f16x2_u32(fmaf(w1, vv.x, f1.x * a1), fmaf(w1, vv.y, f1.y * a1));
+                        o_reg[od][0] = pack_f16x2_u32(fmaf(w0s, vv.x, f0.x * a0), fmaf(w0s, vv.y, f0.y * a0));
+                        o_reg[od][1] = pack_f16x2_u32(fmaf(w1s, vv.x, f1.x * a1), fmaf(w1s, vv.y, f1.y * a1));
                     }
                     continue;
                 }
@@ -1646,12 +2031,12 @@ sage_attn_int8_kernel(
                 /* Step 2: stream V(kt) (16 KiB) into dead s_v while we compute QK^T + softmax. */
                 issue_v(kt);
                 /* Step 3: QK^T + online softmax -> p_reg (touches ONLY s_k/s_ksc, never s_v). */
-                uint32_t p_reg[4][4];
+                uint32_t p_reg[kFp8Pv ? 2 : 4][4];
                 if (k_row0 + kSG_Bc <= k_len) {
-                    sage_compute_qk_softmax<false>(s_k, s_ksc, q_reg, qsc0, qsc1,
+                    sage_compute_qk_softmax<false, kFp8Pv>(s_k, s_ksc, q_reg, qsc0, qsc1,
                                                    k_row0, k_len, lane, t2, m0, m1, l0, l1, o_reg, p_reg);
                 } else {
-                    sage_compute_qk_softmax<true>(s_k, s_ksc, q_reg, qsc0, qsc1,
+                    sage_compute_qk_softmax<true, kFp8Pv>(s_k, s_ksc, q_reg, qsc0, qsc1,
                                                   k_row0, k_len, lane, t2, m0, m1, l0, l1, o_reg, p_reg);
                 }
                 /* Step 4: wait V(kt) landed AND all warps finished reading s_k/s_ksc of kt. */
@@ -1663,7 +2048,7 @@ sage_attn_int8_kernel(
                 pref_kt = (nxt < n_kt) ? nxt : -1;
                 if (pref_kt >= 0) issue_k(pref_kt);
                 /* Step 6: PV (touches ONLY s_v/p_reg, never s_k/s_ksc). */
-                sage_compute_pv(s_v, p_reg, lane, o_reg);
+                sage_compute_pv<kFp8Pv>(s_v, p_reg, lane, o_reg);
             }
         } else {
             /* Fallback (N > 32,768): keep the original single-buffered loop unchanged. */
@@ -1692,8 +2077,9 @@ sage_attn_int8_kernel(
                     if (pscore < sol_thr) {
                         int32_t live = k_len - k_row0;
                         if (live > kSG_Bc) live = kSG_Bc;
-                        float m0_new = fmaxf(m0, pscore) + ((l0 > 512.0f) ? 4.0f : 0.0f);
-                        float m1_new = fmaxf(m1, pscore) + ((l1 > 512.0f) ? 4.0f : 0.0f);
+                        const float skip_guard = kFp8Pv ? 64.0f : 512.0f;
+                        float m0_new = fmaxf(m0, pscore) + ((l0 > skip_guard) ? 4.0f : 0.0f);
+                        float m1_new = fmaxf(m1, pscore) + ((l1 > skip_guard) ? 4.0f : 0.0f);
                         float a0 = (l0 > 0.0f) ? fast_exp2f(m0 - m0_new) : 0.0f;
                         float a1 = (l1 > 0.0f) ? fast_exp2f(m1 - m1_new) : 0.0f;
                         float w0 = static_cast<float>(live) * fast_exp2f(pscore - m0_new);
@@ -1701,6 +2087,8 @@ sage_attn_int8_kernel(
                         m0 = m0_new; m1 = m1_new;
                         l0 = l0 * a0 + w0;
                         l1 = l1 * a1 + w1;
+                        const float w0s = kFp8Pv ? (w0 * kSageFP8PScale) : w0;
+                        const float w1s = kFp8Pv ? (w1 * kSageFP8PScale) : w1;
                         #pragma unroll
                         for (int od = 0; od < 16; ++od) {
                             int c = od * 8 + t2;
@@ -1710,8 +2098,8 @@ sage_attn_int8_kernel(
                             memcpy(&h1, &o_reg[od][1], 4);
                             float2 f0 = __half22float2(h0);
                             float2 f1 = __half22float2(h1);
-                            o_reg[od][0] = pack_f16x2_u32(fmaf(w0, vv.x, f0.x * a0), fmaf(w0, vv.y, f0.y * a0));
-                            o_reg[od][1] = pack_f16x2_u32(fmaf(w1, vv.x, f1.x * a1), fmaf(w1, vv.y, f1.y * a1));
+                            o_reg[od][0] = pack_f16x2_u32(fmaf(w0s, vv.x, f0.x * a0), fmaf(w0s, vv.y, f0.y * a0));
+                            o_reg[od][1] = pack_f16x2_u32(fmaf(w1s, vv.x, f1.x * a1), fmaf(w1s, vv.y, f1.y * a1));
                         }
                         continue;
                     }
@@ -1722,10 +2110,10 @@ sage_attn_int8_kernel(
                 cp_async_wait<0>();
                 __syncthreads();
                 if (k_row0 + kSG_Bc <= k_len) {
-                    sage_compute_tile<false>(s_k, s_v, s_ksc, q_reg, qsc0, qsc1,
+                    sage_compute_tile<false, kFp8Pv>(s_k, s_v, s_ksc, q_reg, qsc0, qsc1,
                                              k_row0, k_len, lane, t2, m0, m1, l0, l1, o_reg);
                 } else {
-                    sage_compute_tile<true>(s_k, s_v, s_ksc, q_reg, qsc0, qsc1,
+                    sage_compute_tile<true, kFp8Pv>(s_k, s_v, s_ksc, q_reg, qsc0, qsc1,
                                             k_row0, k_len, lane, t2, m0, m1, l0, l1, o_reg);
                 }
                 __syncthreads();
@@ -1733,9 +2121,17 @@ sage_attn_int8_kernel(
         }
     }
 
-    const float v_sc = v_head_scale[head];
-    const float inv_l0 = v_sc / fmaxf(l0, 1e-30f);
-    const float inv_l1 = v_sc / fmaxf(l1, 1e-30f);
+    float inv_l0, inv_l1;
+    if constexpr (kFp8Pv) {
+        /* W12a: P entered the FP8 accumulator scaled by S_P=64 -> divide that back out; the
+         * per-channel V dequant (val = o*inv_l*v_scale + v_mean) happens element-wise below. */
+        inv_l0 = (1.0f / kSageFP8PScale) / fmaxf(l0, 1e-30f);
+        inv_l1 = (1.0f / kSageFP8PScale) / fmaxf(l1, 1e-30f);
+    } else {
+        const float v_sc = v_head_scale[head];
+        inv_l0 = v_sc / fmaxf(l0, 1e-30f);
+        inv_l1 = v_sc / fmaxf(l1, 1e-30f);
+    }
     [[maybe_unused]] const int32_t gr0 = q_row0 + wr0;
     [[maybe_unused]] const int32_t gr1 = q_row0 + wr1;
     if constexpr (kEmitLse) {
@@ -1760,7 +2156,13 @@ sage_attn_int8_kernel(
         for (int od = 0; od < 16; ++od) {
             __half2 hh; memcpy(&hh, &o_reg[od][0], 4);
             float2 ff = __half22float2(hh);
-            sw_u32[g * 64 + od * 4 + sub] = pack_bf16x2_u32(ff.x * inv_l0, ff.y * inv_l0);
+            float v0 = ff.x * inv_l0, v1 = ff.y * inv_l0;
+            if constexpr (kFp8Pv) {
+                const int ch = head * kSG_D + od * 8 + t2;
+                v0 = fmaf(v0, v_scale_ch[ch], v_mean_ch[ch]);
+                v1 = fmaf(v1, v_scale_ch[ch + 1], v_mean_ch[ch + 1]);
+            }
+            sw_u32[g * 64 + od * 4 + sub] = pack_bf16x2_u32(v0, v1);
         }
         __syncwarp();
         sage_quant_smem_8x128_nvfp4(sw_b, q_row0 + warp * 16, head, N, m_pad16, n_col_blocks, ts, lane, nv_out);
@@ -1769,7 +2171,13 @@ sage_attn_int8_kernel(
         for (int od = 0; od < 16; ++od) {
             __half2 hh; memcpy(&hh, &o_reg[od][1], 4);
             float2 ff = __half22float2(hh);
-            sw_u32[g * 64 + od * 4 + sub] = pack_bf16x2_u32(ff.x * inv_l1, ff.y * inv_l1);
+            float v0 = ff.x * inv_l1, v1 = ff.y * inv_l1;
+            if constexpr (kFp8Pv) {
+                const int ch = head * kSG_D + od * 8 + t2;
+                v0 = fmaf(v0, v_scale_ch[ch], v_mean_ch[ch]);
+                v1 = fmaf(v1, v_scale_ch[ch + 1], v_mean_ch[ch + 1]);
+            }
+            sw_u32[g * 64 + od * 4 + sub] = pack_bf16x2_u32(v0, v1);
         }
         __syncwarp();
         sage_quant_smem_8x128_nvfp4(sw_b, q_row0 + warp * 16 + 8, head, N, m_pad16, n_col_blocks, ts, lane, nv_out);
@@ -1781,14 +2189,25 @@ sage_attn_int8_kernel(
                 __half2 h0;
                 memcpy(&h0, &o_reg[od][0], 4);
                 float2 f0 = __half22float2(h0);
-                uint32_t u0 = pack_bf16x2_u32(f0.x * inv_l0, f0.y * inv_l0);
+                float v0 = f0.x * inv_l0, v1 = f0.y * inv_l0;
+                if constexpr (kFp8Pv) {
+                    /* W12a: per-channel V dequant — val = o*inv_l*v_scale[h,d] + v_mean[h,d]. */
+                    v0 = fmaf(v0, v_scale_ch[col], v_mean_ch[col]);
+                    v1 = fmaf(v1, v_scale_ch[col + 1], v_mean_ch[col + 1]);
+                }
+                uint32_t u0 = pack_bf16x2_u32(v0, v1);
                 *reinterpret_cast<uint32_t*>(out + static_cast<int64_t>(gr0) * Hdim + col) = u0;
             }
             if (gr1 < N) {
                 __half2 h1;
                 memcpy(&h1, &o_reg[od][1], 4);
                 float2 f1 = __half22float2(h1);
-                uint32_t u1 = pack_bf16x2_u32(f1.x * inv_l1, f1.y * inv_l1);
+                float v0 = f1.x * inv_l1, v1 = f1.y * inv_l1;
+                if constexpr (kFp8Pv) {
+                    v0 = fmaf(v0, v_scale_ch[col], v_mean_ch[col]);
+                    v1 = fmaf(v1, v_scale_ch[col + 1], v_mean_ch[col + 1]);
+                }
+                uint32_t u1 = pack_bf16x2_u32(v0, v1);
                 *reinterpret_cast<uint32_t*>(out + static_cast<int64_t>(gr1) * Hdim + col) = u1;
             }
         }
@@ -1942,6 +2361,26 @@ static inline bool sage_no_fuse_q() {
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
+/* Wave FD-W12a: SageAttention-2++ FP8-PV gate — FDIT_NO_SAGE2PP=1 forces the FP16-PV fallback
+ * (exact "1" only, NOT cached so in-process A/B works); otherwise a lazily-probed per-device
+ * compute-capability cache enables e4m3 PV on cc>=89 (sm_89 Ada / sm_120 Blackwell).
+ * Capture-safe: pure cudaGetDevice/cudaDeviceGetAttribute queries, zero stream operations. */
+static inline bool sage_use_fp8_pv() {
+    const char* v = std::getenv("FDIT_NO_SAGE2PP");
+    if (v != nullptr && v[0] == '1' && v[1] == '\0') return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 128) return false;
+    static std::atomic<int> fp8_cc_ok[128];   /* zero-initialized static storage; 0 = unprobed */
+    if (fp8_cc_ok[dev].load(std::memory_order_relaxed) == 0) {
+        int major = 0, minor = 0;
+        const bool ok = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) &&
+                        (cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess);
+        fp8_cc_ok[dev].store((ok && (major > 8 || (major == 8 && minor >= 9))) ? 1 : -1,
+                             std::memory_order_relaxed);
+    }
+    return fp8_cc_ok[dev].load(std::memory_order_relaxed) > 0;
+}
+
 /* K-16a: deterministic chunk count for the K-mean/v-max stats pass (shared by fused kernel,
  * parallel kernel and reduce kernel so all agree on n_chunks). */
 static inline int32_t sage_km_chunks(int32_t N) {
@@ -1951,17 +2390,57 @@ static inline int32_t sage_km_chunks(int32_t N) {
     return c;
 }
 
-/* K-16a: walk the leading stats region of the SageAttention workspace and hand back the four
- * stats pointers. Both qknorm_rope_4d_qkv_sage_stats_bf16 and launch_sage_attn_impl call this
- * with the same base/num_heads so they compute IDENTICAL offsets. Advances p past v_max_u32. */
+/* K-16a/W12a: walk the leading stats region of the SageAttention workspace and hand back the
+ * stats pointers (W12a adds the per-channel V smoothing arrays). Both
+ * qknorm_rope_4d_qkv_sage_stats_bf16 and launch_sage_attn_impl call this with the same
+ * base/num_heads so they compute IDENTICAL offsets. Advances p past partial_v_max_ch. */
 static inline void sage_ws_stats_ptrs(uint8_t*& p, int32_t num_heads,
                                       float*& k_mean, float*& partial_k_mean,
-                                      uint32_t*& partial_v_max, uint32_t*& v_max_u32) {
+                                      uint32_t*& partial_v_max, uint32_t*& v_max_u32,
+                                      float*& v_mean_ch, float*& v_scale_ch,
+                                      float*& partial_v_mean, float*& partial_v_min,
+                                      float*& partial_v_max_ch) {
     size_t H = static_cast<size_t>(num_heads);
     k_mean         = reinterpret_cast<float*>(p);    p += align256(H * kSG_D * sizeof(float));
     partial_k_mean = reinterpret_cast<float*>(p);    p += align256(32u * H * kSG_D * sizeof(float));
     partial_v_max  = reinterpret_cast<uint32_t*>(p); p += align256(32u * H * sizeof(uint32_t));
     v_max_u32      = reinterpret_cast<uint32_t*>(p); p += align256(H * sizeof(uint32_t));
+    v_mean_ch         = reinterpret_cast<float*>(p);    p += align256(H * kSG_D * sizeof(float));
+    v_scale_ch        = reinterpret_cast<float*>(p);    p += align256(H * kSG_D * sizeof(float));
+    partial_v_mean    = reinterpret_cast<float*>(p);    p += align256(32u * H * kSG_D * sizeof(float));
+    partial_v_min     = reinterpret_cast<float*>(p);    p += align256(32u * H * kSG_D * sizeof(float));
+    partial_v_max_ch  = reinterpret_cast<float*>(p);    p += align256(32u * H * kSG_D * sizeof(float));
+}
+
+/* Wave FD-W12a: single attention-launch dispatcher — picks the FP8-PV vs FP16-PV kernel variant
+ * and matching SMEM budget. Template args mirror sage_attn_int8_kernel's first five flags. */
+template <bool kUseSol_, bool kPreQuantQ_ = false, bool kEmitNvfp4_ = false,
+          bool kRect_ = false, bool kEmitLse_ = false>
+static void sage_launch_attn_variant(
+    const __nv_bfloat16* qkv, const int8_t* k_i8, const float* k_scale, const __half* v_f16,
+    const float* v_head_scale, const float* v_mean_ch, const float* v_scale_ch,
+    const float* k_summary, const float* v_summary, const float* k_sim,
+    __nv_bfloat16* out_bf16, int32_t Nq, int32_t N_pad_arg, int32_t num_heads_,
+    float sol_tau_, float k_sim_thr_, const uint8_t* q_meta_, SageNvfp4Out nv_out_,
+    int32_t N_kv_arg_, float* out_lse_log2_, const float* d_sol_tau_, bool use_fp8_, cudaStream_t stream_)
+{
+    dim3 g_attn(static_cast<uint32_t>((static_cast<size_t>(Nq) + kSG_Br - 1u) / kSG_Br),
+                static_cast<uint32_t>(num_heads_));
+    if (use_fp8_) {
+        const size_t smem = kUseSol_ ? kSmemSolFp8Bytes : kSmemDenseFp8Bytes;
+        sage_attn_int8_kernel<kUseSol_, kPreQuantQ_, kEmitNvfp4_, kRect_, kEmitLse_, true>
+            <<<g_attn, 256, smem, stream_>>>(
+            qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
+            out_bf16, Nq, N_pad_arg, num_heads_, sol_tau_, k_sim_thr_,
+            q_meta_, nv_out_, N_kv_arg_, out_lse_log2_, d_sol_tau_, v_mean_ch, v_scale_ch);
+    } else {
+        const size_t smem = kUseSol_ ? kSmemSolBytes : kSmemDenseBytes;
+        sage_attn_int8_kernel<kUseSol_, kPreQuantQ_, kEmitNvfp4_, kRect_, kEmitLse_, false>
+            <<<g_attn, 256, smem, stream_>>>(
+            qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
+            out_bf16, Nq, N_pad_arg, num_heads_, sol_tau_, k_sim_thr_,
+            q_meta_, nv_out_, N_kv_arg_, out_lse_log2_, d_sol_tau_, nullptr, nullptr);
+    }
 }
 
 } /* namespace */
@@ -1978,6 +2457,11 @@ FDIT_API size_t fdit_sage_attn_workspace_bytes(int32_t N, int32_t num_heads, int
     tot += align256(32u * H * kSG_D * sizeof(float));       /* partial_k_mean (up to 32 chunks) */
     tot += align256(32u * H * sizeof(uint32_t));            /* partial_v_max (up to 32 chunks) */
     tot += align256(H * sizeof(uint32_t));                  /* v_max_u32 */
+    tot += align256(H * kSG_D * sizeof(float));             /* W12a: v_mean [H,128] */
+    tot += align256(H * kSG_D * sizeof(float));             /* W12a: v_scale [H,128] */
+    tot += align256(32u * H * kSG_D * sizeof(float));       /* W12a: partial_v_mean (up to 32 chunks) */
+    tot += align256(32u * H * kSG_D * sizeof(float));       /* W12a: partial_v_min (up to 32 chunks) */
+    tot += align256(32u * H * kSG_D * sizeof(float));       /* W12a: partial_v_max_ch (up to 32 chunks) */
     tot += align256(H * sizeof(float));                     /* v_head_scale */
     tot += align256(H * n_pad * kSG_D * sizeof(int8_t));    /* k_i8 */
     tot += align256(H * n_pad * sizeof(float));             /* k_scale */
@@ -2035,7 +2519,11 @@ static cudaError_t launch_sage_attn_impl(
     size_t H = static_cast<size_t>(num_heads);
     uint8_t* p = static_cast<uint8_t*>(workspace);
     float*    k_mean; float* partial_k_mean; uint32_t* partial_v_max; uint32_t* v_max_u32;
-    sage_ws_stats_ptrs(p, num_heads, k_mean, partial_k_mean, partial_v_max, v_max_u32);
+    float* v_mean_ch; float* v_scale_ch; float* partial_v_mean; float* partial_v_min; float* partial_v_max_ch;
+    sage_ws_stats_ptrs(p, num_heads, k_mean, partial_k_mean, partial_v_max, v_max_u32,
+                       v_mean_ch, v_scale_ch, partial_v_mean, partial_v_min, partial_v_max_ch);
+    /* W12a: FP8-PV gate (FDIT_NO_SAGE2PP=1 or cc<89 -> FP16-PV fallback). */
+    const bool use_fp8 = sage_use_fp8_pv();
     float*    v_head_scale = reinterpret_cast<float*>(p);    p += align256(H * sizeof(float));
     int8_t*   k_i8         = reinterpret_cast<int8_t*>(p);   p += align256(H * n_pad_sz * kSG_D * sizeof(int8_t));
     float*    k_scale      = reinterpret_cast<float*>(p);    p += align256(H * n_pad_sz * sizeof(float));
@@ -2060,33 +2548,45 @@ static cudaError_t launch_sage_attn_impl(
     if (!skip_k_mean) {
         dim3 g_km(static_cast<uint32_t>((km_chunks + 3) / 4), static_cast<uint32_t>(num_heads));
         sage_k_mean_parallel_kernel<<<g_km, 128, 0, stream>>>(
-            qkv, partial_k_mean, partial_v_max, N, num_heads, 1.0f / static_cast<float>(N), km_chunks);
+            qkv, partial_k_mean, partial_v_max,
+            partial_v_mean, partial_v_min, partial_v_max_ch,
+            N, num_heads, 1.0f / static_cast<float>(N), km_chunks);
     }
 
     /* Stage 1b: deterministic ascending-order reduce (no atomics, no host sync). Always runs:
-     * produces k_mean + v_max_u32 from the partials (written by fused kernel or parallel kernel). */
+     * produces k_mean + v_max_u32 (+ W12a v_mean/v_scale) from the partials. */
     int32_t hd4_total = num_heads * (kSG_D >> 2);
     dim3 g_red((static_cast<uint32_t>(hd4_total) + 255u) / 256u);
     sage_k_mean_reduce_kernel<<<g_red, 256, 0, stream>>>(
-        partial_k_mean, k_mean, partial_v_max, v_max_u32, km_chunks, num_heads);
+        partial_k_mean, k_mean, partial_v_max, v_max_u32, km_chunks, num_heads,
+        partial_v_mean, partial_v_min, partial_v_max_ch, v_mean_ch, v_scale_ch);
 
     dim3 g_prep(static_cast<uint32_t>(n_kt), static_cast<uint32_t>(num_heads));
-    sage_prep_kv_kernel<<<g_prep, 128, 0, stream>>>(
-        qkv, k_mean, v_max_u32, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim, N, N_pad, num_heads);
+    if (use_fp8) {
+        sage_prep_kv_kernel<true><<<g_prep, 128, 0, stream>>>(
+            qkv, k_mean, v_max_u32, v_mean_ch, v_scale_ch,
+            k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim, N, N_pad, num_heads);
+    } else {
+        sage_prep_kv_kernel<false><<<g_prep, 128, 0, stream>>>(
+            qkv, k_mean, v_max_u32, v_mean_ch, v_scale_ch,
+            k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim, N, N_pad, num_heads);
+    }
 
-    dim3 g_attn(static_cast<uint32_t>((static_cast<size_t>(N) + kSG_Br - 1u) / kSG_Br),
-                static_cast<uint32_t>(num_heads));
     if (out_lse_log2 != nullptr && !use_pq && !emit_nvfp4) {
         if (do_sol) {
-            sage_attn_int8_kernel<true, false, false, false, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
-                qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
+            sage_launch_attn_variant<true, false, false, false, true>(
+                qkv, k_i8, k_scale, v_f16, v_head_scale, v_mean_ch, v_scale_ch,
+                k_summary, v_summary, k_sim,
                 static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
-                nullptr, SageNvfp4Out{}, 0, out_lse_log2, d_sol_tau);
+                nullptr, SageNvfp4Out{}, 0, out_lse_log2, d_sol_tau, use_fp8, stream);
         } else {
-            sage_attn_int8_kernel<false, false, false, false, true><<<g_attn, 256, kSmemDenseBytes, stream>>>(
-                qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
+            sage_launch_attn_variant<false, false, false, false, true>(
+                qkv, k_i8, k_scale, v_f16, v_head_scale,
+                use_fp8 ? v_mean_ch : nullptr,
+                use_fp8 ? v_scale_ch : nullptr,
+                nullptr, nullptr, nullptr,
                 static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f,
-                nullptr, SageNvfp4Out{}, 0, out_lse_log2);
+                nullptr, SageNvfp4Out{}, 0, out_lse_log2, d_sol_tau, use_fp8, stream);
         }
         cudaError_t ce_lse = cudaGetLastError();
         if (ce_lse != cudaSuccess) return ce_lse;
@@ -2099,52 +2599,66 @@ static cudaError_t launch_sage_attn_impl(
     if (do_sol) {
         if (use_pq) {
             if (emit_nvfp4) {
-                sage_attn_int8_kernel<true, true, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
-                    qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
-                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
-                    q_meta, nv_out, 0, nullptr, d_sol_tau);
+                sage_launch_attn_variant<true, true, true>(
+                    qkv, k_i8, k_scale, v_f16, v_head_scale, v_mean_ch, v_scale_ch,
+                    k_summary,
+                    v_summary,
+                    k_sim,
+                    static_cast<__nv_bfloat16*>(out_bf16), N,
+                    N_pad,
+                    num_heads,
+                    sol_tau,
+                    k_sim_thr,
+                    q_meta,
+                    nv_out,
+                    0,
+                    nullptr,
+                    d_sol_tau,
+                    use_fp8,
+                    stream);
             } else {
-                sage_attn_int8_kernel<true, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
-                    qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
-                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
-                    q_meta, SageNvfp4Out{}, 0, nullptr, d_sol_tau);
+                sage_launch_attn_variant<true,true,false>(
+                    qkv,k_i8,k_scale,v_f16,v_head_scale,v_mean_ch,v_scale_ch,k_summary,v_summary,k_sim,
+                    static_cast<__nv_bfloat16*>(out_bf16),N,N_pad,num_heads,sol_tau,k_sim_thr,
+                    q_meta,SageNvfp4Out{},0,nullptr,d_sol_tau, use_fp8, stream);
             }
         } else {
             if (emit_nvfp4) {
-                sage_attn_int8_kernel<true, false, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
-                    qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
-                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
-                    nullptr, nv_out, 0, nullptr, d_sol_tau);
+                sage_launch_attn_variant<true,false,true>(
+                    qkv,k_i8,k_scale,v_f16,v_head_scale,v_mean_ch,v_scale_ch,k_summary,v_summary,k_sim,
+                    static_cast<__nv_bfloat16*>(out_bf16),N,N_pad,num_heads,sol_tau,k_sim_thr,
+                    nullptr,nv_out,0,nullptr,d_sol_tau,use_fp8,stream);
             } else {
-                sage_attn_int8_kernel<true, false><<<g_attn, 256, kSmemSolBytes, stream>>>(
-                    qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
-                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
-                    nullptr, SageNvfp4Out{}, 0, nullptr, d_sol_tau);
+                sage_launch_attn_variant<true,false,false>(
+                    qkv,k_i8,k_scale,v_f16,v_head_scale,v_mean_ch,v_scale_ch,k_summary,v_summary,k_sim,
+                    static_cast<__nv_bfloat16*>(out_bf16),N,N_pad,num_heads,sol_tau,k_sim_thr,
+                    nullptr,SageNvfp4Out{},0,nullptr,d_sol_tau,use_fp8,stream);
             }
         }
     } else {
         if (use_pq) {
             if (emit_nvfp4) {
-                sage_attn_int8_kernel<false, true, true><<<g_attn, 256, kSmemDenseBytes, stream>>>(
-                    qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
-                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f,
-                    q_meta, nv_out);
+                sage_launch_attn_variant<false,true,true>(
+                    qkv,k_i8,k_scale,v_f16,v_head_scale,v_mean_ch,v_scale_ch,nullptr,nullptr,nullptr,
+                    static_cast<__nv_bfloat16*>(out_bf16),N,N_pad,num_heads,0.0f,0.0f,
+                    q_meta,nv_out,0,nullptr,nullptr,use_fp8,stream);
             } else {
-                sage_attn_int8_kernel<false, true><<<g_attn, 256, kSmemDenseBytes, stream>>>(
-                    qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
-                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f,
-                    q_meta);
+                sage_launch_attn_variant<false,true,false>(
+                    qkv,k_i8,k_scale,v_f16,v_head_scale,v_mean_ch,v_scale_ch,nullptr,nullptr,nullptr,
+                    static_cast<__nv_bfloat16*>(out_bf16),N,N_pad,num_heads,0.0f,0.0f,
+                    q_meta,SageNvfp4Out{},0,nullptr,nullptr,use_fp8,stream);
             }
         } else {
             if (emit_nvfp4) {
-                sage_attn_int8_kernel<false, false, true><<<g_attn, 256, kSmemDenseBytes, stream>>>(
-                    qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
-                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f,
-                    nullptr, nv_out);
+                sage_launch_attn_variant<false,false,true>(
+                    qkv,k_i8,k_scale,v_f16,v_head_scale,v_mean_ch,v_scale_ch,nullptr,nullptr,nullptr,
+                    static_cast<__nv_bfloat16*>(out_bf16),N,N_pad,num_heads,0.0f,0.0f,
+                    nullptr,nv_out,0,nullptr,nullptr,use_fp8,stream);
             } else {
-                sage_attn_int8_kernel<false, false><<<g_attn, 256, kSmemDenseBytes, stream>>>(
-                    qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
-                    static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, 0.0f, 0.0f);
+                sage_launch_attn_variant<false,false,false>(
+                    qkv,k_i8,k_scale,v_f16,v_head_scale,v_mean_ch,v_scale_ch,nullptr,nullptr,nullptr,
+                    static_cast<__nv_bfloat16*>(out_bf16),N,N_pad,num_heads,0.0f,0.0f,
+                    nullptr,SageNvfp4Out{},0,nullptr,nullptr,use_fp8,stream);
             }
         }
     }
@@ -2256,7 +2770,9 @@ FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_sage_stats_bf16(
     /* Identical stats-region offsets as launch_sage_attn_impl (shared helper). */
     uint8_t* p = static_cast<uint8_t*>(sage_ws);
     float* k_mean_unused; float* partial_k_mean; uint32_t* partial_v_max; uint32_t* v_max_unused;
-    sage_ws_stats_ptrs(p, num_heads, k_mean_unused, partial_k_mean, partial_v_max, v_max_unused);
+    float* v_mean_unused; float* v_scale_unused; float* partial_v_mean; float* partial_v_min; float* partial_v_max_ch;
+    sage_ws_stats_ptrs(p, num_heads, k_mean_unused, partial_k_mean, partial_v_max, v_max_unused,
+                       v_mean_unused, v_scale_unused, partial_v_mean, partial_v_min, partial_v_max_ch);
     size_t H = static_cast<size_t>(num_heads);
     size_t n_pad = ((static_cast<size_t>(N) + kSG_Bc - 1u) / kSG_Bc) * kSG_Bc;
     p += align256(H * sizeof(float));                       /* v_head_scale */
@@ -2284,6 +2800,7 @@ FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_sage_stats_bf16(
                 static_cast<const __nv_bfloat16*>(img_q_scale),
                 static_cast<const __nv_bfloat16*>(img_k_scale),
                 pos4_f32, partial_k_mean, partial_v_max,
+                partial_v_mean, partial_v_min, partial_v_max_ch,
                 q_meta, write_qsum,
                 n_txt, N, num_heads, eps, inv_N, n_chunks, lut, d_omega_lut48);
         } else {
@@ -2294,6 +2811,7 @@ FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_sage_stats_bf16(
                 static_cast<const __nv_bfloat16*>(img_q_scale),
                 static_cast<const __nv_bfloat16*>(img_k_scale),
                 pos4_f32, partial_k_mean, partial_v_max,
+                partial_v_mean, partial_v_min, partial_v_max_ch,
                 q_meta, write_qsum,
                 n_txt, N, num_heads, eps, inv_N, n_chunks, lut, nullptr);
         }
@@ -2305,6 +2823,7 @@ FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_sage_stats_bf16(
             static_cast<const __nv_bfloat16*>(img_q_scale),
             static_cast<const __nv_bfloat16*>(img_k_scale),
             pos4_f32, partial_k_mean, partial_v_max,
+            partial_v_mean, partial_v_min, partial_v_max_ch,
             n_txt, N, num_heads, eps, inv_N, n_chunks, lut, d_omega_lut48);
     }
     return cudaGetLastError();
@@ -2416,7 +2935,11 @@ FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_kvcache_bf16(
     size_t H = static_cast<size_t>(num_heads);
     uint8_t* p = static_cast<uint8_t*>(workspace);
     float* k_mean; float* partial_k_mean; uint32_t* partial_v_max; uint32_t* v_max_u32;
-    sage_ws_stats_ptrs(p, num_heads, k_mean, partial_k_mean, partial_v_max, v_max_u32);
+    float* v_mean_ch; float* v_scale_ch; float* partial_v_mean; float* partial_v_min; float* partial_v_max_ch;
+    sage_ws_stats_ptrs(p, num_heads, k_mean, partial_k_mean, partial_v_max, v_max_u32,
+                       v_mean_ch, v_scale_ch, partial_v_mean, partial_v_min, partial_v_max_ch);
+    /* W12a: FP8-PV gate (FDIT_NO_SAGE2PP=1 or cc<89 -> FP16-PV fallback). */
+    const bool use_fp8 = sage_use_fp8_pv();
     float*  v_head_scale = reinterpret_cast<float*>(p);  p += align256(H * sizeof(float));
     int8_t* k_i8         = reinterpret_cast<int8_t*>(p); p += align256(H * n_kv_pad_sz * kSG_D * sizeof(int8_t));
     float*  k_scale      = reinterpret_cast<float*>(p);  p += align256(H * n_kv_pad_sz * sizeof(float));
@@ -2439,31 +2962,40 @@ FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_kvcache_bf16(
     int32_t km_chunks = sage_km_chunks(N_kv);
     dim3 g_km(static_cast<uint32_t>((km_chunks + 3) / 4), static_cast<uint32_t>(num_heads));
     sage_k_mean_kvcache_kernel<<<g_km, 128, 0, stream>>>(
-        qkv, kvr, partial_k_mean, partial_v_max, N_q, N_ref, num_heads, 1.0f / static_cast<float>(N_kv), km_chunks);
+        qkv, kvr, partial_k_mean, partial_v_max,
+        partial_v_mean, partial_v_min, partial_v_max_ch,
+        N_q, N_ref, num_heads, 1.0f / static_cast<float>(N_kv), km_chunks);
 
     int32_t hd4_total = num_heads * (kSG_D >> 2);
     dim3 g_red((static_cast<uint32_t>(hd4_total) + 255u) / 256u);
     sage_k_mean_reduce_kernel<<<g_red, 256, 0, stream>>>(
-        partial_k_mean, k_mean, partial_v_max, v_max_u32, km_chunks, num_heads);
+        partial_k_mean, k_mean, partial_v_max, v_max_u32, km_chunks, num_heads,
+        partial_v_mean, partial_v_min, partial_v_max_ch, v_mean_ch, v_scale_ch);
 
     dim3 g_prep(static_cast<uint32_t>(n_kt), static_cast<uint32_t>(num_heads));
-    sage_prep_kv_kvcache_kernel<<<g_prep, 128, 0, stream>>>(
-        qkv, kvr, k_mean, v_max_u32, k_i8, k_scale, v_f16, v_head_scale,
-        k_summary, v_summary, k_sim, N_q, N_ref, N_kv_pad, num_heads);
+    if (use_fp8) {
+        sage_prep_kv_kvcache_kernel<true><<<g_prep, 128, 0, stream>>>(
+            qkv, kvr, k_mean, v_max_u32, v_mean_ch, v_scale_ch,
+            k_i8, k_scale, v_f16, v_head_scale,
+            k_summary, v_summary, k_sim, N_q, N_ref, N_kv_pad, num_heads);
+    } else {
+        sage_prep_kv_kvcache_kernel<false><<<g_prep, 128, 0, stream>>>(
+            qkv, kvr, k_mean, v_max_u32, v_mean_ch, v_scale_ch,
+            k_i8, k_scale, v_f16, v_head_scale,
+            k_summary, v_summary, k_sim, N_q, N_ref, N_kv_pad, num_heads);
+    }
 
-    dim3 g_attn(static_cast<uint32_t>((static_cast<size_t>(N_q) + kSG_Br - 1u) / kSG_Br),
-                static_cast<uint32_t>(num_heads));
     if (out_lse_log2 != nullptr) {
         if (do_sol) {
-            sage_attn_int8_kernel<true, false, false, true, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
-                qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
-                static_cast<__nv_bfloat16*>(out_bf16), N_q, N_kv_pad, num_heads, sol_tau, k_sim_thr,
-                nullptr, SageNvfp4Out{}, N_kv, out_lse_log2, d_sol_tau);
+            sage_launch_attn_variant<true,false,false,true,true>(
+                qkv,k_i8,k_scale,v_f16,v_head_scale,v_mean_ch,v_scale_ch,k_summary,v_summary,k_sim,
+                static_cast<__nv_bfloat16*>(out_bf16),N_q,N_kv_pad,num_heads,sol_tau,k_sim_thr,
+                nullptr,SageNvfp4Out{},N_kv,out_lse_log2,d_sol_tau, use_fp8, stream);
         } else {
-            sage_attn_int8_kernel<false, false, false, true, true><<<g_attn, 256, kSmemDenseBytes, stream>>>(
-                qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
-                static_cast<__nv_bfloat16*>(out_bf16), N_q, N_kv_pad, num_heads, 0.0f, 0.0f,
-                nullptr, SageNvfp4Out{}, N_kv, out_lse_log2);
+            sage_launch_attn_variant<false,false,false,true,true>(
+                qkv,k_i8,k_scale,v_f16,v_head_scale,v_mean_ch,v_scale_ch,nullptr,nullptr,nullptr,
+                static_cast<__nv_bfloat16*>(out_bf16),N_q,N_kv_pad,num_heads,0.0f,0.0f,
+                nullptr,SageNvfp4Out{},N_kv,out_lse_log2,d_sol_tau, use_fp8, stream);
         }
         cudaError_t ce_lse = cudaGetLastError();
         if (ce_lse != cudaSuccess) return ce_lse;
@@ -2474,15 +3006,15 @@ FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_kvcache_bf16(
         return cudaGetLastError();
     }
     if (do_sol) {
-        sage_attn_int8_kernel<true, false, false, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
-            qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
-            static_cast<__nv_bfloat16*>(out_bf16), N_q, N_kv_pad, num_heads, sol_tau, k_sim_thr,
-            nullptr, SageNvfp4Out{}, N_kv, nullptr, d_sol_tau);
+        sage_launch_attn_variant<true,false,false,true,false>(
+            qkv,k_i8,k_scale,v_f16,v_head_scale,v_mean_ch,v_scale_ch,k_summary,v_summary,k_sim,
+            static_cast<__nv_bfloat16*>(out_bf16),N_q,N_kv_pad,num_heads,sol_tau,k_sim_thr,
+            nullptr,SageNvfp4Out{},N_kv,nullptr,d_sol_tau,use_fp8,stream);
     } else {
-        sage_attn_int8_kernel<false, false, false, true><<<g_attn, 256, kSmemDenseBytes, stream>>>(
-            qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,
-            static_cast<__nv_bfloat16*>(out_bf16), N_q, N_kv_pad, num_heads, 0.0f, 0.0f,
-            nullptr, SageNvfp4Out{}, N_kv);
+        sage_launch_attn_variant<false,false,false,true,false>(
+            qkv,k_i8,k_scale,v_f16,v_head_scale,v_mean_ch,v_scale_ch,nullptr,nullptr,nullptr,
+            static_cast<__nv_bfloat16*>(out_bf16),N_q,N_kv_pad,num_heads,0.0f,0.0f,
+            nullptr,SageNvfp4Out{},N_kv,nullptr,nullptr,use_fp8,stream);
     }
     return cudaGetLastError();
 }
