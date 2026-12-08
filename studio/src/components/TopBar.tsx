@@ -7,6 +7,7 @@ import {
   ModelDescriptor,
   RESOLUTION_PRESETS,
   StudioMode,
+  StudioTheme,
 } from '../types';
 
 interface TopBarProps {
@@ -14,11 +15,20 @@ interface TopBarProps {
   models: ModelDescriptor[];
   capabilities: EngineCapabilities;
   hasImage: boolean;
+  theme: StudioTheme;
+  serverLabel: string;
+  vramSummary: string | null;
+  queueCount: number;
+  queueStepBadge: string | null;
   onModeChange: (mode: StudioMode) => void;
   onModelChange: (modelId: string) => void;
   onResolutionChange: (width: number, height: number, enableDype?: boolean) => void;
   onExport: (format: ExportFormat) => void;
   onImportRecipeClick: () => void;
+  onToggleTheme: () => void;
+  onOpenServerModal: () => void;
+  onOpenQueue: () => void;
+  onToggleControls: () => void;
 }
 
 const MODES: { id: StudioMode; label: string }[] = [
@@ -28,29 +38,40 @@ const MODES: { id: StudioMode; label: string }[] = [
   { id: 'upscale', label: '4K–8K Upscale' },
 ];
 
+/** Zero-jargon display labels for resolution presets (types.ts stays frozen). */
+function resLabel(p: { id: string; shortLabel: string }): string {
+  if (p.id === '2k-dype') return '2K Ultra';
+  if (p.id === '8k-o1') return '8K Studio';
+  return p.shortLabel;
+}
+
 export function TopBar({
   recipe,
   models,
   capabilities,
   hasImage,
+  theme,
+  serverLabel,
+  vramSummary,
+  queueCount,
+  queueStepBadge,
   onModeChange,
   onModelChange,
   onResolutionChange,
   onExport,
   onImportRecipeClick,
+  onToggleTheme,
+  onOpenServerModal,
+  onOpenQueue,
+  onToggleControls,
 }: TopBarProps) {
   const [exportOpen, setExportOpen] = useState(false);
-  const [engineOpen, setEngineOpen] = useState(false);
   const exportRef = useRef<HTMLDivElement>(null);
-  const engineRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
       if (exportRef.current && !exportRef.current.contains(e.target as Node)) {
         setExportOpen(false);
-      }
-      if (engineRef.current && !engineRef.current.contains(e.target as Node)) {
-        setEngineOpen(false);
       }
     };
     window.addEventListener('mousedown', onDown);
@@ -67,7 +88,7 @@ export function TopBar({
   return (
     <header className="topbar">
       <div className="topbar-left">
-        <div className="brand" title="Ferrite Studio — Standalone Local CUDA Darkroom">
+        <div className="brand" title="Ferrite Studio — Professional CUDA Darkroom">
           <svg width="24" height="24" viewBox="-34 -34 68 68" aria-hidden="true">
             <polygon
               points="0,-29 25.1,-14.5 25.1,14.5 0,29 -25.1,14.5 -25.1,-14.5"
@@ -104,7 +125,7 @@ export function TopBar({
       </div>
 
       <div className="topbar-right">
-        <label className="topbar-select-wrap" title="Active generative / restoration model">
+        <label className="topbar-select-wrap topbar-hide-sm" title="Active model">
           <select
             className="topbar-select"
             aria-label="Model"
@@ -119,7 +140,7 @@ export function TopBar({
           </select>
         </label>
 
-        <label className="topbar-select-wrap" title="Output resolution and aspect ratio">
+        <label className="topbar-select-wrap" title="Output resolution">
           <select
             className="topbar-select mono-num"
             aria-label="Resolution"
@@ -134,15 +155,11 @@ export function TopBar({
           >
             {RESOLUTION_PRESETS.map((p) => (
               <option key={p.id} value={p.id}>
-                {recipe.model === 'minimax-h3' && p.id === '2k-dype'
-                  ? `4 MP Native (${p.width}×${p.height})`
-                  : `${p.shortLabel} (${p.width}×${p.height})`}
+                {resLabel(p)} · {p.width}×{p.height}
               </option>
             ))}
             {currentResKey === 'custom' && (
-              <option value="custom">
-                Custom ({recipe.width}×{recipe.height})
-              </option>
+              <option value="custom">Custom ({recipe.width}×{recipe.height})</option>
             )}
           </select>
         </label>
@@ -150,63 +167,93 @@ export function TopBar({
         {h3BelowMin && (
           <button
             type="button"
-            className="res-warn-pill mono-num"
+            className="res-warn-pill mono-num topbar-hide-sm"
             onClick={() => onResolutionChange(2048, 2048, false)}
-            title="MiniMax H3 is calibrated for 2048×2048 (4 MP) or larger. Below 4 MP (e.g. 1 MP) detail appears soft — click to switch to 2048×2048."
-            aria-label="Resolution below MiniMax H3 4 MP recommended minimum; click to reset to 2048 by 2048"
+            title="This model is calibrated for 2048×2048 or larger. Click to reset."
+            aria-label="Resolution below recommended minimum; click to reset to 2048 by 2048"
           >
             &lt;4 MP · Soft
           </button>
         )}
 
-        <div className="popover-anchor" ref={engineRef}>
-          <button
-            type="button"
-            className={`engine-pill ${online ? 'is-online' : 'is-offline'}`}
-            onClick={() => setEngineOpen((v) => !v)}
-            title={
-              online
-                ? `Loaded: ${capabilities.library_path ?? capabilities.platform_library_name}`
-                : `Engine offline — drop or attach ${capabilities.platform_library_name}`
-            }
-          >
-            <span className="status-dot" />
-            <span>{online ? 'CUDA Ready' : 'Engine Offline'}</span>
-          </button>
-
-          {engineOpen && (
-            <div className="popover engine-popover" role="dialog" aria-label="Engine Status">
-              <div className="popover-heading">
-                {online ? 'Native CUDA Engine' : 'Engine Offline — Attach Runtime'}
-              </div>
-              <p className="popover-note">
-                {online
-                  ? capabilities.library_path
-                  : `Drop ${capabilities.platform_library_name} onto this window, place it next to the executable, or set FERRITE_DIT_LIB.`}
-              </p>
-              <div className="cap-grid mono-num">
-                <CapRow label="Core DiT + VAE" ok={capabilities.core_dit} />
-                <CapRow label="Qwen3 Text Encoder" ok={capabilities.qwen3_te} />
-                <CapRow label="Tiled VAE / 8K" ok={capabilities.vae_ext} />
-                <CapRow label="Darkroom FX / EXR" ok={capabilities.darkroom_fx} />
-                <CapRow label="Optical V4.2 / Despike" ok={capabilities.optical_v4} />
-                <CapRow label="Samplers & Guidance" ok={capabilities.samplers} />
-                <CapRow label="Seamless Edit Ops" ok={capabilities.edit_ops} />
-                <CapRow label="Alpha & Edge Defringe" ok={capabilities.alpha_matting} />
-                <CapRow label="LoRA ConvRot Fold" ok={capabilities.lora_fold} />
-                <CapRow
-                  label="Blackwell NVFP4 HW"
-                  ok={capabilities.nvfp4_hw_supported === true}
-                  na={capabilities.nvfp4_hw_supported === null}
-                />
-              </div>
-              <div className="popover-foot mono-num">
-                Kernels {capabilities.resolved_core_kernels}/{capabilities.total_core_kernels} · Zero
-                Python
-              </div>
-            </div>
+        <button
+          type="button"
+          className={`server-pill ${online ? 'is-online' : 'is-offline'}`}
+          onClick={onOpenServerModal}
+          title="Server & Engine settings"
+        >
+          <span className="status-dot" />
+          <span className="server-pill-label">{serverLabel}</span>
+          {online && vramSummary && (
+            <span className="server-pill-vram mono-num">{vramSummary}</span>
           )}
-        </div>
+        </button>
+
+        <button
+          type="button"
+          className="queue-btn"
+          onClick={onOpenQueue}
+          title="Job queue"
+          aria-label={`Job queue${queueCount > 0 ? `, ${queueCount} active` : ''}`}
+        >
+          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+            <path
+              d="M2 4h12M2 8h12M2 12h8"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+            />
+          </svg>
+          <span className="queue-btn-label topbar-hide-sm">Queue</span>
+          {queueCount > 0 && <span className="queue-badge mono-num">{queueCount}</span>}
+          {queueStepBadge && <span className="queue-step mono-num">{queueStepBadge}</span>}
+        </button>
+
+        <button
+          type="button"
+          className="icon-toggle"
+          onClick={onToggleTheme}
+          title={theme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
+          aria-label="Toggle theme"
+        >
+          {theme === 'dark' ? (
+            <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="8" cy="8" r="3.2" fill="currentColor" />
+              <g stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
+                <path d="M8 1.2v1.8M8 13v1.8M1.2 8h1.8M13 8h1.8M3.2 3.2l1.3 1.3M11.5 11.5l1.3 1.3M12.8 3.2l-1.3 1.3M4.5 11.5l-1.3 1.3" />
+              </g>
+            </svg>
+          ) : (
+            <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+              <path
+                d="M13.5 9.5A6 6 0 0 1 6.5 2.5a6 6 0 1 0 7 7z"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinejoin="round"
+              />
+            </svg>
+          )}
+        </button>
+
+        <button
+          type="button"
+          className="icon-toggle controls-toggle"
+          onClick={onToggleControls}
+          title="Show / hide controls panel"
+          aria-label="Toggle controls panel"
+        >
+          <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+            <path
+              d="M2 4.5h12M2 8h12M2 11.5h7"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+            />
+          </svg>
+        </button>
 
         <div className="popover-anchor" ref={exportRef}>
           <button
@@ -250,21 +297,21 @@ export function TopBar({
                   onExport('jpg95');
                 }}
               >
-                <span>JPG 95%</span>
-                <span className="popover-meta">Editorial web</span>
+                <span>JPEG 95%</span>
+                <span className="popover-meta">High-quality photo</span>
               </button>
               <button
                 type="button"
                 className="popover-item"
-                disabled={!online || !capabilities.darkroom_fx}
+                disabled={!hasImage}
                 onClick={() => {
                   setExportOpen(false);
                   onExport('exr16');
                 }}
               >
-                <span>16-bit OpenEXR</span>
+                <span>16-bit EXR</span>
                 <span className="popover-meta">
-                  {online && capabilities.darkroom_fx ? 'Linear HALF' : 'Requires DLL'}
+                  {online && capabilities.darkroom_fx ? 'Linear HALF' : 'Requires GPU engine'}
                 </span>
               </button>
               <div className="popover-divider" />
@@ -276,7 +323,7 @@ export function TopBar({
                   onExport('recipe_json');
                 }}
               >
-                <span>Save .ferrite.json</span>
+                <span>Save Recipe JSON</span>
                 <span className="popover-meta">Camera recipe</span>
               </button>
               <button
@@ -287,7 +334,7 @@ export function TopBar({
                   onImportRecipeClick();
                 }}
               >
-                <span>Import .ferrite.json…</span>
+                <span>Import Recipe…</span>
                 <span className="popover-meta">Restore shot</span>
               </button>
             </div>
@@ -295,16 +342,5 @@ export function TopBar({
         </div>
       </div>
     </header>
-  );
-}
-
-function CapRow({ label, ok, na }: { label: string; ok: boolean; na?: boolean }) {
-  return (
-    <div className="cap-row">
-      <span>{label}</span>
-      <span className={na ? 'cap-na' : ok ? 'cap-ok' : 'cap-off'}>
-        {na ? '—' : ok ? 'READY' : 'OFFLINE'}
-      </span>
-    </div>
   );
 }

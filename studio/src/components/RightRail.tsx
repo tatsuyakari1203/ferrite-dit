@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   BeautyPreset,
   ColorFixMode,
@@ -51,6 +51,15 @@ interface RightRailProps {
   onMaskFeather: (v: number) => void;
   onMaskErase: (v: boolean) => void;
   onClearMask: () => void;
+  /** Dedicated 4K–8K Upscale panel actions (upscale mode only). */
+  onUpscale: (opts: { targetWidth: number; targetHeight: number; colorFix: ColorFixMode }) => void;
+  isUpscaling?: boolean;
+  /** Lifted upscale settings shared with App (source-dim scaling + primary button routing). */
+  upscaleSettings: { width: number; height: number; colorFix: ColorFixMode };
+  onUpscaleSettingsChange: (patch: Partial<{ width: number; height: number; colorFix: ColorFixMode }>) => void;
+  /** Overlay drawer state for <= 1024px layouts. */
+  drawerOpen?: boolean;
+  onCloseDrawer?: () => void;
 }
 
 const EXPAND_RATIOS = [
@@ -91,8 +100,24 @@ export function RightRail({
   onMaskFeather,
   onMaskErase,
   onClearMask,
+  onUpscale,
+  isUpscaling = false,
+  upscaleSettings,
+  onUpscaleSettingsChange,
+  drawerOpen = false,
+  onCloseDrawer,
 }: RightRailProps) {
   const [trayOpen, setTrayOpen] = useState(false);
+
+  // Close the mobile controls drawer with Escape.
+  useEffect(() => {
+    if (!drawerOpen || !onCloseDrawer) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCloseDrawer();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [drawerOpen, onCloseDrawer]);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [mattingOpen, setMattingOpen] = useState(false);
 
@@ -127,7 +152,15 @@ export function RightRail({
   };
 
   return (
-    <aside className="right-rail" aria-label="Darkroom Controls">
+    <>
+      {drawerOpen && onCloseDrawer && (
+        <div
+          className="drawer-backdrop rail-backdrop"
+          onMouseDown={onCloseDrawer}
+          aria-hidden="true"
+        />
+      )}
+      <aside className={`right-rail ${drawerOpen ? 'is-open' : ''}`} aria-label="Darkroom Controls">
       {/* 1. Reference & LoRA Tray (always expanded in Edit & Ref; compact drawer otherwise) */}
       <section className="rail-section">
         <button
@@ -228,9 +261,9 @@ export function RightRail({
                         type="button"
                         className="btn-rail-accent"
                         onClick={onLoraFold}
-                        title="Algebraic Regular-Hadamard FWHT-256 ConvRot fold (0 ms runtime overhead)"
+                        title="Fold rotation into base weights for zero-overhead inference"
                       >
-                        Fold ConvRot 0ms
+                        Optimize LoRA
                       </button>
                     </>
                   )}
@@ -243,7 +276,7 @@ export function RightRail({
             {(recipe.mode === 'edit_ref' || recipe.refs.length > 0) && (
               <div className="slider-block" style={{ marginTop: 10 }}>
                 <div className="slider-head">
-                  <span className="slider-label">Untwist RoPE</span>
+                  <span className="slider-label">Style Freedom</span>
                   <span className="slider-val mono-num">
                     {recipe.advanced.untwist.toFixed(2)}
                   </span>
@@ -258,8 +291,8 @@ export function RightRail({
                   onChange={(e) => onUpdateAdvanced({ untwist: Number(e.target.value) })}
                 />
                 <div className="slider-poles">
-                  <span>Structure</span>
-                  <span>Style</span>
+                  <span>Keep Layout</span>
+                  <span>Free Style</span>
                 </div>
               </div>
             )}
@@ -559,6 +592,98 @@ export function RightRail({
         )}
       </section>
 
+      {/* 5b. Dedicated 4K–8K Upscale Panel (upscale mode only) */}
+      {recipe.mode === 'upscale' && (
+        <section className="rail-section">
+          <span className="rail-title">4K–8K Upscale</span>
+          <div className="seg-group" role="radiogroup" aria-label="Upscale preset" style={{ marginTop: 8 }}>
+            {[
+              { mult: 2, label: '2x' },
+              { mult: 4, label: '4x' },
+              { w: 3840, h: 2160, label: '4K' },
+              { w: 7680, h: 4320, label: '8K' },
+            ].map((p) => {
+              // Scale multiplier presets from the SOURCE image dimensions, snapped to multiples of 16.
+              const snap = (v: number) => Math.max(16, Math.round(v / 16) * 16);
+              const pw = 'w' in p && p.w !== undefined ? snap(p.w) : snap(recipe.width * p.mult!);
+              const ph = 'h' in p && p.h !== undefined ? snap(p.h) : snap(recipe.height * p.mult!);
+              const active = upscaleSettings.width === pw && upscaleSettings.height === ph;
+              return (
+                <button
+                  key={p.label}
+                  type="button"
+                  className={`seg-btn ${active ? 'is-active' : ''}`}
+                  title={`${pw}×${ph}`}
+                  onClick={() => onUpscaleSettingsChange({ width: pw, height: ph })}
+                >
+                  {p.label}
+                </button>
+              );
+            })}
+          </div>
+          <div className="field-pair" style={{ marginTop: 8 }}>
+            <span className="slider-label">Width</span>
+            <input
+              type="number"
+              className="text-input is-compact mono-num"
+              min={16}
+              step={16}
+              value={upscaleSettings.width}
+              onChange={(e) =>
+                onUpscaleSettingsChange({
+                  width: Math.max(16, Math.round(Number(e.target.value) / 16) * 16),
+                })
+              }
+              aria-label="Upscale width (multiple of 16)"
+            />
+          </div>
+          <div className="field-pair">
+            <span className="slider-label">Height</span>
+            <input
+              type="number"
+              className="text-input is-compact mono-num"
+              min={16}
+              step={16}
+              value={upscaleSettings.height}
+              onChange={(e) =>
+                onUpscaleSettingsChange({
+                  height: Math.max(16, Math.round(Number(e.target.value) / 16) * 16),
+                })
+              }
+              aria-label="Upscale height (multiple of 16)"
+            />
+          </div>
+          <div className="field-pair">
+            <span className="slider-label">Color Match</span>
+            <select
+              className="rail-select is-compact"
+              value={upscaleSettings.colorFix}
+              onChange={(e) => onUpscaleSettingsChange({ colorFix: e.target.value as ColorFixMode })}
+              aria-label="Upscale color match"
+            >
+              <option value="wavelet">Wavelet</option>
+              <option value="lab">Lab</option>
+              <option value="adain">AdaIN</option>
+            </select>
+          </div>
+          <button
+            type="button"
+            className="btn-accent"
+            style={{ marginTop: 10, width: '100%' }}
+            disabled={isUpscaling}
+            onClick={() =>
+              onUpscale({
+                targetWidth: upscaleSettings.width,
+                targetHeight: upscaleSettings.height,
+                colorFix: upscaleSettings.colorFix,
+              })
+            }
+          >
+            {isUpscaling ? 'Upscaling…' : 'Upscale Current Image'}
+          </button>
+        </section>
+      )}
+
       {/* 6. Collapsed Advanced Accordion */}
       <section className="rail-section rail-section-last">
         <button
@@ -710,7 +835,7 @@ export function RightRail({
 
             <div className="toggle-list">
               <ToggleRow
-                label="2K High-Res LUT"
+                label="High-Res Scaling (2K+)"
                 checked={recipe.advanced.dype}
                 onChange={(dype) => onUpdateAdvanced({ dype })}
               />
@@ -812,7 +937,8 @@ export function RightRail({
           </div>
         )}
       </section>
-    </aside>
+      </aside>
+    </>
   );
 }
 
@@ -858,7 +984,7 @@ function SliderRow({
         step={step}
         value={safeVal}
         style={{
-          background: `linear-gradient(to right, var(--accent) 0%, var(--accent) ${pct.toFixed(1)}%, rgba(255,255,255,0.12) ${pct.toFixed(1)}%, rgba(255,255,255,0.12) 100%)`,
+          background: `linear-gradient(to right, var(--accent) 0%, var(--accent) ${pct.toFixed(1)}%, var(--slider-track) ${pct.toFixed(1)}%, var(--slider-track) 100%)`,
         }}
         onChange={(e) => onChange(Number(e.target.value))}
       />
