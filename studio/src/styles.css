@@ -1925,6 +1925,20 @@ body {
   .right-rail.is-open {
     transform: translateX(0);
   }
+
+  /* RightRail collapses into an overlay drawer here, so the viewer image must
+     reclaim the full viewport width instead of subtracting the 344px rail.
+     (Fixes tiny 46x46px thumbnails on 390px mobile.) */
+  .viewer-img {
+    max-width: calc(100vw - 24px);
+    max-height: calc(100vh - 260px);
+  }
+
+  /* Align stage gutters with the viewer max-width above (24px total) so the
+     image is never clipped by .canvas-stage overflow:hidden. */
+  .canvas-stage {
+    padding: 20px 12px;
+  }
 }
 
 @media (max-width: 768px) {
@@ -1991,6 +2005,17 @@ body {
   /* Hide the verbose EXIF HUD on small screens to keep the canvas clean. */
   .exif-hud {
     display: none;
+  }
+
+  /* Phones: tighter gutters + slightly taller chrome allowance for the viewer. */
+  .viewer-img {
+    max-width: calc(100vw - 16px);
+    max-height: calc(100vh - 280px);
+  }
+
+  /* Match stage gutters to the phone viewer max-width (16px total). */
+  .canvas-stage {
+    padding: 20px 8px;
   }
 
   /* Full-height controls drawer on phones (no 48px topbar offset). */
