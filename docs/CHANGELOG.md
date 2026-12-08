@@ -2,11 +2,23 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W10c2 / FD-W12a–b — Depth & Bokeh Full-Surface Exposure, Zero-Trig Bokeh Kernel, SageAttention-2++ FP8-PV (`de69ddb`, `e0a8b9f`, `bb0fe6e`, `ca685ec`; master `bb0fe6e`)
+
+### Added
+- **FD-W10c2 — MoGe-2 Metric Depth + Physical Optical Bokeh across ALL 5 surfaces (`de69ddb`, #347-r2):** Exposed across the `253` C ABI exports, `ferrite-studio-core`, ferrite-server HTTP, ferrite-mcp stdio, ferrite-cli, and `17` ComfyUI nodes; **`225/225` Studio Rust tests PASS**, **`0` clippy warnings**.
+- **FD-W12b — Zero-trig half-plane polygonal bokeh (`e0a8b9f`, #344-r2):** `cuda/src/fdit_depth_bokeh.cu` rewritten with tiered compile-time unroll (`4/8/16/32`) + `sqrtf(t2)` removal. Live RTX 5060 Ti ABBA: **`2.51×`** speedup at `r=18 blades=6` (`17.488 → 6.977 ms`, `-60.1%`) and **`2.49×`** at `r=64 blades=6` (`217.124 → 87.110 ms`, `-59.9%`).
+- **FD-W12a — SageAttention-2++ FP8-PV QMMA (`bb0fe6e`, #352-r2):** `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` FP8-PV path in `cuda/src/fdit_sage_attn.cu` (`S_P=64`, `S_V=4`, m-shift for `l>64`, `8×` packed `cvt_f32x4_e4m3x4`). Live RTX 5060 Ti ABBA (`D=128`) up to **`1.355×`** (`N=1024 H=24 sol=0`: `0.255 → 0.188 ms`, `68.4 TFLOP/s`) and **`1.304×`** at `N=8192 H=24 sol=0` (`8.543 → 6.549 ms`, `125.9 TFLOP/s`; SOL-sparse peak `163.5 TFLOP/s`) — full matrix in [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md) (Wave FD-W12 section).
+- **ferrite-server `--tokenizer` fail-fast validation (`ca685ec`, #353):** Server exits immediately when the tokenizer fails to load; **`24/24` PASS**.
+
+### Verified
+- FD-W12b bokeh: `STACK:0`/`LOCAL:0` across `sm_80;86;89;120`, `max_abs <= 2.98e-7`, **`96/96 PASS`**, **`0 B`** VRAM leak.
+- FD-W12a attention: accuracy `cos = 0.9993–1.000000`, **`0 B`** leak, `LOCAL:0` across all **`164`** kernel variants on `sm_80;86;89;120`; `STACK:0` on all dense `sm_120`/`sm_80`/`sm_86` variants.
+
 ## Wave FD-W7d / FD-W10a–c / FD-QFP — Z-Image Live Verification, MoGe-2 Depth & Bokeh, Fixed-Point NVFP4 Smoothing (`e19af39` .. `df01533`)
 
 ### Added
 - **FD-W7d — Z-Image-Turbo live verification (`e19af39` / `5ae1a0a`):** Resident INT8 ConvRot + NVFP4 Schema A/B TC GEMM live-benchmarked on RTX 5060 Ti: `0.998 s` warm load (`14.1×` faster), `3.91 s` DiT (`2.34×` faster), `6.66 GiB` VRAM (`-46%`); `test_zimage` W7d synthetic suite + Windows temp/TempGuard hygiene.
-- **FD-W10a/b/c — MoGe-2 metric depth & physical optical bokeh (`4138229`, `88e464e`, `678c193`, `df01533`):** MoGe-2-ViT-S metric depth + physical linear-light optical bokeh moved from Roadmap to Supported Models (`fdit_depth.h`, `fdit_depth_moge2.cu`, `fdit_depth_bokeh.cu`). Live RTX 5060 Ti: `depth_cosine=1.000000`, `normal_mean_cos=1.000000`, `mask_mae=8.727e-07`, `96/96 PASS`, `STACK:0`/`LOCAL:0`, `0 B` leak, CUDA-Graph zero-alloc bokeh; `253/253` FFI parity; Studio Core `depth_estimate`/`depth_bokeh`; ComfyUI `FerriteDepthMoGe2` & `FerriteDepthBokeh`. Server/CLI/MCP depth routes are in progress (not yet shipped).
+- **FD-W10a/b/c — MoGe-2 metric depth & physical optical bokeh (`4138229`, `88e464e`, `678c193`, `df01533`):** MoGe-2-ViT-S metric depth + physical linear-light optical bokeh moved from Roadmap to Supported Models (`fdit_depth.h`, `fdit_depth_moge2.cu`, `fdit_depth_bokeh.cu`). Live RTX 5060 Ti: `depth_cosine=1.000000`, `normal_mean_cos=1.000000`, `mask_mae=8.727e-07`, `96/96 PASS`, `STACK:0`/`LOCAL:0`, `0 B` leak, CUDA-Graph zero-alloc bokeh; `253/253` FFI parity; Studio Core `depth_estimate`/`depth_bokeh`; ComfyUI `FerriteDepthMoGe2` & `FerriteDepthBokeh`. Server/CLI/MCP depth routes subsequently shipped in FD-W10c2 (`de69ddb`; see above).
 - **FD-QFP — Fixed-Point Smoothing (`99a1dda`, arXiv:2612.05140):** opt-in `src/quantize_mixed_nvfp4.py --smooth-mode g16_fp` Fixed-Point Smoothing over g16 UE4M3 micro-blocks (+`0.827 dB` simulated NVFP4 PSNR over g16_rms, `<5 ms`/layer CPU, `15/15` tests; default g16_rms unchanged).
 
 ### Verified

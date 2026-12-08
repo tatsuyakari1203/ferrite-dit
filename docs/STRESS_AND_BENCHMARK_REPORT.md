@@ -27,6 +27,40 @@ Reproducible end-to-end telemetry verified on real silicon with **zero Python, z
 
 ---
 
+## Wave FD-W12 Kernel ABBA Verification — `RTX 5060 Ti 16GB` (master `bb0fe6e`)
+
+Interleaved A/B (ABBA) verification of the Wave FD-W12 kernel commits just landed on master; all runs deterministic with zero leaks.
+
+### Zero-Trig Half-Plane Polygonal Bokeh (`e0a8b9f`, #344-r2, `cuda/src/fdit_depth_bokeh.cu`)
+
+Tiered compile-time unroll (`4/8/16/32`) + `sqrtf(t2)` removal:
+
+| Config | Baseline (`ms`) | Zero-Trig (`ms`) | Speedup | Delta |
+|---|---:|---:|---:|---:|
+| `r=18 blades=6` | `17.488` | **`6.977`** | **`2.51×`** | `-60.1%` |
+| `r=64 blades=6` | `217.124` | **`87.110`** | **`2.49×`** | `-59.9%` |
+
+`STACK:0`/`LOCAL:0` across `sm_80;86;89;120`, `max_abs <= 2.98e-7`, **`96/96 PASS`**, **`0 B`** VRAM leak.
+
+### SageAttention-2++ FP8-PV QMMA (`bb0fe6e`, #352-r2, `cuda/src/fdit_sage_attn.cu`, `D=128`)
+
+`mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` with `S_P=64`, `S_V=4`, m-shift for `l>64`, and `8×` packed `cvt_f32x4_e4m3x4`:
+
+| Config | Baseline (`ms`) | FP8-PV (`ms`) | Throughput | Speedup |
+|---|---:|---:|---:|---:|
+| `N=1024 H=24 sol=0` | `0.255` | **`0.188`** | `68.4 TFLOP/s` | **`1.355×`** |
+| `N=2048 H=24 sol=0` | `0.720` | **`0.598`** | `86.1 TFLOP/s` | **`1.203×`** |
+| `N=4096 H=24 sol=0` | `2.378` | **`1.875`** | `109.9 TFLOP/s` | **`1.268×`** |
+| `N=8192 H=24 sol=0` | `8.543` | **`6.549`** | `125.9 TFLOP/s` | **`1.304×`** |
+| `N=4096 H=30 sol=0` | `2.932` | **`2.310`** | `111.6 TFLOP/s` | **`1.269×`** |
+| `N=4096 H=24 sol=1` (SOL sparse) | `1.448` | **`1.261`** | `163.5 TFLOP/s` | **`1.148×`** |
+
+Accuracy `cos = 0.9993–1.000000`, **`0 B`** leak, `LOCAL:0` across all **`164`** kernel variants on `sm_80;86;89;120`; `STACK:0` on all dense `sm_120`/`sm_80`/`sm_86` variants.
+
+> **Server hygiene (`ca685ec`, #353):** ferrite-server `--tokenizer` fail-fast validation — **`24/24 PASS`**. Wave FD-W10c2 (`de69ddb`, #347-r2) additionally exposes MoGe-2 Metric Depth + Physical Optical Bokeh across ALL 5 surfaces (`253/253` C ABI parity, Studio Rust tests **`225/225 PASS`**, **`0` clippy warnings**).
+
+---
+
 ## 1. Multi-Resolution T2I Matrix — `RTX 5060 Ti 16GB` (`sm_120`)
 
 All cases run **2 independent cold-process executions** (`--seed 42`, `4` Euler steps, `FDIT_NVFP4_1PASS=1`, real Qwen3 prompt embeddings, zero-dep RFC-2083 PNG output). Times report `min(run1, run2)`; SHA-256 compares the full output PNG file byte-for-byte.

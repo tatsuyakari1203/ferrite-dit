@@ -47,6 +47,18 @@ Zero-dependency, deterministic FlashAttention-2 with quantized inner loops (`hea
 
 - **`QK^T`:** `mma.sync.aligned.m16n8k32.s8` (K-mean smoothed, per-token INT8 `Q`/`K` scales).
 - **`PV`:** `2×`-rate FP16-inner `mma.sync.m16n8k16` with overflow-guarded FP32 outer accumulator (`cos = 0.999987–0.999993` vs BF16 FlashAttention-2).
+- **FP8-PV QMMA variant (Wave FD-W12a, `bb0fe6e`, #352-r2):** `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` FP8-PV path with `S_P=64`, `S_V=4`, m-shift for `l>64`, and `8×` packed `cvt_f32x4_e4m3x4`. Live RTX 5060 Ti ABBA (`D=128`):
+
+| Config | Baseline → FP8-PV (`ms`) | Throughput | Speedup |
+|---|---|---:|---:|
+| `N=1024 H=24 sol=0` | `0.255 → 0.188` | `68.4 TFLOP/s` | **`1.355×`** |
+| `N=2048 H=24 sol=0` | `0.720 → 0.598` | `86.1 TFLOP/s` | **`1.203×`** |
+| `N=4096 H=24 sol=0` | `2.378 → 1.875` | `109.9 TFLOP/s` | **`1.268×`** |
+| `N=8192 H=24 sol=0` | `8.543 → 6.549` | `125.9 TFLOP/s` | **`1.304×`** |
+| `N=4096 H=30 sol=0` | `2.932 → 2.310` | `111.6 TFLOP/s` | **`1.269×`** |
+| `N=4096 H=24 sol=1` (SOL sparse) | `1.448 → 1.261` | `163.5 TFLOP/s` | **`1.148×`** |
+
+  Accuracy `cos = 0.9993–1.000000`, `0 B` leak, `LOCAL:0` across all `164` kernel variants on `sm_80;86;89;120`; `STACK:0` on all dense `sm_120`/`sm_80`/`sm_86` variants.
 - **Throughput (`A100-SXM4-40GB`, `1410 MHz`):** `N=4608, H=24`: **`193.9 TFLOP/s` (`1.346 ms`, `1.82×` vs FA-2)**; `N=4608, H=32`: **`191.6 TFLOP/s` (`1.816 ms`, `1.79×` vs FA-2)**.
 - **Fused QKNorm + 4D RoPE + In-Place INT8 `Q` Pre-Quantization (`qknorm_rope_4d_qkv_sage_stats_q_kernel`):**
   - Pre-quantizes `Q` in place (`128 B` vs `256 B` per token-head, saving `3.41 GB` DRAM over 4-step `FLUX.3`) while simultaneously computing `k_mean`, `v_max`, and zero-atomic left/right `q_summary` chunks (`t_per = ceil(N / n_chunks)` guarantees at most 2 chunks overlap any 128-token Q-tile → 0-ULP bit-exact for all `N`).
@@ -99,7 +111,7 @@ Quad-arch build (`sm_80;86;89;120`), exact `253/253` `FDIT_API` exports across `
 | `fdit_samplers` | `fdit_samplers.cu` | 8 samplers / 7 schedulers / CFG-Zero* / APG / FreSca guidance + TaylorSeer / MagCache step-cache + Heun\+\+ / `res_3s` / GITS (Wave FD-W9) |
 | `fdit_face_roi` | `fdit_face_roi.cu` | BlazeFaceFullRange face+landmark detector & Optical V4.2 Face-ROI emitter (IoU `0.9981`, `STACK:0`) |
 | `fdit_zimage` | `fdit_zimage.cu` | Z-Image-Turbo / Base / Edit 6B S3-DiT engine (Apache-2.0; Wave FD-W7d live-verified: resident INT8 ConvRot + NVFP4 Schema A/B TC GEMM, `0.998 s` warm load, `3.91 s` DiT, `6.66 GiB` VRAM) |
-| `fdit_depth` | `fdit_depth_moge2.cu`, `fdit_depth_bokeh.cu` | MoGe-2-ViT-S metric depth + physical linear-light optical bokeh (Wave FD-W10a/b/c; CUDA-Graph zero-alloc bokeh, `STACK:0`/`LOCAL:0`, `0 B` leak) |
+| `fdit_depth` | `fdit_depth_moge2.cu`, `fdit_depth_bokeh.cu` | MoGe-2-ViT-S metric depth + physical linear-light optical bokeh (Wave FD-W10a/b/c; CUDA-Graph zero-alloc bokeh, `STACK:0`/`LOCAL:0`, `0 B` leak; Wave FD-W12b `e0a8b9f`: zero-trig half-plane polygonal bokeh, tiered compile-time unroll `4/8/16/32`, `sqrtf(t2)` removal — live RTX 5060 Ti ABBA **`2.51×`** @ `r=18 blades=6` (`17.488 → 6.977 ms`, `-60.1%`) & **`2.49×`** @ `r=64 blades=6` (`217.124 → 87.110 ms`, `-59.9%`), `max_abs <= 2.98e-7`, `96/96 PASS`, `LOCAL:0` across `sm_80;86;89;120`, `0 B` VRAM leak) |
 | `fdit_lora_fold` | `fdit_lora_fold.cpp` | ConvRot LoRA folder runtime |
 
 Plus: **S=4608 token-chunked SwiGLU MLP** scratch (Wave 2B, `kMlpChunkRows=4608` across FLUX.3/FLUX.2 double, single, and Ref-KV blocks; `1024²` stays unchunked, bit-exact), native **VAE encoder**, and **O(1) 8K row-strip** streaming (`0.889 GiB`).
