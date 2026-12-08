@@ -155,6 +155,73 @@ pub struct GenerateResponse {
     pub sha256: Option<String>,
 }
 
+/// Wave FD-W6b-2 REAL AlphaAnything matting request: decode `input_path` RGB8, run the
+/// AlphaAnything alpha decoder + optional He 2013 guided filter / Germer 2020 MLFE defringe, and
+/// write a straight-alpha RGBA PNG to `output_path`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlphaMattingRequest {
+    pub input_path: String,
+    pub output_path: String,
+    pub alpha_decoder_path: String,
+    #[serde(default = "default_guided_radius")]
+    pub guided_radius: i32,
+    #[serde(default = "default_guided_eps")]
+    pub guided_eps: f32,
+    #[serde(default)]
+    pub defringe_mlfe: bool,
+}
+
+const fn default_guided_radius() -> i32 {
+    8
+}
+
+const fn default_guided_eps() -> f32 {
+    1e-3
+}
+
+impl AlphaMattingRequest {
+    /// Fail-closed validation: finite positive params + existing input/decoder files.
+    pub fn validate(&self) -> Result<(), ServiceError> {
+        if !(1..=64).contains(&self.guided_radius) {
+            return Err(ServiceError::InvalidRequest(
+                "guided_radius must be in [1, 64]".into(),
+            ));
+        }
+        if !self.guided_eps.is_finite() || self.guided_eps <= 0.0 || self.guided_eps > 1.0 {
+            return Err(ServiceError::InvalidRequest(
+                "guided_eps must be finite and in (0.0, 1.0]".into(),
+            ));
+        }
+        if self.input_path.is_empty() || !Path::new(&self.input_path).is_file() {
+            return Err(ServiceError::MissingAsset(format!(
+                "alpha matting input: {}",
+                self.input_path
+            )));
+        }
+        if self.alpha_decoder_path.is_empty() || !Path::new(&self.alpha_decoder_path).is_file() {
+            return Err(ServiceError::MissingAsset(format!(
+                "alpha decoder checkpoint: {}",
+                self.alpha_decoder_path
+            )));
+        }
+        if self.output_path.is_empty() {
+            return Err(ServiceError::InvalidRequest(
+                "output_path must be non-empty".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Wave FD-W6b-2 REAL AlphaAnything matting result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlphaMattingResult {
+    pub output_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub elapsed_ms: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoraSpecInput {
     pub path: String,
@@ -1184,6 +1251,24 @@ impl StudioService {
     /// Test helper alias for [`store_shot`].
     pub fn insert_shot_for_test(&self, shot: StoredShot) -> Result<String, ServiceError> {
         self.store_shot(shot)
+    }
+
+    /// Run REAL AlphaAnything alpha matting (alpha decoder + guided filter + MLFE defringe) and
+    /// write a straight-alpha RGBA PNG. Fail-closed on invalid params / missing files.
+    pub fn alpha_matting(
+        &self,
+        req: &AlphaMattingRequest,
+    ) -> Result<AlphaMattingResult, ServiceError> {
+        // Validate BEFORE touching the GPU so bad requests never allocate device memory.
+        req.validate()?;
+        let mut st = self.state.lock().expect("studio state poisoned");
+        let ServiceState {
+            engine,
+            gpu_session,
+            aux_paths,
+            ..
+        } = &mut *st;
+        pipeline::run_alpha_matting(engine, gpu_session, aux_paths, req)
     }
 
     /// Run a SeedVR2 upscale through the live C ABI, storing the result.

@@ -506,6 +506,47 @@ pub struct FerriteRecipe {
     /// Opt-in TPDF dithered 8-bit quantization of the graded output (default off).
     #[serde(default)]
     pub tpdf_quantize: bool,
+    /// Optional L8 mask for E1-v2c edits (`inpaint` / `eraser`). NEVER stuffed into generic
+    /// FLUX.2 reference latents — consumed only by the real E1-v2c ROI / LanPaint-RF / composer
+    /// path inside `run_flux_pipeline`.
+    #[serde(default)]
+    pub mask_path: Option<String>,
+    /// E1-v2c edit mode selector: `"inpaint" | "outpaint" | "eraser"`. `None` with a bound mask
+    /// defaults to `"inpaint"`; `None` without a mask keeps the pure text-to-image path.
+    #[serde(default)]
+    pub edit_mode: Option<String>,
+}
+
+/// Real E1-v2c edit mode parsed from [`FerriteRecipe::edit_mode`] (`"inpaint" | "outpaint" |
+/// "eraser"`). Strict lowercase match — unknown strings fail closed via [`RecipeError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum E1v2cEditMode {
+    Inpaint,
+    Outpaint,
+    Eraser,
+}
+
+impl E1v2cEditMode {
+    /// Parse one of the three canonical E1-v2c mode strings (trimmed, case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self, RecipeError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "inpaint" => Ok(Self::Inpaint),
+            "outpaint" => Ok(Self::Outpaint),
+            "eraser" => Ok(Self::Eraser),
+            other => Err(RecipeError::InvalidField(format!(
+                "edit_mode '{other}' must be one of \"inpaint\", \"outpaint\", \"eraser\""
+            ))),
+        }
+    }
+
+    /// Canonical wire label (round-trips through [`parse`]).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inpaint => "inpaint",
+            Self::Outpaint => "outpaint",
+            Self::Eraser => "eraser",
+        }
+    }
 }
 
 impl Default for FerriteRecipe {
@@ -535,6 +576,8 @@ impl Default for FerriteRecipe {
             optical_v4_apply: false,
             vae_despike: false,
             tpdf_quantize: false,
+            mask_path: None,
+            edit_mode: None,
         }
     }
 }
@@ -552,6 +595,15 @@ pub enum RecipeError {
 }
 
 impl FerriteRecipe {
+    /// Resolve the optional E1-v2c edit mode. `None` stays `None` (pure T2I / I2I path); a bound
+    /// `edit_mode` string is parsed strictly and fails closed on unknown values.
+    pub fn e1v2c_edit_mode(&self) -> Result<Option<E1v2cEditMode>, RecipeError> {
+        match self.edit_mode.as_deref() {
+            None => Ok(None),
+            Some(raw) => Ok(Some(E1v2cEditMode::parse(raw)?)),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), RecipeError> {
         if self.schema_version == 0 || self.schema_version > RECIPE_SCHEMA_VERSION {
             return Err(RecipeError::UnsupportedVersion(self.schema_version));
@@ -636,6 +688,14 @@ impl FerriteRecipe {
                     "refs[{idx}].weight must be finite"
                 )));
             }
+        }
+        // E1-v2c edit mode: strictly parse when bound (fail closed on unknown strings).
+        if let Some(raw) = self.edit_mode.as_deref()
+            && E1v2cEditMode::parse(raw).is_err()
+        {
+            return Err(RecipeError::InvalidField(
+                "edit_mode must be one of \"inpaint\", \"outpaint\", \"eraser\"".into(),
+            ));
         }
         Ok(())
     }

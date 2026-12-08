@@ -1150,6 +1150,25 @@ impl Default for FditSeedvr2OptConfig {
     }
 }
 
+/// Exact `FditFaceDetection` (fdit_face_roi.h): one detected face in full-image pixel
+/// coordinates with 6 (x,y) keypoint pairs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditFaceDetection {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub score: f32,
+    pub kp: [f32; 12],
+}
+
+/// Opaque `FditFaceRoiDetector` handle (fdit_face_roi.h).
+#[repr(C)]
+pub struct FditFaceRoiDetector {
+    _private: [u8; 0],
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FditFaceRoi {
@@ -1549,6 +1568,44 @@ pub struct FditEditSeamMetrics {
     pub color_shift_b: f32,
     pub grain_added_sigma: f32,
     pub zero_ulp_diffs: u64,
+}
+
+/// Wave FD-W8 Face-ROI symbol group (fdit_face_roi.h): BlazeFaceFullRange detector helpers.
+#[derive(Clone, Copy)]
+pub struct FaceRoiSymbols {
+    pub create: unsafe extern "C" fn(*const c_char, *mut *mut FditFaceRoiDetector) -> i32,
+    pub destroy: unsafe extern "C" fn(*mut FditFaceRoiDetector),
+    pub detect_rgb_f32: unsafe extern "C" fn(
+        *mut FditFaceRoiDetector,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        f32,
+        *mut FditFaceDetection,
+        i32,
+        *mut i32,
+        CudaStream,
+    ) -> i32,
+    pub to_optical_rois:
+        unsafe extern "C" fn(*const FditFaceDetection, i32, *mut FditFaceRoi, i32) -> i32,
+    pub dcr_d2s_index: unsafe extern "C" fn(i32, i32, i32, i32) -> i32,
+    pub nms_f32: unsafe extern "C" fn(
+        *const FditFaceDetection,
+        i32,
+        f32,
+        *mut FditFaceDetection,
+        i32,
+    ) -> i32,
+    pub render_mask_f32: unsafe extern "C" fn(
+        *const FditFaceDetection,
+        i32,
+        i32,
+        i32,
+        i32,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
 }
 
 // ---- Exact #[repr(C)] structs mirroring fdit_alpha_decoder.h ----
@@ -3492,6 +3549,20 @@ unsafe fn probe_alpha_matting(lib: &Library) -> Option<AlphaMattingSymbols> {
     }
 }
 
+unsafe fn probe_face_roi(lib: &Library) -> Option<FaceRoiSymbols> {
+    unsafe {
+        Some(FaceRoiSymbols {
+            create: load_sym(lib, b"fdit_face_roi_create\0")?,
+            destroy: load_sym(lib, b"fdit_face_roi_destroy\0")?,
+            detect_rgb_f32: load_sym(lib, b"fdit_face_roi_detect_rgb_f32\0")?,
+            to_optical_rois: load_sym(lib, b"fdit_face_roi_to_optical_rois\0")?,
+            dcr_d2s_index: load_sym(lib, b"fdit_face_roi_dcr_d2s_index\0")?,
+            nms_f32: load_sym(lib, b"fdit_face_roi_nms_f32\0")?,
+            render_mask_f32: load_sym(lib, b"fdit_face_roi_render_mask_f32\0")?,
+        })
+    }
+}
+
 unsafe fn probe_concept_attn(lib: &Library) -> Option<ConceptAttentionSymbols> {
     unsafe {
         Some(ConceptAttentionSymbols {
@@ -3610,6 +3681,7 @@ pub struct DynamicEngine {
     samplers: Option<SamplersSymbols>,
     edit_ops: Option<EditOpsSymbols>,
     alpha_matting: Option<AlphaMattingSymbols>,
+    face_roi: Option<FaceRoiSymbols>,
     concept_attn: Option<ConceptAttentionSymbols>,
     e1v2c_edit: Option<E1v2cEditSymbols>,
     flux_ref_nag_dype: Option<FluxRefNagDypeSymbols>,
@@ -3645,6 +3717,7 @@ impl DynamicEngine {
             samplers: None,
             edit_ops: None,
             alpha_matting: None,
+            face_roi: None,
             concept_attn: None,
             e1v2c_edit: None,
             flux_ref_nag_dype: None,
@@ -3688,6 +3761,7 @@ impl DynamicEngine {
                         samplers,
                         edit_ops,
                         alpha_matting,
+                        face_roi,
                         concept_attn,
                         e1v2c_edit,
                         flux_ref_nag_dype,
@@ -3705,6 +3779,7 @@ impl DynamicEngine {
                         let smp = probe_samplers(&lib);
                         let eo = probe_edit_ops(&lib);
                         let am = probe_alpha_matting(&lib);
+                        let froi = probe_face_roi(&lib);
                         let ca = probe_concept_attn(&lib);
                         let e1 = probe_e1v2c_edit(&lib);
                         let frnd = probe_flux_ref_nag_dype(&lib);
@@ -3719,7 +3794,8 @@ impl DynamicEngine {
                             })
                             .count();
                         (
-                            ck, c, te, ve, fx, lf, ov4, smp, eo, am, ca, e1, frnd, sv2, mmh3, rk,
+                            ck, c, te, ve, fx, lf, ov4, smp, eo, am, froi, ca, e1, frnd, sv2, mmh3,
+                            rk,
                         )
                     };
                     // Avoid invoking CUDA device queries if core_dit failed to resolve.
@@ -3785,6 +3861,7 @@ impl DynamicEngine {
                         samplers,
                         edit_ops,
                         alpha_matting,
+                        face_roi,
                         concept_attn,
                         e1v2c_edit,
                         flux_ref_nag_dype,
@@ -3817,6 +3894,7 @@ impl DynamicEngine {
             samplers: None,
             edit_ops: None,
             alpha_matting: None,
+            face_roi: None,
             concept_attn: None,
             e1v2c_edit: None,
             flux_ref_nag_dype: None,
@@ -3909,6 +3987,13 @@ impl DynamicEngine {
         self.alpha_matting
             .as_ref()
             .ok_or(FfiError::MissingCapability("alpha_matting"))
+    }
+
+    pub fn face_roi(&self) -> Result<&FaceRoiSymbols, FfiError> {
+        self.require_lib()?;
+        self.face_roi
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("face_roi"))
     }
 
     pub fn concept_attn(&self) -> Option<&ConceptAttentionSymbols> {
