@@ -42,6 +42,7 @@ add_library(ferrite_dit SHARED
   src/fdit_depth_moge2.cu
   src/fdit_depth_bokeh.cu
   src/fdit_ben3.cu
+  src/fdit_helmlab.cu
 )
 target_include_directories(ferrite_dit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_definitions(ferrite_dit PRIVATE FERRITE_DIT_BUILD_DLL)
@@ -167,7 +168,15 @@ if(MSVC)
 else()
   target_compile_options(test_ot_tone PRIVATE -Wall -Wextra)
 endif()
+add_executable(test_helmlab tests/test_helmlab.cpp)
+target_link_libraries(test_helmlab PRIVATE ferrite_dit CUDA::cudart)
+if(MSVC)
+  target_compile_definitions(test_helmlab PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(test_helmlab PRIVATE /W4 /EHsc /utf-8)
+else()
+  target_compile_options(test_helmlab PRIVATE -Wall -Wextra)
+endif()
 if(UNIX)
-  set_target_properties(test_fwht256 ferrite_dit_cli test_samplers test_flux3_comfy_loader test_optical_v4 test_face_roi test_zimage test_depth_bokeh test_ben3 test_fcedit test_decflow test_ot_tone PROPERTIES BUILD_RPATH "$ORIGIN")
+  set_target_properties(test_fwht256 ferrite_dit_cli test_samplers test_flux3_comfy_loader test_optical_v4 test_face_roi test_zimage test_depth_bokeh test_ben3 test_fcedit test_decflow test_ot_tone test_helmlab PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()
 
