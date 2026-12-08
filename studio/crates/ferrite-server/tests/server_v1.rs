@@ -24,10 +24,13 @@ use ferrite_studio_core::shot_store::StoredShot;
 
 struct TempGuard(PathBuf);
 
+static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl TempGuard {
     fn new(prefix: &str) -> Self {
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{}",
+            "{prefix}-{}-{}-{seq}",
             std::process::id(),
             uuid_like_suffix()
         ));

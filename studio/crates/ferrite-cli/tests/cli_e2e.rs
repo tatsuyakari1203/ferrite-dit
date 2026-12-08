@@ -37,10 +37,16 @@ fn tiny_png() -> Vec<u8> {
 
 struct TempGuard(PathBuf);
 
+static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl TempGuard {
     fn new(prefix: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("{prefix}-{}-{}", std::process::id(), uuid_suffix()));
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}-{seq}",
+            std::process::id(),
+            uuid_suffix()
+        ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
