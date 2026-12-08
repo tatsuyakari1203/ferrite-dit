@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: MIT
  *
  * Wave FD-W10a: Native physical linear-light optical depth bokeh.
+ * Wave FD-W12b: polygonal iris as an exact convex regular n-gon half-plane
+ * intersection (precomputed edge normals; ZERO trig in the kernel inner loop).
  * Signed Circle-of-Confusion (CoC) from metric depth:
  *   coc = clamp((depth - focus_depth) / max(depth, 1e-4) * scale, -max_r, +max_r)
  * with scale = near_scale (depth < focus) or far_scale (depth > focus).
@@ -28,6 +30,10 @@
 
 namespace {
 
+/* Max polygonal blade count supported by precomputed half-plane normals.
+ * Larger counts fall back cleanly to the circular aperture. */
+constexpr int MAX_SIDES = 32;
+
 struct BokehParams {
     float focus_depth;
     float max_r;            /* aperture_radius_px */
@@ -39,10 +45,21 @@ struct BokehParams {
     int   cats_eye;
     int   input_is_srgb;
     int   output_as_srgb;
-    /* Precomputed on host (blades >= 5): angular segment and cos(pi/n).
-     * Keeps cosf() out of the kernel -> STACK:0. */
-    float seg;
-    float cos_half_seg;
+    /* Polygonal aperture as an exact convex half-plane intersection (FD-W12b):
+     * unit edge normals (nx[k], ny[k]) point from the disk center toward each
+     * edge midpoint of the regular n-gon (circumradius 1), phase-matched to the
+     * host reference iris in test_depth_bokeh.cpp (vertex on +x). Even blade
+     * counts store only n/2 antipodal pairs -- evaluated with fabsf() -- odd
+     * counts store all n. Both arrays are zero-padded to MAX_SIDES so the
+     * kernel loop fully unrolls with constant parameter offsets (no dynamic
+     * indexing -> STACK:0 LOCAL:0). inv_cos_half = 1 / cos(pi/n); poly == 0
+     * selects the circular aperture (blades < 5 or > MAX_SIDES). Trivially
+     * copyable POD passed by value. */
+    int   poly;
+    int   antipodal;
+    float inv_cos_half;
+    float nx[MAX_SIDES];
+    float ny[MAX_SIDES];
 };
 
 __device__ __forceinline__ float srgb_to_lin(float c) {
@@ -60,34 +77,53 @@ __device__ __forceinline__ float smoothstep01(float v) {
     return t * t * (3.0f - 2.0f * t);
 }
 
-/* Degree-6 Taylor cos around 0 (|x| <= seg/2 <= pi/5 -> abs err < 1.5e-4,
- * ~1e-7 for the default blades=6). Replaces libdevice cosf -> STACK:0. */
-__device__ __forceinline__ float cos_taylor6(float x) {
-    float x2 = x * x;
-    return 1.0f + x2 * (-0.5f + x2 * (0.041666667f - x2 * 0.0013888889f));
+/* Fully unrolled projection max over N constant-offset normals. Anti selects
+ * the antipodal-symmetric variant (fabsf over n/2 stored pairs). Zero-padded
+ * entries contribute nothing to the max, so any N >= stored count is exact;
+ * constant trip counts keep every nx/ny access at a compile-time offset. */
+template <int N, bool Anti>
+__device__ __forceinline__ float proj_max_n(float dx, float dy, const BokehParams& p) {
+    float m = 0.0f;
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        float v = fmaf(dx, p.nx[k], dy * p.ny[k]);
+        m = Anti ? fmaxf(m, fabsf(v)) : fmaxf(m, v);
+    }
+    return m;
 }
 
 /* Aperture iris weight for a sample at offset (dx,dy) inside a CoC disk of
- * radius r. blades >= 5 -> regular n-gon (circumradius 1) with a soft outer
- * edge; blades < 5 (incl. 0) -> circular. Mirrored by the host-side reference
- * in test_depth_bokeh.cpp within its 2e-4 tolerance. seg / cos_half_seg are
- * precomputed on host; angle wrap uses floorf (no fmodf/cosf libm calls). */
-__device__ __forceinline__ float iris_weight(float dx, float dy, float r, int blades,
-                                             float seg, float cos_half_seg) {
-    float t2 = dx * dx + dy * dy;
-    if (r <= 0.0f) return (t2 <= 1e-8f) ? 1.0f : 0.0f;
-    float t = sqrtf(t2) / r;
-    if (t > 1.0f) return 0.0f;
-    float R = 1.0f;
-    if (blades >= 5) {
-        float ang = atan2f(dy, dx);
-        float a = ang - seg * floorf(ang / seg);   /* wrap into [0, seg) */
-        if (a < 0.0f) a += seg;
-        else if (a >= seg) a -= seg;
-        R = cos_half_seg / cos_taylor6(a - 0.5f * seg);
+ * radius r (caller guarantees r > 0). Regular n-gon (circumradius 1) with a
+ * soft outer edge via an EXACT convex half-plane projection: the radial
+ * distance to the n-gon boundary along (dx,dy) is apothem / max_k(proj_k), so
+ * t/R == rs * max_k(dx*nx[k] + dy*ny[k]) with rs = inv_cos_half / r -- no
+ * atan2f, no floorf, no trig, no sqrt for the polygon path. Even blade counts
+ * exploit antipodal symmetry with fabsf() over n/2 normals; odd counts use all
+ * n projections clamped at 0. Mirrors the host reference iris_weight in
+ * test_depth_bokeh.cpp within its 2e-4 tolerance (~1e-7 actual). The projection
+ * loop is tiered to the smallest power-of-two tier (4/8/16/32) covering the
+ * STORED normals -- e.g. blades=6 antipodal stores only 3 normals and runs a
+ * 4-iteration tier instead of wasting 29/32 iterations on zero padding.
+ * blades < 5 (or > MAX_SIDES, poly == 0) -> circular aperture (R == 1). */
+__device__ __forceinline__ float iris_weight(float dx, float dy, float rs, const BokehParams& p) {
+    if (!p.poly)
+        return smoothstep01((1.0f - sqrtf(dx * dx + dy * dy) * rs) / 0.4f);
+    /* Stored-normal count: even blade counts store n/2 antipodal pairs,
+     * odd counts store all n (poly == 1 => blades in [5, MAX_SIDES]). */
+    const int kmax = p.antipodal ? (p.blades >> 1) : p.blades;
+    float m;
+    if (p.antipodal) {
+        if      (kmax <= 4)       m = proj_max_n<4 , true >(dx, dy, p);
+        else if (kmax <= 8)       m = proj_max_n<8 , true >(dx, dy, p);
+        else if (kmax <= 16)      m = proj_max_n<16, true >(dx, dy, p);
+        else                      m = proj_max_n<32, true >(dx, dy, p);
+    } else {
+        if      (kmax <= 4)       m = proj_max_n<4 , false>(dx, dy, p);
+        else if (kmax <= 8)       m = proj_max_n<8 , false>(dx, dy, p);
+        else if (kmax <= 16)      m = proj_max_n<16, false>(dx, dy, p);
+        else                      m = proj_max_n<32, false>(dx, dy, p);
     }
-    float u = smoothstep01((1.0f - t / R) / 0.4f);   /* soft edge over outer 40% */
-    return u;
+    return smoothstep01((1.0f - m * rs) / 0.4f);   /* soft edge over outer 40% */
 }
 
 /* Signed CoC from metric depth (contract formula). Non-finite depth
@@ -142,6 +178,8 @@ __global__ void k_bokeh_gather(const float* __restrict__ depth, const float* __r
         cr = ws_rgb[idx * 3]; cg = ws_rgb[idx * 3 + 1]; cb = ws_rgb[idx * 3 + 2];
     } else {
         int rad = (int)ceilf(r);
+        float rr = r * r;                  /* squared radius: reject before sqrtf */
+        float rs = p.inv_cos_half / r;     /* per-pixel half-plane projection scale */
         float sw = 0.0f, sr = 0.0f, sg = 0.0f, sb = 0.0f;
         for (int dy = -rad; dy <= rad; ++dy) {
             int yy = y + dy;
@@ -149,16 +187,18 @@ __global__ void k_bokeh_gather(const float* __restrict__ depth, const float* __r
             for (int dx = -rad; dx <= rad; ++dx) {
                 int xx = x + dx;
                 if (xx < 0) xx = 0; else if (xx >= w) xx = w - 1;
-                float dist = sqrtf((float)(dx * dx + dy * dy));
-                if (dist > r + 1e-6f) continue;
-                float wgt = iris_weight((float)dx, (float)dy, r, p.blades, p.seg, p.cos_half_seg);
+                float t2 = static_cast<float>(dx * dx + dy * dy);
+                if (t2 > rr) continue;     /* squared check BEFORE any sqrtf */
+                float wgt = iris_weight(static_cast<float>(dx), static_cast<float>(dy), rs, p);
                 if (wgt <= 0.0f) continue;
                 int q = yy * w + xx;
                 /* Foreground-bleed occlusion guard: a sample BEHIND the target
-                 * contributes only when its own CoC disk reaches the target. */
+                 * contributes only when its own CoC disk reaches the target.
+                 * Squared comparison avoids sqrtf entirely (both sides >= 0). */
+                float cocc = fabsf(ws_coc[q]) + 1e-6f;
                 float occ = (depth[q] <= depth[idx] + 1e-6f)
                           ? 1.0f
-                          : ((fabsf(ws_coc[q]) + 1e-6f >= dist) ? 1.0f : 0.0f);
+                          : ((cocc * cocc >= t2) ? 1.0f : 0.0f);
                 if (occ <= 0.0f) continue;
                 sw += wgt;
                 sr += wgt * ws_rgb[q * 3];
@@ -238,13 +278,27 @@ FDIT_API int fdit_depth_bokeh_apply_f32(
     p.cats_eye = cfg->cats_eye ? 1 : 0;
     p.input_is_srgb = cfg->input_is_srgb ? 1 : 0;
     p.output_as_srgb = cfg->output_as_srgb ? 1 : 0;
-    if (p.blades >= 5) {
-        float n = (float)p.blades;
-        p.seg = 6.283185307179586f / n;
-        p.cos_half_seg = cosf(3.141592653589793f / n);
-    } else {
-        p.seg = 0.0f;
-        p.cos_half_seg = 1.0f;
+    /* Precompute polygonal half-plane data on host (FD-W12b): unit edge
+     * normals toward each edge midpoint of the regular n-gon, phase-matched to
+     * the host reference (vertex on +x). Even blade counts store n/2 antipodal
+     * pairs (kernel evaluates fabsf); odd counts store all n. Zero-pad to
+     * MAX_SIDES; blades outside [5, MAX_SIDES] fall back cleanly to circular. */
+    const bool poly = (cfg->blades >= 5 && cfg->blades <= MAX_SIDES);
+    p.poly = poly ? 1 : 0;
+    p.antipodal = 0;
+    p.inv_cos_half = 1.0f;
+    for (int k = 0; k < MAX_SIDES; ++k) { p.nx[k] = 0.0f; p.ny[k] = 0.0f; }
+    if (poly) {
+        const int n = cfg->blades;
+        const float seg = 6.283185307179586f / static_cast<float>(n);
+        const int half = ((n % 2) == 0) ? n / 2 : n;   /* antipodal symmetry for even n */
+        p.antipodal = ((n % 2) == 0) ? 1 : 0;
+        p.inv_cos_half = 1.0f / cosf(3.141592653589793f / static_cast<float>(n));
+        for (int k = 0; k < half; ++k) {
+            const float ang = (static_cast<float>(k) + 0.5f) * seg;   /* edge-midpoint dir */
+            p.nx[k] = cosf(ang);
+            p.ny[k] = sinf(ang);
+        }
     }
 
     const int n = w * h;
