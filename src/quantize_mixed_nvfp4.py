@@ -354,12 +354,143 @@ def _shared_pair_partner(stem: str, is_flux2: bool) -> Optional[str]:
     return None
 
 
+def compute_fixed_point_smooth_g16(
+    act: torch.Tensor,
+    weight: torch.Tensor,
+    alpha: float = 0.5,
+    clip: float = 16.0,
+    iters: int = 8,
+    damping: float = 0.5,
+) -> torch.Tensor:
+    """Fixed-Point Smoothing for group-wise quantization over g16 NVFP4 UE4M3 micro-blocks.
+
+    Implements the fixed-point iteration of arXiv:2612.05140 (Fixed-Point Smoothing for
+    Group-Wise Quantization) directly on the 16-channel NVFP4 `UE4M3` micro-block layout
+    (`g16`, groups along K). The per-group surrogate error
+        E_g(lam) = A_g * S_w + B_g * S_x
+    (dominant-channel energy terms A/B weighted by the total smoothed second moments S_x/S_w)
+    is minimized by a damped log-domain fixed-point map; the BEST iterate per group across
+    t = 0..iters is tracked so no group can regress versus its `g16_rms` initialization.
+
+    Args:
+      act:    [K] or [T, K] activation statistics (calibration rows).
+      weight: [K] or [N, K] weight matrix (PyTorch Linear layout, grouped along K).
+      alpha:  migration strength; `alpha <= 0.0` returns exact ones (raw NVFP4).
+      clip:   scale clamp bound [1/clip, clip] (floored at 1.0).
+      iters:  number of fixed-point updates (iterates t = 0..iters are scored).
+      damping: log-domain damping exponent in [0.05, 1.0].
+
+    Returns:
+      [K] float32 smoothing scale with per-g16-group geometric mean == 1.
+    """
+    if act.dim() > 2:
+        act = act.reshape(-1, act.shape[-1])
+    if weight.dim() > 2:
+        weight = weight.reshape(-1, weight.shape[-1])
+    if act.dim() == 1:
+        act = act.unsqueeze(0)      # [K] -> [1, K]
+    if weight.dim() == 1:
+        weight = weight.unsqueeze(0)  # [K] -> [1, K]
+
+    T, K = act.shape
+    N, Kw = weight.shape
+    if K == 0 or Kw == 0 or K % 16 != 0 or Kw % 16 != 0 or K != Kw:
+        raise ValueError(
+            "compute_fixed_point_smooth_g16 requires K > 0 and K % 16 == 0 with matching K "
+            f"(got act={tuple(act.shape)}, weight={tuple(weight.shape)})"
+        )
+
+    device = weight.device
+    if alpha <= 0.0:
+        return torch.ones(K, dtype=torch.float32, device=device)
+
+    clip = max(float(clip), 1.0)
+    damping = min(max(float(damping), 0.05), 1.0)
+    iters = max(int(iters), 0)
+
+    act = act.to(device=device, dtype=torch.float32)
+    weight = weight.to(device=device, dtype=torch.float32)
+    # Sanitize non-finite entries to 0.0 (NaN / +-Inf must never poison the iteration).
+    act = torch.where(torch.isfinite(act), act, torch.zeros_like(act))
+    weight = torch.where(torch.isfinite(weight), weight, torch.zeros_like(weight))
+
+    G = K // 16
+
+    # --- Init lam [G, 16] from the g16_rms equalizer on channel RMS stats ---
+    a_ch = act.pow(2).mean(dim=0).sqrt().clamp(min=1e-4)
+    w_ch = weight.pow(2).mean(dim=0).sqrt().clamp(min=1e-4)
+    ag = a_ch.view(G, 16)
+    wg = w_ch.view(G, 16)
+    a_rel = ag / torch.exp(torch.log(ag).mean(dim=-1, keepdim=True))
+    w_rel = wg / torch.exp(torch.log(wg).mean(dim=-1, keepdim=True))
+    lam = (a_rel / w_rel).pow(alpha * 0.5).clamp(min=1.0 / clip, max=clip)
+    lam = (lam / torch.exp(torch.log(lam).mean(dim=-1, keepdim=True))).clamp(min=1.0 / clip, max=clip)
+
+    X_abs = act.abs().view(T, G, 16)
+    W_abs = weight.abs().view(N, G, 16)
+    X_sq = X_abs * X_abs
+    W_sq = W_abs * W_abs
+    mu = X_sq.sum(dim=0)   # [G, 16] total activation energy per channel
+    nu = W_sq.sum(dim=0)   # [G, 16] total weight energy per channel
+
+    # Zero-energy groups (all-zero act OR all-zero weight columns) stay exactly lam == 1.0.
+    zero_energy = ((mu.sum(dim=-1) == 0.0) | (nu.sum(dim=-1) == 0.0)).view(G, 1)
+
+    eps = 1e-12
+    best_lam = lam.clone()
+    best_E = torch.full((G,), float("inf"), device=device, dtype=torch.float32)
+
+    for t in range(iters + 1):
+        lam_sq = lam * lam
+        # Dominant channels under smoothing: act/s uses x/lam ranking, W*s uses w*lam ranking.
+        ix = (X_abs / lam.unsqueeze(0)).argmax(dim=-1)   # [T, G]
+        iw = (W_abs * lam.unsqueeze(0)).argmax(dim=-1)   # [N, G]
+        idx_x = ix.unsqueeze(-1)                          # [T, G, 1]
+        idx_w = iw.unsqueeze(-1)                          # [N, G, 1]
+        c = torch.zeros((T, G, 16), device=device, dtype=torch.float32)
+        c.scatter_add_(-1, idx_x, X_sq.gather(-1, idx_x))
+        c = c.sum(dim=0)                                  # [G, 16] dominant-channel act energy
+        d = torch.zeros((N, G, 16), device=device, dtype=torch.float32)
+        d.scatter_add_(-1, idx_w, W_sq.gather(-1, idx_w))
+        d = d.sum(dim=0)                                  # [G, 16] dominant-channel weight energy
+
+        A_g = (c / lam_sq).sum(dim=-1, keepdim=True)      # [G, 1]
+        B_g = (d * lam_sq).sum(dim=-1, keepdim=True)
+        S_x = (mu / lam_sq).sum(dim=-1, keepdim=True)
+        S_w = (nu * lam_sq).sum(dim=-1, keepdim=True)
+
+        E_g = (A_g * S_w + B_g * S_x).flatten()           # [G] surrogate error of current lam
+        better = torch.isfinite(E_g) & (E_g < best_E) & ~zero_energy.view(-1)
+        best_E = torch.where(better, E_g, best_E)
+        best_lam = torch.where(better.unsqueeze(-1), lam, best_lam)
+
+        if t == iters:
+            break
+        # Fixed-point map F and damped log-domain update.
+        F = ((mu * B_g + c * S_w + eps) / (nu * A_g + d * S_x + eps)).pow(0.25)
+        F = torch.where(torch.isfinite(F), F, torch.ones_like(F))
+        lam_new = lam.pow(1.0 - damping) * F.pow(damping)
+        lam_new = lam_new / torch.exp(torch.log(lam_new.clamp(min=1e-8)).mean(dim=-1, keepdim=True))
+        lam_new = lam_new.clamp(min=1.0 / clip, max=clip)
+        lam_new = torch.where(zero_energy, torch.ones_like(lam_new), lam_new)
+        lam = lam_new
+
+    best_lam = torch.where(zero_energy, torch.ones_like(best_lam), best_lam)
+    out = best_lam.flatten()
+    out = torch.where(torch.isfinite(out), out, torch.ones_like(out))
+    return out
+
+
 def _compute_smooth_scale(
     act_stat: torch.Tensor,
     w_stat: torch.Tensor,
     alpha: float,
     clip: float = 16.0,
     mode: str = "g16_rms",
+    w_mat: Optional[torch.Tensor] = None,
+    act_mat: Optional[torch.Tensor] = None,
+    fp_iters: int = 8,
+    fp_damping: float = 0.5,
 ) -> torch.Tensor:
     """Compute SmoothQuant channel scale `s_j` (weight multiplied by `s_j`, activation divided by `s_j`).
 
@@ -368,8 +499,16 @@ def _compute_smooth_scale(
         normalized by the geometric mean INSIDE each 16-element micro-block (`g16`) so global
         `tensor_scale_w` and neighboring `UE4M3` block scales are NEVER distorted!
         `alpha=0.0` smoothly reduces to `s=1.0` (exact raw NVFP4).
+      - `g16_fp`: Fixed-Point Smoothing (arXiv:2612.05140) over the g16 UE4M3 micro-blocks;
+        calls `compute_fixed_point_smooth_g16(act_mat or act_stat, w_mat or w_stat, ...)`.
       - `global_max`: classic W8A8 SmoothQuant `s = a^alpha / w^(1 - alpha)`, global gmean=1.
     """
+    if mode == "g16_fp":
+        a_in = act_mat if act_mat is not None else act_stat
+        w_in = w_mat if w_mat is not None else w_stat
+        return compute_fixed_point_smooth_g16(
+            a_in, w_in, alpha=alpha, clip=clip, iters=fp_iters, damping=fp_damping
+        )
     a = act_stat.float().clamp(min=1e-4)
     w = w_stat.float().clamp(min=1e-4)
     if mode == "g16_rms":
@@ -474,22 +613,38 @@ def convert_int8_to_mixed_nvfp4(
                 if stem not in calib and (partner is None or partner not in calib):
                     continue
                 w = _load_unrotated_f32(stem)
-                wm = w.pow(2).mean(dim=0).sqrt() if smooth_mode == "g16_rms" else w.abs().amax(dim=0)
-                del w
+                fp_mode = smooth_mode == "g16_fp"
+                wm: Optional[torch.Tensor] = None
+                w_mat: Optional[torch.Tensor] = None
+                if fp_mode:
+                    # Fixed-Point Smoothing needs the FULL weight matrix (grouped along K),
+                    # not just per-channel stats -> keep `w` alive until the solver ran.
+                    w_mat = w
+                else:
+                    wm = w.pow(2).mean(dim=0).sqrt() if smooth_mode == "g16_rms" else w.abs().amax(dim=0)
+                    del w
                 if partner and partner in fp4_stems:
                     wp = _load_unrotated_f32(partner)
-                    wmp = wp.pow(2).mean(dim=0).sqrt() if smooth_mode == "g16_rms" else wp.abs().amax(dim=0)
-                    torch.maximum(wm, wmp, out=wm)
-                    del wp
+                    if fp_mode:
+                        # Shared AdaLN partner: solve over the stacked [N + N_p, K] weight.
+                        w_mat = torch.cat([w_mat, wp], dim=0)
+                        del wp
+                        del w  # cat copied the data; drop the redundant reference immediately
+                    else:
+                        wmp = wp.pow(2).mean(dim=0).sqrt() if smooth_mode == "g16_rms" else wp.abs().amax(dim=0)
+                        torch.maximum(wm, wmp, out=wm)
+                        del wp
                     am = calib.get(stem, calib.get(partner)).to(dev)
                     if partner in calib and stem in calib:
                         am = torch.maximum(calib[stem].to(dev), calib[partner].to(dev))
-                    s = _compute_smooth_scale(am, wm, alpha=alpha, clip=clip, mode=smooth_mode).cpu()
+                    s = _compute_smooth_scale(am, wm if wm is not None else am, alpha=alpha, clip=clip, mode=smooth_mode, w_mat=w_mat).cpu()
                     smooth_cache[stem] = s
                     smooth_cache[partner] = s
                 else:
                     am = calib[stem].to(dev)
-                    smooth_cache[stem] = _compute_smooth_scale(am, wm, alpha=alpha, clip=clip, mode=smooth_mode).cpu()
+                    smooth_cache[stem] = _compute_smooth_scale(am, wm if wm is not None else am, alpha=alpha, clip=clip, mode=smooth_mode, w_mat=w_mat).cpu()
+                w_mat = None  # free the full-weight reference immediately after the solver ran
+                w = None
 
         skip_scales = {s + ".weight_scale" for s in fp4_stems}
         skip_qcfg = {s + ".comfy_quant" for s in fp4_stems}
@@ -547,6 +702,7 @@ def convert_int8_to_mixed_nvfp4(
     )
     meta["ferrite_dit_profile"] = profile
     meta["ferrite_dit_smooth_alpha"] = f"{alpha:.3f}"
+    meta["ferrite_dit_smooth_mode"] = smooth_mode
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     save_file(out_tensors, out_path, metadata=meta)
     dt = time.perf_counter() - t0
@@ -579,7 +735,7 @@ def main() -> int:
     )
     ap.add_argument("--alpha", type=float, default=0.50, help="SmoothQuant migration strength (0.0 = raw NVFP4)")
     ap.add_argument("--clip", type=float, default=4.0, help="Max SmoothQuant scale clamp [1/clip, clip]")
-    ap.add_argument("--smooth-mode", default="g16_rms", choices=["g16_rms", "global_max"])
+    ap.add_argument("--smooth-mode", default="g16_rms", choices=["g16_rms", "g16_fp", "global_max"])
     ap.add_argument("--calib", help="Path to cached act_max .pt file (load or save)")
     ap.add_argument("--run-calib", action="store_true", help="Run 4-step ComfyUI activation calibration first")
     ap.add_argument("--cond", help="Cached conditioning .pt for --run-calib")
