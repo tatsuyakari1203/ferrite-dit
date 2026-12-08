@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (273/273, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (277/277, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_273_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_277_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,8 +87,8 @@ fn all_273_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 273,
-        "expected exactly 273 FDIT_API fdit_* declarations across headers"
+        total, 277,
+        "expected exactly 277 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
 }
@@ -295,6 +295,67 @@ fn wave_w14c_helmlab_symbols_bound_and_config_layout_exact() {
     assert_eq!(offset_of!(FditHelmlabGradeConfig, highlight_roll), 20);
     assert_eq!(offset_of!(FditHelmlabGradeConfig, input_is_linear), 24);
     assert_eq!(offset_of!(FditHelmlabGradeConfig, strength), 28);
+}
+
+#[test]
+fn wave_w15b_pore_graft_symbols_bound_with_zero_missing_and_zero_stale() {
+    // Wave FD-W15b: all four `fdit_pore_graft_*` / `fdit_cofb_oklch_mix_*` exports from
+    // fdit_pore_graft.h must be bound exactly once.
+    let src = ffi_source();
+    let expected = [
+        "fdit_pore_graft_default_config",
+        "fdit_pore_graft_workspace_bytes",
+        "fdit_pore_graft_rgb_f32",
+        "fdit_cofb_oklch_mix_rgb_f32",
+    ];
+    let mut missing: Vec<String> = Vec::new();
+    let mut duplicated: Vec<String> = Vec::new();
+    for name in expected {
+        let needle = format!("b\"{name}\\0\"");
+        let hits = src.matches(&needle).count();
+        if hits == 0 {
+            missing.push(name.to_string());
+        } else if hits > 1 {
+            duplicated.push(format!("{name} x{hits}"));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "unbound Pore Graft symbols: {missing:?}"
+    );
+    assert!(
+        duplicated.is_empty(),
+        "duplicate/stale Pore Graft bindings: {duplicated:?}"
+    );
+
+    // Header-parsed parity checklist: all symbols are declared in fdit_pore_graft.h.
+    let header = fs::read_to_string(include_dir().join("fdit_pore_graft.h"))
+        .expect("read fdit_pore_graft.h");
+    let declared: Vec<String> = fdit_api_names(&header);
+    assert_eq!(
+        declared.len(),
+        4,
+        "fdit_pore_graft.h must declare exactly 4 FDIT_API exports"
+    );
+    for name in expected {
+        assert!(
+            declared.iter().any(|d| d == name),
+            "'{}' missing from fdit_pore_graft.h FDIT_API checklist",
+            name
+        );
+    }
+
+    // #[repr(C)] layout contract for FditPoreGraftConfig (pure-C11, pointer-free).
+    assert_eq!(size_of::<FditPoreGraftConfig>(), 32);
+    assert_eq!(align_of::<FditPoreGraftConfig>(), 4);
+    assert_eq!(offset_of!(FditPoreGraftConfig, sigma_pore), 0);
+    assert_eq!(offset_of!(FditPoreGraftConfig, pore_strength), 4);
+    assert_eq!(offset_of!(FditPoreGraftConfig, defect_thresh), 8);
+    assert_eq!(offset_of!(FditPoreGraftConfig, meso_boost), 12);
+    assert_eq!(offset_of!(FditPoreGraftConfig, bandpass_gate), 16);
+    assert_eq!(offset_of!(FditPoreGraftConfig, input_is_linear), 20);
+    assert_eq!(offset_of!(FditPoreGraftConfig, b1_lo_mult), 24);
+    assert_eq!(offset_of!(FditPoreGraftConfig, b1_hi_mult), 28);
 }
 
 #[test]

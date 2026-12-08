@@ -10,6 +10,7 @@ use ferrite_studio_core::ffi::{
     FDIT_CONCEPT_MODE_DETACHED, FDIT_CONCEPT_MODE_PROMPT_SPANS, FDIT_CONCEPT_NORM_MEAN,
     FDIT_CONCEPT_NORM_MINMAX, FDIT_CONCEPT_NORM_RAW_SUM, FditConceptConfig, FditConceptStats,
     FditDecFlowConfig, FditFcEditConfig, FditHelmlabGradeConfig, FditOtToneCurveConfig,
+    FditPoreGraftConfig,
 };
 
 // ---------------------------------------------------------------------------
@@ -256,4 +257,38 @@ fn w2d_helmlab_grade_config_layout() {
     assert_eq!(cfg.highlight_roll, 0.0);
     assert_eq!(cfg.input_is_linear, 0);
     assert_eq!(cfg.strength, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Wave FD-W15b: `FditPoreGraftConfig` (fdit_pore_graft.h) layout lock-down.
+//     Pure-C11 config: 8 fields, sizeof = 32 B, alignof = 4 B.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn w2d_pore_graft_config_layout() {
+    assert_eq!(std::mem::size_of::<FditPoreGraftConfig>(), 32);
+    assert_eq!(std::mem::align_of::<FditPoreGraftConfig>(), 4);
+
+    assert_eq!(std::mem::offset_of!(FditPoreGraftConfig, sigma_pore), 0);
+    assert_eq!(std::mem::offset_of!(FditPoreGraftConfig, pore_strength), 4);
+    assert_eq!(std::mem::offset_of!(FditPoreGraftConfig, defect_thresh), 8);
+    assert_eq!(std::mem::offset_of!(FditPoreGraftConfig, meso_boost), 12);
+    assert_eq!(std::mem::offset_of!(FditPoreGraftConfig, bandpass_gate), 16);
+    assert_eq!(
+        std::mem::offset_of!(FditPoreGraftConfig, input_is_linear),
+        20
+    );
+    assert_eq!(std::mem::offset_of!(FditPoreGraftConfig, b1_lo_mult), 24);
+    assert_eq!(std::mem::offset_of!(FditPoreGraftConfig, b1_hi_mult), 28);
+
+    // CPU defaults mirror fdit_pore_graft_default_config exactly.
+    let cfg = FditPoreGraftConfig::default();
+    assert_eq!(cfg.sigma_pore, 1.8);
+    assert_eq!(cfg.pore_strength, 0.85);
+    assert_eq!(cfg.defect_thresh, 0.045);
+    assert_eq!(cfg.meso_boost, 1.35);
+    assert_eq!(cfg.bandpass_gate, 1);
+    assert_eq!(cfg.input_is_linear, 0);
+    assert_eq!(cfg.b1_lo_mult, 0.56);
+    assert_eq!(cfg.b1_hi_mult, 7.8);
 }

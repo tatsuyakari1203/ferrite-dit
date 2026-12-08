@@ -11,7 +11,7 @@ param(
     [string]$Config = "Release",
     [string]$Generator = "",
     [string]$CudaVersion = "",
-    [int]$ExpectedExports = 273
+    [int]$ExpectedExports = 277
 )
 
 $ErrorActionPreference = "Stop"

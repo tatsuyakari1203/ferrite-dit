@@ -12,7 +12,8 @@
 //! - `cuda/include/fdit_optical_latents.h` (6 Wave 2-D exports: zero-pollution `FditFlux3Engine` ConceptAttention probe wiring)
 //! - `cuda/include/fdit_depth.h` (6 exports: MoGe-2 metric depth/normal engine + physical linear-light optical bokeh)
 //! - `cuda/include/fdit_ben3.h` (4 exports: PramaLLC/BEN3 DINOv3 ViT-B/16 + DPT multi-hypothesis matting)
-//! - `cuda/include/fdit_helmlab.h` (7 exports: Helmlab 2026 Spec Rev 1 FP64 metric/gen transforms, ΔE map, GenSpace grading; 273 total)
+//! - `cuda/include/fdit_helmlab.h` (7 exports: Helmlab 2026 Spec Rev 1 FP64 metric/gen transforms, ΔE map, GenSpace grading)
+//! - `cuda/include/fdit_pore_graft.h` (4 exports: pore-graft default config/workspace bytes/RGB grafting + COFb OKLCH mix; 277 total)
 //!
 //! Optional extension groups are resolved individually via capability flags (`EngineCapabilities`),
 //! so partial DLL builds degrade gracefully without crashing.
@@ -1735,6 +1736,41 @@ impl Default for FditHelmlabGradeConfig {
     }
 }
 
+// ---- Exact #[repr(C)] struct mirroring fdit_pore_graft.h (Wave FD-W15b Pore Grafting) ----
+
+/// Pure-C11 pore-graft / COFb configuration mirroring `FditPoreGraftConfig` in
+/// `cuda/include/fdit_pore_graft.h` byte-for-byte (8 fields, sizeof = 32, alignof = 4).
+/// Defaults via `fdit_pore_graft_default_config`: sigma_pore=1.8f, pore_strength=0.85f,
+/// defect_thresh=0.045f, meso_boost=1.35f, bandpass_gate=1, input_is_linear=0 (sRGB),
+/// b1_lo_mult=0.56f, b1_hi_mult=7.8f.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditPoreGraftConfig {
+    pub sigma_pore: f32,
+    pub pore_strength: f32,
+    pub defect_thresh: f32,
+    pub meso_boost: f32,
+    pub bandpass_gate: i32,
+    pub input_is_linear: i32,
+    pub b1_lo_mult: f32,
+    pub b1_hi_mult: f32,
+}
+
+impl Default for FditPoreGraftConfig {
+    fn default() -> Self {
+        Self {
+            sigma_pore: 1.8,
+            pore_strength: 0.85,
+            defect_thresh: 0.045,
+            meso_boost: 1.35,
+            bandpass_gate: 1,
+            input_is_linear: 0,
+            b1_lo_mult: 0.56,
+            b1_hi_mult: 7.8,
+        }
+    }
+}
+
 // ---- Exact #[repr(C)] structs mirroring fdit_edit_ops.h ----
 
 #[repr(C)]
@@ -2649,6 +2685,33 @@ pub struct OpticalV4Symbols {
         i32,
         *const f32,
         *const FditHelmlabGradeConfig,
+        CudaStream,
+    ) -> i32,
+    pub pore_graft_default_config: unsafe extern "C" fn(*mut FditPoreGraftConfig),
+    pub pore_graft_workspace_bytes: unsafe extern "C" fn(i32, i32, i32) -> i64,
+    pub pore_graft_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut c_void,
+        i64,
+        i32,
+        i32,
+        *const FditPoreGraftConfig,
+        CudaStream,
+    ) -> i32,
+    pub cofb_oklch_mix_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        f32,
+        f32,
+        f32,
+        i32,
         CudaStream,
     ) -> i32,
 }
@@ -3837,6 +3900,10 @@ unsafe fn probe_optical_v4(lib: &Library) -> Option<OpticalV4Symbols> {
             helmlab_delta_e_rgb_f32: load_sym(lib, b"fdit_helmlab_delta_e_rgb_f32\0")?,
             helmlab_grade_default_config: load_sym(lib, b"fdit_helmlab_grade_default_config\0")?,
             helmlab_gen_grade_rgb_f32: load_sym(lib, b"fdit_helmlab_gen_grade_rgb_f32\0")?,
+            pore_graft_default_config: load_sym(lib, b"fdit_pore_graft_default_config\0")?,
+            pore_graft_workspace_bytes: load_sym(lib, b"fdit_pore_graft_workspace_bytes\0")?,
+            pore_graft_rgb_f32: load_sym(lib, b"fdit_pore_graft_rgb_f32\0")?,
+            cofb_oklch_mix_rgb_f32: load_sym(lib, b"fdit_cofb_oklch_mix_rgb_f32\0")?,
         })
     }
 }
