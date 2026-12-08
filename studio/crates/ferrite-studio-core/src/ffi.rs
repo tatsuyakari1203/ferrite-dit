@@ -11,7 +11,7 @@
 //! - `cuda/include/fdit_alpha_decoder.h` (16 exports: AlphaAnything RGBA decoder, E1-c Germer MLFE v2 foreground unmixing, He Guided Filter refine, RGBA packers)
 //! - `cuda/include/fdit_optical_latents.h` (6 Wave 2-D exports: zero-pollution `FditFlux3Engine` ConceptAttention probe wiring)
 //! - `cuda/include/fdit_depth.h` (6 exports: MoGe-2 metric depth/normal engine + physical linear-light optical bokeh)
-//! - `cuda/include/fdit_ben3.h` (4 exports: PramaLLC/BEN3 DINOv3 ViT-B/16 + DPT multi-hypothesis matting; 259 total)
+//! - `cuda/include/fdit_ben3.h` (4 exports: PramaLLC/BEN3 DINOv3 ViT-B/16 + DPT multi-hypothesis matting; 266 total)
 //!
 //! Optional extension groups are resolved individually via capability flags (`EngineCapabilities`),
 //! so partial DLL builds degrade gracefully without crashing.
@@ -1630,6 +1630,75 @@ impl Default for FditFcEditConfig {
     }
 }
 
+// ---- Exact #[repr(C)] structs mirroring fdit_samplers.h (Wave FD-W14a DecFlowEdit) ----
+
+/// Pure-C11 DecFlowEdit config mirroring `FditDecFlowConfig` in `cuda/include/fdit_samplers.h`
+/// byte-for-byte (8 fields, sizeof = 32, alignof = 4). Paper defaults via
+/// `fdit_decflow_default_config`: q_lo=0.10f, q_hi=0.90f, tau=0.50f, sharpness=0.10f,
+/// lambda_bg=0.0f, blur_radius=1, eps=1e-6f, reserved=0.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditDecFlowConfig {
+    pub q_lo: f32,
+    pub q_hi: f32,
+    pub tau: f32,
+    pub sharpness: f32,
+    pub lambda_bg: f32,
+    pub blur_radius: i32,
+    pub eps: f32,
+    pub reserved: i32,
+}
+
+impl Default for FditDecFlowConfig {
+    fn default() -> Self {
+        Self {
+            q_lo: 0.10,
+            q_hi: 0.90,
+            tau: 0.50,
+            sharpness: 0.10,
+            lambda_bg: 0.0,
+            blur_radius: 1,
+            eps: 1e-6,
+            reserved: 0,
+        }
+    }
+}
+
+// ---- Exact #[repr(C)] structs mirroring fdit_optical_v4.h (Wave FD-W13b AutoLumNet) ----
+
+/// Pure-C11 AutoLumNet tone-curve config mirroring `FditOtToneCurveConfig` in
+/// `cuda/include/fdit_optical_v4.h` byte-for-byte (8 fields, sizeof = 32, alignof = 4).
+/// Defaults via `fdit_ot_tone_curve_default_config`: num_knots=16, eps_density=1e-3f,
+/// eps_ratio=1e-4f, residual_bound=0.15f, interp_mode=1 (PCHIP), color_mode=0 (Rec.709),
+/// input_is_linear=0 (sRGB), strength=1.0f.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditOtToneCurveConfig {
+    pub num_knots: i32,
+    pub eps_density: f32,
+    pub eps_ratio: f32,
+    pub residual_bound: f32,
+    pub interp_mode: i32,
+    pub color_mode: i32,
+    pub input_is_linear: i32,
+    pub strength: f32,
+}
+
+impl Default for FditOtToneCurveConfig {
+    fn default() -> Self {
+        Self {
+            num_knots: 16,
+            eps_density: 1e-3,
+            eps_ratio: 1e-4,
+            residual_bound: 0.15,
+            interp_mode: 1,
+            color_mode: 0,
+            input_is_linear: 0,
+            strength: 1.0,
+        }
+    }
+}
+
 // ---- Exact #[repr(C)] structs mirroring fdit_edit_ops.h ----
 
 #[repr(C)]
@@ -2515,6 +2584,22 @@ pub struct OpticalV4Symbols {
         i32,
         *mut FditOpticalRubric,
     ) -> i32,
+    pub ot_tone_curve_default_config: unsafe extern "C" fn(*mut FditOtToneCurveConfig),
+    pub ot_tone_curve_build_knots_f32:
+        unsafe extern "C" fn(*const f32, i32, f32, *mut f32) -> i32,
+    pub ot_tone_curve_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *const f32,
+        *const FditOtToneCurveConfig,
+        CudaStream,
+    ) -> i32,
 }
 
 #[derive(Clone, Copy)]
@@ -2651,6 +2736,40 @@ pub struct SamplersSymbols {
         f32,
         *mut c_void,
         usize,
+        CudaStream,
+    ) -> i32,
+    pub decflow_default_config: unsafe extern "C" fn(*mut FditDecFlowConfig),
+    pub decflow_accum_prior_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        f32,
+        CudaStream,
+    ) -> i32,
+    pub decflow_build_mask_f32: unsafe extern "C" fn(
+        *const FditDecFlowConfig,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub decflow_apply_update_f32: unsafe extern "C" fn(
+        *const FditDecFlowConfig,
+        *mut f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        f32,
         CudaStream,
     ) -> i32,
 }
@@ -3657,6 +3776,10 @@ unsafe fn probe_optical_v4(lib: &Library) -> Option<OpticalV4Symbols> {
             ws_bytes: load_sym(lib, b"fdit_darkroom_optical_v4_ws_bytes\0")?,
             apply_f32: load_sym(lib, b"fdit_darkroom_optical_v4_f32\0")?,
             rubric_eval_rgb_f32: load_sym(lib, b"fdit_optical_rubric_eval_rgb_f32\0")?,
+            ot_tone_curve_default_config: load_sym(lib, b"fdit_ot_tone_curve_default_config\0")?,
+            ot_tone_curve_build_knots_f32:
+                load_sym(lib, b"fdit_ot_tone_curve_build_knots_f32\0")?,
+            ot_tone_curve_rgb_f32: load_sym(lib, b"fdit_ot_tone_curve_rgb_f32\0")?,
         })
     }
 }
@@ -3685,6 +3808,10 @@ unsafe fn probe_samplers(lib: &Library) -> Option<SamplersSymbols> {
             rf_renoise_f32: load_sym(lib, b"fdit_rf_renoise_f32\0")?,
             fcedit_default_config: load_sym(lib, b"fdit_fcedit_default_config\0")?,
             fcedit_step_f32: load_sym(lib, b"fdit_fcedit_step_f32\0")?,
+            decflow_default_config: load_sym(lib, b"fdit_decflow_default_config\0")?,
+            decflow_accum_prior_f32: load_sym(lib, b"fdit_decflow_accum_prior_f32\0")?,
+            decflow_build_mask_f32: load_sym(lib, b"fdit_decflow_build_mask_f32\0")?,
+            decflow_apply_update_f32: load_sym(lib, b"fdit_decflow_apply_update_f32\0")?,
         })
     }
 }

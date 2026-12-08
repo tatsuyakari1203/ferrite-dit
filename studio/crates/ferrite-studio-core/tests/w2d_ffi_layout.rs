@@ -9,7 +9,7 @@ use ferrite_studio_core::ffi::{
     DynamicEngine, FDIT_CONCEPT_MAX_CONCEPTS, FDIT_CONCEPT_MAX_DETACHED_TOK,
     FDIT_CONCEPT_MODE_DETACHED, FDIT_CONCEPT_MODE_PROMPT_SPANS, FDIT_CONCEPT_NORM_MEAN,
     FDIT_CONCEPT_NORM_MINMAX, FDIT_CONCEPT_NORM_RAW_SUM, FditConceptConfig, FditConceptStats,
-    FditFcEditConfig,
+    FditDecFlowConfig, FditFcEditConfig, FditOtToneCurveConfig,
 };
 
 // ---------------------------------------------------------------------------
@@ -139,4 +139,66 @@ fn w2d_fcedit_config_layout() {
     assert_eq!(cfg.eps, 1e-6);
     assert_eq!(cfg.enable_sgd, 1);
     assert_eq!(cfg.reserved, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Wave FD-W14a: `FditDecFlowConfig` (fdit_samplers.h) layout lock-down.
+//    Pure-C11 config: 8 fields, sizeof = 32 B, alignof = 4 B.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn w2d_decflow_config_layout() {
+    assert_eq!(std::mem::size_of::<FditDecFlowConfig>(), 32);
+    assert_eq!(std::mem::align_of::<FditDecFlowConfig>(), 4);
+
+    assert_eq!(std::mem::offset_of!(FditDecFlowConfig, q_lo), 0);
+    assert_eq!(std::mem::offset_of!(FditDecFlowConfig, q_hi), 4);
+    assert_eq!(std::mem::offset_of!(FditDecFlowConfig, tau), 8);
+    assert_eq!(std::mem::offset_of!(FditDecFlowConfig, sharpness), 12);
+    assert_eq!(std::mem::offset_of!(FditDecFlowConfig, lambda_bg), 16);
+    assert_eq!(std::mem::offset_of!(FditDecFlowConfig, blur_radius), 20);
+    assert_eq!(std::mem::offset_of!(FditDecFlowConfig, eps), 24);
+    assert_eq!(std::mem::offset_of!(FditDecFlowConfig, reserved), 28);
+
+    // CPU defaults mirror fdit_decflow_default_config paper values exactly.
+    let cfg = FditDecFlowConfig::default();
+    assert_eq!(cfg.q_lo, 0.10);
+    assert_eq!(cfg.q_hi, 0.90);
+    assert_eq!(cfg.tau, 0.50);
+    assert_eq!(cfg.sharpness, 0.10);
+    assert_eq!(cfg.lambda_bg, 0.0);
+    assert_eq!(cfg.blur_radius, 1);
+    assert_eq!(cfg.eps, 1e-6);
+    assert_eq!(cfg.reserved, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Wave FD-W13b: `FditOtToneCurveConfig` (fdit_optical_v4.h) layout lock-down.
+//    Pure-C11 config: 8 fields, sizeof = 32 B, alignof = 4 B.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn w2d_ot_tone_curve_config_layout() {
+    assert_eq!(std::mem::size_of::<FditOtToneCurveConfig>(), 32);
+    assert_eq!(std::mem::align_of::<FditOtToneCurveConfig>(), 4);
+
+    assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, num_knots), 0);
+    assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, eps_density), 4);
+    assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, eps_ratio), 8);
+    assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, residual_bound), 12);
+    assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, interp_mode), 16);
+    assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, color_mode), 20);
+    assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, input_is_linear), 24);
+    assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, strength), 28);
+
+    // CPU defaults mirror fdit_ot_tone_curve_default_config exactly.
+    let cfg = FditOtToneCurveConfig::default();
+    assert_eq!(cfg.num_knots, 16);
+    assert_eq!(cfg.eps_density, 1e-3);
+    assert_eq!(cfg.eps_ratio, 1e-4);
+    assert_eq!(cfg.residual_bound, 0.15);
+    assert_eq!(cfg.interp_mode, 1);
+    assert_eq!(cfg.color_mode, 0);
+    assert_eq!(cfg.input_is_linear, 0);
+    assert_eq!(cfg.strength, 1.0);
 }

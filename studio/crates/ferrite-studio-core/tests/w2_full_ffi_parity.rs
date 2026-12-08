@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (259/259, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (266/266, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_259_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_266_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,8 +87,8 @@ fn all_259_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 259,
-        "expected exactly 259 FDIT_API fdit_* declarations across headers"
+        total, 266,
+        "expected exactly 266 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
 }
@@ -129,6 +129,109 @@ fn wave_w13_fcedit_symbols_bound_and_config_layout_exact() {
     assert_eq!(offset_of!(FditFcEditConfig, eps), 20);
     assert_eq!(offset_of!(FditFcEditConfig, enable_sgd), 24);
     assert_eq!(offset_of!(FditFcEditConfig, reserved), 28);
+}
+
+#[test]
+fn wave_w14a_decflow_symbols_bound_and_config_layout_exact() {
+    // Wave FD-W14a: all four `fdit_decflow_*` exports from fdit_samplers.h must be bound.
+    let src = ffi_source();
+    let expected = [
+        "fdit_decflow_default_config",
+        "fdit_decflow_accum_prior_f32",
+        "fdit_decflow_build_mask_f32",
+        "fdit_decflow_apply_update_f32",
+    ];
+    let mut missing: Vec<String> = Vec::new();
+    let mut duplicated: Vec<String> = Vec::new();
+    for name in expected {
+        let needle = format!("b\"{name}\\0\"");
+        let hits = src.matches(&needle).count();
+        if hits == 0 {
+            missing.push(name.to_string());
+        } else if hits > 1 {
+            duplicated.push(format!("{name} x{hits}"));
+        }
+    }
+    assert!(missing.is_empty(), "unbound DecFlow symbols: {missing:?}");
+    assert!(
+        duplicated.is_empty(),
+        "duplicate/stale DecFlow bindings: {duplicated:?}"
+    );
+
+    // Header-parsed parity checklist: all symbols are declared in fdit_samplers.h.
+    let header = fs::read_to_string(include_dir().join("fdit_samplers.h"))
+        .expect("read fdit_samplers.h");
+    let declared: Vec<String> = fdit_api_names(&header);
+    for name in expected {
+        assert!(
+            declared.iter().any(|d| d == name),
+            "'{}' missing from fdit_samplers.h FDIT_API checklist",
+            name
+        );
+    }
+
+    // #[repr(C)] layout contract for FditDecFlowConfig (pure-C11, pointer-free).
+    assert_eq!(size_of::<FditDecFlowConfig>(), 32);
+    assert_eq!(align_of::<FditDecFlowConfig>(), 4);
+    assert_eq!(offset_of!(FditDecFlowConfig, q_lo), 0);
+    assert_eq!(offset_of!(FditDecFlowConfig, q_hi), 4);
+    assert_eq!(offset_of!(FditDecFlowConfig, tau), 8);
+    assert_eq!(offset_of!(FditDecFlowConfig, sharpness), 12);
+    assert_eq!(offset_of!(FditDecFlowConfig, lambda_bg), 16);
+    assert_eq!(offset_of!(FditDecFlowConfig, blur_radius), 20);
+    assert_eq!(offset_of!(FditDecFlowConfig, eps), 24);
+    assert_eq!(offset_of!(FditDecFlowConfig, reserved), 28);
+}
+
+#[test]
+fn wave_w13b_ot_tone_curve_symbols_bound_and_config_layout_exact() {
+    // Wave FD-W13b: all three `fdit_ot_tone_curve_*` exports from fdit_optical_v4.h must be bound.
+    let src = ffi_source();
+    let expected = [
+        "fdit_ot_tone_curve_default_config",
+        "fdit_ot_tone_curve_build_knots_f32",
+        "fdit_ot_tone_curve_rgb_f32",
+    ];
+    let mut missing: Vec<String> = Vec::new();
+    let mut duplicated: Vec<String> = Vec::new();
+    for name in expected {
+        let needle = format!("b\"{name}\\0\"");
+        let hits = src.matches(&needle).count();
+        if hits == 0 {
+            missing.push(name.to_string());
+        } else if hits > 1 {
+            duplicated.push(format!("{name} x{hits}"));
+        }
+    }
+    assert!(missing.is_empty(), "unbound OT tone-curve symbols: {missing:?}");
+    assert!(
+        duplicated.is_empty(),
+        "duplicate/stale OT tone-curve bindings: {duplicated:?}"
+    );
+
+    // Header-parsed parity checklist: all symbols are declared in fdit_optical_v4.h.
+    let header = fs::read_to_string(include_dir().join("fdit_optical_v4.h"))
+        .expect("read fdit_optical_v4.h");
+    let declared: Vec<String> = fdit_api_names(&header);
+    for name in expected {
+        assert!(
+            declared.iter().any(|d| d == name),
+            "'{}' missing from fdit_optical_v4.h FDIT_API checklist",
+            name
+        );
+    }
+
+    // #[repr(C)] layout contract for FditOtToneCurveConfig (pure-C11, pointer-free).
+    assert_eq!(size_of::<FditOtToneCurveConfig>(), 32);
+    assert_eq!(align_of::<FditOtToneCurveConfig>(), 4);
+    assert_eq!(offset_of!(FditOtToneCurveConfig, num_knots), 0);
+    assert_eq!(offset_of!(FditOtToneCurveConfig, eps_density), 4);
+    assert_eq!(offset_of!(FditOtToneCurveConfig, eps_ratio), 8);
+    assert_eq!(offset_of!(FditOtToneCurveConfig, residual_bound), 12);
+    assert_eq!(offset_of!(FditOtToneCurveConfig, interp_mode), 16);
+    assert_eq!(offset_of!(FditOtToneCurveConfig, color_mode), 20);
+    assert_eq!(offset_of!(FditOtToneCurveConfig, input_is_linear), 24);
+    assert_eq!(offset_of!(FditOtToneCurveConfig, strength), 28);
 }
 
 #[test]
