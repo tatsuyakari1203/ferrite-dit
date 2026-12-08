@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (236/236, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (239/239, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_236_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_239_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,8 +87,8 @@ fn all_236_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 236,
-        "expected exactly 236 FDIT_API fdit_* declarations across headers"
+        total, 239,
+        "expected exactly 239 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
 }
@@ -132,6 +132,17 @@ fn wave_2a_struct_layouts_match_c_headers() {
     assert_eq!(size_of::<FditFkPotentials>(), 32);
     assert_eq!(align_of::<FditFkPotentials>(), 4);
     assert_eq!(offset_of!(FditFkPotentials, edge_entropy), 28);
+
+    // ferrite_dit_api.h — Wave FD-W9 step-cache stats
+    assert_eq!(size_of::<FditStepCacheStats>(), 40);
+    assert_eq!(align_of::<FditStepCacheStats>(), 8);
+    assert_eq!(offset_of!(FditStepCacheStats, mode), 0);
+    assert_eq!(offset_of!(FditStepCacheStats, interval), 4);
+    assert_eq!(offset_of!(FditStepCacheStats, warmup_steps), 8);
+    assert_eq!(offset_of!(FditStepCacheStats, mag_thresh), 12);
+    assert_eq!(offset_of!(FditStepCacheStats, applied), 16);
+    assert_eq!(offset_of!(FditStepCacheStats, bypassed), 24);
+    assert_eq!(offset_of!(FditStepCacheStats, ring_vram_bytes), 32);
 
     // fdit_samplers.h — LanPaint-RF
     assert_eq!(size_of::<FditLanPaintConfig>(), 72);

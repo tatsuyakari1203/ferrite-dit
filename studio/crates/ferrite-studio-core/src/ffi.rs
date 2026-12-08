@@ -110,6 +110,8 @@ pub const FDIT_SAMPLER_RES_2S: i32 = 2;
 pub const FDIT_SAMPLER_ER_SDE: i32 = 3;
 pub const FDIT_SAMPLER_GRAD_EST: i32 = 4;
 pub const FDIT_SAMPLER_DPMPP_2M: i32 = 5;
+pub const FDIT_SAMPLER_HEUN_PP: i32 = 6;
+pub const FDIT_SAMPLER_RES_3S: i32 = 7;
 
 pub const FDIT_SCHED_FLUX2: i32 = 0;
 pub const FDIT_SCHED_BETA57: i32 = 1;
@@ -117,6 +119,12 @@ pub const FDIT_SCHED_BETA: i32 = 2;
 pub const FDIT_SCHED_BONG_TANGENT: i32 = 3;
 pub const FDIT_SCHED_LINEAR_QUADRATIC: i32 = 4;
 pub const FDIT_SCHED_KL_OPTIMAL: i32 = 5;
+pub const FDIT_SCHED_GITS: i32 = 6;
+
+/// Wave FD-W9 step-cache modes (`fdit_flux3_set_step_cache` `mode` arg).
+pub const FDIT_STEP_CACHE_OFF: i32 = 0;
+pub const FDIT_STEP_CACHE_TAYLOR_SEER: i32 = 1;
+pub const FDIT_STEP_CACHE_MAG_CACHE: i32 = 2;
 
 pub const FDIT_NOISE_WHITE: i32 = 0;
 pub const FDIT_NOISE_PINK: i32 = 1;
@@ -832,6 +840,19 @@ pub struct FditFlux3Stats {
     pub txt_in_dim: i32,
     pub arch: i32,
     pub nvfp4_layers: i32,
+}
+
+/// Wave FD-W9 step-cache stats (`FditStepCacheStats` in `ferrite_dit_api.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditStepCacheStats {
+    pub mode: i32,
+    pub interval: i32,
+    pub warmup_steps: i32,
+    pub mag_thresh: f32,
+    pub applied: i64,
+    pub bypassed: i64,
+    pub ring_vram_bytes: usize,
 }
 
 #[repr(C)]
@@ -1991,6 +2012,10 @@ pub struct CoreDitSymbols {
     pub flux3_get_fbc_skips: unsafe extern "C" fn(*const FditFlux3Engine) -> i32,
     pub flux3_get_fbc_last_l1: unsafe extern "C" fn(*const FditFlux3Engine) -> f32,
     pub flux3_get_stats: unsafe extern "C" fn(*const FditFlux3Engine, *mut FditFlux3Stats) -> i32,
+    pub flux3_set_step_cache: unsafe extern "C" fn(*mut FditFlux3Engine, i32, i32, i32, f32),
+    pub flux3_get_step_cache_stats:
+        unsafe extern "C" fn(*const FditFlux3Engine, *mut FditStepCacheStats) -> i32,
+    pub flux3_step_cache_boundary: unsafe extern "C" fn(*mut FditFlux3Engine),
     pub flux3_forward: unsafe extern "C" fn(
         *mut FditFlux3Engine,
         *const c_void,
@@ -3353,6 +3378,9 @@ unsafe fn probe_core_dit(lib: &Library) -> Option<CoreDitSymbols> {
             flux3_get_fbc_skips: load_sym(lib, b"fdit_flux3_get_fbc_skips\0")?,
             flux3_get_fbc_last_l1: load_sym(lib, b"fdit_flux3_get_fbc_last_l1\0")?,
             flux3_get_stats: load_sym(lib, b"fdit_flux3_get_stats\0")?,
+            flux3_set_step_cache: load_sym(lib, b"fdit_flux3_set_step_cache\0")?,
+            flux3_get_step_cache_stats: load_sym(lib, b"fdit_flux3_get_step_cache_stats\0")?,
+            flux3_step_cache_boundary: load_sym(lib, b"fdit_flux3_step_cache_boundary\0")?,
             flux3_forward: load_sym(lib, b"fdit_flux3_forward\0")?,
             flux2_set_ref_latents: load_sym(lib, b"fdit_flux2_set_ref_latents\0")?,
             flux2_clear_ref_kv: load_sym(lib, b"fdit_flux2_clear_ref_kv\0")?,
