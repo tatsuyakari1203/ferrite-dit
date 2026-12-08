@@ -47,6 +47,13 @@
 #define FDIT_DETAIL_HIDDEN
 #endif
 
+/* Stage B Wave 2B-1: token-chunked SwiGLU MLP scratch rows. d_mlp holds only kMlpChunkRows rows;
+ * every SwiGLU MLP stage with M > kMlpChunkRows runs in exact per-chunk loops. At 1024^2
+ * (n_tot = 4096 + 512 = 4608) ONE single chunk covers everything -> 0% overhead, 0 B extra scratch,
+ * 100% bit-exact; at 2048^2+ the chunked path cuts d_mlp VRAM by -73% (~390-600 MiB) / -93% (~3.0 GiB)
+ * with 0 B extra VRAM and zero FP4 clipping (exact 2-pass per-chunk dynamic scales). */
+static constexpr int32_t kMlpChunkRows = 4608;
+
 namespace fdit_detail {
 FDIT_DETAIL_HIDDEN cudaError_t qknorm_rope_4d_qkv_sage_stats_bf16(
     void* qkv_bf16,
@@ -139,13 +146,14 @@ FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_kvcache_bf16(
     void* workspace, size_t workspace_bytes,
     int32_t N_q, int32_t N_ref, int32_t num_heads,
     int32_t enable_sol, float sol_tau, float k_sim_thr, cudaStream_t stream,
-    float* out_lse_log2 = nullptr);
+    float* out_lse_log2 = nullptr, const float* d_sol_tau = nullptr);
 FDIT_DETAIL_HIDDEN cudaError_t sage_attn_qkv_lse_bf16(
     const void* qkv_bf16, void* out_bf16,
     void* workspace, size_t workspace_bytes,
     int32_t N, int32_t num_heads,
     int32_t enable_sol, float sol_tau, float k_sim_thr,
-    float* out_lse_log2, cudaStream_t stream);
+    float* out_lse_log2, cudaStream_t stream,
+    const float* d_sol_tau = nullptr);
 FDIT_DETAIL_HIDDEN cudaError_t concept_pool_spans_bf16(
     const void* tok_bf16, const int32_t* span_starts_host, const int32_t* span_ends_host,
     void* out_pooled_bf16, int32_t n_tok, int32_t num_concepts, int32_t dim, cudaStream_t stream);
@@ -573,7 +581,6 @@ struct StepGraphKey {
     uint32_t sparge_sim_bits = 0;
     int32_t keep_boundary = 0;
     int32_t nv_1pass = 0;
-    uint32_t fuse_flags = 0;
     int32_t ref_n_tok = 0;
     uint64_t ref_kv_gen = 0;
     int32_t dype_active = 0;
@@ -583,23 +590,24 @@ struct StepGraphKey {
     uint64_t concept_gen = 0;
     int32_t eraser_active = 0;   /* FM-36 E1-v2c S2: eraser step-active toggle */
     uint64_t eraser_gen = 0;     /* FM-36 E1-v2c S2: eraser config generation */
+    uint32_t fuse_flags = 0;     /* W-1: no_fuse_res_adaln / no_fuse_attn_nvfp4 / no_fuse_sage_q */
+    int32_t f2_ref_bidir = 0;    /* [P1-2] FLUX.2 bidir ref token count: causal KV vs bidir graphs never alias */
     bool operator==(const StepGraphKey& o) const {
         return lat_h == o.lat_h && lat_w == o.lat_w && txt_len == o.txt_len &&
                attn_mode == o.attn_mode &&
                sparge_sim_bits == o.sparge_sim_bits && keep_boundary == o.keep_boundary &&
-               nv_1pass == o.nv_1pass && fuse_flags == o.fuse_flags &&
-               ref_n_tok == o.ref_n_tok && ref_kv_gen == o.ref_kv_gen &&
+               nv_1pass == o.nv_1pass && ref_n_tok == o.ref_n_tok && ref_kv_gen == o.ref_kv_gen &&
                dype_active == o.dype_active && nag_active == o.nag_active && nag_gen == o.nag_gen &&
                concept_active == o.concept_active && concept_gen == o.concept_gen &&
-               eraser_active == o.eraser_active && eraser_gen == o.eraser_gen;
+               eraser_active == o.eraser_active && eraser_gen == o.eraser_gen &&
+               fuse_flags == o.fuse_flags && f2_ref_bidir == o.f2_ref_bidir;
     }
     bool same_shape_and_nv(const StepGraphKey& o) const {
         return lat_h == o.lat_h && lat_w == o.lat_w && txt_len == o.txt_len &&
                nv_1pass == o.nv_1pass && fuse_flags == o.fuse_flags &&
-               ref_n_tok == o.ref_n_tok && ref_kv_gen == o.ref_kv_gen &&
-               dype_active == o.dype_active && nag_active == o.nag_active && nag_gen == o.nag_gen &&
-               concept_active == o.concept_active && concept_gen == o.concept_gen &&
-               eraser_active == o.eraser_active && eraser_gen == o.eraser_gen;
+               ref_n_tok == o.ref_n_tok && f2_ref_bidir == o.f2_ref_bidir &&
+               dype_active == o.dype_active && nag_active == o.nag_active &&
+               concept_active == o.concept_active && eraser_active == o.eraser_active;
     }
 };
 
@@ -1200,7 +1208,9 @@ struct FditFlux3Engine {
     int8_t*  d_xq = nullptr;        /* [cap_tok, mlp_h] */
     float*   d_xsc = nullptr;       /* [cap_tok] */
     void*    d_qkv = nullptr;       /* BF16 [cap_tok, 3*H] */
-    void*    d_mlp = nullptr;       /* BF16 [cap_tok, 2*mlp_h] */
+    void*    d_mlp = nullptr;       /* BF16 [min(cap_tok, kMlpChunkRows), 2*mlp_h] — token-chunked SwiGLU scratch! */
+    void*    d_ada_tmp = nullptr;   /* BF16 [kMlpChunkRows, H] — per-chunk AdaLN scratch (chunked MLP paths ONLY!) */
+    size_t   d_mlp_bytes = 0;       /* Allocated d_mlp bytes (NAG base-2 LSE reuse guard in run_f2_double_block). */
     void*    d_attn = nullptr;      /* BF16 [cap_tok, H] */
     void*    d_out = nullptr;       /* BF16 [cap_tok, H] */
     void*    d_x_joint = nullptr;   /* BF16 [cap_tok, H] */
@@ -1974,11 +1984,12 @@ struct FditFlux3Engine {
         invalidate_graph();
         free_fbc();
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-        cf(d_xq); cf(d_xsc); cf(d_qkv); cf(d_mlp); cf(d_attn); cf(d_out);
+        cf(d_xq); cf(d_xsc); cf(d_qkv); cf(d_mlp); cf(d_ada_tmp); cf(d_attn); cf(d_out);
         cf(d_x_joint); cf(d_img_tok); cf(d_txt_states); cf(d_txt_in_cache); cf(d_patch_tmp);
         cf(d_pos_joint); cf(d_pos_txt); cf(d_i32_acc); cf(d_sage_ws);
         cf(d_nv_bs); cf(d_nv_ts); cf(d_nv_ab); cf(d_nv_layer_ts);
         nv_ts_valid = false;
+        d_mlp_bytes = 0;
         cap_tok = cap_txt = cap_img = acc_max_rows = 0;
         sage_ws_bytes = 0;
         scratch_bytes = 0;
@@ -2008,6 +2019,11 @@ struct FditFlux3Engine {
         const size_t s_tot = static_cast<size_t>(n_tot);
         const size_t s_img = static_cast<size_t>(n_img);
         const size_t s_txt = static_cast<size_t>(n_txt);
+        /* Stage B Wave 2B-1: token-chunked SwiGLU MLP scratch — d_mlp holds only min(n_tot, kMlpChunkRows)
+         * rows (-73% VRAM at 2048^2, -93% at 4096^2). At 1024^2 (n_tot = 4608) this is the FULL row count
+         * -> single chunk, 0 B extra scratch, 100% bit-exact! */
+        const int32_t mlp_cap_rows = (n_tot < kMlpChunkRows) ? n_tot : kMlpChunkRows;
+        const size_t s_mlp = static_cast<size_t>(mlp_cap_rows);
         const size_t xq_cols = (arch == FDIT_ARCH_FLUX2)
             ? (static_cast<size_t>(H) + static_cast<size_t>(mlp_h))
             : static_cast<size_t>(mlp_h);
@@ -2016,7 +2032,7 @@ struct FditFlux3Engine {
             alloc(&d_xq,        xq_rows * xq_cols) &&
             alloc(&d_xsc,       s_tot * sizeof(float)) &&
             alloc(&d_qkv,       s_tot * static_cast<size_t>(3 * H) * 2) &&
-            alloc(&d_mlp,       s_tot * static_cast<size_t>(2 * mlp_h) * 2) &&
+            alloc(&d_mlp,       s_mlp * static_cast<size_t>(2 * mlp_h) * 2) &&
             alloc(&d_attn,      s_tot * static_cast<size_t>(H) * 2) &&
             alloc(&d_out,       s_tot * static_cast<size_t>(H) * 2) &&
             alloc(&d_x_joint,   s_tot * static_cast<size_t>(H) * 2) &&
@@ -2027,6 +2043,11 @@ struct FditFlux3Engine {
             alloc(&d_pos_joint, s_tot * 4 * sizeof(float)) &&
             alloc(&d_pos_txt,   s_txt * 4 * sizeof(float)) &&
             alloc(&d_i32_acc,   static_cast<size_t>(acc_rows) * static_cast<size_t>(2 * mlp_h) * sizeof(int32_t));
+        /* Chunked-MLP AdaLN helper buffer — allocated ONLY when n_tot > kMlpChunkRows (0 B extra VRAM
+         * at 1024^2 where the single-chunk path never touches it!). */
+        if (ok && n_tot > kMlpChunkRows) {
+            ok = alloc(&d_ada_tmp, static_cast<size_t>(kMlpChunkRows) * static_cast<size_t>(H) * 2);
+        }
         size_t need_sage = fdit_sage_attn_workspace_bytes(n_tot, num_heads, 1);
         if (ok && need_sage > 0) {
             ok = alloc(&d_sage_ws, need_sage);
@@ -2042,6 +2063,7 @@ struct FditFlux3Engine {
         }
         if (!ok) { free_scratch(); return false; }
         cap_tok = n_tot; cap_img = n_img; cap_txt = n_txt; acc_max_rows = acc_rows;
+        d_mlp_bytes = s_mlp * static_cast<size_t>(2 * mlp_h) * 2;
         scratch_bytes = tot + lt_ws_bytes + (d_w_unpack ? max_packed_unpack_bytes : 0u);
         return true;
     }
@@ -2326,7 +2348,7 @@ struct FditFlux3Engine {
             }
             return fdit_detail::sage_attn_qkv_kvcache_bf16(
                 qkv_bf16, kv_ref, out_bf16, d_sage_ws, sage_ws_bytes, M, n_ref, num_heads,
-                use_sol, sol_tau, k_sim_thr, stream, out_lse_log2);
+                use_sol, sol_tau, k_sim_thr, stream, out_lse_log2, d_sol_tau);
         }
         if (attn_cb) {
             return attn_cb(qkv_bf16, out_bf16, M, num_heads, stream, attn_ctx);
@@ -2352,7 +2374,7 @@ struct FditFlux3Engine {
             if (out_lse_log2 != nullptr) {
                 return fdit_detail::sage_attn_qkv_lse_bf16(
                     qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, 1, sol_tau, sparge_k_sim,
-                    out_lse_log2, stream);
+                    out_lse_log2, stream, d_sol_tau);
             }
             return fdit_detail::sage_attn_qkv_devtau_bf16(
                 qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, 1, sol_tau, sparge_k_sim, d_sol_tau, stream);
@@ -2361,7 +2383,7 @@ struct FditFlux3Engine {
         if (out_lse_log2 != nullptr) {
             return fdit_detail::sage_attn_qkv_lse_bf16(
                 qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, use_sol, sol_tau, 0.0f,
-                out_lse_log2, stream);
+                out_lse_log2, stream, d_sol_tau);
         }
         return fdit_detail::sage_attn_qkv_devtau_bf16(
             qkv_bf16, out_bf16, d_sage_ws, sage_ws_bytes, M, num_heads, use_sol, sol_tau, 0.0f, d_sol_tau, stream);
@@ -2415,6 +2437,11 @@ struct FditFlux3Engine {
         const size_t hb = static_cast<size_t>(H) * 2u;
         const uint8_t* im = static_cast<const uint8_t*>(d_mod_ei); /* [6*H]: sft1,scl1,gt1,sft2,scl2,gt2 */
         const uint8_t* tm = static_cast<const uint8_t*>(d_mod_et);
+        /* Stage B Wave 2B-1: token-chunked SwiGLU MLP. d_mlp holds min(n_tot, kMlpChunkRows) rows;
+         * any MLP stage with M > kMlpChunkRows runs in exact per-chunk loops reusing d_mlp[0..chunk)
+         * (At 1024^2 n_img=4096 & n_txt=512 <= kMlpChunkRows -> single chunk, 0% overhead!). */
+        const bool img_mlp_chunked = (n_img > kMlpChunkRows);
+        const bool txt_mlp_chunked = (n_txt > kMlpChunkRows);
         uint8_t* qkv_img = static_cast<uint8_t*>(d_qkv) + static_cast<size_t>(n_txt) * (3u * hb);
         const uint8_t* attn_img = static_cast<const uint8_t*>(d_attn) + static_cast<size_t>(n_txt) * hb;
         cudaError_t e;
@@ -2433,8 +2460,11 @@ struct FditFlux3Engine {
         float* nag_lse_pos = nullptr;
         if (nag_on && attn_cb == nullptr && d_mlp != nullptr) {
             const size_t joint_b = (static_cast<size_t>(n_tot) * static_cast<size_t>(num_heads) * sizeof(float) + 255u) & ~size_t(255u);
-            nag_lse_joint = static_cast<float*>(d_mlp);
-            nag_lse_pos = reinterpret_cast<float*>(static_cast<uint8_t*>(d_mlp) + joint_b);
+            /* Guard: d_mlp is now capped at kMlpChunkRows rows — only reuse it for LSE when it fits. */
+            if (2u * joint_b <= d_mlp_bytes) {
+                nag_lse_joint = static_cast<float*>(d_mlp);
+                nag_lse_pos = reinterpret_cast<float*>(static_cast<uint8_t*>(d_mlp) + joint_b);
+            }
         }
         if (kv_ref == nullptr && !nag_on && can_fuse_rope_kmean()) {
             e = fdit_detail::qknorm_rope_4d_qkv_sage_stats_bf16(
@@ -2481,8 +2511,17 @@ struct FditFlux3Engine {
                 if (e == cudaSuccess) e = fdit_flash_attn_qkv_bf16(d_nag_qkv, d_nag_attn, nn, num_heads, stream);
                 if (e == cudaSuccess) e = run_quant_linear_bf16(d_nag_attn, blk.txt_proj, nullptr, d_out, nn, stream);
                 if (e == cudaSuccess) e = fdit_gated_residual_add_bf16(d_nag_txt_states, d_out, tm + 2u * hb, nn, H, stream);
-                if (e == cudaSuccess) e = run_adaln_linear_bf16(d_nag_txt_states, tm + 4u * hb, tm + 3u * hb, d_out, blk.txt_mlp0, nullptr, d_mlp, nn, stream);
-                if (e == cudaSuccess) e = run_swiglu_linear_bf16(d_mlp, blk.txt_mlp2, nullptr, d_out, nn, stream);
+                if (nn > kMlpChunkRows) {
+                    /* Chunked NAG txt MLP (nv_1pass already suppressed above -> exact 2-pass per chunk). */
+                    for (int32_t r0 = 0; r0 < nn; r0 += kMlpChunkRows) {
+                        const int32_t chunk = ((nn - r0) < kMlpChunkRows) ? (nn - r0) : kMlpChunkRows;
+                        if (e == cudaSuccess) e = run_adaln_linear_bf16(static_cast<const uint8_t*>(d_nag_txt_states) + static_cast<size_t>(r0) * hb, tm + 4u * hb, tm + 3u * hb, d_ada_tmp, blk.txt_mlp0, nullptr, d_mlp, chunk, stream);
+                        if (e == cudaSuccess) e = run_swiglu_linear_bf16(d_mlp, blk.txt_mlp2, nullptr, static_cast<uint8_t*>(d_out) + static_cast<size_t>(r0) * hb, chunk, stream);
+                    }
+                } else {
+                    if (e == cudaSuccess) e = run_adaln_linear_bf16(d_nag_txt_states, tm + 4u * hb, tm + 3u * hb, d_out, blk.txt_mlp0, nullptr, d_mlp, nn, stream);
+                    if (e == cudaSuccess) e = run_swiglu_linear_bf16(d_mlp, blk.txt_mlp2, nullptr, d_out, nn, stream);
+                }
                 if (e == cudaSuccess) e = fdit_gated_residual_add_bf16(d_nag_txt_states, d_out, tm + 5u * hb, nn, H, stream);
             }
             nv_1pass_active = saved_1p_act;
@@ -2493,7 +2532,7 @@ struct FditFlux3Engine {
         /* 4. Image proj + MLP (SwiGLU) */
         e = run_quant_linear_bf16(attn_img, blk.img_proj, nullptr, d_out, n_img, stream);
         if (e != cudaSuccess) return e;
-        if (!no_fuse_res_adaln() && nv_1pass_active && d_nv_layer_ts &&
+        if (!img_mlp_chunked && !no_fuse_res_adaln() && nv_1pass_active && d_nv_layer_ts &&
             blk.img_mlp0.kind == QuantKind::kNvfp4 && blk.img_mlp0.nv_slot >= 0 && blk.img_mlp0.nv_slot < nvfp4_count &&
             (H >> 4) <= 256 && (H & 63) == 0) {
             const float* ts_p = d_nv_layer_ts + blk.img_mlp0.nv_slot;
@@ -2508,18 +2547,35 @@ struct FditFlux3Engine {
         } else {
             e = fdit_gated_residual_add_bf16(d_img_tok, d_out, im + 2u * hb, n_img, H, stream);
             if (e != cudaSuccess) return e;
-            e = run_adaln_linear_bf16(d_img_tok, im + 4u * hb, im + 3u * hb, d_out, blk.img_mlp0, nullptr, d_mlp, n_img, stream);
+            if (img_mlp_chunked) {
+                /* Invariant 3: exact 2-pass per-chunk dynamic scale (nv_1pass suppressed -> no layer_ts
+                 * overwrite by the tail chunk; zero FP4 clipping on 2048^2+). */
+                Nv1PassSuppress sup{this};
+                for (int32_t r0 = 0; r0 < n_img; r0 += kMlpChunkRows) {
+                    const int32_t chunk = ((n_img - r0) < kMlpChunkRows) ? (n_img - r0) : kMlpChunkRows;
+                    e = run_adaln_linear_bf16(static_cast<const uint8_t*>(d_img_tok) + static_cast<size_t>(r0) * hb,
+                                              im + 4u * hb, im + 3u * hb, d_ada_tmp, blk.img_mlp0, nullptr, d_mlp, chunk, stream);
+                    if (e != cudaSuccess) return e;
+                    e = run_swiglu_linear_bf16(d_mlp, blk.img_mlp2, nullptr,
+                                               static_cast<uint8_t*>(d_out) + static_cast<size_t>(r0) * hb, chunk, stream);
+                    if (e != cudaSuccess) return e;
+                }
+            } else {
+                e = run_adaln_linear_bf16(d_img_tok, im + 4u * hb, im + 3u * hb, d_out, blk.img_mlp0, nullptr, d_mlp, n_img, stream);
+            }
         }
         if (e != cudaSuccess) return e;
-        e = run_swiglu_linear_bf16(d_mlp, blk.img_mlp2, nullptr, d_out, n_img, stream);
-        if (e != cudaSuccess) return e;
+        if (!img_mlp_chunked) {
+            e = run_swiglu_linear_bf16(d_mlp, blk.img_mlp2, nullptr, d_out, n_img, stream);
+            if (e != cudaSuccess) return e;
+        }
         e = fdit_gated_residual_add_bf16(d_img_tok, d_out, im + 5u * hb, n_img, H, stream);
         if (e != cudaSuccess) return e;
 
         /* 5. Text proj + MLP (SwiGLU) */
         e = run_quant_linear_bf16(d_attn, blk.txt_proj, nullptr, d_out, n_txt, stream);
         if (e != cudaSuccess) return e;
-        if (!no_fuse_res_adaln() && nv_1pass_active && d_nv_layer_ts &&
+        if (!txt_mlp_chunked && !no_fuse_res_adaln() && nv_1pass_active && d_nv_layer_ts &&
             blk.txt_mlp0.kind == QuantKind::kNvfp4 && blk.txt_mlp0.nv_slot >= 0 && blk.txt_mlp0.nv_slot < nvfp4_count &&
             (H >> 4) <= 256 && (H & 63) == 0) {
             const float* ts_p = d_nv_layer_ts + blk.txt_mlp0.nv_slot;
@@ -2534,11 +2590,26 @@ struct FditFlux3Engine {
         } else {
             e = fdit_gated_residual_add_bf16(d_txt_states, d_out, tm + 2u * hb, n_txt, H, stream);
             if (e != cudaSuccess) return e;
-            e = run_adaln_linear_bf16(d_txt_states, tm + 4u * hb, tm + 3u * hb, d_out, blk.txt_mlp0, nullptr, d_mlp, n_txt, stream);
+            if (txt_mlp_chunked) {
+                Nv1PassSuppress sup{this};
+                for (int32_t r0 = 0; r0 < n_txt; r0 += kMlpChunkRows) {
+                    const int32_t chunk = ((n_txt - r0) < kMlpChunkRows) ? (n_txt - r0) : kMlpChunkRows;
+                    e = run_adaln_linear_bf16(static_cast<const uint8_t*>(d_txt_states) + static_cast<size_t>(r0) * hb,
+                                              tm + 4u * hb, tm + 3u * hb, d_ada_tmp, blk.txt_mlp0, nullptr, d_mlp, chunk, stream);
+                    if (e != cudaSuccess) return e;
+                    e = run_swiglu_linear_bf16(d_mlp, blk.txt_mlp2, nullptr,
+                                               static_cast<uint8_t*>(d_out) + static_cast<size_t>(r0) * hb, chunk, stream);
+                    if (e != cudaSuccess) return e;
+                }
+            } else {
+                e = run_adaln_linear_bf16(d_txt_states, tm + 4u * hb, tm + 3u * hb, d_out, blk.txt_mlp0, nullptr, d_mlp, n_txt, stream);
+            }
         }
         if (e != cudaSuccess) return e;
-        e = run_swiglu_linear_bf16(d_mlp, blk.txt_mlp2, nullptr, d_out, n_txt, stream);
-        if (e != cudaSuccess) return e;
+        if (!txt_mlp_chunked) {
+            e = run_swiglu_linear_bf16(d_mlp, blk.txt_mlp2, nullptr, d_out, n_txt, stream);
+            if (e != cudaSuccess) return e;
+        }
         return fdit_gated_residual_add_bf16(d_txt_states, d_out, tm + 5u * hb, n_txt, H, stream);
     }
 
@@ -2554,6 +2625,10 @@ struct FditFlux3Engine {
         const size_t hb = static_cast<size_t>(H) * 2u;
         const uint8_t* sm = static_cast<const uint8_t*>(d_mod_si); /* [3*H]: shift, scale, gate */
         cudaError_t e;
+        /* Stage B Wave 2B-1: token-chunked SwiGLU MLP. d_mlp holds min(n_tot, kMlpChunkRows) rows;
+         * when n_tot > kMlpChunkRows the lin1_mlp GEMM is deferred into a post-attention per-chunk loop
+         * that re-produces d_mlp[0..chunk) and immediately consumes it via lin2 concat_swiglu. */
+        const bool mlp_chunked = (n_tot > kMlpChunkRows);
 
         if (blk.lin1_qkv.kind == QuantKind::kNvfp4) {
             /* lin1_qkv & lin1_mlp are sliced from the same linear1 -> share 1x quant! (d_out is dead!) */
@@ -2574,8 +2649,10 @@ struct FditFlux3Engine {
                 if (e != cudaSuccess) return e;
                 e = run_nvfp4_gemm(blk.lin1_qkv, nullptr, d_qkv, n_tot, stream, ts_p);
                 if (e != cudaSuccess) return e;
-                e = run_nvfp4_gemm(blk.lin1_mlp, nullptr, d_mlp, n_tot, stream, ts_p);
-                if (e != cudaSuccess) return e;
+                if (!mlp_chunked) {
+                    e = run_nvfp4_gemm(blk.lin1_mlp, nullptr, d_mlp, n_tot, stream, ts_p);
+                    if (e != cudaSuccess) return e;
+                }
             } else {
                 const float* ts_p = d_nv_ts;
                 if (consume_prev_res) {
@@ -2591,21 +2668,25 @@ struct FditFlux3Engine {
                 if (e != cudaSuccess) return e;
                 e = run_nvfp4_gemm(blk.lin1_qkv, nullptr, d_qkv, n_tot, stream, ts_p);
                 if (e != cudaSuccess) return e;
-                e = run_nvfp4_gemm(blk.lin1_mlp, nullptr, d_mlp, n_tot, stream, ts_p);
-                if (e != cudaSuccess) return e;
+                if (!mlp_chunked) {
+                    e = run_nvfp4_gemm(blk.lin1_mlp, nullptr, d_mlp, n_tot, stream, ts_p);
+                    if (e != cudaSuccess) return e;
+                }
             }
         } else {
             e = fdit_adaln_convrot_quant_i8_bf16(d_x_joint, sm + hb, sm, d_xq, d_xsc, n_tot, H, 1e-6f, stream);
             if (e != cudaSuccess) return e;
             e = run_i8_linear(d_xq, d_xsc, blk.lin1_qkv, nullptr, d_qkv, n_tot, stream);
             if (e != cudaSuccess) return e;
-            e = run_i8_linear(d_xq, d_xsc, blk.lin1_mlp, nullptr, d_mlp, n_tot, stream);
-            if (e != cudaSuccess) return e;
+            if (!mlp_chunked) {
+                e = run_i8_linear(d_xq, d_xsc, blk.lin1_mlp, nullptr, d_mlp, n_tot, stream);
+                if (e != cudaSuccess) return e;
+            }
         }
         /* K-22b2: fuse [0..H) NVFP4 1-pass quant directly into sage_attn_int8_kernel for FLUX.2 single
          * blocks, then quantize only [H..H+mlp_h) SwiGLU (skips 4.15 GB of d_attn BF16 write+read!). */
         const bool fuse_f2_attn_fp4 =
-            !force_keep_attn && kv_ref == nullptr &&
+            !force_keep_attn && kv_ref == nullptr && !mlp_chunked &&
             !no_fuse_attn_nvfp4() && !attn_cb && !eraser_attn_fire && attn_mode != FDIT_ATTN_BF16_FA2 &&
             d_sage_ws != nullptr && nv_1pass_active && d_nv_layer_ts != nullptr &&
             blk.lin2.kind == QuantKind::kNvfp4 &&
@@ -2652,7 +2733,52 @@ struct FditFlux3Engine {
                 e = run_attn(d_qkv, d_attn, n_tot, is_boundary_block, stream, /*prestats=*/false, kv_ref, n_ref);
             }
             if (e != cudaSuccess) return e;
-            if (blk.lin2.kind == QuantKind::kNvfp4) {
+            if (mlp_chunked) {
+                /* Stage B Wave 2B-1 chunked MLP loop: per chunk re-produce d_mlp[0..chunk) via lin1_mlp
+                 * (Invariant 2: NEVER read unwritten d_out — re-quantize from d_x_joint which already holds
+                 * the consumed residual; never overwrite lin1_qkv.nv_slot) then consume it via lin2
+                 * concat_swiglu (Invariant 3: exact 2-pass per-chunk dynamic scale -> zero FP4 clipping). */
+                for (int32_t r0 = 0; r0 < n_tot; r0 += kMlpChunkRows) {
+                    const int32_t chunk = ((n_tot - r0) < kMlpChunkRows) ? (n_tot - r0) : kMlpChunkRows;
+                    const __nv_bfloat16* xj = static_cast<const __nv_bfloat16*>(d_x_joint) + static_cast<size_t>(r0) * H;
+                    if (blk.lin1_qkv.kind == QuantKind::kNvfp4) {
+                        if (nv_1pass_active && d_nv_layer_ts && blk.lin1_qkv.nv_slot >= 0 && blk.lin1_qkv.nv_slot < nvfp4_count) {
+                            const float* ts_p = d_nv_layer_ts + blk.lin1_qkv.nv_slot;
+                            e = fdit_adaln_nvfp4_quant_1pass_bf16(
+                                xj, sm + hb, sm, nullptr, nullptr, chunk, blk.lin1_qkv.smooth_inv,
+                                d_xq, d_nv_bs, ts_p, chunk, H, 1e-6f, stream);
+                            if (e != cudaSuccess) return e;
+                            e = run_nvfp4_gemm(blk.lin1_mlp, nullptr, d_mlp, chunk, stream, ts_p);
+                        } else {
+                            e = fdit_adaln_bf16(xj, sm + hb, sm, d_ada_tmp, chunk, H, 1e-6f, stream);
+                            if (e != cudaSuccess) return e;
+                            const float* ts_p = d_nv_ts;
+                            e = quant_nvfp4_slot(d_ada_tmp, blk.lin1_qkv.smooth_inv, -1, chunk, H, stream, ts_p);
+                            if (e != cudaSuccess) return e;
+                            e = run_nvfp4_gemm(blk.lin1_mlp, nullptr, d_mlp, chunk, stream, ts_p);
+                        }
+                    } else {
+                        e = fdit_adaln_convrot_quant_i8_bf16(
+                            static_cast<const uint8_t*>(d_x_joint) + static_cast<size_t>(r0) * hb,
+                            sm + hb, sm, d_xq, d_xsc, chunk, H, 1e-6f, stream);
+                        if (e != cudaSuccess) return e;
+                        e = run_i8_linear(d_xq, d_xsc, blk.lin1_mlp, nullptr, d_mlp, chunk, stream);
+                    }
+                    if (e != cudaSuccess) return e;
+                    const uint8_t* attn_p = static_cast<const uint8_t*>(d_attn) + static_cast<size_t>(r0) * hb;
+                    uint8_t* out_p = static_cast<uint8_t*>(d_out) + static_cast<size_t>(r0) * hb;
+                    if (blk.lin2.kind == QuantKind::kNvfp4) {
+                        e = fdit_concat_swiglu_nvfp4_quant_bf16(attn_p, d_mlp, blk.lin2.smooth_inv, d_xq, d_nv_bs, d_nv_ts, chunk, H, mlp_h, stream);
+                        if (e != cudaSuccess) return e;
+                        e = run_nvfp4_gemm(blk.lin2, nullptr, out_p, chunk, stream, d_nv_ts);
+                    } else {
+                        e = fdit_concat_swiglu_convrot_quant_i8_bf16(attn_p, d_mlp, d_xq, d_xsc, chunk, H, mlp_h, stream);
+                        if (e != cudaSuccess) return e;
+                        e = run_i8_linear(d_xq, d_xsc, blk.lin2, nullptr, out_p, chunk, stream);
+                    }
+                    if (e != cudaSuccess) return e;
+                }
+            } else if (blk.lin2.kind == QuantKind::kNvfp4) {
                 const float* ts_p = d_nv_ts;
                 if (nv_1pass_active && d_nv_layer_ts && blk.lin2.nv_slot >= 0 && blk.lin2.nv_slot < nvfp4_count) {
                     ts_p = d_nv_layer_ts + blk.lin2.nv_slot;
@@ -2733,10 +2859,27 @@ struct FditFlux3Engine {
         if (e != cudaSuccess) return e;
         e = fdit_gated_residual_add_bf16(d_img_tok, d_out, im + 2u * hb, n_ref, H, stream);
         if (e != cudaSuccess) return e;
-        e = run_adaln_linear_bf16(d_img_tok, im + 4u * hb, im + 3u * hb, d_out, blk.img_mlp0, nullptr, d_mlp, n_ref, stream);
-        if (e != cudaSuccess) return e;
-        e = run_swiglu_linear_bf16(d_mlp, blk.img_mlp2, nullptr, d_out, n_ref, stream);
-        if (e != cudaSuccess) return e;
+        if (n_ref > kMlpChunkRows) {
+            /* Stage B Wave 2B-1: token-chunked SwiGLU MLP (d_mlp holds only kMlpChunkRows rows).
+             * Invariant 3: exact 2-pass per-chunk dynamic scales -> zero FP4 clipping. */
+            Nv1PassSuppress sup{this};
+            for (int32_t r0 = 0; r0 < n_ref; r0 += kMlpChunkRows) {
+                const int32_t chunk = ((n_ref - r0) < kMlpChunkRows) ? (n_ref - r0) : kMlpChunkRows;
+                e = run_adaln_linear_bf16(static_cast<const uint8_t*>(d_img_tok) + static_cast<size_t>(r0) * hb,
+                                          im + 4u * hb, im + 3u * hb,
+                                          static_cast<uint8_t*>(d_out) + static_cast<size_t>(r0) * hb,
+                                          blk.img_mlp0, nullptr, d_mlp, chunk, stream);
+                if (e != cudaSuccess) return e;
+                e = run_swiglu_linear_bf16(d_mlp, blk.img_mlp2, nullptr,
+                                           static_cast<uint8_t*>(d_out) + static_cast<size_t>(r0) * hb, chunk, stream);
+                if (e != cudaSuccess) return e;
+            }
+        } else {
+            e = run_adaln_linear_bf16(d_img_tok, im + 4u * hb, im + 3u * hb, d_out, blk.img_mlp0, nullptr, d_mlp, n_ref, stream);
+            if (e != cudaSuccess) return e;
+            e = run_swiglu_linear_bf16(d_mlp, blk.img_mlp2, nullptr, d_out, n_ref, stream);
+            if (e != cudaSuccess) return e;
+        }
         return fdit_gated_residual_add_bf16(d_img_tok, d_out, im + 5u * hb, n_ref, H, stream);
     }
 
@@ -2758,16 +2901,18 @@ struct FditFlux3Engine {
             if (e != cudaSuccess) return e;
             e = run_nvfp4_gemm(blk.lin1_qkv, nullptr, d_qkv, n_ref, stream, ts_p);
             if (e != cudaSuccess) return e;
-            if (!is_last) {
+            if (!is_last && n_ref <= kMlpChunkRows) {
                 e = run_nvfp4_gemm(blk.lin1_mlp, nullptr, d_mlp, n_ref, stream, ts_p);
                 if (e != cudaSuccess) return e;
             }
+            /* n_ref > kMlpChunkRows: lin1_mlp is deferred into the post-attn per-chunk loop below
+             * (d_mlp holds only kMlpChunkRows rows -> a pre-attn loop would overwrite earlier chunks). */
         } else {
             e = fdit_adaln_convrot_quant_i8_bf16(d_x_joint, sm + hb, sm, d_xq, d_xsc, n_ref, H, 1e-6f, stream);
             if (e != cudaSuccess) return e;
             e = run_i8_linear(d_xq, d_xsc, blk.lin1_qkv, nullptr, d_qkv, n_ref, stream);
             if (e != cudaSuccess) return e;
-            if (!is_last) {
+            if (!is_last && n_ref <= kMlpChunkRows) {
                 e = run_i8_linear(d_xq, d_xsc, blk.lin1_mlp, nullptr, d_mlp, n_ref, stream);
                 if (e != cudaSuccess) return e;
             }
@@ -2808,7 +2953,42 @@ struct FditFlux3Engine {
             e = fdit_sage_attn_qkv_bf16(d_qkv, d_attn, d_sage_ws, sage_ws_bytes, n_ref, num_heads, 0, 0.0f, stream);
         }
         if (e != cudaSuccess) return e;
-        if (blk.lin2.kind == QuantKind::kNvfp4) {
+        if (n_ref > kMlpChunkRows && !is_last) {
+            /* Stage B Wave 2B-1: token-chunked lin1_mlp + lin2 concat_swiglu — per chunk re-produce
+             * d_mlp[0..chunk) via a fresh AdaLN+quant of rows [r0..r0+chunk) (plain 2-pass per-chunk
+             * dynamic scales -> zero FP4 clipping), then consume it via lin2. */
+            for (int32_t r0 = 0; r0 < n_ref; r0 += kMlpChunkRows) {
+                const int32_t chunk = ((n_ref - r0) < kMlpChunkRows) ? (n_ref - r0) : kMlpChunkRows;
+                const uint8_t* attn_p = static_cast<const uint8_t*>(d_attn) + static_cast<size_t>(r0) * hb;
+                uint8_t* out_p = static_cast<uint8_t*>(d_out) + static_cast<size_t>(r0) * hb;
+                if (blk.lin1_qkv.kind == QuantKind::kNvfp4) {
+                    const __nv_bfloat16* xj = static_cast<const __nv_bfloat16*>(d_x_joint) + static_cast<size_t>(r0) * H;
+                    e = fdit_adaln_bf16(xj, sm + hb, sm, out_p, chunk, H, 1e-6f, stream);
+                    if (e != cudaSuccess) return e;
+                    const float* qts = d_nv_ts;
+                    e = quant_nvfp4_slot(out_p, blk.lin1_qkv.smooth_inv, -1, chunk, H, stream, qts);
+                    if (e != cudaSuccess) return e;
+                    e = run_nvfp4_gemm(blk.lin1_mlp, nullptr, d_mlp, chunk, stream, d_nv_ts);
+                } else {
+                    e = fdit_adaln_convrot_quant_i8_bf16(
+                        static_cast<const uint8_t*>(d_x_joint) + static_cast<size_t>(r0) * hb,
+                        sm + hb, sm, d_xq, d_xsc, chunk, H, 1e-6f, stream);
+                    if (e != cudaSuccess) return e;
+                    e = run_i8_linear(d_xq, d_xsc, blk.lin1_mlp, nullptr, d_mlp, chunk, stream);
+                }
+                if (e != cudaSuccess) return e;
+                if (blk.lin2.kind == QuantKind::kNvfp4) {
+                    e = fdit_concat_swiglu_nvfp4_quant_bf16(attn_p, d_mlp, blk.lin2.smooth_inv, d_xq, d_nv_bs, d_nv_ts, chunk, H, mlp_h, stream);
+                    if (e != cudaSuccess) return e;
+                    e = run_nvfp4_gemm(blk.lin2, nullptr, out_p, chunk, stream, d_nv_ts);
+                } else {
+                    e = fdit_concat_swiglu_convrot_quant_i8_bf16(attn_p, d_mlp, d_xq, d_xsc, chunk, H, mlp_h, stream);
+                    if (e != cudaSuccess) return e;
+                    e = run_i8_linear(d_xq, d_xsc, blk.lin2, nullptr, out_p, chunk, stream);
+                }
+                if (e != cudaSuccess) return e;
+            }
+        } else if (blk.lin2.kind == QuantKind::kNvfp4) {
             e = fdit_concat_swiglu_nvfp4_quant_bf16(d_attn, d_mlp, blk.lin2.smooth_inv, d_xq, d_nv_bs, d_nv_ts, n_ref, H, mlp_h, stream);
             if (e != cudaSuccess) return e;
             e = run_nvfp4_gemm(blk.lin2, nullptr, d_out, n_ref, stream, d_nv_ts);
@@ -2853,6 +3033,10 @@ struct FditFlux3Engine {
         cudaError_t e = cudaSuccess;
         const bool qkv_fp4 = (blk.qkv.kind == QuantKind::kNvfp4);
         const bool mlp_fp4 = (blk.mlp_in.kind == QuantKind::kNvfp4);
+        /* Stage B Wave 2B-1: token-chunked SwiGLU MLP — d_mlp holds only min(n_tot, kMlpChunkRows) rows.
+         * When M > kMlpChunkRows the mlp_in GEMM is deferred into the post-attention per-chunk loop at
+         * step 6 (span-aware modulation + exact 2-pass per-chunk NVFP4 scales). */
+        const bool mlp_chunked = (M > kMlpChunkRows);
         if (!qkv_fp4 && !mlp_fp4) {
             e = fdit_adaln_convrot_quant_i8_bf16(x_bf16, scale0, shift0, d_xq, d_xsc, span0_len, H, 1e-6f, stream);
             if (e != cudaSuccess) return e;
@@ -2874,8 +3058,10 @@ struct FditFlux3Engine {
             }
             e = run_i8_linear(d_xq, d_xsc, blk.qkv, nullptr, d_qkv, M, stream);
             if (e != cudaSuccess) return e;
-            e = run_i8_linear(d_xq, d_xsc, blk.mlp_in, nullptr, d_mlp, M, stream);
-            if (e != cudaSuccess) return e;
+            if (!mlp_chunked) {
+                e = run_i8_linear(d_xq, d_xsc, blk.mlp_in, nullptr, d_mlp, M, stream);
+                if (e != cudaSuccess) return e;
+            }
         } else if (!has_s2 && qkv_fp4 && mlp_fp4 && blk.shared_in_nvfp4_smooth &&
                    nv_1pass_active && d_nv_layer_ts && blk.qkv.nv_slot >= 0 && blk.qkv.nv_slot < nvfp4_count) {
             /* Fused AdaLN + NVFP4 1-pass quant: 1 kernel launch replacing 3! */
@@ -2899,8 +3085,10 @@ struct FditFlux3Engine {
             if (e != cudaSuccess) return e;
             e = run_nvfp4_gemm(blk.qkv, nullptr, d_qkv, M, stream, ts_p);
             if (e != cudaSuccess) return e;
-            e = run_nvfp4_gemm(blk.mlp_in, nullptr, d_mlp, M, stream, ts_p);
-            if (e != cudaSuccess) return e;
+            if (!mlp_chunked) {
+                e = run_nvfp4_gemm(blk.mlp_in, nullptr, d_mlp, M, stream, ts_p);
+                if (e != cudaSuccess) return e;
+            }
         } else {
             /* d_out [M, H] is 100% dead at start of block -> zero extra VRAM for AdaLN output! */
             const bool fuse_prev = consume_prev_res && !has_s2;
@@ -2959,13 +3147,17 @@ struct FditFlux3Engine {
                 if (e != cudaSuccess) return e;
                 e = run_nvfp4_gemm(blk.qkv, nullptr, d_qkv, M, stream, ts_p);
                 if (e != cudaSuccess) return e;
-                e = run_nvfp4_gemm(blk.mlp_in, nullptr, d_mlp, M, stream, ts_p);
-                if (e != cudaSuccess) return e;
+                if (!mlp_chunked) {
+                    e = run_nvfp4_gemm(blk.mlp_in, nullptr, d_mlp, M, stream, ts_p);
+                    if (e != cudaSuccess) return e;
+                }
             } else {
                 e = run_quant_linear_bf16(d_out, blk.qkv, nullptr, d_qkv, M, stream);
                 if (e != cudaSuccess) return e;
-                e = run_quant_linear_bf16(d_out, blk.mlp_in, nullptr, d_mlp, M, stream);
-                if (e != cudaSuccess) return e;
+                if (!mlp_chunked) {
+                    e = run_quant_linear_bf16(d_out, blk.mlp_in, nullptr, d_mlp, M, stream);
+                    if (e != cudaSuccess) return e;
+                }
             }
         }
 
@@ -3026,8 +3218,41 @@ struct FditFlux3Engine {
         }
 
         /* 6. mlp_out: Fused SwiGLU+Quant -> GEMM + fused in-place residual (+ d_out) */
-        e = run_swiglu_linear_bf16(d_mlp, blk.mlp_out, d_out, d_out, M, stream);
-        if (e != cudaSuccess) return e;
+        if (mlp_chunked) {
+            /* Stage B Wave 2B-1: token-chunked SwiGLU MLP — each chunk re-produces d_mlp[0..chunk)
+             * (AdaLN + quant + mlp_in GEMM with span-aware modulation via d_ada_tmp) and immediately
+             * consumes it via SwiGLU + mlp_out GEMM into d_out[r0..). Invariant 3: Nv1PassSuppress
+             * forces exact 2-pass per-chunk dynamic scales (zero FP4 clipping on 2048^2+). */
+            Nv1PassSuppress sup{this};
+            int32_t r0 = 0;
+            while (r0 < M) {
+                int32_t span_end; const void* sc; const void* sh;
+                if (r0 < span0_len) {
+                    span_end = span0_len; sc = scale0; sh = shift0;
+                } else if (s1_len > 0 && r0 < s2_off) {
+                    const uint8_t* m1 = static_cast<const uint8_t*>(mod1_bf16);
+                    span_end = s2_off; sc = m1 + h_bytes; sh = m1;
+                } else {
+                    const uint8_t* m2 = static_cast<const uint8_t*>(mod2_bf16);
+                    span_end = M;
+                    sc = (m2 != nullptr) ? (m2 + h_bytes) : scale0;
+                    sh = (m2 != nullptr) ? static_cast<const void*>(m2) : shift0;
+                }
+                int32_t chunk = span_end - r0;
+                if (chunk > kMlpChunkRows) chunk = kMlpChunkRows;
+                e = run_adaln_linear_bf16(static_cast<const uint8_t*>(x_bf16) + static_cast<size_t>(r0) * h_bytes,
+                                          sc, sh, d_ada_tmp, blk.mlp_in, nullptr, d_mlp, chunk, stream);
+                if (e != cudaSuccess) return e;
+                e = run_swiglu_linear_bf16(d_mlp, blk.mlp_out,
+                                           static_cast<uint8_t*>(d_out) + static_cast<size_t>(r0) * h_bytes,
+                                           static_cast<uint8_t*>(d_out) + static_cast<size_t>(r0) * h_bytes, chunk, stream);
+                if (e != cudaSuccess) return e;
+                r0 += chunk;
+            }
+        } else {
+            e = run_swiglu_linear_bf16(d_mlp, blk.mlp_out, d_out, d_out, M, stream);
+            if (e != cudaSuccess) return e;
+        }
 
         if (defer_res) return cudaSuccess;
 
@@ -4545,7 +4770,7 @@ FDIT_API int32_t fdit_flux3_forward(
         const StepGraphKey cur_gkey{
             lat_h, lat_w, txt_len, eng->attn_mode,
             float_bits(eng->sparge_k_sim),
-            eng->sol_keep_boundary ? 1 : 0, want_nv_1pass ? 1 : 0, cur_fuse_flags,
+            eng->sol_keep_boundary ? 1 : 0, want_nv_1pass ? 1 : 0,
             (eng->arch == FDIT_ARCH_FLUX2) ? (eng->ref_n_tok > 0 ? eng->ref_n_tok : eng->f2_bidir_ref_n_tok) : eng->f3_ref_n_tok,
             (eng->arch == FDIT_ARCH_FLUX2) ? eng->ref_kv_gen : eng->f3_ref_gen,
             eng->dype_enabled ? 1 : 0,
@@ -4554,7 +4779,9 @@ FDIT_API int32_t fdit_flux3_forward(
             concept_step_active ? 1 : 0,
             concept_step_active ? eng->concept_gen : 0ULL,
             eraser_step_active ? 1 : 0,
-            eraser_step_active ? eng->eraser_gen : 0ULL
+            eraser_step_active ? eng->eraser_gen : 0ULL,
+            cur_fuse_flags,
+            (eng->arch == FDIT_ARCH_FLUX2) ? eng->f2_bidir_ref_n_tok : 0   /* [P1-2] */
         };
         /* FM-36: joint attention layout for the eraser kernel (target img queries/keys, text keys,
          * aligned ref[0] keys). Early block groups override this right before their loops. */
@@ -4869,6 +5096,7 @@ FDIT_API int32_t fdit_flux3_forward(
             }
 
             auto f2_body = [&](cudaStream_t st) -> int32_t {
+                eng->eraser_attn_fire = false; /* top-of-body reset: graph replay never inherits a stale fire flag */
                 cudaError_t be = cudaMemcpyAsync(eng->d_txt_states, eng->d_txt_in_cache, txt_bytes, cudaMemcpyDeviceToDevice, st);
                 if (be != cudaSuccess) return -19;
                 if (eng->nag_enabled && eng->nag_n_neg > 0 && eng->d_nag_txt_cache && eng->d_nag_txt_states) {
@@ -5240,12 +5468,11 @@ FDIT_API int32_t fdit_flux3_forward(
             eng->cached_pos_rgen = eng->f3_ref_gen;
         }
 
-        /* 3. Text & image_cond early blocks (5x):
-         *    - Non-flow_map FLUX.3: run txt_in + 5x txt_mode_blocks once and cache d_txt_states.
-         *    - flow_map FLUX.3 SD: cache txt_in projection in d_txt_in_cache (so reuse_txt=1 with
-         *      txt_bf16=nullptr works on steps 1..N-1 and skips txt_in GEMM), then run 5x
-         *      txt_mode_blocks inside f3_body with the step's updated d_vec_zero (next_sigma) so
-         *      FDIT_CUDA_GRAPH=1 also captures flow_map steps cleanly! */
+        /* 3. Text & image_cond early blocks (5x): cached once on Base (!flow_map), re-modulated per step on Distilled!
+         *    flow_map FLUX.3 SD: cache txt_in projection in d_txt_in_cache (so reuse_txt=1 with
+         *    txt_bf16=nullptr works on steps 1..N-1 and skips txt_in GEMM), then run 5x
+         *    txt_mode_blocks inside f3_body with the step's updated d_vec_zero (next_sigma) so
+         *    FDIT_CUDA_GRAPH=1 also captures flow_map steps cleanly! */
         const bool need_txt = !reuse_txt || !eng->txt_cache_valid || eng->cached_txt_len != txt_len;
         const bool need_ref = (f3_n_ref > 0) && (eng->flow_map || !eng->f3_ref_states_valid);
         eng->last_txt_ms = 0.0;
@@ -5361,6 +5588,7 @@ FDIT_API int32_t fdit_flux3_forward(
         if (e != cudaSuccess) return -30;
 
         auto f3_body = [&](cudaStream_t st) -> int32_t {
+            eng->eraser_attn_fire = false; /* top-of-body reset: graph replay never inherits a stale fire flag */
             cudaError_t be = cudaSuccess;
             if (eng->flow_map) {
                 const size_t txt_in_bytes = static_cast<size_t>(txt_len) * static_cast<size_t>(eng->H) * 2u;
@@ -5383,6 +5611,9 @@ FDIT_API int32_t fdit_flux3_forward(
                     if (trc != 0) return trc;
                 }
             }
+            /* [P1-2] reset after the flow_map txt loop so per-block eraser taps never leak into
+             * the image/single blocks of the same step (belt-and-suspenders with top-of-body). */
+            eng->eraser_attn_fire = false;
             be = fdit_bf16_gemm_bf16(eng->lt, eng->d_patch_tmp, eng->emb_in_img.w, eng->d_img_tok,
                                      eng->lt_ws, eng->lt_ws_bytes, n_img, eng->H, eng->in_ch, st);
             if (be != cudaSuccess) return -31;
@@ -5894,7 +6125,6 @@ FDIT_API int32_t fdit_flux2_set_ref_latents(
             return -99;
         }
     }
-
     const int32_t n_dres = static_cast<int32_t>(engine->f2_double_blocks.size());
     const int32_t n_dst  = static_cast<int32_t>(engine->f2_double_streamed.size());
     const int32_t n_sres = static_cast<int32_t>(engine->f2_single_blocks.size());
@@ -6130,6 +6360,9 @@ FDIT_API void fdit_flux3_set_dype(
     engine->dype_reset_t  = (isfinite(reset_t) && reset_t > 0.0f && reset_t < 1.0f) ? reset_t : 0.35f;
 }
 
+/* [P2-2] NOTE: fdit_flux2_set_ref_untwist applies to causal KV mode only (Phase L-1a/S1-b ref KV
+ * bank untwist RoPE); it has NO effect in FDIT_FLUX2_REF_MODE=bidir mode, where ref tokens join
+ * the joint sequence with plain (scale*(ri+1), r, c, 0) positions and no KV bank exists. */
 FDIT_API void fdit_flux2_set_ref_untwist(
     FditFlux3Engine* engine,
     float beta,
@@ -6563,7 +6796,11 @@ FDIT_API int32_t fdit_flux3_concept_enable(
                     concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_qkv, cap_tok_sz * h3_b) ||
                     concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_attn, cap_tok_sz * h_b) ||
                     concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_out, cap_tok_sz * h_b) ||
-                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_mlp, cap_tok_sz * static_cast<size_t>(engine->mlp_h) * 4u) ||
+                    concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_mlp,
+                        std::min(cap_tok_sz, static_cast<size_t>(kMlpChunkRows)) * static_cast<size_t>(engine->mlp_h) * 4u) ||
+                    (engine->d_ada_tmp != nullptr &&
+                     concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_ada_tmp,
+                                         static_cast<size_t>(kMlpChunkRows) * h_b)) ||
                     concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_x_joint, cap_tok_sz * h_b) ||
                     concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_img_tok, static_cast<size_t>(engine->cap_img > 0 ? engine->cap_img : 0) * h_b) ||
                     concept_ptr_overlap(detached_txt_bf16, raw_b, engine->d_txt_states, cap_txt_sz * h_b)) {
@@ -7016,7 +7253,11 @@ FDIT_API int32_t fdit_flux3_eraser_enable(
             if (concept_ptr_overlap(mask_lat_f32, mb, engine->d_qkv, cap_tok_sz * h3_b) ||
                 concept_ptr_overlap(mask_lat_f32, mb, engine->d_attn, cap_tok_sz * h_b) ||
                 concept_ptr_overlap(mask_lat_f32, mb, engine->d_out, cap_tok_sz * h_b) ||
-                concept_ptr_overlap(mask_lat_f32, mb, engine->d_mlp, cap_tok_sz * static_cast<size_t>(engine->mlp_h) * 4u) ||
+                concept_ptr_overlap(mask_lat_f32, mb, engine->d_mlp,
+                    std::min(cap_tok_sz, static_cast<size_t>(kMlpChunkRows)) * static_cast<size_t>(engine->mlp_h) * 4u) ||
+                (engine->d_ada_tmp != nullptr &&
+                 concept_ptr_overlap(mask_lat_f32, mb, engine->d_ada_tmp,
+                                     static_cast<size_t>(kMlpChunkRows) * h_b)) ||
                 concept_ptr_overlap(mask_lat_f32, mb, engine->d_x_joint, cap_tok_sz * h_b) ||
                 concept_ptr_overlap(mask_lat_f32, mb, engine->d_img_tok, cap_img_sz * h_b)) {
                 return -2;

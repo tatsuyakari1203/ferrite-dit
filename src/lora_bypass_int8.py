@@ -123,14 +123,16 @@ def _addmm_into(dst: torch.Tensor, h: torch.Tensor, bt: torch.Tensor, row_offset
     Avoids materializing huge intermediate [N, 18432] BF16 delta tensors (~600-1200 MiB at 2MP!).
     """
     h_2d = h.reshape(-1, h.shape[-1])
-    if dst.is_contiguous():
+    # [P1-1] mixed-dtype guard: addmm_ requires mat1/mat2/dst to share dtype, so only take the
+    # in-place fast path when everything matches; otherwise cast the matmul result to dst.dtype.
+    if dst.is_contiguous() and h_2d.dtype == dst.dtype and bt.dtype == dst.dtype:
         dst_2d = dst.view(-1, nrows)
         if row_offset == 0 and row_len == nrows:
             dst_2d.addmm_(h_2d, bt)
         else:
             dst_2d[:, row_offset:row_offset + row_len].addmm_(h_2d, bt)
         return dst
-    delta = torch.matmul(h, bt)
+    delta = torch.matmul(h, bt).to(dst.dtype)
     if row_offset == 0 and row_len == nrows:
         return dst + delta
     dst[..., row_offset:row_offset + row_len].add_(delta)

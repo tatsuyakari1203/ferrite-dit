@@ -199,6 +199,7 @@ export interface DarkroomParamsDto {
   lut_active: boolean;
   engine_mode: EngineMode;
   elapsed_ms: number | null;
+  preview_png_b64?: string | null;
 }
 
 export interface GenerateResponse {
@@ -211,6 +212,10 @@ export interface GenerateResponse {
   darkroom: DarkroomParamsDto;
   prompt_cache: PromptCacheStats;
   message: string;
+  preview_png_b64?: string | null;
+  width?: number | null;
+  height?: number | null;
+  sha256?: string | null;
 }
 
 export interface LoraDryRunResponse {
@@ -252,6 +257,8 @@ export interface HistoryShot {
   engineMode: EngineMode;
   elapsedMs: number | null;
   note: string;
+  shotId?: string | null;
+  assetSha256?: string | null;
 }
 
 export interface ResolutionPreset {
@@ -410,4 +417,104 @@ export function createDefaultRecipe(): FerriteRecipe {
       },
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Wave 4A — unified networked `ferrite-server` `/v1/*` protocol types.
+// ---------------------------------------------------------------------------
+
+export type StudioTheme = 'dark' | 'light';
+
+export type ServerMode = 'local' | 'remote';
+
+export interface ServerConnectionConfig {
+  mode: ServerMode;
+  url: string;
+  apiKey: string;
+  label: string;
+}
+
+export interface VramInfo {
+  free_bytes: number;
+  total_bytes: number;
+  used_bytes: number;
+}
+
+export interface LoadedModelsSummary {
+  dit_path: string | null;
+  vae_path: string | null;
+  te_path: string | null;
+}
+
+export interface ShotStoreStats {
+  entries: number;
+  used_bytes: number;
+  max_bytes: number;
+}
+
+export interface ServerHealthV1 {
+  status: string;
+  version: string;
+  engine_mode: EngineMode;
+  tokenizer_mode: string;
+  auth_required: boolean;
+  queue_depth: number;
+  active_job_id: string | null;
+  vram: VramInfo | null;
+  loaded_models: LoadedModelsSummary | null;
+  prompt_cache: PromptCacheStats;
+  shot_store: ShotStoreStats | null;
+  uptime_s: number;
+}
+
+export interface StepProgress {
+  step: number;
+  total_steps: number;
+  sigma: number;
+  stage: string;
+  elapsed_ms: number;
+}
+
+export type JobKind = 'generate' | 'upscale' | 'minimax_h3' | 'lora_fold';
+
+export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface JobRecord {
+  id: string;
+  kind: JobKind;
+  status: JobStatus;
+  created_unix_ms: number;
+  started_unix_ms: number | null;
+  finished_unix_ms: number | null;
+  progress: StepProgress | null;
+  shot_id: string | null;
+  asset_sha256: string | null;
+  elapsed_ms: number | null;
+  result: unknown;
+  error: string | null;
+}
+
+export interface JobEvent {
+  job_id: string;
+  event_type: 'queued' | 'progress' | 'completed' | 'failed' | 'cancelled';
+  status: JobStatus;
+  progress: StepProgress | null;
+  shot_id: string | null;
+  asset_sha256: string | null;
+  elapsed_ms: number | null;
+  error: string | null;
+}
+
+export interface AssetMeta {
+  sha256: string;
+  bytes: number;
+  content_type: string;
+  url: string;
+}
+
+export interface UpscaleSettings {
+  target_width: number;
+  target_height: number;
+  color_fix: ColorFixMode;
+  seed: number;
 }

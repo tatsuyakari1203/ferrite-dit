@@ -16,6 +16,13 @@ interface PromptBarProps {
   onShoot: () => void;
 }
 
+const MODE_PRIMARY_LABEL: Record<StudioMode, string> = {
+  create: 'Generate',
+  edit_ref: 'Edit',
+  expand_inpaint: 'Inpaint',
+  upscale: 'Upscale',
+};
+
 const MODE_PLACEHOLDERS: Record<StudioMode, string> = {
   create: 'Describe light, lens, fabric, mood… (Enter to shoot, Shift+Enter for newline)',
   edit_ref: 'Describe the edit or new scene while keeping pinned reference identity locked…',
@@ -43,14 +50,14 @@ export function PromptBar({
     <div className="prompt-dock">
       {showNeg && (
         <div className="neg-row">
-          <span className="neg-label mono-num">NAG −</span>
+          <span className="neg-label mono-num">Exclude</span>
           <input
             type="text"
             className="neg-input"
             value={negativePrompt}
             onChange={(e) => onNegativeChange(e.target.value)}
             placeholder="airbrushed, waxy skin, oversharpened HDR…"
-            aria-label="Negative prompt (Normalized Attention Guidance)"
+            aria-label="Exclude list"
           />
         </div>
       )}
@@ -77,9 +84,9 @@ export function PromptBar({
               type="button"
               className={`mini-pill ${showNeg || negativePrompt ? 'is-on' : ''}`}
               onClick={() => setShowNeg((v) => !v)}
-              title="Toggle Normalized Attention Guidance negative prompt"
+              title="Toggle exclude list"
             >
-              Negative (NAG)
+              Exclude
             </button>
 
             <div className="seed-group mono-num" title="Deterministic RNG seed">
@@ -121,9 +128,9 @@ export function PromptBar({
             className="btn-shoot"
             disabled={isShooting}
             onClick={onShoot}
-            title="Generate shot (Enter)"
+            title={`${MODE_PRIMARY_LABEL[mode]} (Enter)`}
           >
-            <span>{isShooting ? 'Shooting…' : 'Shoot'}</span>
+            <span>{isShooting ? 'Working…' : MODE_PRIMARY_LABEL[mode]}</span>
             <kbd className="kbd-hint">↵</kbd>
           </button>
         </div>

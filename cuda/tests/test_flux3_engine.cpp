@@ -484,33 +484,6 @@ static inline bool cli_no_preload_vae() {
     return (e != nullptr && e[0] == '1' && e[1] == '\0');
 }
 
-enum ShiftMode {
-    kShiftAuto = 0,   /* flow_map=1 -> Flux3 ref shift (1.93586); flow_map=0 -> linear (preserves golden hashes) */
-    kShiftFlux2 = 1,  /* Flux2Scheduler empirical mu(seq, steps) */
-    kShiftFlux3 = 2,  /* ComfyUI Flux3 ModelSamplingFlux shift (mu = ln(6.93) = 1.93586) */
-    kShiftCustom = 3, /* Explicit --shift <mu> (0.0 forces unshifted linear even on flow_map=1) */
-};
-
-static double resolve_shift_mu(ShiftMode mode, float custom_mu, int32_t flow_map,
-                               int32_t lat_h, int32_t lat_w, int32_t steps) {
-    constexpr double kFlux3ShiftMu = 1.93586; /* ComfyUI supported_models.Flux3: mu = ln(6.93) */
-    if (mode == kShiftFlux2) {
-        const double seq = static_cast<double>(lat_h) * static_cast<double>(lat_w);
-        const double m200 = 0.00016927 * seq + 0.45666666;
-        const double m10  = 8.73809524e-05 * seq + 1.89833333;
-        return (seq > 4300.0) ? m200 : (((m200 - m10) / 190.0) * steps + (m200 - 200.0 * ((m200 - m10) / 190.0)));
-    }
-    if (mode == kShiftFlux3) return kFlux3ShiftMu;
-    if (mode == kShiftCustom) return static_cast<double>(custom_mu);
-    return (flow_map != 0) ? kFlux3ShiftMu : 0.0;
-}
-
-static inline float apply_flux_shift(float u, double mu) {
-    if (mu <= 0.0 || u <= 0.0f || u >= 1.0f) return u;
-    const double emu = exp(mu);
-    return static_cast<float>(emu / (emu + (1.0 / static_cast<double>(u) - 1.0)));
-}
-
 static bool parse_i32_csv_or_bin(const std::string& arg, std::vector<int32_t>& out) {
     out.clear();
     if (arg.empty()) return false;
@@ -562,6 +535,33 @@ static bool parse_u8_csv_or_bin(const std::string& arg, std::vector<uint8_t>& ou
     return !out.empty();
 }
 
+enum ShiftMode {
+    kShiftAuto = 0,   /* flow_map=1 -> Flux3 ref shift (1.93586); flow_map=0 -> linear (preserves golden hashes) */
+    kShiftFlux2 = 1,  /* Flux2Scheduler empirical mu(seq, steps) */
+    kShiftFlux3 = 2,  /* ComfyUI Flux3 ModelSamplingFlux shift (mu = ln(6.93) = 1.93586) */
+    kShiftCustom = 3, /* Explicit --shift <mu> (0.0 forces unshifted linear even on flow_map=1) */
+};
+
+static double resolve_shift_mu(ShiftMode mode, float custom_mu, int32_t flow_map,
+                               int32_t lat_h, int32_t lat_w, int32_t steps) {
+    constexpr double kFlux3ShiftMu = 1.93586; /* ComfyUI supported_models.Flux3: mu = ln(6.93) */
+    if (mode == kShiftFlux2) {
+        const double seq = static_cast<double>(lat_h) * static_cast<double>(lat_w);
+        const double m200 = 0.00016927 * seq + 0.45666666;
+        const double m10  = 8.73809524e-05 * seq + 1.89833333;
+        return (seq > 4300.0) ? m200 : (((m200 - m10) / 190.0) * steps + (m200 - 200.0 * ((m200 - m10) / 190.0)));
+    }
+    if (mode == kShiftFlux3) return kFlux3ShiftMu;
+    if (mode == kShiftCustom) return static_cast<double>(custom_mu);
+    return (flow_map != 0) ? kFlux3ShiftMu : 0.0;
+}
+
+static inline float apply_flux_shift(float u, double mu) {
+    if (mu <= 0.0 || u <= 0.0f || u >= 1.0f) return u;
+    const double emu = exp(mu);
+    return static_cast<float>(emu / (emu + (1.0 / static_cast<double>(u) - 1.0)));
+}
+
 int main(int argc, char** argv) {
     std::string ckpt, dump_dir, vae_path, noise_bin, init_lat_bin, txt_bin, latent_bin, save_lat, out_ppm, out_png;
     std::string te_model, te_mode_str = "auto", prompt_ids_arg, prompt_mask_arg, te_layers_arg, te_out_bin;
@@ -572,8 +572,6 @@ int main(int argc, char** argv) {
     float fbc_thr = 0.0f;
     float denoise = 1.0f;
     float guidance = -1.0f;
-    float custom_shift_mu = 0.0f;
-    ShiftMode shift_mode = kShiftAuto;
     bool dype_on = false;
     int32_t dype_base_h = 64, dype_base_w = 64;
     float dype_strength = 1.0f, dype_exp = 2.0f, dype_reset = 0.35f;
@@ -581,6 +579,8 @@ int main(int argc, char** argv) {
     float detail_amount = 0.0f;
     float nag_scale = 0.0f, nag_tau = 2.5f, nag_alpha = 0.20f;
     int32_t neg_len_cap = 0, nag_pos_len = 0;
+    float custom_shift_mu = 0.0f;
+    ShiftMode shift_mode = kShiftAuto;
     int32_t fbc_max = 1;
     int32_t sol_keep_boundary = 1;
     int32_t lat_h = 64, lat_w = 64, txt_len = 77, steps = 4;
@@ -683,9 +683,8 @@ int main(int argc, char** argv) {
                 "Usage:\n"
                 "  DiT bench/E2E: %s --safetensors <model.safetensors> [--attn bf16|sage|sol|sparge]\n"
                 "    [--sol-tau 0.50] [--sparge-sim 0.55] [--sol-keep-boundary 1] [--verify-dump <dir>]\n"
-                "    [--euler] [--flux3-shift|--flux2-shift|--shift <mu>] [--prog-ramp|--prog-sparge]\n"
-                "    [--fbc-thr 0.0 --fbc-max 1] [--noise-bin <x.bin>|--seed 42]\n"
-                "    [--init-latent <x0.bin> --denoise 0.55] [--guidance 4.0]\n"
+                "    [--euler] [--flux3-shift|--flux2-shift|--shift <mu>] [--prog-ramp|--prog-sparge] [--fbc-thr 0.0 --fbc-max 1]\n"
+                "    [--noise-bin <x.bin>|--seed 42] [--init-latent <x0.bin> --denoise 0.55] [--guidance 4.0]\n"
                 "    [--ref-latent <ref.bin> <lat_h> <lat_w> ...] [--ref-scale 10.0]\n"
                 "    [--untwist 0.0 --untwist-hf 1.0] [--save-ref-kv <out.fditkv>] [--load-ref-kv <in.fditkv>]\n"
                 "    [--dype [--dype-base 64 64 --dype-strength 1.0 --dype-exp 2.0 --dype-reset 0.35]]\n"
@@ -1327,6 +1326,7 @@ int main(int argc, char** argv) {
                 if (sig_q < 0.001f) sig_q = 0.001f;
                 if (sig_q > 0.9999f && sig < 1.0f) sig_q = 0.9999f;
                 if (dd == 0.0f) sig_q = sig;
+
                 if (prog_ramp || prog_sparge) {
                     if (s == 0) {
                         fdit_flux3_set_attn_mode(eng, FDIT_ATTN_SAGE_INT8, 0.0f, sol_keep_boundary);

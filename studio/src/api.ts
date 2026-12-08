@@ -1,19 +1,28 @@
 import {
+  AssetMeta,
   BeautyPreset,
   ClassifiedFile,
+  ColorFixMode,
   DarkroomParamsDto,
   DarkroomSliders,
   DEFAULT_MODELS,
   DroppedFileKind,
   EngineCapabilities,
+  ExportFormat,
   FerriteRecipe,
   FilmStock,
   GenerateResponse,
+  JobEvent,
+  JobRecord,
   LoraDryRunResponse,
   LoraFoldResponse,
   ModelDescriptor,
   OpticalPreset,
+  ServerConnectionConfig,
+  ServerHealthV1,
+  VramInfo,
 } from './types';
+import { inferDefaultBaseUrl, loadServerConfig, normalizeServerUrl, saveServerConfig } from './serverStore';
 
 interface TauriGlobal {
   core?: {
@@ -33,9 +42,44 @@ function getTauri(): TauriGlobal | null {
   return w.__TAURI__?.core?.invoke ? w.__TAURI__ : null;
 }
 
-const API_BASE =
-  (import.meta.env.VITE_FERRITE_API_URL as string | undefined)?.replace(/\/+$/, '') ||
-  'http://127.0.0.1:7865';
+const API_BASE = inferDefaultBaseUrl();
+
+// ---------------------------------------------------------------------------
+// Wave 4A — active server connection (Local Tauri OR Remote LAN/WAN ferrite-server).
+// ---------------------------------------------------------------------------
+
+let activeCfg: ServerConnectionConfig = loadServerConfig();
+
+export function getActiveServerConfig(): ServerConnectionConfig {
+  return activeCfg;
+}
+
+export function setActiveServerConfig(cfg: ServerConnectionConfig): void {
+  // Validate strictly (http/https only, no credentials/query/hash) before activating.
+  const normalized: ServerConnectionConfig = { ...cfg, url: normalizeServerUrl(cfg.url) };
+  activeCfg = normalized;
+  saveServerConfig(normalized);
+}
+
+function resolveBaseUrl(cfg?: ServerConnectionConfig): string {
+  const raw = (cfg ?? activeCfg).url?.trim();
+  if (!raw) return API_BASE;
+  try {
+    return normalizeServerUrl(raw);
+  } catch {
+    return API_BASE;
+  }
+}
+
+function authHeaders(cfg?: ServerConnectionConfig): Record<string, string> {
+  const key = (cfg ?? activeCfg).apiKey?.trim();
+  return key ? { Authorization: `Bearer ${key}` } : {};
+}
+
+/** Tauri IPC is bypassed entirely when talking to a remote ferrite-server. */
+function getActiveTauri(): TauriGlobal | null {
+  return activeCfg.mode === 'remote' ? null : getTauri();
+}
 
 const OFFLINE_CAPS: EngineCapabilities = {
   engine_mode: 'offline',
@@ -96,6 +140,7 @@ async function httpJson<T>(
   path: string,
   body?: unknown,
   timeoutMs: number | null = PROBE_TIMEOUT_MS,
+  cfgOverride?: ServerConnectionConfig,
 ): Promise<T> {
   const ctrl = timeoutMs !== null ? new AbortController() : null;
   const timer =
@@ -103,10 +148,12 @@ async function httpJson<T>(
       ? window.setTimeout(() => ctrl.abort(), timeoutMs)
       : null;
   try {
-    const res = await fetch(`${API_BASE}${path}`, {
+    const res = await fetch(`${resolveBaseUrl(cfgOverride)}${path}`, {
       method,
-      headers:
-        method === 'POST' || body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      headers: {
+        ...authHeaders(cfgOverride),
+        ...(method === 'POST' || body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: ctrl?.signal,
     });
@@ -207,7 +254,7 @@ export function classifyFileClient(rawPath: string): ClassifiedFile {
 }
 
 export async function fetchCapabilities(): Promise<EngineCapabilities> {
-  const tauri = getTauri();
+  const tauri = getActiveTauri();
   if (tauri?.core) {
     try {
       return await tauri.core.invoke<EngineCapabilities>('get_capabilities');
@@ -216,7 +263,13 @@ export async function fetchCapabilities(): Promise<EngineCapabilities> {
     }
   }
   try {
-    return await httpJson<EngineCapabilities>('GET', '/api/capabilities', undefined, PROBE_TIMEOUT_MS);
+    const raw = await httpJson<EngineCapabilities | { capabilities?: EngineCapabilities }>(
+      'GET',
+      '/api/capabilities',
+      undefined,
+      PROBE_TIMEOUT_MS,
+    );
+    return unwrapCaps(raw) ?? OFFLINE_CAPS;
   } catch (err) {
     if (err instanceof HttpStatusError) {
       return { ...OFFLINE_CAPS, load_error: err.message };
@@ -226,7 +279,7 @@ export async function fetchCapabilities(): Promise<EngineCapabilities> {
 }
 
 export async function fetchModels(): Promise<ModelDescriptor[]> {
-  const tauri = getTauri();
+  const tauri = getActiveTauri();
   if (tauri?.core) {
     try {
       return await tauri.core.invoke<ModelDescriptor[]>('list_models');
@@ -242,7 +295,7 @@ export async function fetchModels(): Promise<ModelDescriptor[]> {
 }
 
 export async function classifyFilesApi(paths: string[]): Promise<ClassifiedFile[]> {
-  const tauri = getTauri();
+  const tauri = getActiveTauri();
   if (tauri?.core) {
     try {
       return await tauri.core.invoke<ClassifiedFile[]>('classify_files', { paths });
@@ -259,7 +312,7 @@ export async function classifyFilesApi(paths: string[]): Promise<ClassifiedFile[
 }
 
 export async function attachLibraryApi(path: string): Promise<EngineCapabilities> {
-  const tauri = getTauri();
+  const tauri = getActiveTauri();
   if (tauri?.core) {
     try {
       return await tauri.core.invoke<EngineCapabilities>('attach_library', { path });
@@ -271,7 +324,7 @@ export async function attachLibraryApi(path: string): Promise<EngineCapabilities
 }
 
 export async function loadTokenizerApi(path: string): Promise<string> {
-  const tauri = getTauri();
+  const tauri = getActiveTauri();
   if (tauri?.core) {
     try {
       return await tauri.core.invoke<string>('load_tokenizer', { path });
@@ -283,7 +336,7 @@ export async function loadTokenizerApi(path: string): Promise<string> {
 }
 
 export async function registerModelApi(id: string, path: string): Promise<ModelDescriptor[]> {
-  const tauri = getTauri();
+  const tauri = getActiveTauri();
   if (tauri?.core) {
     try {
       return await tauri.core.invoke<ModelDescriptor[]>('register_model_path', { id, path });
@@ -302,7 +355,7 @@ export async function generateShotApi(recipe: FerriteRecipe): Promise<GenerateRe
     ...recipe,
     refs: recipe.refs.map(({ path, name, kind, weight }) => ({ path, name, kind, weight })),
   };
-  const tauri = getTauri();
+  const tauri = getActiveTauri();
   if (tauri?.core) {
     try {
       return await tauri.core.invoke<GenerateResponse>('generate_shot', { recipe: clean });
@@ -384,7 +437,7 @@ export async function darkroomPreviewApi(
     lut_cube,
     lut_strength: 1.0,
   };
-  const tauri = getTauri();
+  const tauri = getActiveTauri();
   if (tauri?.core) {
     try {
       return await tauri.core.invoke<DarkroomParamsDto>('darkroom_preview', { req });
@@ -409,7 +462,7 @@ export async function loraDryRunApi(
   loras: { path: string; strength: number }[],
 ): Promise<LoraDryRunResponse> {
   const req = { base_path, loras };
-  const tauri = getTauri();
+  const tauri = getActiveTauri();
   if (tauri?.core) {
     try {
       return await tauri.core.invoke<LoraDryRunResponse>('lora_dry_run', { req });
@@ -456,7 +509,7 @@ export async function loraFoldApi(
   out_path: string,
 ): Promise<LoraFoldResponse> {
   const req = { base_path, loras, out_path, allow_unmapped: false, force_cpu: false, seed: 0 };
-  const tauri = getTauri();
+  const tauri = getActiveTauri();
   if (tauri?.core) {
     try {
       return await tauri.core.invoke<LoraFoldResponse>('lora_fold', { req });
@@ -526,4 +579,520 @@ export function triggerDownload(filename: string, content: BlobPart, mime: strin
   a.click();
   a.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 4A — unified networked ferrite-server `/v1/*` protocol.
+// All calls route through the active ServerConnectionConfig and attach
+// `Authorization: Bearer <apiKey>` automatically when a key is set.
+// ---------------------------------------------------------------------------
+
+async function httpError(res: Response): Promise<HttpStatusError> {
+  const txt = await res.text().catch(() => '');
+  return new HttpStatusError(res.status, extractServerError(res.status, txt, res.statusText));
+}
+
+/**
+ * Fetch a blob from an absolute URL or a base-relative path.
+ * Bearer auth is attached ONLY when the target shares the active server's origin,
+ * so API keys never leak to unrelated hosts (e.g. export result URLs).
+ */
+async function fetchAuthedBlob(pathOrUrl: string, signal?: AbortSignal): Promise<Blob> {
+  const base = resolveBaseUrl();
+  let target = pathOrUrl;
+  let sameServer = true;
+  if (/^https?:\/\//i.test(pathOrUrl)) {
+    try {
+      sameServer = new URL(target).origin === new URL(base).origin;
+    } catch {
+      sameServer = false;
+    }
+  } else {
+    target = `${base}${pathOrUrl}`;
+  }
+  const res = await fetch(target, { headers: sameServer ? authHeaders() : {}, signal });
+  if (!res.ok) throw await httpError(res);
+  return await res.blob();
+}
+
+/** Unwrap `{ capabilities: ... }` responses; pass through bare EngineCapabilities. */
+function unwrapCaps(
+  data: EngineCapabilities | { capabilities?: EngineCapabilities } | undefined,
+): EngineCapabilities | undefined {
+  if (data && typeof data === 'object' && 'capabilities' in data && data.capabilities) {
+    return data.capabilities;
+  }
+  return data as EngineCapabilities | undefined;
+}
+
+/** Normalize model list payloads: bare array, `{ models: [...] }`, or id-keyed object map. */
+function normalizeModels(data: unknown): ModelDescriptor[] {
+  if (Array.isArray(data)) return data as ModelDescriptor[];
+  if (data && typeof data === 'object') {
+    const obj = data as Record<string, unknown>;
+    if (Array.isArray(obj.models)) return obj.models as ModelDescriptor[];
+    if (Array.isArray(obj.data)) return obj.data as ModelDescriptor[];
+    const vals = Object.values(obj).filter(
+      (v) => v && typeof v === 'object' && 'id' in (v as Record<string, unknown>),
+    );
+    if (vals.length) return vals as ModelDescriptor[];
+  }
+  return [];
+}
+
+/** Fill optional health fields with safe defaults so partial payloads render cleanly. */
+function normalizeHealth(raw: Partial<ServerHealthV1> | null): ServerHealthV1 | null {
+  if (!raw) return null;
+  return {
+    status: raw.status ?? 'unknown',
+    version: raw.version ?? '',
+    engine_mode: raw.engine_mode ?? 'offline',
+    tokenizer_mode: raw.tokenizer_mode ?? '',
+    auth_required: raw.auth_required ?? false,
+    queue_depth: raw.queue_depth ?? 0,
+    active_job_id: raw.active_job_id ?? null,
+    vram: raw.vram ?? null,
+    loaded_models: raw.loaded_models ?? null,
+    prompt_cache: raw.prompt_cache ?? {
+      entries: 0,
+      used_bytes: 0,
+      max_bytes: 0,
+      hits: 0,
+      misses: 0,
+      evictions: 0,
+      oversized_skips: 0,
+    },
+    shot_store: raw.shot_store ?? null,
+    uptime_s: raw.uptime_s ?? 0,
+  };
+}
+
+export async function fetchHealthV1(
+  overrideCfg?: ServerConnectionConfig,
+): Promise<ServerHealthV1 | null> {
+  try {
+    const raw = await httpJson<Partial<ServerHealthV1>>(
+      'GET',
+      '/v1/health',
+      undefined,
+      PROBE_TIMEOUT_MS * 2,
+      overrideCfg,
+    );
+    return normalizeHealth(raw);
+  } catch {
+    return null;
+  }
+}
+
+export async function testServerConnection(
+  cfg: ServerConnectionConfig,
+): Promise<{
+  ok: boolean;
+  health?: ServerHealthV1;
+  capabilities?: EngineCapabilities;
+  models?: ModelDescriptor[];
+  error?: string;
+}> {
+  const where = cfg.url?.trim() || 'server';
+  let validatedUrl: string;
+  try {
+    validatedUrl = normalizeServerUrl(cfg.url);
+  } catch (err) {
+    return { ok: false, error: errorMessage(err) };
+  }
+  const probeCfg: ServerConnectionConfig = { ...cfg, url: validatedUrl };
+  let health: ServerHealthV1 | null;
+  try {
+    health = normalizeHealth(
+      await httpJson<Partial<ServerHealthV1>>(
+        'GET',
+        '/v1/health',
+        undefined,
+        PROBE_TIMEOUT_MS * 2,
+        probeCfg,
+      ),
+    );
+  } catch (err) {
+    if (err instanceof HttpStatusError && (err.status === 401 || err.status === 403)) {
+      return {
+        ok: false,
+        error: `Authentication rejected (HTTP ${err.status}) — check the API key for ${where}.`,
+      };
+    }
+    return {
+      ok: false,
+      error: `No response from ${where} — check the address and that Ferrite Server is running.`,
+    };
+  }
+  if (health === null) {
+    return {
+      ok: false,
+      error: `Unexpected health payload from ${where}.`,
+    };
+  }
+  let capabilities: EngineCapabilities | undefined;
+  let models: ModelDescriptor[] | undefined;
+  try {
+    const rawCaps = await httpJson<EngineCapabilities | { capabilities?: EngineCapabilities }>(
+      'GET',
+      '/v1/capabilities',
+      undefined,
+      PROBE_TIMEOUT_MS,
+      probeCfg,
+    );
+    capabilities = unwrapCaps(rawCaps);
+  } catch (err) {
+    if (err instanceof HttpStatusError && (err.status === 401 || err.status === 403)) {
+      return {
+        ok: false,
+        error: `Authentication rejected for capabilities (HTTP ${err.status}) — check the API key for ${where}.`,
+      };
+    }
+    // Optional probe — server may not expose it yet.
+  }
+  try {
+    models = normalizeModels(
+      await httpJson<unknown>('GET', '/v1/models', undefined, PROBE_TIMEOUT_MS, probeCfg),
+    );
+  } catch (err) {
+    if (err instanceof HttpStatusError && (err.status === 401 || err.status === 403)) {
+      return {
+        ok: false,
+        error: `Authentication rejected for models (HTTP ${err.status}) — check the API key for ${where}.`,
+      };
+    }
+    // Optional probe — server may not expose it yet.
+  }
+  return { ok: true, health, capabilities, models };
+}
+
+export async function loadModelOnServerApi(payload: {
+  id?: string;
+  path?: string;
+  kind?: string;
+}): Promise<{
+  ok: boolean;
+  models?: ModelDescriptor[];
+  capabilities?: EngineCapabilities;
+  error?: string;
+}> {
+  try {
+    const raw = await httpJson<{
+      ok?: boolean;
+      models?: ModelDescriptor[] | Record<string, ModelDescriptor> | { models?: ModelDescriptor[] };
+      capabilities?: EngineCapabilities | { capabilities?: EngineCapabilities };
+      error?: string;
+    } | ModelDescriptor[]>('POST', '/v1/models/load', payload, null);
+    if (Array.isArray(raw)) {
+      // Bare model list response.
+      return { ok: true, models: raw as ModelDescriptor[] };
+    }
+    return {
+      ok: raw.ok ?? true,
+      models: normalizeModels(raw.models),
+      capabilities: unwrapCaps(raw.capabilities),
+      error: raw.error,
+    };
+  } catch (err) {
+    if (err instanceof HttpStatusError) return { ok: false, error: err.message };
+    return { ok: false, error: errorMessage(err) };
+  }
+}
+
+export async function unloadModelsApi(): Promise<{ ok: boolean; vram: VramInfo | null }> {
+  try {
+    const res = await httpJson<{ ok?: boolean; vram?: VramInfo | null }>(
+      'POST',
+      '/v1/models/unload',
+      {},
+      null,
+    );
+    return { ok: res.ok ?? true, vram: res.vram ?? null };
+  } catch {
+    return { ok: false, vram: null };
+  }
+}
+
+export async function uploadAssetApi(blob: Blob, contentType?: string): Promise<AssetMeta> {
+  const res = await fetch(`${resolveBaseUrl()}/v1/assets`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': contentType ?? 'application/octet-stream',
+      ...authHeaders(),
+    },
+    body: blob,
+  });
+  if (!res.ok) throw await httpError(res);
+  const raw = (await res.json()) as Record<string, unknown>;
+  const bytes =
+    typeof raw.bytes === 'number'
+      ? raw.bytes
+      : typeof raw.size_bytes === 'number'
+        ? raw.size_bytes
+        : typeof raw.size === 'number'
+          ? raw.size
+          : 0;
+  const sha256 = typeof raw.sha256 === 'string' ? raw.sha256 : '';
+  return {
+    sha256,
+    bytes,
+    content_type:
+      typeof raw.content_type === 'string'
+        ? raw.content_type
+        : typeof raw.contentType === 'string'
+          ? raw.contentType
+          : 'application/octet-stream',
+    // Synthesize the canonical download URL when the server omits it.
+    url:
+      typeof raw.url === 'string' && raw.url.trim()
+        ? raw.url
+        : sha256
+          ? `${resolveBaseUrl()}/v1/assets/${encodeURIComponent(sha256)}`
+          : '',
+  };
+}
+
+/**
+ * Fetch an asset with Bearer auth and wrap it in an object URL so authenticated
+ * remote servers work cleanly in `<img src>` WITHOUT embedding the API key in URLs.
+ */
+export async function fetchAssetBlobUrl(sha256: string): Promise<string> {
+  const blob = await fetchAuthedBlob(`/v1/assets/${encodeURIComponent(sha256)}`);
+  return URL.createObjectURL(blob);
+}
+
+export async function fetchShotImageBlobUrl(
+  shotId: string,
+  fmt: 'png' | 'jpeg' | 'webp' = 'png',
+): Promise<string> {
+  const blob = await fetchAuthedBlob(
+    `/v1/shots/${encodeURIComponent(shotId)}/image?format=${encodeURIComponent(fmt)}`,
+  );
+  return URL.createObjectURL(blob);
+}
+
+export async function submitGenerateJobApi(
+  recipe: FerriteRecipe,
+  opts?: { refAssetSha256s?: string[]; maskAssetSha256?: string | null },
+): Promise<JobRecord> {
+  // Strip transient browser blob previewUrls before serializing to the server.
+  const clean: FerriteRecipe = {
+    ...recipe,
+    refs: recipe.refs.map(({ path, name, kind, weight }) => ({ path, name, kind, weight })),
+  };
+  return httpJson<JobRecord>(
+    'POST',
+    '/v1/jobs',
+    {
+      kind: 'generate',
+      recipe: clean,
+      ref_asset_sha256s: opts?.refAssetSha256s ?? [],
+      mask_asset_sha256: opts?.maskAssetSha256 ?? null,
+    },
+    null,
+  );
+}
+
+export async function submitUpscaleJobApi(req: {
+  shot_id?: string | null;
+  input_asset_sha256?: string | null;
+  target_width: number;
+  target_height: number;
+  color_fix: ColorFixMode;
+  seed: number;
+}): Promise<JobRecord> {
+  // Nested request body: upscale params live under `request`; input asset id stays top-level.
+  return httpJson<JobRecord>(
+    'POST',
+    '/v1/jobs',
+    { kind: 'upscale', request: req, input_asset_sha256: req.input_asset_sha256 ?? null },
+    null,
+  );
+}
+
+export async function listJobsApi(): Promise<JobRecord[]> {
+  const data = await httpJson<JobRecord[] | { jobs?: JobRecord[] }>(
+    'GET',
+    '/v1/jobs',
+    undefined,
+    PROBE_TIMEOUT_MS,
+  );
+  return Array.isArray(data) ? data : (data.jobs ?? []);
+}
+
+export async function getJobApi(id: string): Promise<JobRecord> {
+  return httpJson<JobRecord>('GET', `/v1/jobs/${encodeURIComponent(id)}`, undefined, PROBE_TIMEOUT_MS);
+}
+
+export async function cancelJobApi(id: string): Promise<JobRecord> {
+  const raw = await httpJson<JobRecord | { job?: JobRecord }>(
+    'POST',
+    `/v1/jobs/${encodeURIComponent(id)}/cancel`,
+    {},
+    null,
+  );
+  if (raw && typeof raw === 'object' && 'job' in raw && raw.job) return raw.job;
+  if (raw && typeof raw === 'object' && 'status' in raw) return raw as JobRecord;
+  // Non-record response (e.g. ack-only) — refetch the authoritative job record.
+  return getJobApi(id);
+}
+
+/**
+ * Subscribe to a job's SSE event stream. Handles BOTH named events
+ * (queued/progress/completed/failed/cancelled) AND unnamed `message` events,
+ * and auto-closes on terminal state so EventSource never reconnect-loop.
+ * The API key rides in `?token=` because EventSource cannot set custom headers.
+ */
+export function subscribeJobEvents(
+  jobId: string,
+  onEvent: (ev: JobEvent) => void,
+  onError?: (err: Error) => void,
+): () => void {
+  const cfg = activeCfg;
+  let url = `${resolveBaseUrl(cfg)}/v1/jobs/${encodeURIComponent(jobId)}/events`;
+  const key = cfg.apiKey?.trim();
+  if (key) url += `${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(key)}`;
+
+  let es: EventSource | null = null;
+  let closed = false;
+  const close = (): void => {
+    if (!closed) {
+      closed = true;
+      es?.close();
+      es = null;
+    }
+  };
+
+  const handle = (ev: MessageEvent): void => {
+    try {
+      const parsed = JSON.parse(ev.data) as JobEvent;
+      onEvent(parsed);
+      if (
+        parsed.status === 'completed' ||
+        parsed.status === 'failed' ||
+        parsed.status === 'cancelled'
+      ) {
+        close();
+      }
+    } catch (err) {
+      onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  try {
+    if (typeof globalThis.EventSource === 'undefined') {
+      onError?.(new Error('EventSource is not available in this environment.'));
+      return close;
+    }
+    es = new globalThis.EventSource(url);
+    for (const name of ['status', 'queued', 'progress', 'completed', 'failed', 'cancelled']) {
+      es.addEventListener(name, handle);
+    }
+    es.addEventListener('message', handle);
+    es.onerror = () => {
+      if (closed) return;
+      onError?.(new Error('Job event stream disconnected.'));
+      // Fully closed streams stay closed; transient CONNECTING retries are left
+      // to the browser, but terminal states already closed us above.
+      if (es?.readyState === globalThis.EventSource.CLOSED) close();
+    };
+  } catch (err) {
+    onError?.(err instanceof Error ? err : new Error(String(err)));
+  }
+  return close;
+}
+
+export async function renderDarkroomBinaryApi(
+  shotId: string,
+  req: {
+    sliders: DarkroomSliders;
+    film_stock: FilmStock;
+    beauty_preset: BeautyPreset;
+    optical_preset: OpticalPreset;
+    pop_strength: number;
+    lut_cube: string | null;
+    lut_strength: number;
+  },
+  format: 'webp' | 'jpeg' | 'png' = 'webp',
+  signal?: AbortSignal,
+): Promise<{ blob: Blob; elapsedMs: number | null }> {
+  const qs = format ? `?format=${encodeURIComponent(format)}` : '';
+  const res = await fetch(`${resolveBaseUrl()}/v1/darkroom/render${qs}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    // Nested request body: the render params live under `request`.
+    body: JSON.stringify({ shot_id: shotId, request: req, format }),
+    signal,
+  });
+  if (!res.ok) throw await httpError(res);
+  const blob = await res.blob();
+  const msRaw = res.headers.get('X-Darkroom-Ms');
+  const ms = msRaw !== null ? Number(msRaw) : NaN;
+  return { blob, elapsedMs: Number.isFinite(ms) ? ms : null };
+}
+
+export async function exportRemoteImageApi(req: {
+  shot_id?: string | null;
+  format: ExportFormat;
+  recipe: FerriteRecipe;
+  out_path?: string;
+  download?: boolean;
+}): Promise<{ blob?: Blob; filename?: string; ok: boolean; message: string }> {
+  const clean: FerriteRecipe = {
+    ...req.recipe,
+    refs: req.recipe.refs.map(({ path, name, kind, weight }) => ({ path, name, kind, weight })),
+  };
+  // Fall back to a generated filename when out_path is missing/blank.
+  const extByFormat: Record<ExportFormat, string> = {
+    png8: 'png',
+    jpg95: 'jpg',
+    exr16: 'exr',
+    recipe_json: 'json',
+  };
+  const outPath = req.out_path?.trim() || `ferrite-export.${extByFormat[req.format] ?? 'bin'}`;
+  const res = await fetch(`${resolveBaseUrl()}/v1/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      shot_id: req.shot_id ?? null,
+      format: req.format,
+      recipe: clean,
+      out_path: outPath,
+      download: req.download ?? true,
+    }),
+  });
+  const contentType = res.headers.get('Content-Type') ?? '';
+  if (contentType.includes('application/json')) {
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      message?: string;
+      filename?: string;
+      url?: string;
+    };
+    let blob: Blob | undefined;
+    if (typeof data.url === 'string' && data.url.trim()) {
+      try {
+        blob = await fetchAuthedBlob(data.url.trim());
+      } catch {
+        // Best-effort — JSON metadata alone is still a valid result.
+      }
+    }
+    return {
+      blob,
+      filename: data.filename,
+      ok: data.ok ?? res.ok,
+      message: data.message ?? (res.ok ? 'Export complete.' : 'Export failed.'),
+    };
+  }
+  if (!res.ok) throw await httpError(res);
+  const blob = await res.blob();
+  const disposition = res.headers.get('Content-Disposition') ?? '';
+  const match = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition);
+  const fallbackName = req.out_path ? req.out_path.split(/[/\\]/).pop() : undefined;
+  return {
+    blob,
+    filename: match?.[1] ?? fallbackName ?? 'ferrite-export',
+    ok: true,
+    message: 'Export complete.',
+  };
 }

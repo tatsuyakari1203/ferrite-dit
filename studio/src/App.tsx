@@ -1,28 +1,43 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   attachLibraryApi,
+  cancelJobApi,
   classifyFileClient,
   classifyFilesApi,
-  darkroomPreviewApi,
+  fetchAssetBlobUrl,
   fetchCapabilities,
+  fetchHealthV1,
   fetchModels,
+  exportRemoteImageApi,
+  fetchShotImageBlobUrl,
   generateShotApi,
+  getActiveServerConfig,
   loadTokenizerApi,
   loraDryRunApi,
   loraFoldApi,
+  listJobsApi,
   recipeToCleanJson,
   registerModelApi,
+  renderDarkroomBinaryApi,
+  subscribeJobEvents,
   subscribeTauriDrop,
+  submitGenerateJobApi,
+  submitUpscaleJobApi,
   triggerDownload,
+  uploadAssetApi,
 } from './api';
-import { DarkroomCanvas } from './components/DarkroomCanvas';
+import { DarkroomCanvas, type DarkroomCanvasHandle } from './components/DarkroomCanvas';
 import { DropOverlay } from './components/DropOverlay';
 import { Filmstrip } from './components/Filmstrip';
+import { JobQueueDrawer } from './components/JobQueueDrawer';
 import { PromptBar } from './components/PromptBar';
 import { RightRail } from './components/RightRail';
+import { ServerModal } from './components/ServerModal';
 import { TopBar } from './components/TopBar';
+import { applyThemeToDocument, formatVramSummary, loadTheme, saveTheme } from './serverStore';
 import { buildDarkroomCssFilter, renderGradedImageBlob } from './darkroomCanvas';
 import {
+  ColorFixMode,
   createDefaultRecipe,
   DEFAULT_MODELS,
   EngineCapabilities,
@@ -30,8 +45,13 @@ import {
   FerriteRecipe,
   HistoryShot,
   isDistilledFourStep,
+  JobEvent,
+  JobRecord,
   ModelDescriptor,
+  ServerConnectionConfig,
+  ServerHealthV1,
   StudioMode,
+  StudioTheme,
 } from './types';
 
 function randomSeed(): number {
@@ -74,6 +94,24 @@ export function App() {
   const [isShooting, setIsShooting] = useState(false);
   const [dragVisible, setDragVisible] = useState(false);
 
+  // Wave 4B — theme, server health, job queue & GPU Darkroom preview state.
+  const [theme, setTheme] = useState<StudioTheme>(() => loadTheme());
+  const [health, setHealth] = useState<ServerHealthV1 | null>(null);
+  const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const [serverCfg, setServerCfg] = useState<ServerConnectionConfig>(() => getActiveServerConfig());
+  const [serverModalOpen, setServerModalOpen] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [controlsOpen, setControlsOpen] = useState(false);
+  const [gpuGradedUrl, setGpuGradedUrl] = useState<string | null>(null);
+  const [darkroomMs, setDarkroomMs] = useState<number | null>(null);
+
+  // Lifted 4K–8K Upscale settings shared between App (primary button routing) and RightRail.
+  const [upscaleSettings, setUpscaleSettings] = useState<{
+    width: number;
+    height: number;
+    colorFix: ColorFixMode;
+  }>({ width: 3840, height: 2160, colorFix: 'wavelet' });
+
   const [beforeUrl, setBeforeUrl] = useState<string | null>(null);
   const [afterUrl, setAfterUrl] = useState<string | null>(null);
   const [sourceLabel, setSourceLabel] = useState<string | null>(null);
@@ -96,6 +134,21 @@ export function App() {
   const toastTimer = useRef<number | null>(null);
   const dragDepth = useRef(0);
   const trackedBlobUrls = useRef<Set<string>>(new Set());
+  const canvasRef = useRef<DarkroomCanvasHandle>(null);
+  const gpuUrlRef = useRef<string | null>(null);
+  const jobClosers = useRef<Map<string, () => void>>(new Map());
+  const recipeRef = useRef(recipe);
+  useEffect(() => {
+    recipeRef.current = recipe;
+  }, [recipe]);
+
+  const online = capabilities.engine_mode === 'cuda';
+
+  // Persist + reflect the active theme on <html data-theme="...">.
+  useEffect(() => {
+    applyThemeToDocument(theme);
+    saveTheme(theme);
+  }, [theme]);
 
   const showToast = useCallback((msg: string, ms = 4200) => {
     setStatusMessage(msg);
@@ -129,13 +182,20 @@ export function App() {
     }
   }, [beforeUrl, afterUrl, shots, recipe.refs]);
 
-  // Revoke all remaining `blob:` URLs and cancel pending toast timer on unmount.
+  // Revoke all remaining `blob:` URLs, close SSE streams & cancel pending toast timer on unmount.
   useEffect(() => {
     const blobs = trackedBlobUrls.current;
+    const closers = jobClosers.current;
     return () => {
       if (toastTimer.current !== null) {
         window.clearTimeout(toastTimer.current);
         toastTimer.current = null;
+      }
+      for (const close of closers.values()) close();
+      closers.clear();
+      if (gpuUrlRef.current) {
+        URL.revokeObjectURL(gpuUrlRef.current);
+        gpuUrlRef.current = null;
       }
       for (const url of Array.from(blobs)) {
         URL.revokeObjectURL(url);
@@ -162,20 +222,64 @@ export function App() {
     };
   }, []);
 
-  // Debounced Darkroom preview call when sliders / film stock / skin / 3D-Pop preset move.
+  // Refresh server health (VRAM summary, queue depth) on mount and after reconnects.
+  const refreshHealth = useCallback(() => {
+    void fetchHealthV1()
+      .then((h) => setHealth(h))
+      .catch(() => setHealth(null));
+  }, []);
   useEffect(() => {
+    refreshHealth();
+  }, [refreshHealth, online]);
+
+  // Real GPU Darkroom preview: when online AND the active shot has a server shotId,
+  // debounce (~90ms) slider/stock/beauty/optical/LUT changes into renderDarkroomBinaryApi.
+  // Offline or local dropped images fall back to the CSS-filter preview in DarkroomCanvas.
+  const activeShot = shots.find((s) => s.id === activeShotId) ?? null;
+  const serverShotId = activeShot?.shotId ?? null;
+  useEffect(() => {
+    if (!online || !serverShotId) {
+      if (gpuUrlRef.current) {
+        URL.revokeObjectURL(gpuUrlRef.current);
+        gpuUrlRef.current = null;
+      }
+      setGpuGradedUrl(null);
+      setDarkroomMs(null);
+      return;
+    }
+    const ctrl = new AbortController();
     const id = window.setTimeout(() => {
-      void darkroomPreviewApi(
-        recipe.sliders,
-        recipe.film_stock,
-        recipe.beauty_preset,
-        recipe.optical_preset,
-        recipe.pop_strength,
-        recipe.lut_cube,
-      ).catch(() => {});
-    }, 60);
-    return () => window.clearTimeout(id);
+      renderDarkroomBinaryApi(
+        serverShotId,
+        {
+          sliders: recipe.sliders,
+          film_stock: recipe.film_stock,
+          beauty_preset: recipe.beauty_preset,
+          optical_preset: recipe.optical_preset,
+          pop_strength: recipe.pop_strength,
+          lut_cube: recipe.lut_cube,
+          lut_strength: 1.0,
+        },
+        'webp',
+        ctrl.signal,
+      )
+        .then(({ blob, elapsedMs }) => {
+          if (ctrl.signal.aborted) return;
+          const url = URL.createObjectURL(blob);
+          if (gpuUrlRef.current) URL.revokeObjectURL(gpuUrlRef.current);
+          gpuUrlRef.current = url;
+          setGpuGradedUrl(url);
+          setDarkroomMs(elapsedMs);
+        })
+        .catch(() => {});
+    }, 90);
+    return () => {
+      window.clearTimeout(id);
+      ctrl.abort();
+    };
   }, [
+    online,
+    serverShotId,
     recipe.sliders,
     recipe.film_stock,
     recipe.beauty_preset,
@@ -183,6 +287,155 @@ export function App() {
     recipe.pop_strength,
     recipe.lut_cube,
   ]);
+
+  // Load a completed job's output image into the Before/After canvas + Filmstrip.
+  const loadJobResult = useCallback(
+    async (jobRec: JobRecord) => {
+      try {
+        let url: string | null = null;
+        if (jobRec.shot_id) url = await fetchShotImageBlobUrl(jobRec.shot_id, 'png');
+        else if (jobRec.asset_sha256) url = await fetchAssetBlobUrl(jobRec.asset_sha256);
+        if (!url) return;
+        trackedBlobUrls.current.add(url);
+        const cur = recipeRef.current;
+        setBeforeUrl(url);
+        setAfterUrl(url);
+        setSourceLabel(cur.model);
+        setLastElapsedMs(jobRec.elapsed_ms);
+        const entry: HistoryShot = {
+          id: jobRec.id,
+          timestamp: new Date().toLocaleTimeString(),
+          recipe: { ...cur },
+          beforeUrl: url,
+          afterUrl: url,
+          sourceLabel: cur.model,
+          engineMode: 'cuda',
+          elapsedMs: jobRec.elapsed_ms,
+          note: 'Server render',
+          shotId: jobRec.shot_id,
+          assetSha256: jobRec.asset_sha256,
+        };
+        setShots((prev) => [entry, ...prev].slice(0, 12));
+        setActiveShotId(entry.id);
+        refreshHealth();
+        showToast('Render complete.');
+      } catch (err) {
+        showToast(`Failed to load result: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [refreshHealth, showToast],
+  );
+
+  // Apply one SSE event to the jobs list; load completed results into the canvas.
+  const applyJobEvent = useCallback(
+    (job: JobRecord, ev: JobEvent) => {
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.id === ev.job_id
+            ? {
+                ...j,
+                status: ev.status,
+                progress: ev.progress ?? j.progress,
+                shot_id: ev.shot_id ?? j.shot_id,
+                asset_sha256: ev.asset_sha256 ?? j.asset_sha256,
+                elapsed_ms: ev.elapsed_ms ?? j.elapsed_ms,
+                error: ev.error,
+              }
+            : j,
+        ),
+      );
+      if (ev.status === 'completed') {
+        void loadJobResult({
+          ...job,
+          status: 'completed',
+          shot_id: ev.shot_id ?? job.shot_id,
+          asset_sha256: ev.asset_sha256 ?? job.asset_sha256,
+          elapsed_ms: ev.elapsed_ms ?? job.elapsed_ms,
+        });
+      }
+      // Terminal state: close + drop the SSE subscription so jobClosers never leak.
+      if (
+        ev.status === 'completed' ||
+        ev.status === 'failed' ||
+        ev.status === 'cancelled'
+      ) {
+        const closer = jobClosers.current.get(ev.job_id);
+        if (closer) closer();
+        jobClosers.current.delete(ev.job_id);
+      }
+    },
+    [loadJobResult],
+  );
+
+  // Subscribe SSE for a job (idempotent per id) so live progress reaches the drawer.
+  const subscribeJob = useCallback(
+    (job: JobRecord) => {
+      if (jobClosers.current.has(job.id)) return;
+      const close = subscribeJobEvents(
+        job.id,
+        (ev) => applyJobEvent(job, ev),
+        () => {},
+      );
+      jobClosers.current.set(job.id, close);
+    },
+    [applyJobEvent],
+  );
+
+  // Track a submitted job: live SSE progress into the queue drawer + canvas badge.
+  const trackJob = useCallback(
+    (job: JobRecord) => {
+      setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)].slice(0, 24));
+      subscribeJob(job);
+    },
+    [subscribeJob],
+  );
+
+  // Hydrate the queue from the server on mount & reconnect so active jobs stay tracked.
+  const refreshJobs = useCallback(() => {
+    if (!online) return;
+    void listJobsApi()
+      .then((list) => {
+        setJobs(list.slice(0, 24));
+        for (const j of list) {
+          if (j.status === 'queued' || j.status === 'running') subscribeJob(j);
+        }
+      })
+      .catch(() => {});
+  }, [online, subscribeJob]);
+  useEffect(() => {
+    refreshJobs();
+  }, [refreshJobs]);
+
+  const handleCancelJob = useCallback((id: string) => {
+    void cancelJobApi(id)
+      .then((j) => setJobs((prev) => prev.map((x) => (x.id === j.id ? j : x))))
+      .catch(() => {});
+  }, []);
+
+  const handleOpenJob = useCallback(
+    (job: JobRecord) => {
+      setQueueOpen(false);
+      void loadJobResult(job);
+    },
+    [loadJobResult],
+  );
+
+  const handleConnected = useCallback(() => {
+    setServerCfg(getActiveServerConfig());
+    void fetchCapabilities()
+      .then(setCapabilities)
+      .catch(() => {});
+    void fetchModels()
+      .then(setModels)
+      .catch(() => {});
+    refreshHealth();
+    refreshJobs();
+    showToast('Connected to server.');
+  }, [refreshHealth, refreshJobs, showToast]);
+
+  const handleFreeVram = useCallback(() => {
+    refreshHealth();
+  }, [refreshHealth]);
 
   // Apply classified file paths (from Tauri native drop events where real OS paths are provided).
   const ingestOsPaths = useCallback(
@@ -542,11 +795,7 @@ export function App() {
   const handleModeChange = (mode: StudioMode) => {
     setRecipe((prev) => {
       const next = { ...prev, mode };
-      if (mode === 'upscale' && prev.width < 2048) {
-        next.width = 3840;
-        next.height = 2160;
-        next.denoise = 0.32;
-      } else if (mode === 'expand_inpaint' && prev.denoise === 1.0) {
+      if (mode === 'expand_inpaint' && prev.denoise === 1.0) {
         next.denoise = 0.85;
       } else if (mode === 'create') {
         next.denoise = 1.0;
@@ -583,11 +832,51 @@ export function App() {
   };
 
   const handleShoot = async () => {
+    // In Upscale mode the primary button routes to the dedicated upscale job path.
+    if (recipe.mode === 'upscale') {
+      void handleUpscale({
+        targetWidth: upscaleSettings.width,
+        targetHeight: upscaleSettings.height,
+        colorFix: upscaleSettings.colorFix,
+      });
+      return;
+    }
     const nextSeed = seedLocked ? recipe.seed : randomSeed();
     const shotRecipe: FerriteRecipe = { ...recipe, seed: nextSeed };
     setRecipe(shotRecipe);
     setIsShooting(true);
     try {
+      // Online CUDA engine: submit a real /v1/jobs job with uploaded refs + painted mask.
+      if (online) {
+        try {
+          const refShas: string[] = [];
+          for (const r of shotRecipe.refs) {
+            if (r.kind === 'image' && r.previewUrl?.startsWith('blob:')) {
+              const blob = await fetch(r.previewUrl).then((x) => x.blob());
+              const meta = await uploadAssetApi(blob);
+              refShas.push(meta.sha256);
+            }
+          }
+          let maskSha: string | null = null;
+          if (shotRecipe.mode === 'expand_inpaint') {
+            const mblob = (await canvasRef.current?.exportMaskPngBlob()) ?? null;
+            if (mblob) {
+              const m = await uploadAssetApi(mblob, 'image/png');
+              maskSha = m.sha256;
+            }
+          }
+          const job = await submitGenerateJobApi(shotRecipe, {
+            refAssetSha256s: refShas,
+            maskAssetSha256: maskSha,
+          });
+          trackJob(job);
+          showToast('Queued on server — watch the Queue drawer for progress.');
+          return;
+        } catch (err) {
+          showToast(`Server job failed (${err instanceof Error ? err.message : String(err)}) — using local engine.`);
+        }
+      }
+      // Fallback: legacy Tauri IPC / local HTTP generate endpoint.
       const res = await generateShotApi(shotRecipe);
       setLastElapsedMs(res.elapsed_ms);
       const entry: HistoryShot = {
@@ -611,6 +900,47 @@ export function App() {
     }
   };
 
+  // Dedicated 4K–8K Upscale panel action (RightRail, upscale mode).
+  const handleUpscale = async (opts: {
+    targetWidth: number;
+    targetHeight: number;
+    colorFix: ColorFixMode;
+  }) => {
+    if (!online) {
+      showToast('Upscale requires a connected server.');
+      return;
+    }
+    setIsShooting(true);
+    try {
+      const shot = shots.find((s) => s.id === activeShotId) ?? null;
+      let inputSha: string | null = shot?.assetSha256 ?? null;
+      if (!inputSha) {
+        const src = afterUrl ?? beforeUrl;
+        if (!src) {
+          showToast('Load or generate an image before upscaling.');
+          return;
+        }
+        const blob = await fetch(src).then((x) => x.blob());
+        const meta = await uploadAssetApi(blob);
+        inputSha = meta.sha256;
+      }
+      const job = await submitUpscaleJobApi({
+        shot_id: shot?.shotId ?? null,
+        input_asset_sha256: inputSha,
+        target_width: opts.targetWidth,
+        target_height: opts.targetHeight,
+        color_fix: opts.colorFix,
+        seed: recipe.seed,
+      });
+      trackJob(job);
+      showToast('Upscale queued — watch the Queue drawer for progress.');
+    } catch (err) {
+      showToast(`Upscale failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsShooting(false);
+    }
+  };
+
   const handleExport = async (format: ExportFormat) => {
     const stem = `ferrite_${recipe.model}_s${recipe.seed}`;
     if (format === 'recipe_json') {
@@ -618,8 +948,34 @@ export function App() {
       showToast(`Exported ${stem}.ferrite.json`);
       return;
     }
+    // Online: export through the server (real GPU grading incl. 16-bit EXR).
+    if (online) {
+      const shot = shots.find((s) => s.id === activeShotId) ?? null;
+      try {
+        const res = await exportRemoteImageApi({
+          shot_id: shot?.shotId ?? null,
+          format,
+          recipe,
+          download: true,
+        });
+        if (res.blob) {
+          triggerDownload(
+            res.filename ?? `${stem}.${format === 'exr16' ? 'exr' : format === 'jpg95' ? 'jpg' : 'png'}`,
+            res.blob,
+            res.blob.type || 'application/octet-stream',
+          );
+          showToast(res.message || `Exported ${res.filename ?? stem}.`);
+        } else {
+          showToast(res.message || 'Export failed.');
+        }
+        return;
+      } catch (err) {
+        showToast(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+    }
     if (format === 'exr16') {
-      showToast('16-bit OpenEXR export requires live ferrite_dit.dll with Darkroom FX (S1-a).');
+      showToast('16-bit OpenEXR export requires a connected server with Darkroom FX.');
       return;
     }
     const src = afterUrl ?? beforeUrl;
@@ -697,6 +1053,22 @@ export function App() {
         models={models}
         capabilities={capabilities}
         hasImage={Boolean(beforeUrl || afterUrl)}
+        theme={theme}
+        serverLabel={serverCfg.mode === 'local' ? 'Local' : 'Remote'}
+        vramSummary={online ? formatVramSummary(health?.vram ?? null) : null}
+        queueCount={jobs.filter((j) => j.status === 'queued' || j.status === 'running').length}
+        queueStepBadge={
+          (() => {
+            const running = jobs.find((j) => j.status === 'running');
+            return running?.progress
+              ? `${running.progress.step}/${running.progress.total_steps}`
+              : null;
+          })()
+        }
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onOpenServerModal={() => setServerModalOpen(true)}
+        onOpenQueue={() => setQueueOpen(true)}
+        onToggleControls={() => setControlsOpen((v) => !v)}
         onModeChange={handleModeChange}
         onModelChange={handleModelChange}
         onResolutionChange={(width, height, enableDype) =>
@@ -715,6 +1087,7 @@ export function App() {
       <main className="studio-body">
         <div className="center-column">
           <DarkroomCanvas
+            ref={canvasRef}
             recipe={recipe}
             beforeUrl={beforeUrl}
             afterUrl={afterUrl}
@@ -727,6 +1100,9 @@ export function App() {
             maskFeather={maskFeather}
             maskErase={maskErase}
             maskClearSignal={maskClearSignal}
+            isGpuGraded={Boolean(gpuGradedUrl)}
+            gpuGradedUrl={gpuGradedUrl}
+            darkroomMs={darkroomMs}
             onOpenFilePicker={() => fileInputRef.current?.click()}
           />
 
@@ -831,8 +1207,31 @@ export function App() {
           onMaskFeather={setMaskFeather}
           onMaskErase={setMaskErase}
           onClearMask={() => setMaskClearSignal((n) => n + 1)}
+          onUpscale={(opts) => void handleUpscale(opts)}
+          isUpscaling={isShooting && recipe.mode === 'upscale'}
+          upscaleSettings={upscaleSettings}
+          onUpscaleSettingsChange={(patch) => setUpscaleSettings((prev) => ({ ...prev, ...patch }))}
+          drawerOpen={controlsOpen}
+          onCloseDrawer={() => setControlsOpen(false)}
         />
       </main>
+
+      <ServerModal
+        open={serverModalOpen}
+        onClose={() => setServerModalOpen(false)}
+        health={health}
+        capabilities={capabilities}
+        onConnected={handleConnected}
+        onFreeVram={handleFreeVram}
+      />
+
+      <JobQueueDrawer
+        open={queueOpen}
+        onClose={() => setQueueOpen(false)}
+        jobs={jobs}
+        onCancel={handleCancelJob}
+        onOpen={handleOpenJob}
+      />
 
       {/* Hidden native file pickers */}
       <input

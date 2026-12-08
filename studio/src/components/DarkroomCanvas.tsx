@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { buildDarkroomCssFilter } from '../darkroomCanvas';
 import {
   EngineMode,
@@ -21,24 +21,42 @@ interface DarkroomCanvasProps {
   maskFeather: number;
   maskErase: boolean;
   maskClearSignal: number;
+  /** True when the after layer is a server GPU-graded blob (CSS filter must stay off). */
+  isGpuGraded?: boolean;
+  /** Server-rendered GPU Darkroom preview URL (takes precedence over afterUrl). */
+  gpuGradedUrl?: string | null;
+  /** Real `X-Darkroom-Ms` from the server render (null for offline CSS preview). */
+  darkroomMs?: number | null;
   onOpenFilePicker: () => void;
 }
 
-export function DarkroomCanvas({
-  recipe,
-  beforeUrl,
-  afterUrl,
-  sourceLabel,
-  engineMode,
-  lastElapsedMs,
-  statusMessage,
-  isShooting,
-  maskBrushRadius,
-  maskFeather,
-  maskErase,
-  maskClearSignal,
-  onOpenFilePicker,
-}: DarkroomCanvasProps) {
+export interface DarkroomCanvasHandle {
+  exportMaskPngBlob(): Promise<Blob | null>;
+  hasMask(): boolean;
+}
+
+export const DarkroomCanvas = forwardRef<DarkroomCanvasHandle, DarkroomCanvasProps>(
+  function DarkroomCanvas(
+    {
+      recipe,
+      beforeUrl,
+      afterUrl,
+      sourceLabel,
+      engineMode,
+      lastElapsedMs,
+      statusMessage,
+      isShooting,
+      maskBrushRadius,
+      maskFeather,
+      maskErase,
+      maskClearSignal,
+      isGpuGraded = false,
+      gpuGradedUrl = null,
+      darkroomMs = null,
+      onOpenFilePicker,
+    },
+    ref,
+  ) {
   const [splitPct, setSplitPct] = useState(50);
   const [splitEnabled, setSplitEnabled] = useState(true);
   const [zoomOneToOne, setZoomOneToOne] = useState(false);
@@ -54,8 +72,10 @@ export function DarkroomCanvas({
 
   const hasImage = Boolean(beforeUrl || afterUrl);
   const baseSrc = beforeUrl ?? afterUrl;
-  const gradedSrc = afterUrl ?? beforeUrl;
+  // GPU-graded server blob wins when present; otherwise fall back to local layers.
+  const gradedSrc = gpuGradedUrl ?? (afterUrl ?? beforeUrl);
   const inpaintActive = recipe.mode === 'expand_inpaint' && hasImage;
+  const maskPainted = useRef(false);
 
   const fx = buildDarkroomCssFilter(
     recipe.sliders,
@@ -69,12 +89,13 @@ export function DarkroomCanvas({
     OPTICAL_PRESETS.find((o) => o.id === recipe.optical_preset)?.label ?? recipe.optical_preset;
   const h3BelowMin = isMiniMaxH3BelowMin(recipe);
 
-  // Clear mask when signaled from RightRail contextual bar.
+  // Clear mask when signaled from RightRail contextual bar or when the source image changes.
   useEffect(() => {
     const cvs = maskCanvasRef.current;
     if (!cvs) return;
     const ctx = cvs.getContext('2d');
     if (ctx) ctx.clearRect(0, 0, cvs.width, cvs.height);
+    maskPainted.current = false;
   }, [maskClearSignal, baseSrc]);
 
   // Reset pan when leaving 1:1 zoom.
@@ -162,8 +183,41 @@ export function DarkroomCanvas({
       ctx.arc(x, y, r, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
+      maskPainted.current = true;
     },
     [maskBrushRadius, maskFeather, maskErase],
+  );
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      hasMask: () => maskPainted.current,
+      exportMaskPngBlob: async () => {
+        const cvs = maskCanvasRef.current;
+        if (!cvs || !maskPainted.current) return null;
+        const ctx = cvs.getContext('2d');
+        if (!ctx) return null;
+        const src = ctx.getImageData(0, 0, cvs.width, cvs.height);
+        const out = document.createElement('canvas');
+        out.width = cvs.width;
+        out.height = cvs.height;
+        const octx = out.getContext('2d');
+        if (!octx) return null;
+        const img = octx.createImageData(cvs.width, cvs.height);
+        for (let i = 0; i < src.data.length; i += 4) {
+          const painted = src.data[i + 3] > 0;
+          img.data[i] = painted ? 255 : 0;
+          img.data[i + 1] = painted ? 255 : 0;
+          img.data[i + 2] = painted ? 255 : 0;
+          img.data[i + 3] = 255;
+        }
+        octx.putImageData(img, 0, 0);
+        return await new Promise<Blob | null>((resolve) =>
+          out.toBlob((b) => resolve(b), 'image/png'),
+        );
+      },
+    }),
+    [],
   );
 
   return (
@@ -293,22 +347,22 @@ export function DarkroomCanvas({
                   src={gradedSrc}
                   alt="After Darkroom Post-FX"
                   className="viewer-img"
-                  style={{ filter: fx.filter }}
+                  style={{ filter: isGpuGraded ? 'none' : fx.filter }}
                   draggable={false}
                 />
-                {fx.tintColor !== 'transparent' && (
+                {!isGpuGraded && fx.tintColor !== 'transparent' && (
                   <div
                     className="fx-overlay"
                     style={{ background: fx.tintColor, mixBlendMode: 'soft-light' }}
                   />
                 )}
-                {fx.halationOpacity > 0.005 && (
+                {!isGpuGraded && fx.halationOpacity > 0.005 && (
                   <div
                     className="fx-overlay fx-halation"
                     style={{ opacity: fx.halationOpacity }}
                   />
                 )}
-                {fx.grainOpacity > 0.005 && (
+                {!isGpuGraded && fx.grainOpacity > 0.005 && (
                   <div
                     className="fx-overlay fx-grain"
                     style={{ opacity: fx.grainOpacity }}
@@ -398,6 +452,9 @@ export function DarkroomCanvas({
                 : 'offline preview'}
             {sourceLabel ? ` · ${sourceLabel}` : ''}
           </div>
+          {darkroomMs !== null && (
+            <div>Darkroom {Math.round(darkroomMs)} ms</div>
+          )}
         </div>
       )}
 
@@ -409,7 +466,7 @@ export function DarkroomCanvas({
       )}
     </section>
   );
-}
+});
 
 function GridOverlay() {
   return (

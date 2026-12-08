@@ -1,0 +1,1073 @@
+//! `ferrite-server` — unified networked Ferrite-DiT server powering LAN/WAN remote deployment of
+//! Ferrite-DiT for Studio Web/Tauri, ComfyUI remote nodes, CLI, and MCP clients.
+
+#![deny(clippy::all)]
+
+pub mod assets;
+pub mod jobs;
+pub mod mcp;
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{FromRequest, Multipart, Path as AxumPath, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use sha2::Digest;
+use subtle::ConstantTimeEq;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+
+use ferrite_studio_core::shot_store::{encode_jpeg_rgb8, encode_png_rgb8, encode_webp_rgb8};
+use ferrite_studio_core::{
+    ClassifyRequest, DarkroomPreviewRequest, ExportImageRequest, LoraDryRunRequest,
+    LoraFoldRequest, PreviewFormat, RecipeExportRequest, RecipeImportRequest, ServiceError,
+    StudioService, recipe::FerriteRecipe,
+};
+
+use crate::assets::{AssetMeta, AssetStore};
+use crate::jobs::{JobManager, JobRecord, JobRequest};
+
+/// Default asset byte cap (512 MiB).
+pub const DEFAULT_MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
+/// Default upload body cap (64 MiB).
+pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Runtime configuration for the server.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub bind: SocketAddr,
+    pub api_key: Option<String>,
+    pub cors_origins: Vec<String>,
+    pub serve_ui_dir: Option<PathBuf>,
+    pub asset_dir: PathBuf,
+    pub max_asset_bytes: usize,
+    pub max_upload_bytes: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:7865"
+                .parse()
+                .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 7865))),
+            api_key: None,
+            cors_origins: Vec::new(),
+            serve_ui_dir: None,
+            asset_dir: PathBuf::from("ferrite-server-assets"),
+            max_asset_bytes: DEFAULT_MAX_ASSET_BYTES,
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+        }
+    }
+}
+
+/// Shared state handed to every handler.
+#[derive(Clone)]
+pub struct ServerState {
+    pub service: Arc<StudioService>,
+    pub jobs: Arc<JobManager>,
+    pub assets: Arc<AssetStore>,
+    pub config: Arc<ServerConfig>,
+    /// Process start instant, reported as `uptime_s` by `/v1/health`.
+    pub started: std::time::Instant,
+}
+
+impl ServerState {
+    pub fn new(
+        service: Arc<StudioService>,
+        assets: Arc<AssetStore>,
+        config: Arc<ServerConfig>,
+    ) -> Self {
+        let jobs = Arc::new(JobManager::new(Arc::clone(&service), Arc::clone(&assets)));
+        Self {
+            service,
+            jobs,
+            assets,
+            config,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+/// Handler errors mapped to HTTP status codes + JSON bodies.
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error("payload too large")]
+    PayloadTooLarge,
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl From<ServiceError> for ApiError {
+    fn from(e: ServiceError) -> Self {
+        match e {
+            ServiceError::InvalidRequest(m) => ApiError::BadRequest(m),
+            other => ApiError::Internal(other.to_string()),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, msg) = match self {
+            ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+            ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
+            ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".to_string()),
+            ApiError::PayloadTooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload too large".to_string(),
+            ),
+            ApiError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
+        };
+        (status, Json(serde_json::json!({ "error": msg }))).into_response()
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+/// Build the full router (protected `/v1/*` + public health + `/api/*` aliases + static UI).
+pub fn build_router(state: ServerState) -> Router {
+    let state = Arc::new(state);
+    let protected = Router::new()
+        // capabilities + models
+        .route("/v1/capabilities", get(get_capabilities))
+        .route("/v1/models", get(list_models))
+        .route("/v1/models/load", post(load_model))
+        .route("/v1/models/unload", post(unload_models))
+        // assets
+        .route("/v1/assets", post(post_asset))
+        .route("/v1/assets/{sha}", get(get_asset).delete(delete_asset))
+        // jobs
+        .route("/v1/jobs", post(post_job).get(list_jobs))
+        .route("/v1/jobs/{id}", axum::routing::get(get_job))
+        .route("/v1/jobs/{id}/cancel", post(cancel_job))
+        .route("/v1/jobs/{id}/events", get(job_events))
+        .route("/v1/ws", get(ws_upgrade))
+        // darkroom + shots
+        .route("/v1/darkroom/render", post(darkroom_render))
+        .route("/v1/shots", get(list_shots))
+        .route("/v1/shots/{id}/image", get(shot_image))
+        // lora + export
+        .route("/v1/lora/dry-run", post(lora_dry_run))
+        .route("/v1/lora/fold", post(lora_fold))
+        .route("/v1/export", post(export_image))
+        // MCP
+        .route("/v1/mcp", post(mcp_endpoint))
+        // backward-compatible /api/* aliases
+        .route("/api/capabilities", get(get_capabilities))
+        .route("/api/models", get(list_models))
+        .route("/api/classify", post(classify_files))
+        .route("/api/generate", post(generate_sync))
+        .route("/api/darkroom/preview", post(darkroom_preview))
+        .route("/api/lora/dry-run", post(lora_dry_run))
+        .route("/api/lora/fold", post(lora_fold))
+        .route("/api/recipe/export", post(recipe_export))
+        .route("/api/recipe/import", post(recipe_import))
+        .route("/api/export", post(export_image_api))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_auth,
+        ));
+
+    let public = Router::new()
+        .route("/v1/health", get(health))
+        .route("/api/health", get(health));
+
+    let mut app = public
+        .merge(protected)
+        .layer(cors_layer_config(&state))
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(
+            state.config.max_upload_bytes,
+        ));
+
+    if state.config.serve_ui_dir.is_some() {
+        app = app.fallback(get(static_fallback));
+    }
+    app.with_state(state)
+}
+
+fn cors_layer_config(state: &Arc<ServerState>) -> tower_http::cors::CorsLayer {
+    let config = &state.config;
+    use tower_http::cors::{AllowOrigin, CorsLayer};
+    let mut layer = CorsLayer::new()
+        .allow_methods(tower_http::cors::Any)
+        .allow_headers(tower_http::cors::Any)
+        // Browsers must be able to read these on cross-origin GETs (darkroom timing + downloads).
+        .expose_headers([
+            axum::http::HeaderName::from_static("x-darkroom-ms"),
+            axum::http::HeaderName::from_static("content-disposition"),
+        ]);
+    if config.cors_origins.is_empty() {
+        layer = layer.allow_origin(AllowOrigin::any());
+    } else {
+        let origins: Vec<axum::http::HeaderValue> = config
+            .cors_origins
+            .iter()
+            .filter_map(|o| axum::http::HeaderValue::from_str(o).ok())
+            .collect();
+        if !origins.is_empty() {
+            layer = layer.allow_origin(AllowOrigin::list(origins));
+        }
+    }
+    layer
+}
+
+// ---------------------------------------------------------------------------
+// Auth middleware (constant-time Bearer + query token on GET SSE/WS only)
+// ---------------------------------------------------------------------------
+
+fn constant_time_key_eq(expected: &str, provided: &str) -> bool {
+    // SHA-256 both sides first so the constant-time compare never leaks token length.
+    let exp = sha2::Sha256::digest(expected.as_bytes());
+    let prov = sha2::Sha256::digest(provided.as_bytes());
+    exp.ct_eq(&prov).into()
+}
+
+fn query_token_allowed(method: &axum::http::Method, path: &str) -> bool {
+    if *method != axum::http::Method::GET {
+        return false;
+    }
+    path == "/v1/ws" || (path.starts_with("/v1/jobs/") && path.ends_with("/events"))
+}
+
+fn query_has_token(query: Option<&str>, key: &str) -> bool {
+    let Some(query) = query else { return false };
+    query.split('&').any(|pair| {
+        pair.split_once('=').is_some_and(|(k, v)| {
+            k == "token"
+                && percent_decode(v)
+                    .as_deref()
+                    .is_some_and(|decoded| constant_time_key_eq(key, decoded))
+        })
+    })
+}
+
+async fn require_auth(
+    State(state): State<Arc<ServerState>>,
+    req: Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(key) = state.config.api_key.clone() else {
+        return next.run(req).await;
+    };
+    let (parts, body) = req.into_parts();
+    let bearer_ok = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|provided| constant_time_key_eq(&key, provided));
+    let query_ok = query_token_allowed(&parts.method, parts.uri.path())
+        && query_has_token(parts.uri.query(), &key);
+    if bearer_ok || query_ok {
+        next.run(Request::from_parts(parts, body)).await
+    } else {
+        ApiError::Unauthorized.into_response()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Health / capabilities / models
+// ---------------------------------------------------------------------------
+
+async fn health(
+    headers: HeaderMap,
+    State(state): State<Arc<ServerState>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let auth_required = state.config.api_key.is_some();
+    let authenticated = state.config.api_key.as_deref().is_some_and(|key| {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|p| constant_time_key_eq(key, p))
+    });
+    let st = Arc::clone(&state);
+    let h = tokio::task::spawn_blocking(move || st.service.health())
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+    let mut body = serde_json::json!({
+        "status": h.status,
+        "version": h.version,
+        "engine_mode": h.engine_mode,
+        "tokenizer_mode": h.tokenizer_mode,
+        "prompt_cache": h.prompt_cache,
+        "auth_required": auth_required,
+        "uptime_s": state.started.elapsed().as_secs_f64(),
+        "queue_depth": state.jobs.queue_depth(),
+    });
+    // Sensitive fields only for authenticated (or auth-free) callers.
+    if !auth_required || authenticated {
+        body["paths"] = serde_json::json!([
+            "/v1/health",
+            "/v1/capabilities",
+            "/v1/models",
+            "/v1/assets",
+            "/v1/jobs",
+            "/v1/ws",
+            "/v1/mcp",
+            "/v1/darkroom/render",
+            "/v1/shots",
+            "/v1/export"
+        ]);
+        let svc = Arc::clone(&state.service);
+        let vram = tokio::task::spawn_blocking(move || svc.vram_info())
+            .await
+            .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+        body["vram"] = serde_json::json!(vram);
+    }
+    Ok(Json(body))
+}
+
+async fn get_capabilities(
+    State(state): State<Arc<ServerState>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let v = tokio::task::spawn_blocking(move || {
+        serde_json::json!({
+            "capabilities": st.service.capabilities(),
+            "loaded_models": st.service.loaded_models(),
+            "vram_info": st.service.vram_info(),
+            "shot_store_stats": st.service.shot_store_stats(),
+            "asset_store_stats": st.assets.stats(),
+        })
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+    Ok(Json(v))
+}
+
+async fn list_models(
+    State(state): State<Arc<ServerState>>,
+) -> ApiResult<Json<Vec<ferrite_studio_core::ModelDescriptor>>> {
+    let st = Arc::clone(&state);
+    let models = tokio::task::spawn_blocking(move || st.service.list_models())
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+    Ok(Json(models))
+}
+
+#[derive(Deserialize)]
+struct LoadModelBody {
+    id: String,
+    path: String,
+    /// Model slot to attach: `dit` (default), `vae`, `te`, `tokenizer`, `library`,
+    /// `seedvr2_vae`, or `minimax_vae`.
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+async fn load_model(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<LoadModelBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let kind = body.kind.as_deref().unwrap_or("dit").to_string();
+    let id = body.id.clone();
+    let path = body.path.clone();
+    let st = Arc::clone(&state);
+    let value = tokio::task::spawn_blocking(move || -> ApiResult<serde_json::Value> {
+        match kind.as_str() {
+            "dit" => Ok(serde_json::json!({
+                "ok": true,
+                "kind": kind,
+                "models": st.service.register_model_path(&id, path),
+            })),
+            "vae" => {
+                st.service.register_vae_path(path);
+                Ok(serde_json::json!({ "ok": true, "kind": kind }))
+            }
+            "te" => {
+                st.service.register_te_path(path);
+                Ok(serde_json::json!({ "ok": true, "kind": kind }))
+            }
+            "tokenizer" => {
+                let mode = st
+                    .service
+                    .load_tokenizer(Path::new(&path))
+                    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+                Ok(serde_json::json!({ "ok": true, "kind": kind, "tokenizer_mode": mode }))
+            }
+            "library" => {
+                let caps = st.service.attach_library(Path::new(&path));
+                Ok(serde_json::json!({ "ok": true, "kind": kind, "capabilities": caps }))
+            }
+            "seedvr2_vae" => {
+                st.service.register_seedvr2_vae_path(path);
+                Ok(serde_json::json!({ "ok": true, "kind": kind }))
+            }
+            "minimax_vae" => {
+                st.service.register_minimax_vae_path(path);
+                Ok(serde_json::json!({ "ok": true, "kind": kind }))
+            }
+            other => Err(ApiError::BadRequest(format!(
+                "unknown model kind '{other}' (expected dit|vae|te|tokenizer|library|seedvr2_vae|minimax_vae)"
+            ))),
+        }
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(Json(value))
+}
+
+async fn unload_models(
+    State(state): State<Arc<ServerState>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let v = tokio::task::spawn_blocking(move || {
+        st.service.unload_models();
+        serde_json::json!({ "ok": true, "vram": st.service.vram_info() })
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+    Ok(Json(v))
+}
+
+// ---------------------------------------------------------------------------
+// Assets
+// ---------------------------------------------------------------------------
+
+async fn post_asset(
+    State(state): State<Arc<ServerState>>,
+    req: Request<axum::body::Body>,
+) -> ApiResult<Json<AssetMeta>> {
+    let (parts, body) = req.into_parts();
+    let content_type = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let mut field_mime: Option<String> = None;
+    let bytes = if content_type.starts_with("multipart/form-data") {
+        let mut mp =
+            <Multipart as FromRequest<()>>::from_request(Request::from_parts(parts, body), &())
+                .await
+                .map_err(|e| ApiError::BadRequest(e.body_text()))?;
+        let mut found: Option<Vec<u8>> = None;
+        while let Some(field) = mp
+            .next_field()
+            .await
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?
+        {
+            if field.name() == Some("file") {
+                field_mime = field.content_type().map(str::to_string);
+                found = Some(
+                    field
+                        .bytes()
+                        .await
+                        .map_err(|e| ApiError::BadRequest(e.to_string()))?
+                        .to_vec(),
+                );
+            }
+        }
+        found.ok_or_else(|| ApiError::BadRequest("missing multipart field 'file'".into()))?
+    } else {
+        axum::body::to_bytes(body, state.config.max_upload_bytes)
+            .await
+            .map_err(|_| ApiError::PayloadTooLarge)?
+            .to_vec()
+    };
+    if bytes.len() > state.config.max_upload_bytes {
+        return Err(ApiError::PayloadTooLarge);
+    }
+    // Preserve the uploaded MIME (multipart field type wins; else the raw body's Content-Type,
+    // parameter-stripped) so `GET /v1/assets/{sha}` serves the correct media type.
+    let mime = if content_type.starts_with("multipart/form-data") {
+        field_mime.unwrap_or_else(|| "application/octet-stream".to_string())
+    } else if content_type.is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let st = Arc::clone(&state);
+    let meta = tokio::task::spawn_blocking(move || st.assets.put(&bytes, &mime))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(meta))
+}
+
+async fn get_asset(
+    State(state): State<Arc<ServerState>>,
+    AxumPath(sha): AxumPath<String>,
+) -> ApiResult<Response> {
+    if !assets::is_valid_sha256(&sha) {
+        return Err(ApiError::BadRequest(format!("invalid sha256: {sha}")));
+    }
+    let st = Arc::clone(&state);
+    let sha2 = sha.clone();
+    let (bytes, content_type) = tokio::task::spawn_blocking(move || st.assets.get(&sha2))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?
+        .ok_or(ApiError::NotFound(sha))?;
+    Ok((
+        [(header::CACHE_CONTROL, "public, max-age=31536000, immutable")],
+        [(header::CONTENT_TYPE, content_type)],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn delete_asset(
+    State(state): State<Arc<ServerState>>,
+    AxumPath(sha): AxumPath<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !assets::is_valid_sha256(&sha) {
+        return Err(ApiError::BadRequest(format!("invalid sha256: {sha}")));
+    }
+    let st = Arc::clone(&state);
+    let sha2 = sha.clone();
+    let deleted = tokio::task::spawn_blocking(move || st.assets.delete(&sha2))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+    if !deleted {
+        return Err(ApiError::NotFound(sha));
+    }
+    Ok(Json(serde_json::json!({ "deleted": true })))
+}
+
+// ---------------------------------------------------------------------------
+// Jobs + SSE + WS
+// ---------------------------------------------------------------------------
+
+async fn post_job(
+    State(state): State<Arc<ServerState>>,
+    Json(request): Json<JobRequest>,
+) -> ApiResult<(StatusCode, Json<JobRecord>)> {
+    let record = state.jobs.submit(request).map_err(ApiError::from)?;
+    Ok((StatusCode::ACCEPTED, Json(record)))
+}
+
+async fn list_jobs(State(state): State<Arc<ServerState>>) -> Json<Vec<JobRecord>> {
+    Json(state.jobs.list())
+}
+
+async fn get_job(
+    State(state): State<Arc<ServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<JobRecord>> {
+    state.jobs.get(&id).map(Json).ok_or(ApiError::NotFound(id))
+}
+
+async fn cancel_job(
+    State(state): State<Arc<ServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let cancelled = state.jobs.cancel(&id);
+    let record = state.jobs.get(&id);
+    if !cancelled && record.is_none() {
+        return Err(ApiError::NotFound(id));
+    }
+    Ok(Json(
+        serde_json::json!({ "cancelled": cancelled, "job": record }),
+    ))
+}
+
+async fn job_events(
+    State(state): State<Arc<ServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    // Subscribe BEFORE reading current status to eliminate the race window where the job
+    // completes between the status check and the subscribe.
+    let mut rx = state.jobs.subscribe();
+    let record = state.jobs.get(&id);
+    if record.is_none() {
+        return ApiError::NotFound(id).into_response();
+    }
+    let (tx, out_rx) = mpsc::unbounded_channel::<axum::response::sse::Event>();
+    tokio::spawn(async move {
+        if let Some(r) = record
+            && r.status.is_terminal()
+        {
+            let _ = tx.send(
+                axum::response::sse::Event::default()
+                    .json_data(serde_json::json!({
+                        "job_id": id, "event_type": r.status.as_str(), "status": r.status,
+                        "shot_id": r.shot_id, "asset_sha256": r.asset_sha256, "error": r.error,
+                        "elapsed_ms": r.elapsed_ms, "progress": r.progress,
+                    }))
+                    .unwrap_or_default(),
+            );
+            return;
+        }
+        loop {
+            match rx.recv().await {
+                Ok(ev) if ev.job_id == id => {
+                    let terminal = ev.status.is_terminal();
+                    if tx
+                        .send(
+                            axum::response::sse::Event::default()
+                                .json_data(&ev)
+                                .unwrap_or_default(),
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if terminal {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    let stream = UnboundedReceiverStream::new(out_rx).map(Ok::<_, std::convert::Infallible>);
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
+}
+
+async fn ws_upgrade(State(state): State<Arc<ServerState>>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |socket| ws_session(socket, state))
+}
+
+async fn ws_session(socket: WebSocket, state: Arc<ServerState>) {
+    let (mut sink, mut stream) = socket.split();
+    let mut rx = state.jobs.subscribe();
+    loop {
+        tokio::select! {
+            incoming = stream.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                            match v.get("type").and_then(|t| t.as_str()) {
+                                Some("ping") => {
+                                    let _ = sink.send(Message::Text("{\"type\":\"pong\"}".into())).await;
+                                }
+                                Some("cancel") => {
+                                    let job_id = v.get("job_id").and_then(|j| j.as_str()).unwrap_or("");
+                                    let ok = state.jobs.cancel(job_id);
+                                    let _ = sink.send(Message::Text(
+                                        serde_json::json!({ "type": "cancel_ack", "job_id": job_id, "ok": ok }).to_string().into()
+                                    )).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            event = rx.recv() => {
+                match event {
+                    Ok(ev) => {
+                        if let Ok(text) = serde_json::to_string(&ev)
+                            && sink.send(Message::Text(text.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Darkroom + shots
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct DarkroomRenderBody {
+    shot_id: String,
+    request: DarkroomPreviewRequest,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+fn preview_format(name: Option<&str>) -> PreviewFormat {
+    match name.unwrap_or("png") {
+        "jpeg" => PreviewFormat::Jpeg,
+        "webp" => PreviewFormat::Webp,
+        _ => PreviewFormat::Png,
+    }
+}
+
+fn format_mime(format: PreviewFormat) -> &'static str {
+    match format {
+        PreviewFormat::Png => "image/png",
+        PreviewFormat::Jpeg => "image/jpeg",
+        PreviewFormat::Webp => "image/webp",
+    }
+}
+
+async fn darkroom_render(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<DarkroomRenderBody>,
+) -> ApiResult<Response> {
+    let format = preview_format(body.format.as_deref());
+    let st = Arc::clone(&state);
+    let shot_id = body.shot_id.clone();
+    let request = body.request.clone();
+    let (bytes, elapsed_ms) = tokio::task::spawn_blocking(move || {
+        st.service.render_darkroom_bytes(&shot_id, &request, format)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok((
+        [(header::CONTENT_TYPE, format_mime(format))],
+        [("X-Darkroom-Ms", format!("{elapsed_ms:.3}"))],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn list_shots(State(state): State<Arc<ServerState>>) -> ApiResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let v = tokio::task::spawn_blocking(move || {
+        serde_json::json!({
+            "ids": st.service.list_shot_ids(),
+            "stats": st.service.shot_store_stats(),
+        })
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct ShotImageQuery {
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn shot_image(
+    State(state): State<Arc<ServerState>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ShotImageQuery>,
+) -> ApiResult<Response> {
+    let st = Arc::clone(&state);
+    let fmt = q.format.clone();
+    let (mime, bytes) = tokio::task::spawn_blocking(move || -> ApiResult<(String, Vec<u8>)> {
+        let shot = st
+            .service
+            .get_shot(&id)
+            .ok_or_else(|| ApiError::NotFound(id.clone()))?;
+        let mime = match fmt.as_deref() {
+            Some("jpeg") => "image/jpeg",
+            Some("webp") => "image/webp",
+            _ => "image/png",
+        };
+        let bytes = match fmt.as_deref() {
+            Some("jpeg") => encode_jpeg_rgb8(&shot.preview_rgb8, shot.width, shot.height, 95),
+            Some("webp") => encode_webp_rgb8(&shot.preview_rgb8, shot.width, shot.height),
+            _ => encode_png_rgb8(&shot.preview_rgb8, shot.width, shot.height),
+        }
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+        Ok((mime.to_string(), bytes))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(([(header::CONTENT_TYPE, mime)], bytes).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// LoRA + export + classify + generate (sync aliases)
+// ---------------------------------------------------------------------------
+
+async fn lora_dry_run(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<LoraDryRunRequest>,
+) -> ApiResult<Json<ferrite_studio_core::LoraDryRunResponse>> {
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || st.service.lora_dry_run(&req))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+    Ok(Json(resp))
+}
+
+async fn lora_fold(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<LoraFoldRequest>,
+) -> ApiResult<Json<ferrite_studio_core::LoraFoldResponse>> {
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || st.service.lora_fold(&req))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+    Ok(Json(resp))
+}
+
+#[derive(Deserialize)]
+struct ExportBody {
+    #[serde(flatten)]
+    req: ExportImageRequest,
+    #[serde(default)]
+    download: bool,
+}
+
+fn export_mime(format: &ferrite_studio_core::ExportFormat) -> &'static str {
+    match format {
+        ferrite_studio_core::ExportFormat::Png8 => "image/png",
+        ferrite_studio_core::ExportFormat::Jpg95 => "image/jpeg",
+        ferrite_studio_core::ExportFormat::Exr16 => "application/octet-stream",
+        ferrite_studio_core::ExportFormat::RecipeJson => "application/json",
+    }
+}
+
+/// RAII guard: removes its unique temp file on drop (export download snapshot).
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Reject `..` traversal components in a client-supplied write path.
+fn reject_write_traversal(out_path: &str) -> ApiResult<()> {
+    if Path::new(out_path)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ApiError::BadRequest(
+            "out_path must not contain '..'".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn export_image(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<ExportBody>,
+) -> ApiResult<Response> {
+    reject_write_traversal(&body.req.out_path)?;
+    let filename = Path::new(&body.req.out_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ferrite-export")
+        .replace(['"', '\\'], "");
+    let mut req = body.req;
+    if body.download {
+        // Write into a unique temp path up-front so a hostile `out_path` can never be read back.
+        let tmp = std::env::temp_dir().join(format!("ferrite-export-{}.bin", uuid::Uuid::new_v4()));
+        let _guard = TempFileGuard(tmp.clone());
+        req.out_path = tmp.to_string_lossy().into_owned();
+        let st = Arc::clone(&state);
+        let resp = tokio::task::spawn_blocking(move || st.service.export_image(&req))
+            .await
+            .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+        if !resp.ok {
+            return Err(ApiError::BadRequest(resp.message.clone()));
+        }
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&tmp))
+            .await
+            .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?
+            .map_err(|e| ApiError::Internal(format!("read exported file: {e}")))?;
+        return Ok((
+            [(header::CONTENT_TYPE, export_mime(&resp.format))],
+            [(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            )],
+            bytes,
+        )
+            .into_response());
+    }
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || st.service.export_image(&req))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(Json(resp).into_response())
+}
+
+async fn export_image_api(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<ExportImageRequest>,
+) -> ApiResult<Json<ferrite_studio_core::ExportImageResponse>> {
+    reject_write_traversal(&req.out_path)?;
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || st.service.export_image(&req))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn classify_files(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<ClassifyRequest>,
+) -> ApiResult<Json<Vec<ferrite_studio_core::recipe::ClassifiedFile>>> {
+    let st = Arc::clone(&state);
+    let out = tokio::task::spawn_blocking(move || st.service.classify_files(&req.paths))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+    Ok(Json(out))
+}
+
+async fn generate_sync(
+    State(state): State<Arc<ServerState>>,
+    Json(recipe): Json<FerriteRecipe>,
+) -> ApiResult<Json<ferrite_studio_core::GenerateResponse>> {
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || st.service.generate(recipe))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn darkroom_preview(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<DarkroomPreviewRequest>,
+) -> ApiResult<Json<ferrite_studio_core::DarkroomParamsDto>> {
+    let st = Arc::clone(&state);
+    let dto = tokio::task::spawn_blocking(move || st.service.darkroom_preview(&req))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+    Ok(Json(dto))
+}
+
+async fn recipe_export(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<RecipeExportRequest>,
+) -> ApiResult<Json<ferrite_studio_core::RecipeExportResponse>> {
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || st.service.export_recipe(&req))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn recipe_import(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<RecipeImportRequest>,
+) -> ApiResult<Json<FerriteRecipe>> {
+    let st = Arc::clone(&state);
+    let recipe = tokio::task::spawn_blocking(move || st.service.import_recipe(&req))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(Json(recipe))
+}
+
+// ---------------------------------------------------------------------------
+// MCP
+// ---------------------------------------------------------------------------
+
+async fn mcp_endpoint(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<serde_json::Value>,
+) -> Response {
+    let st = Arc::clone(&state);
+    let (status, body) = tokio::task::spawn_blocking(move || mcp::handle_rpc(&st, &req))
+        .await
+        .unwrap_or((axum::http::StatusCode::INTERNAL_SERVER_ERROR, None));
+    match body {
+        Some(v) => (status, Json(v)).into_response(),
+        None => status.into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Static UI (safe canonicalized serving + SPA fallback)
+// ---------------------------------------------------------------------------
+
+async fn static_fallback(State(state): State<Arc<ServerState>>, uri: axum::http::Uri) -> Response {
+    let Some(ui_dir) = state.config.serve_ui_dir.clone() else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let request_path = uri.path();
+    // Never shadow API routes that fell through (e.g. unknown /v1/* paths).
+    if request_path.starts_with("/v1/") || request_path.starts_with("/api/") {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let Some(file) = resolve_ui_file(&ui_dir, request_path) else {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    };
+    let mime = mime_guess::from_path(&file)
+        .first_or_octet_stream()
+        .to_string();
+    let file2 = file.clone();
+    match tokio::task::spawn_blocking(move || std::fs::read(&file2))
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("worker join")))
+    {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "no-cache".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+/// Minimal percent-decoder (`%XX` hex pairs); `None` on malformed input.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Resolve a request path against `ui_dir` with strict traversal defense. Returns the file to
+/// serve (or `index.html` for SPA fallback) or `None` when rejected.
+fn resolve_ui_file(ui_dir: &Path, request_path: &str) -> Option<PathBuf> {
+    // Decode percent-escapes first so `%2e%2e%2f` style traversals are caught too.
+    let decoded = if request_path.contains('%') {
+        percent_decode(request_path)?
+    } else {
+        request_path.to_string()
+    };
+    if decoded.contains('\0') {
+        return None;
+    }
+    let root = ui_dir.canonicalize().ok()?;
+    let mut candidate = root.clone();
+    for seg in decoded.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None; // explicit traversal rejection
+        }
+        candidate.push(seg);
+    }
+    if let Ok(canonical) = candidate.canonicalize() {
+        if !canonical.starts_with(&root) {
+            return None; // escaped the UI root (symlink trickery)
+        }
+        if canonical.is_file() {
+            return Some(canonical);
+        }
+    } // Err(_) → nonexistent path, falls through to SPA fallback below
+    // SPA fallback: non-file GETs serve index.html.
+    let index = root.join("index.html");
+    index.is_file().then_some(index)
+}

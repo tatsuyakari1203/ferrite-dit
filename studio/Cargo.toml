@@ -2,7 +2,14 @@
 resolver = "2"
 members = [
   "crates/ferrite-studio-core",
+  "crates/ferrite-cli",
+  "crates/ferrite-mcp",
 ]
+# The workspace root IS the `ferrite-server` package (its sources live under
+# `crates/ferrite-server/`, wired in via explicit `[lib]`/`[[bin]]`/`[[test]]` paths below).
+# A root package is required because `cargo fmt --manifest-path studio/Cargo.toml --check`
+# cannot discover targets for a multi-member *virtual* workspace ("Failed to find targets");
+# anchoring the real crate at the root keeps the gate working without any dummy package.
 # `src-tauri` is intentionally excluded from the headless workspace root so
 # `cargo test --manifest-path studio/Cargo.toml -p ferrite-studio-core` builds
 # and tests 100% cleanly on headless Linux without pulling in `webkit2gtk` or
@@ -19,3 +26,43 @@ rust-version = "1.88"
 license = "Apache-2.0"
 authors = ["Ferrite-DiT Contributors"]
 repository = "https://github.com/tatsuyakari1203/ferrite-dit"
+
+[package]
+name = "ferrite-server"
+description = "Unified networked Ferrite-DiT server: LAN/WAN remote deployment for Studio Web/Tauri, ComfyUI remote nodes, CLI, and MCP clients."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+path = "crates/ferrite-server/src/lib.rs"
+
+[[bin]]
+name = "ferrite-server"
+path = "crates/ferrite-server/src/main.rs"
+
+[[test]]
+name = "server_v1"
+path = "crates/ferrite-server/tests/server_v1.rs"
+
+[dependencies]
+ferrite-studio-core = { path = "crates/ferrite-studio-core" }
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.6", features = ["cors", "limit"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
+uuid = { version = "1", features = ["v4"] }
+bytes = "1"
+futures-util = "0.3"
+mime_guess = "2"
+base64 = "0.22"
+thiserror = "2"
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"

@@ -19,6 +19,10 @@
   --accent-soft: rgba(229, 169, 82, 0.14);
   --accent-fg: #0d1117;
   --ok: #3fb950;
+  --slider-track: rgba(255, 255, 255, 0.12);
+  --chip-bg: rgba(13, 17, 23, 0.72);
+  --toast-bg: rgba(17, 22, 31, 0.92);
+  --hud-color: rgba(230, 237, 243, 0.62);
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -1400,4 +1404,630 @@ button:disabled {
 .right-rail::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.12);
   border-radius: 999px;
+}
+
+/* ==========================================================================
+   Wave 4B — Light theme (crisp studio paper, WCAG AA hairlines + amber accent)
+   ========================================================================== */
+
+[data-theme='light'] {
+  --bg: #f7f8fa;
+  --bg-canvas: #eef0f3;
+  --surface: #ffffff;
+  --surface-elev: #ffffff;
+  --surface-hover: rgba(17, 24, 39, 0.05);
+  --hairline: rgba(17, 24, 39, 0.12);
+  --hairline-strong: rgba(17, 24, 39, 0.22);
+  --text: #111827;
+  --text-muted: #4b5563;
+  --text-dim: #6b7280;
+  --accent: #b4690e;
+  --accent-hover: #9a5a0b;
+  --accent-soft: rgba(180, 105, 14, 0.12);
+  --accent-fg: #ffffff;
+  --ok: #1a7f37;
+  --slider-track: rgba(17, 24, 39, 0.14);
+  --chip-bg: rgba(255, 255, 255, 0.82);
+  --toast-bg: rgba(255, 255, 255, 0.94);
+  --hud-color: rgba(17, 24, 39, 0.66);
+}
+
+/* Light-theme overrides for floating chips / HUD / toast / sliders. */
+[data-theme='light'] .tool-chip {
+  background: var(--chip-bg);
+}
+
+[data-theme='light'] .exif-hud {
+  color: var(--hud-color);
+  text-shadow: none;
+}
+
+[data-theme='light'] .empty-darkroom {
+  background: rgba(255, 255, 255, 0.72);
+}
+
+[data-theme='light'] .status-toast {
+  background: var(--toast-bg);
+}
+
+[data-theme='light'] .wipe-handle {
+  background: var(--surface);
+}
+
+[data-theme='light'] .studio-slider {
+  background: var(--slider-track);
+}
+
+[data-theme='light'] body {
+  background: var(--bg);
+}
+
+/* ==========================================================================
+   Wave 4B — TopBar server pill / queue button / icon toggles
+   ========================================================================== */
+
+.server-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.server-pill.is-online {
+  border-color: var(--hairline-strong);
+  color: var(--text);
+}
+
+.server-pill .status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--text-dim);
+}
+
+.server-pill.is-online .status-dot {
+  background: var(--ok);
+}
+
+.server-pill-vram {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.queue-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--text-muted);
+}
+
+.queue-btn:hover {
+  border-color: var(--hairline-strong);
+  color: var(--text);
+}
+
+.queue-badge {
+  font-size: 10px;
+  min-width: 16px;
+  height: 16px;
+  line-height: 16px;
+  text-align: center;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.queue-step {
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+.icon-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--text-muted);
+}
+
+.icon-toggle:hover {
+  border-color: var(--hairline-strong);
+  color: var(--text);
+}
+
+.controls-toggle {
+  display: none;
+}
+
+/* ==========================================================================
+   Wave 4B — Server modal + Job Queue drawer
+   ========================================================================== */
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: rgba(9, 12, 17, 0.55);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.server-modal {
+  width: min(440px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 12px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
+}
+
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.modal-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.icon-close {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  font-size: 16px;
+  line-height: 1;
+  color: var(--text-muted);
+}
+
+.icon-close:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px 16px;
+}
+
+.field-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.field-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.text-input {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.text-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.text-input.is-compact {
+  height: 26px;
+  width: 96px;
+}
+
+.key-row {
+  display: flex;
+  gap: 6px;
+}
+
+.key-row .text-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.modal-error {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(220, 80, 60, 0.4);
+  background: rgba(220, 80, 60, 0.1);
+  color: #e0654f;
+  font-size: 12px;
+}
+
+[data-theme='light'] .modal-error {
+  color: #b3261e;
+}
+
+.btn-accent {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.btn-accent:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.modal-connect {
+  width: 100%;
+}
+
+.modal-divider {
+  height: 1px;
+  background: var(--hairline);
+  margin: 4px 0;
+}
+
+.vram-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vram-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.vram-summary {
+  font-size: 12px;
+  color: var(--text);
+}
+
+.vram-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-hover);
+  border: 1px solid var(--hairline);
+  overflow: hidden;
+}
+
+.vram-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.vram-meta {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.cap-grid-modal {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 14px;
+}
+
+.cap-row-modal {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.cap-row-modal .cap-ok {
+  color: var(--ok);
+}
+
+.cap-row-modal .cap-off {
+  color: var(--text-dim);
+}
+
+.cap-row-modal .cap-na {
+  color: var(--text-dim);
+}
+
+.modal-hint {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+/* ---- Job Queue slide-over drawer ---- */
+
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 190;
+  background: rgba(9, 12, 17, 0.4);
+}
+
+.rail-backdrop {
+  z-index: 170;
+}
+
+.queue-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 191;
+  width: min(340px, 92vw);
+  background: var(--surface);
+  border-left: 1px solid var(--hairline-strong);
+  display: flex;
+  flex-direction: column;
+  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.25);
+}
+
+.queue-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.queue-empty {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.queue-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.job-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.job-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.job-status {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.job-status.is-running {
+  color: var(--accent);
+}
+
+.job-status.is-completed {
+  color: var(--ok);
+}
+
+.job-status.is-failed {
+  color: #e0654f;
+}
+
+.job-status.is-cancelled,
+.job-status.is-queued {
+  color: var(--text-muted);
+}
+
+[data-theme='light'] .job-status.is-failed {
+  color: #b3261e;
+}
+
+.job-kind {
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.job-progress {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-hover);
+  border: 1px solid var(--hairline);
+  overflow: hidden;
+}
+
+.job-progress-fill {
+  height: 100%;
+  background: var(--accent);
+}
+
+.job-meta {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.job-error {
+  font-size: 11.5px;
+  color: #e0654f;
+}
+
+[data-theme='light'] .job-error {
+  color: #b3261e;
+}
+
+/* ==========================================================================
+   Wave 4B — Responsive layout (390 / 768 / 1024 / 1366 / 1920 / 2560)
+   ========================================================================== */
+
+html,
+body {
+  overflow-x: hidden;
+}
+
+.topbar {
+  flex-wrap: nowrap;
+}
+
+@media (max-width: 1024px) {
+  .controls-toggle {
+    display: inline-flex;
+  }
+
+  .topbar-hide-sm {
+    display: none;
+  }
+
+  /* RightRail becomes an overlay drawer with backdrop. */
+  .right-rail {
+    position: fixed;
+    top: 48px;
+    right: 0;
+    bottom: 0;
+    z-index: 180;
+    width: min(320px, 88vw);
+    transform: translateX(105%);
+    transition: transform 0.18s ease;
+    border-left: 1px solid var(--hairline-strong);
+    box-shadow: -12px 0 32px rgba(0, 0, 0, 0.25);
+  }
+
+  .right-rail.is-open {
+    transform: translateX(0);
+  }
+}
+
+@media (max-width: 768px) {
+  .topbar {
+    gap: 8px;
+    padding: 0 10px;
+  }
+
+  .mode-pill {
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+
+  .server-pill-vram {
+    display: none;
+  }
+
+  .queue-btn-label {
+    display: none;
+  }
+}
+
+@media (max-width: 480px) {
+  .brand-sub {
+    display: none;
+  }
+
+  /* TopBar wraps into two tidy rows so scrollWidth never exceeds 390px. */
+  .topbar {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 48px;
+    padding: 6px 10px;
+    row-gap: 6px;
+  }
+
+  .topbar-left,
+  .topbar-right {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .mode-pills {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .prompt-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .prompt-controls {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .btn-shoot {
+    flex: 0 0 auto;
+    height: 36px;
+    width: 100%;
+  }
+
+  /* Hide the verbose EXIF HUD on small screens to keep the canvas clean. */
+  .exif-hud {
+    display: none;
+  }
+
+  /* Full-height controls drawer on phones (no 48px topbar offset). */
+  .right-rail {
+    top: 0;
+  }
+
+  .topbar-select-wrap {
+    max-width: 120px;
+  }
+
+  .topbar-select {
+    max-width: 120px;
+    text-overflow: ellipsis;
+  }
+}
+
+@media (min-width: 1920px) {
+  html,
+  body {
+    font-size: 13.5px;
+  }
+
+  .right-rail {
+    width: 320px;
+  }
+}
+
+@media (min-width: 2560px) {
+  .studio-shell {
+    max-width: 2400px;
+    margin: 0 auto;
+    border-left: 1px solid var(--hairline);
+    border-right: 1px solid var(--hairline);
+  }
+
+  .right-rail {
+    width: 360px;
+  }
 }

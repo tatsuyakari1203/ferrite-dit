@@ -128,8 +128,8 @@ fn wrong_method_on_post_route_is_rejected_with_json_error() {
     // The router has no dedicated 405 path: an unsupported (method, route) pair
     // falls through to the 404 branch with a descriptive JSON error.
     let mut srv = spawn_server();
-    let req = format!("GET /api/classify HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    let (code, _head, body) = raw_http(srv.addr(), &req);
+    let req = "GET /api/classify HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    let (code, _head, body) = raw_http(srv.addr(), req);
     assert_eq!(code, 404);
     let val = json_body(&body);
     assert!(

@@ -8503,6 +8503,7 @@ FDIT_API int32_t fdit_flux2_vae_set_despike(
     }
     vae->despike_cfg = next;
     vae->despike_enable = (enable != 0) ? 1 : 0;
+    vae->free_tile_graphs(); /* W-4: config change invalidates cached 2K/4K tile graphs */
     return FDIT_OPT_OK;
 }
 

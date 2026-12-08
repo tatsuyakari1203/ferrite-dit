@@ -6,24 +6,31 @@
 
 #![deny(clippy::all)]
 
+pub mod cuda_rt;
 pub mod ffi;
+pub mod pipeline;
 pub mod prompt_cache;
 pub mod recipe;
 pub mod server;
+pub mod shot_store;
 pub mod tokenizer;
 
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::ffi::{DynamicEngine, EngineCapabilities, EngineMode, FditLoraFoldOptions};
+use crate::cuda_rt::{VramInfo, global_cuda_runtime};
+use crate::ffi::{DynamicEngine, EngineCapabilities, EngineMode, FditLoraFoldOptions, FfiError};
+use crate::pipeline::{AuxPaths, GpuSession, LoadedModelsSummary};
 use crate::prompt_cache::{DEFAULT_PROMPT_CACHE_BYTES, PromptCacheStats, PromptEmbeddingCache};
 use crate::recipe::{
     BeautyPreset, ClassifiedFile, DarkroomSliders, FerriteRecipe, FilmStock, MINIMAX_H3_MIN_PIXELS,
     OpticalPreset, RecipeError, classify_dropped_file, default_pop_strength,
 };
+use crate::shot_store::{ShotStore, StoredShot};
 use crate::tokenizer::{PromptTemplate, TokenizerBridge, TokenizerMode};
 
 pub const STUDIO_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -81,6 +88,9 @@ pub struct DarkroomPreviewRequest {
     pub lut_cube: Option<String>,
     #[serde(default = "default_lut_strength")]
     pub lut_strength: f32,
+    /// Optional stored-shot id whose raw linear RGB should be GPU-graded for a live preview.
+    #[serde(default)]
+    pub shot_id: Option<String>,
 }
 
 const fn default_lut_strength() -> f32 {
@@ -114,6 +124,9 @@ pub struct DarkroomParamsDto {
     pub engine_mode: EngineMode,
     /// `None` in offline mode (never fakes GPU kernel timing).
     pub elapsed_ms: Option<f64>,
+    /// Base64 PNG of the graded preview (populated when a live GPU Darkroom run occurred).
+    #[serde(default)]
+    pub preview_png_b64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +141,18 @@ pub struct GenerateResponse {
     pub darkroom: DarkroomParamsDto,
     pub prompt_cache: PromptCacheStats,
     pub message: String,
+    /// Base64 PNG preview of the generated shot (live CUDA mode only).
+    #[serde(default)]
+    pub preview_png_b64: Option<String>,
+    /// Output width in pixels (live CUDA mode only).
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Output height in pixels (live CUDA mode only).
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// SHA-256 of the preview bytes (live CUDA mode only).
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +238,9 @@ pub struct ExportImageRequest {
     pub format: ExportFormat,
     pub out_path: String,
     pub recipe: FerriteRecipe,
+    /// Optional stored-shot id to export; falls back to the most-recent shot when `None`.
+    #[serde(default)]
+    pub shot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,14 +258,63 @@ pub enum ServiceError {
     Recipe(#[from] RecipeError),
     #[error("{0}")]
     InvalidRequest(String),
+    /// A live CUDA / C ABI execution failure.
+    #[error("{0}")]
+    Engine(String),
+    /// A required model asset (DiT / VAE / TE / tokenizer) is not registered or resolvable.
+    #[error("missing asset: {0}")]
+    MissingAsset(String),
+    /// The denoising progress callback returned `false`, cancelling the run.
+    #[error("cancelled")]
+    Cancelled,
+}
+
+impl From<FfiError> for ServiceError {
+    fn from(e: FfiError) -> Self {
+        ServiceError::Engine(e.to_string())
+    }
+}
+
+/// Binary preview encoding for [`StudioService::render_darkroom_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewFormat {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+/// Snapshot telemetry for the [`ShotStore`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShotStoreStats {
+    pub entries: usize,
+    pub used_bytes: usize,
+    pub max_bytes: usize,
 }
 
 struct ServiceState {
+    /// Lazily-loaded C handles; MUST be declared BEFORE `engine` so `Drop` frees every handle
+    /// through still-live library symbols (zero use-after-`dlclose`).
+    gpu_session: GpuSession,
     engine: DynamicEngine,
     prompt_cache: PromptEmbeddingCache,
     tokenizer: TokenizerBridge,
     models: Vec<ModelDescriptor>,
     seq_counter: u64,
+    shot_store: ShotStore,
+    aux_paths: AuxPaths,
+}
+
+impl Drop for ServiceState {
+    fn drop(&mut self) {
+        // Destroy every resident C handle BEFORE the engine library is dropped/dlclose'd.
+        let ServiceState {
+            gpu_session,
+            engine,
+            ..
+        } = self;
+        gpu_session.unload_all(engine);
+    }
 }
 
 /// Thread-safe application service powering both Tauri IPC commands and the `127.0.0.1` HTTP API.
@@ -354,11 +431,14 @@ impl StudioService {
     pub fn with_engine_and_cache_bytes(engine: DynamicEngine, cache_bytes: usize) -> Self {
         Self {
             state: Mutex::new(ServiceState {
+                gpu_session: GpuSession::default(),
                 engine,
                 prompt_cache: PromptEmbeddingCache::new(cache_bytes),
                 tokenizer: TokenizerBridge::unloaded(),
                 models: builtin_models(),
                 seq_counter: 0,
+                shot_store: ShotStore::default_sized(),
+                aux_paths: AuxPaths::default(),
             }),
         }
     }
@@ -366,6 +446,13 @@ impl StudioService {
     /// Attach or reload `ferrite_dit` from an explicit path (e.g. user dropped `ferrite_dit.dll`).
     pub fn attach_library(&self, path: &Path) -> EngineCapabilities {
         let mut st = self.state.lock().expect("studio state poisoned");
+        // Free every resident handle through the OLD library's symbols before swapping engines.
+        let ServiceState {
+            gpu_session,
+            engine,
+            ..
+        } = &mut *st;
+        gpu_session.unload_all(engine);
         st.engine = DynamicEngine::probe_explicit(path);
         st.engine.capabilities().clone()
     }
@@ -432,8 +519,8 @@ impl StudioService {
     }
 
     pub fn darkroom_preview(&self, req: &DarkroomPreviewRequest) -> DarkroomParamsDto {
-        let st = self.state.lock().expect("studio state poisoned");
-        build_darkroom_dto(
+        let mut st = self.state.lock().expect("studio state poisoned");
+        let mut dto = build_darkroom_dto(
             &st.engine,
             req.sliders,
             req.film_stock,
@@ -441,15 +528,109 @@ impl StudioService {
             req.optical_preset,
             req.pop_strength,
             req.lut_cube.is_some() && req.lut_strength > 0.0,
-        )
+        );
+
+        // Live GPU Darkroom when online AND the referenced shot carries raw linear RGB.
+        // Clone the shot out first so the store borrow ends before touching `st.engine`.
+        let stored_shot = req
+            .shot_id
+            .as_deref()
+            .and_then(|id| st.shot_store.get(id).cloned());
+        if st.engine.capabilities().engine_mode == EngineMode::Cuda
+            && let Some(shot) = stored_shot
+            && let Some(raw) = shot.raw_linear_rgb_f32.clone()
+        {
+            // Grade with the REQUEST's sliders / film stock / presets (not the stored recipe).
+            let mut grading_recipe = shot.recipe.clone();
+            grading_recipe.sliders = req.sliders;
+            grading_recipe.film_stock = req.film_stock;
+            grading_recipe.beauty_preset = req.beauty_preset;
+            grading_recipe.optical_preset = req.optical_preset;
+            grading_recipe.pop_strength = req.pop_strength;
+            let started = Instant::now();
+            if let Ok(rgb8) = pipeline::apply_darkroom_f32(
+                &st.engine,
+                &raw,
+                shot.width,
+                shot.height,
+                &grading_recipe,
+                req.lut_cube.as_deref(),
+                req.lut_strength,
+            ) {
+                dto.elapsed_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                dto.preview_png_b64 =
+                    pipeline::preview_png_b64(&rgb8, shot.width, shot.height).ok();
+            }
+            // Err path: honest fallback — DTO-only telemetry keeps elapsed_ms None.
+        }
+        dto
+    }
+
+    /// Render a stored shot through GPU Darkroom into binary bytes (Wave 3 `/v1/darkroom/render`).
+    ///
+    /// Returns `(encoded_bytes, elapsed_ms)`. The request's grading sliders / film stock override
+    /// the shot's stored recipe for this render pass.
+    pub fn render_darkroom_bytes(
+        &self,
+        shot_id: &str,
+        req: &DarkroomPreviewRequest,
+        format: PreviewFormat,
+    ) -> Result<(Vec<u8>, f64), ServiceError> {
+        let mut st = self.state.lock().expect("studio state poisoned");
+        let shot = st
+            .shot_store
+            .get(shot_id)
+            .cloned()
+            .ok_or_else(|| ServiceError::MissingAsset(format!("shot {shot_id}")))?;
+        let raw = shot
+            .raw_linear_rgb_f32
+            .clone()
+            .ok_or_else(|| ServiceError::MissingAsset("raw linear RGB".into()))?;
+        let mut graded_recipe = shot.recipe.clone();
+        graded_recipe.sliders = req.sliders;
+        graded_recipe.film_stock = req.film_stock;
+        graded_recipe.beauty_preset = req.beauty_preset;
+        graded_recipe.optical_preset = req.optical_preset;
+        graded_recipe.pop_strength = req.pop_strength;
+
+        let started = Instant::now();
+        let rgb8 = pipeline::apply_darkroom_f32(
+            &st.engine,
+            &raw,
+            shot.width,
+            shot.height,
+            &graded_recipe,
+            req.lut_cube.as_deref(),
+            req.lut_strength,
+        )?;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let bytes = encode_preview(&rgb8, shot.width, shot.height, format)?;
+        Ok((bytes, elapsed_ms))
     }
 
     /// Validate recipe, probe the Prompt Embedding LRU cache, and invoke `ferrite_dit` when loaded.
     /// In offline mode returns honest `engine_mode: "offline"` and `elapsed_ms: None` (never fakes
     /// CUDA latency numbers).
     pub fn generate(&self, recipe: FerriteRecipe) -> Result<GenerateResponse, ServiceError> {
+        self.generate_with_progress(recipe, None)
+    }
+
+    /// [`generate`] plus an optional per-step progress callback (returning `false` cancels the run
+    /// with [`ServiceError::Cancelled`], dropping every device buffer / sampler guard cleanly).
+    pub fn generate_with_progress(
+        &self,
+        recipe: FerriteRecipe,
+        progress_cb: Option<&mut dyn FnMut(pipeline::StepProgress) -> bool>,
+    ) -> Result<GenerateResponse, ServiceError> {
         recipe.validate()?;
         let mut st = self.state.lock().expect("studio state poisoned");
+        // Auto-load the HuggingFace tokenizer from FERRITE_DIT_TOKENIZER when none was attached.
+        if st.tokenizer.mode() == TokenizerMode::Unloaded
+            && let Ok(tok_path) = std::env::var("FERRITE_DIT_TOKENIZER")
+            && let Ok(bridge) = TokenizerBridge::from_file(Path::new(&tok_path))
+        {
+            st.tokenizer = bridge;
+        }
         st.seq_counter += 1;
         let shot_id = format!("shot-{:04}-{}", st.seq_counter, recipe.seed % 100_000);
 
@@ -494,42 +675,119 @@ impl StudioService {
                     "Engine offline — attach {} to execute CUDA inference{tok_note}.",
                     caps.platform_library_name
                 ),
+                preview_png_b64: None,
+                width: None,
+                height: None,
+                sha256: None,
             });
         }
 
-        // Library is attached: check whether a local checkpoint is registered for the selected model.
-        let model_ready = st
+        // Library is attached: resolve the registered checkpoint for the selected model.
+        let dit_path = st
             .models
             .iter()
             .find(|m| m.id == recipe.model)
-            .and_then(|m| m.local_path.as_ref())
-            .is_some();
-        let message = if !model_ready {
-            format!(
+            .and_then(|m| m.local_path.clone());
+        let Some(dit_path) = dit_path else {
+            let message = format!(
                 "CUDA library attached ({}), drop a .safetensors checkpoint for '{}' to run live denoising.",
                 caps.library_path.as_deref().unwrap_or("ferrite_dit"),
                 recipe.model
-            )
-        } else if !caps.qwen3_te {
-            "CUDA library loaded without optional fdit_qwen3_te_* exports; rebuild with Phase S0-a enabled.".into()
-        } else {
-            // Leave prompt cache untouched (`prompt_cache_hit: false`, `te_elapsed_ms: None`)
-            // until full device-resident TE encoding runs via `fdit_qwen3_te_encode_ids`.
-            "CUDA engine & checkpoint registered; ready for native device pipeline execution."
-                .into()
+            );
+            let cache_stats = st.prompt_cache.stats();
+            return Ok(GenerateResponse {
+                id: shot_id,
+                engine_mode: caps.engine_mode,
+                prompt_cache_hit: false,
+                elapsed_ms: None,
+                te_elapsed_ms: None,
+                recipe,
+                darkroom,
+                prompt_cache: cache_stats,
+                message,
+                preview_png_b64: None,
+                width: None,
+                height: None,
+                sha256: None,
+            });
         };
-        let cache_stats = st.prompt_cache.stats();
-        Ok(GenerateResponse {
-            id: shot_id,
-            engine_mode: caps.engine_mode,
-            prompt_cache_hit: false,
-            elapsed_ms: None,
-            te_elapsed_ms: None,
-            recipe,
-            darkroom,
-            prompt_cache: cache_stats,
-            message,
-        })
+
+        let ServiceState {
+            engine,
+            gpu_session,
+            prompt_cache,
+            tokenizer,
+            aux_paths,
+            shot_store,
+            ..
+        } = &mut *st;
+        match pipeline::run_flux_pipeline(
+            engine,
+            gpu_session,
+            prompt_cache,
+            tokenizer,
+            aux_paths,
+            &dit_path,
+            &recipe,
+            progress_cb,
+        ) {
+            Ok(result) => {
+                let sha256 = crate::shot_store::sha256_hex(&result.preview_rgb8);
+                let preview_png_b64 =
+                    pipeline::preview_png_b64(&result.preview_rgb8, result.width, result.height)?;
+                let shot = StoredShot::new(
+                    shot_id.clone(),
+                    result.width,
+                    result.height,
+                    Some(result.raw_linear_rgb_f32.clone()),
+                    result.preview_rgb8.clone(),
+                    recipe.clone(),
+                    pipeline::now_unix_ms(),
+                );
+                shot_store.insert(shot);
+                let cache_stats = prompt_cache.stats();
+                Ok(GenerateResponse {
+                    id: shot_id,
+                    engine_mode: caps.engine_mode,
+                    prompt_cache_hit: result.prompt_cache_hit,
+                    elapsed_ms: Some(result.elapsed_ms),
+                    te_elapsed_ms: Some(result.te_elapsed_ms),
+                    recipe,
+                    darkroom,
+                    prompt_cache: cache_stats,
+                    message: format!(
+                        "Live CUDA pipeline complete in {:.1} ms ({} steps).",
+                        result.elapsed_ms,
+                        result.steps.len()
+                    ),
+                    preview_png_b64: Some(preview_png_b64),
+                    width: Some(result.width),
+                    height: Some(result.height),
+                    sha256: Some(sha256),
+                })
+            }
+            Err(ServiceError::MissingAsset(kind)) => {
+                let cache_stats = prompt_cache.stats();
+                Ok(GenerateResponse {
+                    id: shot_id,
+                    engine_mode: caps.engine_mode,
+                    prompt_cache_hit: false,
+                    elapsed_ms: None,
+                    te_elapsed_ms: None,
+                    recipe,
+                    darkroom,
+                    prompt_cache: cache_stats,
+                    message: format!(
+                        "Missing required asset '{kind}' — register it or set the FERRITE_DIT_* env vars."
+                    ),
+                    preview_png_b64: None,
+                    width: None,
+                    height: None,
+                    sha256: None,
+                })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn lora_dry_run(&self, req: &LoraDryRunRequest) -> LoraDryRunResponse {
@@ -640,8 +898,13 @@ impl StudioService {
         req: &ExportImageRequest,
     ) -> Result<ExportImageResponse, ServiceError> {
         req.recipe.validate()?;
-        let st = self.state.lock().expect("studio state poisoned");
-        let caps = st.engine.capabilities();
+        if req.out_path.trim().is_empty() {
+            return Err(ServiceError::InvalidRequest(
+                "export out_path must not be empty".into(),
+            ));
+        }
+        let mut st = self.state.lock().expect("studio state poisoned");
+        let caps = st.engine.capabilities().clone();
 
         if req.format == ExportFormat::RecipeJson {
             req.recipe.save_to_file(Path::new(&req.out_path))?;
@@ -654,39 +917,343 @@ impl StudioService {
             });
         }
 
-        if caps.engine_mode == EngineMode::Offline {
-            return Ok(ExportImageResponse {
-                ok: false,
-                engine_mode: EngineMode::Offline,
-                format: req.format,
-                out_path: req.out_path.clone(),
-                message: format!(
-                    "Engine offline — attach {} to export rendered {:?} frames (recipe JSON export works offline).",
-                    caps.platform_library_name, req.format
-                ),
-            });
-        }
+        // Resolve the target shot: explicit shot_id, else the most-recent shot in the store.
+        let shot = match &req.shot_id {
+            Some(id) => st.shot_store.get(id).cloned(),
+            None => st
+                .shot_store
+                .ids_lru_order()
+                .last()
+                .and_then(|id| st.shot_store.get(id).cloned()),
+        };
 
-        if req.format == ExportFormat::Exr16 && !caps.darkroom_fx {
-            return Ok(ExportImageResponse {
-                ok: false,
-                engine_mode: caps.engine_mode,
-                format: req.format,
-                out_path: req.out_path.clone(),
-                message:
-                    "Attached library missing optional fdit_exr_write_f16 export (Phase S1-a)."
-                        .into(),
-            });
-        }
-
-        Ok(ExportImageResponse {
-            ok: false,
+        let finish = |ok: bool, message: String| ExportImageResponse {
+            ok,
             engine_mode: caps.engine_mode,
             format: req.format,
             out_path: req.out_path.clone(),
-            message: "No rendered FP16 frame buffer active yet; generate a shot first.".into(),
-        })
+            message,
+        };
+
+        match req.format {
+            ExportFormat::Png8 | ExportFormat::Jpg95 => {
+                let Some(shot) = shot else {
+                    return Ok(finish(
+                        false,
+                        "No shot available — generate or insert a shot first.".into(),
+                    ));
+                };
+                let rgb8 = if caps.engine_mode == EngineMode::Cuda
+                    && let Some(raw) = &shot.raw_linear_rgb_f32
+                {
+                    // sRGB-graded output with the REQUEST's recipe + LUT (raw is pre-darkroom,
+                    // so never double-grade).
+                    pipeline::apply_darkroom_f32(
+                        &st.engine,
+                        raw,
+                        shot.width,
+                        shot.height,
+                        &req.recipe,
+                        req.recipe.lut_cube.as_deref(),
+                        default_lut_strength(),
+                    )?
+                } else {
+                    shot.preview_rgb8.clone()
+                };
+                if req.format == ExportFormat::Jpg95 {
+                    // Real JPEG at quality 95 (not the image crate's default 75).
+                    use image::codecs::jpeg::JpegEncoder;
+                    let file = std::fs::File::create(Path::new(&req.out_path))
+                        .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+                    let mut enc = JpegEncoder::new_with_quality(file, 95);
+                    enc.encode(
+                        &rgb8,
+                        shot.width,
+                        shot.height,
+                        image::ExtendedColorType::Rgb8,
+                    )
+                    .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+                } else {
+                    write_image_file(
+                        &rgb8,
+                        shot.width,
+                        shot.height,
+                        image::ImageFormat::Png,
+                        Path::new(&req.out_path),
+                    )?;
+                }
+                Ok(finish(
+                    true,
+                    format!(
+                        "Exported {:?} {}x{} to {}",
+                        req.format, shot.width, shot.height, req.out_path
+                    ),
+                ))
+            }
+            ExportFormat::Exr16 => {
+                if caps.engine_mode != EngineMode::Cuda {
+                    return Ok(finish(
+                        false,
+                        format!(
+                            "Engine offline — attach {} to export EXR frames.",
+                            caps.platform_library_name
+                        ),
+                    ));
+                }
+                if !caps.darkroom_fx {
+                    return Ok(finish(
+                        false,
+                        "Attached library missing optional fdit_exr_write_f16 export (Phase S1-a)."
+                            .into(),
+                    ));
+                }
+                let Some(shot) = shot else {
+                    return Ok(finish(
+                        false,
+                        "No shot available — generate or insert a shot first.".into(),
+                    ));
+                };
+                let raw = shot.raw_linear_rgb_f32.clone().ok_or_else(|| {
+                    ServiceError::MissingAsset("raw linear RGB for EXR export".into())
+                })?;
+                // Linear-HDR darkroom (no sRGB transfer, no clamp) with the REQUEST's recipe +
+                // LUT, then f32 -> f16 EXR write.
+                let graded = pipeline::apply_darkroom_linear_f32(
+                    &st.engine,
+                    &raw,
+                    shot.width,
+                    shot.height,
+                    &req.recipe,
+                    req.recipe.lut_cube.as_deref(),
+                    true,
+                    default_lut_strength(),
+                )?;
+                // Bounds-check the graded buffer against the declared dims before the C write.
+                let expected = (shot.width as usize)
+                    .checked_mul(shot.height as usize)
+                    .and_then(|p| p.checked_mul(3))
+                    .ok_or_else(|| ServiceError::InvalidRequest("EXR dims overflow".to_string()))?;
+                if graded.len() != expected {
+                    return Err(ServiceError::InvalidRequest(format!(
+                        "graded length {} != expected {}",
+                        graded.len(),
+                        expected
+                    )));
+                }
+                let fx = st.engine.darkroom_fx()?;
+                // SAFETY: `graded` is a live host buffer of `w*h*3` f32 samples.
+                let exr_w = i32::try_from(shot.width)
+                    .map_err(|_| ServiceError::InvalidRequest("EXR width overflow".to_string()))?;
+                let exr_h = i32::try_from(shot.height)
+                    .map_err(|_| ServiceError::InvalidRequest("EXR height overflow".to_string()))?;
+                let rc = unsafe {
+                    (fx.exr_write_f32_as_f16)(
+                        std::ffi::CString::new(req.out_path.as_str())
+                            .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?
+                            .as_ptr(),
+                        graded.as_ptr(),
+                        exr_w,
+                        exr_h,
+                    )
+                };
+                if rc != 0 {
+                    return Err(ServiceError::Engine(format!(
+                        "fdit_exr_write_f32_as_f16 failed (rc={rc})"
+                    )));
+                }
+                Ok(finish(
+                    true,
+                    format!(
+                        "Exported EXR16 {}x{} to {}",
+                        shot.width, shot.height, req.out_path
+                    ),
+                ))
+            }
+            ExportFormat::RecipeJson => unreachable!("handled above"),
+        }
     }
+
+    // ---- Wave 2C-2 helper surface -------------------------------------------------------------
+
+    /// Register the FLUX VAE checkpoint path (overrides `FERRITE_DIT_VAE`).
+    pub fn register_vae_path(&self, path: String) {
+        let mut st = self.state.lock().expect("studio state poisoned");
+        st.aux_paths.vae_path = Some(path);
+    }
+
+    /// Register the Qwen3 Text Encoder checkpoint path (overrides `FERRITE_DIT_TE`).
+    pub fn register_te_path(&self, path: String) {
+        let mut st = self.state.lock().expect("studio state poisoned");
+        st.aux_paths.te_path = Some(path);
+    }
+
+    /// Register the SeedVR2 VAE checkpoint path.
+    pub fn register_seedvr2_vae_path(&self, path: String) {
+        let mut st = self.state.lock().expect("studio state poisoned");
+        st.aux_paths.seedvr2_vae_path = Some(path);
+    }
+
+    /// Register the MiniMax H3 VAE checkpoint path.
+    pub fn register_minimax_vae_path(&self, path: String) {
+        let mut st = self.state.lock().expect("studio state poisoned");
+        st.aux_paths.minimax_vae_path = Some(path);
+    }
+
+    /// Free every resident DiT / VAE / TE handle through the live engine symbols.
+    pub fn unload_models(&self) {
+        let mut st = self.state.lock().expect("studio state poisoned");
+        let ServiceState {
+            gpu_session,
+            engine,
+            ..
+        } = &mut *st;
+        gpu_session.unload_all(engine);
+    }
+
+    /// Paths of the currently resident models.
+    pub fn loaded_models(&self) -> LoadedModelsSummary {
+        let st = self.state.lock().expect("studio state poisoned");
+        st.gpu_session.loaded_summary()
+    }
+
+    /// Device free/total VRAM via the cached CUDA runtime probe (`None` when offline).
+    pub fn vram_info(&self) -> Option<VramInfo> {
+        global_cuda_runtime().and_then(|rt| rt.vram_info().ok())
+    }
+
+    /// Look up a stored shot by id (LRU touch).
+    pub fn get_shot(&self, id: &str) -> Option<StoredShot> {
+        let mut st = self.state.lock().expect("studio state poisoned");
+        st.shot_store.get(id).cloned()
+    }
+
+    /// All stored shot ids in LRU order (oldest first).
+    pub fn list_shot_ids(&self) -> Vec<String> {
+        let st = self.state.lock().expect("studio state poisoned");
+        st.shot_store.ids_lru_order()
+    }
+
+    /// ShotStore telemetry snapshot.
+    pub fn shot_store_stats(&self) -> ShotStoreStats {
+        let st = self.state.lock().expect("studio state poisoned");
+        ShotStoreStats {
+            entries: st.shot_store.len(),
+            used_bytes: st.shot_store.used_bytes(),
+            max_bytes: st.shot_store.max_bytes(),
+        }
+    }
+
+    /// Insert a shot into the store; returns its id.
+    pub fn store_shot(&self, shot: StoredShot) -> Result<String, ServiceError> {
+        let mut st = self.state.lock().expect("studio state poisoned");
+        let id = shot.id.clone();
+        st.shot_store.insert(shot);
+        Ok(id)
+    }
+
+    /// Test helper alias for [`store_shot`].
+    pub fn insert_shot_for_test(&self, shot: StoredShot) -> Result<String, ServiceError> {
+        self.store_shot(shot)
+    }
+
+    /// Run a SeedVR2 upscale through the live C ABI, storing the result.
+    pub fn upscale_seedvr2(
+        &self,
+        req: &pipeline::SeedVr2UpscaleRequest,
+    ) -> Result<pipeline::SeedVr2UpscaleResponse, ServiceError> {
+        let mut st = self.state.lock().expect("studio state poisoned");
+        st.seq_counter += 1;
+        let seq = st.seq_counter;
+        let ServiceState {
+            engine,
+            shot_store,
+            models,
+            aux_paths,
+            ..
+        } = &mut *st;
+        // Only the dedicated SeedVR2 preset checkpoint is accepted (no any-model fallback).
+        let dit_path = models
+            .iter()
+            .find(|m| m.id == "seedvr2-7b-sharp")
+            .and_then(|m| m.local_path.as_deref());
+        let vae_path = aux_paths.seedvr2_vae_path.as_deref();
+        pipeline::upscale_seedvr2(engine, shot_store, req, dit_path, vae_path, seq)
+    }
+
+    /// Run a MiniMax H3 generation from pre-computed text embeddings, storing the result.
+    pub fn generate_minimax_h3(
+        &self,
+        req: &pipeline::MinimaxH3Request,
+    ) -> Result<GenerateResponse, ServiceError> {
+        let mut st = self.state.lock().expect("studio state poisoned");
+        st.seq_counter += 1;
+        let seq = st.seq_counter;
+        let ServiceState {
+            engine,
+            shot_store,
+            models,
+            aux_paths,
+            ..
+        } = &mut *st;
+        let dit_path = models
+            .iter()
+            .find(|m| m.id == "minimax-h3")
+            .and_then(|m| m.local_path.as_deref());
+        let vae_path = aux_paths.minimax_vae_path.as_deref();
+        pipeline::generate_minimax_h3(engine, shot_store, req, dit_path, vae_path, seq)
+    }
+}
+
+/// Build a [`DarkroomParamsDto`] for a recipe (used by the MiniMax H3 response path).
+pub(crate) fn build_darkroom_dto_for_export(
+    engine: &DynamicEngine,
+    recipe: &FerriteRecipe,
+) -> DarkroomParamsDto {
+    build_darkroom_dto(
+        engine,
+        recipe.sliders,
+        recipe.film_stock,
+        recipe.beauty_preset,
+        recipe.optical_preset,
+        recipe.pop_strength,
+        recipe.lut_cube.is_some(),
+    )
+}
+
+/// Encode RGB8 bytes into the given preview format.
+fn encode_preview(
+    rgb8: &[u8],
+    width: u32,
+    height: u32,
+    format: PreviewFormat,
+) -> Result<Vec<u8>, ServiceError> {
+    use image::{ImageBuffer, ImageFormat, Rgb};
+    let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, rgb8.to_vec())
+        .ok_or_else(|| ServiceError::InvalidRequest("invalid image dims".into()))?;
+    let fmt = match format {
+        PreviewFormat::Png => ImageFormat::Png,
+        PreviewFormat::Jpeg => ImageFormat::Jpeg,
+        PreviewFormat::Webp => ImageFormat::WebP,
+    };
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), fmt)
+        .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+    Ok(out)
+}
+
+/// Write RGB8 bytes to `path` using the given image format.
+fn write_image_file(
+    rgb8: &[u8],
+    width: u32,
+    height: u32,
+    format: image::ImageFormat,
+    path: &Path,
+) -> Result<(), ServiceError> {
+    use image::{ImageBuffer, Rgb};
+    let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, rgb8.to_vec())
+        .ok_or_else(|| ServiceError::InvalidRequest("invalid image dims".into()))?;
+    img.save_with_format(path, format)
+        .map_err(|e| ServiceError::InvalidRequest(e.to_string()))
 }
 
 fn build_darkroom_dto(
@@ -743,6 +1310,7 @@ fn build_darkroom_dto(
         lut_active,
         engine_mode: engine.capabilities().engine_mode,
         elapsed_ms: None,
+        preview_png_b64: None,
     }
 }
 
@@ -762,6 +1330,7 @@ mod tests {
                 format: ExportFormat::RecipeJson,
                 out_path: out.to_string_lossy().into_owned(),
                 recipe: FerriteRecipe::default(),
+                shot_id: None,
             })
             .expect("export recipe");
         assert!(resp.ok);
@@ -791,6 +1360,7 @@ mod tests {
             pop_strength: 1.0,
             lut_cube: None,
             lut_strength: 0.0,
+            shot_id: None,
         });
         let raw = svc.darkroom_preview(&DarkroomPreviewRequest {
             sliders,
@@ -800,6 +1370,7 @@ mod tests {
             pop_strength: 1.25,
             lut_cube: None,
             lut_strength: 0.0,
+            shot_id: None,
         });
         let legacy = svc.darkroom_preview(&DarkroomPreviewRequest {
             sliders,
@@ -809,6 +1380,7 @@ mod tests {
             pop_strength: 1.5,
             lut_cube: None,
             lut_strength: 0.0,
+            shot_id: None,
         });
         assert!(ed.mid_atten > raw.mid_atten);
         assert!(raw.high_boost > ed.high_boost);
