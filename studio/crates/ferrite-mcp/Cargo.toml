@@ -1,0 +1,36 @@
+[package]
+name = "ferrite-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dual-mode stdio JSON-RPC 2.0 MCP server for Ferrite-DiT: local in-process ferrite-server or remote ferrite-server over HTTP."
+
+[lib]
+name = "ferrite_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ferrite-mcp"
+path = "src/main.rs"
+
+[dependencies]
+ferrite-server = { path = "../.." }
+ferrite-studio-core = { path = "../ferrite-studio-core" }
+clap = { version = "4", features = ["derive", "env"] }
+reqwest = { version = "0.12", default-features = false, features = [
+  "rustls-tls",
+  "json",
+] }
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "macros",
+  "io-std",
+  "io-util",
+] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
