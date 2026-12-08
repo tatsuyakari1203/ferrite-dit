@@ -57,11 +57,13 @@
 
 ## Why Ferrite-DiT?
 
-- **One tiny standalone inference core** — Links only `cudart` and `cublasLt` (`libferrite_dit.so` / `ferrite_dit.dll` + `ferrite_dit_cli`), with built-in parallel PNG writing and zero Python, PyTorch, or cuDNN during diffusion and VAE decoding. *(One-time prompt encoding — and optional RGB-to-latent encoding for I2I — run beforehand in Python/PyTorch, or automatically inside ComfyUI.)*
+- **One tiny standalone inference core** — Links only `cudart` and `cublasLt` (`libferrite_dit.so` / `ferrite_dit.dll` + `ferrite_dit_cli`), with built-in parallel PNG writing and zero Python, PyTorch, or cuDNN during diffusion and VAE decoding.
+- **Native zero-Python text encoder & VAE** — C++/CUDA **Qwen3 TE** (`4B` / `8B` / `32B AWQ`, ~`25×` faster than PyTorch) plus a native **FLUX.2 VAE Encoder + Decoder** with `8K` O(1) row-strip streaming (`0.889 GiB`) and 16-bit OpenEXR export — no Python required for TE or I2I.
+- **Full editing & finishing stack** — C++ ConvRot LoRA folder, Darkroom Post-FX + Optical `V4.2` + VAE Despike, SeedVR2 `3B`/`7B-sharp` 1-step SR, MiniMax H3 `20B W4A8`, E1-v2c Outpaint / Inpaint / Attentive Eraser / LanPaint-RF, AlphaAnything + MLFE matting, ConceptAttention / FK Steering / FluxSpace, and `6` samplers / `6` schedulers with CFG-Zero\*, APG &amp; FreSca guidance.
 - **Built for real consumer GPUs (4–16 GiB)** — Frees the diffusion generator before decoding and streams layers asynchronously over PCIe when VRAM is tight, preventing system-RAM swap stalls.
 - **Native 4-bit, 6-bit &amp; 8-bit quantization** — Loads read-only `.safetensors` checkpoints directly with Blackwell 4-bit (`NVFP4`) on RTX 50 series and fast 4/6/8-bit kernels on RTX 30/40 series, delivering sharper results than naive two-pass quantization.
 - **100% reproducible, zero memory leaks** — Repeat runs produce byte-for-byte identical PNGs (`39/39` multi-res stress cases verified) with `0 B` leaked VRAM across repeated cycles.
-- **Drop-in ComfyUI support** — Includes optional custom nodes (`comfy_node/`) that handle text and image encoding automatically for artists, alongside the C++ CLI and a clean 50-function C API (`ferrite_dit_api.h`).
+- **Drop-in ComfyUI support** — Includes optional custom nodes (`comfy_node/`) that handle text and image encoding automatically for artists, alongside the C++ CLI and a clean **`229`-function C API** exported across **`11` public headers** (`cuda/include/*.h`).
 
 ---
 
@@ -112,7 +114,7 @@ Every image below was rendered **live** on an **NVIDIA GeForce RTX 5060 Ti (16 G
 
 ### Image-to-Image Transformation (`--init-latent --denoise --flux2-shift`)
 
-*Note: `--init-latent` reads a pre-encoded BF16 latent `.bin` (the standalone C++ library ships the **VAE decoder only**; reuse a latent saved via `--save-latent`, or encode an RGB photo beforehand via PyTorch `flux2-vae` in `~0.17–1.09 s` warm).*
+*Note: `--init-latent` reads a BF16 latent `.bin`. The standalone C++ library now ships the native **FLUX.2 VAE Encoder + Decoder** (plus `8K` O(1) row-strip streaming and 16-bit OpenEXR export), so RGB photos can be encoded natively — or reuse a latent saved via `--save-latent`.*
 
 <p align="center">
   <img src="docs/assets/showcase/i2i_transform.jpg" alt="Warm Sunrise Pavilion to Snow-Covered Winter Dusk I2I Transformation" width="100%" /><br/>
@@ -129,7 +131,7 @@ Every image below was rendered **live** on an **NVIDIA GeForce RTX 5060 Ti (16 G
 <details>
 <summary><strong>Full Prompts, Seeds, Flags &amp; Exact Hashes (click to expand)</strong></summary>
 
-All raw lossless PNG outputs were checked for determinism; JPEGs shown above are lightweight quality-92 exports. One-time prompt encoding runs beforehand in Python/PyTorch via `Qwen3-VL-4B INT8` (`FLUX.3`: `~0.16–0.20 s` warm for `80–160` tokens, `~0.23–0.28 s` for `240`-token long narrative prompts; cold load `~3.0 s`, `4.7 GiB` peak alloc) or `Qwen3-8B FP8` (`FLUX.2`: `~0.67 s` warm for `512` tokens; cold load `~5.0 s`, `8.4 GiB` peak alloc).
+All raw lossless PNG outputs were checked for determinism; JPEGs shown above are lightweight quality-92 exports. These showcase images predate the native text encoder and were encoded once in Python/PyTorch via `Qwen3-VL-4B INT8` (`FLUX.3`: `~0.16–0.20 s` warm for `80–160` tokens, `~0.23–0.28 s` for `240`-token long narrative prompts; cold load `~3.0 s`, `4.7 GiB` peak alloc) or `Qwen3-8B FP8` (`FLUX.2`: `~0.67 s` warm for `512` tokens; cold load `~5.0 s`, `8.4 GiB` peak alloc). Prompt encoding is now fully native: the C++/CUDA **Qwen3 TE** (`4B` / `8B` / `32B AWQ`) runs ~`25×` faster than PyTorch with zero Python.
 
 1. **Classic Grand Tourer** (`automotive_studio.jpg`) — `FLUX.2 [klein] 9B NVFP4` · `1344×768` (`lat=48×84`) · `seed=42` · `--attn sage --flux2-shift` · DiT `1,543.1 ms` + VAE `262.0 ms` · cold `2.81 s` · `6,705.6 MiB` · SHA `d3d316ad52a2`
    > *A classic 1960s silver metallic European grand tourer sports car parked at a confident three-quarter angle across dark wet volcanic slate tiles inside a vast minimalist architectural concrete studio. Framed low and wide from the front fender with generous negative space along the moody dark background wall, allowing the sculpted curved roofline, polished chrome grille slats, spoked wire wheels, and glass headlamp domes to command the composition. Photographed on a Phase One IQ4 150MP medium format camera with an 80mm lens at f/5.6, crisp edge-to-edge optical clarity and completely clean digital tonal gradation with zero noise. Illuminated by a single monumental overhead softbox light strip that sweeps an unbroken liquid specular highlight along the brushed aluminum hood and fenders, balanced against soft cool slate fill reflected cleanly in the shallow water film on the floor. Every surface shows immaculate physical detail: fine metallic silver lacquer, machined chrome bevels, supple saddle-tan leather glimpsed through clean glass, and damp mineral pores in the dark stone.*
@@ -347,9 +349,40 @@ $env:FDIT_CUDA_GRAPH = "1"
 ln -s /path/to/ferrite-dit/comfy_node /path/to/ComfyUI/custom_nodes/ferrite_dit
 ```
 
-Adds four nodes under **`Ferrite-DiT`** (standalone sampler, C++ tiled VAE decoder, hybrid VAE decoder, and Hadamard LoRA folder) with **zero changes to ComfyUI core** and automatic text/image encoding.
+Adds **`14` nodes** under **`Ferrite-DiT`** — `4` legacy Local-CUDA nodes (standalone sampler, C++ tiled VAE decoder, hybrid VAE decoder, Hadamard LoRA folder) plus `10` production nodes spanning Local CUDA and Remote Server SSE backends (`FerriteRemoteServerConfig`, `FerriteLoadModel`, `FerriteQwen3TextEncode`, `FerriteRefKVAttach`, `FerriteGenerate`, `FerriteEditE1v2c`, `FerriteDarkroomFX`, `FerriteSeedVR2Upscale`, `FerriteAlphaAnything`, `FerriteMiniMaxH3Generate`) — with **zero changes to ComfyUI core** and automatic text/image encoding.
 
-See **[docs/BUILD_AND_USAGE.md](docs/BUILD_AND_USAGE.md)** for full offline quantization instructions, every CLI flag, and all runtime environment toggles.
+See **[docs/BUILD_AND_USAGE.md](docs/BUILD_AND_USAGE.md)** for all `14` node descriptions, the Rust workspace (`ferrite-server`, `ferrite` CLI, `ferrite-mcp`), full offline quantization instructions, every CLI flag, and all runtime environment toggles.
+
+---
+
+## Unified Ecosystem
+
+One C ABI, four first-class clients. `libferrite_dit.so` / `ferrite_dit.dll` exports **`229` C ABI functions** across **`11` public headers**; `ferrite-studio-core` (Rust) binds all `229/229` symbols; `ferrite-server` exposes them over HTTP/SSE/WS; and four clients consume the stack.
+
+```mermaid
+flowchart LR
+    subgraph Core["C++/CUDA Core"]
+        DLL["libferrite_dit.so / ferrite_dit.dll<br/>229 C ABI exports · 11 public headers<br/>Flux2/3 DiT · Qwen3 TE · VAE Enc+Dec<br/>SeedVR2 · MiniMax H3 · Darkroom · Edit Ops"]
+    end
+    subgraph Rust["Rust Workspace (studio/)"]
+        SC["ferrite-studio-core<br/>229/229 FFI bindings<br/>RAII CUDA pipeline · ShotStore<br/>pure-Rust HF Tokenizer"]
+        SV["ferrite-server<br/>/v1/* HTTP·SSE·WS · Bearer auth<br/>/v1/assets · async GPU job queue + cancel<br/>binary Darkroom · --serve-ui · /v1/mcp"]
+    end
+    subgraph Clients["4 First-Class Clients"]
+        UI["Ferrite Studio<br/>Web / Tauri v2 UI<br/>Light·Dark · 390–2560px<br/>Server Switcher · Job Queue"]
+        CU["ComfyUI<br/>14 Local CUDA +<br/>Remote Server SSE nodes"]
+        CLI["ferrite CLI<br/>dual-mode: local CUDA<br/>or remote --server /v1/*"]
+        MCP["ferrite-mcp<br/>--stdio JSON-RPC 2.0<br/>+ /v1/mcp endpoint"]
+    end
+    DLL --> SC --> SV
+    SC --> UI
+    SC --> CLI
+    SC --> MCP
+    SV --> UI
+    SV --> CU
+    SV --> CLI
+    SV --> MCP
+```
 
 ---
 
@@ -357,17 +390,17 @@ See **[docs/BUILD_AND_USAGE.md](docs/BUILD_AND_USAGE.md)** for full offline quan
 
 ```mermaid
 flowchart LR
-    P["Pre-Encoded Prompt (.bin)<br/>&amp; Optional Init Latent"] --> E["Transformer Engine<br/>(FLUX.2 / FLUX.3 Auto-Detect)<br/>4-bit / 6-bit / 8-bit"]
+    P["Native Qwen3 TE (C++/CUDA)<br/>4B / 8B / 32B AWQ<br/>~25x faster than PyTorch"] --> E["Transformer Engine<br/>(FLUX.2 / FLUX.3 Auto-Detect)<br/>4-bit / 6-bit / 8-bit"]
     W["Checkpoint (.safetensors)<br/>mmap + Async PCIe Streaming"] --> E
-    E <--> L["GPU Euler Loop<br/>T2I &amp; I2I (Shifted Schedule)"]
-    L -- "Frees generator<br/>before decoding" --> V["Zero-cuDNN Tiled VAE<br/>Seamless 2D-Hann Blending<br/>&amp; Global Tone Sync"]
+    E <--> L["GPU Sampler Loop<br/>6 samplers · 6 schedulers<br/>T2I &amp; I2I (Shifted Schedule)"]
+    L -- "Frees generator<br/>before decoding" --> V["Native FLUX.2 VAE<br/>Encoder + Decoder<br/>Hann Tiling · 8K O(1) Strip · EXR16"]
     V --> O["Built-In Parallel<br/>PNG / PPM Writer"]
 ```
 
 <details>
 <summary><strong>Under-the-Hood CUDA Engineering Details (click to expand)</strong></summary>
 
-- **Zero-Spill Multi-Arch Kernels (`sm_80;86;120`):** `0` compiler warnings (GCC + MSVC `/W4`), `128/128 LOCAL:0` across all 3 archs, `128/128 STACK:0` on both `sm_80` and `sm_86` (`122/128` on `sm_120`, `12/12` GEMM & `4/4` sparse attention `STACK:0`), exact `50/50` exported `FDIT_API` C ABI symbols.
+- **Zero-Spill Multi-Arch Kernels (`sm_80;86;89;120`):** `0` compiler warnings (GCC + MSVC `/W4`), `1716/1716 LOCAL:0` across all 4 archs, exact `229/229` exported `FDIT_API` C ABI symbols across `11` public headers.
 - **Attention:** Custom deterministic `SageAttn-2` (`mma.sync.m16n8k32.s8` INT8 `QK^T` + `2×`-rate FP16-inner `PV` with FP32 outer accumulator), optional `Sol-Attn` / edge-guarded `SpargeAttn` with device-scalar `d_sol_tau` for 2-slot LRU CUDA Graph replay across progressive sparsity steps, fused QKNorm + 4D RoPE + in-place INT8 `Q` pre-quantization (`-3.41 GB` DRAM), and 0-ULP fused NVFP4 output epilogue in dead shared memory at `2 CTAs/SM`.
 - **Quantization:** Native Blackwell `CUDA_R_4F_E2M1` + swizzled `UE4M3 g16` with offline intra-group RMS SmoothQuant, Step-0 speculative 1-pass `ts0=0.5` SwiGLU quantization (`+1.00 dB` PNG PSNR vs 2-pass) with zero-host-sync GPU overflow fallback, `4 KiB` PRMT-LUT `W4A8` (`70.2 TOPS` on `sm_86`, `1.77×` `4096³`, `1.36×` faster `FDIT_LOW_VRAM=1` DiT) & zero-`I2FP` `W6A8` fused IMMA GEMMs, and Regular Hadamard `FWHT-256` ConvRot (`1,220.9 GB/s` on A100).
 - **Zero-cuDNN VAE:** Winograd $F(2\times2, 3\times3)$ + Implicit GEMM with zero-atomic producer-fused GroupNorm-32 epilogues (`3.50 GB` DRAM reads eliminated), `uint4` sparse upsample transforms, in-place bottom-to-top upsample (`-96.3%` D2D copy, `~7.6 MiB` prefix vs `208 MiB`), per-tile CUDA Graph cache (`FDIT_VAE_CUDA_GRAPH=auto`, `-114..-119 ms` on `4K`), consumer `FP16 C16F` accumulation (auto `BF16 C32F` on `sm_80`), and deferred Step-2 async `munmap` (`-83.6 ms` cold start).
@@ -381,12 +414,25 @@ flowchart LR
 
 | Model | Variant | Precision | Status |
 |---|---|---|---|
-| **FLUX.3** | Distilled / Base / SD (`flow_map`) | `NVFP4`, `W4A8`, `W6A8`, `INT8`, `BF16` | **Supported** (T2I · I2I · 4K) |
-| **FLUX.2** | `[klein] 9B` | `NVFP4`, `W4A8`, `W6A8`, `INT8`, `BF16` | **Supported** (T2I · I2I · 4K) |
-| **FLUX.2** | `[klein] 9B KV` | `INT8` (`NVFP4` via quantizer) | **T2I Supported** · *Multi-ref KV editing next (Phase L-1)* |
-| **FLUX.2** | `[klein] 4B` / `4B Base` / `9B Base` *(Apache-2.0)* | Auto-depth + quantizer ready *(untested on real weights)* | **Next (Phase L-1)** |
+| **FLUX.3** | Distilled / Base / SD (`flow_map`) | `NVFP4`, `W4A8`, `W6A8`, `INT8`, `BF16` | **Supported** (T2I · I2I · 4K · Edit Ops) |
+| **FLUX.2** | `[klein] 9B` | `NVFP4`, `W4A8`, `W6A8`, `INT8`, `BF16` | **Supported** (T2I · I2I · 4K · Ref-KV) |
+| **FLUX.2** | `[klein] 9B KV` | `INT8` (`NVFP4` via quantizer) | **Supported** (Ref-KV attach · hi-res refine) |
+| **FLUX.2** | `[klein] 4B` *(Apache-2.0)* | Auto-depth + quantizer | **Supported** |
+| **SeedVR2** | `3B` / `7B-sharp` 1-step SR | Native CUDA engine | **Supported** (4K–8K upscale) |
+| **MiniMax H3** | `20B` Image T2I | `W4A8` + `INT8` + `BF16` | **Native CUDA engine supported** · *full Studio/Server wiring in progress* |
 | **FLUX.2** | `[dev] 32B` | `guidance_in` + quantizer ready *(untested on real weights)* | **Planned (Phase L-2)** *(low-VRAM streaming)* |
 | **FLUX.1** | `schnell` · `dev` · `Kontext` · `Fill` · `Krea` | `12B` + 16-ch tiled `ae.safetensors` VAE | **Planned (Phase L-3)** |
+
+### Upcoming Roadmap (High-ROI)
+
+| Item | Value |
+|---|---|
+| **Z-Image 6B** | Apache-2.0 next-gen base model |
+| **BlazeFace Face-ROI** | Fast face region-of-interest detection for Darkroom grading |
+| **TaylorSeer / MagCache** | Step-caching accelerators for high-step schedules |
+| **MoGe-2 depth bokeh** | Monocular depth-driven optical bokeh |
+| **BEN2 cutout** | Background-erased transparent cutouts |
+| **SageAttn-3** | Next-generation sparse attention backend |
 
 ---
 
@@ -406,7 +452,7 @@ flowchart LR
 
 ## Contributing
 
-Contributions are welcome — see **[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)** for build requirements, static gates (`0` warnings, `50` C ABI exports, `STACK:0`/`LOCAL:0`), determinism rules, and `compute-sanitizer` checks.
+Contributions are welcome — see **[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)** for build requirements, static gates (`0` warnings, `229` C ABI exports across `11` headers, `STACK:0`/`LOCAL:0`, Rust workspace clippy/fmt/test), determinism rules, and `compute-sanitizer` checks.
 
 ## License
 

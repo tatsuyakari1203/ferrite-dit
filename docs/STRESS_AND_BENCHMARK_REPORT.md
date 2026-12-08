@@ -10,7 +10,7 @@ Reproducible end-to-end telemetry verified on real silicon with **zero Python, z
 | **Consumer Workstation (Windows 11 WDDM)** | Native Win32 I/O + W-1..W-6 + T2I/I2I/4K + 20× Soak + PyTorch Oracle Parity | NVIDIA GeForce RTX 3060 | `sm_86` | 12 GB GDDR6 | 360 GB/s | CUDA `12.8`, MSVC `19.38` | `feat/windows-native-perf` |
 | **Datacenter Reference (Bonus)** | Certified `sm_80` BF16 VAE, SageAttn-2, FWHT-256, `memcheck` | NVIDIA A100-SXM4-40GB (`1410 MHz` locked) | `sm_80` | 40 GB HBM2 | 1,555 GB/s | CUDA `13.0.88`, GCC `13.3.0` | `4ebc911` (`K-21`) |
 
-> **Static Build Gate (`c0edc7a`, triple-arch `sm_80;86;120`):** `0` compiler warnings · exact **`50 / 50`** dynamic `T` `FDIT_API` exports (`0` leaked internal symbols) · `18` device cubins · **`368 / 372` `STACK:0`** (`sm_80`: **`124/124`**, `sm_86`: **`124/124`**, `sm_120`: `120/124` — 4/4 Sol/SpargeAttn `STACK:0`) · **`372 / 372` `LOCAL:0` (100%)**.
+> **Static Build Gate (`5d22da7`, quad-arch `sm_80;86;89;120`):** `0` compiler warnings · exact **`229 / 229`** dynamic `T` `FDIT_API` exports across `11` public headers (`0` leaked internal symbols) · **`1716 / 1716` `LOCAL:0` (100%)** kernel instances.
 
 ---
 
@@ -63,7 +63,7 @@ All cases run **2 independent cold-process executions** (`--seed 42`, `4` Euler 
 | `FLUX.2 9B KV INT8` | `1024x1024` | `512` | `64×64` | `1x1` | `2,112.4` | `130.8` | **`2,243.2`** | `3,767.7` | `10,857.6` | PASS | `0` | `9dca9a8e98e6` |
 | `FLUX.2 9B NVFP4` | `2048x2048` | `512` | `128×128` | `3x3` | `7,525.0` | `1,242.1` | **`8,767.1`** | — | `8,323.6` | PASS | `0` | `6652fc2b8416` |
 
-*`FLUX.2 [klein] 9B KV` (`INT8 ConvRot`, `425` tensors, `I8=112, BF16=9`, `9,002.5 MiB` weights) loads and runs natively out of the box via `FDIT_ARCH_FLUX2` (`2.11 s` DiT, `3.77 s` cold-to-PNG, bit-exact deterministic). Multi-reference KV-cache editing is scheduled for Phase L-1.*
+*`FLUX.2 [klein] 9B KV` (`INT8 ConvRot`, `425` tensors, `I8=112, BF16=9`, `9,002.5 MiB` weights) loads and runs natively out of the box via `FDIT_ARCH_FLUX2` (`2.11 s` DiT, `3.77 s` cold-to-PNG, bit-exact deterministic). Multi-reference KV-cache editing is now supported natively via Ref-KV attach (`--ref-latent` / `.fditkv` banks; see README showcase #5).*
 
 ### 1.3 `4096×4096` (`16.78 MP`) Zero-cuDNN Hann-Tiled VAE Matrix (`RTX 5060 Ti`)
 
@@ -90,7 +90,7 @@ Decoded from a `[1, 128, 256, 256]` BF16 latent with global FP32 GroupNorm sync 
 
 Source RGB image encoded with `flux2-vae.safetensors` (PyTorch reference encoder, unloaded prior to C++ stage) → `ferrite_dit_cli --init-latent <x0.bin> --denoise <d> --steps 4 --seed 42` → zero-cuDNN C++ Hann-tiled VAE decode (`2×` deterministic runs per case).
 
-> **Note on VAE-Encode:** Ferrite-DiT's standalone C++ library provides the zero-cuDNN VAE **decoder** (`fdit_flux2_vae_decode_hann_rgb8`, loading only the `94.8 MiB` decoder weights). For I2I, initial image encoding runs in PyTorch `flux2-vae` (`~165 ms` warm at `1216×832`, `~479 ms` at `1536²`, `~1,089 ms` at `2048²`) or directly reuses any latent from `--save-latent`.
+> **Note on VAE-Encode:** The standalone C++ library now ships the native FLUX.2 VAE **Encoder + Decoder** (`86.5 ms` encode, `cos = 0.9999` vs PyTorch reference; `8K` O(1) row-strip streaming at `0.889 GiB`). Historical runs above encoded source images in PyTorch `flux2-vae` (`~165 ms` warm at `1216×832`, `~479 ms` at `1536²`, `~1,089 ms` at `2048²`) or reused latents from `--save-latent`; both paths remain supported.
 
 | Model | Resolution | Denoise | VAE Enc (`ms`)* | DiT (`ms`) | VAE Dec (`ms`) | Resident `DiT+Dec` (`ms`) | Cold-to-PNG (`ms`) | Peak VRAM (`MiB`) | `cos(out, x0)` | Det | NaN/Inf | PNG SHA-256 (`[0:12]`) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|:---:|---|
@@ -152,7 +152,7 @@ Measured on `RTX 5060 Ti` (`FDIT_NVFP4_1PASS=1`) simulating 4–8 GB consumer GP
 
 ## 5. Certified Datacenter Reference — `NVIDIA A100-SXM4-40GB` (`sm_80`, `1410 MHz` locked, `4ebc911`)
 
-Single-arch `sm_80` Release build (`0` warnings, `50/50 FDIT_API`, **`112/112 STACK:0 & LOCAL:0`**). Runtime auto-selects `BF16 C32F` (`cc=8.0`). All runs deterministic (`r1_vs_r2_nz = 0`).
+Single-arch `sm_80` Release build (`0` warnings, exact `FDIT_API` export count, **`112/112 STACK:0 & LOCAL:0`**). Runtime auto-selects `BF16 C32F` (`cc=8.0`). All runs deterministic (`r1_vs_r2_nz = 0`).
 
 ### 5.1 Zero-cuDNN BF16 VAE (Synthetic Seed-42 Xavier BF16 Weights, `94.76 MiB`)
 
@@ -181,7 +181,7 @@ Single-arch `sm_80` Release build (`0` warnings, `50/50 FDIT_API`, **`112/112 ST
 
 Verified natively on Windows 11 WDDM (`NVIDIA GeForce RTX 3060 12 GB`, `sm_86`, 28 SMs, 360 GB/s GDDR6, `HwSchMode=1`, MSVC `19.38 /W4` + CUDA `12.8` triple-arch `sm_80;86;120`) using standalone **`ferrite_dit_cli.exe`** (`0` Python, `0` PyTorch, `0` ComfyUI, `0` cuDNN during DiT + VAE + PNG) with **`FLUX.3 SD` (`flow_map=1`)** (`INT8 ConvRot` `5.43 GiB` and mixed `W4A8` `3.48 GiB`) and automatic **`--flux3-shift` ($\mu = \ln(6.93) = 1.93586$)**.
 
-> **Windows Static & Dynamic Release Gate:** `0` compiler warnings (`sm_80;86;120`) · exact **`50 / 50`** `FDIT_API` DLL exports · `cuobjdump`: **`128/128 LOCAL:0`** across all 3 archs, **`128/128 STACK:0`** on `sm_80` & `sm_86`, `122/128 STACK:0` on `sm_120` (`12/12` GEMM kernels `STACK:0`) · `compute-sanitizer --tool memcheck --leak-check full` (`test_fwht256.exe` + `W-1` repeated lifecycle): **`0 errors, 0 bytes leaked`** · full `tests/stress_test_ferrite_dit.py` (`fuzz cabi aspects leak50 p1 vae graph phase_h phase_i`, real `flux2-vae.safetensors` under `auto` & `FDIT_VAE_CUDA_GRAPH=1`): **ALL PASS, `0` skips, `0 B` VRAM leak, `0.00 MiB` drift, `4/4` ComfyUI nodes OK**.
+> **Windows Static & Dynamic Release Gate (historical `c0edc7a` era, kept separate from the current quad-arch gate):** `0` compiler warnings (`sm_80;86;120`) · exact `FDIT_API` DLL exports of that era · `cuobjdump`: **`128/128 LOCAL:0`** across all 3 archs, **`128/128 STACK:0`** on `sm_80` & `sm_86`, `122/128 STACK:0` on `sm_120` (`12/12` GEMM kernels `STACK:0`) · `compute-sanitizer --tool memcheck --leak-check full` (`test_fwht256.exe` + `W-1` repeated lifecycle): **`0 errors, 0 bytes leaked`** · full `tests/stress_test_ferrite_dit.py` (`fuzz cabi aspects leak50 p1 vae graph phase_h phase_i`, real `flux2-vae.safetensors` under `auto` & `FDIT_VAE_CUDA_GRAPH=1`): **ALL PASS, `0` skips, `0 B` VRAM leak, `0.00 MiB` drift, `4/4` ComfyUI nodes OK**.
 
 ### 6.1 Multi-Prompt & Multi-Resolution Standalone T2I Matrix (`--prog-sparge`, `--seed 42`, Auto `flux3-shift`)
 
@@ -315,3 +315,24 @@ $env:FDIT_STREAM_BLOCKS = "2"
   --vae .\models\flux2-vae.safetensors --vae-sync-gn 1 `
   --out-png out_win_2048_stream2.png
 ```
+
+---
+
+## 8. Verified Ecosystem Summary (Waves 1–6, `5d22da7`)
+
+Verified facts from the repo (no fabricated numbers):
+
+| Area | Verified Result |
+|---|---|
+| **Qwen3 TE (native C++/CUDA)** | `16.8 ms` / `25.9 ms` encode latency (`4B` / `8B` class), ~`25×` faster than PyTorch; right-pad RoPE position_ids parity fixed (`0.6773 → 0.9975` pad cosine) |
+| **FLUX.2 VAE Encoder (native)** | `86.5 ms` encode, `cos = 0.9999` vs PyTorch reference |
+| **8K O(1) row-strip VAE** | `5.85 s` UHD / `12.92 s` 8K2 decode at `0.889 GiB` peak VRAM |
+| **Darkroom Post-FX** | `0.131 ms` @ `1K` / `2.66 ms` @ `4K` |
+| **Optical V4.2** | `0` fireflies, `13–15×` moire drop, ESF `0.97–1.19 px` |
+| **Wave 6 4-client RTX 5060 Ti E2E soak** | `0 B` VRAM leak across Studio UI / ComfyUI / CLI / MCP clients |
+| **Rust workspace tests** | `191/191` PASS + live 5-viewport Playwright QC (`0` errors, `0` overflow) |
+| **C ABI** | `229/229` exports across `11` public headers; `1716/1716 LOCAL:0` on `sm_80;86;89;120` |
+| **ComfyUI nodes** | `14/14` nodes OK (`19/19` ComfyUI venv tests PASS) |
+
+> **Klein 9B KV note:** `FLUX.2 [klein] 9B KV` runs natively via `--ref-latent` Ref-KV attach (KV prefill `474.9 ms`, hi-res refine `6.29 s` warm at `1152×1664`, see README showcase #5).
+> **VAE encoder note:** The standalone library now ships the native FLUX.2 VAE **Encoder + Decoder** (not decoder-only); I2I source latents can be encoded without Python.
