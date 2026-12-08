@@ -20,10 +20,12 @@ use serde::{Deserialize, Serialize};
 use crate::ServiceError;
 use crate::cuda_rt::{CudaRuntime, DeviceBuf, global_cuda_runtime};
 use crate::ffi::{
-    DynamicEngine, FDIT_ARCH_FLUX2, FDIT_NOISE_WHITE, FditDarkroomParams, FditFlux2Vae,
-    FditFlux3Engine, FditFlux3Stats, FditLut3d, FditMinimaxH3E2EStats, FditMinimaxH3SampleParams,
-    FditQwen3Te, FditQwen3TeInfo, FditSamplerConfig, FditSamplerState, FditSamplerStepPlan,
-    FditSeedVr2UpscaleParams, FditSeedVr2UpscaleStats,
+    DynamicEngine, FDIT_ARCH_FLUX2, FDIT_NOISE_WHITE, FDIT_SVR2_COLOR_ADAIN, FDIT_SVR2_COLOR_LAB,
+    FDIT_SVR2_COLOR_NONE, FDIT_SVR2_COLOR_WAVELET, FDIT_TE_MODE_STREAM, FditDarkroomParams,
+    FditFlux2Vae, FditFlux3Engine, FditFlux3Stats, FditLut3d, FditMinimaxH3E2EStats,
+    FditMinimaxH3SampleParams, FditQwen3Te, FditQwen3TeInfo, FditSamplerConfig, FditSamplerState,
+    FditSamplerStepPlan, FditSeedVr2UpscaleParams, FditSeedVr2UpscaleStats,
+    FditSeedvr2OptConfig, FditVaeDespikeConfig, Qwen3TeSymbols,
 };
 use crate::prompt_cache::PromptEmbeddingCache;
 use crate::recipe::{FerriteRecipe, RefKind};
@@ -225,6 +227,20 @@ impl GpuSession {
             vae_path: self.vae.as_ref().map(|(p, _)| p.clone()),
             te_path: self.te.as_ref().map(|(p, _)| p.clone()),
         }
+    }
+}
+
+/// RAII guard that unloads + destroys a STREAM-mode Qwen3 TE handle on drop, so every early-return
+/// path releases GPU memory (0 B VRAM) before the MiniMax H3 Refiner/DiT load.
+struct Qwen3TeGuard<'a> {
+    syms: &'a Qwen3TeSymbols,
+    ptr: *mut FditQwen3Te,
+}
+
+impl Drop for Qwen3TeGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` was produced by `qwen3_te_create` on this same library and not yet freed.
+        unsafe { (self.syms.unload)(self.ptr); (self.syms.destroy)(self.ptr); }
     }
 }
 
@@ -562,13 +578,32 @@ pub fn run_flux_pipeline(
     // every cudaFree and sampler_state_destroy.
     let _sync_guard = SyncOnDrop(Arc::clone(&rt));
 
-    // ---- Initial noise + affine convert to bf16 ----------------------------------------------
+    // ---- Initial noise (+ optional I2I RF renoise) + affine convert to bf16 --------------------
     let noise_color = recipe.advanced.noise_color.to_c_enum();
     let noise_strength = recipe.advanced.noise_color_strength;
-    // SAFETY: `d_x_f32` is a live device allocation of `n_elems*4` bytes.
+    // Real I2I: `denoise < 1.0` + a non-empty `init_image_path` renoises the VAE-encoded init
+    // latent at the starting sigma instead of seeding pure Gaussian noise. Everything else stays
+    // byte-exact (`init_image_path == None` or `denoise >= 0.999`).
+    let i2i_active = recipe.denoise < 0.999
+        && recipe
+            .init_image_path
+            .as_deref()
+            .is_some_and(|p| !p.is_empty());
+    // For I2I the noise buffer holds only the eps term; the renoise blend writes x_t into
+    // `d_x_f32` (rf_renoise rejects an out buffer overlapping x0/eps).
+    let mut d_eps_f32 = if i2i_active {
+        Some(DeviceBuf::alloc(rt.clone(), n_elems * 4).map_err(map_cuda)?)
+    } else {
+        None
+    };
+    let noise_dst: *mut f32 = match d_eps_f32.as_mut() {
+        Some(b) => b.as_mut_ptr() as *mut f32,
+        None => d_x_f32.as_mut_ptr() as *mut f32,
+    };
+    // SAFETY: `noise_dst` is a live device allocation of `n_elems*4` bytes.
     let rc = unsafe {
         (smp.noise_init_rf_f32)(
-            d_x_f32.as_mut_ptr() as *mut f32,
+            noise_dst,
             LATENT_CHANNELS,
             lat_h,
             lat_w,
@@ -583,6 +618,83 @@ pub fn run_flux_pipeline(
         return Err(ServiceError::Engine(format!(
             "fdit_noise_init_rf_f32 failed (rc={rc})"
         )));
+    }
+    if i2i_active
+        && let Some(init_path) = recipe.init_image_path.as_deref().filter(|p| !p.is_empty())
+        && let Some(d_eps) = d_eps_f32.as_ref()
+    {
+        let bytes = std::fs::read(init_path)
+            .map_err(|e| ServiceError::InvalidRequest(format!("read init image {init_path}: {e}")))?;
+        let (iw, ih, rgb8) =
+            decode_image_rgb8(&bytes).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+        if iw != recipe.width || ih != recipe.height {
+            return Err(ServiceError::InvalidRequest(format!(
+                "init image {iw}x{ih} must match recipe {}x{}",
+                recipe.width, recipe.height
+            )));
+        }
+        // Encode the init image to a BF16 latent on the host, then lift to F32 for RF renoise.
+        let vae_ext = engine.vae_ext()?;
+        let mut x0_bf16_host = vec![0u8; n_elems * 2];
+        // SAFETY: `vae` is live; `rgb8` is `ih*iw*3` long; the host out buffer is `n_elems*2`.
+        let rc = unsafe {
+            (vae_ext.encode_u8)(
+                vae,
+                rgb8.as_ptr(),
+                0, // is_device_in (host RGB)
+                ih as i32,
+                iw as i32,
+                0,  // tile_latent
+                -1, // overlap_latent (auto)
+                0,  // sync_groupnorm
+                0.0,
+                0, // circular_x
+                0, // circular_y
+                x0_bf16_host.as_mut_ptr() as *mut c_void,
+                0, // is_device_out (host BF16)
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(ServiceError::Engine(format!(
+                "fdit_flux2_vae_encode_u8 failed (rc={rc}) for init image"
+            )));
+        }
+        let mut x0_f32_host = vec![0f32; n_elems];
+        for (i, chunk) in x0_bf16_host.as_chunks::<2>().0.iter().enumerate() {
+            let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+            x0_f32_host[i] = f32::from_bits((bits as u32) << 16);
+        }
+        let mut d_x0_f32 = DeviceBuf::alloc(rt.clone(), n_elems * 4).map_err(map_cuda)?;
+        // SAFETY: raw parts of a live `n_elems`-long f32 slice.
+        let x0_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(x0_f32_host.as_ptr() as *const u8, n_elems * 4)
+        };
+        d_x0_f32.copy_from_host(x0_bytes).map_err(map_cuda)?;
+        let sigma0 = sigmas.first().copied().unwrap_or(recipe.denoise as f64) as f32;
+        // SAFETY: x0/eps/out are three distinct live device buffers of `n_elems` f32 each.
+        let rc = unsafe {
+            (smp.rf_renoise_f32)(
+                d_x0_f32.as_ptr() as *const f32,
+                d_eps.as_ptr() as *const f32,
+                sigma0,
+                std::ptr::null(),
+                0, // mask_hw
+                LATENT_CHANNELS,
+                d_x_f32.as_mut_ptr() as *mut f32,
+                std::ptr::null_mut(),
+                n_elems as i64,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(ServiceError::Engine(format!(
+                "fdit_rf_renoise_f32 failed (rc={rc})"
+            )));
+        }
+        // Declared AFTER `d_x0_f32`/`d_eps_f32` so it drops BEFORE them: the async renoise kernel
+        // is synchronized before any cudaFree (no use-after-free of device memory).
+        let _i2i_sync = SyncOnDrop(Arc::clone(&rt));
     }
     // Convert f32 latent -> bf16 latent via the affine step kernel.
     // SAFETY: `d_x_f32` and `d_x_bf16` are live device allocations of the right sizes.
@@ -813,6 +925,24 @@ pub fn run_flux_pipeline(
     // ---- VAE decode to raw linear RGB --------------------------------------------------------
     let out_w = recipe.width;
     let out_h = recipe.height;
+    // Opt-in firefly despiking BEFORE decode. The GpuSession VAE handle is cached across runs, so
+    // explicitly toggle OFF (null cfg) when the recipe doesn't ask for it — never sticky.
+    if let Ok(ov4) = engine.optical_v4() {
+        let despike_cfg = FditVaeDespikeConfig::default();
+        let cfg_ptr = if recipe.vae_despike {
+            &despike_cfg as *const FditVaeDespikeConfig
+        } else {
+            std::ptr::null()
+        };
+        // SAFETY: `vae` is live; `despike_cfg` is a valid value struct when non-null.
+        let rc =
+            unsafe { (ov4.flux2_vae_set_despike)(vae, i32::from(recipe.vae_despike), cfg_ptr) };
+        if rc < 0 {
+            return Err(ServiceError::Engine(format!(
+                "fdit_flux2_vae_set_despike failed (rc={rc})"
+            )));
+        }
+    }
     let host_pixels = (out_w as usize) * (out_h as usize) * 3;
     let mut host_f16 = vec![0u16; host_pixels];
     let circ = i32::from(recipe.advanced.circular_pbr);
@@ -1024,6 +1154,108 @@ pub fn apply_darkroom_linear_f32(
             "fdit_darkroom_process_host_striped_f32 failed (err={err})"
         )));
     }
+
+    // ---- Opt-in Optical V4.2 restoration chain (device round-trip, 16B-aligned workspace) ------
+    if recipe.optical_v4_apply {
+        let ov4 = engine.optical_v4()?;
+        let rt = global_cuda_runtime()
+            .ok_or_else(|| ServiceError::Engine("no libcudart runtime resolved".into()))?;
+        let mut d_in = DeviceBuf::alloc(rt.clone(), n * 4).map_err(map_cuda)?;
+        // SAFETY: raw parts of the live `out_f32` buffer.
+        let in_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(out_f32.as_ptr() as *const u8, n * 4)
+        };
+        d_in.copy_from_host(in_bytes).map_err(map_cuda)?;
+        let mut d_out = DeviceBuf::alloc(rt.clone(), n * 4).map_err(map_cuda)?;
+        // SAFETY: pure size query over valid dims.
+        let ws_bytes =
+            unsafe { (ov4.ws_bytes)(width as i32, height as i32, width as i32, height as i32) };
+        let mut d_ws = if ws_bytes > 0 {
+            Some(DeviceBuf::alloc(rt.clone(), ws_bytes).map_err(map_cuda)?)
+        } else {
+            None
+        };
+        let mut cfg =
+            engine.optical_v4_config(recipe.optical_preset.to_c_enum(), recipe.pop_strength);
+        // The graded buffer is linear HDR on the EXR path and sRGB otherwise.
+        cfg.input_is_srgb = i32::from(!linear_hdr);
+        cfg.output_as_srgb = i32::from(!linear_hdr);
+        // No host `face_rois` Vec is supplied here (cfg keeps NULL rois); the device sync below
+        // still precedes every workspace/host-buffer drop.
+        // SAFETY: device buffers + workspace are live; `cfg` is a valid value struct.
+        let rc = unsafe {
+            (ov4.apply_f32)(
+                d_in.as_ptr() as *const f32,
+                width as i32,
+                height as i32,
+                std::ptr::null(),
+                0,
+                0,
+                d_out.as_mut_ptr() as *mut f32,
+                width as i32,
+                height as i32,
+                &cfg,
+                d_ws.as_mut().map_or(std::ptr::null_mut(), |b| b.as_mut_ptr()),
+                ws_bytes,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(ServiceError::Engine(format!(
+                "fdit_darkroom_optical_v4_f32 failed (rc={rc})"
+            )));
+        }
+        rt.device_synchronize().map_err(map_cuda)?;
+        let mut restored = vec![0f32; n];
+        // SAFETY: raw mutable parts of the live `restored` buffer.
+        let out_bytes: &mut [u8] = unsafe {
+            std::slice::from_raw_parts_mut(restored.as_mut_ptr() as *mut u8, n * 4)
+        };
+        d_out.copy_to_host(out_bytes).map_err(map_cuda)?;
+        out_f32 = restored;
+    }
+
+    // ---- Opt-in TPDF dithered 8-bit quantization of the graded sRGB output ----------------------
+    // Skipped on the linear-HDR (EXR) path: TPDF quantizes to u8 sRGB only.
+    if recipe.tpdf_quantize && !linear_hdr {
+        let ov4 = engine.optical_v4()?;
+        let rt = global_cuda_runtime()
+            .ok_or_else(|| ServiceError::Engine("no libcudart runtime resolved".into()))?;
+        let mut d_in = DeviceBuf::alloc(rt.clone(), n * 4).map_err(map_cuda)?;
+        // SAFETY: raw parts of the live `out_f32` buffer.
+        let in_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(out_f32.as_ptr() as *const u8, n * 4)
+        };
+        d_in.copy_from_host(in_bytes).map_err(map_cuda)?;
+        let mut d_out_u8 = DeviceBuf::alloc(rt.clone(), n).map_err(map_cuda)?;
+        // SAFETY: device buffers are live; dither_mode 0 = FDIT_DITHER_TPDF_PHILOX.
+        let rc = unsafe {
+            (ov4.quantize_rgb_f32_to_u8_tpdf)(
+                d_in.as_ptr() as *const f32,
+                d_out_u8.as_mut_ptr() as *mut u8,
+                width as i32,
+                height as i32,
+                i32::from(linear_hdr),
+                0, // x_offset
+                0, // y_offset
+                recipe.seed as u32,
+                0, // FDIT_DITHER_TPDF_PHILOX
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(ServiceError::Engine(format!(
+                "fdit_quantize_rgb_f32_to_u8_tpdf failed (rc={rc})"
+            )));
+        }
+        rt.device_synchronize().map_err(map_cuda)?;
+        let mut q_u8 = vec![0u8; n];
+        d_out_u8.copy_to_host(q_u8.as_mut_slice()).map_err(map_cuda)?;
+        for (o, &b) in out_f32.iter_mut().zip(q_u8.iter()) {
+            *o = b as f32 / 255.0;
+        }
+    }
+
     Ok(out_f32)
 }
 
@@ -1188,6 +1420,96 @@ pub fn validate_upscale_dims(w: u32, h: u32) -> Result<(), ServiceError> {
     Ok(())
 }
 
+/// Resolve a SeedVR2 input RGB8 buffer from either a stored shot or an explicit file path.
+fn resolve_upscale_input(
+    store: &mut ShotStore,
+    shot_id: Option<&String>,
+    input_path: Option<&String>,
+) -> Result<(u32, u32, Vec<u8>), ServiceError> {
+    if let Some(id) = shot_id {
+        let shot = store
+            .get(id)
+            .ok_or_else(|| ServiceError::MissingAsset(format!("shot {id}")))?;
+        Ok((shot.width, shot.height, shot.preview_rgb8.clone()))
+    } else if let Some(path) = input_path {
+        let bytes = std::fs::read(path)
+            .map_err(|e| ServiceError::InvalidRequest(format!("read {}: {e}", path)))?;
+        let (w, h, rgb) =
+            decode_image_rgb8(&bytes).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+        Ok((w, h, rgb))
+    } else {
+        Err(ServiceError::InvalidRequest(
+            "provide either 'shot_id' or 'input_path'".into(),
+        ))
+    }
+}
+
+/// Request for the SeedVR2 optical-optimized upscale (`fdit_seedvr2_upscale_rgb8_opt`). Adds the
+/// opt-knob overrides on top of the base [`SeedVr2UpscaleRequest`] fields (which stay untouched so
+/// `ferrite-cli` / `ferrite-server` keep compiling).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeedVr2UpscaleOptRequest {
+    #[serde(default)]
+    pub shot_id: Option<String>,
+    #[serde(default)]
+    pub input_path: Option<String>,
+    pub target_width: u32,
+    pub target_height: u32,
+    #[serde(default)]
+    pub seed: u64,
+    /// One of `none` / `wavelet` / `adain` / `lab` (maps to `FDIT_SVR2_COLOR_*`).
+    #[serde(default)]
+    pub color_fix: Option<String>,
+    #[serde(default)]
+    pub noise_scale: Option<f32>,
+    #[serde(default)]
+    pub input_noise_scale: Option<f32>,
+    #[serde(default)]
+    pub latent_noise_scale: Option<f32>,
+    #[serde(default)]
+    pub lab_lum_weight: Option<f32>,
+}
+
+impl SeedVr2UpscaleOptRequest {
+    /// Fail-closed validation of every optional knob before any C ABI call: all `Option<f32>`
+    /// fields must be finite and non-negative; `color_fix` must name a known mode.
+    pub fn validate(&self) -> Result<(), ServiceError> {
+        for (name, v) in [
+            ("noise_scale", self.noise_scale),
+            ("input_noise_scale", self.input_noise_scale),
+            ("latent_noise_scale", self.latent_noise_scale),
+            ("lab_lum_weight", self.lab_lum_weight),
+        ] {
+            if let Some(v) = v
+                && (!v.is_finite() || v < 0.0)
+            {
+                return Err(ServiceError::InvalidRequest(format!(
+                    "{name} must be finite and >= 0, got {v}"
+                )));
+            }
+        }
+        if let Some(cf) = &self.color_fix
+            && !matches!(cf.as_str(), "none" | "wavelet" | "adain" | "lab")
+        {
+            return Err(ServiceError::InvalidRequest(format!(
+                "color_fix must be one of none/wavelet/adain/lab, got {cf}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Map the string `color_fix` mode to its `FDIT_SVR2_COLOR_*` enum value.
+    fn color_fix_enum(&self) -> i32 {
+        match self.color_fix.as_deref() {
+            Some("none") => FDIT_SVR2_COLOR_NONE,
+            Some("wavelet") => FDIT_SVR2_COLOR_WAVELET,
+            Some("adain") => FDIT_SVR2_COLOR_ADAIN,
+            Some("lab") => FDIT_SVR2_COLOR_LAB,
+            _ => FDIT_SVR2_COLOR_WAVELET,
+        }
+    }
+}
+
 /// Run a SeedVR2 upscale through the live C ABI (host pointers), storing the result in `store`.
 #[allow(clippy::too_many_arguments)]
 pub fn upscale_seedvr2(
@@ -1201,22 +1523,8 @@ pub fn upscale_seedvr2(
     validate_upscale_dims(req.target_width, req.target_height)?;
 
     // Resolve input RGB8 bytes from either a stored shot or an explicit file path.
-    let (in_w, in_h, in_rgb8) = if let Some(id) = &req.shot_id {
-        let shot = store
-            .get(id)
-            .ok_or_else(|| ServiceError::MissingAsset(format!("shot {id}")))?;
-        (shot.width, shot.height, shot.preview_rgb8.clone())
-    } else if let Some(path) = &req.input_path {
-        let bytes = std::fs::read(path)
-            .map_err(|e| ServiceError::InvalidRequest(format!("read {}: {e}", path)))?;
-        let (w, h, rgb) =
-            decode_image_rgb8(&bytes).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
-        (w, h, rgb)
-    } else {
-        return Err(ServiceError::InvalidRequest(
-            "provide either 'shot_id' or 'input_path'".into(),
-        ));
-    };
+    let (in_w, in_h, in_rgb8) =
+        resolve_upscale_input(store, req.shot_id.as_ref(), req.input_path.as_ref())?;
 
     let dit = dit_path.ok_or(ServiceError::MissingAsset(
         "seedvr2 DiT checkpoint".to_string(),
@@ -1302,15 +1610,137 @@ pub fn upscale_seedvr2(
     })
 }
 
-/// Request for a MiniMax H3 generation from pre-computed text embeddings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Run the SeedVR2 optical-optimized upscale through `fdit_seedvr2_upscale_rgb8_opt`, storing the
+/// result. Every opt knob is validated fail-closed before any C ABI call.
+#[allow(clippy::too_many_arguments)]
+pub fn upscale_seedvr2_opt(
+    engine: &DynamicEngine,
+    store: &mut ShotStore,
+    req: &SeedVr2UpscaleOptRequest,
+    dit_path: Option<&str>,
+    vae_path: Option<&str>,
+    seq: u64,
+) -> Result<SeedVr2UpscaleResponse, ServiceError> {
+    req.validate()?;
+    validate_upscale_dims(req.target_width, req.target_height)?;
+
+    let (in_w, in_h, in_rgb8) =
+        resolve_upscale_input(store, req.shot_id.as_ref(), req.input_path.as_ref())?;
+
+    let dit = dit_path.ok_or(ServiceError::MissingAsset(
+        "seedvr2 DiT checkpoint".to_string(),
+    ))?;
+    let vae = vae_path.ok_or(ServiceError::MissingAsset(
+        "seedvr2 VAE checkpoint".to_string(),
+    ))?;
+
+    let expected_in = (in_w as usize)
+        .checked_mul(in_h as usize)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| {
+            ServiceError::InvalidRequest(format!("input dims {in_w}x{in_h} overflow"))
+        })?;
+    if in_rgb8.len() != expected_in {
+        return Err(ServiceError::InvalidRequest(format!(
+            "input RGB8 length {} != {expected_in}",
+            in_rgb8.len()
+        )));
+    }
+
+    let started = Instant::now();
+    let out_w = (req.target_width & !1) as i32;
+    let out_h = (req.target_height & !1) as i32;
+    let out_bytes = (out_w as usize)
+        .checked_mul(out_h as usize)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| ServiceError::InvalidRequest("target dims overflow".to_string()))?;
+    let mut out_rgb8 = vec![0u8; out_bytes];
+
+    let ov4 = engine.optical_v4()?;
+    let c_dit = CString::new(dit).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+    let c_vae = CString::new(vae).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+    let mut params = FditSeedVr2UpscaleParams {
+        target_width: out_w,
+        target_height: out_h,
+        seed: req.seed,
+        ..Default::default()
+    };
+    if let Some(ns) = req.noise_scale {
+        params.noise_scale = ns;
+    }
+    if let Some(lw) = req.lab_lum_weight {
+        params.lab_lum_weight = lw;
+    }
+    if req.color_fix.is_some() {
+        params.color_fix = req.color_fix_enum();
+    }
+    let mut opt_cfg = FditSeedvr2OptConfig::default();
+    if let Some(ins) = req.input_noise_scale {
+        opt_cfg.input_noise_scale = ins;
+    }
+    if let Some(lns) = req.latent_noise_scale {
+        opt_cfg.latent_noise_scale = lns;
+    }
+    let mut stats = FditSeedVr2UpscaleStats::default();
+
+    // SAFETY: all host buffers are live and correctly sized; `params`/`opt_cfg`/`stats` are valid.
+    let rc = unsafe {
+        (ov4.seedvr2_upscale_rgb8_opt)(
+            c_dit.as_ptr(),
+            c_vae.as_ptr(),
+            in_rgb8.as_ptr(),
+            in_w as i32,
+            in_h as i32,
+            &params,
+            &opt_cfg,
+            out_rgb8.as_mut_ptr(),
+            &mut stats,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(ServiceError::Engine(format!(
+            "fdit_seedvr2_upscale_rgb8_opt failed (rc={rc})"
+        )));
+    }
+
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let shot_id = format!("seedvr2-{seq:04}");
+    let shot = StoredShot::new(
+        shot_id.clone(),
+        out_w as u32,
+        out_h as u32,
+        None,
+        out_rgb8.clone(),
+        FerriteRecipe::default(),
+        now_unix_ms(),
+    );
+    store.insert(shot);
+
+    Ok(SeedVr2UpscaleResponse {
+        elapsed_ms: Some(elapsed_ms),
+        shot_id: Some(shot_id),
+        out_width: out_w as u32,
+        out_height: out_h as u32,
+        preview_png_b64: Some(preview_png_b64(&out_rgb8, out_w as u32, out_h as u32)?),
+        message: format!("SeedVR2 opt upscale complete ({in_w}x{in_h} -> {out_w}x{out_h})"),
+    })
+}
+
+/// Request for a MiniMax H3 generation from pre-computed text embeddings (or, when
+/// `txt_embeddings_f32` is empty, from `prompt` via the native STREAM-mode Qwen3 TE).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MinimaxH3Request {
     pub width: u32,
     pub height: u32,
     /// Text embedding channel dimension; must be one of `{5120, 5376}`.
     pub txt_dim: u32,
     pub txt_len: u32,
+    #[serde(default)]
     pub txt_embeddings_f32: Vec<f32>,
+    /// Raw prompt used by the STREAM-mode TE path when `txt_embeddings_f32` is empty.
+    #[serde(default)]
+    pub prompt: String,
     #[serde(default)]
     pub seed: u64,
 }
@@ -1324,6 +1754,16 @@ impl MinimaxH3Request {
                     "MiniMax H3 dims must be multiples of 16 in [64, 16384], got {d}"
                 )));
             }
+        }
+        if self.txt_embeddings_f32.is_empty() {
+            // STREAM-mode TE path: the prompt (not pre-computed embeddings) drives encoding, so
+            // `txt_len`/length are validated after the native TE encode inside the pipeline.
+            if self.prompt.trim().is_empty() {
+                return Err(ServiceError::InvalidRequest(
+                    "provide txt_embeddings_f32 or a non-empty prompt".into(),
+                ));
+            }
+            return Ok(());
         }
         if self.txt_len == 0 {
             return Err(ServiceError::InvalidRequest("txt_len must be > 0".into()));
@@ -1351,12 +1791,15 @@ impl MinimaxH3Request {
 }
 
 /// Run a MiniMax H3 generation through the live C ABI (host pointers), storing the result.
+#[allow(clippy::too_many_arguments)]
 pub fn generate_minimax_h3(
     engine: &DynamicEngine,
     store: &mut ShotStore,
     req: &MinimaxH3Request,
     dit_path: Option<&str>,
     vae_path: Option<&str>,
+    te_path: Option<&str>,
+    tokenizer: Option<&TokenizerBridge>,
     seq: u64,
 ) -> Result<crate::GenerateResponse, ServiceError> {
     req.validate()?;
@@ -1366,6 +1809,92 @@ pub fn generate_minimax_h3(
     let vae = vae_path.ok_or(ServiceError::MissingAsset(
         "minimax-h3 VAE checkpoint".to_string(),
     ))?;
+
+    // ---- Text embeddings: pre-computed OR native STREAM-mode Qwen3 TE --------------------------
+    // When `txt_embeddings_f32` is empty we MUST never pass a null/empty pointer to
+    // `fdit_minimax_h3_generate_rgb8`: run `fdit_qwen3_te` in STREAM mode, convert BF16 -> F32
+    // `[txt_len, txt_dim]`, then IMMEDIATELY `fdit_qwen3_te_unload()` (0 B VRAM) before the
+    // Refiner/DiT load.
+    let mut owned_embeddings: Vec<f32> = Vec::new();
+    let mut txt_len = req.txt_len;
+    let emb: &[f32] = if req.txt_embeddings_f32.is_empty() {
+        let tok = tokenizer.ok_or(ServiceError::InvalidRequest(
+            "tokenizer required to embed the MiniMax H3 prompt".to_string(),
+        ))?;
+        let te_model = te_path.ok_or(ServiceError::MissingAsset(
+            "qwen3 TE checkpoint (minimax-h3)".to_string(),
+        ))?;
+        let te_syms = engine.qwen3_te()?;
+        let c_te = CString::new(te_model).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+        let mut te: *mut FditQwen3Te = std::ptr::null_mut();
+        // SAFETY: `c_te` is NUL-terminated; mode 2 = FDIT_TE_MODE_STREAM; `te` is an out-param.
+        let rc = unsafe { (te_syms.create)(c_te.as_ptr(), FDIT_TE_MODE_STREAM, std::ptr::null(), 0, &mut te) };
+        if rc != 0 || te.is_null() {
+            return Err(ServiceError::Engine(format!(
+                "fdit_qwen3_te_create failed (rc={rc}) for {te_model}"
+            )));
+        }
+        // RAII: every early-return path below unloads + destroys the handle (no VRAM leak).
+        let _te_guard = Qwen3TeGuard { syms: te_syms, ptr: te };
+        let mut info = FditQwen3TeInfo::default();
+        // SAFETY: `te` is live; `info` is a valid out-param.
+        let rc = unsafe { (te_syms.get_info)(te, &mut info) };
+        if rc != 0 {
+            return Err(ServiceError::Engine(format!(
+                "fdit_qwen3_te_get_info failed (rc={rc})"
+            )));
+        }
+        if info.out_dim as u32 != req.txt_dim {
+            return Err(ServiceError::Engine(format!(
+                "TE out_dim {} != MiniMax H3 txt_dim {}",
+                info.out_dim, req.txt_dim
+            )));
+        }
+        let enc = tok
+            .encode(&req.prompt, PromptTemplate::Raw, DEFAULT_KLEIN_SEQ_LEN)
+            .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+        let seq_len = enc.real_tokens.max(1);
+        let mut bf16_buf = vec![0u8; seq_len * (req.txt_dim as usize) * 2];
+        // SAFETY: `te` live; `ids`/`mask` are >= seq_len long; host out buffer sized right.
+        let rc = unsafe {
+            (te_syms.encode_ids)(
+                te,
+                enc.token_ids.as_ptr(),
+                enc.attn_mask.as_ptr(),
+                seq_len as i32,
+                bf16_buf.as_mut_ptr() as *mut c_void,
+                0, // out_is_device (host BF16)
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(ServiceError::Engine(format!(
+                "fdit_qwen3_te_encode_ids failed (rc={rc})"
+            )));
+        }
+        // `_te_guard` drops at the end of this block: unload + destroy release ALL GPU memory
+        // (0 B VRAM) immediately, before the Refiner/DiT load below.
+        owned_embeddings.resize(seq_len * (req.txt_dim as usize), 0.0);
+        for (i, chunk) in bf16_buf.as_chunks::<2>().0.iter().enumerate() {
+            let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+            owned_embeddings[i] = f32::from_bits((bits as u32) << 16);
+        }
+        txt_len = seq_len as u32;
+        &owned_embeddings[..]
+    } else {
+        &req.txt_embeddings_f32[..]
+    };
+
+    // Fail-closed validation right before the C ABI: never a null/empty/mismatched pointer.
+    if txt_len == 0
+        || emb.len() != (txt_len as usize).saturating_mul(req.txt_dim as usize)
+    {
+        return Err(ServiceError::InvalidRequest(format!(
+            "txt_embeddings length {} != txt_len*txt_dim {}",
+            emb.len(),
+            (txt_len as usize).saturating_mul(req.txt_dim as usize)
+        )));
+    }
 
     let started = Instant::now();
     let w = req.width as i32;
@@ -1385,13 +1914,14 @@ pub fn generate_minimax_h3(
     };
     let mut stats = FditMinimaxH3E2EStats::default();
 
-    // SAFETY: all host buffers are live and correctly sized; `sample_params`/`stats` are valid.
+    // SAFETY: all host buffers are live and correctly sized; `sample_params`/`stats` are valid;
+    // `emb` is a non-empty live f32 slice validated above.
     let rc = unsafe {
         (mh3.generate_rgb8)(
             c_dit.as_ptr(),
             c_vae.as_ptr(),
-            req.txt_embeddings_f32.as_ptr(),
-            req.txt_len as i32,
+            emb.as_ptr(),
+            txt_len as i32,
             req.txt_dim as i32,
             std::ptr::null(),
             std::ptr::null(),

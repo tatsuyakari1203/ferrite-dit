@@ -632,6 +632,7 @@ impl StudioService {
             st.tokenizer = bridge;
         }
         st.seq_counter += 1;
+        let seq = st.seq_counter;
         let shot_id = format!("shot-{:04}-{}", st.seq_counter, recipe.seed % 100_000);
 
         let darkroom = build_darkroom_dto(
@@ -721,6 +722,35 @@ impl StudioService {
             shot_store,
             ..
         } = &mut *st;
+
+        // ---- MiniMax H3 routing: NEVER enter the FLUX pipeline ---------------------------------
+        if recipe.model == "minimax-h3" {
+            // Evict any resident FLUX handles so the H3 Refiner/DiT never co-reside in VRAM.
+            gpu_session.unload_all(engine);
+            let mm_req = pipeline::MinimaxH3Request {
+                width: recipe.width,
+                height: recipe.height,
+                txt_dim: 5120,
+                txt_len: 0,
+                txt_embeddings_f32: Vec::new(),
+                prompt: recipe.prompt.clone(),
+                seed: recipe.seed,
+            };
+            let te_path = aux_paths.resolve_te();
+            // MiniMax H3 uses its OWN VAE checkpoint only (never the FLUX.2 VAE fallback).
+            let vae_path = aux_paths.minimax_vae_path.clone();
+            return pipeline::generate_minimax_h3(
+                engine,
+                shot_store,
+                &mm_req,
+                Some(&dit_path),
+                vae_path.as_deref(),
+                te_path.as_deref(),
+                Some(tokenizer),
+                seq,
+            );
+        }
+
         match pipeline::run_flux_pipeline(
             engine,
             gpu_session,
@@ -1180,7 +1210,32 @@ impl StudioService {
         pipeline::upscale_seedvr2(engine, shot_store, req, dit_path, vae_path, seq)
     }
 
-    /// Run a MiniMax H3 generation from pre-computed text embeddings, storing the result.
+    /// Run a SeedVR2 optical-optimized upscale through the live C ABI, storing the result.
+    pub fn upscale_seedvr2_opt(
+        &self,
+        req: &pipeline::SeedVr2UpscaleOptRequest,
+    ) -> Result<pipeline::SeedVr2UpscaleResponse, ServiceError> {
+        let mut st = self.state.lock().expect("studio state poisoned");
+        st.seq_counter += 1;
+        let seq = st.seq_counter;
+        let ServiceState {
+            engine,
+            shot_store,
+            models,
+            aux_paths,
+            ..
+        } = &mut *st;
+        // Only the dedicated SeedVR2 preset checkpoint is accepted (no any-model fallback).
+        let dit_path = models
+            .iter()
+            .find(|m| m.id == "seedvr2-7b-sharp")
+            .and_then(|m| m.local_path.as_deref());
+        let vae_path = aux_paths.seedvr2_vae_path.as_deref();
+        pipeline::upscale_seedvr2_opt(engine, shot_store, req, dit_path, vae_path, seq)
+    }
+
+    /// Run a MiniMax H3 generation from pre-computed text embeddings (or a prompt via the native
+    /// STREAM-mode TE), storing the result.
     pub fn generate_minimax_h3(
         &self,
         req: &pipeline::MinimaxH3Request,
@@ -1193,6 +1248,7 @@ impl StudioService {
             shot_store,
             models,
             aux_paths,
+            tokenizer,
             ..
         } = &mut *st;
         let dit_path = models
@@ -1200,7 +1256,17 @@ impl StudioService {
             .find(|m| m.id == "minimax-h3")
             .and_then(|m| m.local_path.as_deref());
         let vae_path = aux_paths.minimax_vae_path.as_deref();
-        pipeline::generate_minimax_h3(engine, shot_store, req, dit_path, vae_path, seq)
+        let te_path = aux_paths.resolve_te();
+        pipeline::generate_minimax_h3(
+            engine,
+            shot_store,
+            req,
+            dit_path,
+            vae_path,
+            te_path.as_deref(),
+            Some(tokenizer),
+            seq,
+        )
     }
 }
 
