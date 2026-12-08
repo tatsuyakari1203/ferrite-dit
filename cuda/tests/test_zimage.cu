@@ -23,6 +23,20 @@ namespace {
 
 int g_fail = 0;
 
+std::string make_temp_path(const char* filename) {
+#ifdef _WIN32
+    const char* dir = std::getenv("TEMP");
+    if (dir == nullptr || dir[0] == '\0') dir = std::getenv("TMP");
+    if (dir == nullptr || dir[0] == '\0') dir = ".";
+    std::string out(dir);
+    if (!out.empty() && out.back() != '\\' && out.back() != '/') out += '\\';
+    out += filename;
+    return out;
+#else
+    return std::string("/tmp/") + filename;
+#endif
+}
+
 void check(bool cond, const char* what) {
     if (!cond) {
         ++g_fail;
@@ -245,9 +259,10 @@ int main() {
     fdit_zimage_destroy(nullptr); /* NULL-safe */
 
     /* 3) Empty-header safetensors: graceful negative rc (FORMAT with GPU, CUDA/OOM without). */
+    const std::string empty_path = make_temp_path("fdit_test_zimage_empty.safetensors");
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 0) {
-        const char* tmp = "/tmp/fdit_test_zimage_empty.safetensors";
+        const char* tmp = empty_path.c_str();
         FILE* f = std::fopen(tmp, "wb");
         if (f != nullptr) {
             const uint64_t hl = 2;                 /* JSON header "{}" */
@@ -277,7 +292,7 @@ int main() {
             size_t fb = 0, tb = 0;
             if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { leak_ok = false; break; }
             fdit_zimage_t* zz = nullptr;
-            (void)fdit_zimage_create("/tmp/fdit_test_zimage_empty.safetensors", &cfg, &zz);
+            (void)fdit_zimage_create(empty_path.c_str(), &cfg, &zz);
             fdit_zimage_destroy(zz);
             size_t fb2 = 0, tb2 = 0;
             if (cudaMemGetInfo(&fb2, &tb2) != cudaSuccess) { leak_ok = false; break; }
@@ -285,6 +300,7 @@ int main() {
             else if (fb2 != free_b0) { leak_ok = false; }
         }
         check(leak_ok, "3x create/destroy cycles leak 0 B VRAM (warm delta == 0)");
+        std::remove(empty_path.c_str());
 
         /* Optional real-checkpoint forward/sample pass. */
         const char* ckpt = std::getenv("FDIT_ZIMAGE_CKPT");
@@ -325,10 +341,11 @@ int main() {
         comfy.push_back(mk_f32("model.diffusion_model.context_refiner.0.ffn.w2.weight", {4, 4}, 3.0));
         comfy.push_back(mk_f32("model.diffusion_model.final_layer.linear.weight", {4, 4}, 4.0));
         comfy.push_back(mk_f32("model.diffusion_model.x_embedder.weight", {4, 4}, 5.0));
-        check(write_safetensors("/tmp/fdit_test_zimage_comfy.safetensors", comfy), "write ComfyUI mini-ckpt");
+        const std::string comfy_path = make_temp_path("fdit_test_zimage_comfy.safetensors");
+        check(write_safetensors(comfy_path.c_str(), comfy), "write ComfyUI mini-ckpt");
 
         fdit::MappedFile mf;
-        check(mf.open_ro("/tmp/fdit_test_zimage_comfy.safetensors"), "mmap ComfyUI mini-ckpt");
+        check(mf.open_ro(comfy_path.c_str()), "mmap ComfyUI mini-ckpt");
         uint64_t base_off = 0;
         std::unordered_map<std::string, fdit::StTensorInfo> smap;
         check(fdit::parse_safetensors_header(mf.data, mf.size, base_off, smap), "parse ComfyUI header");
@@ -348,6 +365,7 @@ int main() {
         }
         check(all_found, "all ComfyUI keys resolve after prefix strip");
         mf.close_file();
+        std::remove(comfy_path.c_str());
     }
     {
         std::vector<StOut> diff;
@@ -355,10 +373,11 @@ int main() {
         diff.push_back(mk_f32("blocks.0.attn.to_k.weight", {4, 4}, 2.0));
         diff.push_back(mk_f32("blocks.0.attn.to_v.weight", {4, 4}, 3.0));
         diff.push_back(mk_f32("all_x_embedder.weight", {4, 4}, 5.0));
-        check(write_safetensors("/tmp/fdit_test_zimage_diffusers.safetensors", diff), "write Diffusers mini-ckpt");
+        const std::string diff_path = make_temp_path("fdit_test_zimage_diffusers.safetensors");
+        check(write_safetensors(diff_path.c_str(), diff), "write Diffusers mini-ckpt");
 
         fdit::MappedFile mf;
-        check(mf.open_ro("/tmp/fdit_test_zimage_diffusers.safetensors"), "mmap Diffusers mini-ckpt");
+        check(mf.open_ro(diff_path.c_str()), "mmap Diffusers mini-ckpt");
         uint64_t base_off = 0;
         std::unordered_map<std::string, fdit::StTensorInfo> smap;
         check(fdit::parse_safetensors_header(mf.data, mf.size, base_off, smap), "parse Diffusers header");
@@ -369,6 +388,7 @@ int main() {
         }
         check(has_toq && has_allx, "Diffusers to_q/to_k/to_v + all_x_embedder keys detected");
         mf.close_file();
+        std::remove(diff_path.c_str());
     }
 
     /* 5) CPU FP64 parity: RoPE / RMSNorm / LayerNorm / patchify / sinusoidal / tanh-gate. */
