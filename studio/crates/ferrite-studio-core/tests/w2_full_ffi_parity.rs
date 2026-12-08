@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (247/247, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (253/253, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_247_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_253_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,8 +87,8 @@ fn all_247_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 247,
-        "expected exactly 247 FDIT_API fdit_* declarations across headers"
+        total, 253,
+        "expected exactly 253 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
 }
@@ -280,6 +280,28 @@ fn wave_2a_struct_layouts_match_c_headers() {
     assert_eq!(offset_of!(FditZImageStats, attn_mode), 92);
     assert_eq!(offset_of!(FditZImageStats, native_nvfp4_hw), 96);
     assert_eq!(offset_of!(FditZImageStats, is_loaded), 100);
+
+    // fdit_depth.h — Wave FD-W10b MoGe-2 metric depth engine + optical bokeh
+    assert_eq!(size_of::<FditDepthMoge2Info>(), 32);
+    assert_eq!(align_of::<FditDepthMoge2Info>(), 8);
+    assert_eq!(offset_of!(FditDepthMoge2Info, width), 0);
+    assert_eq!(offset_of!(FditDepthMoge2Info, height), 4);
+    assert_eq!(offset_of!(FditDepthMoge2Info, num_tokens), 8);
+    assert_eq!(offset_of!(FditDepthMoge2Info, vram_bytes), 16);
+    assert_eq!(offset_of!(FditDepthMoge2Info, params), 24);
+
+    assert_eq!(size_of::<FditDepthBokehConfig>(), 40);
+    assert_eq!(align_of::<FditDepthBokehConfig>(), 4);
+    assert_eq!(offset_of!(FditDepthBokehConfig, focus_depth), 0);
+    assert_eq!(offset_of!(FditDepthBokehConfig, aperture_radius_px), 4);
+    assert_eq!(offset_of!(FditDepthBokehConfig, near_scale), 8);
+    assert_eq!(offset_of!(FditDepthBokehConfig, far_scale), 12);
+    assert_eq!(offset_of!(FditDepthBokehConfig, blades), 16);
+    assert_eq!(offset_of!(FditDepthBokehConfig, highlight_gain), 20);
+    assert_eq!(offset_of!(FditDepthBokehConfig, highlight_thresh), 24);
+    assert_eq!(offset_of!(FditDepthBokehConfig, cats_eye), 28);
+    assert_eq!(offset_of!(FditDepthBokehConfig, input_is_srgb), 32);
+    assert_eq!(offset_of!(FditDepthBokehConfig, output_as_srgb), 36);
 }
 
 // ---- (c) offline defaults, graceful errors, capability serialization ----
@@ -294,6 +316,7 @@ fn offline_engine_degrades_gracefully_with_cpu_default_configs() {
     assert!(!caps.has_seedvr2);
     assert!(!caps.has_minimax_h3);
     assert!(!caps.has_z_image);
+    assert!(!caps.has_depth);
 
     // Graceful SymbolMissing-style errors: offline engine rejects group accessors.
     assert!(matches!(eng.e1v2c_edit(), Err(FfiError::Offline(_))));
@@ -301,6 +324,7 @@ fn offline_engine_degrades_gracefully_with_cpu_default_configs() {
     assert!(matches!(eng.seedvr2(), Err(FfiError::Offline(_))));
     assert!(matches!(eng.z_image(), Err(FfiError::Offline(_))));
     assert!(matches!(eng.minimax_h3(), Err(FfiError::Offline(_))));
+    assert!(matches!(eng.depth(), Err(FfiError::Offline(_))));
 
     // CPU-default fallbacks mirror the C headers exactly.
     let er = eng.eraser_default_config();
@@ -351,6 +375,30 @@ fn offline_engine_degrades_gracefully_with_cpu_default_configs() {
     assert_eq!(zi.steps, 8);
     assert_eq!(zi.shift, 3.0);
     assert_eq!(zi.cfg_scale, 1.0);
+
+    // Wave FD-W10b: depth bokeh defaults mirror fdit_depth_bokeh_default_config.
+    let dc = eng.depth_bokeh_default_config();
+    assert_eq!(dc.focus_depth, 2.0);
+    assert_eq!(dc.aperture_radius_px, 18.0);
+    assert_eq!(dc.near_scale, 18.0);
+    assert_eq!(dc.far_scale, 24.0);
+    assert_eq!(dc.blades, 6);
+    assert_eq!(dc.highlight_gain, 1.5);
+    assert_eq!(dc.highlight_thresh, 0.8);
+    assert_eq!(dc.cats_eye, 1);
+    assert_eq!(dc.input_is_srgb, 1);
+    assert_eq!(dc.output_as_srgb, 1);
+
+    // Offline CPU mirror of fdit_depth_bokeh_ws_bytes (16 B/px; 0 for degenerate dims).
+    assert_eq!(eng.depth_bokeh_ws_bytes(64, 32), 32768);
+    assert_eq!(eng.depth_bokeh_ws_bytes(0, 32), 0);
+    // Negative dims are rejected (mirror of the C `w <= 0 || h <= 0` guard).
+    assert_eq!(eng.depth_bokeh_ws_bytes(-1, 32), 0);
+    // Overflow dims clamp instead of panicking/wrapping in debug builds.
+    assert_eq!(
+        eng.depth_bokeh_ws_bytes(i32::MAX, i32::MAX),
+        usize::MAX
+    );
 }
 
 #[test]
@@ -361,7 +409,7 @@ fn engine_capabilities_serialize_with_new_flags_and_back_compat() {
     assert!(!back.has_e1v2c_edit);
     assert!(!back.has_seedvr2);
 
-    // Legacy JSON without the four new flags still deserializes via #[serde(default)].
+    // Legacy JSON without the new capability flags still deserializes via #[serde(default)].
     let legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
     let mut obj = legacy.as_object().unwrap().clone();
     for k in [
@@ -369,6 +417,7 @@ fn engine_capabilities_serialize_with_new_flags_and_back_compat() {
         "has_flux_ref_nag_dype",
         "has_seedvr2",
         "has_minimax_h3",
+        "has_depth",
     ] {
         obj.remove(k);
     }
@@ -376,4 +425,5 @@ fn engine_capabilities_serialize_with_new_flags_and_back_compat() {
         .expect("legacy caps without new flags");
     assert!(!parsed.has_e1v2c_edit);
     assert!(!parsed.has_minimax_h3);
+    assert!(!parsed.has_depth);
 }

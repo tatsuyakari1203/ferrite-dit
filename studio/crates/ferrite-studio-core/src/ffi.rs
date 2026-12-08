@@ -10,6 +10,7 @@
 //! - `cuda/include/fdit_edit_ops.h` (15 exports: FLUX.3 `image_cond`, ROI planner, outpaint pad modes, E1-v2b 5-stage seamless optical composer, seam rubric)
 //! - `cuda/include/fdit_alpha_decoder.h` (16 exports: AlphaAnything RGBA decoder, E1-c Germer MLFE v2 foreground unmixing, He Guided Filter refine, RGBA packers)
 //! - `cuda/include/fdit_optical_latents.h` (6 Wave 2-D exports: zero-pollution `FditFlux3Engine` ConceptAttention probe wiring)
+//! - `cuda/include/fdit_depth.h` (6 exports: MoGe-2 metric depth/normal engine + physical linear-light optical bokeh; 253 total)
 //!
 //! Optional extension groups are resolved individually via capability flags (`EngineCapabilities`),
 //! so partial DLL builds degrade gracefully without crashing.
@@ -246,6 +247,14 @@ pub const FDIT_CONCEPT_NORM_MEAN: i32 = 0;
 pub const FDIT_CONCEPT_NORM_RAW_SUM: i32 = 1;
 pub const FDIT_CONCEPT_NORM_MINMAX: i32 = 2;
 
+// ---- Constants from fdit_depth.h (Wave FD-W10b) ----
+pub const FDIT_DEPTH_OK: i32 = 0;
+pub const FDIT_DEPTH_ERR_ARG: i32 = -1;
+pub const FDIT_DEPTH_ERR_CUDA: i32 = -2;
+pub const FDIT_DEPTH_ERR_LOAD: i32 = -3;
+pub const FDIT_DEPTH_ERR_OOM: i32 = -4;
+pub const FDIT_DEPTH_ERR_WS: i32 = -5;
+
 // ---- Opaque C handles ----
 #[repr(C)]
 pub struct FditFlux3Engine {
@@ -299,6 +308,11 @@ pub struct FditMinimaxH3Dit {
 
 #[repr(C)]
 pub struct FditZImage {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct FditDepthMoge2 {
     _private: [u8; 0],
 }
 
@@ -3292,6 +3306,8 @@ pub struct EngineCapabilities {
     pub has_minimax_h3: bool,
     #[serde(default)]
     pub has_z_image: bool,
+    #[serde(default)]
+    pub has_depth: bool,
     pub nvfp4_hw_supported: Option<bool>,
     pub resolved_core_kernels: usize,
     pub total_core_kernels: usize,
@@ -3319,6 +3335,7 @@ impl EngineCapabilities {
             has_seedvr2: false,
             has_minimax_h3: false,
             has_z_image: false,
+            has_depth: false,
             nvfp4_hw_supported: None,
             resolved_core_kernels: 0,
             total_core_kernels: CORE_KERNEL_EXPORTS.len(),
@@ -3835,6 +3852,100 @@ unsafe fn probe_zimage(lib: &Library) -> Option<ZImageSymbols> {
     }
 }
 
+/// Exact `FditDepthMoge2Info` (fdit_depth.h): static info about a loaded MoGe-2 checkpoint.
+/// 4-byte interior padding before `vram_bytes` (offset 16) and 4-byte tail padding after
+/// `params` (total 32 B).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditDepthMoge2Info {
+    pub width: i32,
+    pub height: i32,
+    pub num_tokens: i32,
+    pub vram_bytes: usize,
+    pub params: i32,
+}
+
+/// Exact `FditDepthBokehConfig` (fdit_depth.h): physical linear-light optical depth bokeh knobs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditDepthBokehConfig {
+    pub focus_depth: f32,
+    pub aperture_radius_px: f32,
+    pub near_scale: f32,
+    pub far_scale: f32,
+    pub blades: i32,
+    pub highlight_gain: f32,
+    pub highlight_thresh: f32,
+    pub cats_eye: i32,
+    pub input_is_srgb: i32,
+    pub output_as_srgb: i32,
+}
+
+impl Default for FditDepthBokehConfig {
+    /// CPU mirror of `fdit_depth_bokeh_default_config` (focus 2 m, 18 px aperture,
+    /// near/far slope 18/24, 6 blades, gain 1.5 @ thresh 0.8, cats-eye on, sRGB in/out).
+    fn default() -> Self {
+        Self {
+            focus_depth: 2.0,
+            aperture_radius_px: 18.0,
+            near_scale: 18.0,
+            far_scale: 24.0,
+            blades: 6,
+            highlight_gain: 1.5,
+            highlight_thresh: 0.8,
+            cats_eye: 1,
+            input_is_srgb: 1,
+            output_as_srgb: 1,
+        }
+    }
+}
+
+/// Resolved function pointers for the 6 `fdit_depth_*` C ABI exports (fdit_depth.h).
+#[derive(Clone, Copy)]
+pub struct DepthSymbols {
+    pub moge2_create:
+        unsafe extern "C" fn(*const c_char, *mut *mut FditDepthMoge2) -> i32,
+    pub moge2_destroy: unsafe extern "C" fn(*mut FditDepthMoge2),
+    pub infer_rgb_f32: unsafe extern "C" fn(
+        *mut FditDepthMoge2,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    pub bokeh_default_config: unsafe extern "C" fn(*mut FditDepthBokehConfig),
+    pub bokeh_ws_bytes: unsafe extern "C" fn(i32, i32) -> usize,
+    pub bokeh_apply_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditDepthBokehConfig,
+        *mut c_void,
+        usize,
+        CudaStream,
+    ) -> i32,
+}
+
+unsafe fn probe_depth(lib: &Library) -> Option<DepthSymbols> {
+    unsafe {
+        Some(DepthSymbols {
+            moge2_create: load_sym(lib, b"fdit_depth_moge2_create\0")?,
+            moge2_destroy: load_sym(lib, b"fdit_depth_moge2_destroy\0")?,
+            infer_rgb_f32: load_sym(lib, b"fdit_depth_moge2_infer_rgb_f32\0")?,
+            bokeh_default_config: load_sym(lib, b"fdit_depth_bokeh_default_config\0")?,
+            bokeh_ws_bytes: load_sym(lib, b"fdit_depth_bokeh_ws_bytes\0")?,
+            bokeh_apply_f32: load_sym(lib, b"fdit_depth_bokeh_apply_f32\0")?,
+        })
+    }
+}
+
 /// Dynamically loaded `ferrite_dit` shared library with graceful optional extension probing.
 ///
 /// Field drop order note: all resolved function pointers are raw `Copy` pointers invalidated when
@@ -3857,6 +3968,7 @@ pub struct DynamicEngine {
     seedvr2: Option<SeedVr2Symbols>,
     minimax_h3: Option<MinimaxH3Symbols>,
     z_image: Option<ZImageSymbols>,
+    depth: Option<DepthSymbols>,
     caps: EngineCapabilities,
     _library: Option<Library>,
 }
@@ -3894,6 +4006,7 @@ impl DynamicEngine {
             seedvr2: None,
             minimax_h3: None,
             z_image: None,
+            depth: None,
             caps: EngineCapabilities::offline(Vec::new(), Some(reason.into())),
         }
     }
@@ -3939,6 +4052,7 @@ impl DynamicEngine {
                         seedvr2,
                         minimax_h3,
                         zimage,
+                        depth,
                         resolved_kernels,
                     ) = unsafe {
                         let ck = probe_core_kernels(&lib);
@@ -3958,6 +4072,7 @@ impl DynamicEngine {
                         let sv2 = probe_seedvr2(&lib);
                         let mmh3 = probe_minimax_h3(&lib);
                         let zi = probe_zimage(&lib);
+                        let dp = probe_depth(&lib);
                         let rk = CORE_KERNEL_EXPORTS
                             .iter()
                             .filter(|sym| {
@@ -3968,7 +4083,7 @@ impl DynamicEngine {
                             .count();
                         (
                             ck, c, te, ve, fx, lf, ov4, smp, eo, am, froi, ca, e1, frnd, sv2, mmh3,
-                            zi, rk,
+                            zi, dp, rk,
                         )
                     };
                     // Avoid invoking CUDA device queries if core_dit failed to resolve.
@@ -3991,7 +4106,8 @@ impl DynamicEngine {
                         || flux_ref_nag_dype.is_some()
                         || seedvr2.is_some()
                         || minimax_h3.is_some()
-                        || zimage.is_some();
+                        || zimage.is_some()
+                        || depth.is_some();
                     let caps = EngineCapabilities {
                         engine_mode: if any_group {
                             EngineMode::Cuda
@@ -4019,6 +4135,7 @@ impl DynamicEngine {
                         has_seedvr2: seedvr2.is_some(),
                         has_minimax_h3: minimax_h3.is_some(),
                         has_z_image: zimage.is_some(),
+                        has_depth: depth.is_some(),
                         nvfp4_hw_supported: nvfp4_hw,
                         resolved_core_kernels: resolved_kernels,
                         total_core_kernels: CORE_KERNEL_EXPORTS.len(),
@@ -4043,6 +4160,7 @@ impl DynamicEngine {
                         seedvr2,
                         minimax_h3,
                         z_image: zimage,
+                        depth,
                         caps,
                     };
                 }
@@ -4077,6 +4195,7 @@ impl DynamicEngine {
             seedvr2: None,
             minimax_h3: None,
             z_image: None,
+            depth: None,
             caps: EngineCapabilities::offline(searched, Some(msg)),
         }
     }
@@ -4221,6 +4340,40 @@ impl DynamicEngine {
             return cfg;
         }
         FditZImageConfig::default()
+    }
+
+    pub fn depth(&self) -> Result<&DepthSymbols, FfiError> {
+        self.require_lib()?;
+        self.depth.as_ref().ok_or(FfiError::MissingCapability("depth"))
+    }
+
+    /// Resolve `FditDepthBokehConfig` via live C ABI when loaded, else exact CPU mirror.
+    pub fn depth_bokeh_default_config(&self) -> FditDepthBokehConfig {
+        if let Ok(d) = self.depth() {
+            let mut cfg = FditDepthBokehConfig::default();
+            // SAFETY: `fdit_depth_bokeh_default_config` fills every field; `cfg` is a valid out-param.
+            unsafe { (d.bokeh_default_config)(&mut cfg) };
+            return cfg;
+        }
+        FditDepthBokehConfig::default()
+    }
+
+    /// Device workspace bytes for `fdit_depth_bokeh_apply_f32`: live C ABI when loaded,
+    /// else CPU mirror (`w*h*16` B/px for w > 0 && h > 0, else 0). Overflow-safe:
+    /// dims whose product exceeds `usize` clamp to `usize::MAX` (never allocatable).
+    pub fn depth_bokeh_ws_bytes(&self, w: i32, h: i32) -> usize {
+        if let Ok(d) = self.depth() {
+            // SAFETY: Pure query returning the required byte count.
+            return unsafe { (d.bokeh_ws_bytes)(w, h) };
+        }
+        if w > 0 && h > 0 {
+            (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|bytes| bytes.checked_mul(16))
+                .unwrap_or(usize::MAX)
+        } else {
+            0
+        }
     }
 
     /// Resolve `FditAttentiveEraserConfig` via live C ABI when loaded, else exact CPU mirror.
