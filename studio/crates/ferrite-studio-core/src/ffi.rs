@@ -110,6 +110,8 @@ pub const FDIT_SAMPLER_RES_2S: i32 = 2;
 pub const FDIT_SAMPLER_ER_SDE: i32 = 3;
 pub const FDIT_SAMPLER_GRAD_EST: i32 = 4;
 pub const FDIT_SAMPLER_DPMPP_2M: i32 = 5;
+pub const FDIT_SAMPLER_HEUN_PP: i32 = 6;
+pub const FDIT_SAMPLER_RES_3S: i32 = 7;
 
 pub const FDIT_SCHED_FLUX2: i32 = 0;
 pub const FDIT_SCHED_BETA57: i32 = 1;
@@ -117,6 +119,7 @@ pub const FDIT_SCHED_BETA: i32 = 2;
 pub const FDIT_SCHED_BONG_TANGENT: i32 = 3;
 pub const FDIT_SCHED_LINEAR_QUADRATIC: i32 = 4;
 pub const FDIT_SCHED_KL_OPTIMAL: i32 = 5;
+pub const FDIT_SCHED_GITS: i32 = 6;
 
 pub const FDIT_NOISE_WHITE: i32 = 0;
 pub const FDIT_NOISE_PINK: i32 = 1;
@@ -3125,6 +3128,32 @@ pub struct FaceRoiSymbols {
     ) -> i32,
 }
 
+// ---- Wave FD-W9: native TaylorSeer + MagCache zero-training multi-step caching ----
+
+pub const FDIT_STEP_CACHE_OFF: i32 = 0;
+pub const FDIT_STEP_CACHE_TAYLOR_SEER: i32 = 1;
+pub const FDIT_STEP_CACHE_MAG_CACHE: i32 = 2;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditStepCacheStats {
+    pub mode: i32,
+    pub interval: i32,
+    pub warmup_steps: i32,
+    pub mag_thresh: f32,
+    pub applied: i64,
+    pub bypassed: i64,
+    pub ring_vram_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct StepCacheSymbols {
+    pub set_step_cache: unsafe extern "C" fn(*mut FditFlux3Engine, i32, i32, i32, f32),
+    pub get_step_cache_stats:
+        unsafe extern "C" fn(*const FditFlux3Engine, *mut FditStepCacheStats) -> i32,
+    pub step_cache_boundary: unsafe extern "C" fn(*mut FditFlux3Engine),
+}
+
 /// Complete runtime export names across the 11 headers for diagnostics and probe reporting.
 pub const CORE_KERNEL_EXPORTS: &[&str] = &[
     "fdit_fwht256_f32",
@@ -3201,6 +3230,8 @@ pub struct EngineCapabilities {
     pub has_minimax_h3: bool,
     #[serde(default)]
     pub has_face_roi: bool,
+    #[serde(default)]
+    pub has_step_cache: bool,
     pub nvfp4_hw_supported: Option<bool>,
     pub resolved_core_kernels: usize,
     pub total_core_kernels: usize,
@@ -3228,6 +3259,7 @@ impl EngineCapabilities {
             has_seedvr2: false,
             has_minimax_h3: false,
             has_face_roi: false,
+            has_step_cache: false,
             nvfp4_hw_supported: None,
             resolved_core_kernels: 0,
             total_core_kernels: CORE_KERNEL_EXPORTS.len(),
@@ -3678,6 +3710,16 @@ unsafe fn probe_face_roi(lib: &Library) -> Option<FaceRoiSymbols> {
     }
 }
 
+unsafe fn probe_step_cache(lib: &Library) -> Option<StepCacheSymbols> {
+    unsafe {
+        Some(StepCacheSymbols {
+            set_step_cache: load_sym(lib, b"fdit_flux3_set_step_cache\0")?,
+            get_step_cache_stats: load_sym(lib, b"fdit_flux3_get_step_cache_stats\0")?,
+            step_cache_boundary: load_sym(lib, b"fdit_flux3_step_cache_boundary\0")?,
+        })
+    }
+}
+
 /// Dynamically loaded `ferrite_dit` shared library with graceful optional extension probing.
 ///
 /// Field drop order note: all resolved function pointers are raw `Copy` pointers invalidated when
@@ -3699,6 +3741,7 @@ pub struct DynamicEngine {
     seedvr2: Option<SeedVr2Symbols>,
     minimax_h3: Option<MinimaxH3Symbols>,
     face_roi: Option<FaceRoiSymbols>,
+    step_cache: Option<StepCacheSymbols>,
     caps: EngineCapabilities,
     _library: Option<Library>,
 }
@@ -3735,6 +3778,7 @@ impl DynamicEngine {
             seedvr2: None,
             minimax_h3: None,
             face_roi: None,
+            step_cache: None,
             caps: EngineCapabilities::offline(Vec::new(), Some(reason.into())),
         }
     }
@@ -3779,6 +3823,7 @@ impl DynamicEngine {
                         seedvr2,
                         minimax_h3,
                         face_roi,
+                        step_cache,
                         resolved_kernels,
                     ) = unsafe {
                         let ck = probe_core_kernels(&lib);
@@ -3797,6 +3842,7 @@ impl DynamicEngine {
                         let sv2 = probe_seedvr2(&lib);
                         let mmh3 = probe_minimax_h3(&lib);
                         let face_roi = probe_face_roi(&lib);
+                        let step_cache = probe_step_cache(&lib);
                         let rk = CORE_KERNEL_EXPORTS
                             .iter()
                             .filter(|sym| {
@@ -3807,7 +3853,7 @@ impl DynamicEngine {
                             .count();
                         (
                             ck, c, te, ve, fx, lf, ov4, smp, eo, am, ca, e1, frnd, sv2, mmh3,
-                            face_roi, rk,
+                            face_roi, step_cache, rk,
                         )
                     };
                     // Avoid invoking CUDA device queries if core_dit failed to resolve.
@@ -3830,7 +3876,8 @@ impl DynamicEngine {
                         || flux_ref_nag_dype.is_some()
                         || seedvr2.is_some()
                         || minimax_h3.is_some()
-                        || face_roi.is_some();
+                        || face_roi.is_some()
+                        || step_cache.is_some();
                     let caps = EngineCapabilities {
                         engine_mode: if any_group {
                             EngineMode::Cuda
@@ -3858,6 +3905,7 @@ impl DynamicEngine {
                         has_seedvr2: seedvr2.is_some(),
                         has_minimax_h3: minimax_h3.is_some(),
                         has_face_roi: face_roi.is_some(),
+                        has_step_cache: step_cache.is_some(),
                         nvfp4_hw_supported: nvfp4_hw,
                         resolved_core_kernels: resolved_kernels,
                         total_core_kernels: CORE_KERNEL_EXPORTS.len(),
@@ -3881,6 +3929,7 @@ impl DynamicEngine {
                         seedvr2,
                         minimax_h3,
                         face_roi,
+                        step_cache,
                         caps,
                     };
                 }
@@ -3914,6 +3963,7 @@ impl DynamicEngine {
             seedvr2: None,
             minimax_h3: None,
             face_roi: None,
+            step_cache: None,
             caps: EngineCapabilities::offline(searched, Some(msg)),
         }
     }
@@ -4040,6 +4090,13 @@ impl DynamicEngine {
         self.face_roi
             .as_ref()
             .ok_or(FfiError::MissingCapability("face_roi"))
+    }
+
+    pub fn step_cache(&self) -> Result<&StepCacheSymbols, FfiError> {
+        self.require_lib()?;
+        self.step_cache
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("step_cache"))
     }
 
     /// Resolve `FditAttentiveEraserConfig` via live C ABI when loaded, else exact CPU mirror.

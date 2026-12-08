@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (236/236, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (239/239, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_236_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_239_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,8 +87,8 @@ fn all_236_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 236,
-        "expected exactly 236 FDIT_API fdit_* declarations across headers"
+        total, 239,
+        "expected exactly 239 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
 }
@@ -108,6 +108,14 @@ fn wave_2a_struct_layouts_match_c_headers() {
     assert_eq!(offset_of!(FditFaceDetection, x0), 0);
     assert_eq!(offset_of!(FditFaceDetection, score), 16);
     assert_eq!(offset_of!(FditFaceDetection, kp), 20);
+
+    // ferrite_dit_api.h — Wave FD-W9 step-cache stats
+    assert_eq!(size_of::<FditStepCacheStats>(), 40);
+    assert_eq!(align_of::<FditStepCacheStats>(), 8);
+    assert_eq!(offset_of!(FditStepCacheStats, mag_thresh), 12);
+    assert_eq!(offset_of!(FditStepCacheStats, applied), 16);
+    assert_eq!(offset_of!(FditStepCacheStats, bypassed), 24);
+    assert_eq!(offset_of!(FditStepCacheStats, ring_vram_bytes), 32);
 
     // fdit_edit_ops.h — Attentive Eraser (E1-v2c)
     assert_eq!(size_of::<FditAttentiveEraserConfig>(), 56);
@@ -258,6 +266,7 @@ fn offline_engine_degrades_gracefully_with_cpu_default_configs() {
     assert!(!caps.has_seedvr2);
     assert!(!caps.has_minimax_h3);
     assert!(!caps.has_face_roi);
+    assert!(!caps.has_step_cache);
 
     // Graceful SymbolMissing-style errors: offline engine rejects group accessors.
     assert!(matches!(eng.e1v2c_edit(), Err(FfiError::Offline(_))));
@@ -265,6 +274,7 @@ fn offline_engine_degrades_gracefully_with_cpu_default_configs() {
     assert!(matches!(eng.seedvr2(), Err(FfiError::Offline(_))));
     assert!(matches!(eng.minimax_h3(), Err(FfiError::Offline(_))));
     assert!(matches!(eng.face_roi(), Err(FfiError::Offline(_))));
+    assert!(matches!(eng.step_cache(), Err(FfiError::Offline(_))));
 
     // CPU-default fallbacks mirror the C headers exactly.
     let er = eng.eraser_default_config();
@@ -319,6 +329,7 @@ fn engine_capabilities_serialize_with_new_flags_and_back_compat() {
     assert!(!back.has_e1v2c_edit);
     assert!(!back.has_seedvr2);
     assert!(json.contains("\"has_face_roi\""));
+    assert!(json.contains("\"has_step_cache\""));
 
     // Legacy JSON without the four new flags still deserializes via #[serde(default)].
     let legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -329,6 +340,7 @@ fn engine_capabilities_serialize_with_new_flags_and_back_compat() {
         "has_seedvr2",
         "has_minimax_h3",
         "has_face_roi",
+        "has_step_cache",
     ] {
         obj.remove(k);
     }
@@ -337,4 +349,5 @@ fn engine_capabilities_serialize_with_new_flags_and_back_compat() {
     assert!(!parsed.has_e1v2c_edit);
     assert!(!parsed.has_minimax_h3);
     assert!(!parsed.has_face_roi);
+    assert!(!parsed.has_step_cache);
 }
