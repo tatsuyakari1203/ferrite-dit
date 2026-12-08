@@ -38,7 +38,7 @@ cmake --build /tmp/ferrite-dit-build -j"$(nproc)"
 ```
 
 Build outputs are placed under `<build_dir>/bin/`:
-- `libferrite_dit.so` — Shared library exporting exactly **`247`** `FDIT_API` C ABI functions across **`13` public headers** (`cuda/include/*.h`; parity gate `w2_full_ffi_parity.rs`: `247/247`, `0` missing).
+- `libferrite_dit.so` — Shared library exporting exactly **`253`** `FDIT_API` C ABI functions across **`14` public headers** (`cuda/include/*.h`, incl. `fdit_depth.h`; parity gate `w2_full_ffi_parity.rs`: `253/253`, `0` missing).
 - `ferrite_dit_cli` — Standalone zero-Python T2I / I2I / VAE-only CLI (`RFC-2083` PNG & `P6` PPM output).
 - `test_fwht256` — Unit parity & HBM bandwidth benchmark for Regular FWHT-256 ConvRot kernels.
 - `test_samplers` — Unified sampler/scheduler/guidance unit suite (8 samplers · 7 schedulers · CFG-Zero\* / APG / FreSca).
@@ -51,7 +51,7 @@ Build outputs are placed under `<build_dir>/bin/`:
 .\scripts\build_windows.ps1 -Archs "86;120" -Config Release
 ```
 
-Produces `ferrite_dit.dll`, `ferrite_dit_cli.exe`, `test_fwht256.exe`, `test_samplers.exe`, and `test_optical_v4.exe` in the same `bin\Release` directory (no `PATH` changes needed) and verifies `dumpbin /exports` contains exact **`247 / 247`** `fdit_*` entry points. Optional flags: `-BuildDir <path>`, `-Generator Ninja`, `-CudaVersion 12.8`.
+Produces `ferrite_dit.dll`, `ferrite_dit_cli.exe`, `test_fwht256.exe`, `test_samplers.exe`, and `test_optical_v4.exe` in the same `bin\Release` directory (no `PATH` changes needed) and verifies `dumpbin /exports` contains exact **`253 / 253`** `fdit_*` entry points. Optional flags: `-BuildDir <path>`, `-Generator Ninja`, `-CudaVersion 12.8`.
 
 #### Windows Silicon Tuning Guide (WDDM & ComfyUI)
 
@@ -96,6 +96,8 @@ python src/quantize_mixed_nvfp4.py \
   --alpha 0.85 \
   --calib ~/.cache/ferrite-dit/calib/flux3_act_max.pt
 ```
+
+> **Wave FD-QFP (opt-in):** `src/quantize_mixed_nvfp4.py --smooth-mode g16_fp` enables Fixed-Point Smoothing over g16 UE4M3 micro-blocks (arXiv:2612.05140): +`0.827 dB` simulated NVFP4 PSNR over the default g16_rms, `<5 ms`/layer CPU cost, `15/15` tests PASS. The default g16_rms behavior is unchanged.
 
 ### Mixed-Precision `W4A8` / `W6A8` (Ampere `sm_80/86`, Ada `sm_89`, Blackwell `sm_120`)
 
@@ -290,7 +292,7 @@ Copy or symlink `comfy_node/` into `<ComfyUI>/custom_nodes/ferrite_dit` (require
 ln -s /path/to/ferrite-dit/comfy_node /path/to/ComfyUI/custom_nodes/ferrite_dit
 ```
 
-**`14` nodes** appear under the **`Ferrite-DiT`** category — `4` legacy Local-CUDA nodes plus `10` production nodes spanning Local CUDA and Remote Server SSE backends:
+**`17` nodes** appear under the **`Ferrite-DiT`** category — `4` legacy Local-CUDA nodes plus `13` production nodes spanning Local CUDA and Remote Server SSE backends:
 
 *Local CUDA nodes:*
 1. **`FerriteDiTFlux3SampleStandalone`** — Standalone C++/CUDA `FLUX.2`/`FLUX.3` Euler sampler (`INT8`/`W6A8`/`W4A8`/`NVFP4`, 1-pass NVFP4, Sol/SpargeAttn, FBC, TaylorSeer, `fdit_pinned_ring` streaming).
@@ -309,6 +311,9 @@ ln -s /path/to/ferrite-dit/comfy_node /path/to/ComfyUI/custom_nodes/ferrite_dit
 12. **`FerriteSeedVR2Upscale`** — SeedVR2 `3B` / `7B-sharp` 1-step super-resolution (4K–8K).
 13. **`FerriteAlphaAnything`** — AlphaAnything + MLFE RGBA matting / defringe.
 14. **`FerriteMiniMaxH3Generate`** — MiniMax H3 `20B W4A8` image T2I generation.
+15. **`FerriteZImageGenerate`** — Z-Image-Turbo / Base / Edit 6B S3-DiT generation (Wave FD-W7d live-verified).
+16. **`FerriteDepthMoGe2`** — MoGe-2-ViT-S metric depth estimation (`fdit_depth_moge2.cu`; Wave FD-W10a/b/c).
+17. **`FerriteDepthBokeh`** — Physical linear-light optical bokeh from depth (CUDA-Graph zero-alloc; Wave FD-W10a/b/c).
 
 Set `FERRITE_DIT_LIB=/path/to/libferrite_dit.so` (or `.dll` on Windows) if the library is built outside `~/.cache/ferrite-dit/cuda-build/bin/` or `cuda/build/bin/`.
 
@@ -332,7 +337,7 @@ cargo test --manifest-path studio/Cargo.toml
 - **`ferrite` CLI** — Dual-mode: local CUDA `StudioService` mode or remote `--server /v1/*` mode (`health`, `models`, `generate`, `edit`, `upscale`, `darkroom`, `lora`, `serve`).
 - **`ferrite-mcp`** — Dual-mode MCP server: `--stdio` JSON-RPC 2.0 or the server's `/v1/mcp` endpoint.
 
-> **Wave FD-W6b–W9 status (2026-12-08):** Studio/Server/CLI/ComfyUI wiring is complete for MiniMax H3 (`fdit_minimax_h3.cu` / `fdit_minimax_vae.cu`, `20B W4A8` + Qwen3-VL-32B TE + 24L ViT VAE), E1-v2c edit ops, Optical V4.2 Face-ROI (BlazeFaceFullRange, IoU `0.9981`), AlphaAnything RGBA matting, Sovereign Guidance (CFG-Zero\* / APG / FreSca), Step-Caching (TaylorSeer / MagCache / FBC), High-Order Samplers & Schedules (Heun\+\+, `res_3s`, GITS), `.fditkv` multi-ref KV persistence, and SeedVR2 options (`color_fix` / `latent_noise` / `tile_overlap`). The Z-Image-Turbo 6B S3-DiT engine (`fdit_zimage.cu`) is bound at `247/247` FFI parity with the native 16-ch FLUX.1/Z-Image VAE, awaiting official-weight live bench.
+> **Wave FD-W6b–W9 status (2026-12-08):** Studio/Server/CLI/ComfyUI wiring is complete for MiniMax H3 (`fdit_minimax_h3.cu` / `fdit_minimax_vae.cu`, `20B W4A8` + Qwen3-VL-32B TE + 24L ViT VAE), E1-v2c edit ops, Optical V4.2 Face-ROI (BlazeFaceFullRange, IoU `0.9981`), AlphaAnything RGBA matting, Sovereign Guidance (CFG-Zero\* / APG / FreSca), Step-Caching (TaylorSeer / MagCache / FBC), High-Order Samplers & Schedules (Heun\+\+, `res_3s`, GITS), `.fditkv` multi-ref KV persistence, and SeedVR2 options (`color_fix` / `latent_noise` / `tile_overlap`). The Z-Image-Turbo 6B S3-DiT engine (`fdit_zimage.cu`) is bound at `253/253` FFI parity with the native 16-ch FLUX.1/Z-Image VAE and was live-verified in Wave FD-W7d (`e19af39`, `5ae1a0a`: resident INT8 ConvRot + NVFP4 Schema A/B TC GEMM — `0.998 s` warm load, `3.91 s` DiT, `6.66 GiB` VRAM). Wave FD-W10a/b/c adds MoGe-2-ViT-S metric depth + physical linear-light optical bokeh (`fdit_depth.h`, `fdit_depth_moge2.cu`, `fdit_depth_bokeh.cu`) wired in Studio Core (`depth_estimate`/`depth_bokeh`) and ComfyUI (`FerriteDepthMoGe2`, `FerriteDepthBokeh`); Server/CLI/MCP depth routes are in progress.
 
 ### Studio UI & `--serve-ui`
 

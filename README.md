@@ -63,7 +63,7 @@
 - **Built for real consumer GPUs (4–16 GiB)** — Frees the diffusion generator before decoding and streams layers asynchronously over PCIe when VRAM is tight, preventing system-RAM swap stalls.
 - **Native 4-bit, 6-bit &amp; 8-bit quantization** — Loads read-only `.safetensors` checkpoints directly with Blackwell 4-bit (`NVFP4`) on RTX 50 series and fast 4/6/8-bit kernels on RTX 30/40 series, delivering sharper results than naive two-pass quantization.
 - **100% reproducible, zero memory leaks** — Repeat runs produce byte-for-byte identical PNGs (`39/39` multi-res stress cases verified) with `0 B` leaked VRAM across repeated cycles.
-- **Drop-in ComfyUI support** — Includes optional custom nodes (`comfy_node/`) that handle text and image encoding automatically for artists, alongside the C++ CLI and a clean **`247`-function C API** exported across **`13` public headers** (`cuda/include/*.h`, verified `247/247` by `w2_full_ffi_parity.rs` with `0` local/stack spills on quad-arch `sm_80;86;89;120`).
+- **Drop-in ComfyUI support** — Includes optional custom nodes (`comfy_node/`) that handle text and image encoding automatically for artists, alongside the C++ CLI and a clean **`253`-function C API** exported across **`14` public headers** (`cuda/include/*.h`, verified `253/253` by `w2_full_ffi_parity.rs` with `0` missing and `STACK:0`/`LOCAL:0` on quad-arch `sm_80;86;89;120`).
 
 ---
 
@@ -349,28 +349,28 @@ $env:FDIT_CUDA_GRAPH = "1"
 ln -s /path/to/ferrite-dit/comfy_node /path/to/ComfyUI/custom_nodes/ferrite_dit
 ```
 
-Adds **`14` nodes** under **`Ferrite-DiT`** — `4` legacy Local-CUDA nodes (standalone sampler, C++ tiled VAE decoder, hybrid VAE decoder, Hadamard LoRA folder) plus `10` production nodes spanning Local CUDA and Remote Server SSE backends (`FerriteRemoteServerConfig`, `FerriteLoadModel`, `FerriteQwen3TextEncode`, `FerriteRefKVAttach`, `FerriteGenerate`, `FerriteEditE1v2c`, `FerriteDarkroomFX`, `FerriteSeedVR2Upscale`, `FerriteAlphaAnything`, `FerriteMiniMaxH3Generate`) — with **zero changes to ComfyUI core** and automatic text/image encoding.
+Adds **`17` nodes** under **`Ferrite-DiT`** — `4` legacy Local-CUDA nodes (standalone sampler, C++ tiled VAE decoder, hybrid VAE decoder, Hadamard LoRA folder) plus `13` production nodes spanning Local CUDA and Remote Server SSE backends (`FerriteRemoteServerConfig`, `FerriteLoadModel`, `FerriteQwen3TextEncode`, `FerriteRefKVAttach`, `FerriteGenerate`, `FerriteEditE1v2c`, `FerriteDarkroomFX`, `FerriteSeedVR2Upscale`, `FerriteAlphaAnything`, `FerriteMiniMaxH3Generate`, `FerriteZImageGenerate`, `FerriteDepthMoGe2`, `FerriteDepthBokeh`) — with **zero changes to ComfyUI core** and automatic text/image encoding.
 
-See **[docs/BUILD_AND_USAGE.md](docs/BUILD_AND_USAGE.md)** for all `14` node descriptions, the Rust workspace (`ferrite-server`, `ferrite` CLI, `ferrite-mcp`), full offline quantization instructions, every CLI flag, and all runtime environment toggles.
+See **[docs/BUILD_AND_USAGE.md](docs/BUILD_AND_USAGE.md)** for all `17` node descriptions, the Rust workspace (`ferrite-server`, `ferrite` CLI, `ferrite-mcp`), full offline quantization instructions, every CLI flag, and all runtime environment toggles.
 
 ---
 
 ## Unified Ecosystem
 
-One C ABI, four first-class clients. `libferrite_dit.so` / `ferrite_dit.dll` exports **`247` C ABI functions** across **`13` public headers**; `ferrite-studio-core` (Rust) binds all `247/247` symbols; `ferrite-server` exposes them over HTTP/SSE/WS; and four clients consume the stack.
+One C ABI, four first-class clients. `libferrite_dit.so` / `ferrite_dit.dll` exports **`253` C ABI functions** across **`14` public headers**; `ferrite-studio-core` (Rust) binds all `253/253` symbols; `ferrite-server` exposes them over HTTP/SSE/WS; and four clients consume the stack.
 
 ```mermaid
 flowchart LR
     subgraph Core["C++/CUDA Core"]
-        DLL["libferrite_dit.so / ferrite_dit.dll<br/>247 C ABI exports · 13 public headers<br/>Flux2/3 · Z-Image DiT · Qwen3 TE · VAE Enc+Dec<br/>SeedVR2 · MiniMax H3 · Face-ROI · Darkroom · Edit Ops"]
+        DLL["libferrite_dit.so / ferrite_dit.dll<br/>253 C ABI exports · 14 public headers<br/>Flux2/3 · Z-Image DiT · Qwen3 TE · VAE Enc+Dec<br/>SeedVR2 · MiniMax H3 · Face-ROI · MoGe-2 Depth · Darkroom · Edit Ops"]
     end
     subgraph Rust["Rust Workspace (studio/)"]
-        SC["ferrite-studio-core<br/>247/247 FFI bindings<br/>RAII CUDA pipeline · ShotStore<br/>pure-Rust HF Tokenizer"]
+        SC["ferrite-studio-core<br/>253/253 FFI bindings<br/>RAII CUDA pipeline · ShotStore<br/>pure-Rust HF Tokenizer"]
         SV["ferrite-server<br/>/v1/* HTTP·SSE·WS · Bearer auth<br/>/v1/assets · async GPU job queue + cancel<br/>binary Darkroom · --serve-ui · /v1/mcp"]
     end
     subgraph Clients["4 First-Class Clients"]
         UI["Ferrite Studio<br/>Web / Tauri v2 UI<br/>Light·Dark · 390–2560px<br/>Server Switcher · Job Queue"]
-        CU["ComfyUI<br/>14 Local CUDA +<br/>Remote Server SSE nodes"]
+        CU["ComfyUI<br/>17 Local CUDA +<br/>Remote Server SSE nodes"]
         CLI["ferrite CLI<br/>dual-mode: local CUDA<br/>or remote --server /v1/*"]
         MCP["ferrite-mcp<br/>--stdio JSON-RPC 2.0<br/>+ /v1/mcp endpoint"]
     end
@@ -400,7 +400,7 @@ flowchart LR
 <details>
 <summary><strong>Under-the-Hood CUDA Engineering Details (click to expand)</strong></summary>
 
-- **Zero-Spill Multi-Arch Kernels (`sm_80;86;89;120`):** `0` compiler warnings (GCC + MSVC `/W4`), `1716/1716 LOCAL:0` across all 4 archs (quad-arch audit at `5d22da7`; Waves FD-W7–W9 kernels keep `STACK:0`/`LOCAL:0`, Z-Image engine unit/synthetic-parity verified), exact `247/247` exported `FDIT_API` C ABI symbols across `13` public headers (parity gate `w2_full_ffi_parity.rs`, `0` missing).
+- **Zero-Spill Multi-Arch Kernels (`sm_80;86;89;120`):** `0` compiler warnings (GCC + MSVC `/W4`), `1716/1716 LOCAL:0` across all 4 archs (quad-arch audit at `5d22da7`; Waves FD-W7–W10 kernels keep `STACK:0`/`LOCAL:0`, Z-Image engine live-verified and MoGe-2 depth suite passing), exact `253/253` exported `FDIT_API` C ABI symbols across `14` public headers (parity gate `w2_full_ffi_parity.rs`, `0` missing).
 - **Attention:** Custom deterministic `SageAttn-2` (`mma.sync.m16n8k32.s8` INT8 `QK^T` + `2×`-rate FP16-inner `PV` with FP32 outer accumulator), optional `Sol-Attn` / edge-guarded `SpargeAttn` with device-scalar `d_sol_tau` for 2-slot LRU CUDA Graph replay across progressive sparsity steps, fused QKNorm + 4D RoPE + in-place INT8 `Q` pre-quantization (`-3.41 GB` DRAM), and 0-ULP fused NVFP4 output epilogue in dead shared memory at `2 CTAs/SM`.
 - **Quantization:** Native Blackwell `CUDA_R_4F_E2M1` + swizzled `UE4M3 g16` with offline intra-group RMS SmoothQuant, Step-0 speculative 1-pass `ts0=0.5` SwiGLU quantization (`+1.00 dB` PNG PSNR vs 2-pass) with zero-host-sync GPU overflow fallback, `4 KiB` PRMT-LUT `W4A8` (`70.2 TOPS` on `sm_86`, `1.77×` `4096³`, `1.36×` faster `FDIT_LOW_VRAM=1` DiT) & zero-`I2FP` `W6A8` fused IMMA GEMMs, and Regular Hadamard `FWHT-256` ConvRot (`1,220.9 GB/s` on A100).
 - **Zero-cuDNN VAE:** Winograd $F(2\times2, 3\times3)$ + Implicit GEMM with zero-atomic producer-fused GroupNorm-32 epilogues (`3.50 GB` DRAM reads eliminated), `uint4` sparse upsample transforms, in-place bottom-to-top upsample (`-96.3%` D2D copy, `~7.6 MiB` prefix vs `208 MiB`), per-tile CUDA Graph cache (`FDIT_VAE_CUDA_GRAPH=auto`, `-114..-119 ms` on `4K`), consumer `FP16 C16F` accumulation (auto `BF16 C32F` on `sm_80`), and deferred Step-2 async `munmap` (`-83.6 ms` cold start).
@@ -420,7 +420,8 @@ flowchart LR
 | **FLUX.2** | `[klein] 4B` *(Apache-2.0)* | Auto-depth + quantizer | **Supported** |
 | **SeedVR2** | `3B` / `7B-sharp` 1-step SR | Native CUDA engine | **Supported** (4K–8K upscale) |
 | **MiniMax H3** | `20B` Image T2I | `W4A8` + `INT8` + `BF16` | **Supported** (Qwen3-VL-32B TE + 24L ViT VAE; Studio/Server/CLI wired) |
-| **Z-Image-Turbo / Base / Edit** | `6B` S3-DiT (Apache-2.0) | Native zero-cuDNN CUDA engine (`fdit_zimage.cu`) + native 16-ch FLUX.1/Z-Image VAE | **Native engine + `247/247` FFI parity verified** · *awaiting official-weight live bench on RTX 5060 Ti* |
+| **Z-Image-Turbo / Base / Edit** | `6B` S3-DiT (Apache-2.0) | Native zero-cuDNN CUDA engine (`fdit_zimage.cu`) + native 16-ch FLUX.1/Z-Image VAE | **Supported** — Wave FD-W7d live-verified on RTX 5060 Ti: resident INT8 ConvRot + NVFP4 Schema A/B TC GEMM, `0.998 s` warm load (`14.1×` faster), `3.91 s` DiT (`2.34×` faster), `6.66 GiB` VRAM (`-46%`) |
+| **MoGe-2-ViT-S metric depth + optical bokeh** | Monocular depth → physical linear-light bokeh | Native CUDA engine (`fdit_depth_moge2.cu`, `fdit_depth_bokeh.cu`, `fdit_depth.h`) | **Supported** — Wave FD-W10a/b/c live-verified on RTX 5060 Ti (`depth_cosine=1.000000`, `normal_mean_cos=1.000000`, `mask_mae=8.727e-07`, `96/96 PASS`, `STACK:0`/`LOCAL:0`, `0 B` leak, CUDA-Graph zero-alloc bokeh); Studio Core `depth_estimate`/`depth_bokeh` + ComfyUI `FerriteDepthMoGe2` & `FerriteDepthBokeh` wired (Server/CLI/MCP routes in progress) |
 | **BlazeFaceFullRange Face-ROI** | Optical V4.2 skin/eye protection | Native CUDA detector (`fdit_face_roi.cu`, `STACK:0`) | **Live-benchmarked** (IoU `0.9981`) |
 | **FLUX.2** | `[dev] 32B` | `guidance_in` + quantizer ready *(untested on real weights)* | **Planned (Phase L-2)** *(low-VRAM streaming)* |
 | **FLUX.1** | `schnell` · `dev` · `Kontext` · `Fill` · `Krea` | `12B` + 16-ch tiled `ae.safetensors` VAE | **Planned (Phase L-3)** |
@@ -429,9 +430,10 @@ flowchart LR
 
 | Item | Value |
 |---|---|
-| **MoGe-2 depth bokeh** | Monocular depth-driven optical bokeh |
 | **BEN2 cutout** | Background-erased transparent cutouts |
 | **SageAttn-3** | Next-generation sparse attention backend |
+
+> **Shipped in Waves FD-W7d / FD-W10a–c / FD-QFP:** Z-Image-Turbo live verification (resident INT8 ConvRot + NVFP4 Schema A/B TC GEMM), MoGe-2-ViT-S metric depth + physical linear-light optical bokeh (`fdit_depth.h`, `fdit_depth_moge2.cu`, `fdit_depth_bokeh.cu`; `253/253` FFI parity), and opt-in Fixed-Point Smoothing (`src/quantize_mixed_nvfp4.py --smooth-mode g16_fp`, arXiv:2612.05140).
 
 > **Shipped in Waves FD-W6b–W9 (2026-12-08):** Z-Image-Turbo 6B S3-DiT native engine, BlazeFaceFullRange Face-ROI (IoU `0.9981`), AlphaAnything + Germer 2020 MLFE + He 2013 Guided Filter RGBA matting, Sovereign Guidance (CFG-Zero\*, APG, FreSca), Step-Caching (TaylorSeer, MagCache, FBC), High-Order Samplers & Schedules (Heun\+\+, `res_3s`, GITS), `.fditkv` multi-ref KV persistence, and full ferrite-server (`/v1/*` + `/v1/mcp` + path-traversal guards) + ferrite-mcp + ferrite-cli + ComfyUI nodes + Studio Web/Tauri UI.
 
@@ -453,7 +455,7 @@ flowchart LR
 
 ## Contributing
 
-Contributions are welcome — see **[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)** for build requirements, static gates (`0` warnings, `247` C ABI exports across `13` headers, `STACK:0`/`LOCAL:0`, Rust workspace clippy/fmt/test), determinism rules, and `compute-sanitizer` checks.
+Contributions are welcome — see **[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)** for build requirements, static gates (`0` warnings, `253` C ABI exports across `14` headers, `STACK:0`/`LOCAL:0`, Rust workspace clippy/fmt/test), determinism rules, and `compute-sanitizer` checks.
 
 ## License
 
