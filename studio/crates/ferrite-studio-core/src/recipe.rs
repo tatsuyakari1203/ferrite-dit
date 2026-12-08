@@ -493,6 +493,19 @@ pub struct FerriteRecipe {
     pub lut_cube: Option<String>,
     #[serde(default)]
     pub advanced: AdvancedSettings,
+    /// Optional RGB8 init image for real I2I refinement (`denoise < 1.0`). `None` keeps the
+    /// pure text-to-image path byte-exact.
+    #[serde(default)]
+    pub init_image_path: Option<String>,
+    /// Opt-in Optical V4.2 restoration chain on the live darkroom path (default off).
+    #[serde(default)]
+    pub optical_v4_apply: bool,
+    /// Opt-in FLUX.2 VAE firefly despiking before decode (default off).
+    #[serde(default)]
+    pub vae_despike: bool,
+    /// Opt-in TPDF dithered 8-bit quantization of the graded output (default off).
+    #[serde(default)]
+    pub tpdf_quantize: bool,
 }
 
 impl Default for FerriteRecipe {
@@ -518,6 +531,10 @@ impl Default for FerriteRecipe {
             pop_strength: default_pop_strength(),
             lut_cube: None,
             advanced: AdvancedSettings::default(),
+            init_image_path: None,
+            optical_v4_apply: false,
+            vae_despike: false,
+            tpdf_quantize: false,
         }
     }
 }

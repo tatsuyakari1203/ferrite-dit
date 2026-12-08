@@ -10,8 +10,8 @@ use image::GenericImageView;
 
 use ferrite_studio_core::ffi::{DynamicEngine, EngineMode};
 use ferrite_studio_core::pipeline::{
-    LATENT_CHANNELS, MinimaxH3Request, SeedVr2UpscaleRequest, select_template,
-    validate_upscale_dims,
+    LATENT_CHANNELS, MinimaxH3Request, SeedVr2UpscaleOptRequest, SeedVr2UpscaleRequest,
+    select_template, validate_upscale_dims,
 };
 use ferrite_studio_core::recipe::{FerriteRecipe, FilmStock, SamplerKind};
 use ferrite_studio_core::shot_store::StoredShot;
@@ -134,6 +134,7 @@ fn offline_upscale_and_minimax_are_honest_errors() {
             txt_len: 1,
             txt_embeddings_f32: vec![0.0; 5120],
             seed: 0,
+            ..Default::default()
         })
         .expect_err("bad dims must error");
     assert!(matches!(err, ServiceError::InvalidRequest(_)));
@@ -310,6 +311,7 @@ fn minimax_h3_request_bounds() {
         txt_len: 4,
         txt_embeddings_f32: vec![0.0; 4 * 5376],
         seed: 7,
+        ..Default::default()
     };
     ok.validate().expect("valid request");
 
@@ -598,4 +600,110 @@ fn live_gpu_e2e_gated() {
         svc.loaded_models().dit_path.is_none(),
         "unload must clear VRAM handles"
     );
+}
+
+// ---- Wave FD-W6b-1: serde backward compat + opt-in config validation ---------------------------
+
+#[test]
+fn recipe_serde_defaults_backward_compat() {
+    // Legacy JSON without any Wave-6b fields must deserialize with defaults false/None.
+    let legacy = r#"{"schema_version":1,"model":"klein-4b","quant":"nvfp4","prompt":"p","seed":1,"width":1024,"height":1024,"steps":4,"denoise":1.0}"#;
+    let r: FerriteRecipe = serde_json::from_str(legacy).expect("legacy recipe deserializes");
+    assert!(r.init_image_path.is_none());
+    assert!(!r.optical_v4_apply);
+    assert!(!r.vae_despike);
+    assert!(!r.tpdf_quantize);
+    r.validate().expect("legacy recipe validates");
+}
+
+#[test]
+fn i2i_and_optical_optin_recipe_validation() {
+    let r = FerriteRecipe {
+        denoise: 0.6,
+        init_image_path: Some("/tmp/init.png".into()),
+        optical_v4_apply: true,
+        vae_despike: true,
+        tpdf_quantize: true,
+        ..Default::default()
+    };
+    r.validate().expect("i2i + optical opt-in recipe validates");
+    // serde round-trip preserves every opt-in flag.
+    let j = serde_json::to_string(&r).expect("serialize");
+    let back: FerriteRecipe = serde_json::from_str(&j).expect("deserialize");
+    assert_eq!(back, r);
+}
+
+#[test]
+fn seedvr2_opt_request_rejects_nan_inf_negative() {
+    let base = SeedVr2UpscaleOptRequest {
+        shot_id: None,
+        input_path: Some("/tmp/in.png".into()),
+        target_width: 2048,
+        target_height: 2048,
+        seed: 0,
+        color_fix: Some("lab".into()),
+        noise_scale: Some(1.0),
+        input_noise_scale: Some(0.0),
+        latent_noise_scale: Some(0.1),
+        lab_lum_weight: Some(0.8),
+    };
+    base.validate().expect("valid opt request");
+    for bad in [f32::NAN, f32::INFINITY, -0.5] {
+        let r = SeedVr2UpscaleOptRequest {
+            noise_scale: Some(bad),
+            ..base.clone()
+        };
+        assert!(r.validate().is_err(), "noise_scale {bad} rejected");
+        let r = SeedVr2UpscaleOptRequest {
+            input_noise_scale: Some(bad),
+            ..base.clone()
+        };
+        assert!(r.validate().is_err(), "input_noise_scale {bad} rejected");
+        let r = SeedVr2UpscaleOptRequest {
+            latent_noise_scale: Some(bad),
+            ..base.clone()
+        };
+        assert!(r.validate().is_err(), "latent_noise_scale {bad} rejected");
+        let r = SeedVr2UpscaleOptRequest {
+            lab_lum_weight: Some(bad),
+            ..base.clone()
+        };
+        assert!(r.validate().is_err(), "lab_lum_weight {bad} rejected");
+    }
+    let r = SeedVr2UpscaleOptRequest {
+        color_fix: Some("rgb".into()),
+        ..base
+    };
+    assert!(r.validate().is_err(), "unknown color_fix rejected");
+}
+
+#[test]
+fn minimax_empty_embeddings_missing_te_fail_closed() {
+    let svc = offline_service();
+    // Empty embeddings + empty prompt -> InvalidRequest (never a null-pointer C ABI call).
+    let err = svc
+        .generate_minimax_h3(&MinimaxH3Request {
+            width: 1024,
+            height: 1024,
+            txt_dim: 5120,
+            txt_len: 0,
+            txt_embeddings_f32: Vec::new(),
+            prompt: String::new(),
+            seed: 0,
+        })
+        .expect_err("empty embeddings + empty prompt must error");
+    assert!(matches!(err, ServiceError::InvalidRequest(_)));
+    // Prompt but no TE checkpoint registered -> MissingAsset before any GPU touch.
+    let err = svc
+        .generate_minimax_h3(&MinimaxH3Request {
+            width: 1024,
+            height: 1024,
+            txt_dim: 5120,
+            txt_len: 0,
+            txt_embeddings_f32: Vec::new(),
+            prompt: "a cat".into(),
+            seed: 0,
+        })
+        .expect_err("missing TE checkpoint must error");
+    assert!(matches!(err, ServiceError::MissingAsset(_)));
 }
