@@ -130,6 +130,13 @@ pub fn unload_models(service: &StudioService) -> Value {
     json!({ "ok": true })
 }
 
+/// Register the `--zimage-vae-path` override into the service's `AuxPaths` (Wave FD-W7c).
+pub fn apply_zimage_vae(service: &StudioService, zimage_vae: Option<&Path>) {
+    if let Some(p) = zimage_vae {
+        service.register_zimage_vae_path(p.display().to_string());
+    }
+}
+
 pub fn generate(
     service: &StudioService,
     recipe: &Value,

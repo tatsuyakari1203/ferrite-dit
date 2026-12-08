@@ -1017,6 +1017,9 @@ pub struct ImageGenRequest {
     /// Linear (no sRGB transfer, no clamp) output for EXR-class HDR export.
     #[serde(default)]
     pub linear_hdr: bool,
+    /// Z-Image 16-ch VAE override (Wave FD-W7c): registered into `AuxPaths` when set.
+    #[serde(default)]
+    pub zimage_vae_path: Option<String>,
 }
 
 fn default_gen_model() -> String {
@@ -1062,6 +1065,9 @@ impl ImageGenRequest {
         }
         if let Some(p) = &self.kv_cache_save_path {
             reject_parent_dir("kv_cache_save_path", p)?;
+        }
+        if let Some(p) = &self.zimage_vae_path {
+            reject_parent_dir("zimage_vae_path", p)?;
         }
         Ok(())
     }
@@ -1272,6 +1278,10 @@ async fn images_generations(
     Json(req): Json<ImageGenRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     req.validate_paths()?;
+    // Forward a per-request Z-Image VAE override into the service's AuxPaths (Wave FD-W7c).
+    if let Some(p) = req.zimage_vae_path.as_deref() {
+        state.service.register_zimage_vae_path(p.to_string());
+    }
     let st = Arc::clone(&state);
     let linear_hdr = req.linear_hdr;
     let resp = tokio::task::spawn_blocking(move || st.service.generate(req.to_recipe()))

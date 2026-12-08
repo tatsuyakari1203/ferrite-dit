@@ -149,7 +149,11 @@ fn tool_defs() -> Value {
                 "properties": {
                     "prompt": { "type": "string" },
                     "negative_prompt": { "type": "string" },
-                    "model": { "type": "string" },
+                    "model": {
+                        "type": "string",
+                        "description": "Model id (examples: \"klein-4b\", \"flux3\", \"z-image-turbo\", \"z-image-base\", \"z-image-edit\").",
+                        "examples": ["klein-4b", "flux3", "z-image-turbo", "z-image-base", "z-image-edit"]
+                    },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
                     "steps": { "type": "integer" },
@@ -177,7 +181,11 @@ fn tool_defs() -> Value {
                     "alpha_mode": { "type": "boolean" },
                     "optical_v4": { "type": "boolean" },
                     "vae_despike": { "type": "boolean" },
-                    "tpdf_quantize": { "type": "boolean" }
+                    "tpdf_quantize": { "type": "boolean" },
+                    "zimage_vae_path": {
+                        "type": "string",
+                        "description": "Optional 16-ch FLUX.1/Z-Image VAE checkpoint override for z-image-* models (registered into AuxPaths)."
+                    }
                 },
                 "required": ["prompt"],
                 "additionalProperties": false
@@ -342,6 +350,11 @@ fn call_tool(state: &ServerState, name: &str, args: &Value) -> Result<String, St
             req.validate_paths().map_err(|e| e.to_string())?;
             let recipe = req.to_recipe();
             recipe.validate().map_err(|e| e.to_string())?;
+            // Forward a per-request Z-Image VAE override into the service's AuxPaths
+            // (only after the request fully validates: invalid calls never mutate state).
+            if let Some(p) = req.zimage_vae_path.as_deref() {
+                state.service.register_zimage_vae_path(p.to_string());
+            }
             let record = state
                 .jobs
                 .submit(crate::jobs::JobRequest::Generate {

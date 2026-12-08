@@ -13,7 +13,10 @@ use ferrite_cli::cli::{
     AlphaModeArg, Cli, ColorFixArg, Command, EditModeArg, GenArgs, GuidanceModeArg, LoraCmd,
     ModelsCmd, SamplerArg, ScheduleArg, StepCacheArg, UpscaleArgs,
 };
-use ferrite_cli::{CliError, RecipeArgs, build_recipe, run, url::validate_server_url};
+use ferrite_cli::{
+    CliError, RecipeArgs, build_recipe, dispatch_generate, generate_job_body, run,
+    url::validate_server_url,
+};
 use ferrite_server::assets::AssetStore;
 use ferrite_server::{ServerConfig, ServerState, build_router};
 use ferrite_studio_core::StudioService;
@@ -658,4 +661,98 @@ fn build_recipe_wires_wave_flags_and_round_trips() {
     assert_eq!(rt.edit_mode.as_deref(), Some("inpaint"));
     assert_eq!(rt.kv_cache_load_path.as_deref(), Some("/tmp/a.fditkv"));
     assert_eq!(rt.ref_images.len(), 2);
+}
+
+#[test]
+fn zimage_vae_flag_parses_and_registers_into_aux_paths() {
+    // Flag present: parsed into GenArgs.zimage_vae_path with the z-image model id.
+    let cli = Cli::try_parse_from([
+        "ferrite",
+        "generate",
+        "--prompt",
+        "a fox",
+        "--model",
+        "z-image-turbo",
+        "--zimage-vae-path",
+        "/tmp/zvae.safetensors",
+    ])
+    .expect("parse with --zimage-vae-path");
+    match &cli.command {
+        Command::Generate(args) => {
+            assert_eq!(args.model, "z-image-turbo");
+            assert_eq!(
+                args.zimage_vae_path.as_deref(),
+                Some(Path::new("/tmp/zvae.safetensors"))
+            );
+        }
+        _ => panic!("expected generate command"),
+    }
+
+    // Flag absent: defaults to None (backward compatible).
+    let cli2 =
+        Cli::try_parse_from(["ferrite", "generate", "--prompt", "x"]).expect("parse default");
+    match &cli2.command {
+        Command::Generate(args) => assert!(args.zimage_vae_path.is_none()),
+        _ => panic!("expected generate command"),
+    }
+
+    // The local-mode helper registers the path into AuxPaths (z-image VAE override).
+    let service = StudioService::new_auto();
+    ferrite_cli::local::apply_zimage_vae(&service, Some(Path::new("/tmp/zvae.safetensors")));
+    assert_eq!(
+        service.zimage_vae_path().as_deref(),
+        Some("/tmp/zvae.safetensors")
+    );
+}
+
+#[tokio::test]
+async fn zimage_vae_path_forwarded_in_dispatch_generate() {
+    let cli = Cli::try_parse_from([
+        "ferrite",
+        "generate",
+        "--prompt",
+        "a fox",
+        "--zimage-vae-path",
+        "/tmp/zvae.safetensors",
+    ])
+    .expect("parse with --zimage-vae-path");
+    let args = match &cli.command {
+        Command::Generate(a) => a,
+        _ => panic!("expected generate command"),
+    };
+
+    // Remote JSON body serialization: the override rides alongside the recipe.
+    let body = generate_job_body(
+        serde_json::json!({ "model": "klein-4b" }),
+        Vec::new(),
+        None,
+        args.zimage_vae_path.as_deref(),
+    );
+    assert_eq!(
+        body.get("zimage_vae_path").and_then(Value::as_str),
+        Some("/tmp/zvae.safetensors")
+    );
+    // Absent when the flag is not set (backward compatible).
+    let body_default = generate_job_body(serde_json::json!({}), Vec::new(), None, None);
+    assert!(body_default.get("zimage_vae_path").is_none());
+
+    // Local dispatch path: apply_zimage_vae wires AuxPaths and generation completes.
+    let local_value = dispatch_generate(&cli, &None, args)
+        .await
+        .expect("local generate with --zimage-vae-path");
+    assert!(
+        local_value.get("id").and_then(Value::as_str).is_some(),
+        "local generate returns a shot id: {local_value}"
+    );
+
+    // Remote dispatch path: the ephemeral server accepts the forwarded body cleanly.
+    let env = TestEnv::new(None).await;
+    let client = ferrite_cli::remote::RemoteClient::new(&env.url(), None).expect("client");
+    let remote_value = dispatch_generate(&cli, &Some(client), args)
+        .await
+        .expect("remote generate with --zimage-vae-path");
+    assert_eq!(
+        remote_value.get("status").and_then(Value::as_str),
+        Some("completed")
+    );
 }

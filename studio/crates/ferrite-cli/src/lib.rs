@@ -139,7 +139,7 @@ fn local_service(cli: &Cli) -> Result<Arc<StudioService>, CliError> {
     )
 }
 
-async fn dispatch_generate(
+pub async fn dispatch_generate(
     cli: &Cli,
     remote: &Option<remote::RemoteClient>,
     args: &GenArgs,
@@ -186,21 +186,20 @@ async fn dispatch_generate(
                 Some(p) => Some(asset_sha(&c.upload_asset(p).await?)?),
                 None => None,
             };
-            let body = json!({
-                "kind": "generate",
-                "recipe": recipe,
-                "ref_asset_sha256s": ref_shas,
-                "mask_asset_sha256": mask_sha,
-            });
+            let body =
+                generate_job_body(recipe, ref_shas, mask_sha, args.zimage_vae_path.as_deref());
             run_remote_job(c, body, args.format, args.output.as_deref(), cli.json).await
         }
         None => {
             // Local mode reads ref/mask files straight off disk, so they belong in the
             // recipe as real paths (the remote server resolves them from asset SHAs).
+            let svc = local_service(cli)?;
+            // Wire `--zimage-vae-path` into the service's AuxPaths before generation.
+            local::apply_zimage_vae(&svc, args.zimage_vae_path.as_deref());
             let mut local_recipe = recipe;
             push_local_refs(&mut local_recipe, &args.refs, args.mask.as_deref());
             local::generate(
-                &*local_service(cli)?,
+                &svc,
                 &local_recipe,
                 args.format,
                 args.output.as_deref(),
@@ -208,6 +207,31 @@ async fn dispatch_generate(
             )
         }
     }
+}
+
+/// Build the `POST /v1/jobs` body for `generate`. Path overrides that are not recipe
+/// fields ride alongside the recipe (Wave FD-W7c: `--zimage-vae-path`).
+pub fn generate_job_body(
+    recipe: Value,
+    ref_shas: Vec<String>,
+    mask_sha: Option<String>,
+    zimage_vae_path: Option<&Path>,
+) -> Value {
+    let mut body = json!({
+        "kind": "generate",
+        "recipe": recipe,
+        "ref_asset_sha256s": ref_shas,
+        "mask_asset_sha256": mask_sha,
+    });
+    if let Some(p) = zimage_vae_path
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert(
+            "zimage_vae_path".to_string(),
+            json!(p.display().to_string()),
+        );
+    }
+    body
 }
 
 async fn dispatch_edit(

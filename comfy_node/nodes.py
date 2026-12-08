@@ -1412,6 +1412,151 @@ class FerriteMiniMaxH3Generate:
                 f"local-minimax-{int(seed)}")
 
 
+class FerriteZImageGenerate:
+    """Z-Image Turbo / Base / Edit (Tongyi-MAI Apache-2.0) native S3-DiT generator.
+
+    Binds `fdit_zimage_default_config` / `fdit_zimage_create` / `fdit_zimage_generate_rgb8` /
+    `fdit_zimage_destroy` straight through ctypes (zero PyTorch at runtime). The prompt is
+    wrapped in the Z-Image Qwen3 chat template and encoded with the native Qwen3 TE
+    (extract_layers={35}, cap_feat_dim=2560); decoding runs through the 16-ch VAE wired into
+    the engine config at create time (`FditZImageConfig.vae_path`).
+    """
+
+    VARIANTS = ["turbo", "base", "edit"]
+    # Z-Image Qwen3 chat template (matches ferrite-studio-core PromptTemplate::ZImageQwen3).
+    CHAT_TEMPLATE = "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "zimage_path": ("STRING", {"default": ""}),
+                "qwen3_te_path": ("STRING", {"default": ""}),
+                "vae_path": ("STRING", {"default": ""}),
+                "prompt": ("STRING", {"default": "", "multiline": True}),
+                "negative_prompt": ("STRING", {"default": ""}),
+                "width": ("INT", {"default": 1024, "min": 256, "max": 4096, "step": 16}),
+                "height": ("INT", {"default": 1024, "min": 256, "max": 4096, "step": 16}),
+                "steps": ("INT", {"default": 8, "min": 1, "max": 100}),
+                "cfg_scale": ("FLOAT", {"default": 1.0}),
+                "shift": ("FLOAT", {"default": 3.0}),
+                "seed": ("INT", {"default": 42}),
+                "variant": (cls.VARIANTS,),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    FUNCTION = "generate"
+    CATEGORY = "Ferrite-DiT"
+
+    def generate(self, zimage_path: str, qwen3_te_path: str, vae_path: str, prompt: str,
+                 negative_prompt: str, width: int, height: int, steps: int,
+                 cfg_scale: float, shift: float, seed: int, variant: str):
+        w, h = int(width), int(height)
+        if w % 16 != 0 or h % 16 != 0:
+            raise ValueError(f"Z-Image requires 16-px multiples (got {w}x{h})")
+        torch = _torch()
+        import numpy as np
+        lib = _local_lib()
+        # Base/Edit are CFG-capable; Turbo stays CFG-free unless an explicit scale is given.
+        eff_cfg = float(cfg_scale)
+        if variant in ("base", "edit") and eff_cfg <= 1.0:
+            eff_cfg = 3.5
+        lat_h, lat_w = h // 8, w // 8
+        # `fdit_zimage_generate_rgb8` requires cfg->vae_path at create time: fail fast.
+        if not vae_path:
+            raise ValueError("FerriteZImageGenerate requires a non-empty vae_path")
+
+        # Encode the caption embeddings FIRST (TE VRAM is released when the runner exits)
+        # so the S3-DiT weights never co-reside with the Qwen3 TE, and `cap_emb` stays
+        # alive for the whole generate call (no dangling data_ptr).
+        cap_emb, cap_ptr, cap_is_device, cap_len = self._encode_cap(qwen3_te_path, prompt)
+
+        ZCfg = _fdit_zimage_config_type()
+        cfg = ZCfg()
+        lib.fdit_zimage_default_config.argtypes = [_ctypes_mod.POINTER(ZCfg)]
+        lib.fdit_zimage_default_config.restype = None
+        lib.fdit_zimage_default_config(_byref(cfg))
+        cfg.shift = float(shift)
+        cfg.steps = int(steps)
+        cfg.cfg_scale = eff_cfg
+        if vae_path:
+            # `fdit_zimage_generate_rgb8` requires cfg->vae_path at create time.
+            cfg.vae_path = os.fsencode(vae_path)
+        z = _ctypes_mod.c_void_p()
+        lib.fdit_zimage_create.argtypes = [
+            _ctypes_mod.c_char_p, _ctypes_mod.POINTER(ZCfg),
+            _ctypes_mod.POINTER(_ctypes_mod.c_void_p)]
+        lib.fdit_zimage_create.restype = _ctypes_mod.c_int32
+        rc = lib.fdit_zimage_create(os.fsencode(zimage_path), _byref(cfg), _byref(z))
+        if rc != 0 or not z.value:
+            raise RuntimeError(f"fdit_zimage_create failed with rc={rc}")
+        try:
+            # `cap_emb` stays bound until this frame exits: the BF16 buffer backing
+            # `cap_ptr` must outlive the whole generate call.
+            _ = cap_emb
+            rgb8 = np.empty((h, w, 3), dtype=np.uint8)
+            lib.fdit_zimage_generate_rgb8.argtypes = [
+                _c_void_p(), _c_void_p(), _ctypes_mod.c_int32, _ctypes_mod.c_int32,
+                _ctypes_mod.c_int32, _ctypes_mod.c_int32, _ctypes_mod.c_uint32,
+                _c_void_p(), _ctypes_mod.c_int32, _ctypes_mod.c_int32, _c_void_p()]
+            lib.fdit_zimage_generate_rgb8.restype = _ctypes_mod.c_int32
+            rc = lib.fdit_zimage_generate_rgb8(
+                z, cap_ptr, cap_is_device, cap_len, lat_h, lat_w, int(seed),
+                rgb8.ctypes.data_as(_c_void_p()), w, h, None)
+            if rc != 0:
+                raise RuntimeError(f"fdit_zimage_generate_rgb8 failed with rc={rc}")
+        finally:
+            lib.fdit_zimage_destroy.argtypes = [_c_void_p()]
+            lib.fdit_zimage_destroy(z)
+        return (torch.from_numpy(rgb8.astype(np.float32) / 255.0).unsqueeze(0),)
+
+    def _encode_cap(self, te_path: str, prompt: str):
+        """Qwen3 TE encode of the Z-Image chat-template prompt -> (emb, ptr, is_device, len).
+
+        The returned tensor keeps the BF16 buffer alive for the caller (the raw pointer alone
+        would dangle once the tensor is freed).
+
+        extract_layers={35} gives exactly one 2560-d BF16 feature per token; variable length
+        (no forced 512-token padding) matching the native pipeline.
+        """
+        from src.fdit_cuda_ext import FditQwen3TeRunner
+        text = self.CHAT_TEMPLATE.format(prompt=(prompt or "").replace("\r\n", "\n").strip())
+        ids = self._tokenize_text(text)
+        with FditQwen3TeRunner(te_path, extract_layers=(35,)) as te:
+            info = te.info()
+            if int(info.num_extract) != 1 or int(info.out_dim) != 2560:
+                raise RuntimeError(
+                    f"Z-Image needs Qwen3 TE num_extract=1 / out_dim=2560 "
+                    f"(got {info.num_extract}/{info.out_dim})")
+            emb = te.encode_ids(ids)  # [1, L, 2560] BF16
+            emb = emb.squeeze(0).contiguous()
+            is_dev = 1 if emb.is_cuda else 0
+            return emb, emb.data_ptr(), is_dev, int(emb.shape[0])
+
+    @staticmethod
+    def _tokenize_text(text: str):
+        """Best-effort tokenization (transformers, then standalone tokenizer.json)."""
+        try:
+            from transformers import AutoTokenizer
+            tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-4B")
+            return list(tok(text, add_special_tokens=False)["input_ids"])
+        except Exception:
+            pass
+        try:
+            from tokenizers import Tokenizer
+            for cand in ("Qwen/Qwen3-4B", os.path.expanduser("~/.cache/huggingface")):
+                try:
+                    tj = cand if cand.endswith(".json") else os.path.join(cand, "tokenizer.json")
+                    tok = Tokenizer.from_file(tj)
+                    return list(tok.encode(text).ids)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        raise RuntimeError("no tokenizer available for Z-Image prompt encoding")
+
+
 # ctypes shims used by the local PostFX nodes (lazy so headless inspection never fails).
 import ctypes as _ctypes_mod
 
@@ -1512,6 +1657,21 @@ def _fdit_h3_vae_config_type():
     return _CTYPE_CACHE["h3_vae_config"]
 
 
+def _fdit_zimage_config_type():
+    """Mirror of `FditZImageConfig` (cuda/include/fdit_zimage.h): 24 bytes exactly."""
+    if "zimage_config" not in _CTYPE_CACHE:
+        c_f, c_i = _ctypes_mod.c_float, _ctypes_mod.c_int32
+
+        class _FditZImageConfig(_ctypes_mod.Structure):
+            _fields_ = [
+                ("shift", c_f), ("steps", c_i), ("cfg_scale", c_f),
+                ("attn_mode", c_i), ("vae_path", _ctypes_mod.c_char_p),
+            ]
+
+        _CTYPE_CACHE["zimage_config"] = _FditZImageConfig
+    return _CTYPE_CACHE["zimage_config"]
+
+
 NODE_CLASS_MAPPINGS = {
     "FerriteDiTLoraFoldConvRot": FerriteDiTLoraFoldConvRot,
     "FerriteDiTVAEDecodeHannTiled": FerriteDiTVAEDecodeHannTiled,
@@ -1527,6 +1687,7 @@ NODE_CLASS_MAPPINGS = {
     "FerriteSeedVR2Upscale": FerriteSeedVR2Upscale,
     "FerriteAlphaAnything": FerriteAlphaAnything,
     "FerriteMiniMaxH3Generate": FerriteMiniMaxH3Generate,
+    "FerriteZImageGenerate": FerriteZImageGenerate,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1544,4 +1705,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "FerriteSeedVR2Upscale": "Ferrite-DiT: SeedVR2 Upscale (4K-8K)",
     "FerriteAlphaAnything": "Ferrite-DiT: Alpha Anything Matting",
     "FerriteMiniMaxH3Generate": "Ferrite-DiT: MiniMax H3 Generate (4MP)",
+    "FerriteZImageGenerate": "Ferrite-DiT: Z-Image Turbo / Base / Edit Generate",
 }
