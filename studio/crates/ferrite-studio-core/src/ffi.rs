@@ -11,7 +11,7 @@
 //! - `cuda/include/fdit_alpha_decoder.h` (16 exports: AlphaAnything RGBA decoder, E1-c Germer MLFE v2 foreground unmixing, He Guided Filter refine, RGBA packers)
 //! - `cuda/include/fdit_optical_latents.h` (6 Wave 2-D exports: zero-pollution `FditFlux3Engine` ConceptAttention probe wiring)
 //! - `cuda/include/fdit_depth.h` (6 exports: MoGe-2 metric depth/normal engine + physical linear-light optical bokeh)
-//! - `cuda/include/fdit_ben3.h` (4 exports: PramaLLC/BEN3 DINOv3 ViT-B/16 + DPT multi-hypothesis matting; 257 total)
+//! - `cuda/include/fdit_ben3.h` (4 exports: PramaLLC/BEN3 DINOv3 ViT-B/16 + DPT multi-hypothesis matting; 259 total)
 //!
 //! Optional extension groups are resolved individually via capability flags (`EngineCapabilities`),
 //! so partial DLL builds degrade gracefully without crashing.
@@ -1596,6 +1596,40 @@ pub struct FditSamplerStepPlan {
     pub er_sde_stage: i32,
 }
 
+// ---- Exact #[repr(C)] structs mirroring fdit_samplers.h (Wave FD-W13 FCEdit) ----
+
+/// Pure-C11 FCEdit config mirroring `FditFcEditConfig` in `cuda/include/fdit_samplers.h`
+/// byte-for-byte (8 fields, sizeof = 32, alignof = 4). Paper defaults via
+/// `fdit_fcedit_default_config`: alpha=0.25f, beta=2.0f, n0=0.05f, tau=2.0f,
+/// nu=1.0f, eps=1e-6f, enable_sgd=1, reserved=0.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditFcEditConfig {
+    pub alpha: f32,
+    pub beta: f32,
+    pub n0: f32,
+    pub tau: f32,
+    pub nu: f32,
+    pub eps: f32,
+    pub enable_sgd: i32,
+    pub reserved: i32,
+}
+
+impl Default for FditFcEditConfig {
+    fn default() -> Self {
+        Self {
+            alpha: 0.25,
+            beta: 2.0,
+            n0: 0.05,
+            tau: 2.0,
+            nu: 1.0,
+            eps: 1e-6,
+            enable_sgd: 1,
+            reserved: 0,
+        }
+    }
+}
+
 // ---- Exact #[repr(C)] structs mirroring fdit_edit_ops.h ----
 
 #[repr(C)]
@@ -2598,6 +2632,25 @@ pub struct SamplersSymbols {
         *mut f32,
         *mut c_void,
         i64,
+        CudaStream,
+    ) -> i32,
+    pub fcedit_default_config: unsafe extern "C" fn(*mut FditFcEditConfig),
+    pub fcedit_step_f32: unsafe extern "C" fn(
+        *const FditFcEditConfig,
+        *mut f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        i32,
+        f32,
+        f32,
+        f32,
+        *mut c_void,
+        usize,
         CudaStream,
     ) -> i32,
 }
@@ -3630,6 +3683,8 @@ unsafe fn probe_samplers(lib: &Library) -> Option<SamplersSymbols> {
             guidance_fresca_dog_f32: load_sym(lib, b"fdit_guidance_fresca_dog_f32\0")?,
             noise_init_rf_f32: load_sym(lib, b"fdit_noise_init_rf_f32\0")?,
             rf_renoise_f32: load_sym(lib, b"fdit_rf_renoise_f32\0")?,
+            fcedit_default_config: load_sym(lib, b"fdit_fcedit_default_config\0")?,
+            fcedit_step_f32: load_sym(lib, b"fdit_fcedit_step_f32\0")?,
         })
     }
 }
@@ -5044,6 +5099,18 @@ mod tests {
         assert_eq!(offset_of!(FditSamplerStepPlan, sigma_next), 56);
         assert_eq!(offset_of!(FditSamplerStepPlan, is_velocity_space), 64);
         assert_eq!(offset_of!(FditSamplerStepPlan, er_sde_stage), 80);
+
+        // Wave FD-W13 — FCEdit config (pure-C11, pointer-free)
+        assert_eq!(size_of::<FditFcEditConfig>(), 32);
+        assert_eq!(align_of::<FditFcEditConfig>(), 4);
+        assert_eq!(offset_of!(FditFcEditConfig, alpha), 0);
+        assert_eq!(offset_of!(FditFcEditConfig, beta), 4);
+        assert_eq!(offset_of!(FditFcEditConfig, n0), 8);
+        assert_eq!(offset_of!(FditFcEditConfig, tau), 12);
+        assert_eq!(offset_of!(FditFcEditConfig, nu), 16);
+        assert_eq!(offset_of!(FditFcEditConfig, eps), 20);
+        assert_eq!(offset_of!(FditFcEditConfig, enable_sgd), 24);
+        assert_eq!(offset_of!(FditFcEditConfig, reserved), 28);
     }
 
     #[test]

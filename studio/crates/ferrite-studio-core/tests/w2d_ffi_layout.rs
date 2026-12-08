@@ -9,6 +9,7 @@ use ferrite_studio_core::ffi::{
     DynamicEngine, FDIT_CONCEPT_MAX_CONCEPTS, FDIT_CONCEPT_MAX_DETACHED_TOK,
     FDIT_CONCEPT_MODE_DETACHED, FDIT_CONCEPT_MODE_PROMPT_SPANS, FDIT_CONCEPT_NORM_MEAN,
     FDIT_CONCEPT_NORM_MINMAX, FDIT_CONCEPT_NORM_RAW_SUM, FditConceptConfig, FditConceptStats,
+    FditFcEditConfig,
 };
 
 // ---------------------------------------------------------------------------
@@ -107,4 +108,35 @@ fn w2d_concept_default_cpu() {
 fn w2d_concept_attn_offline_probe() {
     let eng = DynamicEngine::offline("w2d layout test");
     assert!(eng.concept_attn().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 6. Wave FD-W13: `FditFcEditConfig` (fdit_samplers.h) layout lock-down.
+//    Pure-C11 config: 8 fields, sizeof = 32 B, alignof = 4 B.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn w2d_fcedit_config_layout() {
+    assert_eq!(std::mem::size_of::<FditFcEditConfig>(), 32);
+    assert_eq!(std::mem::align_of::<FditFcEditConfig>(), 4);
+
+    assert_eq!(std::mem::offset_of!(FditFcEditConfig, alpha), 0);
+    assert_eq!(std::mem::offset_of!(FditFcEditConfig, beta), 4);
+    assert_eq!(std::mem::offset_of!(FditFcEditConfig, n0), 8);
+    assert_eq!(std::mem::offset_of!(FditFcEditConfig, tau), 12);
+    assert_eq!(std::mem::offset_of!(FditFcEditConfig, nu), 16);
+    assert_eq!(std::mem::offset_of!(FditFcEditConfig, eps), 20);
+    assert_eq!(std::mem::offset_of!(FditFcEditConfig, enable_sgd), 24);
+    assert_eq!(std::mem::offset_of!(FditFcEditConfig, reserved), 28);
+
+    // CPU defaults mirror fdit_fcedit_default_config paper values exactly.
+    let cfg = FditFcEditConfig::default();
+    assert_eq!(cfg.alpha, 0.25);
+    assert_eq!(cfg.beta, 2.0);
+    assert_eq!(cfg.n0, 0.05);
+    assert_eq!(cfg.tau, 2.0);
+    assert_eq!(cfg.nu, 1.0);
+    assert_eq!(cfg.eps, 1e-6);
+    assert_eq!(cfg.enable_sgd, 1);
+    assert_eq!(cfg.reserved, 0);
 }

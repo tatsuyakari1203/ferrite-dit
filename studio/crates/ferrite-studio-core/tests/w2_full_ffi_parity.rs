@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (257/257, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (259/259, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_257_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_259_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,10 +87,48 @@ fn all_257_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 257,
-        "expected exactly 257 FDIT_API fdit_* declarations across headers"
+        total, 259,
+        "expected exactly 259 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
+}
+
+#[test]
+fn wave_w13_fcedit_symbols_bound_and_config_layout_exact() {
+    // Wave FD-W13: both `fdit_fcedit_*` exports from fdit_samplers.h must be bound.
+    let src = ffi_source();
+    let expected = ["fdit_fcedit_default_config", "fdit_fcedit_step_f32"];
+    let mut missing: Vec<String> = Vec::new();
+    for name in expected {
+        if !src.contains(&format!("b\"{name}\\0\"")) {
+            missing.push(name.to_string());
+        }
+    }
+    assert!(missing.is_empty(), "unbound FCEdit symbols: {missing:?}");
+
+    // Header-parsed parity checklist: both symbols are declared in fdit_samplers.h.
+    let header =
+        fs::read_to_string(include_dir().join("fdit_samplers.h")).expect("read fdit_samplers.h");
+    let declared: Vec<String> = fdit_api_names(&header);
+    for name in expected {
+        assert!(
+            declared.iter().any(|d| d == name),
+            "'{}' missing from fdit_samplers.h FDIT_API checklist",
+            name
+        );
+    }
+
+    // #[repr(C)] layout contract for FcitFcEditConfig (pure-C11, pointer-free).
+    assert_eq!(size_of::<FditFcEditConfig>(), 32);
+    assert_eq!(align_of::<FditFcEditConfig>(), 4);
+    assert_eq!(offset_of!(FditFcEditConfig, alpha), 0);
+    assert_eq!(offset_of!(FditFcEditConfig, beta), 4);
+    assert_eq!(offset_of!(FditFcEditConfig, n0), 8);
+    assert_eq!(offset_of!(FditFcEditConfig, tau), 12);
+    assert_eq!(offset_of!(FditFcEditConfig, nu), 16);
+    assert_eq!(offset_of!(FditFcEditConfig, eps), 20);
+    assert_eq!(offset_of!(FditFcEditConfig, enable_sgd), 24);
+    assert_eq!(offset_of!(FditFcEditConfig, reserved), 28);
 }
 
 #[test]
