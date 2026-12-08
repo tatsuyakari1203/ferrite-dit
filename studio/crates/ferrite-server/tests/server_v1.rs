@@ -1673,3 +1673,23 @@ async fn wave_w10c2_mcp_depth_tools_listed_and_validated() {
         "blades error must mention blades: {text}"
     );
 }
+
+#[test]
+fn tokenizer_load_failure_exits_nonzero_with_message() {
+    // Fail-fast parity with ferrite-mcp / ferrite-cli: a bad --tokenizer path must
+    // abort startup instead of being silently discarded.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ferrite-server"))
+        .arg("--tokenizer")
+        .arg("/nonexistent/path/tokenizer.json")
+        .output()
+        .expect("spawn ferrite-server");
+    assert!(
+        !output.status.success(),
+        "server must exit non-zero when tokenizer fails to load"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("tokenizer load failed"),
+        "stderr must report the tokenizer load failure: {stderr}"
+    );
+}

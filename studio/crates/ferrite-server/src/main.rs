@@ -96,7 +96,9 @@ async fn run(cli: Cli) -> Result<(), String> {
         service.register_te_path(p.display().to_string());
     }
     if let Some(p) = &cli.tokenizer {
-        let _ = service.load_tokenizer(p);
+        service
+            .load_tokenizer(p)
+            .map_err(|e| format!("tokenizer load failed ({}): {e}", p.display()))?;
     }
     if let Some(p) = &cli.seedvr2_vae {
         service.register_seedvr2_vae_path(p.display().to_string());
