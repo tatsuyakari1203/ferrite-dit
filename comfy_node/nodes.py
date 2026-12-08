@@ -1672,6 +1672,432 @@ def _fdit_zimage_config_type():
     return _CTYPE_CACHE["zimage_config"]
 
 
+def _fdit_depth_bokeh_config_type():
+    """Mirror of `FditDepthBokehConfig` (cuda/include/fdit_depth.h): exactly 40 bytes.
+
+    Field order must match the C header verbatim: 4x float CoC geometry, int32 blades,
+    2x float specular boost, then 3x int32 flags (cats_eye / input_is_srgb /
+    output_as_srgb). 7 floats + 3 int32 = 40 B with 4-byte alignment (no padding).
+    """
+    if "depth_bokeh_config" not in _CTYPE_CACHE:
+        c_f, c_i = _ctypes_mod.c_float, _ctypes_mod.c_int32
+
+        class _FditDepthBokehConfig(_ctypes_mod.Structure):
+            _fields_ = [
+                ("focus_depth", c_f), ("aperture_radius_px", c_f),
+                ("near_scale", c_f), ("far_scale", c_f), ("blades", c_i),
+                ("highlight_gain", c_f), ("highlight_thresh", c_f),
+                ("cats_eye", c_i), ("input_is_srgb", c_i), ("output_as_srgb", c_i),
+            ]
+
+        _CTYPE_CACHE["depth_bokeh_config"] = _FditDepthBokehConfig
+    return _CTYPE_CACHE["depth_bokeh_config"]
+
+
+# ---------------------------------------------------------------------------
+# Wave FD-W10c3: depth nodes (MoGe-2 metric depth + physical optical bokeh)
+# ---------------------------------------------------------------------------
+
+# Cache of loaded MoGe-2 handles keyed by expanded checkpoint path; values are
+# `(lib_object, c_void_p handle)` so swaps can free the previous library's VRAM.
+_MOGE2_HANDLE_CACHE: Dict[str, tuple] = {}
+
+
+def _release_cached_moge2_handles(lib_obj=None) -> None:
+    """Destroy cached MoGe-2 handles (optionally only those from one library); never raises."""
+    for key in list(_MOGE2_HANDLE_CACHE):
+        entry_lib, handle_p = _MOGE2_HANDLE_CACHE[key]
+        if lib_obj is not None and entry_lib is not lib_obj:
+            continue
+        _MOGE2_HANDLE_CACHE.pop(key, None)
+        try:
+            destroy = getattr(entry_lib, "fdit_depth_moge2_destroy", None)
+            if destroy is not None and handle_p.value:
+                destroy(handle_p)
+        except Exception:
+            pass
+
+
+import atexit as _atexit_mod
+_atexit_mod.register(_release_cached_moge2_handles)
+
+_DEPTH_STATUS_TEXT = {
+    -1: "FDIT_DEPTH_ERR_ARG (NULL / out-of-range argument)",
+    -2: "FDIT_DEPTH_ERR_CUDA (CUDA runtime failure)",
+    -3: "FDIT_DEPTH_ERR_LOAD (safetensors open/parse/shape failure)",
+    -4: "FDIT_DEPTH_ERR_OOM (host or device allocation failure)",
+    -5: "FDIT_DEPTH_ERR_WS (bokeh workspace NULL or too small)",
+}
+
+
+def _depth_status_text(rc) -> str:
+    return _DEPTH_STATUS_TEXT.get(int(rc), f"unknown fdit_depth status code {int(rc)}")
+
+
+def _decode_gray_png(data: bytes):
+    """Decode a grayscale PNG asset into a float32 [H, W] array in [0, 1]."""
+    import io as _io
+    import numpy as np
+    from PIL import Image
+    img = Image.open(_io.BytesIO(data))
+    if img.mode != "L":
+        img = img.convert("L")
+    return np.asarray(img, dtype=np.float32) / 255.0
+
+
+def _gray_to_image_tensor(gray):
+    """[H, W] float32 -> [1, H, W, 3] IMAGE (torch tensor when torch is importable)."""
+    import numpy as np
+    rgb = np.ascontiguousarray(np.stack([gray, gray, gray], axis=-1))
+    try:
+        import torch
+        return torch.from_numpy(rgb).unsqueeze(0)
+    except Exception:
+        return rgb[np.newaxis, ...]
+
+
+def _gray_to_mask_tensor(gray):
+    """[H, W] float32 -> [1, H, W] MASK (torch tensor when torch is importable)."""
+    import numpy as np
+    arr = np.ascontiguousarray(gray)[np.newaxis, ...]
+    try:
+        import torch
+        return torch.from_numpy(arr)
+    except Exception:
+        return arr
+
+
+def _depth_to_hw_array(depth):
+    """Normalize a depth_image input ([B,H,W,C] / [B,H,W] / [H,W]; tensor or ndarray) to float32 [H, W]."""
+    import numpy as np
+    arr = depth.detach().cpu().float().numpy() if hasattr(depth, "detach") else np.asarray(depth)
+    arr = np.asarray(arr, dtype=np.float32)
+    if arr.ndim == 4:
+        arr = arr[0]
+    if arr.ndim == 3:
+        if arr.shape[-1] == 1:
+            arr = arr[..., 0]
+        elif arr.shape[0] == 1:
+            arr = arr[0]
+        elif arr.shape[-1] <= 4:
+            arr = arr.mean(axis=-1)  # ambiguous [H, W, C]-style depth visualization
+        else:
+            raise ValueError(f"cannot interpret depth_image shape {tuple(arr.shape)}")
+    if arr.ndim != 2:
+        raise ValueError(f"depth_image must reduce to [H, W], got shape {tuple(arr.shape)}")
+    return np.ascontiguousarray(arr)
+
+
+def _moge2_handle_for(lib, ckpt_path):
+    """Cached `fdit_depth_moge2_create` handle keyed by checkpoint path (descriptive errors)."""
+    create = getattr(lib, "fdit_depth_moge2_create", None)
+    if create is None:
+        raise RuntimeError(
+            "libferrite_dit does not expose fdit_depth_moge2_create; rebuild the CUDA library "
+            "with the Wave FD-W10c depth exports or use remote_server for MoGe-2 depth.")
+    ckpt_path = os.path.expanduser(str(ckpt_path or ""))
+    if not ckpt_path.strip():
+        raise ValueError(
+            "FerriteDepthMoGe2 local mode needs a MoGe-2 checkpoint path "
+            "(moge2_vits_fp16.safetensors): pass moge2_path or use remote_server.")
+    if not os.path.isfile(ckpt_path):
+        raise FileNotFoundError(
+            f"MoGe-2 checkpoint not found at {ckpt_path} (expected moge2_vits_fp16.safetensors)")
+    cached = _MOGE2_HANDLE_CACHE.get(ckpt_path)
+    if cached is not None and cached[0] is lib:
+        return cached[1]
+    # Checkpoint / library switch (or stale entry from another .so): free the prior
+    # MoGe-2 VRAM first instead of leaking it (fdit_depth.h: single-thread use).
+    _release_cached_moge2_handles(lib)
+    handle_p = _ctypes_mod.c_void_p()
+    create.argtypes = [_ctypes_mod.c_char_p, _ctypes_mod.POINTER(_ctypes_mod.c_void_p)]
+    create.restype = _ctypes_mod.c_int32
+    rc = create(os.fsencode(ckpt_path), _ctypes_mod.byref(handle_p))
+    if rc != 0 or not handle_p.value:
+        raise RuntimeError(
+            f"fdit_depth_moge2_create failed for {ckpt_path}: {_depth_status_text(rc)} (rc={rc})")
+    _MOGE2_HANDLE_CACHE[ckpt_path] = (lib, handle_p)
+    return handle_p
+
+
+class FerriteDepthMoGe2:
+    """MoGe-2 metric depth + L2 normals + validity mask: remote /v1/depth/estimate or local CUDA."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+            },
+            "optional": {
+                "moge2_path": ("STRING", {"default": ""}),
+                "remote_server": ("FERRITE_SERVER",),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "IMAGE", "MASK")
+    RETURN_NAMES = ("depth_image", "normal_image", "mask")
+    FUNCTION = "estimate"
+    CATEGORY = "Ferrite-DiT/Depth"
+
+    def estimate(self, image, moge2_path: str = "", remote_server=None):
+        if remote_server is not None:
+            return self._remote_estimate(remote_server, image)
+        return self._local_estimate(image, moge2_path)
+
+    def _remote_estimate(self, client, image):
+        png = image_tensor_to_png_bytes(image)
+        asset = client.upload_asset(png, content_type="image/png")
+        payload = {
+            "kind": "depth_estimate",
+            "tag": "moge2",
+            "image_sha256": str(asset.get("sha256") or ""),
+            "input_is_srgb": True,
+        }
+        # Direct POST (not a job): the depth endpoints answer synchronously with JSON.
+        result = client._json("POST", "/v1/depth/estimate", payload)
+        rec = result if isinstance(result, dict) else {}
+        inner = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+
+        def _pick(*keys):
+            for src in (rec, inner):
+                for k in keys:
+                    v = src.get(k)
+                    if v:
+                        return str(v)
+            return ""
+
+        depth_sha = _pick("depth_asset_sha256", "depth_sha256")
+        normal_sha = _pick("normal_asset_sha256", "normal_sha256")
+        mask_sha = _pick("mask_asset_sha256", "mask_sha256")
+        if not (depth_sha and normal_sha and mask_sha):
+            raise FerriteRemoteError(f"/v1/depth/estimate returned no result assets: {result}")
+        depth_img = _gray_to_image_tensor(_decode_gray_png(client.download_asset(depth_sha)))
+        normal_img = png_bytes_to_image_tensor(client.download_asset(normal_sha))
+        mask = _gray_to_mask_tensor(_decode_gray_png(client.download_asset(mask_sha)))
+        return (depth_img, normal_img, mask)
+
+    def _local_estimate(self, image, moge2_path: str):
+        lib = _local_lib()
+        for sym in ("fdit_depth_moge2_create", "fdit_depth_moge2_infer_rgb_f32"):
+            if getattr(lib, sym, None) is None:
+                raise RuntimeError(
+                    f"libferrite_dit does not expose {sym}; rebuild the CUDA library with the "
+                    "Wave FD-W10c depth exports or use remote_server for MoGe-2 depth.")
+        handle = _moge2_handle_for(lib, moge2_path)
+        torch = _torch()
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "FerriteDepthMoGe2 local mode requires CUDA (MoGe-2 kernels); use remote_server instead.")
+        stream_ptr = torch.cuda.current_stream().cuda_stream  # honor non-default streams
+        import numpy as np
+        arr = image.detach().cpu().float().numpy() if hasattr(image, "detach") else np.asarray(image)
+        if arr.ndim == 4:
+            arr = arr[0]
+        rgb = np.ascontiguousarray(np.clip(arr[..., :3], 0.0, 1.0).astype(np.float32))
+        h, w = int(rgb.shape[0]), int(rgb.shape[1])
+        d_rgb = torch.from_numpy(rgb).to(device="cuda", dtype=torch.float32).contiguous()
+        d_depth = torch.empty((h, w), device="cuda", dtype=torch.float32)
+        d_normal = torch.empty((h, w, 3), device="cuda", dtype=torch.float32)
+        d_mask = torch.empty((h, w), device="cuda", dtype=torch.float32)
+        infer = lib.fdit_depth_moge2_infer_rgb_f32
+        infer.argtypes = [
+            _c_void_p(), _c_void_p(), _ctypes_mod.c_int32, _ctypes_mod.c_int32, _ctypes_mod.c_int32,
+            _c_void_p(), _c_void_p(), _c_void_p(), _c_void_p()]
+        infer.restype = _ctypes_mod.c_int32
+        rc = infer(handle, d_rgb.data_ptr(), w, h, 1,
+                   d_depth.data_ptr(), d_normal.data_ptr(), d_mask.data_ptr(), stream_ptr)
+        if rc != 0:
+            raise RuntimeError(
+                f"fdit_depth_moge2_infer_rgb_f32 failed ({_depth_status_text(rc)}, rc={rc})")
+        depth_np = d_depth.cpu().numpy()
+        normal_np = d_normal.cpu().numpy()
+        mask_np = d_mask.cpu().numpy()
+        return (_gray_to_image_tensor(depth_np),
+                torch.from_numpy(np.ascontiguousarray(normal_np)).unsqueeze(0),
+                torch.from_numpy(np.ascontiguousarray(mask_np)).unsqueeze(0))
+
+
+class FerriteDepthBokeh:
+    """Physical linear-light optical depth bokeh: remote /v1/depth/bokeh or local CUDA."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+            },
+            "optional": {
+                "depth_image": ("IMAGE", {}),
+                "moge2_path": ("STRING", {"default": ""}),
+                "focus_depth": ("FLOAT", {"default": 2.0, "min": 0.05, "max": 1000.0, "step": 0.05}),
+                "aperture_radius_px": ("INT", {"default": 18, "min": 0, "max": 128, "step": 1}),
+                "near_scale": ("FLOAT", {"default": 18.0, "min": 0.0, "max": 256.0, "step": 0.5}),
+                "far_scale": ("FLOAT", {"default": 24.0, "min": 0.0, "max": 256.0, "step": 0.5}),
+                "blades": ("INT", {"default": 6, "min": 0, "max": 32, "step": 1}),
+                "highlight_gain": ("FLOAT", {"default": 1.5, "min": 0.0, "max": 16.0, "step": 0.05}),
+                "highlight_thresh": ("FLOAT", {"default": 0.8, "min": 0.0, "max": 16.0, "step": 0.05}),
+                "cats_eye": ("BOOLEAN", {"default": True}),
+                "remote_server": ("FERRITE_SERVER",),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK")
+    RETURN_NAMES = ("image", "focus_mask")
+    FUNCTION = "apply"
+    CATEGORY = "Ferrite-DiT/PostFX"
+
+    def apply(self, image, depth_image=None, moge2_path: str = "", focus_depth: float = 2.0,
+              aperture_radius_px: int = 18, near_scale: float = 18.0, far_scale: float = 24.0,
+              blades: int = 6, highlight_gain: float = 1.5, highlight_thresh: float = 0.8,
+              cats_eye: bool = True, remote_server=None):
+        cfg_vals = {
+            "focus_depth": float(focus_depth),
+            "aperture_radius_px": float(aperture_radius_px),
+            "near_scale": float(near_scale),
+            "far_scale": float(far_scale),
+            "blades": int(blades),
+            "highlight_gain": float(highlight_gain),
+            "highlight_thresh": float(highlight_thresh),
+            "cats_eye": 1 if cats_eye else 0,
+        }
+        if remote_server is not None:
+            return self._remote_apply(remote_server, image, depth_image, moge2_path, cfg_vals)
+        return self._local_apply(image, depth_image, moge2_path, cfg_vals)
+
+    def _remote_apply(self, client, image, depth_image, moge2_path: str, cfg_vals: dict):
+        import numpy as np
+        png = image_tensor_to_png_bytes(image)
+        img_asset = client.upload_asset(png, content_type="image/png")
+        payload = {
+            "kind": "depth_bokeh",
+            "tag": "bokeh",
+            "image_sha256": str(img_asset.get("sha256") or ""),
+            "config": {**cfg_vals, "input_is_srgb": True, "output_as_srgb": True},
+        }
+        if depth_image is not None:
+            # Lossless metric depth on the wire: raw little-endian float32 [H, W].
+            depth_hw = _depth_to_hw_array(depth_image)
+            depth_asset = client.upload_asset(
+                np.ascontiguousarray(depth_hw, dtype=np.float32).tobytes(),
+                content_type="application/octet-stream")
+            payload["depth_sha256"] = str(depth_asset.get("sha256") or "")
+            payload["depth_width"] = int(depth_hw.shape[1])
+            payload["depth_height"] = int(depth_hw.shape[0])
+        elif str(moge2_path or "").strip():
+            # Chain: remote MoGe-2 estimate first, then bokeh over the returned depth.
+            depth_img_t = FerriteDepthMoGe2()._remote_estimate(client, image)[0]
+            depth_hw = _depth_to_hw_array(depth_img_t)
+            depth_asset = client.upload_asset(
+                np.ascontiguousarray(depth_hw, dtype=np.float32).tobytes(),
+                content_type="application/octet-stream")
+            payload["depth_sha256"] = str(depth_asset.get("sha256") or "")
+            payload["depth_width"] = int(depth_hw.shape[1])
+            payload["depth_height"] = int(depth_hw.shape[0])
+        else:
+            raise ValueError(
+                "FerriteDepthBokeh needs a depth source: pass depth_image (or connect one), "
+                "or moge2_path to run MoGe-2 first.")
+        result = client._json("POST", "/v1/depth/bokeh", payload)
+        rec = result if isinstance(result, dict) else {}
+        inner = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+        img_sha, mask_sha = "", ""
+        for src in (rec, inner):
+            img_sha = img_sha or str(src.get("image_asset_sha256") or src.get("asset_sha256") or "")
+            mask_sha = mask_sha or str(src.get("focus_mask_asset_sha256") or src.get("mask_asset_sha256") or "")
+        if not img_sha:
+            raise FerriteRemoteError(f"/v1/depth/bokeh returned no result image asset: {result}")
+        out_img = png_bytes_to_image_tensor(client.download_asset(img_sha))
+        if mask_sha:
+            out_mask = _gray_to_mask_tensor(_decode_gray_png(client.download_asset(mask_sha)))
+        else:
+            arr = out_img.detach().cpu().numpy() if hasattr(out_img, "detach") else np.asarray(out_img)
+            if arr.ndim == 4:
+                ones = np.ones((int(arr.shape[1]), int(arr.shape[2])), dtype=np.float32)
+            else:
+                ones = np.ones(tuple(arr.shape), dtype=np.float32)
+            out_mask = _gray_to_mask_tensor(ones)
+        return (out_img, out_mask)
+
+    def _local_apply(self, image, depth_image, moge2_path: str, cfg_vals: dict):
+        # Resolve the depth source before touching the library so offline misuse fails fast.
+        depth_hw = None
+        if depth_image is not None:
+            depth_hw = _depth_to_hw_array(depth_image)
+        elif not str(moge2_path or "").strip():
+            raise ValueError(
+                "FerriteDepthBokeh needs a depth source: pass depth_image (or connect one), "
+                "or moge2_path to run MoGe-2 first.")
+        lib = _local_lib()
+        ws_fn = getattr(lib, "fdit_depth_bokeh_ws_bytes", None)
+        apply_fn = getattr(lib, "fdit_depth_bokeh_apply_f32", None)
+        if ws_fn is None or apply_fn is None:
+            missing = "fdit_depth_bokeh_ws_bytes" if ws_fn is None else "fdit_depth_bokeh_apply_f32"
+            raise RuntimeError(
+                f"libferrite_dit does not expose {missing}; rebuild the CUDA library with the "
+                "Wave FD-W10c depth exports or use remote_server for optical bokeh.")
+        torch = _torch()
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "FerriteDepthBokeh local mode requires CUDA; use remote_server instead.")
+        stream_ptr = torch.cuda.current_stream().cuda_stream  # honor non-default streams
+        import numpy as np
+        arr = image.detach().cpu().float().numpy() if hasattr(image, "detach") else np.asarray(image)
+        if arr.ndim == 4:
+            arr = arr[0]
+        rgb = np.ascontiguousarray(np.clip(arr[..., :3], 0.0, 1.0).astype(np.float32))
+        h, w = int(rgb.shape[0]), int(rgb.shape[1])
+        if depth_hw is None:
+            depth_t = FerriteDepthMoGe2()._local_estimate(image, moge2_path)[0]
+            depth_hw = _depth_to_hw_array(depth_t)
+        if int(depth_hw.shape[0]) != h or int(depth_hw.shape[1]) != w:
+            raise ValueError(
+                f"FerriteDepthBokeh depth/image size mismatch: image {w}x{h} vs depth "
+                f"{int(depth_hw.shape[1])}x{int(depth_hw.shape[0])}")
+
+        CfgT = _fdit_depth_bokeh_config_type()
+        cfg = CfgT()
+        cfg.focus_depth = cfg_vals["focus_depth"]
+        cfg.aperture_radius_px = cfg_vals["aperture_radius_px"]
+        cfg.near_scale = cfg_vals["near_scale"]
+        cfg.far_scale = cfg_vals["far_scale"]
+        cfg.blades = cfg_vals["blades"]
+        cfg.highlight_gain = cfg_vals["highlight_gain"]
+        cfg.highlight_thresh = cfg_vals["highlight_thresh"]
+        cfg.cats_eye = cfg_vals["cats_eye"]
+        cfg.input_is_srgb = 1   # ComfyUI IMAGE tensors arrive sRGB-encoded -> decode to linear light.
+        cfg.output_as_srgb = 1  # Re-encode the linear-light output back to sRGB for display.
+
+        d_rgb = torch.from_numpy(rgb).to(device="cuda", dtype=torch.float32).contiguous()
+        d_depth = torch.from_numpy(np.ascontiguousarray(depth_hw)).to(
+            device="cuda", dtype=torch.float32).contiguous()
+        d_out = torch.empty((h, w, 3), device="cuda", dtype=torch.float32)
+        d_mask = torch.empty((h, w), device="cuda", dtype=torch.float32)
+
+        ws_fn.argtypes = [_ctypes_mod.c_int32, _ctypes_mod.c_int32]
+        ws_fn.restype = _ctypes_mod.c_size_t
+        ws_nbytes = int(ws_fn(w, h))
+        if ws_nbytes <= 0:
+            raise RuntimeError(
+                f"fdit_depth_bokeh_ws_bytes returned non-positive workspace ({ws_nbytes})")
+        d_ws = torch.empty((ws_nbytes,), device="cuda", dtype=torch.uint8)
+
+        apply_fn.argtypes = [
+            _c_void_p(), _c_void_p(), _c_void_p(), _c_void_p(),
+            _ctypes_mod.c_int32, _ctypes_mod.c_int32,
+            _ctypes_mod.POINTER(CfgT), _c_void_p(), _ctypes_mod.c_size_t, _c_void_p()]
+        apply_fn.restype = _ctypes_mod.c_int32
+        rc = apply_fn(d_rgb.data_ptr(), d_depth.data_ptr(), d_out.data_ptr(), d_mask.data_ptr(),
+                      w, h, _ctypes_mod.byref(cfg), d_ws.data_ptr(), ws_nbytes, stream_ptr)
+        if rc != 0:
+            raise RuntimeError(
+                f"fdit_depth_bokeh_apply_f32 failed ({_depth_status_text(rc)}, rc={rc})")
+        out_np = d_out.cpu().numpy()
+        mask_np = d_mask.cpu().numpy()
+        return (torch.from_numpy(np.ascontiguousarray(out_np)).unsqueeze(0),
+                torch.from_numpy(np.ascontiguousarray(mask_np)).unsqueeze(0))
+
+
 NODE_CLASS_MAPPINGS = {
     "FerriteDiTLoraFoldConvRot": FerriteDiTLoraFoldConvRot,
     "FerriteDiTVAEDecodeHannTiled": FerriteDiTVAEDecodeHannTiled,
@@ -1688,6 +2114,8 @@ NODE_CLASS_MAPPINGS = {
     "FerriteAlphaAnything": FerriteAlphaAnything,
     "FerriteMiniMaxH3Generate": FerriteMiniMaxH3Generate,
     "FerriteZImageGenerate": FerriteZImageGenerate,
+    "FerriteDepthMoGe2": FerriteDepthMoGe2,
+    "FerriteDepthBokeh": FerriteDepthBokeh,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1706,4 +2134,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "FerriteAlphaAnything": "Ferrite-DiT: Alpha Anything Matting",
     "FerriteMiniMaxH3Generate": "Ferrite-DiT: MiniMax H3 Generate (4MP)",
     "FerriteZImageGenerate": "Ferrite-DiT: Z-Image Turbo / Base / Edit Generate",
+    "FerriteDepthMoGe2": "Ferrite-DiT: MoGe-2 Metric Depth (Normal + Mask)",
+    "FerriteDepthBokeh": "Ferrite-DiT: Optical Depth Bokeh",
 }

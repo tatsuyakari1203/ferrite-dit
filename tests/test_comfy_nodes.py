@@ -2,7 +2,8 @@
 
 Spins up a real `http.server.ThreadingHTTPServer` mock implementing the exact locked
 `/v1/*` wire protocol (Bearer auth, health, models/load, assets upload/download, jobs +
-SSE multi-step progress, darkroom/render) and exercises all 15 nodes end-to-end.
+SSE multi-step progress, darkroom/render, depth estimate/bokeh) and exercises all
+17 nodes end-to-end.
 
 Run with: python3 -m pytest tests/test_comfy_nodes.py   (or python3 -m unittest)
 """
@@ -56,6 +57,8 @@ class _MockState:
         self.upload_count = 0
         self.last_load_payload = None
         self.darkroom_calls = []
+        self.depth_calls = []      # /v1/depth/estimate payloads
+        self.bokeh_calls = []      # /v1/depth/bokeh payloads
 
 
 def _job_field(payload: dict, *keys):
@@ -71,6 +74,14 @@ def _job_field(payload: dict, *keys):
 def _make_png(width: int, height: int, color=(120, 160, 220)) -> bytes:
     from PIL import Image
     img = Image.new("RGB", (width, height), color)
+    bio = io.BytesIO()
+    img.save(bio, format="PNG")
+    return bio.getvalue()
+
+
+def _make_gray_png(width: int, height: int, value: int = 128) -> bytes:
+    from PIL import Image
+    img = Image.new("L", (width, height), value)
     bio = io.BytesIO()
     img.save(bio, format="PNG")
     return bio.getvalue()
@@ -170,6 +181,34 @@ class _MockHandler(BaseHTTPRequestHandler):
             self.state.darkroom_calls.append(payload)
             png = _make_png(64, 48, (200, 120, 90))
             return self._send(200, png, "image/png")
+        if path == "/v1/depth/estimate":
+            payload = json.loads(body or b"{}")
+            self.state.depth_calls.append(payload)
+            if str(payload.get("image_sha256") or "") not in self.state.assets:
+                return self._send_json({"error": "image asset not uploaded"}, 400)
+            out = {}
+            for key, data in (("depth_asset_sha256", _make_gray_png(64, 48, 96)),
+                              ("normal_asset_sha256", _make_png(64, 48, (128, 128, 255))),
+                              ("mask_asset_sha256", _make_gray_png(64, 48, 255))):
+                sha = hashlib.sha256(data).hexdigest()
+                self.state.assets[sha] = data
+                out[key] = sha
+            return self._send_json(out)
+        if path == "/v1/depth/bokeh":
+            payload = json.loads(body or b"{}")
+            self.state.bokeh_calls.append(payload)
+            if str(payload.get("image_sha256") or "") not in self.state.assets:
+                return self._send_json({"error": "image asset not uploaded"}, 400)
+            if str(payload.get("depth_sha256") or "") not in self.state.assets:
+                return self._send_json({"error": "depth asset not uploaded"}, 400)
+            img_data = _make_png(64, 48, (180, 140, 90))
+            mask_data = _make_gray_png(64, 48, 200)
+            img_sha = hashlib.sha256(img_data).hexdigest()
+            mask_sha = hashlib.sha256(mask_data).hexdigest()
+            self.state.assets[img_sha] = img_data
+            self.state.assets[mask_sha] = mask_data
+            return self._send_json({"image_asset_sha256": img_sha,
+                                    "focus_mask_asset_sha256": mask_sha})
         # /v1/jobs/{id}/cancel
         if path.endswith("/cancel"):
             job_id = path.split("/")[-2]
@@ -276,14 +315,16 @@ class ComfyNodeSuiteTest(unittest.TestCase):
         _SERVER.state.upload_count = 0
         _SERVER.state.last_load_payload = None
         _SERVER.state.darkroom_calls.clear()
+        _SERVER.state.depth_calls.clear()
+        _SERVER.state.bokeh_calls.clear()
 
     # -- 1. Node registry ----------------------------------------------------
 
-    def test_exactly_15_nodes_with_legacy_names_preserved(self):
+    def test_exactly_17_nodes_with_legacy_names_preserved(self):
         mappings = comfy_node.NODE_CLASS_MAPPINGS
         displays = comfy_node.NODE_DISPLAY_NAME_MAPPINGS
-        self.assertEqual(len(mappings), 15)
-        self.assertEqual(len(displays), 15)
+        self.assertEqual(len(mappings), 17)
+        self.assertEqual(len(displays), 17)
         self.assertEqual(set(mappings), set(displays))
         legacy = ["FerriteDiTLoraFoldConvRot", "FerriteDiTVAEDecodeHannTiled",
                   "FerriteDiTVAEDecodeCpp", "FerriteDiTFlux3SampleStandalone"]
@@ -292,7 +333,8 @@ class ComfyNodeSuiteTest(unittest.TestCase):
         new_nodes = ["FerriteRemoteServerConfig", "FerriteLoadModel", "FerriteQwen3TextEncode",
                      "FerriteRefKVAttach", "FerriteGenerate", "FerriteEditE1v2c",
                      "FerriteDarkroomFX", "FerriteSeedVR2Upscale", "FerriteAlphaAnything",
-                     "FerriteMiniMaxH3Generate", "FerriteZImageGenerate"]
+                     "FerriteMiniMaxH3Generate", "FerriteZImageGenerate",
+                      "FerriteDepthMoGe2", "FerriteDepthBokeh"]
         for name in new_nodes:
             self.assertIn(name, mappings)
 
@@ -673,6 +715,149 @@ class ComfyNodeSuiteTest(unittest.TestCase):
         boundary_sym(object())
         self.assertEqual(calls[0][1], 2)  # magcache mode int
         self.assertEqual(calls[1][0], "boundary")
+
+    # -- Wave FD-W10c3: depth nodes ---------------------------------------------
+
+    def test_depth_nodes_registry_and_input_types(self):
+        moge2 = comfy_node.NODE_CLASS_MAPPINGS["FerriteDepthMoGe2"]
+        bokeh = comfy_node.NODE_CLASS_MAPPINGS["FerriteDepthBokeh"]
+        self.assertEqual(moge2.CATEGORY, "Ferrite-DiT/Depth")
+        self.assertEqual(moge2.RETURN_TYPES, ("IMAGE", "IMAGE", "MASK"))
+        self.assertEqual(moge2.RETURN_NAMES, ("depth_image", "normal_image", "mask"))
+        self.assertEqual(moge2.FUNCTION, "estimate")
+        it = moge2.INPUT_TYPES()
+        self.assertIn("image", it["required"])
+        self.assertIn("moge2_path", it["optional"])
+        self.assertIn("remote_server", it["optional"])
+        self.assertEqual(bokeh.CATEGORY, "Ferrite-DiT/PostFX")
+        self.assertEqual(bokeh.RETURN_TYPES, ("IMAGE", "MASK"))
+        self.assertEqual(bokeh.RETURN_NAMES, ("image", "focus_mask"))
+        self.assertEqual(bokeh.FUNCTION, "apply")
+        bit = bokeh.INPUT_TYPES()
+        self.assertIn("image", bit["required"])
+        for opt in ("depth_image", "moge2_path", "focus_depth", "aperture_radius_px",
+                    "near_scale", "far_scale", "blades", "highlight_gain", "highlight_thresh",
+                    "cats_eye", "remote_server"):
+            self.assertIn(opt, bit["optional"])
+
+    def test_depth_bokeh_config_ctypes_struct_matches_c_header(self):
+        import ctypes as cm
+        Cfg = fnodes._fdit_depth_bokeh_config_type()
+        # FditDepthBokehConfig: 7x float + 3x int32 flags -> exactly 40 bytes.
+        self.assertEqual(cm.sizeof(Cfg), 40)
+        names = [f[0] for f in Cfg._fields_]
+        self.assertEqual(names, ["focus_depth", "aperture_radius_px", "near_scale", "far_scale",
+                                 "blades", "highlight_gain", "highlight_thresh",
+                                 "cats_eye", "input_is_srgb", "output_as_srgb"])
+        types = [f[1] for f in Cfg._fields_]
+        self.assertEqual(types, [cm.c_float, cm.c_float, cm.c_float, cm.c_float, cm.c_int32,
+                                 cm.c_float, cm.c_float, cm.c_int32, cm.c_int32, cm.c_int32])
+
+    def test_moge2_remote_estimate_routes_payload_and_assets(self):
+        import numpy as np
+        host, port = _SERVER.server_address[:2]
+        client, _ = fnodes.FerriteRemoteServerConfig().configure(
+            f"http://{host}:{port}", API_KEY, 15.0, False)
+        node = fnodes.FerriteDepthMoGe2()
+        depth_img, normal_img, mask = node.estimate(
+            np.zeros((1, 32, 32, 3), dtype=np.float32), remote_server=client)
+        self.assertEqual(tuple(depth_img.shape), (1, 48, 64, 3))
+        self.assertEqual(tuple(normal_img.shape), (1, 48, 64, 3))
+        self.assertEqual(tuple(mask.shape), (1, 48, 64))
+        call = _SERVER.state.depth_calls[0]
+        self.assertEqual(call["kind"], "depth_estimate")
+        self.assertIn(call["image_sha256"], _SERVER.state.assets)
+
+    def test_depth_bokeh_remote_routes_config_payload(self):
+        import numpy as np
+        host, port = _SERVER.server_address[:2]
+        client, _ = fnodes.FerriteRemoteServerConfig().configure(
+            f"http://{host}:{port}", API_KEY, 15.0, False)
+        node = fnodes.FerriteDepthBokeh()
+        image = np.zeros((1, 32, 32, 3), dtype=np.float32)
+        depth = np.full((1, 32, 32), 2.0, dtype=np.float32)
+        out_img, focus_mask = node.apply(
+            image, depth_image=depth, focus_depth=2.5, aperture_radius_px=24,
+            near_scale=16.0, far_scale=30.0, blades=8, highlight_gain=2.0,
+            highlight_thresh=0.9, cats_eye=False, remote_server=client)
+        self.assertEqual(tuple(out_img.shape), (1, 48, 64, 3))
+        self.assertEqual(tuple(focus_mask.shape), (1, 48, 64))
+        call = _SERVER.state.bokeh_calls[0]
+        self.assertEqual(call["kind"], "depth_bokeh")
+        self.assertIn(call["image_sha256"], _SERVER.state.assets)
+        self.assertIn(call["depth_sha256"], _SERVER.state.assets)
+        cfg = call["config"]
+        self.assertAlmostEqual(cfg["focus_depth"], 2.5)
+        self.assertEqual(cfg["aperture_radius_px"], 24.0)
+        self.assertEqual(cfg["blades"], 8)
+        self.assertEqual(cfg["cats_eye"], 0)
+        self.assertTrue(cfg["input_is_srgb"] and cfg["output_as_srgb"])
+
+    def test_moge2_local_error_paths_are_descriptive(self):
+        import numpy as np
+
+        class _OldLib:  # pre-Wave-FD-W10c .so without depth exports
+            pass
+
+        orig = fnodes._local_lib
+        try:
+            fnodes._local_lib = lambda: _OldLib()
+            node = fnodes.FerriteDepthMoGe2()
+            with self.assertRaises(RuntimeError) as ctx:
+                node.estimate(np.zeros((1, 8, 8, 3), dtype=np.float32))
+            self.assertIn("fdit_depth_moge2_create", str(ctx.exception))
+
+            # Library present but checkpoint load fails -> descriptive status mapping.
+            lib = _OldLib()
+            lib.fdit_depth_moge2_create = lambda path_b, out_ref: -3  # FDIT_DEPTH_ERR_LOAD
+            lib.fdit_depth_moge2_infer_rgb_f32 = lambda *a: -1
+
+            import tempfile
+            fd, tmp_ckpt = tempfile.mkstemp(suffix=".safetensors")
+            os.close(fd)
+            try:
+                fnodes._local_lib = lambda: lib
+                with self.assertRaises(RuntimeError) as ctx:
+                    node.estimate(np.zeros((1, 8, 8, 3), dtype=np.float32), moge2_path=tmp_ckpt)
+                self.assertIn("FDIT_DEPTH_ERR_LOAD", str(ctx.exception))
+
+                # Missing checkpoint path -> descriptive ValueError before any CUDA work.
+                with self.assertRaises(ValueError) as ctx:
+                    node.estimate(np.zeros((1, 8, 8, 3), dtype=np.float32))
+                self.assertIn("moge2_path", str(ctx.exception))
+
+                # Non-existent checkpoint file -> FileNotFoundError.
+                with self.assertRaises(FileNotFoundError):
+                    node.estimate(np.zeros((1, 8, 8, 3), dtype=np.float32),
+                                  moge2_path="/nonexistent/moge2_vits_fp16.safetensors")
+            finally:
+                os.unlink(tmp_ckpt)
+        finally:
+            fnodes._local_lib = orig
+
+    def test_bokeh_local_error_paths_are_descriptive(self):
+        import numpy as np
+        node = fnodes.FerriteDepthBokeh()
+        image = np.zeros((1, 8, 8, 3), dtype=np.float32)
+
+        # No depth source at all -> ValueError naming both options (no lib/torch needed).
+        with self.assertRaises(ValueError) as ctx:
+            node.apply(image)
+        msg = str(ctx.exception)
+        self.assertIn("depth_image", msg)
+        self.assertIn("moge2_path", msg)
+
+        class _OldLib:  # pre-Wave-FD-W10c .so without bokeh exports
+            pass
+
+        orig = fnodes._local_lib
+        try:
+            fnodes._local_lib = lambda: _OldLib()
+            with self.assertRaises(RuntimeError) as ctx:
+                node.apply(image, depth_image=np.full((8, 8), 2.0, dtype=np.float32))
+            self.assertIn("fdit_depth_bokeh_ws_bytes", str(ctx.exception))
+        finally:
+            fnodes._local_lib = orig
 
 
 if __name__ == "__main__":
