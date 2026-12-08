@@ -23,9 +23,10 @@ use crate::cuda_rt::{
 };
 use crate::ffi::{
     AlphaMattingSymbols, CoreDitSymbols, DynamicEngine, EditOpsSymbols, EngineMode,
-    FDIT_ARCH_FLUX2, FDIT_GUIDANCE_SCRATCH_BYTES, FDIT_NOISE_WHITE, FDIT_STEP_CACHE_OFF,
+    FDIT_ARCH_FLUX2, FDIT_BEN3_ERR_ARG, FDIT_BEN3_ERR_CUDA, FDIT_BEN3_ERR_LOAD, FDIT_BEN3_ERR_OOM,
+    FDIT_BEN3_OK, FDIT_GUIDANCE_SCRATCH_BYTES, FDIT_NOISE_WHITE, FDIT_STEP_CACHE_OFF,
     FDIT_SVR2_COLOR_ADAIN, FDIT_SVR2_COLOR_LAB, FDIT_SVR2_COLOR_NONE, FDIT_SVR2_COLOR_WAVELET,
-    FDIT_TE_MODE_STREAM, FDIT_ZI_CAP_FEAT_DIM, FditAlphaDecoder, FditDarkroomParams,
+    FDIT_TE_MODE_STREAM, FDIT_ZI_CAP_FEAT_DIM, FditAlphaDecoder, FditBen3, FditDarkroomParams,
     FditDepthBokehConfig, FditDepthMoge2, FditEditRoi, FditFlux2Vae, FditFlux3Engine,
     FditFlux3Stats, FditLanPaintStepPlan, FditLut3d, FditMinimaxH3E2EStats,
     FditMinimaxH3SampleParams, FditQwen3Te, FditQwen3TeInfo, FditSamplerConfig, FditSamplerState,
@@ -77,6 +78,11 @@ pub struct AuxPaths {
     /// `FERRITE_DIT_MOGE2` environment variable when `None`; legacy payloads deserialize to `None`.
     #[serde(default)]
     pub moge2_path: Option<String>,
+    /// PramaLLC/BEN3 foreground-matting checkpoint (`ben3_base.safetensors`, Wave FD-W11d).
+    /// Falls back to the `FERRITE_BEN3_MODEL` environment variable when `None`; legacy payloads
+    /// deserialize to `None`.
+    #[serde(default)]
+    pub ben3_path: Option<String>,
 }
 
 impl AuxPaths {
@@ -113,6 +119,14 @@ impl AuxPaths {
             .clone()
             .or_else(|| std::env::var("FERRITE_DIT_MOGE2").ok())
     }
+
+    /// Resolve the PramaLLC/BEN3 matting checkpoint path from an explicit override or the
+    /// `FERRITE_BEN3_MODEL` env var (Wave FD-W11d).
+    pub fn resolve_ben3(&self) -> Option<String> {
+        self.ben3_path
+            .clone()
+            .or_else(|| std::env::var("FERRITE_BEN3_MODEL").ok())
+    }
 }
 
 /// Snapshot of which models are currently resident in VRAM (paths only).
@@ -136,6 +150,9 @@ pub struct GpuSession {
     zimage: Option<(String, *mut FditZImage)>,
     /// Lazily-created MoGe-2 depth handle (path-keyed, Wave FD-W10c1); destroyed in `unload_all`.
     depth_moge2: Option<(String, *mut FditDepthMoge2)>,
+    /// Lazily-created PramaLLC/BEN3 matting handle (path-keyed, Wave FD-W11d); destroyed in
+    /// `unload_all`.
+    ben3: Option<(String, *mut FditBen3)>,
 }
 
 // SAFETY: all raw pointers are created/freed through the still-live engine and never escape the
@@ -173,6 +190,12 @@ impl GpuSession {
         {
             // SAFETY: `ptr` was produced by `fdit_depth_moge2_create` on this same library.
             unsafe { (d_syms.moge2_destroy)(ptr) };
+        }
+        if let Ok(b_syms) = engine.ben3()
+            && let Some((_, ptr)) = self.ben3.take()
+        {
+            // SAFETY: `ptr` was produced by `fdit_ben3_create` on this same library.
+            unsafe { (b_syms.destroy)(ptr) };
         }
     }
 
@@ -261,6 +284,38 @@ impl GpuSession {
             )));
         }
         self.depth_moge2 = Some((path.to_string(), ptr));
+        Ok(ptr)
+    }
+
+    /// Ensure a PramaLLC/BEN3 matting handle for `path`, evicting any stale handle before
+    /// re-creating so two checkpoints never co-reside in VRAM (Wave FD-W11d).
+    pub fn ensure_ben3(
+        &mut self,
+        engine: &DynamicEngine,
+        path: &str,
+    ) -> Result<*mut FditBen3, ServiceError> {
+        let syms = engine.ben3()?;
+        if let Some((cached, ptr)) = &self.ben3
+            && cached == path
+        {
+            return Ok(*ptr);
+        }
+        // Path change: destroy the previous BEN3 handle before creating the new one.
+        if let Some((_, old)) = self.ben3.take() {
+            // SAFETY: `old` was produced by `fdit_ben3_create` on this library and not yet freed.
+            unsafe { (syms.destroy)(old) };
+        }
+        let c_path = CString::new(path).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+        let mut ptr: *mut FditBen3 = std::ptr::null_mut();
+        // SAFETY: `c_path` is NUL-terminated; `ptr` is an out-param.
+        let rc = unsafe { (syms.create)(c_path.as_ptr(), &mut ptr) };
+        if rc != FDIT_BEN3_OK || ptr.is_null() {
+            return Err(ServiceError::Engine(format!(
+                "fdit_ben3_create failed (rc={}) for {}",
+                rc, path
+            )));
+        }
+        self.ben3 = Some((path.to_string(), ptr));
         Ok(ptr)
     }
 
@@ -4699,4 +4754,450 @@ pub fn run_depth_bokeh(
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         preview_png_b64,
     })
+}
+
+// ---- Wave FD-W11d: PramaLLC/BEN3 foreground matting (DINOv3 ViT-B/16 + DPT multi-hypothesis) -------
+
+/// Per-side frame bound for BEN3 matting frames (keeps every device planning bounded).
+pub const BEN3_MAX_FRAME_DIM: u32 = DEPTH_MAX_FRAME_DIM;
+
+/// Total pixel cap for BEN3 matting frames: 16 MiB px matches the depth-frame budget so a single
+/// resident frame can never exceed the shared VRAM planning envelope.
+pub const BEN3_MAX_FRAME_PIXELS: usize = DEPTH_MAX_FRAME_PIXELS;
+
+/// Validate BEN3 matting-frame dimensions: non-zero, per-side bound, and overflow-safe total pixel
+/// count. Returns the exact `w * h` pixel count on success so callers size device buffers without
+/// re-checking.
+pub fn validate_ben3_frame_dims(width: u32, height: u32) -> Result<usize, ServiceError> {
+    if width == 0 || height == 0 {
+        return Err(ServiceError::InvalidRequest(
+            "BEN3 frame dimensions must be non-zero".into(),
+        ));
+    }
+    if width > BEN3_MAX_FRAME_DIM || height > BEN3_MAX_FRAME_DIM {
+        return Err(ServiceError::InvalidRequest(format!(
+            "BEN3 frame dims must be <= {BEN3_MAX_FRAME_DIM} per side, got {width}x{height}"
+        )));
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .filter(|p| *p <= BEN3_MAX_FRAME_PIXELS)
+        .ok_or_else(|| {
+            ServiceError::InvalidRequest(format!(
+                "BEN3 frame {width}x{height} exceeds the {BEN3_MAX_FRAME_PIXELS}-pixel budget"
+            ))
+        })?;
+    Ok(pixels)
+}
+
+/// Map `FDIT_BEN3_*` status codes to honest human-readable messages (fdit_ben3.h).
+fn ben3_status_msg(rc: i32) -> &'static str {
+    match rc {
+        FDIT_BEN3_ERR_ARG => "invalid argument (NULL / out-of-range)",
+        FDIT_BEN3_ERR_CUDA => "CUDA runtime / cuBLASLt failure",
+        FDIT_BEN3_ERR_LOAD => "safetensors open/parse/shape failure",
+        FDIT_BEN3_ERR_OOM => "host or device allocation failure",
+        _ => "unknown error",
+    }
+}
+
+/// Wave FD-W11d PramaLLC/BEN3 foreground-matting request: raw encoded image bytes (any format the
+/// PNG/JPEG/WebP decoders accept). Optional guided-filter refine + Germer 2020 multi-level
+/// foreground estimation feed the one-shot RGBA cutout; `output_rgba_png` gates that extra pass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ben3MattingRequest {
+    /// Encoded input image bytes (non-empty; decoded via [`decode_image_rgb8`]).
+    pub image_bytes: Vec<u8>,
+    /// Explicit BEN3 checkpoint override; falls back to [`AuxPaths::resolve_ben3`] when `None`.
+    #[serde(default)]
+    pub model_path: Option<String>,
+    /// Run Color Guided Filter edge refine on the matte inside the cutout pass.
+    #[serde(default)]
+    pub refine_guided: bool,
+    /// Run Germer 2020 multi-level foreground estimation before packing RGBA in the cutout pass.
+    #[serde(default)]
+    pub estimate_fg_ml: bool,
+    /// Also run `fdit_ben3_cutout_rgba8_f32` and return a straight-alpha RGBA8 PNG.
+    #[serde(default)]
+    pub output_rgba_png: bool,
+}
+
+impl Ben3MattingRequest {
+    /// Fail-closed validation BEFORE any GPU touch: reject empty input bytes.
+    pub fn validate(&self) -> Result<(), ServiceError> {
+        if self.image_bytes.is_empty() {
+            return Err(ServiceError::InvalidRequest(
+                "BEN3 matting requires non-empty image bytes".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Wave FD-W11d PramaLLC/BEN3 foreground-matting response: best-hypothesis alpha matte plus PNG
+/// encodings and foreground statistics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ben3MattingResponse {
+    pub width: u32,
+    pub height: u32,
+    /// `argmax(classifier_head)` hypothesis index in `[0, num_outputs)` (-1 when unavailable).
+    pub best_hypothesis: i32,
+    /// Alpha matte in [0,1] ([H, W] row-major, D2H'd from the device).
+    pub alpha_f32: Vec<f32>,
+    /// Single-channel L8 grayscale alpha PNG (encoded host-side from the quantized matte).
+    pub alpha_png_bytes: Vec<u8>,
+    /// Optional straight-alpha RGBA8 PNG (`output_rgba_png`).
+    #[serde(default)]
+    pub rgba_png_bytes: Option<Vec<u8>>,
+    /// Fraction of pixels with alpha >= 0.5 (foreground occupancy).
+    pub fg_fraction: f32,
+    pub wall_ms: f64,
+}
+
+/// Quantize an f32 alpha plane to L8 grayscale: clamp to [0,1], round-to-nearest, NaN -> 0.
+fn quantize_alpha(alpha_f32: &[f32]) -> Vec<u8> {
+    alpha_f32
+        .iter()
+        .map(|&v| {
+            if !v.is_finite() {
+                0
+            } else {
+                (v.clamp(0.0, 1.0) * 255.0).round() as u8
+            }
+        })
+        .collect()
+}
+
+/// Foreground occupancy fraction: share of samples with alpha >= 0.5 (empty plane => 0.0).
+fn fg_fraction(alpha_f32: &[f32]) -> f32 {
+    if alpha_f32.is_empty() {
+        return 0.0;
+    }
+    let fg = alpha_f32.iter().filter(|&&v| v >= 0.5).count();
+    fg as f32 / alpha_f32.len() as f32
+}
+
+/// Encode a single-channel L8 alpha buffer as a grayscale PNG (exactly `w * h` bytes required).
+pub fn encode_alpha_l8_png(
+    alpha_u8: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ServiceError> {
+    let img = image::ImageBuffer::<image::Luma<u8>, _>::from_raw(width, height, alpha_u8.to_vec())
+        .ok_or_else(|| {
+            ServiceError::InvalidRequest(format!(
+                "alpha buffer length {} != {width}x{height}",
+                alpha_u8.len()
+            ))
+        })?;
+    let mut png: Vec<u8> = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| ServiceError::Engine(format!("L8 alpha PNG encode failed: {e}")))?;
+    Ok(png)
+}
+
+/// Encode a straight-alpha RGBA8 buffer as an RGBA PNG (exactly `w * h * 4` bytes required).
+pub fn encode_rgba8_png(rgba_u8: &[u8], width: u32, height: u32) -> Result<Vec<u8>, ServiceError> {
+    let img = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, rgba_u8.to_vec())
+        .ok_or_else(|| {
+        ServiceError::InvalidRequest(format!(
+            "RGBA buffer length {} != {}x{}*4",
+            rgba_u8.len(),
+            width,
+            height
+        ))
+    })?;
+    let mut png: Vec<u8> = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| ServiceError::Engine(format!("RGBA8 PNG encode failed: {e}")))?;
+    Ok(png)
+}
+
+/// Run REAL PramaLLC/BEN3 foreground matting end-to-end: decode sRGB RGB8 -> upload `[H, W, 3]`
+/// f32 `[0,1]` device buffer (straight sRGB domain, `input_is_srgb = 1` — no double-gamma) ->
+/// DINOv3+DPT inference through the resident BEN3 handle -> D2H alpha matte + optional one-shot
+/// cutout RGBA8 -> host-side L8/RGBA PNG encodings. Every [`DeviceBuf`] is RAII so all device
+/// memory is freed exactly once even on early-error returns. Fail-closed; never panics.
+pub fn run_ben3_matting(
+    engine: &DynamicEngine,
+    gpu_session: &mut GpuSession,
+    aux: &AuxPaths,
+    req: &Ben3MattingRequest,
+) -> Result<Ben3MattingResponse, ServiceError> {
+    let started = Instant::now();
+    req.validate()?;
+    if engine.capabilities().engine_mode == EngineMode::Offline {
+        return Err(ServiceError::Engine(
+            "BEN3 matting requires a live ferrite_dit library".into(),
+        ));
+    }
+    // Explicit per-request override wins over the registered/env-resolved checkpoint.
+    let model_path = match req.model_path.as_deref() {
+        Some(p) if !p.is_empty() => p.to_string(),
+        _ => require_asset("BEN3 matting checkpoint", aux.resolve_ben3())?,
+    };
+    let handle = gpu_session.ensure_ben3(engine, &model_path)?;
+
+    let (w, h, image_bytes) = decode_image_rgb8(&req.image_bytes)
+        .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+    let pixels = validate_ben3_frame_dims(w, h)?;
+
+    // sRGB-encoded PNG/JPEG/WebP bytes -> [0,1] f32 HWC directly; the C ABI's `input_is_srgb = 1`
+    // flag feeds these values straight into ImageNet normalization device-side — re-applying the
+    // transfer curve host-side would be a double-gamma.
+    let rgb_f32: Vec<f32> = image_bytes.iter().map(|&v| v as f32 / 255.0).collect();
+
+    let rt = global_cuda_runtime()
+        .ok_or_else(|| ServiceError::Engine("no libcudart runtime resolved".into()))?;
+
+    let rgb_bytes = pixels
+        .checked_mul(12)
+        .ok_or_else(|| ServiceError::InvalidRequest("rgb buffer overflows usize".into()))?;
+    let mut d_rgb = DeviceBuf::alloc(rt.clone(), rgb_bytes.max(1)).map_err(map_cuda)?;
+    // SAFETY: `d_rgb` is a live allocation of exactly `rgb_bytes` bytes; `rgb_f32` is a host slice
+    // of that exact length (len == w*h*3 verified by the frame-dim validation above).
+    unsafe {
+        rt.memcpy(
+            d_rgb.as_mut_ptr(),
+            rgb_f32.as_ptr() as *const c_void,
+            rgb_bytes,
+            MEMCPY_HOST_TO_DEVICE,
+        )
+    }
+    .map_err(map_cuda)?;
+
+    let alpha_bytes = pixels
+        .checked_mul(4)
+        .ok_or_else(|| ServiceError::InvalidRequest("alpha plane overflows usize".into()))?;
+    let mut d_alpha = DeviceBuf::alloc(rt.clone(), alpha_bytes.max(1)).map_err(map_cuda)?;
+
+    let syms = engine.ben3()?;
+    let mut best_hypothesis: i32 = -1;
+    // SAFETY: every pointer is a live device allocation of at least the documented element count;
+    // NULL stream => default stream per fdit_ben3.h.
+    let rc = unsafe {
+        (syms.infer_alpha_f32)(
+            handle,
+            d_rgb.as_ptr() as *const f32,
+            w as i32,
+            h as i32,
+            1, // input is sRGB-encoded [0,1] floats — no double-gamma encode here
+            d_alpha.as_mut_ptr() as *mut f32,
+            &mut best_hypothesis,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != FDIT_BEN3_OK {
+        return Err(ServiceError::Engine(format!(
+            "fdit_ben3_infer_alpha_f32 failed (rc={rc}): {}",
+            ben3_status_msg(rc)
+        )));
+    }
+
+    // Optional one-shot cutout (re-runs inference internally per fdit_ben3.h): guided-filter refine
+    // and/or Germer 2020 MLFE foreground estimation, packed as straight-alpha RGBA8.
+    let mut rgba_host: Option<Vec<u8>> = None;
+    if req.output_rgba_png {
+        let rgba_len = pixels
+            .checked_mul(4)
+            .ok_or_else(|| ServiceError::InvalidRequest("rgba buffer overflows usize".into()))?;
+        let mut d_rgba = DeviceBuf::alloc(rt.clone(), rgba_len.max(1)).map_err(map_cuda)?;
+        // SAFETY: `d_rgba` is a live allocation of exactly `rgba_len` bytes; flags are plain ints.
+        let rc = unsafe {
+            (syms.cutout_rgba8_f32)(
+                handle,
+                d_rgb.as_ptr() as *const f32,
+                w as i32,
+                h as i32,
+                1, // input is sRGB-encoded [0,1] floats
+                i32::from(req.refine_guided),
+                i32::from(req.estimate_fg_ml),
+                d_rgba.as_mut_ptr() as *mut u8,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != FDIT_BEN3_OK {
+            return Err(ServiceError::Engine(format!(
+                "fdit_ben3_cutout_rgba8_f32 failed (rc={rc}): {}",
+                ben3_status_msg(rc)
+            )));
+        }
+        let mut host = vec![0u8; rgba_len];
+        // SAFETY: `d_rgba` holds at least `rgba_len` bytes written by the kernel above.
+        unsafe {
+            rt.memcpy(
+                host.as_mut_ptr() as *mut c_void,
+                d_rgba.as_ptr(),
+                rgba_len,
+                MEMCPY_DEVICE_TO_HOST,
+            )
+        }
+        .map_err(map_cuda)?;
+        rgba_host = Some(host);
+    }
+
+    let mut alpha_f32 = vec![0.0f32; pixels];
+    // SAFETY: `d_alpha` holds at least `pixels` f32s written by the kernel above.
+    unsafe {
+        rt.memcpy(
+            alpha_f32.as_mut_ptr() as *mut c_void,
+            d_alpha.as_ptr(),
+            pixels * 4,
+            MEMCPY_DEVICE_TO_HOST,
+        )
+    }
+    .map_err(map_cuda)?;
+
+    // Every DeviceBuf drops here (and on every early-return above), freeing device memory exactly
+    // once through the RAII runtime wrapper.
+
+    let alpha_u8 = quantize_alpha(&alpha_f32);
+    let alpha_png_bytes = encode_alpha_l8_png(&alpha_u8, w, h)?;
+    let rgba_png_bytes = match &rgba_host {
+        Some(buf) => Some(encode_rgba8_png(buf, w, h)?),
+        None => None,
+    };
+    let fg_fraction = fg_fraction(&alpha_f32);
+
+    Ok(Ben3MattingResponse {
+        width: w,
+        height: h,
+        best_hypothesis,
+        alpha_f32,
+        alpha_png_bytes,
+        rgba_png_bytes,
+        fg_fraction,
+        wall_ms: started.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(image_bytes: Vec<u8>) -> Ben3MattingRequest {
+        Ben3MattingRequest {
+            image_bytes,
+            model_path: None,
+            refine_guided: false,
+            estimate_fg_ml: false,
+            output_rgba_png: false,
+        }
+    }
+
+    #[test]
+    fn ben3_request_rejects_empty_image_bytes() {
+        assert!(matches!(
+            req(vec![]).validate(),
+            Err(ServiceError::InvalidRequest(_))
+        ));
+        assert!(req(vec![1, 2, 3]).validate().is_ok());
+    }
+
+    #[test]
+    fn ben3_frame_dim_bounds_are_fail_closed() {
+        // Zero dims rejected.
+        assert!(validate_ben3_frame_dims(0, 10).is_err());
+        assert!(validate_ben3_frame_dims(10, 0).is_err());
+        // Per-side bound.
+        assert!(validate_ben3_frame_dims(BEN3_MAX_FRAME_DIM + 1, 10).is_err());
+        assert!(validate_ben3_frame_dims(10, BEN3_MAX_FRAME_DIM + 1).is_err());
+        // Total pixel budget: 8192x8192 = 67.1M px > 16M cap.
+        assert!(validate_ben3_frame_dims(8192, 8192).is_err());
+        // Exactly at the caps succeeds and returns the exact pixel count.
+        assert_eq!(
+            validate_ben3_frame_dims(4096, 4096).expect("4096^2 == 16M px"),
+            4096 * 4096
+        );
+        assert_eq!(
+            validate_ben3_frame_dims(64, 64).expect("small frame"),
+            64 * 64
+        );
+    }
+
+    #[test]
+    fn ben3_status_codes_map_cleanly() {
+        assert_eq!(
+            ben3_status_msg(FDIT_BEN3_ERR_ARG),
+            "invalid argument (NULL / out-of-range)"
+        );
+        assert_eq!(
+            ben3_status_msg(FDIT_BEN3_ERR_CUDA),
+            "CUDA runtime / cuBLASLt failure"
+        );
+        assert_eq!(
+            ben3_status_msg(FDIT_BEN3_ERR_LOAD),
+            "safetensors open/parse/shape failure"
+        );
+        assert_eq!(
+            ben3_status_msg(FDIT_BEN3_ERR_OOM),
+            "host or device allocation failure"
+        );
+        assert_eq!(ben3_status_msg(-99), "unknown error");
+    }
+
+    #[test]
+    fn resolve_ben3_prefers_explicit_then_env() {
+        // Explicit override always wins (even with no env var set).
+        let aux = AuxPaths {
+            ben3_path: Some("/explicit/ben3_base.safetensors".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            aux.resolve_ben3().as_deref(),
+            Some("/explicit/ben3_base.safetensors")
+        );
+
+        // Env fallback when no explicit path is registered. `set_var` is unsafe under edition 2024;
+        // scoped to this single test and removed again so parallel tests never observe it.
+        let aux_empty = AuxPaths::default();
+        // SAFETY: test-local process env mutation; removed before the test returns.
+        unsafe {
+            std::env::set_var("FERRITE_BEN3_MODEL", "/env/ben3_base.safetensors");
+        }
+        assert_eq!(
+            aux_empty.resolve_ben3().as_deref(),
+            Some("/env/ben3_base.safetensors")
+        );
+        // SAFETY: restores the pre-test environment state.
+        unsafe {
+            std::env::remove_var("FERRITE_BEN3_MODEL");
+        }
+        assert_eq!(AuxPaths::default().resolve_ben3(), None);
+    }
+
+    #[test]
+    fn quantize_alpha_clamps_and_rounds() {
+        let a = vec![0.0f32, 0.4, 0.5, 1.0, -1.0, 2.0, f32::NAN];
+        assert_eq!(quantize_alpha(&a), vec![0, 102, 128, 255, 0, 255, 0]);
+    }
+
+    #[test]
+    fn fg_fraction_counts_half_threshold_and_handles_empty() {
+        assert_eq!(fg_fraction(&[]), 0.0);
+        let a = vec![0.0f32, 0.4, 0.5, 1.0];
+        assert!((fg_fraction(&a) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn encode_alpha_l8_png_roundtrips() {
+        let alpha: Vec<u8> = vec![0, 85, 170, 255];
+        let png = encode_alpha_l8_png(&alpha, 2, 2).expect("L8 PNG encode");
+        let img = image::load_from_memory(&png).expect("PNG decode");
+        assert_eq!(img.color(), image::ColorType::L8);
+        assert_eq!(img.to_luma8().into_raw(), alpha);
+        // Wrong buffer length is rejected without panicking.
+        assert!(encode_alpha_l8_png(&alpha[..3], 2, 2).is_err());
+    }
+
+    #[test]
+    fn encode_rgba8_png_roundtrips() {
+        let rgba: Vec<u8> = vec![10, 20, 30, 255, 200, 100, 50, 128, 0, 0, 0, 0, 7, 7, 7, 255];
+        let png = encode_rgba8_png(&rgba, 2, 2).expect("RGBA PNG encode");
+        let img = image::load_from_memory(&png).expect("PNG decode");
+        assert_eq!(img.color(), image::ColorType::Rgba8);
+        assert_eq!(img.to_rgba8().into_raw(), rgba);
+        // Wrong buffer length is rejected without panicking.
+        assert!(encode_rgba8_png(&rgba[..15], 2, 2).is_err());
+    }
 }

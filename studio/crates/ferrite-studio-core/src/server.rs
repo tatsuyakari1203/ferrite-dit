@@ -12,6 +12,7 @@
 //! - `POST /api/recipe/export`
 //! - `POST /api/recipe/import`
 //! - `POST /api/export`
+//! - `POST /api/matting/ben3`
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -24,8 +25,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::{
-    ClassifyRequest, DarkroomPreviewRequest, ExportImageRequest, LoraDryRunRequest,
-    LoraFoldRequest, RecipeExportRequest, RecipeImportRequest, StudioService,
+    Ben3MattingRequest, ClassifyRequest, DarkroomPreviewRequest, ExportImageRequest,
+    LoraDryRunRequest, LoraFoldRequest, RecipeExportRequest, RecipeImportRequest, StudioService,
     recipe::FerriteRecipe,
 };
 
@@ -485,6 +486,13 @@ fn dispatch(
         },
         ("POST", "/api/export") => match parse_body::<ExportImageRequest>(body) {
             Ok(req) => match svc.export_image(&req) {
+                Ok(resp) => (200, "OK", json!(resp)),
+                Err(e) => (400, "Bad Request", json!({"error": e.to_string()})),
+            },
+            Err(e) => e,
+        },
+        ("POST", "/api/matting/ben3") => match parse_body::<Ben3MattingRequest>(body) {
+            Ok(req) => match svc.matting_ben3(req) {
                 Ok(resp) => (200, "OK", json!(resp)),
                 Err(e) => (400, "Bad Request", json!({"error": e.to_string()})),
             },

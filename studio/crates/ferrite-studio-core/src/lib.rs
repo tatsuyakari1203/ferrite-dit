@@ -33,6 +33,9 @@ use crate::recipe::{
 use crate::shot_store::{ShotStore, StoredShot};
 use crate::tokenizer::{PromptTemplate, TokenizerBridge, TokenizerMode};
 
+/// Wave FD-W11d PramaLLC/BEN3 foreground-matting DTOs (defined in [`crate::pipeline`]).
+pub use crate::pipeline::{Ben3MattingRequest, Ben3MattingResponse};
+
 pub const STUDIO_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Built-in model preset metadata displayed in the TopBar model picker.
@@ -1494,6 +1497,46 @@ impl StudioService {
             ..
         } = &mut *st;
         pipeline::run_depth_bokeh(engine, gpu_session, aux_paths, shot_store, req, seq)
+    }
+
+    /// Register the PramaLLC/BEN3 matting checkpoint path (Wave FD-W11d; overrides
+    /// `FERRITE_BEN3_MODEL`). Recovers from mutex poisoning instead of panicking.
+    pub fn register_ben3_path(&self, path: String) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.aux_paths.ben3_path = Some(path);
+    }
+
+    /// Currently registered PramaLLC/BEN3 matting checkpoint override (if any).
+    pub fn ben3_path(&self) -> Option<String> {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.aux_paths.ben3_path.clone()
+    }
+
+    /// Run REAL PramaLLC/BEN3 foreground matting (Wave FD-W11d): decode `req.image_bytes` to sRGB
+    /// [0,1] f32 (no double-gamma), run DINOv3+DPT inference through the resident BEN3 handle and
+    /// return the best-hypothesis alpha matte (+ optional guided-refine / MLFE cutout RGBA PNG).
+    /// Fail-closed on invalid params / missing checkpoints — never panics.
+    pub fn matting_ben3(
+        &self,
+        req: Ben3MattingRequest,
+    ) -> Result<Ben3MattingResponse, ServiceError> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ServiceState {
+            engine,
+            gpu_session,
+            aux_paths,
+            ..
+        } = &mut *st;
+        pipeline::run_ben3_matting(engine, gpu_session, aux_paths, &req)
     }
 }
 
