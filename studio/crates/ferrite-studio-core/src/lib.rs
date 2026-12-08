@@ -1546,4 +1546,41 @@ mod tests {
         assert_eq!((h3.default_width, h3.default_height), (2048, 2048));
         assert_eq!(h3.min_recommended_px, Some(2048 * 2048));
     }
+
+    #[test]
+    fn w6b3b_recipe_round_trip_through_service_export_import() {
+        let svc = StudioService::with_engine(DynamicEngine::offline("no dll"));
+        let dir = std::env::temp_dir().join(format!("ferrite-w6b3b-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("w6b3b.ferrite.json");
+        let recipe = FerriteRecipe {
+            steps: 8,
+            advanced: crate::recipe::AdvancedSettings {
+                sampler: crate::recipe::SamplerKind::HeunPp,
+                scheduler: crate::recipe::SchedulerKind::Gits,
+                step_cache_mode: crate::recipe::StepCacheMode::Magcache,
+                ..Default::default()
+            },
+            kv_cache_save_path: Some("/tmp/out.fditkv".into()),
+            ref_images: vec!["/tmp/ref.png".into()],
+            ..Default::default()
+        };
+        let resp = svc
+            .export_image(&ExportImageRequest {
+                format: ExportFormat::RecipeJson,
+                out_path: out.to_string_lossy().into_owned(),
+                recipe: recipe.clone(),
+                shot_id: None,
+            })
+            .expect("export recipe");
+        assert!(resp.ok);
+        let loaded = svc
+            .import_recipe(&RecipeImportRequest {
+                json: None,
+                path: Some(out.to_string_lossy().into_owned()),
+            })
+            .expect("re-import");
+        assert_eq!(loaded, recipe);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
