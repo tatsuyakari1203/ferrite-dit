@@ -33,6 +33,11 @@
 #include "fdit_pinned_ring.hpp"
 #include "fdit_safetensors.hpp"
 
+#ifdef __linux__
+  #include <sys/mman.h>
+  #include <unistd.h>
+#endif
+
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -54,6 +59,23 @@
 #include <vector>
 
 namespace {
+
+#ifdef __linux__
+/* Best-effort page-cache eviction of [lo,hi) inside an mmap region. Start is rounded UP
+ * and end rounded DOWN to page boundaries so adjacent unread tensors sharing a boundary
+ * page are never evicted prematurely. */
+static void fdit_madvise_dontneed_range(const void* mmap_base, uint64_t lo, uint64_t hi) {
+    if (!mmap_base || hi <= lo) return;
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    const uint64_t psm = (ps > 0) ? static_cast<uint64_t>(ps) : 4096u;
+    const uint64_t start = ((lo + psm - 1u) / psm) * psm; /* round UP */
+    const uint64_t end   = (hi / psm) * psm;              /* round DOWN */
+    if (end <= start) return;
+    const uint8_t* base_u8 = static_cast<const uint8_t*>(mmap_base);
+    (void)::madvise(reinterpret_cast<void*>(const_cast<uint8_t*>(base_u8 + start)),
+                    static_cast<size_t>(end - start), MADV_DONTNEED);
+}
+#endif
 
 constexpr int32_t kHidden        = 5376;
 constexpr int32_t kTextDim       = 5120;
@@ -2402,8 +2424,26 @@ FDIT_API int32_t fdit_minimax_h3_dit_create(
                 }
                 dit->resident_dev[static_cast<size_t>(i)] = dp;
                 res_vram += blk_b;
+#ifdef __linux__
+                /* Block now lives in GPU resident VRAM: drop its source page-cache pages.
+                 * Streamed blocks (i >= res_n) are NEVER evicted here. */
+                {
+                    const std::string bprefix = "blocks." + std::to_string(i) + ".";
+                    for (const auto& kv : tm) {
+                        if (kv.first.compare(0, bprefix.size(), bprefix) != 0) continue;
+                        /* Per-tensor range only: never span non-contiguous gaps. */
+                        fdit_madvise_dontneed_range(mf.data, db + kv.second.begin, db + kv.second.end);
+                    }
+                }
+#endif
             }
         }
+#ifdef __linux__
+        if (res_n == n_layers) {
+            /* Full resident upload finished (streaming == false): drop all page-cache pages. */
+            (void)::madvise(const_cast<void*>(static_cast<const void*>(mf.data)), mf.size, MADV_DONTNEED);
+        }
+#endif
 
         size_t st_vram = 0u;
         if (res_n < n_layers) {
