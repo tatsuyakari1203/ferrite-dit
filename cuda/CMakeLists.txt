@@ -100,9 +100,13 @@ add_executable(test_zimage tests/test_zimage.cu)
 target_link_libraries(test_zimage PRIVATE ferrite_dit CUDA::cudart)
 if(MSVC)
   target_compile_definitions(test_zimage PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
-  target_compile_options(test_zimage PRIVATE /W4 /EHsc /utf-8)
+  target_compile_options(test_zimage PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:/W4 /EHsc /utf-8>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/W4,/utf-8>)
 else()
-  target_compile_options(test_zimage PRIVATE -Wall -Wextra)
+  target_compile_options(test_zimage PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
 endif()
 if(UNIX)
   set_target_properties(test_fwht256 ferrite_dit_cli test_samplers test_optical_v4 test_face_roi test_zimage PROPERTIES BUILD_RPATH "$ORIGIN")
