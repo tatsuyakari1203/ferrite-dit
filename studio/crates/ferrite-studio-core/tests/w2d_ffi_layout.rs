@@ -9,7 +9,7 @@ use ferrite_studio_core::ffi::{
     DynamicEngine, FDIT_CONCEPT_MAX_CONCEPTS, FDIT_CONCEPT_MAX_DETACHED_TOK,
     FDIT_CONCEPT_MODE_DETACHED, FDIT_CONCEPT_MODE_PROMPT_SPANS, FDIT_CONCEPT_NORM_MEAN,
     FDIT_CONCEPT_NORM_MINMAX, FDIT_CONCEPT_NORM_RAW_SUM, FditConceptConfig, FditConceptStats,
-    FditDecFlowConfig, FditFcEditConfig, FditOtToneCurveConfig,
+    FditDecFlowConfig, FditFcEditConfig, FditHelmlabGradeConfig, FditOtToneCurveConfig,
 };
 
 // ---------------------------------------------------------------------------
@@ -185,10 +185,16 @@ fn w2d_ot_tone_curve_config_layout() {
     assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, num_knots), 0);
     assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, eps_density), 4);
     assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, eps_ratio), 8);
-    assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, residual_bound), 12);
+    assert_eq!(
+        std::mem::offset_of!(FditOtToneCurveConfig, residual_bound),
+        12
+    );
     assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, interp_mode), 16);
     assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, color_mode), 20);
-    assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, input_is_linear), 24);
+    assert_eq!(
+        std::mem::offset_of!(FditOtToneCurveConfig, input_is_linear),
+        24
+    );
     assert_eq!(std::mem::offset_of!(FditOtToneCurveConfig, strength), 28);
 
     // CPU defaults mirror fdit_ot_tone_curve_default_config exactly.
@@ -199,6 +205,55 @@ fn w2d_ot_tone_curve_config_layout() {
     assert_eq!(cfg.residual_bound, 0.15);
     assert_eq!(cfg.interp_mode, 1);
     assert_eq!(cfg.color_mode, 0);
+    assert_eq!(cfg.input_is_linear, 0);
+    assert_eq!(cfg.strength, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Wave FD-W14c: `FditHelmlabGradeConfig` (fdit_helmlab.h) layout lock-down.
+//    Pure-C11 config: 8 fields, sizeof = 32 B, alignof = 4 B.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn w2d_helmlab_grade_config_layout() {
+    assert_eq!(std::mem::size_of::<FditHelmlabGradeConfig>(), 32);
+    assert_eq!(std::mem::align_of::<FditHelmlabGradeConfig>(), 4);
+
+    assert_eq!(
+        std::mem::offset_of!(FditHelmlabGradeConfig, lightness_shift),
+        0
+    );
+    assert_eq!(std::mem::offset_of!(FditHelmlabGradeConfig, contrast), 4);
+    assert_eq!(
+        std::mem::offset_of!(FditHelmlabGradeConfig, chroma_scale),
+        8
+    );
+    assert_eq!(
+        std::mem::offset_of!(FditHelmlabGradeConfig, hue_rotate_deg),
+        12
+    );
+    assert_eq!(
+        std::mem::offset_of!(FditHelmlabGradeConfig, shadow_lift),
+        16
+    );
+    assert_eq!(
+        std::mem::offset_of!(FditHelmlabGradeConfig, highlight_roll),
+        20
+    );
+    assert_eq!(
+        std::mem::offset_of!(FditHelmlabGradeConfig, input_is_linear),
+        24
+    );
+    assert_eq!(std::mem::offset_of!(FditHelmlabGradeConfig, strength), 28);
+
+    // CPU defaults mirror fdit_helmlab_grade_default_config exactly.
+    let cfg = FditHelmlabGradeConfig::default();
+    assert_eq!(cfg.lightness_shift, 0.0);
+    assert_eq!(cfg.contrast, 1.0);
+    assert_eq!(cfg.chroma_scale, 1.0);
+    assert_eq!(cfg.hue_rotate_deg, 0.0);
+    assert_eq!(cfg.shadow_lift, 0.0);
+    assert_eq!(cfg.highlight_roll, 0.0);
     assert_eq!(cfg.input_is_linear, 0);
     assert_eq!(cfg.strength, 1.0);
 }

@@ -11,7 +11,8 @@
 //! - `cuda/include/fdit_alpha_decoder.h` (16 exports: AlphaAnything RGBA decoder, E1-c Germer MLFE v2 foreground unmixing, He Guided Filter refine, RGBA packers)
 //! - `cuda/include/fdit_optical_latents.h` (6 Wave 2-D exports: zero-pollution `FditFlux3Engine` ConceptAttention probe wiring)
 //! - `cuda/include/fdit_depth.h` (6 exports: MoGe-2 metric depth/normal engine + physical linear-light optical bokeh)
-//! - `cuda/include/fdit_ben3.h` (4 exports: PramaLLC/BEN3 DINOv3 ViT-B/16 + DPT multi-hypothesis matting; 266 total)
+//! - `cuda/include/fdit_ben3.h` (4 exports: PramaLLC/BEN3 DINOv3 ViT-B/16 + DPT multi-hypothesis matting)
+//! - `cuda/include/fdit_helmlab.h` (7 exports: Helmlab 2026 Spec Rev 1 FP64 metric/gen transforms, ΔE map, GenSpace grading; 273 total)
 //!
 //! Optional extension groups are resolved individually via capability flags (`EngineCapabilities`),
 //! so partial DLL builds degrade gracefully without crashing.
@@ -1699,6 +1700,41 @@ impl Default for FditOtToneCurveConfig {
     }
 }
 
+// ---- Exact #[repr(C)] struct mirroring fdit_helmlab.h (Wave FD-W14c Helmlab) ----
+
+/// Pure-C11 perceptual grading config mirroring `FditHelmlabGradeConfig` in
+/// `cuda/include/fdit_helmlab.h` byte-for-byte (8 fields, sizeof = 32, alignof = 4).
+/// Defaults via `fdit_helmlab_grade_default_config`: lightness_shift=0.0f, contrast=1.0f,
+/// chroma_scale=1.0f, hue_rotate_deg=0.0f, shadow_lift=0.0f, highlight_roll=0.0f,
+/// input_is_linear=0 (sRGB), strength=1.0f.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditHelmlabGradeConfig {
+    pub lightness_shift: f32,
+    pub contrast: f32,
+    pub chroma_scale: f32,
+    pub hue_rotate_deg: f32,
+    pub shadow_lift: f32,
+    pub highlight_roll: f32,
+    pub input_is_linear: i32,
+    pub strength: f32,
+}
+
+impl Default for FditHelmlabGradeConfig {
+    fn default() -> Self {
+        Self {
+            lightness_shift: 0.0,
+            contrast: 1.0,
+            chroma_scale: 1.0,
+            hue_rotate_deg: 0.0,
+            shadow_lift: 0.0,
+            highlight_roll: 0.0,
+            input_is_linear: 0,
+            strength: 1.0,
+        }
+    }
+}
+
 // ---- Exact #[repr(C)] structs mirroring fdit_edit_ops.h ----
 
 #[repr(C)]
@@ -2585,8 +2621,7 @@ pub struct OpticalV4Symbols {
         *mut FditOpticalRubric,
     ) -> i32,
     pub ot_tone_curve_default_config: unsafe extern "C" fn(*mut FditOtToneCurveConfig),
-    pub ot_tone_curve_build_knots_f32:
-        unsafe extern "C" fn(*const f32, i32, f32, *mut f32) -> i32,
+    pub ot_tone_curve_build_knots_f32: unsafe extern "C" fn(*const f32, i32, f32, *mut f32) -> i32,
     pub ot_tone_curve_rgb_f32: unsafe extern "C" fn(
         *const f32,
         *mut f32,
@@ -2598,6 +2633,22 @@ pub struct OpticalV4Symbols {
         i32,
         *const f32,
         *const FditOtToneCurveConfig,
+        CudaStream,
+    ) -> i32,
+    pub helmlab_metric_xyz_to_lab_f64: unsafe extern "C" fn(*const f64, *mut f64, i64) -> i32,
+    pub helmlab_metric_lab_to_xyz_f64: unsafe extern "C" fn(*const f64, *mut f64, i64) -> i32,
+    pub helmlab_gen_xyz_to_lab_f64: unsafe extern "C" fn(*const f64, *mut f64, i64) -> i32,
+    pub helmlab_gen_lab_to_xyz_f64: unsafe extern "C" fn(*const f64, *mut f64, i64) -> i32,
+    pub helmlab_delta_e_rgb_f32:
+        unsafe extern "C" fn(*const f32, *const f32, *mut f32, i32, i32, i32, CudaStream) -> i32,
+    pub helmlab_grade_default_config: unsafe extern "C" fn(*mut FditHelmlabGradeConfig),
+    pub helmlab_gen_grade_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const f32,
+        *const FditHelmlabGradeConfig,
         CudaStream,
     ) -> i32,
 }
@@ -3777,9 +3828,15 @@ unsafe fn probe_optical_v4(lib: &Library) -> Option<OpticalV4Symbols> {
             apply_f32: load_sym(lib, b"fdit_darkroom_optical_v4_f32\0")?,
             rubric_eval_rgb_f32: load_sym(lib, b"fdit_optical_rubric_eval_rgb_f32\0")?,
             ot_tone_curve_default_config: load_sym(lib, b"fdit_ot_tone_curve_default_config\0")?,
-            ot_tone_curve_build_knots_f32:
-                load_sym(lib, b"fdit_ot_tone_curve_build_knots_f32\0")?,
+            ot_tone_curve_build_knots_f32: load_sym(lib, b"fdit_ot_tone_curve_build_knots_f32\0")?,
             ot_tone_curve_rgb_f32: load_sym(lib, b"fdit_ot_tone_curve_rgb_f32\0")?,
+            helmlab_metric_xyz_to_lab_f64: load_sym(lib, b"fdit_helmlab_metric_xyz_to_lab_f64\0")?,
+            helmlab_metric_lab_to_xyz_f64: load_sym(lib, b"fdit_helmlab_metric_lab_to_xyz_f64\0")?,
+            helmlab_gen_xyz_to_lab_f64: load_sym(lib, b"fdit_helmlab_gen_xyz_to_lab_f64\0")?,
+            helmlab_gen_lab_to_xyz_f64: load_sym(lib, b"fdit_helmlab_gen_lab_to_xyz_f64\0")?,
+            helmlab_delta_e_rgb_f32: load_sym(lib, b"fdit_helmlab_delta_e_rgb_f32\0")?,
+            helmlab_grade_default_config: load_sym(lib, b"fdit_helmlab_grade_default_config\0")?,
+            helmlab_gen_grade_rgb_f32: load_sym(lib, b"fdit_helmlab_gen_grade_rgb_f32\0")?,
         })
     }
 }

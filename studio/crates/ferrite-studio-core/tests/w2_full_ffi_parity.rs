@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (266/266, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (273/273, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_266_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_273_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,8 +87,8 @@ fn all_266_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 266,
-        "expected exactly 266 FDIT_API fdit_* declarations across headers"
+        total, 273,
+        "expected exactly 273 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
 }
@@ -159,8 +159,8 @@ fn wave_w14a_decflow_symbols_bound_and_config_layout_exact() {
     );
 
     // Header-parsed parity checklist: all symbols are declared in fdit_samplers.h.
-    let header = fs::read_to_string(include_dir().join("fdit_samplers.h"))
-        .expect("read fdit_samplers.h");
+    let header =
+        fs::read_to_string(include_dir().join("fdit_samplers.h")).expect("read fdit_samplers.h");
     let declared: Vec<String> = fdit_api_names(&header);
     for name in expected {
         assert!(
@@ -203,7 +203,10 @@ fn wave_w13b_ot_tone_curve_symbols_bound_and_config_layout_exact() {
             duplicated.push(format!("{name} x{hits}"));
         }
     }
-    assert!(missing.is_empty(), "unbound OT tone-curve symbols: {missing:?}");
+    assert!(
+        missing.is_empty(),
+        "unbound OT tone-curve symbols: {missing:?}"
+    );
     assert!(
         duplicated.is_empty(),
         "duplicate/stale OT tone-curve bindings: {duplicated:?}"
@@ -232,6 +235,66 @@ fn wave_w13b_ot_tone_curve_symbols_bound_and_config_layout_exact() {
     assert_eq!(offset_of!(FditOtToneCurveConfig, color_mode), 20);
     assert_eq!(offset_of!(FditOtToneCurveConfig, input_is_linear), 24);
     assert_eq!(offset_of!(FditOtToneCurveConfig, strength), 28);
+}
+
+#[test]
+fn wave_w14c_helmlab_symbols_bound_and_config_layout_exact() {
+    // Wave FD-W14c: all seven `fdit_helmlab_*` exports from fdit_helmlab.h must be bound.
+    let src = ffi_source();
+    let expected = [
+        "fdit_helmlab_metric_xyz_to_lab_f64",
+        "fdit_helmlab_metric_lab_to_xyz_f64",
+        "fdit_helmlab_gen_xyz_to_lab_f64",
+        "fdit_helmlab_gen_lab_to_xyz_f64",
+        "fdit_helmlab_delta_e_rgb_f32",
+        "fdit_helmlab_grade_default_config",
+        "fdit_helmlab_gen_grade_rgb_f32",
+    ];
+    let mut missing: Vec<String> = Vec::new();
+    let mut duplicated: Vec<String> = Vec::new();
+    for name in expected {
+        let needle = format!("b\"{name}\\0\"");
+        let hits = src.matches(&needle).count();
+        if hits == 0 {
+            missing.push(name.to_string());
+        } else if hits > 1 {
+            duplicated.push(format!("{name} x{hits}"));
+        }
+    }
+    assert!(missing.is_empty(), "unbound Helmlab symbols: {missing:?}");
+    assert!(
+        duplicated.is_empty(),
+        "duplicate/stale Helmlab bindings: {duplicated:?}"
+    );
+
+    // Header-parsed parity checklist: all symbols are declared in fdit_helmlab.h.
+    let header =
+        fs::read_to_string(include_dir().join("fdit_helmlab.h")).expect("read fdit_helmlab.h");
+    let declared: Vec<String> = fdit_api_names(&header);
+    assert_eq!(
+        declared.len(),
+        7,
+        "fdit_helmlab.h must declare exactly 7 FDIT_API exports"
+    );
+    for name in expected {
+        assert!(
+            declared.iter().any(|d| d == name),
+            "'{}' missing from fdit_helmlab.h FDIT_API checklist",
+            name
+        );
+    }
+
+    // #[repr(C)] layout contract for FditHelmlabGradeConfig (pure-C11, pointer-free).
+    assert_eq!(size_of::<FditHelmlabGradeConfig>(), 32);
+    assert_eq!(align_of::<FditHelmlabGradeConfig>(), 4);
+    assert_eq!(offset_of!(FditHelmlabGradeConfig, lightness_shift), 0);
+    assert_eq!(offset_of!(FditHelmlabGradeConfig, contrast), 4);
+    assert_eq!(offset_of!(FditHelmlabGradeConfig, chroma_scale), 8);
+    assert_eq!(offset_of!(FditHelmlabGradeConfig, hue_rotate_deg), 12);
+    assert_eq!(offset_of!(FditHelmlabGradeConfig, shadow_lift), 16);
+    assert_eq!(offset_of!(FditHelmlabGradeConfig, highlight_roll), 20);
+    assert_eq!(offset_of!(FditHelmlabGradeConfig, input_is_linear), 24);
+    assert_eq!(offset_of!(FditHelmlabGradeConfig, strength), 28);
 }
 
 #[test]
