@@ -3288,4 +3288,284 @@ FDIT_API int32_t fdit_fcedit_step_f32(
     }
 }
 
+/* ======================================================================== */
+/* Wave FD-W14a — DecFlowEdit (arXiv:2609.34237): Self-Localized Flow-Based   */
+/* Image Editing via Guidance Decoupling. Zero-dependency pure-CUDA           */
+/* latent-space primitives on CHW FP32 [C, H, W]. All kernels below are       */
+/* grid-stride loops with zero dynamic shared memory and zero per-thread      */
+/* local arrays -> STACK:0 LOCAL:0 across sm_80/86/89/120.                    */
+/* ======================================================================== */
+
+static bool decflow_cfg_valid(const FditDecFlowConfig* cfg) {
+    if (!cfg || cfg->reserved != 0) return false;
+    if (!std::isfinite(cfg->q_lo) || !std::isfinite(cfg->q_hi) || !std::isfinite(cfg->tau) ||
+        !std::isfinite(cfg->sharpness) || !std::isfinite(cfg->lambda_bg) || !std::isfinite(cfg->eps)) {
+        return false;
+    }
+    /* NaN-safe range checks (any comparison with NaN is false -> reject). */
+    if (!(cfg->q_lo >= 0.0f && cfg->q_lo < 0.5f)) return false;
+    if (!(cfg->q_hi > cfg->q_lo && cfg->q_hi <= 1.0f)) return false;
+    if (!(cfg->tau >= 0.0f && cfg->tau <= 1.0f)) return false;
+    if (!(cfg->sharpness > 0.0f)) return false;
+    if (!(cfg->lambda_bg >= 0.0f && cfg->lambda_bg <= 1.0f)) return false;
+    if (cfg->blur_radius < 0 || cfg->blur_radius > 8) return false;
+    if (!(cfg->eps > 0.0f)) return false;
+    return true;
+}
+
+/* Overflow-safe dimension -> byte-size conversion (dims strictly positive). */
+static bool decflow_dims_to_bytes(int32_t channels, int32_t height, int32_t width,
+                                  size_t& chw_bytes, size_t& hw_bytes) {
+    const int64_t ch = static_cast<int64_t>(channels);
+    const int64_t h  = static_cast<int64_t>(height);
+    const int64_t w  = static_cast<int64_t>(width);
+    if (ch > std::numeric_limits<int64_t>::max() / h) return false;
+    const int64_t chw = ch * h;
+    if (chw > std::numeric_limits<int64_t>::max() / w) return false;
+    const int64_t n_chw = chw * w;
+    if (!check_n_bytes(n_chw, sizeof(float), chw_bytes)) return false;
+    const int64_t n_hw = h * w;                      /* <= (2^31-1)^2 < 2^62: safe */
+    return check_n_bytes(n_hw, sizeof(float), hw_bytes);
+}
+
+/* Separable clamp-to-edge box smooth in FP64: horizontal pass along W then
+ * vertical pass along H, window [i-r, i+r] clamped, mean = sum * 1/(2r+1).
+ * r <= 0 is the identity. Host-side deterministic reference path feeding both
+ * the GPU mask kernel (via a temp upload) and the quantile computation. */
+static void decflow_box_smooth_host(const float* e_in, double* a_out,
+                                    int32_t height, int32_t width, int32_t r) {
+    const int64_t hw = static_cast<int64_t>(height) * static_cast<int64_t>(width);
+    if (r <= 0) {
+        for (int64_t i = 0; i < hw; ++i) a_out[static_cast<size_t>(i)] = static_cast<double>(e_in[static_cast<size_t>(i)]);
+        return;
+    }
+    std::vector<double> tmp(static_cast<size_t>(hw));
+    const double inv_win = 1.0 / static_cast<double>(2 * r + 1);
+    for (int32_t y = 0; y < height; ++y) {           /* horizontal pass */
+        const int64_t row = static_cast<int64_t>(y) * static_cast<int64_t>(width);
+        for (int32_t x = 0; x < width; ++x) {
+            double s = 0.0;
+            for (int32_t k = -r; k <= r; ++k) {
+                int32_t xx = x + k; if (xx < 0) xx = 0; else if (xx >= width) xx = width - 1;
+                s += static_cast<double>(e_in[static_cast<size_t>(row + xx)]);
+            }
+            tmp[static_cast<size_t>(row + x)] = s * inv_win;
+        }
+    }
+    for (int32_t y = 0; y < height; ++y) {           /* vertical pass */
+        const int64_t row = static_cast<int64_t>(y) * static_cast<int64_t>(width);
+        for (int32_t x = 0; x < width; ++x) {
+            double s = 0.0;
+            for (int32_t k = -r; k <= r; ++k) {
+                int32_t yy = y + k; if (yy < 0) yy = 0; else if (yy >= height) yy = height - 1;
+                s += tmp[static_cast<size_t>(yy) * static_cast<int64_t>(width) + static_cast<size_t>(x)];
+            }
+            a_out[static_cast<size_t>(row + x)] = s * inv_win;
+        }
+    }
+}
+
+/* Exact deterministic linear-interpolated empirical quantile of a sorted vector:
+ * pos = q*(N-1); result interpolates between floor/ceil samples. */
+static double decflow_quantile_sorted(const std::vector<double>& sorted_vals, double q) {
+    const int64_t n = static_cast<int64_t>(sorted_vals.size());
+    if (n <= 0) return 0.0;
+    if (n == 1) return sorted_vals[0];
+    const double pos = q * static_cast<double>(n - 1);
+    const int64_t i0_f = static_cast<int64_t>(std::floor(pos));
+    const int64_t i0 = std::min<int64_t>(std::max<int64_t>(i0_f, 0), n - 1);
+    const double frac = pos - static_cast<double>(i0_f);
+    if (frac > 0.0 && i0 + 1 < n) {
+        return sorted_vals[static_cast<size_t>(i0)]
+             + frac * (sorted_vals[static_cast<size_t>(i0 + 1)] - sorted_vals[static_cast<size_t>(i0)]);
+    }
+    return sorted_vals[static_cast<size_t>(i0)];
+}
+
+static __global__ void decflow_accum_prior_kernel(
+    const float* __restrict__ v_tar, const float* __restrict__ v_src,
+    float* __restrict__ accum, const int64_t n, const int32_t step_idx, const float weight) {
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float d = weight * (v_tar[i] - v_src[i]);
+        accum[i] = (step_idx == 0) ? d : (accum[i] + d);
+    }
+}
+
+static __global__ void decflow_energy_kernel(
+    const float* __restrict__ accum, float* __restrict__ energy,
+    const int32_t channels, const int64_t hw) {
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
+    for (int64_t p = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; p < hw; p += stride) {
+        double acc_sq = 0.0;
+        for (int32_t c = 0; c < channels; ++c) {
+            const double t = static_cast<double>(accum[static_cast<int64_t>(c) * hw + p]);
+            acc_sq += t * t;
+        }
+        energy[p] = static_cast<float>(sqrt(acc_sq)); /* FP64 L2 norm ||accum||_2 across C, FP32 store */
+    }
+}
+
+static __global__ void decflow_mask_kernel(
+    const float* __restrict__ a_smooth, float* __restrict__ mask, const int64_t hw,
+    const float q_lo_emp, const float denom, const float tau, const float sharpness) {
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
+    for (int64_t p = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; p < hw; p += stride) {
+        /* denom > cfg->eps > 0 is guaranteed host-side (degenerate spans take the
+         * uniform-zero-mask path instead of this kernel). */
+        float et = (a_smooth[p] - q_lo_emp) / denom;
+        et = fminf(fmaxf(et, 0.0f), 1.0f);
+        mask[p] = 1.0f / (1.0f + expf((tau - et) / sharpness));   /* sigmoid((et-tau)/s), overflow-safe */
+    }
+}
+
+static __global__ void decflow_apply_update_kernel(
+    float* __restrict__ z_edit, const float* __restrict__ v_tar_cfg,
+    const float* __restrict__ v_src_cfg, const float* __restrict__ mask_hw,
+    const int64_t n, const int64_t hw, const float dt_step, const float lambda_bg) {
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const int64_t p = i % hw;                    /* CHW layout: index = c*hw + p */
+        const float wgt = lambda_bg + (1.0f - lambda_bg) * mask_hw[p];
+        z_edit[i] += dt_step * wgt * (v_tar_cfg[i] - v_src_cfg[i]);
+    }
+}
+
+FDIT_API void fdit_decflow_default_config(FditDecFlowConfig* out_cfg) {
+    if (!out_cfg) return;
+    out_cfg->q_lo       = 0.10f;
+    out_cfg->q_hi       = 0.90f;
+    out_cfg->tau        = 0.50f;
+    out_cfg->sharpness  = 0.10f;
+    out_cfg->lambda_bg  = 0.0f;
+    out_cfg->blur_radius = 1;
+    out_cfg->eps        = 1e-6f;
+    out_cfg->reserved   = 0;
+}
+
+FDIT_API int32_t fdit_decflow_accum_prior_f32(
+    const float* d_v_tar_nocfg, const float* d_v_src_nocfg,
+    float* d_accum_delta_chw,
+    int32_t channels, int32_t height, int32_t width,
+    int32_t step_idx, float weight,
+    cudaStream_t stream) {
+    if (!d_v_tar_nocfg || !d_v_src_nocfg || !d_accum_delta_chw) return -1;
+    if (channels <= 0 || height <= 0 || width <= 0) return -2;
+    if (!std::isfinite(weight) || step_idx < 0) return -2;
+    if (!is_aligned(d_v_tar_nocfg, 4u) || !is_aligned(d_v_src_nocfg, 4u) ||
+        !is_aligned(d_accum_delta_chw, 4u)) return -2;
+    size_t chw_bytes = 0, hw_unused = 0;
+    if (!decflow_dims_to_bytes(channels, height, width, chw_bytes, hw_unused)) return -2;
+    /* Reject every overlap involving the mutable accum buffer; const-const
+     * aliasing (v_tar == v_src) is explicitly allowed. */
+    if (ptr_ranges_overlap(d_accum_delta_chw, chw_bytes, d_v_tar_nocfg, chw_bytes)) return -2;
+    if (ptr_ranges_overlap(d_accum_delta_chw, chw_bytes, d_v_src_nocfg, chw_bytes)) return -2;
+    const int64_t n = static_cast<int64_t>(chw_bytes / sizeof(float));
+    decflow_accum_prior_kernel<<<grid1d(n), 256, 0, stream>>>(
+        d_v_tar_nocfg, d_v_src_nocfg, d_accum_delta_chw, n, step_idx, weight);
+    if (cudaGetLastError() != cudaSuccess) return -4;
+    return 0;
+}
+
+FDIT_API int32_t fdit_decflow_build_mask_f32(
+    const FditDecFlowConfig* cfg,
+    const float* d_accum_delta_chw,
+    float* d_out_energy_hw,
+    float* d_out_mask_hw,
+    int32_t channels, int32_t height, int32_t width,
+    cudaStream_t stream) {
+    if (!cfg || !d_accum_delta_chw || !d_out_energy_hw || !d_out_mask_hw) return -1;
+    if (channels <= 0 || height <= 0 || width <= 0) return -2;
+    if (!decflow_cfg_valid(cfg)) return -2;
+    if (!is_aligned(d_accum_delta_chw, 4u) || !is_aligned(d_out_energy_hw, 4u) ||
+        !is_aligned(d_out_mask_hw, 4u)) return -2;
+    size_t chw_bytes = 0, hw_bytes = 0;
+    if (!decflow_dims_to_bytes(channels, height, width, chw_bytes, hw_bytes)) return -2;
+    const int64_t nhw = static_cast<int64_t>(hw_bytes / sizeof(float));
+    if (nhw > 65536) return -2;                      /* exact host quantile path bound */
+    /* Reject mutable overlaps (outputs vs each other and vs the read input). */
+    if (ptr_ranges_overlap(d_out_energy_hw, hw_bytes, d_out_mask_hw, hw_bytes)) return -2;
+    if (ptr_ranges_overlap(d_out_energy_hw, hw_bytes, d_accum_delta_chw, chw_bytes)) return -2;
+    if (ptr_ranges_overlap(d_out_mask_hw, hw_bytes, d_accum_delta_chw, chw_bytes)) return -2;
+
+    /* 1) FP64-across-C spatial L2 energy -> raw E(x) in d_out_energy_hw. */
+    decflow_energy_kernel<<<grid1d(nhw), 256, 0, stream>>>(
+        d_accum_delta_chw, d_out_energy_hw, channels, nhw);
+    if (cudaGetLastError() != cudaSuccess) return -4;
+
+    /* 2) Bounded host copy of the raw energy: async D2H on the caller stream
+     * followed by an explicit stream sync (no VRAM retention). */
+    std::vector<float> hE(static_cast<size_t>(nhw));
+    if (cudaMemcpyAsync(hE.data(), d_out_energy_hw, hw_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) return -4;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return -4;
+
+    /* 3) FP64 separable box smooth (radius 0 = identity) -> A(x). */
+    std::vector<double> hA(static_cast<size_t>(nhw));
+    decflow_box_smooth_host(hE.data(), hA.data(), height, width, cfg->blur_radius);
+
+    /* 4) Exact linear-interpolated empirical quantiles over the sorted host copy. */
+    std::vector<double> sA(hA);
+    std::sort(sA.begin(), sA.end());
+    const double qlo = decflow_quantile_sorted(sA, static_cast<double>(cfg->q_lo));
+    const double qhi = decflow_quantile_sorted(sA, static_cast<double>(cfg->q_hi));
+
+    /* 5) Degenerate span guard -> uniform 0.0 mask. */
+    if ((qhi - qlo) <= static_cast<double>(cfg->eps)) {
+        if (cudaMemsetAsync(d_out_mask_hw, 0, hw_bytes, stream) != cudaSuccess) return -4;
+        return 0;
+    }
+
+    /* 6) Upload smoothed A to a short-lived temp buffer (stream-ordered free
+     * before return -> 0 B leak), normalize + sigmoid on device. */
+    float* d_a_tmp = nullptr;
+    if (cudaMalloc(&d_a_tmp, hw_bytes) != cudaSuccess) return -4;
+    std::vector<float> hAf(static_cast<size_t>(nhw));
+    for (int64_t i = 0; i < nhw; ++i) hAf[static_cast<size_t>(i)] = static_cast<float>(hA[static_cast<size_t>(i)]);
+    int32_t rc = 0;
+    if (cudaMemcpyAsync(d_a_tmp, hAf.data(), hw_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        rc = -4;
+    } else {
+        const float denom = static_cast<float>(qhi - qlo);   /* > cfg->eps > 0 */
+        decflow_mask_kernel<<<grid1d(nhw), 256, 0, stream>>>(
+            d_a_tmp, d_out_mask_hw, nhw,
+            static_cast<float>(qlo), denom, cfg->tau, cfg->sharpness);
+        if (cudaGetLastError() != cudaSuccess) rc = -4;
+    }
+    /* Drain the caller stream before releasing the temp buffer so a supplied
+     * stream can never race the free (keeps the 0 B leak guarantee exact). */
+    if (rc == 0 && cudaStreamSynchronize(stream) != cudaSuccess) rc = -4;
+    cudaFree(d_a_tmp);
+    return rc;
+}
+
+FDIT_API int32_t fdit_decflow_apply_update_f32(
+    const FditDecFlowConfig* cfg,
+    float* d_z_edit_chw,
+    const float* d_v_tar_cfg, const float* d_v_src_cfg,
+    const float* d_mask_hw,
+    int32_t channels, int32_t height, int32_t width,
+    float dt_step,
+    cudaStream_t stream) {
+    if (!cfg || !d_z_edit_chw || !d_v_tar_cfg || !d_v_src_cfg || !d_mask_hw) return -1;
+    if (channels <= 0 || height <= 0 || width <= 0) return -2;
+    if (!decflow_cfg_valid(cfg)) return -2;
+    if (!std::isfinite(dt_step)) return -2;
+    if (!is_aligned(d_z_edit_chw, 4u) || !is_aligned(d_v_tar_cfg, 4u) ||
+        !is_aligned(d_v_src_cfg, 4u) || !is_aligned(d_mask_hw, 4u)) return -2;
+    size_t chw_bytes = 0, hw_bytes = 0;
+    if (!decflow_dims_to_bytes(channels, height, width, chw_bytes, hw_bytes)) return -2;
+    /* Reject every overlap involving the mutable z_edit buffer; const-const
+     * aliasing among v_tar_cfg / v_src_cfg / mask is explicitly allowed. */
+    if (ptr_ranges_overlap(d_z_edit_chw, chw_bytes, d_v_tar_cfg, chw_bytes)) return -2;
+    if (ptr_ranges_overlap(d_z_edit_chw, chw_bytes, d_v_src_cfg, chw_bytes)) return -2;
+    if (ptr_ranges_overlap(d_z_edit_chw, chw_bytes, d_mask_hw, hw_bytes)) return -2;
+    const int64_t n = static_cast<int64_t>(chw_bytes / sizeof(float));
+    const int64_t nhw = static_cast<int64_t>(hw_bytes / sizeof(float));
+    decflow_apply_update_kernel<<<grid1d(n), 256, 0, stream>>>(
+        d_z_edit_chw, d_v_tar_cfg, d_v_src_cfg, d_mask_hw,
+        n, nhw, dt_step, cfg->lambda_bg);
+    if (cudaGetLastError() != cudaSuccess) return -4;
+    return 0;
+}
+
 } /* extern "C" */

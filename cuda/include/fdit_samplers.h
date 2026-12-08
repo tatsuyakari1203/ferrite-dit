@@ -488,6 +488,85 @@ FDIT_API int32_t fdit_fcedit_step_f32(
     size_t ws_bytes,
     cudaStream_t stream);
 
+/* ==========================================================================
+ * Wave FD-W14a — DecFlowEdit (arXiv:2609.34237, "Self-Localized Flow-Based
+ * Image Editing via Guidance Decoupling"): zero-dependency, pure-CUDA,
+ * STACK:0 LOCAL:0 latent-space primitives on CHW FP32 [C, H, W] latents.
+ * ======================================================================== */
+
+typedef struct FditDecFlowConfig {
+    float   q_lo;            /* lower quantile in [0, 0.5) (default 0.10f) */
+    float   q_hi;            /* upper quantile in (q_lo, 1] (default 0.90f) */
+    float   tau;             /* sigmoid midpoint in [0, 1] (default 0.50f) */
+    float   sharpness;       /* sigmoid scale s > 0 (default 0.10f) */
+    float   lambda_bg;       /* residual background update weight in [0, 1] (default 0.0f) */
+    int32_t blur_radius;     /* optional 2D box/separable spatial smooth radius in [0, 8] (default 1) */
+    float   eps;             /* denominator floor > 0 (default 1e-6f) */
+    int32_t reserved;        /* must be 0 */
+} FditDecFlowConfig;
+
+/* Writes DecFlow defaults into *out_cfg (no-op on NULL):
+ * q_lo=0.10f, q_hi=0.90f, tau=0.50f, sharpness=0.10f, lambda_bg=0.0f,
+ * blur_radius=1, eps=1e-6f, reserved=0. */
+FDIT_API void fdit_decflow_default_config(FditDecFlowConfig* out_cfg);
+
+/* Step 1/3 — guidance-decoupled prior accumulation over CHW:
+ *   step_idx == 0 : accum[i]  = weight * (v_tar_nocfg[i] - v_src_nocfg[i])
+ *   step_idx >  0 : accum[i] += weight * (v_tar_nocfg[i] - v_src_nocfg[i])
+ * Supports const-const aliasing d_v_tar_nocfg == d_v_src_nocfg; rejects any
+ * overlap involving the mutable accum buffer, 4 B misalignment, non-finite
+ * weight, negative step_idx and non-positive dims with -2. 0 B workspace,
+ * CUDA-Graph safe.
+ * Returns: 0 success; -1 NULL arg; -2 invalid args/dims/scalar/overlap/alignment;
+ *          -4 internal CUDA error. */
+FDIT_API int32_t fdit_decflow_accum_prior_f32(
+    const float* d_v_tar_nocfg, const float* d_v_src_nocfg,
+    float* d_accum_delta_chw,
+    int32_t channels, int32_t height, int32_t width,
+    int32_t step_idx, float weight,
+    cudaStream_t stream);
+
+/* Step 2/3 — self-localized edit mask from the accumulated prior delta:
+ *   E(x) = ||accum(:, y, x)||_2 in FP64 across C -> d_out_energy_hw (raw E, FP32);
+ *   A(x) = separable clamp-to-edge box smooth of E with radius cfg->blur_radius
+ *          (FP64 host pass); empirical q_lo/q_hi = exact deterministic
+ *          linear-interpolated quantiles of A over the sorted host copy
+ *          (requires H*W <= 65536); if q_hi - q_lo <= cfg->eps the mask is a
+ *          uniform 0.0 fill; otherwise
+ *     E_tilde = clip((A - q_lo)/max(q_hi - q_lo, eps), 0, 1),
+ *     M(x)    = sigmoid((E_tilde - tau) / sharpness) in [0, 1].
+ * Rejects NULL cfg/buffers (-1); invalid cfg / reserved != 0 / bad dims /
+ * H*W > 65536 / mutable overlaps / 4 B misalignment (-2). The internal temp
+ * buffer is freed before return -> 0 B VRAM leak. d_out_energy_hw receives the
+ * RAW pre-smooth energy E(x).
+ * Returns: 0 success; -1 NULL arg; -2 invalid args/cfg/dims/overlap/alignment;
+ *          -4 internal CUDA error. */
+FDIT_API int32_t fdit_decflow_build_mask_f32(
+    const FditDecFlowConfig* cfg,
+    const float* d_accum_delta_chw,
+    float* d_out_energy_hw,
+    float* d_out_mask_hw,
+    int32_t channels, int32_t height, int32_t width,
+    cudaStream_t stream);
+
+/* Step 3/3 — decoupled masked Euler update in place on z_edit:
+ *   z_edit[c,p] += dt_step * (lambda_bg + (1 - lambda_bg) * M[p])
+ *                 * (v_tar_cfg[c,p] - v_src_cfg[c,p]).
+ * Allows const-const aliasing among the three read-only buffers; rejects any
+ * overlap involving the mutable z_edit buffer, misalignment, invalid cfg and
+ * non-finite dt_step with -2. 0 B workspace, CUDA-Graph safe (pure kernel
+ * launch on the supplied stream).
+ * Returns: 0 success; -1 NULL arg; -2 invalid args/cfg/dims/scalar/overlap/alignment;
+ *          -4 internal CUDA error. */
+FDIT_API int32_t fdit_decflow_apply_update_f32(
+    const FditDecFlowConfig* cfg,
+    float* d_z_edit_chw,
+    const float* d_v_tar_cfg, const float* d_v_src_cfg,
+    const float* d_mask_hw,
+    int32_t channels, int32_t height, int32_t width,
+    float dt_step,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif
