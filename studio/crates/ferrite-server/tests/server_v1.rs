@@ -1869,3 +1869,98 @@ async fn wave_w11d_mcp_matting_ben3_tool_listed_and_validated() {
     let body = r.json();
     assert_eq!(body["result"]["isError"], Value::Bool(true));
 }
+
+// ---------------------------------------------------------------------------
+// Wave FD-W14d: cross-platform graceful shutdown (SIGINT/SIGTERM) + bounded drain guard
+// ---------------------------------------------------------------------------
+
+/// Unix-only: spawn the real `ferrite-server` binary on an ephemeral port, deliver SIGTERM,
+/// and verify it logs the signal, drains gracefully, and exits with code 0 in well under 5s.
+#[cfg(unix)]
+#[test]
+fn unix_sigterm_triggers_graceful_shutdown_and_zero_exit() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+
+    let assets = TempGuard::new("ferrite-server-sigterm-assets");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrite-server"))
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .arg("--asset-dir")
+        .arg(assets.0.display().to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ferrite-server");
+
+    // Stream stderr line-by-line through a helper thread so we can observe the "listening"
+    // announcement without deadlocking on pipe buffers, and keep the full log for assertions.
+    let stderr_pipe = child.stderr.take().expect("piped stderr");
+    let log = Arc::new(std::sync::Mutex::new(String::new()));
+    let log_for_thread = Arc::clone(&log);
+    let reader = std::thread::spawn(move || {
+        let buf_reader = std::io::BufReader::new(stderr_pipe);
+        for line in buf_reader.lines() {
+            let Ok(line) = line else { break };
+            let mut guard = log_for_thread.lock().unwrap();
+            guard.push_str(&line);
+            guard.push('\n');
+        }
+    });
+
+    // Wait until the child announces its bound address (proves startup completed).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if log.lock().unwrap().contains("listening on http://") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "server never announced its listening address"
+        );
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            panic!("server exited before announcing listen address: {status}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Give the runtime a brief moment to install the signal handlers (registration happens on
+    // the first poll of the serve loop, microseconds after the listen line observed above).
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Deliver SIGTERM via the standard `kill(1)` utility — no libc dependency needed.
+    let pid = child.id().to_string();
+    match Command::new("kill").arg("-TERM").arg(&pid).status() {
+        Ok(s) if s.success() => {}
+        other => panic!("failed to deliver SIGTERM to pid {pid}: {other:?}"),
+    }
+
+    // The graceful drain must complete with exit code 0 well within 5s of the signal.
+    let drain_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < drain_deadline,
+            "graceful shutdown did not finish within 5s of SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    reader.join().expect("stderr reader thread");
+    let stderr_text = log.lock().unwrap().clone();
+
+    assert!(
+        status.success(),
+        "SIGTERM must yield exit code 0, got {status} (stderr: {stderr_text})"
+    );
+    assert!(
+        stderr_text.contains("received SIGTERM"),
+        "shutdown log must name the signal: {stderr_text}"
+    );
+    assert!(
+        stderr_text.contains("starting graceful shutdown"),
+        "shutdown log must announce graceful shutdown: {stderr_text}"
+    );
+}

@@ -4,6 +4,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 
@@ -142,8 +143,106 @@ async fn run(cli: Cli) -> Result<(), String> {
     let actual = listener.local_addr().map_err(|e| e.to_string())?;
     eprintln!("ferrite-server listening on http://{actual}");
 
-    let server = axum::serve(listener, app).with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
+    // Bounded graceful-drain guard: `drain_started_rx` resolves once a shutdown signal fires
+    // and axum begins draining in-flight connections. Long-lived SSE/WS streams could otherwise
+    // pin the drain forever, so it is capped at `SHUTDOWN_DRAIN_TIMEOUT`. No tasks are spawned:
+    // whichever branch wins below, everything else is dropped cleanly when `run` returns.
+    let (drain_started_tx, drain_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let sig = shutdown_signal().await;
+        eprintln!("ferrite-server received {sig}, starting graceful shutdown...");
+        // A send error here only means the drain guard already stopped listening (the server
+        // finished or errored first), which is harmless.
+        let _ = drain_started_tx.send(());
     });
-    server.await.map_err(|e| format!("server: {e}"))
+
+    let drain_guard = async {
+        match drain_started_rx.await {
+            Ok(()) => tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT).await,
+            // Sender dropped without a signal ever firing: keep this branch dormant so that
+            // only a real drain timeout can win the race below.
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    tokio::select! {
+        res = server => res.map_err(|e| format!("server: {e}"))?,
+        _ = drain_guard => {
+            return Err(format!(
+                "graceful drain exceeded {}s after shutdown signal",
+                SHUTDOWN_DRAIN_TIMEOUT.as_secs()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Upper bound on how long in-flight connections may take to drain after a shutdown signal
+/// before the process is forced down (long-lived SSE/WS streams could otherwise pin it forever).
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Cross-platform graceful-shutdown trigger: resolves on SIGINT/SIGTERM (Unix) or Ctrl-C
+/// elsewhere and returns the triggering signal's name for logging. Signal registration or
+/// delivery failures are reported loudly via `eprintln!` — never silently swallowed with
+/// `let _ =` and never panicked on with `unwrap()`. As a last resort after a loud diagnostic
+/// we still proceed with the graceful shutdown so the process cannot wedge unresponsive.
+#[cfg(unix)]
+async fn shutdown_signal() -> &'static str {
+    use tokio::signal::unix::{self, SignalKind};
+
+    let mut sigterm = match unix::signal(SignalKind::terminate()) {
+        Ok(stream) => stream,
+        Err(e) => {
+            eprintln!(
+                "ferrite-server: failed to register SIGTERM handler ({e}); falling back to SIGINT-only shutdown"
+            );
+            return match tokio::signal::ctrl_c().await {
+                Ok(()) => "SIGINT",
+                Err(e) => {
+                    eprintln!(
+                        "ferrite-server: SIGINT handler failed ({e}); proceeding with graceful shutdown"
+                    );
+                    "SIGINT"
+                }
+            };
+        }
+    };
+
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => match res {
+            Ok(()) => "SIGINT",
+            Err(e) => {
+                eprintln!("ferrite-server: SIGINT handler failed ({e}); continuing to wait for SIGTERM");
+                match sigterm.recv().await {
+                    Some(()) => "SIGTERM",
+                    None => {
+                        eprintln!("ferrite-server: SIGTERM stream closed unexpectedly; proceeding with graceful shutdown");
+                        "SIGTERM"
+                    }
+                }
+            }
+        },
+        res = sigterm.recv() => match res {
+            Some(()) => "SIGTERM",
+            None => {
+                eprintln!("ferrite-server: SIGTERM stream closed unexpectedly; proceeding with graceful shutdown");
+                "SIGTERM"
+            }
+        },
+    }
+}
+
+/// Non-Unix parity build: wait cleanly on Ctrl-C and report it as `SIGINT`.
+#[cfg(not(unix))]
+async fn shutdown_signal() -> &'static str {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => "SIGINT",
+        Err(e) => {
+            eprintln!(
+                "ferrite-server: ctrl-c handler failed ({e}); proceeding with graceful shutdown"
+            );
+            "SIGINT"
+        }
+    }
 }
