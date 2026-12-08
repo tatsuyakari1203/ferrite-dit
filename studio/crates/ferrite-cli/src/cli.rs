@@ -24,7 +24,7 @@ pub struct Cli {
     #[arg(long, env = "FERRITE_DIT_LIB", global = true)]
     pub lib: Option<PathBuf>,
     /// Register a model checkpoint (`ID=PATH`, repeatable).
-    #[arg(long = "model", value_name = "ID=PATH", global = true)]
+    #[arg(long = "register-model", value_name = "ID=PATH", global = true)]
     pub models: Vec<String>,
     /// VAE checkpoint path.
     #[arg(long, global = true)]
@@ -194,6 +194,12 @@ pub enum SamplerArg {
     ErSde,
     #[value(name = "dpmpp2m")]
     Dpmpp2m,
+    /// Wave FD-W6b: 2 NFE/step predictor-corrector Heun++ sampler.
+    #[value(name = "heun_pp")]
+    HeunPp,
+    /// Wave FD-W6b: 1 NFE/step exponential-integrator RES-3S sampler.
+    #[value(name = "res_3s")]
+    Res3s,
 }
 
 impl SamplerArg {
@@ -204,6 +210,154 @@ impl SamplerArg {
             Self::Res2m => "res_2m",
             Self::ErSde => "er_sde",
             Self::Dpmpp2m => "dpmpp_2m",
+            Self::HeunPp => "heun_pp",
+            Self::Res3s => "res_3s",
+        }
+    }
+}
+
+/// Sigma schedule choice mapped onto `FerriteRecipe`'s `SchedulerKind` serde names.
+#[derive(ValueEnum, Clone, Copy, Debug, Default)]
+pub enum ScheduleArg {
+    #[default]
+    #[value(name = "flux2")]
+    Flux2,
+    #[value(name = "beta57")]
+    Beta57,
+    #[value(name = "beta")]
+    Beta,
+    #[value(name = "bong_tangent")]
+    BongTangent,
+    #[value(name = "linear_quadratic")]
+    LinearQuadratic,
+    #[value(name = "kl_optimal")]
+    KlOptimal,
+    /// Wave FD-W6b GITs sigma schedule.
+    #[value(name = "gits")]
+    Gits,
+}
+
+impl ScheduleArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Flux2 => "flux2",
+            Self::Beta57 => "beta57",
+            Self::Beta => "beta",
+            Self::BongTangent => "bong_tangent",
+            Self::LinearQuadratic => "linear_quadratic",
+            Self::KlOptimal => "kl_optimal",
+            Self::Gits => "gits",
+        }
+    }
+}
+
+/// Guidance operator mapped onto `FerriteRecipe`'s `GuidanceMode` serde names.
+#[derive(ValueEnum, Clone, Copy, Debug, Default)]
+pub enum GuidanceModeArg {
+    #[default]
+    #[value(name = "standard")]
+    Standard,
+    #[value(name = "cfg_zero_star")]
+    CfgZeroStar,
+    #[value(name = "apg")]
+    Apg,
+    #[value(name = "fresca")]
+    Fresca,
+}
+
+impl GuidanceModeArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::CfgZeroStar => "cfg_zero_star",
+            Self::Apg => "apg",
+            Self::Fresca => "fresca",
+        }
+    }
+}
+
+/// Step-cache mode mapped onto `FerriteRecipe`'s `StepCacheMode` serde names.
+#[derive(ValueEnum, Clone, Copy, Debug, Default)]
+pub enum StepCacheArg {
+    #[default]
+    #[value(name = "none")]
+    None,
+    #[value(name = "fbc")]
+    Fbc,
+    #[value(name = "taylorseer")]
+    Taylorseer,
+    #[value(name = "magcache")]
+    Magcache,
+}
+
+impl StepCacheArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Fbc => "fbc",
+            Self::Taylorseer => "taylorseer",
+            Self::Magcache => "magcache",
+        }
+    }
+}
+
+/// Color-fix mode mapped onto `FerriteRecipe`'s `ColorFixMode` serde names.
+#[derive(ValueEnum, Clone, Copy, Debug, Default)]
+pub enum ColorFixArg {
+    #[default]
+    #[value(name = "lab")]
+    Lab,
+    #[value(name = "wavelet")]
+    Wavelet,
+    #[value(name = "adain")]
+    Adain,
+}
+
+impl ColorFixArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lab => "lab",
+            Self::Wavelet => "wavelet",
+            Self::Adain => "adain",
+        }
+    }
+}
+
+/// E1-v2c edit mode selector (`FerriteRecipe::edit_mode` wire strings).
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum EditModeArg {
+    #[value(name = "inpaint")]
+    Inpaint,
+    #[value(name = "eraser")]
+    Eraser,
+    #[value(name = "outpaint")]
+    Outpaint,
+}
+
+impl EditModeArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inpaint => "inpaint",
+            Self::Eraser => "eraser",
+            Self::Outpaint => "outpaint",
+        }
+    }
+}
+
+/// Alpha handling for masked edits (`FerriteRecipe::alpha_mode` wire strings).
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum AlphaModeArg {
+    #[value(name = "straight")]
+    Straight,
+    #[value(name = "premultiplied")]
+    Premultiplied,
+}
+
+impl AlphaModeArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Straight => "straight",
+            Self::Premultiplied => "premultiplied",
         }
     }
 }
@@ -256,6 +410,57 @@ pub struct GenArgs {
     /// Sampler.
     #[arg(long, value_enum, default_value_t = SamplerArg::Euler)]
     pub sampler: SamplerArg,
+    /// Sigma schedule (`gits` added by Wave FD-W6b).
+    #[arg(long, value_enum, default_value_t = ScheduleArg::Flux2)]
+    pub schedule: ScheduleArg,
+    /// Guidance operator (CFG-Zero* / APG / FreSca).
+    #[arg(long = "guidance-mode", value_enum, default_value_t = GuidanceModeArg::Standard)]
+    pub guidance_mode: GuidanceModeArg,
+    /// CFG-Zero* zero-init step budget.
+    #[arg(long = "cfg-zero-init-steps", default_value_t = 0)]
+    pub cfg_zero_init_steps: u32,
+    /// APG momentum beta in `[0.0, 1.0]`.
+    #[arg(long = "apg-momentum", default_value_t = 0.0)]
+    pub apg_momentum: f32,
+    /// FreSca low-frequency scale.
+    #[arg(long = "fresca-scale-low", default_value_t = 1.0)]
+    pub fresca_scale_low: f32,
+    /// FreSca high-frequency scale.
+    #[arg(long = "fresca-scale-high", default_value_t = 1.0)]
+    pub fresca_scale_high: f32,
+    /// Step-cache mode (FBC / TaylorSeer / MagCache).
+    #[arg(long = "step-cache", value_enum, default_value_t = StepCacheArg::None)]
+    pub step_cache: StepCacheArg,
+    /// Step-cache skip threshold (MagCache magnitude ratio / FBC relative-L1).
+    #[arg(long = "step-cache-threshold", default_value_t = 0.0)]
+    pub step_cache_threshold: f32,
+    /// Step-cache cadence (`>= 1`).
+    #[arg(long = "step-cache-interval", default_value_t = 1)]
+    pub step_cache_interval: i32,
+    /// Steps below which the cache always bypasses (`>= 0`).
+    #[arg(long = "step-cache-warmup", default_value_t = 0)]
+    pub step_cache_warmup: i32,
+    /// Clamped Detail Daemon delta (steps 2-3 only; omitted = recipe default).
+    #[arg(long = "detail-daemon")]
+    pub detail_daemon: Option<f32>,
+    /// `.fditkv` reference KV bank to LOAD before the run.
+    #[arg(long = "kv-load", value_name = "PATH")]
+    pub kv_load: Option<PathBuf>,
+    /// `.fditkv` reference KV bank to SAVE after the run.
+    #[arg(long = "kv-save", value_name = "PATH")]
+    pub kv_save: Option<PathBuf>,
+    /// Multi-reference image path (repeatable; FLUX.3 `image_cond` conditioning).
+    #[arg(long = "ref-image", value_name = "PATH")]
+    pub ref_images: Vec<PathBuf>,
+    /// Apply the V4 optical depth pass.
+    #[arg(long = "optical-v4")]
+    pub optical_v4: bool,
+    /// VAE despike post-pass.
+    #[arg(long = "vae-despike")]
+    pub vae_despike: bool,
+    /// Color-fix mode.
+    #[arg(long = "color-fix", value_enum, default_value_t = ColorFixArg::Lab)]
+    pub color_fix: ColorFixArg,
     /// Reference image (repeatable).
     #[arg(long = "ref", value_name = "PATH")]
     pub refs: Vec<PathBuf>,
@@ -282,6 +487,23 @@ impl Default for GenArgs {
             cfg: 3.5,
             seed: 42_071,
             sampler: SamplerArg::Euler,
+            schedule: ScheduleArg::Flux2,
+            guidance_mode: GuidanceModeArg::Standard,
+            cfg_zero_init_steps: 0,
+            apg_momentum: 0.0,
+            fresca_scale_low: 1.0,
+            fresca_scale_high: 1.0,
+            step_cache: StepCacheArg::None,
+            step_cache_threshold: 0.0,
+            step_cache_interval: 1,
+            step_cache_warmup: 0,
+            detail_daemon: None,
+            kv_load: None,
+            kv_save: None,
+            ref_images: Vec::new(),
+            optical_v4: false,
+            vae_despike: false,
+            color_fix: ColorFixArg::Lab,
             refs: Vec::new(),
             mask: None,
             format: Format::Png,
@@ -322,6 +544,63 @@ pub struct EditArgs {
     /// Sampler.
     #[arg(long, value_enum, default_value_t = SamplerArg::Euler)]
     pub sampler: SamplerArg,
+    /// Sigma schedule (`gits` added by Wave FD-W6b).
+    #[arg(long, value_enum, default_value_t = ScheduleArg::Flux2)]
+    pub schedule: ScheduleArg,
+    /// Guidance operator (CFG-Zero* / APG / FreSca).
+    #[arg(long = "guidance-mode", value_enum, default_value_t = GuidanceModeArg::Standard)]
+    pub guidance_mode: GuidanceModeArg,
+    /// CFG-Zero* zero-init step budget.
+    #[arg(long = "cfg-zero-init-steps", default_value_t = 0)]
+    pub cfg_zero_init_steps: u32,
+    /// APG momentum beta in `[0.0, 1.0]`.
+    #[arg(long = "apg-momentum", default_value_t = 0.0)]
+    pub apg_momentum: f32,
+    /// FreSca low-frequency scale.
+    #[arg(long = "fresca-scale-low", default_value_t = 1.0)]
+    pub fresca_scale_low: f32,
+    /// FreSca high-frequency scale.
+    #[arg(long = "fresca-scale-high", default_value_t = 1.0)]
+    pub fresca_scale_high: f32,
+    /// Step-cache mode (FBC / TaylorSeer / MagCache).
+    #[arg(long = "step-cache", value_enum, default_value_t = StepCacheArg::None)]
+    pub step_cache: StepCacheArg,
+    /// Step-cache skip threshold (MagCache magnitude ratio / FBC relative-L1).
+    #[arg(long = "step-cache-threshold", default_value_t = 0.0)]
+    pub step_cache_threshold: f32,
+    /// Step-cache cadence (`>= 1`).
+    #[arg(long = "step-cache-interval", default_value_t = 1)]
+    pub step_cache_interval: i32,
+    /// Steps below which the cache always bypasses (`>= 0`).
+    #[arg(long = "step-cache-warmup", default_value_t = 0)]
+    pub step_cache_warmup: i32,
+    /// Clamped Detail Daemon delta (steps 2-3 only; omitted = recipe default).
+    #[arg(long = "detail-daemon")]
+    pub detail_daemon: Option<f32>,
+    /// E1-v2c edit mode (`inpaint` with a bound mask is the server default).
+    #[arg(long = "edit-mode", value_enum)]
+    pub edit_mode: Option<EditModeArg>,
+    /// Alpha handling for masked edits.
+    #[arg(long = "alpha-mode", value_enum)]
+    pub alpha_mode: Option<AlphaModeArg>,
+    /// `.fditkv` reference KV bank to LOAD before the run.
+    #[arg(long = "kv-load", value_name = "PATH")]
+    pub kv_load: Option<PathBuf>,
+    /// `.fditkv` reference KV bank to SAVE after the run.
+    #[arg(long = "kv-save", value_name = "PATH")]
+    pub kv_save: Option<PathBuf>,
+    /// Multi-reference image path (repeatable; FLUX.3 `image_cond` conditioning).
+    #[arg(long = "ref-image", value_name = "PATH")]
+    pub ref_images: Vec<PathBuf>,
+    /// Apply the V4 optical depth pass.
+    #[arg(long = "optical-v4")]
+    pub optical_v4: bool,
+    /// VAE despike post-pass.
+    #[arg(long = "vae-despike")]
+    pub vae_despike: bool,
+    /// Color-fix mode.
+    #[arg(long = "color-fix", value_enum, default_value_t = ColorFixArg::Lab)]
+    pub color_fix: ColorFixArg,
     /// Output format.
     #[arg(long, value_enum, default_value_t = Format::Png)]
     pub format: Format,
@@ -344,6 +623,9 @@ pub struct UpscaleArgs {
     /// Deterministic seed.
     #[arg(long, default_value_t = 0)]
     pub seed: u64,
+    /// Color-fix mode (routed through the optical-optimized `upscale_seedvr2_opt` path).
+    #[arg(long = "color-fix", value_enum, default_value_t = ColorFixArg::Lab)]
+    pub color_fix: ColorFixArg,
     /// Output file path (atomic write).
     #[arg(short = 'o', long = "output")]
     pub output: Option<PathBuf>,

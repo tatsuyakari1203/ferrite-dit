@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use ferrite_server::assets::AssetStore;
 use ferrite_server::{ServerConfig, ServerState, build_router};
-use ferrite_studio_core::pipeline::SeedVr2UpscaleRequest;
+use ferrite_studio_core::pipeline::SeedVr2UpscaleOptRequest;
 use ferrite_studio_core::recipe::FerriteRecipe;
 use ferrite_studio_core::{
     DarkroomPreviewRequest, ExportFormat, ExportImageRequest, StudioService,
@@ -226,21 +226,30 @@ pub fn upscale(
     input: &Path,
     scale: crate::cli::ScaleArg,
     seed: u64,
+    color_fix: &str,
     output: Option<&Path>,
     _json_mode: bool,
 ) -> Result<Value, CliError> {
     let (w, h) = crate::image_dims(input)?;
-    let req = SeedVr2UpscaleRequest {
+    // Route through the optical-optimized path so `--color-fix` is actually honoured locally.
+    let req = SeedVr2UpscaleOptRequest {
         shot_id: None,
         input_path: Some(input.display().to_string()),
         target_width: w.saturating_mul(scale.multiplier()).max(16),
         target_height: h.saturating_mul(scale.multiplier()).max(16),
         seed,
+        color_fix: Some(color_fix.to_string()),
+        noise_scale: None,
+        input_noise_scale: None,
+        latent_noise_scale: None,
+        lab_lum_weight: None,
     };
-    let resp = service.upscale_seedvr2(&req).map_err(|e| CliError::Http {
-        status: 500,
-        message: e.to_string(),
-    })?;
+    let resp = service
+        .upscale_seedvr2_opt(&req)
+        .map_err(|e| CliError::Http {
+            status: 500,
+            message: e.to_string(),
+        })?;
     let value = serde_json::to_value(&resp).unwrap_or_else(|_| json!({}));
     if let Some(b64) = resp.preview_png_b64.as_deref()
         && let Some(p) = output

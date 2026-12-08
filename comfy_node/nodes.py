@@ -696,11 +696,44 @@ class FerriteRefKVAttach:
         return (refs,)
 
 
+# Wave FD-W9 step-cache mode ints (match `FDIT_STEP_CACHE_*` in ferrite_dit_api.h; FBC rides
+# the separate `fdit_flux3_set_fbc` side channel so it maps to OFF here).
+_STEP_CACHE_MODE_INTS = {"none": 0, "fbc": 0, "taylorseer": 1, "magcache": 2}
+
+
+def _bind_step_cache_exports(lib):
+    """Bind Wave FD-W9 step-cache exports off a loaded libferrite_dit.
+
+    Returns ``(set_step_cache, step_cache_boundary)`` callables, or ``(None, None)`` when the
+    loaded ``.so`` predates the symbols (graceful fallback for older builds).
+    """
+    import ctypes as _cm
+
+    set_sym = getattr(lib, "fdit_flux3_set_step_cache", None)
+    boundary_sym = getattr(lib, "fdit_flux3_step_cache_boundary", None)
+    if set_sym is None or boundary_sym is None:
+        return (None, None)
+    # Real CDLL exports expose `argtypes`/`restype`; plain callables (tests) skip typing.
+    # `fdit_flux3_set_step_cache` / `fdit_flux3_step_cache_boundary` are both `void` in the C ABI.
+    if hasattr(set_sym, "argtypes"):
+        set_sym.argtypes = [_cm.c_void_p, _cm.c_int32, _cm.c_int32, _cm.c_int32, _cm.c_float]
+        set_sym.restype = None
+        boundary_sym.argtypes = [_cm.c_void_p]
+        boundary_sym.restype = None
+    return (set_sym, boundary_sym)
+
+
 class FerriteGenerate:
     """Full T2I / Ref-KV / NAG / DyPE generator: remote SSE job or local libferrite_dit CUDA."""
 
-    SAMPLERS = ["euler", "res_2m", "res_2s", "er_sde", "grad_est", "dpmpp_2m"]
-    SCHEDULERS = ["flux2", "beta57", "beta", "bong_tangent", "linear_quadratic", "kl_optimal"]
+    SAMPLERS = ["euler", "res_2m", "res_2s", "er_sde", "grad_est", "dpmpp_2m",
+                "heun_pp", "res_3s"]
+    SCHEDULERS = ["flux2", "beta57", "beta", "bong_tangent", "linear_quadratic",
+                  "kl_optimal", "gits"]
+    # Wave FD-W6b3b guidance operators (match ferrite-studio-core `GuidanceMode` serde names).
+    GUIDANCE_MODES = ["standard", "cfg_zero_star", "apg", "fresca"]
+    # Wave FD-W9 step-cache modes (match ferrite-studio-core `StepCacheMode` serde names).
+    STEP_CACHE_MODES = ["none", "fbc", "taylorseer", "magcache"]
     # Wire names match ferrite-studio-core `FilmStock` serde snake_case exactly.
     FILM_STOCKS = ["agx_neutral", "portra400", "vision3_250d", "vision3_500t", "provia100f", "trix400"]
 
@@ -728,6 +761,16 @@ class FerriteGenerate:
                 "atmosphere": ("FLOAT", {"default": 30.0, "min": 0.0, "max": 100.0, "step": 1.0}),
                 "film_grade": ("FLOAT", {"default": 35.0, "min": 0.0, "max": 100.0, "step": 1.0}),
                 "denoise": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+                # Wave FD-W6b3b/W9: guidance + step-cache tuning (all optional, backward compatible).
+                "guidance": (cls.GUIDANCE_MODES,),
+                "cfg_zero_init_steps": ("INT", {"default": 0, "min": 0, "max": 64}),
+                "apg_momentum": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "fresca_scale_low": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05}),
+                "fresca_scale_high": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 4.0, "step": 0.05}),
+                "step_cache": (cls.STEP_CACHE_MODES,),
+                "step_cache_threshold": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "step_cache_interval": ("INT", {"default": 1, "min": 1, "max": 8}),
+                "step_cache_warmup": ("INT", {"default": 0, "min": 0, "max": 16}),
             },
         }
 
@@ -755,6 +798,15 @@ class FerriteGenerate:
         atmosphere: float = 30.0,
         film_grade: float = 35.0,
         denoise: float = 1.0,
+        guidance: str = "standard",
+        cfg_zero_init_steps: int = 0,
+        apg_momentum: float = 0.0,
+        fresca_scale_low: float = 1.0,
+        fresca_scale_high: float = 1.0,
+        step_cache: str = "none",
+        step_cache_threshold: float = 0.0,
+        step_cache_interval: int = 1,
+        step_cache_warmup: int = 0,
     ):
         recipe = {
             "schema_version": 1,  # matches RECIPE_SCHEMA_VERSION in ferrite-studio-core
@@ -781,6 +833,16 @@ class FerriteGenerate:
                 "alpha_rgba": False,
                 "sampler": sampler,
                 "scheduler": scheduler,
+                # Wave FD-W6b3b/W9 guidance + step-cache knobs (recipe serde names).
+                "guidance": guidance,
+                "cfg_zero_init_steps": int(cfg_zero_init_steps),
+                "apg_momentum": float(apg_momentum),
+                "fresca_scale_low": float(fresca_scale_low),
+                "fresca_scale_high": float(fresca_scale_high),
+                "step_cache_mode": step_cache,
+                "step_cache_threshold": float(step_cache_threshold),
+                "step_cache_interval": int(step_cache_interval),
+                "step_cache_warmup": int(step_cache_warmup),
             },
         }
         if isinstance(prompt_obj, dict):
@@ -821,7 +883,7 @@ class FerriteGenerate:
             raise RuntimeError(
                 "local FerriteGenerate requires src.fdit_cuda_ext + libferrite_dit.so/.dll "
                 f"(or connect a remote ferrite-server): {e}") from e
-        load_lib()  # raises FileNotFoundError with candidate list when the shared lib is absent
+        lib = load_lib()  # raises FileNotFoundError with candidate list when the shared lib is absent
         dit_path = pipeline.get("dit_path", "")
         if not dit_path:
             raise RuntimeError("local FerriteGenerate requires pipeline['dit_path'] (FLUX.2/3 safetensors)")
@@ -844,7 +906,28 @@ class FerriteGenerate:
         n_steps = int(recipe["steps"])
         sigmas = [1.0 - i / n_steps for i in range(n_steps + 1)]
         x_f32 = x.to(device="cuda", dtype=torch.bfloat16).contiguous()
+        adv = recipe.get("advanced") or {}
+        sc_mode = str(adv.get("step_cache_mode") or "none")
         with FditFlux3Runner(dit_path) as eng:
+            # Wave FD-W9 step-cache binding (graceful fallback on older .so without symbols).
+            set_step_cache, step_cache_boundary = _bind_step_cache_exports(lib)
+            handle = getattr(eng, "_handle", None)
+            sc_thr = float(adv.get("step_cache_threshold", 0.0))
+            if set_step_cache is not None and handle is not None:
+                # ALWAYS (re)set the cache mode: `none` must explicitly reset to OFF so a cached
+                # engine never carries sticky TaylorSeer/MagCache/FBC state across shots.
+                set_step_cache(handle, _STEP_CACHE_MODE_INTS.get(sc_mode, 0),
+                               int(adv.get("step_cache_interval", 1)),
+                               int(adv.get("step_cache_warmup", 0)), sc_thr)
+                if sc_mode == "fbc":
+                    eng.set_fbc(sc_thr, 1)
+                else:
+                    eng.set_fbc(0.0, 0)
+                    eng.reset_fbc()
+                # Force a fresh boundary ONCE per run (mirrors studio-core's FbcResetGuard);
+                # calling it per-step would wipe TaylorSeer/MagCache residual history.
+                if step_cache_boundary is not None:
+                    step_cache_boundary(handle)
             for i in range(n_steps):
                 vel = eng.forward(x_f32, float(sigmas[i]), txt if i == 0 else None,
                                   next_sigma=float(sigmas[i + 1]), reuse_txt=(i > 0))

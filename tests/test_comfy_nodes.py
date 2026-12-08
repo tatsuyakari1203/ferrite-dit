@@ -540,6 +540,98 @@ class ComfyNodeSuiteTest(unittest.TestCase):
         after = set(os.listdir(_REPO_ROOT))
         self.assertEqual(before, after)
 
+    # -- 10. Wave FD-W6d: samplers / schedules / step-cache / guidance ----------
+
+    def test_wave_w6d_sampler_schedule_and_step_cache_options(self):
+        cls = fnodes.FerriteGenerate
+        for sampler in ("heun_pp", "res_3s"):
+            self.assertIn(sampler, cls.SAMPLERS)
+        self.assertIn("gits", cls.SCHEDULERS)
+        self.assertEqual(cls.GUIDANCE_MODES, ["standard", "cfg_zero_star", "apg", "fresca"])
+        self.assertEqual(cls.STEP_CACHE_MODES, ["none", "fbc", "taylorseer", "magcache"])
+        inputs = cls.INPUT_TYPES()
+        optional = inputs["optional"]
+        # New knobs are optional (backward compatible) and wired to the class lists.
+        self.assertEqual(optional["guidance"][0], cls.GUIDANCE_MODES)
+        self.assertEqual(optional["step_cache"][0], cls.STEP_CACHE_MODES)
+        for key in ("cfg_zero_init_steps", "apg_momentum", "fresca_scale_low",
+                    "fresca_scale_high", "step_cache_threshold", "step_cache_interval",
+                    "step_cache_warmup"):
+            self.assertIn(key, optional)
+        # Required positional surface is untouched (legacy invocations still parse).
+        required = list(inputs["required"])
+        self.assertEqual(required[:8], ["pipeline", "prompt", "width", "height", "steps",
+                                        "seed", "sampler", "scheduler"])
+        # generate() keeps every legacy positional param and gains defaulted kwargs.
+        import inspect
+        sig = inspect.signature(cls.generate)
+        params = list(sig.parameters)
+        self.assertEqual(params[:9], ["self", "pipeline", "prompt", "width", "height",
+                                      "steps", "seed", "sampler", "scheduler"])
+        for key in ("guidance", "step_cache", "step_cache_threshold"):
+            self.assertIn(key, params)
+            self.assertNotEqual(sig.parameters[key].default, inspect.Parameter.empty)
+
+    def test_generate_remote_carries_guidance_and_step_cache_recipe(self):
+        host, port = _SERVER.server_address[:2]
+        client, _ = fnodes.FerriteRemoteServerConfig().configure(
+            f"http://{host}:{port}", API_KEY, 15.0, False)
+        node = fnodes.FerriteGenerate()
+        _, _, recipe_json = node.generate(
+            {"mode": "remote", "model_id": "klein-4b", "server": client},
+            "wave flags", 128, 96, 4, 7, "heun_pp", "gits",
+            remote_server=client,
+            guidance="apg", cfg_zero_init_steps=2, apg_momentum=0.5,
+            fresca_scale_low=0.8, fresca_scale_high=1.2,
+            step_cache="taylorseer", step_cache_threshold=0.1,
+            step_cache_interval=2, step_cache_warmup=1)
+        recipe = json.loads(recipe_json)
+        adv = recipe["advanced"]
+        self.assertEqual(adv["sampler"], "heun_pp")
+        self.assertEqual(adv["scheduler"], "gits")
+        self.assertEqual(adv["guidance"], "apg")
+        self.assertEqual(adv["cfg_zero_init_steps"], 2)
+        self.assertAlmostEqual(adv["apg_momentum"], 0.5)
+        self.assertAlmostEqual(adv["fresca_scale_low"], 0.8)
+        self.assertAlmostEqual(adv["fresca_scale_high"], 1.2)
+        self.assertEqual(adv["step_cache_mode"], "taylorseer")
+        self.assertAlmostEqual(adv["step_cache_threshold"], 0.1)
+        self.assertEqual(adv["step_cache_interval"], 2)
+        self.assertEqual(adv["step_cache_warmup"], 1)
+        # Defaults stay backward compatible when the new kwargs are omitted.
+        _, _, recipe_json2 = node.generate(
+            {"mode": "remote", "model_id": "klein-4b", "server": client},
+            "legacy", 128, 96, 4, 7, "euler", "flux2", remote_server=client)
+        adv2 = json.loads(recipe_json2)["advanced"]
+        self.assertEqual(adv2["guidance"], "standard")
+        self.assertEqual(adv2["step_cache_mode"], "none")
+
+    def test_step_cache_binding_graceful_fallback(self):
+        class _OldLib:  # older .so without the Wave FD-W9 symbols
+            pass
+
+        set_sym, boundary_sym = fnodes._bind_step_cache_exports(_OldLib())
+        self.assertIsNone(set_sym)
+        self.assertIsNone(boundary_sym)
+
+        calls = []
+
+        class _NewLib:
+            def fdit_flux3_set_step_cache(self, handle, mode, interval, warmup, thr):
+                calls.append((handle, mode, interval, warmup, thr))
+                return 0
+
+            def fdit_flux3_step_cache_boundary(self, handle):
+                calls.append(("boundary", handle))
+
+        lib = _NewLib()
+        set_sym, boundary_sym = fnodes._bind_step_cache_exports(lib)
+        self.assertTrue(callable(set_sym) and callable(boundary_sym))
+        set_sym(object(), fnodes._STEP_CACHE_MODE_INTS["magcache"], 2, 1, 0.1)
+        boundary_sym(object())
+        self.assertEqual(calls[0][1], 2)  # magcache mode int
+        self.assertEqual(calls[1][0], "boundary")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -218,6 +218,25 @@ pub const FDIT_H3_VIS_COND_T: f32 = 0.999;
 pub const FDIT_H3_TAG_VISUAL: i32 = 0;
 pub const FDIT_H3_TAG_TEXT: i32 = 1;
 
+// ---- Constants from fdit_zimage.h (Wave FD-W7a2) ----
+pub const FDIT_ZI_OK: i32 = 0;
+pub const FDIT_ZI_ERR_ARG: i32 = -1;
+pub const FDIT_ZI_ERR_IO: i32 = -2;
+pub const FDIT_ZI_ERR_FORMAT: i32 = -3;
+pub const FDIT_ZI_ERR_CUDA: i32 = -4;
+pub const FDIT_ZI_ERR_OOM: i32 = -5;
+
+pub const FDIT_ZI_ATTN_FLASH_BF16: i32 = 0;
+pub const FDIT_ZI_ATTN_SAGE_INT8: i32 = 1;
+pub const FDIT_ZI_ATTN_SPARGE: i32 = 2;
+
+/// RF sigma static shift default (Turbo `shift=3.0`).
+pub const FDIT_ZI_DEFAULT_SHIFT: f32 = 3.0;
+/// Default Turbo Euler steps (CFG-free).
+pub const FDIT_ZI_DEFAULT_STEPS: i32 = 8;
+/// Qwen3 TE caption feature width for Z-Image (`extract_layers=[35]`, `num_extract=1`).
+pub const FDIT_ZI_CAP_FEAT_DIM: usize = 2560;
+
 // ---- Constants from fdit_optical_latents.h (Wave 2-D ConceptAttention) ----
 pub const FDIT_CONCEPT_MAX_CONCEPTS: i32 = 16;
 pub const FDIT_CONCEPT_MODE_PROMPT_SPANS: i32 = 0;
@@ -275,6 +294,11 @@ pub struct FditMinimaxH3Vae {
 
 #[repr(C)]
 pub struct FditMinimaxH3Dit {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct FditZImage {
     _private: [u8; 0],
 }
 
@@ -595,6 +619,57 @@ pub struct FditMinimaxH3E2EStats {
     pub resident_blocks: i32,
     pub streamed_blocks: i32,
     pub steps_run: i32,
+}
+
+/// Exact `FditZImageConfig` (fdit_zimage.h): Z-Image S3-DiT sampling knobs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditZImageConfig {
+    pub shift: f32,
+    pub steps: i32,
+    pub cfg_scale: f32,
+    pub attn_mode: i32,
+    pub vae_path: *const std::ffi::c_char,
+}
+
+impl Default for FditZImageConfig {
+    /// CPU mirror of `fdit_zimage_default_config` (shift=3.0, steps=8 Turbo CFG-free,
+    /// cfg_scale=1.0, SAGE_INT8 attention, vae_path=NULL).
+    fn default() -> Self {
+        Self {
+            shift: FDIT_ZI_DEFAULT_SHIFT,
+            steps: FDIT_ZI_DEFAULT_STEPS,
+            cfg_scale: 1.0,
+            attn_mode: FDIT_ZI_ATTN_SAGE_INT8,
+            vae_path: std::ptr::null(),
+        }
+    }
+}
+
+/// Exact `FditZImageStats` (fdit_zimage.h): engine timing + VRAM + geometry + variant stats.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FditZImageStats {
+    pub load_ms: f64,
+    pub fwd_ms: f64,
+    pub sample_ms: f64,
+    pub decode_ms: f64,
+    pub weights_vram_bytes: usize,
+    pub scratch_vram_bytes: usize,
+    pub fmt: i32,
+    pub variant: i32,
+    pub n_layers: i32,
+    pub n_refiner_layers: i32,
+    pub n_heads: i32,
+    pub head_dim: i32,
+    pub dim: i32,
+    pub bf16_linears: i32,
+    pub nvfp4_linears: i32,
+    pub w4a8_linears: i32,
+    pub int8_linears: i32,
+    pub attn_mode: i32,
+    pub native_nvfp4_hw: i32,
+    pub is_loaded: i32,
 }
 
 /// Exact `FditAttentiveEraserConfig` (fdit_edit_ops.h): AAS+SS zero-pollution attention-logit biasing.
@@ -3141,122 +3216,6 @@ pub struct MinimaxH3Symbols {
     ) -> i32,
 }
 
-// ---- Wave FD-W7a2: Z-Image 6B S3-DiT (cuda/include/fdit_zimage.h) ----
-
-pub const FDIT_ZI_OK: i32 = 0;
-pub const FDIT_ZI_ERR_ARG: i32 = -1;
-pub const FDIT_ZI_ERR_IO: i32 = -2;
-pub const FDIT_ZI_ERR_FORMAT: i32 = -3;
-pub const FDIT_ZI_ERR_CUDA: i32 = -4;
-pub const FDIT_ZI_ERR_OOM: i32 = -5;
-
-pub const FDIT_ZI_ATTN_FLASH_BF16: i32 = 0;
-pub const FDIT_ZI_ATTN_SAGE_INT8: i32 = 1;
-pub const FDIT_ZI_ATTN_SPARGE: i32 = 2;
-
-#[repr(C)]
-pub struct FditZImage {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct FditZImageConfig {
-    pub shift: f32,
-    pub steps: i32,
-    pub cfg_scale: f32,
-    pub attn_mode: i32,
-    pub vae_path: *const c_char,
-}
-
-impl Default for FditZImageConfig {
-    fn default() -> Self {
-        Self {
-            shift: 3.0,
-            steps: 8,
-            cfg_scale: 1.0,
-            attn_mode: FDIT_ZI_ATTN_SAGE_INT8,
-            vae_path: std::ptr::null(),
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FditZImageStats {
-    pub load_ms: f64,
-    pub fwd_ms: f64,
-    pub sample_ms: f64,
-    pub decode_ms: f64,
-    pub weights_vram_bytes: usize,
-    pub scratch_vram_bytes: usize,
-    pub fmt: i32,
-    pub variant: i32,
-    pub n_layers: i32,
-    pub n_refiner_layers: i32,
-    pub n_heads: i32,
-    pub head_dim: i32,
-    pub dim: i32,
-    pub bf16_linears: i32,
-    pub nvfp4_linears: i32,
-    pub w4a8_linears: i32,
-    pub int8_linears: i32,
-    pub attn_mode: i32,
-    pub native_nvfp4_hw: i32,
-    pub is_loaded: i32,
-}
-
-#[derive(Clone, Copy)]
-pub struct ZImageSymbols {
-    pub default_config: unsafe extern "C" fn(*mut FditZImageConfig),
-    pub create:
-        unsafe extern "C" fn(
-            *const c_char,
-            *const FditZImageConfig,
-            *mut *mut FditZImage,
-        ) -> i32,
-    pub set_attn_mode: unsafe extern "C" fn(*mut FditZImage, i32) -> i32,
-    pub forward_f32: unsafe extern "C" fn(
-        *mut FditZImage,
-        *const c_void,
-        i32,
-        i32,
-        *const f32,
-        i32,
-        i32,
-        f32,
-        *mut f32,
-        CudaStream,
-    ) -> i32,
-    pub sample_f32: unsafe extern "C" fn(
-        *mut FditZImage,
-        *const c_void,
-        i32,
-        i32,
-        *const f32,
-        i32,
-        i32,
-        u32,
-        *mut f32,
-        CudaStream,
-    ) -> i32,
-    pub get_stats: unsafe extern "C" fn(*const FditZImage, *mut FditZImageStats) -> i32,
-    pub destroy: unsafe extern "C" fn(*mut FditZImage),
-    pub generate_rgb8: unsafe extern "C" fn(
-        *mut FditZImage,
-        *const c_void,
-        i32,
-        i32,
-        i32,
-        i32,
-        u32,
-        *mut u8,
-        i32,
-        i32,
-        CudaStream,
-    ) -> i32,
-}
-
 /// Complete runtime export names across the 11 headers for diagnostics and probe reporting.
 pub const CORE_KERNEL_EXPORTS: &[&str] = &[
     "fdit_fwht256_f32",
@@ -3332,7 +3291,7 @@ pub struct EngineCapabilities {
     #[serde(default)]
     pub has_minimax_h3: bool,
     #[serde(default)]
-    pub has_zimage: bool,
+    pub has_z_image: bool,
     pub nvfp4_hw_supported: Option<bool>,
     pub resolved_core_kernels: usize,
     pub total_core_kernels: usize,
@@ -3359,7 +3318,7 @@ impl EngineCapabilities {
             has_flux_ref_nag_dype: false,
             has_seedvr2: false,
             has_minimax_h3: false,
-            has_zimage: false,
+            has_z_image: false,
             nvfp4_hw_supported: None,
             resolved_core_kernels: 0,
             total_core_kernels: CORE_KERNEL_EXPORTS.len(),
@@ -3813,6 +3772,54 @@ unsafe fn probe_minimax_h3(lib: &Library) -> Option<MinimaxH3Symbols> {
     }
 }
 
+/// Resolved function pointers for the 8 `fdit_zimage_*` C ABI exports (fdit_zimage.h).
+#[derive(Clone, Copy)]
+pub struct ZImageSymbols {
+    pub default_config: unsafe extern "C" fn(*mut FditZImageConfig),
+    pub create:
+        unsafe extern "C" fn(*const c_char, *const FditZImageConfig, *mut *mut FditZImage) -> i32,
+    pub set_attn_mode: unsafe extern "C" fn(*mut FditZImage, i32) -> i32,
+    pub forward_f32: unsafe extern "C" fn(
+        *mut FditZImage,
+        *const c_void,
+        i32,
+        i32,
+        *const f32,
+        i32,
+        i32,
+        f32,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    pub sample_f32: unsafe extern "C" fn(
+        *mut FditZImage,
+        *const c_void,
+        i32,
+        i32,
+        *const f32,
+        i32,
+        i32,
+        u32,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    pub get_stats: unsafe extern "C" fn(*const FditZImage, *mut FditZImageStats) -> i32,
+    pub destroy: unsafe extern "C" fn(*mut FditZImage),
+    pub generate_rgb8: unsafe extern "C" fn(
+        *mut FditZImage,
+        *const c_void,
+        i32,
+        i32,
+        i32,
+        i32,
+        u32,
+        *mut u8,
+        i32,
+        i32,
+        CudaStream,
+    ) -> i32,
+}
+
 unsafe fn probe_zimage(lib: &Library) -> Option<ZImageSymbols> {
     unsafe {
         Some(ZImageSymbols {
@@ -3849,7 +3856,7 @@ pub struct DynamicEngine {
     flux_ref_nag_dype: Option<FluxRefNagDypeSymbols>,
     seedvr2: Option<SeedVr2Symbols>,
     minimax_h3: Option<MinimaxH3Symbols>,
-    zimage: Option<ZImageSymbols>,
+    z_image: Option<ZImageSymbols>,
     caps: EngineCapabilities,
     _library: Option<Library>,
 }
@@ -3886,7 +3893,7 @@ impl DynamicEngine {
             flux_ref_nag_dype: None,
             seedvr2: None,
             minimax_h3: None,
-            zimage: None,
+            z_image: None,
             caps: EngineCapabilities::offline(Vec::new(), Some(reason.into())),
         }
     }
@@ -4011,7 +4018,7 @@ impl DynamicEngine {
                         has_flux_ref_nag_dype: flux_ref_nag_dype.is_some(),
                         has_seedvr2: seedvr2.is_some(),
                         has_minimax_h3: minimax_h3.is_some(),
-                        has_zimage: zimage.is_some(),
+                        has_z_image: zimage.is_some(),
                         nvfp4_hw_supported: nvfp4_hw,
                         resolved_core_kernels: resolved_kernels,
                         total_core_kernels: CORE_KERNEL_EXPORTS.len(),
@@ -4035,7 +4042,7 @@ impl DynamicEngine {
                         flux_ref_nag_dype,
                         seedvr2,
                         minimax_h3,
-                        zimage,
+                        z_image: zimage,
                         caps,
                     };
                 }
@@ -4069,7 +4076,7 @@ impl DynamicEngine {
             flux_ref_nag_dype: None,
             seedvr2: None,
             minimax_h3: None,
-            zimage: None,
+            z_image: None,
             caps: EngineCapabilities::offline(searched, Some(msg)),
         }
     }
@@ -4198,11 +4205,22 @@ impl DynamicEngine {
             .ok_or(FfiError::MissingCapability("minimax_h3"))
     }
 
-    pub fn zimage(&self) -> Result<&ZImageSymbols, FfiError> {
+    pub fn z_image(&self) -> Result<&ZImageSymbols, FfiError> {
         self.require_lib()?;
-        self.zimage
+        self.z_image
             .as_ref()
-            .ok_or(FfiError::MissingCapability("zimage"))
+            .ok_or(FfiError::MissingCapability("z_image"))
+    }
+
+    /// Resolve `FditZImageConfig` via live C ABI when loaded, else exact CPU mirror.
+    pub fn zimage_default_config(&self) -> FditZImageConfig {
+        if let Ok(zi) = self.z_image() {
+            let mut cfg = FditZImageConfig::default();
+            // SAFETY: `default_config` fills every field; `cfg` is a valid out-param.
+            unsafe { (zi.default_config)(&mut cfg) };
+            return cfg;
+        }
+        FditZImageConfig::default()
     }
 
     /// Resolve `FditAttentiveEraserConfig` via live C ABI when loaded, else exact CPU mirror.

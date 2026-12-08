@@ -22,6 +22,10 @@ pub enum PromptTemplate {
     /// Official FLUX.2 Klein Qwen3 chat template (`enable_thinking = False`).
     #[default]
     Flux2KleinQwen3,
+    /// Z-Image-Turbo / Base / Edit Qwen3 chat template (ComfyUI/Diffusers exact format:
+    /// user turn + assistant turn opener, NO `<think>` block and NO forced 512-token padding —
+    /// variable length, right-padded only when the caller requests a fixed `seq_len`).
+    ZImageQwen3,
     /// Raw unmodified prompt text (for FLUX.3 / custom TEs).
     Raw,
 }
@@ -65,6 +69,11 @@ pub fn format_prompt(prompt: &str, template: PromptTemplate) -> String {
             format!(
                 "<|im_start|>user\n{cleaned}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
             )
+        }
+        PromptTemplate::ZImageQwen3 => {
+            let cleaned = prompt.replace("\r\n", "\n");
+            let cleaned = cleaned.trim();
+            format!("<|im_start|>user\n{cleaned}<|im_end|>\n<|im_start|>assistant\n")
         }
         PromptTemplate::Raw => prompt.replace("\r\n", "\n"),
     }
@@ -217,6 +226,81 @@ mod tests {
             out,
             "<|im_start|>user\neditorial portrait<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         );
+    }
+
+    #[test]
+    fn zimage_qwen3_template_exact_format_and_pad_token() {
+        // Pad token is the Qwen3 `<|endoftext|>` / `<|im_end|>` id used for right-padding.
+        assert_eq!(QWEN3_PAD_TOKEN_ID, 151_643);
+        // Exact ComfyUI/Diffusers Z-Image format: NO `<think>` block, variable length.
+        let out = format_prompt("  a red fox in snow\r\n", PromptTemplate::ZImageQwen3);
+        assert_eq!(
+            out,
+            "<|im_start|>user\na red fox in snow<|im_end|>\n<|im_start|>assistant\n"
+        );
+        // Empty prompt still yields the exact template skeleton.
+        let empty = format_prompt("", PromptTemplate::ZImageQwen3);
+        assert_eq!(
+            empty,
+            "<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+
+    #[cfg(feature = "hf-tokenizer")]
+    #[test]
+    fn zimage_qwen3_token_stream_is_variable_length_no_forced_padding() {
+        let mini = r#"{
+          "version": "1.0",
+          "truncation": null,
+          "padding": null,
+          "added_tokens": [
+            {"id": 0, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 1, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 2, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 3, "content": "user", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 4, "content": "assistant", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 5, "content": "fox", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false}
+          ],
+          "normalizer": null,
+          "pre_tokenizer": {"type": "Whitespace"},
+          "post_processor": null,
+          "decoder": null,
+          "model": {
+            "type": "WordLevel",
+            "vocab": {
+              "<|endoftext|>": 0,
+              "<|im_start|>": 1,
+              "<|im_end|>": 2,
+              "user": 3,
+              "assistant": 4,
+              "fox": 5,
+              "<unk>": 6
+            },
+            "unk_token": "<unk>"
+          }
+        }"#;
+        let bridge = TokenizerBridge::from_json_bytes(mini.as_bytes()).expect("load mini tok");
+        // Variable length: encode with a small seq_len (no forced 512-token padding).
+        let enc = bridge
+            .encode("fox", PromptTemplate::ZImageQwen3, 8)
+            .expect("encode zimage");
+        // Exact formatted stream: <|im_start|> user fox <|im_end|> <|im_start|> assistant.
+        assert_eq!(
+            enc.formatted_prompt,
+            "<|im_start|>user\nfox<|im_end|>\n<|im_start|>assistant\n"
+        );
+        let expect_prefix: Vec<i32> = vec![1, 3, 5, 2, 1, 4];
+        assert!(enc.real_tokens >= expect_prefix.len());
+        assert_eq!(&enc.token_ids[..expect_prefix.len()], &expect_prefix[..]);
+        // Right-padded tail carries the pad token id and zero attention mask.
+        for (i, &m) in enc.attn_mask.iter().enumerate() {
+            if i >= enc.real_tokens {
+                assert_eq!(m, 0);
+                assert_eq!(enc.token_ids[i], bridge.pad_token_id());
+            } else {
+                assert_eq!(m, 1);
+            }
+        }
     }
 
     #[test]

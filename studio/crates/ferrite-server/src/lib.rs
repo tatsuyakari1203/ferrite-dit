@@ -2,6 +2,7 @@
 //! Ferrite-DiT for Studio Web/Tauri, ComfyUI remote nodes, CLI, and MCP clients.
 
 #![deny(clippy::all)]
+#![recursion_limit = "256"]
 
 pub mod assets;
 pub mod jobs;
@@ -24,11 +25,16 @@ use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use ferrite_studio_core::pipeline::SeedVr2UpscaleOptRequest;
 use ferrite_studio_core::shot_store::{encode_jpeg_rgb8, encode_png_rgb8, encode_webp_rgb8};
 use ferrite_studio_core::{
-    ClassifyRequest, DarkroomPreviewRequest, ExportImageRequest, LoraDryRunRequest,
+    ClassifyRequest, DarkroomPreviewRequest, ExportFormat, ExportImageRequest, LoraDryRunRequest,
     LoraFoldRequest, PreviewFormat, RecipeExportRequest, RecipeImportRequest, ServiceError,
-    StudioService, recipe::FerriteRecipe,
+    StudioService,
+    recipe::{
+        EditBlendMode, EditTaskMode, FerriteRecipe, GuidanceMode, OutpaintPadMode, SamplerKind,
+        SchedulerKind, StepCacheMode,
+    },
 };
 
 use crate::assets::{AssetMeta, AssetStore};
@@ -114,6 +120,8 @@ impl From<ServiceError> for ApiError {
     fn from(e: ServiceError) -> Self {
         match e {
             ServiceError::InvalidRequest(m) => ApiError::BadRequest(m),
+            // Recipe validation failures are client errors, not engine faults.
+            ServiceError::Recipe(e) => ApiError::BadRequest(e.to_string()),
             other => ApiError::Internal(other.to_string()),
         }
     }
@@ -155,6 +163,10 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/jobs/{id}/cancel", post(cancel_job))
         .route("/v1/jobs/{id}/events", get(job_events))
         .route("/v1/ws", get(ws_upgrade))
+        // Wave FD-W6c-v2: OpenAI-style image endpoints forwarding every W6b1/W6b2/W6b3b knob
+        .route("/v1/images/generations", post(images_generations))
+        .route("/v1/images/edits", post(images_edits))
+        .route("/v1/upscale", post(upscale_image))
         // darkroom + shots
         .route("/v1/darkroom/render", post(darkroom_render))
         .route("/v1/shots", get(list_shots))
@@ -925,6 +937,412 @@ async fn generate_sync(
         .await
         .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
     Ok(Json(resp))
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-W6c-v2: OpenAI-style image endpoints (all W6b1/W6b2/W6b3b knobs)
+// ---------------------------------------------------------------------------
+
+/// `POST /v1/images/generations` payload. Every Wave FD-W6b1/W6b2/W6b3b knob is optional and
+/// falls back to the `FerriteRecipe` default when absent (100% backward compatible).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImageGenRequest {
+    pub prompt: String,
+    #[serde(default)]
+    pub negative_prompt: String,
+    #[serde(default = "default_gen_model")]
+    pub model: String,
+    #[serde(default = "default_gen_dims")]
+    pub width: u32,
+    #[serde(default = "default_gen_dims")]
+    pub height: u32,
+    #[serde(default = "default_gen_steps")]
+    pub steps: u32,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    // ---- Guidance (CFG-Zero* / APG / FreSca) --------------------------------
+    #[serde(default)]
+    pub guidance_mode: Option<GuidanceMode>,
+    #[serde(default)]
+    pub cfg_zero_init_steps: Option<u32>,
+    #[serde(default)]
+    pub apg_momentum: Option<f32>,
+    #[serde(default)]
+    pub apg_norm_threshold: Option<f32>,
+    #[serde(default)]
+    pub fresca_scale_low: Option<f32>,
+    #[serde(default)]
+    pub fresca_scale_high: Option<f32>,
+    // ---- Samplers & schedules -------------------------------------------------
+    #[serde(default)]
+    pub sampler: Option<SamplerKind>,
+    #[serde(default)]
+    pub scheduler: Option<SchedulerKind>,
+    // ---- Step cache (FBC / TaylorSeer / MagCache) -----------------------------
+    #[serde(default)]
+    pub step_cache_mode: Option<StepCacheMode>,
+    #[serde(default)]
+    pub step_cache_threshold: Option<f32>,
+    #[serde(default)]
+    pub step_cache_interval: Option<i32>,
+    #[serde(default)]
+    pub step_cache_warmup: Option<i32>,
+    // ---- Detail Daemon schedule ------------------------------------------------
+    #[serde(default)]
+    pub detail_daemon_amount: Option<f32>,
+    #[serde(default)]
+    pub detail_daemon_start: Option<u32>,
+    #[serde(default)]
+    pub detail_daemon_end: Option<u32>,
+    #[serde(default)]
+    pub detail_daemon_bias: Option<f32>,
+    #[serde(default)]
+    pub detail_daemon_exponent: Option<f32>,
+    // ---- `.fditkv` reference KV banks + multi-ref ------------------------------
+    #[serde(default)]
+    pub kv_cache_load_path: Option<String>,
+    #[serde(default)]
+    pub kv_cache_save_path: Option<String>,
+    #[serde(default)]
+    pub ref_images: Vec<String>,
+    // ---- AlphaAnything RGBA + Optical Darkroom V4.2 ----------------------------
+    #[serde(default)]
+    pub alpha_mode: Option<bool>,
+    #[serde(default)]
+    pub optical_v4: Option<bool>,
+    #[serde(default)]
+    pub vae_despike: Option<bool>,
+    #[serde(default)]
+    pub tpdf_quantize: Option<bool>,
+    /// Linear (no sRGB transfer, no clamp) output for EXR-class HDR export.
+    #[serde(default)]
+    pub linear_hdr: bool,
+}
+
+fn default_gen_model() -> String {
+    "klein-4b".to_string()
+}
+
+fn default_gen_dims() -> u32 {
+    1024
+}
+
+fn default_gen_steps() -> u32 {
+    4
+}
+
+/// Reject `..` (ParentDir) components in user-supplied paths (traversal defense).
+fn reject_parent_dir(field: &str, path: &str) -> Result<(), ApiError> {
+    if Path::new(path)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ApiError::BadRequest(format!(
+            "{field} must not contain '..': {path}"
+        )));
+    }
+    Ok(())
+}
+
+impl ImageGenRequest {
+    /// Fail-closed path validation: no `..` traversal in KV-cache / ref-image paths and at most
+    /// 16 multi-reference images.
+    pub fn validate_paths(&self) -> Result<(), ApiError> {
+        if self.ref_images.len() > 16 {
+            return Err(ApiError::BadRequest(format!(
+                "ref_images capped at 16, got {}",
+                self.ref_images.len()
+            )));
+        }
+        for p in &self.ref_images {
+            reject_parent_dir("ref_images", p)?;
+        }
+        if let Some(p) = &self.kv_cache_load_path {
+            reject_parent_dir("kv_cache_load_path", p)?;
+        }
+        if let Some(p) = &self.kv_cache_save_path {
+            reject_parent_dir("kv_cache_save_path", p)?;
+        }
+        Ok(())
+    }
+
+    /// Map every optional knob onto a fresh [`FerriteRecipe`] (absent knobs keep recipe defaults).
+    // Conditional Option->field mapping can't use struct-update syntax; reassignment is intentional.
+    #[allow(clippy::field_reassign_with_default)]
+    pub fn to_recipe(&self) -> FerriteRecipe {
+        let mut r = FerriteRecipe::default();
+        r.model = self.model.clone();
+        r.prompt = self.prompt.clone();
+        r.negative_prompt = self.negative_prompt.clone();
+        r.width = self.width;
+        r.height = self.height;
+        r.steps = self.steps;
+        if let Some(seed) = self.seed {
+            r.seed = seed;
+        }
+        let a = &mut r.advanced;
+        if let Some(g) = self.guidance_mode {
+            a.guidance = g;
+        }
+        if let Some(v) = self.cfg_zero_init_steps {
+            a.cfg_zero_init_steps = v;
+        }
+        if let Some(v) = self.apg_momentum {
+            a.apg_momentum = v;
+        }
+        if let Some(v) = self.apg_norm_threshold {
+            a.apg_norm_threshold = v;
+        }
+        if let Some(v) = self.fresca_scale_low {
+            a.fresca_scale_low = v;
+        }
+        if let Some(v) = self.fresca_scale_high {
+            a.fresca_scale_high = v;
+        }
+        if let Some(s) = self.sampler {
+            a.sampler = s;
+        }
+        if let Some(s) = self.scheduler {
+            a.scheduler = s;
+        }
+        if let Some(m) = self.step_cache_mode {
+            a.step_cache_mode = m;
+        }
+        if let Some(v) = self.step_cache_threshold {
+            a.step_cache_threshold = v;
+        }
+        if let Some(v) = self.step_cache_interval {
+            a.step_cache_interval = v;
+        }
+        if let Some(v) = self.step_cache_warmup {
+            a.step_cache_warmup = v;
+        }
+        if let Some(v) = self.detail_daemon_amount {
+            a.detail_daemon = v;
+        }
+        if let Some(v) = self.detail_daemon_start {
+            a.detail_daemon_start = v;
+        }
+        if let Some(v) = self.detail_daemon_end {
+            a.detail_daemon_end = v;
+        }
+        if let Some(v) = self.detail_daemon_bias {
+            a.detail_daemon_bias = v;
+        }
+        if let Some(v) = self.detail_daemon_exponent {
+            a.detail_daemon_exponent = v;
+        }
+        if let Some(v) = self.alpha_mode {
+            a.alpha_rgba = v;
+        }
+        r.kv_cache_load_path = self.kv_cache_load_path.clone();
+        r.kv_cache_save_path = self.kv_cache_save_path.clone();
+        r.ref_images = self.ref_images.clone();
+        if let Some(v) = self.optical_v4 {
+            r.optical_v4_apply = v;
+        }
+        if let Some(v) = self.vae_despike {
+            r.vae_despike = v;
+        }
+        if let Some(v) = self.tpdf_quantize {
+            r.tpdf_quantize = v;
+        }
+        r
+    }
+}
+
+/// `POST /v1/images/edits` payload: generation knobs + the E1-v2c edit selector, mask, outpaint
+/// padding and seamless-composer blend. Feather/lanpaint refinement engages automatically once
+/// `edit_mode` + `mask_path` are bound (real E1-v2c ROI path inside the pipeline).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImageEditRequest {
+    #[serde(flatten)]
+    pub base: ImageGenRequest,
+    /// `"inpaint" | "outpaint" | "eraser"` (strict; unknown values fail closed).
+    #[serde(default)]
+    pub edit_mode: Option<String>,
+    #[serde(default)]
+    pub mask_path: Option<String>,
+    #[serde(default)]
+    pub outpaint_pad: Option<OutpaintPadMode>,
+    #[serde(default)]
+    pub edit_blend: Option<EditBlendMode>,
+    #[serde(default)]
+    pub edit_task: Option<EditTaskMode>,
+}
+
+impl ImageEditRequest {
+    /// Base path validation plus the E1-v2c mask path.
+    pub fn validate_paths(&self) -> Result<(), ApiError> {
+        self.base.validate_paths()?;
+        if let Some(p) = &self.mask_path {
+            reject_parent_dir("mask_path", p)?;
+        }
+        Ok(())
+    }
+
+    pub fn to_recipe(&self) -> FerriteRecipe {
+        let mut r = self.base.to_recipe();
+        r.edit_mode = self.edit_mode.clone();
+        r.mask_path = self.mask_path.clone();
+        let a = &mut r.advanced;
+        if let Some(p) = self.outpaint_pad {
+            a.outpaint_pad = p;
+        }
+        if let Some(b) = self.edit_blend {
+            a.edit_blend = b;
+        }
+        if let Some(t) = self.edit_task {
+            a.edit_task = t;
+        }
+        if self.edit_mode.is_some() {
+            r.mode = ferrite_studio_core::recipe::StudioMode::EditRef;
+        }
+        r
+    }
+}
+
+/// `POST /v1/upscale` payload: SeedVR2 optical-optimized upscale with the V4.2 `color_fix` knob.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpscaleImageRequest {
+    #[serde(default)]
+    pub shot_id: Option<String>,
+    #[serde(default)]
+    pub input_path: Option<String>,
+    /// Uploaded-asset SHA key resolved to a concrete `input_path` before dispatch.
+    #[serde(default)]
+    pub input_asset_sha256: Option<String>,
+    pub target_width: u32,
+    pub target_height: u32,
+    #[serde(default)]
+    pub seed: u64,
+    /// One of `none` / `wavelet` / `adain` / `lab` (maps to `FDIT_SVR2_COLOR_*`).
+    #[serde(default)]
+    pub color_fix: Option<String>,
+    #[serde(default)]
+    pub noise_scale: Option<f32>,
+    #[serde(default)]
+    pub input_noise_scale: Option<f32>,
+    #[serde(default)]
+    pub latent_noise_scale: Option<f32>,
+    #[serde(default)]
+    pub lab_lum_weight: Option<f32>,
+}
+
+impl UpscaleImageRequest {
+    /// Fail-closed path validation for the explicit input path.
+    pub fn validate_paths(&self) -> Result<(), ApiError> {
+        if let Some(p) = &self.input_path {
+            reject_parent_dir("input_path", p)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve an optional uploaded-asset SHA into a real on-disk input path.
+    pub fn resolve_input(&self, assets: &AssetStore) -> Result<Option<String>, ApiError> {
+        match &self.input_asset_sha256 {
+            None => Ok(self.input_path.clone()),
+            Some(sha) => {
+                let path = assets.path_of(sha).ok_or_else(|| {
+                    ApiError::BadRequest(format!("unknown input asset sha256: {sha}"))
+                })?;
+                Ok(Some(path.to_string_lossy().into_owned()))
+            }
+        }
+    }
+
+    pub fn to_opt_request(&self, input_path: Option<String>) -> SeedVr2UpscaleOptRequest {
+        SeedVr2UpscaleOptRequest {
+            shot_id: self.shot_id.clone(),
+            input_path,
+            target_width: self.target_width,
+            target_height: self.target_height,
+            seed: self.seed,
+            color_fix: self.color_fix.clone(),
+            noise_scale: self.noise_scale,
+            input_noise_scale: self.input_noise_scale,
+            latent_noise_scale: self.latent_noise_scale,
+            lab_lum_weight: self.lab_lum_weight,
+        }
+    }
+}
+
+async fn images_generations(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<ImageGenRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    req.validate_paths()?;
+    let st = Arc::clone(&state);
+    let linear_hdr = req.linear_hdr;
+    let resp = tokio::task::spawn_blocking(move || st.service.generate(req.to_recipe()))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    let mut out = serde_json::to_value(&resp).map_err(|e| ApiError::Internal(e.to_string()))?;
+    if linear_hdr {
+        // Real linear-HDR side export: EXR16 of the generated shot (honest offline message).
+        let out_path = state.assets.dir().join(format!("shot-{}.exr", resp.id));
+        let exp_req = ferrite_studio_core::ExportImageRequest {
+            format: ExportFormat::Exr16,
+            out_path: out_path.to_string_lossy().into_owned(),
+            recipe: resp.recipe.clone(),
+            shot_id: Some(resp.id.clone()),
+        };
+        let st_export = Arc::clone(&state);
+        let exp = tokio::task::spawn_blocking(move || st_export.service.export_image(&exp_req))
+            .await
+            .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+        match exp {
+            Ok(e) => {
+                out["linear_hdr_export"] = serde_json::json!({
+                    "ok": e.ok,
+                    "format": "exr16",
+                    "out_path": out_path.to_string_lossy(),
+                    "engine_mode": serde_json::to_value(e.engine_mode).ok(),
+                    "message": e.message,
+                });
+            }
+            Err(e) => {
+                out["linear_hdr_export"] = serde_json::json!({
+                    "ok": false,
+                    "format": "exr16",
+                    "out_path": out_path.to_string_lossy(),
+                    "message": e.to_string(),
+                });
+            }
+        }
+    }
+    Ok(Json(out))
+}
+
+async fn images_edits(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<ImageEditRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    req.validate_paths()?;
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || st.service.generate(req.to_recipe()))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    let out = serde_json::to_value(&resp).map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(out))
+}
+
+async fn upscale_image(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<UpscaleImageRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    req.validate_paths()?;
+    let input_path = req.resolve_input(&state.assets)?;
+    let opt = req.to_opt_request(input_path);
+    // Fail-closed knob validation BEFORE any GPU/FFI work.
+    opt.validate().map_err(ApiError::from)?;
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || st.service.upscale_seedvr2_opt(&opt))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(Json(
+        serde_json::to_value(&resp).map_err(|e| ApiError::Internal(e.to_string()))?,
+    ))
 }
 
 async fn darkroom_preview(

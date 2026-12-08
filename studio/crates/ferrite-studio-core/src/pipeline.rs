@@ -25,11 +25,12 @@ use crate::ffi::{
     AlphaMattingSymbols, CoreDitSymbols, DynamicEngine, EditOpsSymbols, EngineMode,
     FDIT_ARCH_FLUX2, FDIT_GUIDANCE_SCRATCH_BYTES, FDIT_NOISE_WHITE, FDIT_STEP_CACHE_OFF,
     FDIT_SVR2_COLOR_ADAIN, FDIT_SVR2_COLOR_LAB, FDIT_SVR2_COLOR_NONE, FDIT_SVR2_COLOR_WAVELET,
-    FDIT_TE_MODE_STREAM, FditAlphaDecoder, FditDarkroomParams, FditEditRoi, FditFlux2Vae,
-    FditFlux3Engine, FditFlux3Stats, FditLanPaintStepPlan, FditLut3d, FditMinimaxH3E2EStats,
-    FditMinimaxH3SampleParams, FditQwen3Te, FditQwen3TeInfo, FditSamplerConfig, FditSamplerState,
-    FditSamplerStepPlan, FditSeedVr2UpscaleParams, FditSeedVr2UpscaleStats, FditSeedvr2OptConfig,
-    FditVaeDespikeConfig, FluxRefNagDypeSymbols, Qwen3TeSymbols, SamplersSymbols,
+    FDIT_TE_MODE_STREAM, FDIT_ZI_CAP_FEAT_DIM, FditAlphaDecoder, FditDarkroomParams, FditEditRoi,
+    FditFlux2Vae, FditFlux3Engine, FditFlux3Stats, FditLanPaintStepPlan, FditLut3d,
+    FditMinimaxH3E2EStats, FditMinimaxH3SampleParams, FditQwen3Te, FditQwen3TeInfo,
+    FditSamplerConfig, FditSamplerState, FditSamplerStepPlan, FditSeedVr2UpscaleParams,
+    FditSeedVr2UpscaleStats, FditSeedvr2OptConfig, FditVaeDespikeConfig, FditZImage,
+    FluxRefNagDypeSymbols, Qwen3TeSymbols, SamplersSymbols,
 };
 use crate::prompt_cache::PromptEmbeddingCache;
 use crate::recipe::{E1v2cEditMode, FerriteRecipe, GuidanceMode, RefKind};
@@ -69,6 +70,8 @@ pub struct AuxPaths {
     pub te_path: Option<String>,
     pub seedvr2_vae_path: Option<String>,
     pub minimax_vae_path: Option<String>,
+    /// 16-ch FLUX.1 / Z-Image-Turbo VAE checkpoint (Wave W7a1) for the Z-Image branch.
+    pub zimage_vae_path: Option<String>,
 }
 
 impl AuxPaths {
@@ -84,6 +87,13 @@ impl AuxPaths {
         self.te_path
             .clone()
             .or_else(|| std::env::var("FERRITE_DIT_TE").ok())
+    }
+
+    /// Resolve the Z-Image 16-ch VAE path from an explicit override or `FERRITE_DIT_ZIMAGE_VAE`.
+    pub fn resolve_zimage_vae(&self) -> Option<String> {
+        self.zimage_vae_path
+            .clone()
+            .or_else(|| std::env::var("FERRITE_DIT_ZIMAGE_VAE").ok())
     }
 
     /// Resolve the tokenizer path from the `FERRITE_DIT_TOKENIZER` env var.
@@ -110,6 +120,7 @@ pub struct GpuSession {
     dit: Option<(String, *mut FditFlux3Engine)>,
     vae: Option<(String, *mut FditFlux2Vae)>,
     te: Option<(String, *mut FditQwen3Te)>,
+    zimage: Option<(String, *mut FditZImage)>,
 }
 
 // SAFETY: all raw pointers are created/freed through the still-live engine and never escape the
@@ -136,6 +147,68 @@ impl GpuSession {
             // SAFETY: `ptr` was produced by `qwen3_te_create` on this same library.
             unsafe { (te_syms.destroy)(ptr) };
         }
+        if let Ok(zi_syms) = engine.z_image()
+            && let Some((_, ptr)) = self.zimage.take()
+        {
+            // SAFETY: `ptr` was produced by `fdit_zimage_create` on this same library.
+            unsafe { (zi_syms.destroy)(ptr) };
+        }
+    }
+
+    /// Ensure a Z-Image S3-DiT handle for `path`, evicting any prior Z-Image so two never
+    /// co-reside in VRAM. `vae_path` wires the 16-ch FLUX.1/Z-Image VAE into the engine so
+    /// `fdit_zimage_generate_rgb8` can decode end-to-end.
+    pub fn ensure_zimage(
+        &mut self,
+        engine: &DynamicEngine,
+        path: &str,
+        vae_path: Option<&str>,
+        steps: i32,
+    ) -> Result<*mut FditZImage, ServiceError> {
+        let zi = engine.z_image()?;
+        // Cache key includes the VAE wiring + step count so a config change rebuilds cleanly.
+        let key = format!("{path}|{}|{steps}", vae_path.unwrap_or("-"));
+        if let Some((cached, ptr)) = &self.zimage
+            && *cached == key
+        {
+            return Ok(*ptr);
+        }
+        // Config change: destroy the previous Z-Image handle before creating the new one.
+        if let Some((_, old)) = self.zimage.take() {
+            // SAFETY: `old` was produced by `fdit_zimage_create` on this library and not yet freed.
+            unsafe { (zi.destroy)(old) };
+        }
+        // Evict resident FLUX handles so the Z-Image S3-DiT never co-resides in VRAM.
+        if let Ok(dit_syms) = engine.core_dit() {
+            if let Some((_, p)) = self.dit.take() {
+                // SAFETY: `p` was produced by `flux3_create` on this same library.
+                unsafe { (dit_syms.flux3_destroy)(p) };
+            }
+            if let Some((_, p)) = self.vae.take() {
+                // SAFETY: `p` was produced by `flux2_vae_create` on this same library.
+                unsafe { (dit_syms.flux2_vae_destroy)(p) };
+            }
+        }
+        let c_path = CString::new(path).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+        let mut cfg = engine.zimage_default_config();
+        cfg.steps = steps.max(1);
+        let c_vae = match vae_path {
+            Some(p) => {
+                Some(CString::new(p).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?)
+            }
+            None => None,
+        };
+        cfg.vae_path = c_vae.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        let mut ptr: *mut FditZImage = std::ptr::null_mut();
+        // SAFETY: `c_path`/`cfg` are NUL-terminated live values; `ptr` is an out-param.
+        let rc = unsafe { (zi.create)(c_path.as_ptr(), &cfg, &mut ptr) };
+        if rc != 0 || ptr.is_null() {
+            return Err(ServiceError::Engine(format!(
+                "fdit_zimage_create failed (rc={rc}) for {path}"
+            )));
+        }
+        self.zimage = Some((key, ptr));
+        Ok(ptr)
     }
 
     /// Ensure a DiT handle for `path`, evicting any prior DiT so two never co-reside in VRAM.
@@ -145,6 +218,13 @@ impl GpuSession {
         path: &str,
     ) -> Result<*mut FditFlux3Engine, ServiceError> {
         let syms = engine.core_dit()?;
+        // A FLUX DiT load must never co-reside with a Z-Image S3-DiT engine.
+        if let Ok(zi_syms) = engine.z_image()
+            && let Some((_, zp)) = self.zimage.take()
+        {
+            // SAFETY: `zp` was produced by `fdit_zimage_create` on this same library.
+            unsafe { (zi_syms.destroy)(zp) };
+        }
         if let Some((cached, ptr)) = &self.dit
             && cached == path
         {
@@ -3650,6 +3730,233 @@ pub fn generate_minimax_h3(
         width: Some(req.width),
         height: Some(req.height),
         sha256: None,
+    })
+}
+
+/// Real Z-Image-Turbo / Base / Edit generation branch (Wave FD-W7b): encode the prompt with
+/// `fdit_qwen3_te` (`extract_layers=[35]`, `num_extract=1`, `cap_feat_dim=2560` BF16, variable
+/// seq len), sample RF Euler via `fdit_zimage_sample_f32` (8-step `shift=3.0` Turbo CFG-free, or
+/// custom steps/cfg for Base/Edit), convert the 16-ch x_0 latent to BF16 (Wave W7a1) and decode
+/// it through the 16-ch FLUX.1/Z-Image `fdit_flux2_vae` (hann_f16 -> raw linear HDR -> Darkroom),
+/// then store the shot with a real sha256.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_z_image(
+    engine: &DynamicEngine,
+    session: &mut GpuSession,
+    store: &mut ShotStore,
+    recipe: &FerriteRecipe,
+    dit_path: &str,
+    zvae_path: &str,
+    te_path: Option<&str>,
+    tokenizer: Option<&TokenizerBridge>,
+    seq: u64,
+) -> Result<crate::GenerateResponse, ServiceError> {
+    // kPatch=2 over the 8x VAE grid: lat_h/lat_w must be even => dims are multiples of 16.
+    let width = recipe.width;
+    let height = recipe.height;
+    if width == 0 || height == 0 || !width.is_multiple_of(16) || !height.is_multiple_of(16) {
+        return Err(ServiceError::InvalidRequest(
+            "z-image-turbo width/height must be positive multiples of 16".to_string(),
+        ));
+    }
+    let lat_h = (height / 8) as i32;
+    let lat_w = (width / 8) as i32;
+
+    // ---- Text embeddings: Qwen3 TE with extract_layers=[35] (num_extract=1, 2560 BF16) ----
+    let tok = tokenizer.ok_or(ServiceError::InvalidRequest(
+        "tokenizer required to embed the z-image-turbo prompt".to_string(),
+    ))?;
+    let te_model = te_path.ok_or(ServiceError::MissingAsset(
+        "qwen3 TE checkpoint (z-image-turbo)".to_string(),
+    ))?;
+    let te_syms = engine.qwen3_te()?;
+    let c_te = CString::new(te_model).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+    let extract_layers: [i32; 1] = [35];
+    let mut te: *mut FditQwen3Te = std::ptr::null_mut();
+    // SAFETY: `c_te` is NUL-terminated; mode 2 = FDIT_TE_MODE_STREAM; `extract_layers` is a
+    // live 1-element array; `te` is an out-param.
+    let rc = unsafe {
+        (te_syms.create)(
+            c_te.as_ptr(),
+            FDIT_TE_MODE_STREAM,
+            extract_layers.as_ptr(),
+            1,
+            &mut te,
+        )
+    };
+    if rc != 0 || te.is_null() {
+        return Err(ServiceError::Engine(format!(
+            "fdit_qwen3_te_create failed (rc={rc}) for {te_model}"
+        )));
+    }
+    // RAII: every early-return path below unloads + destroys the handle (no VRAM leak).
+    let _te_guard = Qwen3TeGuard {
+        syms: te_syms,
+        ptr: te,
+    };
+    let mut info = FditQwen3TeInfo::default();
+    // SAFETY: `te` is live; `info` is a valid out-param.
+    let rc = unsafe { (te_syms.get_info)(te, &mut info) };
+    if rc != 0 {
+        return Err(ServiceError::Engine(format!(
+            "fdit_qwen3_te_get_info failed (rc={rc})"
+        )));
+    }
+    if info.num_extract != 1 || info.out_dim as usize != FDIT_ZI_CAP_FEAT_DIM {
+        return Err(ServiceError::Engine(format!(
+            "TE num_extract {} / out_dim {} != Z-Image cap_feat_dim 1 x 2560",
+            info.num_extract, info.out_dim
+        )));
+    }
+    // Variable-length tokenization: NO forced 512-token padding — use the real token count.
+    let enc = tok
+        .encode(
+            &recipe.prompt,
+            PromptTemplate::ZImageQwen3,
+            DEFAULT_KLEIN_SEQ_LEN,
+        )
+        .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+    let seq_len = enc.real_tokens.max(1);
+    let cap_bytes = seq_len
+        .saturating_mul(FDIT_ZI_CAP_FEAT_DIM)
+        .saturating_mul(2);
+    let mut bf16_buf = vec![0u8; cap_bytes];
+    // SAFETY: `te` live; `ids`/`mask` are >= seq_len long; host out buffer sized right.
+    let rc = unsafe {
+        (te_syms.encode_ids)(
+            te,
+            enc.token_ids.as_ptr(),
+            enc.attn_mask.as_ptr(),
+            seq_len as i32,
+            bf16_buf.as_mut_ptr() as *mut c_void,
+            0, // out_is_device (host BF16)
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(ServiceError::Engine(format!(
+            "fdit_qwen3_te_encode_ids failed (rc={rc})"
+        )));
+    }
+    // Release ALL Qwen3 TE VRAM immediately (RAII guard drop) BEFORE the Z-Image DiT load so
+    // the TE and the S3-DiT never co-reside in VRAM (zero co-residency invariant).
+    drop(_te_guard);
+
+    // ---- Z-Image S3-DiT engine (cached in the session, evicted on path/config change) ----
+    let zi_syms = engine.z_image()?;
+    let steps = recipe.steps.max(1) as i32;
+    let zi = session.ensure_zimage(engine, dit_path, Some(zvae_path), steps)?;
+
+    let started = Instant::now();
+    // ---- RF Euler sampling: x_init = NULL => internally seeded Gaussian from `seed` ----
+    let n_lat = 16usize * (lat_h as usize) * (lat_w as usize);
+    let mut out_latent_f32 = vec![0f32; n_lat];
+    // SAFETY: `zi` live; `bf16_buf` is a host BF16 [cap_len, 2560] pointer (cap_is_device=0);
+    // NULL x_init (seeded noise); `out_latent_f32` is n_lat long; default stream.
+    let rc = unsafe {
+        (zi_syms.sample_f32)(
+            zi,
+            bf16_buf.as_ptr() as *const c_void,
+            0, // cap_is_device (host BF16)
+            seq_len as i32,
+            std::ptr::null(),
+            lat_h,
+            lat_w,
+            recipe.seed as u32,
+            out_latent_f32.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(ServiceError::Engine(format!(
+            "fdit_zimage_sample_f32 failed (rc={rc})"
+        )));
+    }
+
+    // ---- F32 x_0 latent -> BF16 (round-to-nearest-even) for the 16-ch VAE (Wave W7a1) ----
+    let mut latent_bf16 = vec![0u8; n_lat * 2];
+    for (i, v) in out_latent_f32.iter().enumerate() {
+        let bits = v.to_bits();
+        let rounded = bits.wrapping_add(0x7FFF).wrapping_add((bits >> 16) & 1);
+        let bf = (rounded >> 16) as u16;
+        latent_bf16[i * 2] = (bf & 0xFF) as u8;
+        latent_bf16[i * 2 + 1] = (bf >> 8) as u8;
+    }
+
+    // ---- 16-ch FLUX.1/Z-Image VAE decode: hann_f16 -> raw linear HDR -> Darkroom ----
+    let vae = session.ensure_vae(engine, zvae_path)?;
+    let host_pixels = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| ServiceError::InvalidRequest("output dims overflow".to_string()))?;
+    let mut host_f16 = vec![0u16; host_pixels];
+    // SAFETY: `vae` live; host BF16 latent pointer (is_device_ptr=0); `host_f16` sized right;
+    // clamp_01=0 preserves unclamped linear HDR range for EXR; no circular wrap.
+    let rc = unsafe {
+        ((engine.vae_ext()?).decode_hann_f16)(
+            vae,
+            latent_bf16.as_ptr() as *const c_void,
+            0, // host-resident input
+            lat_h,
+            lat_w,
+            0,
+            -1,
+            1,
+            0.0,
+            0, // clamp_01 = 0 -> unclamped linear HDR range for EXR
+            0,
+            0,
+            host_f16.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(ServiceError::Engine(format!(
+            "fdit_flux2_vae_decode_hann_f16 failed (rc={rc})"
+        )));
+    }
+
+    let fx = engine.darkroom_fx()?;
+    let raw_linear: Vec<f32> = host_f16
+        .iter()
+        .map(|&bits| {
+            // SAFETY: pure value conversion through the darkroom f16 helper.
+            unsafe { (fx.f16_bits_to_f32)(bits) }
+        })
+        .collect();
+    let preview_rgb8 = apply_darkroom_f32(engine, &raw_linear, width, height, recipe, None, 1.0)?;
+    let sha256 = crate::shot_store::sha256_hex(&preview_rgb8);
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    let shot_id = format!("zimage-{seq:04}");
+    let shot = StoredShot::new(
+        shot_id.clone(),
+        width,
+        height,
+        Some(raw_linear.clone()),
+        preview_rgb8.clone(),
+        recipe.clone(),
+        now_unix_ms(),
+    );
+    store.insert(shot);
+
+    Ok(crate::GenerateResponse {
+        id: shot_id,
+        engine_mode: engine.capabilities().engine_mode,
+        prompt_cache_hit: false,
+        elapsed_ms: Some(elapsed_ms),
+        te_elapsed_ms: None,
+        recipe: recipe.clone(),
+        darkroom: crate::build_darkroom_dto_for_export(engine, recipe),
+        prompt_cache: crate::prompt_cache::PromptCacheStats::default(),
+        message: format!(
+            "Z-Image Turbo generation complete ({}x{}, {} steps)",
+            width, height, recipe.steps
+        ),
+        preview_png_b64: Some(preview_png_b64(&preview_rgb8, width, height)?),
+        width: Some(width),
+        height: Some(height),
+        sha256: Some(sha256),
     })
 }
 
