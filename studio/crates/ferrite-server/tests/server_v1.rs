@@ -613,7 +613,7 @@ async fn mcp_jsonrpc() {
     );
     let rpc = r.json();
     let tools = rpc["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 8, "expected exactly 8 tools");
+    assert_eq!(tools.len(), 11, "expected exactly 11 tools");
     for t in tools {
         assert!(
             t["inputSchema"].is_object(),
@@ -1059,6 +1059,392 @@ async fn export_lfi_guard_percent_token_and_cors_mime() {
         expose.to_ascii_lowercase().contains("x-darkroom-ms"),
         "CORS must expose x-darkroom-ms: {expose}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-W6c-v2: OpenAI-style endpoints forward every W6b knob into Recipe
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w6c_generation_fields_forward_into_recipe() {
+    let env = TestEnv::new(None, false).await;
+
+    // Full payload: every new optional field deserializes and maps into the Recipe.
+    let body = json!({
+        "prompt": "a red fox",
+        "negative_prompt": "blurry",
+        "width": 1024,
+        "height": 1024,
+        "steps": 8,
+        "seed": 7,
+        "guidance_mode": "apg",
+        "cfg_zero_init_steps": 7,
+        "apg_momentum": 0.5,
+        "apg_norm_threshold": 2.0,
+        "fresca_scale_low": 1.25,
+        "fresca_scale_high": 0.75,
+        "sampler": "heun_pp",
+        "scheduler": "gits",
+        "step_cache_mode": "taylorseer",
+        "step_cache_threshold": 0.3,
+        "step_cache_interval": 2,
+        "step_cache_warmup": 1,
+        "detail_daemon_amount": -0.03,
+        "detail_daemon_start": 3,
+        "detail_daemon_end": 6,
+        "detail_daemon_bias": -0.1,
+        "detail_daemon_exponent": 1.5,
+        "kv_cache_load_path": "/tmp/a.fditkv",
+        "kv_cache_save_path": "/tmp/b.fditkv",
+        "ref_images": ["/tmp/r1.png", "/tmp/r2.png"],
+        "alpha_mode": true,
+        "optical_v4": true,
+        "vae_despike": true,
+        "tpdf_quantize": true
+    });
+    let r = post_json(&env, "/v1/images/generations", None, &body);
+    assert_eq!(r.status, 200, "{:?}", String::from_utf8_lossy(&r.body));
+    let rec = &r.json()["recipe"];
+    assert_eq!(rec["prompt"], json!("a red fox"));
+    assert_eq!(rec["negative_prompt"], json!("blurry"));
+    assert_eq!(rec["seed"], json!(7));
+    let adv = &rec["advanced"];
+    assert_eq!(adv["guidance"], json!("apg"));
+    assert_eq!(adv["cfg_zero_init_steps"], json!(7));
+    assert!(
+        (adv["apg_momentum"].as_f64().expect("apg_momentum") - 0.5f32 as f64).abs() < 1e-5,
+        "apg_momentum mismatch"
+    );
+    assert!(
+        (adv["apg_norm_threshold"]
+            .as_f64()
+            .expect("apg_norm_threshold")
+            - 2.0f32 as f64)
+            .abs()
+            < 1e-5,
+        "apg_norm_threshold mismatch"
+    );
+    assert!(
+        (adv["fresca_scale_low"].as_f64().expect("fresca_scale_low") - 1.25f32 as f64).abs() < 1e-5,
+        "fresca_scale_low mismatch"
+    );
+    assert!(
+        (adv["fresca_scale_high"]
+            .as_f64()
+            .expect("fresca_scale_high")
+            - 0.75f32 as f64)
+            .abs()
+            < 1e-5,
+        "fresca_scale_high mismatch"
+    );
+    assert_eq!(adv["sampler"], json!("heun_pp"));
+    assert_eq!(adv["scheduler"], json!("gits"));
+    assert_eq!(adv["step_cache_mode"], json!("taylorseer"));
+    assert!(
+        (adv["step_cache_threshold"]
+            .as_f64()
+            .expect("step_cache_threshold")
+            - 0.3f32 as f64)
+            .abs()
+            < 1e-5,
+        "step_cache_threshold mismatch"
+    );
+    assert_eq!(adv["step_cache_interval"], json!(2));
+    assert_eq!(adv["step_cache_warmup"], json!(1));
+    assert!(
+        (adv["detail_daemon"].as_f64().expect("detail_daemon") - -0.03f32 as f64).abs() < 1e-5,
+        "detail_daemon mismatch"
+    );
+    assert_eq!(adv["detail_daemon_start"], json!(3));
+    assert_eq!(adv["detail_daemon_end"], json!(6));
+    assert!(
+        (adv["detail_daemon_bias"]
+            .as_f64()
+            .expect("detail_daemon_bias")
+            - -0.1f32 as f64)
+            .abs()
+            < 1e-5,
+        "detail_daemon_bias mismatch"
+    );
+    assert!(
+        (adv["detail_daemon_exponent"]
+            .as_f64()
+            .expect("detail_daemon_exponent")
+            - 1.5f32 as f64)
+            .abs()
+            < 1e-5,
+        "detail_daemon_exponent mismatch"
+    );
+    assert_eq!(adv["alpha_rgba"], json!(true));
+    assert_eq!(rec["kv_cache_load_path"], json!("/tmp/a.fditkv"));
+    assert_eq!(rec["kv_cache_save_path"], json!("/tmp/b.fditkv"));
+    assert_eq!(rec["ref_images"], json!(["/tmp/r1.png", "/tmp/r2.png"]));
+    assert_eq!(rec["optical_v4_apply"], json!(true));
+    assert_eq!(rec["vae_despike"], json!(true));
+    assert_eq!(rec["tpdf_quantize"], json!(true));
+
+    // Minimal payload: absent knobs keep the FerriteRecipe defaults (backward compatible).
+    let r = post_json(
+        &env,
+        "/v1/images/generations",
+        None,
+        &json!({ "prompt": "minimal" }),
+    );
+    assert_eq!(r.status, 200, "{:?}", String::from_utf8_lossy(&r.body));
+    let rec = &r.json()["recipe"];
+    let adv = &rec["advanced"];
+    assert_eq!(adv["guidance"], json!("standard"));
+    assert_eq!(adv["sampler"], json!("euler"));
+    assert_eq!(adv["scheduler"], json!("flux2"));
+    assert_eq!(adv["step_cache_mode"], json!("none"));
+    assert_eq!(adv["step_cache_interval"], json!(1));
+    assert_eq!(adv["detail_daemon_start"], json!(2));
+    assert_eq!(adv["detail_daemon_end"], json!(3));
+    assert_eq!(adv["detail_daemon_exponent"], json!(1.0));
+    assert_eq!(adv["fresca_scale_low"], json!(1.0));
+    assert!(rec["kv_cache_load_path"].is_null());
+    assert!(rec["kv_cache_save_path"].is_null());
+    assert_eq!(rec["ref_images"], json!([]));
+    assert_eq!(rec["optical_v4_apply"], json!(false));
+
+    // Unknown enum values fail closed with a 4xx (serde rejects during deserialization).
+    let r = post_json(
+        &env,
+        "/v1/images/generations",
+        None,
+        &json!({ "prompt": "x", "guidance_mode": "bogus" }),
+    );
+    assert!(
+        (400..500).contains(&r.status),
+        "unknown guidance_mode must be a 4xx: {} {:?}",
+        r.status,
+        String::from_utf8_lossy(&r.body)
+    );
+
+    // Missing required prompt fails closed with a 4xx too.
+    let r = post_json(&env, "/v1/images/generations", None, &json!({}));
+    assert!(
+        (400..500).contains(&r.status),
+        "missing prompt must be a 4xx: {}",
+        r.status
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w6c_edit_fields_forward_into_recipe() {
+    let env = TestEnv::new(None, false).await;
+
+    let body = json!({
+        "prompt": "remove the dog",
+        "edit_mode": "eraser",
+        "mask_path": "/tmp/mask.png",
+        "outpaint_pad": "harmonic",
+        "edit_blend": "multiband",
+        "edit_task": "object_removal",
+        "ref_images": ["/tmp/ref.png"],
+        "guidance_mode": "fresca",
+        "fresca_scale_low": 1.1,
+        "fresca_scale_high": 0.9,
+        "step_cache_mode": "magcache",
+        "step_cache_threshold": 0.25
+    });
+    let r = post_json(&env, "/v1/images/edits", None, &body);
+    assert_eq!(r.status, 200, "{:?}", String::from_utf8_lossy(&r.body));
+    let rec = &r.json()["recipe"];
+    assert_eq!(rec["mode"], json!("edit_ref"));
+    assert_eq!(rec["edit_mode"], json!("eraser"));
+    assert_eq!(rec["mask_path"], json!("/tmp/mask.png"));
+    assert_eq!(rec["ref_images"], json!(["/tmp/ref.png"]));
+    let adv = &rec["advanced"];
+    assert_eq!(adv["outpaint_pad"], json!("harmonic"));
+    assert_eq!(adv["edit_blend"], json!("multiband"));
+    assert_eq!(adv["edit_task"], json!("object_removal"));
+    assert_eq!(adv["guidance"], json!("fresca"));
+    assert!(
+        (adv["fresca_scale_low"].as_f64().expect("fresca_scale_low") - 1.1f32 as f64).abs() < 1e-5,
+        "fresca_scale_low mismatch"
+    );
+    assert!(
+        (adv["fresca_scale_high"]
+            .as_f64()
+            .expect("fresca_scale_high")
+            - 0.9f32 as f64)
+            .abs()
+            < 1e-5,
+        "fresca_scale_high mismatch"
+    );
+    assert_eq!(adv["step_cache_mode"], json!("magcache"));
+    assert!(
+        (adv["step_cache_threshold"]
+            .as_f64()
+            .expect("step_cache_threshold")
+            - 0.25f32 as f64)
+            .abs()
+            < 1e-5,
+        "step_cache_threshold mismatch"
+    );
+
+    // Unknown edit_mode fails closed (strict E1-v2c parse inside recipe validation).
+    let r = post_json(
+        &env,
+        "/v1/images/edits",
+        None,
+        &json!({ "prompt": "x", "edit_mode": "shrink" }),
+    );
+    assert_eq!(r.status, 400, "{:?}", String::from_utf8_lossy(&r.body));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w6c_upscale_color_fix_and_validation() {
+    let env = TestEnv::new(None, false).await;
+
+    // Real tiny RGB8 input file so the valid payload reaches the service layer.
+    let upscale_input = std::env::temp_dir().join(format!(
+        "ferrite-server-w6c-upscale-input-{}.png",
+        std::process::id()
+    ));
+    let pixels = [128u8; 8 * 8 * 3];
+    let png = ferrite_studio_core::shot_store::encode_png_rgb8(&pixels, 8, 8).expect("encode png");
+    std::fs::write(&upscale_input, &png).expect("write upscale input");
+
+    // Unknown color_fix fails closed before any GPU work.
+    let r = post_json(
+        &env,
+        "/v1/upscale",
+        None,
+        &json!({ "target_width": 2048, "target_height": 2048, "color_fix": "bogus" }),
+    );
+    assert_eq!(r.status, 400, "{:?}", String::from_utf8_lossy(&r.body));
+    let body_json = r.json();
+    let msg = body_json["error"].as_str().unwrap_or("");
+    assert!(msg.contains("color_fix"), "color_fix error missing: {msg}");
+
+    // Negative noise_scale fails closed too.
+    let r = post_json(
+        &env,
+        "/v1/upscale",
+        None,
+        &json!({ "target_width": 2048, "target_height": 2048, "noise_scale": -1.0 }),
+    );
+    assert_eq!(r.status, 400);
+
+    // Valid payload reaches the service (offline engines report an honest 5xx for the
+    // missing SeedVR2 checkpoint; live engines return 200). Never a 400 parse failure.
+    let r = post_json(
+        &env,
+        "/v1/upscale",
+        None,
+        &json!({
+            "target_width": 2048,
+            "target_height": 2048,
+            "color_fix": "adain",
+            "noise_scale": 0.1,
+            "seed": 3,
+            "input_path": upscale_input.to_str().expect("utf8")
+        }),
+    );
+    assert_ne!(
+        r.status,
+        400,
+        "valid upscale payload must parse: {:?}",
+        r.json()
+    );
+    if r.status != 200 {
+        let body_json = r.json();
+        let msg = body_json["error"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("seedvr2") || msg.contains("checkpoint"),
+            "unexpected upscale error: {msg}"
+        );
+    }
+    let _ = std::fs::remove_file(&upscale_input);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn api_generate_forwards_new_recipe_fields() {
+    let env = TestEnv::new(None, false).await;
+
+    // /api/generate takes the full FerriteRecipe: new W6b fields ride along unchanged.
+    let mut recipe_value = serde_json::to_value(default_recipe()).expect("recipe json");
+    recipe_value["advanced"]["guidance"] = json!("cfg_zero_star");
+    recipe_value["advanced"]["cfg_zero_init_steps"] = json!(4);
+    recipe_value["advanced"]["step_cache_mode"] = json!("fbc");
+    recipe_value["advanced"]["detail_daemon_end"] = json!(5);
+    recipe_value["ref_images"] = json!(["/tmp/multi.png"]);
+    recipe_value["kv_cache_save_path"] = json!("/tmp/out.fditkv");
+    let r = post_json(&env, "/api/generate", None, &recipe_value);
+    assert_eq!(r.status, 200, "{:?}", String::from_utf8_lossy(&r.body));
+    let rec = &r.json()["recipe"];
+    assert_eq!(rec["advanced"]["guidance"], json!("cfg_zero_star"));
+    assert_eq!(rec["advanced"]["cfg_zero_init_steps"], json!(4));
+    assert_eq!(rec["advanced"]["step_cache_mode"], json!("fbc"));
+    assert_eq!(rec["advanced"]["detail_daemon_end"], json!(5));
+    assert_eq!(rec["ref_images"], json!(["/tmp/multi.png"]));
+    assert_eq!(rec["kv_cache_save_path"], json!("/tmp/out.fditkv"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w6c_traversal_and_ref_cap_rejected() {
+    let env = TestEnv::new(None, false).await;
+
+    // '..' traversal in kv_cache paths rejected with 400.
+    let r = post_json(
+        &env,
+        "/v1/images/generations",
+        None,
+        &json!({ "prompt": "x", "kv_cache_load_path": "../a.fditkv" }),
+    );
+    assert_eq!(r.status, 400, "{:?}", String::from_utf8_lossy(&r.body));
+    assert!(
+        r.json()["error"].as_str().unwrap_or("").contains(".."),
+        "traversal error missing: {:?}",
+        r.json()
+    );
+
+    // '..' traversal in ref_images rejected.
+    let r = post_json(
+        &env,
+        "/v1/images/generations",
+        None,
+        &json!({ "prompt": "x", "ref_images": ["../evil.png"] }),
+    );
+    assert_eq!(r.status, 400);
+
+    // ref_images capped at 16.
+    let many_refs: Vec<Value> = (0..17).map(|i| json!(format!("/tmp/ref{i}.png"))).collect();
+    let r = post_json(
+        &env,
+        "/v1/images/generations",
+        None,
+        &json!({ "prompt": "x", "ref_images": many_refs }),
+    );
+    assert_eq!(r.status, 400);
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("capped at 16"),
+        "cap error missing: {:?}",
+        r.json()
+    );
+
+    // '..' traversal in the edit mask path rejected.
+    let r = post_json(
+        &env,
+        "/v1/images/edits",
+        None,
+        &json!({ "prompt": "x", "edit_mode": "inpaint", "mask_path": "../m.png" }),
+    );
+    assert_eq!(r.status, 400);
+
+    // '..' traversal in the upscale input path rejected.
+    let r = post_json(
+        &env,
+        "/v1/upscale",
+        None,
+        &json!({ "target_width": 2048, "target_height": 2048, "input_path": "../in.png" }),
+    );
+    assert_eq!(r.status, 400);
 }
 
 // Keep `Path` import used for signature clarity in helpers.

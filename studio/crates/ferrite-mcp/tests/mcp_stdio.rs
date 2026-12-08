@@ -187,7 +187,7 @@ async fn local_stdio_e2e() {
     assert_eq!(out[1]["result"], json!({}));
 
     let tools = out[2]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 8, "expected exactly 8 tools");
+    assert_eq!(tools.len(), 11, "expected exactly 11 tools");
     for t in tools {
         let name = t["name"].as_str().expect("tool name");
         assert!(name.starts_with("ferrite_"), "tool {name} not ferrite_*");
@@ -217,6 +217,226 @@ async fn local_stdio_e2e() {
         json!(-32700),
         "invalid JSON must be -32700"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-W6c-v2: updated tool schemas + argument forwarding into Recipe
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w6c_tool_schemas_and_forwarding() {
+    let dir = temp_dir("ferrite-mcp-test-w6c");
+    let cli = Cli::try_parse_from([
+        "ferrite-mcp",
+        "--asset-dir",
+        dir.to_str().expect("utf8 dir"),
+        "--max-asset-mb",
+        "64",
+    ])
+    .expect("parse cli");
+    let backend = McpBackend::Local(build_local_state(&cli).expect("local state"));
+
+    let inputs = vec![
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        // generate_image: every W6b knob forwarded into the Recipe.
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "ferrite_generate_image", "arguments": {
+                    "prompt": "a red fox",
+                    "guidance_mode": "apg",
+                    "apg_momentum": 0.5,
+                    "apg_norm_threshold": 2.0,
+                    "step_cache_mode": "taylorseer",
+                    "step_cache_threshold": 0.3,
+                    "step_cache_interval": 2,
+                    "step_cache_warmup": 1,
+                    "sampler": "heun_pp",
+                    "scheduler": "gits",
+                    "detail_daemon_amount": -0.03,
+                    "detail_daemon_start": 3,
+                    "detail_daemon_end": 6,
+                    "detail_daemon_bias": -0.1,
+                    "detail_daemon_exponent": 1.5,
+                    "kv_cache_load_path": "/tmp/a.fditkv",
+                    "kv_cache_save_path": "/tmp/b.fditkv",
+                    "ref_images": ["/tmp/r1.png", "/tmp/r2.png"],
+                    "alpha_mode": true,
+                    "optical_v4": true,
+                    "vae_despike": true,
+                    "tpdf_quantize": true
+                } } }),
+        // edit_image: E1-v2c selector + mask + outpaint padding.
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "ferrite_edit_image", "arguments": {
+                    "prompt": "remove the dog",
+                    "edit_mode": "eraser",
+                    "mask_path": "/tmp/mask.png",
+                    "outpaint_pad": "harmonic",
+                    "edit_blend": "multiband",
+                    "ref_images": ["/tmp/ref.png"]
+                } } }),
+        // upscale_image: bad color_fix fails closed (isError content block).
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "ferrite_upscale_image", "arguments": {
+                    "target_width": 2048,
+                    "target_height": 2048,
+                    "color_fix": "bogus"
+                } } }),
+    ];
+    let out = run_stdio(backend, &inputs, "").await;
+    assert_eq!(out.len(), 4, "unexpected stdout lines: {out:#?}");
+
+    // tools/list: the three new tools exist with the updated schemas.
+    let tools = out[0]["result"]["tools"].as_array().expect("tools array");
+    let gen_tool = tools
+        .iter()
+        .find(|t| t["name"] == json!("ferrite_generate_image"))
+        .expect("ferrite_generate_image tool");
+    let gen_props = &gen_tool["inputSchema"]["properties"];
+    for key in [
+        "guidance_mode",
+        "cfg_zero_init_steps",
+        "apg_momentum",
+        "apg_norm_threshold",
+        "fresca_scale_low",
+        "fresca_scale_high",
+        "sampler",
+        "scheduler",
+        "step_cache_mode",
+        "step_cache_threshold",
+        "step_cache_interval",
+        "step_cache_warmup",
+        "detail_daemon_amount",
+        "detail_daemon_start",
+        "detail_daemon_end",
+        "detail_daemon_bias",
+        "detail_daemon_exponent",
+        "kv_cache_load_path",
+        "kv_cache_save_path",
+        "ref_images",
+        "alpha_mode",
+        "optical_v4",
+        "vae_despike",
+        "tpdf_quantize",
+    ] {
+        assert!(
+            gen_props.get(key).is_some(),
+            "generate_image schema missing {key}"
+        );
+    }
+    assert_eq!(
+        gen_props["guidance_mode"]["enum"],
+        json!(["standard", "cfg_zero_star", "apg", "fresca"])
+    );
+    assert_eq!(
+        gen_props["step_cache_mode"]["enum"],
+        json!(["none", "fbc", "taylorseer", "magcache"])
+    );
+    let edit_tool = tools
+        .iter()
+        .find(|t| t["name"] == json!("ferrite_edit_image"))
+        .expect("ferrite_edit_image tool");
+    assert_eq!(
+        edit_tool["inputSchema"]["properties"]["edit_mode"]["enum"],
+        json!(["inpaint", "outpaint", "eraser"])
+    );
+    let up_tool = tools
+        .iter()
+        .find(|t| t["name"] == json!("ferrite_upscale_image"))
+        .expect("ferrite_upscale_image tool");
+    assert_eq!(
+        up_tool["inputSchema"]["properties"]["color_fix"]["enum"],
+        json!(["none", "wavelet", "adain", "lab"])
+    );
+
+    // generate_image + edit_image forward into a queued Generate job.
+    for (idx, id) in [(1usize, json!(2)), (2, json!(3))] {
+        assert_eq!(out[idx]["id"], id);
+        assert_eq!(out[idx]["result"]["isError"], json!(false));
+        let text = out[idx]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(text.contains("queued"), "must queue a job: {text}");
+    }
+
+    // upscale_image with an unknown color_fix fails closed with a real message.
+    assert_eq!(out[3]["id"], json!(4));
+    assert_eq!(out[3]["result"]["isError"], json!(true));
+    let msg = out[3]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text");
+    assert!(msg.contains("color_fix"), "color_fix error missing: {msg}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w6c_invalid_recipes_and_traversal_rejected() {
+    let dir = temp_dir("ferrite-mcp-test-w6c-invalid");
+    let cli = Cli::try_parse_from([
+        "ferrite-mcp",
+        "--asset-dir",
+        dir.to_str().expect("utf8 dir"),
+        "--max-asset-mb",
+        "64",
+    ])
+    .expect("parse cli");
+    let backend = McpBackend::Local(build_local_state(&cli).expect("local state"));
+
+    let many_refs: Vec<Value> = (0..17).map(|i| json!(format!("/tmp/ref{i}.png"))).collect();
+    let inputs = vec![
+        // Invalid recipe: steps out of range -> validated BEFORE jobs.submit.
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "ferrite_generate_image",
+                        "arguments": { "prompt": "x", "steps": 0 } } }),
+        // Invalid E1-v2c edit mode fails closed.
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "ferrite_edit_image",
+                        "arguments": { "prompt": "x", "edit_mode": "shrink" } } }),
+        // linear_hdr is cleanly rejected on the flat MCP tool.
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "ferrite_generate_image",
+                        "arguments": { "prompt": "x", "linear_hdr": true } } }),
+        // '..' traversal in ref_images rejected.
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "ferrite_generate_image",
+                        "arguments": { "prompt": "x", "ref_images": ["../evil.png"] } } }),
+        // ref_images capped at 16.
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "ferrite_generate_image",
+                        "arguments": { "prompt": "x", "ref_images": many_refs } } }),
+        // '..' traversal in upscale input_path rejected.
+        json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "ferrite_upscale_image",
+                        "arguments": {
+                            "target_width": 2048,
+                            "target_height": 2048,
+                            "input_path": "../in.png"
+                        } } }),
+    ];
+    let out = run_stdio(backend, &inputs, "").await;
+    assert_eq!(out.len(), 6, "unexpected stdout lines: {out:#?}");
+
+    let expectations = [
+        ("steps", 0usize),
+        ("edit_mode", 1),
+        ("linear_hdr", 2),
+        ("..", 3),
+        ("capped at 16", 4),
+        ("..", 5),
+    ];
+    for (needle, idx) in expectations {
+        assert_eq!(
+            out[idx]["result"]["isError"],
+            json!(true),
+            "{needle} must fail closed"
+        );
+        let text = out[idx]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(text.contains(needle), "{needle} missing from error: {text}");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -274,7 +494,7 @@ async fn remote_stdio_open_server() {
         json!("ferrite-server")
     );
     let tools = out[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 11);
     assert_eq!(out[2]["result"]["isError"], json!(false));
     assert_eq!(out[3]["result"]["isError"], json!(false));
     let text = out[3]["result"]["content"][0]["text"]

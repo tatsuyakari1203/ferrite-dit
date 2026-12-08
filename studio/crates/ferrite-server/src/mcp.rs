@@ -93,12 +93,15 @@ pub fn handle_rpc(state: &ServerState, req: &Value) -> (axum::http::StatusCode, 
     }
 }
 
-/// The eight crisp tools advertised by `tools/list`.
-const TOOL_NAMES: [&str; 8] = [
+/// The crisp tools advertised by `tools/list` (Wave FD-W6c-v2 adds the three image tools).
+const TOOL_NAMES: [&str; 11] = [
     "ferrite_health",
     "ferrite_list_models",
     "ferrite_generate",
+    "ferrite_generate_image",
+    "ferrite_edit_image",
     "ferrite_upscale",
+    "ferrite_upscale_image",
     "ferrite_darkroom",
     "ferrite_job_status",
     "ferrite_job_cancel",
@@ -139,6 +142,74 @@ fn tool_defs() -> Value {
             }
         },
         {
+            "name": "ferrite_generate_image",
+            "description": "Generate an image from flat arguments; every Wave FD-W6b knob (guidance, step cache, samplers, detail daemon, .fditkv, multi-ref, AlphaAnything, Optical V4.2) is optional and maps into the FerriteRecipe.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "negative_prompt": { "type": "string" },
+                    "model": { "type": "string" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "steps": { "type": "integer" },
+                    "seed": { "type": "integer" },
+                    "guidance_mode": { "type": "string", "enum": ["standard", "cfg_zero_star", "apg", "fresca"] },
+                    "cfg_zero_init_steps": { "type": "integer" },
+                    "apg_momentum": { "type": "number" },
+                    "apg_norm_threshold": { "type": "number" },
+                    "fresca_scale_low": { "type": "number" },
+                    "fresca_scale_high": { "type": "number" },
+                    "sampler": { "type": "string", "enum": ["euler", "res_2m", "res_2s", "er_sde", "grad_est", "dpmpp_2m", "heun_pp", "res_3s"] },
+                    "scheduler": { "type": "string", "enum": ["flux2", "beta57", "beta", "bong_tangent", "linear_quadratic", "kl_optimal", "gits"] },
+                    "step_cache_mode": { "type": "string", "enum": ["none", "fbc", "taylorseer", "magcache"] },
+                    "step_cache_threshold": { "type": "number" },
+                    "step_cache_interval": { "type": "integer" },
+                    "step_cache_warmup": { "type": "integer" },
+                    "detail_daemon_amount": { "type": "number" },
+                    "detail_daemon_start": { "type": "integer" },
+                    "detail_daemon_end": { "type": "integer" },
+                    "detail_daemon_bias": { "type": "number" },
+                    "detail_daemon_exponent": { "type": "number" },
+                    "kv_cache_load_path": { "type": "string" },
+                    "kv_cache_save_path": { "type": "string" },
+                    "ref_images": { "type": "array", "items": { "type": "string" } },
+                    "alpha_mode": { "type": "boolean" },
+                    "optical_v4": { "type": "boolean" },
+                    "vae_despike": { "type": "boolean" },
+                    "tpdf_quantize": { "type": "boolean" }
+                },
+                "required": ["prompt"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ferrite_edit_image",
+            "description": "E1-v2c edit (inpaint / eraser / outpaint) with mask, outpaint padding and seamless blend; feather/lanpaint refinement engages automatically once edit_mode + mask_path are bound.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "negative_prompt": { "type": "string" },
+                    "model": { "type": "string" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "steps": { "type": "integer" },
+                    "seed": { "type": "integer" },
+                    "edit_mode": { "type": "string", "enum": ["inpaint", "outpaint", "eraser"] },
+                    "mask_path": { "type": "string" },
+                    "outpaint_pad": { "type": "string", "enum": ["gray_808080", "harmonic", "mirror_blur"] },
+                    "edit_blend": { "type": "string", "enum": ["multiband", "poisson"] },
+                    "edit_task": { "type": "string", "enum": ["outpaint", "object_removal"] },
+                    "ref_images": { "type": "array", "items": { "type": "string" } },
+                    "guidance_mode": { "type": "string", "enum": ["standard", "cfg_zero_star", "apg", "fresca"] },
+                    "step_cache_mode": { "type": "string", "enum": ["none", "fbc", "taylorseer", "magcache"] }
+                },
+                "required": ["prompt"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "ferrite_upscale",
             "description": "Enqueue a SeedVR2 Upscale job; returns the job id.",
             "inputSchema": {
@@ -151,6 +222,28 @@ fn tool_defs() -> Value {
                     }
                 },
                 "required": ["request"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ferrite_upscale_image",
+            "description": "SeedVR2 optical-optimized upscale with the V4.2 color_fix knob; runs synchronously and returns the upscale result JSON.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "shot_id": { "type": "string" },
+                    "input_path": { "type": "string" },
+                    "input_asset_sha256": { "type": "string" },
+                    "target_width": { "type": "integer" },
+                    "target_height": { "type": "integer" },
+                    "seed": { "type": "integer" },
+                    "color_fix": { "type": "string", "enum": ["none", "wavelet", "adain", "lab"] },
+                    "noise_scale": { "type": "number" },
+                    "input_noise_scale": { "type": "number" },
+                    "latent_noise_scale": { "type": "number" },
+                    "lab_lum_weight": { "type": "number" }
+                },
+                "required": ["target_width", "target_height"],
                 "additionalProperties": false
             }
         },
@@ -237,6 +330,66 @@ fn call_tool(state: &ServerState, name: &str, args: &Value) -> Result<String, St
                 record.id,
                 record.status.as_str()
             ))
+        }
+        "ferrite_generate_image" => {
+            if args.get("linear_hdr") == Some(&Value::Bool(true)) {
+                return Err(
+                    "linear_hdr is only supported on POST /v1/images/generations".to_string(),
+                );
+            }
+            let req: crate::ImageGenRequest =
+                serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+            req.validate_paths().map_err(|e| e.to_string())?;
+            let recipe = req.to_recipe();
+            recipe.validate().map_err(|e| e.to_string())?;
+            let record = state
+                .jobs
+                .submit(crate::jobs::JobRequest::Generate {
+                    recipe,
+                    ref_asset_sha256s: Vec::new(),
+                    mask_asset_sha256: None,
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "job {} queued (status: {})",
+                record.id,
+                record.status.as_str()
+            ))
+        }
+        "ferrite_edit_image" => {
+            let req: crate::ImageEditRequest =
+                serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+            req.validate_paths().map_err(|e| e.to_string())?;
+            let recipe = req.to_recipe();
+            recipe.validate().map_err(|e| e.to_string())?;
+            let record = state
+                .jobs
+                .submit(crate::jobs::JobRequest::Generate {
+                    recipe,
+                    ref_asset_sha256s: Vec::new(),
+                    mask_asset_sha256: None,
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "job {} queued (status: {})",
+                record.id,
+                record.status.as_str()
+            ))
+        }
+        "ferrite_upscale_image" => {
+            let req: crate::UpscaleImageRequest =
+                serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+            req.validate_paths().map_err(|e| e.to_string())?;
+            let input_path = req
+                .resolve_input(&state.assets)
+                .map_err(|e| e.to_string())?;
+            let opt = req.to_opt_request(input_path);
+            opt.validate().map_err(|e| e.to_string())?;
+            let resp = state
+                .service
+                .upscale_seedvr2_opt(&opt)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
         }
         "ferrite_upscale" => {
             let request: ferrite_studio_core::pipeline::SeedVr2UpscaleRequest =
