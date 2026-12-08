@@ -9,8 +9,8 @@ use ferrite_studio_core::ffi::{
     DynamicEngine, FDIT_CONCEPT_MAX_CONCEPTS, FDIT_CONCEPT_MAX_DETACHED_TOK,
     FDIT_CONCEPT_MODE_DETACHED, FDIT_CONCEPT_MODE_PROMPT_SPANS, FDIT_CONCEPT_NORM_MEAN,
     FDIT_CONCEPT_NORM_MINMAX, FDIT_CONCEPT_NORM_RAW_SUM, FditConceptConfig, FditConceptStats,
-    FditDecFlowConfig, FditFcEditConfig, FditHelmlabGradeConfig, FditOtToneCurveConfig,
-    FditPoreGraftConfig,
+    FditDecFlowConfig, FditFcEditConfig, FditHalo3DConfig, FditHelmlabGradeConfig,
+    FditOtToneCurveConfig, FditPoreGraftConfig,
 };
 
 // ---------------------------------------------------------------------------
@@ -291,4 +291,75 @@ fn w2d_pore_graft_config_layout() {
     assert_eq!(cfg.input_is_linear, 0);
     assert_eq!(cfg.b1_lo_mult, 0.56);
     assert_eq!(cfg.b1_hi_mult, 7.8);
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-W16a: `FditHalo3DConfig` (fdit_halo_3d.h) layout lock-down.
+// Pure-C11 config: 25 fields, sizeof = 132 B, alignof = 4 B.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn w2d_halo_3d_config_layout() {
+    assert_eq!(std::mem::size_of::<FditHalo3DConfig>(), 132);
+    assert_eq!(std::mem::align_of::<FditHalo3DConfig>(), 4);
+
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, cx), 0);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, cy), 4);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, rx), 8);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, ry), 12);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, tilt_deg), 16);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, core_sigma), 20);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, core_rgb), 24);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, inner_rgb), 36);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, outer_rgb), 48);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, inner_sigma_mult), 60);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, outer_sigma_mult), 64);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, inner_weight), 68);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, outer_weight), 72);
+    assert_eq!(
+        std::mem::offset_of!(FditHalo3DConfig, thickness_front_ratio),
+        76
+    );
+    assert_eq!(
+        std::mem::offset_of!(FditHalo3DConfig, thickness_back_ratio),
+        80
+    );
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, bounce_strength), 84);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, bounce_rgb), 88);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, intensity), 100);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, hdr_knee), 104);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, light_wrap), 108);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, depth_margin), 112);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, halo_depth_tilt), 116);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, head_depth), 120);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, has_head_depth), 124);
+    assert_eq!(std::mem::offset_of!(FditHalo3DConfig, input_is_linear), 128);
+
+    // CPU defaults mirror fdit_halo_3d_default_config exactly.
+    let cfg = FditHalo3DConfig::default();
+    assert_eq!(cfg.cx, 0.0);
+    assert_eq!(cfg.cy, 0.0);
+    assert_eq!(cfg.rx, 120.0);
+    assert_eq!(cfg.ry, 35.0);
+    assert_eq!(cfg.tilt_deg, 0.0);
+    assert_eq!(cfg.core_sigma, 6.0);
+    assert_eq!(cfg.core_rgb, [1.0, 0.96, 0.86]);
+    assert_eq!(cfg.inner_rgb, [1.0, 0.84, 0.56]);
+    assert_eq!(cfg.outer_rgb, [1.0, 0.78, 0.45]);
+    assert_eq!(cfg.inner_sigma_mult, 3.2);
+    assert_eq!(cfg.outer_sigma_mult, 10.0);
+    assert_eq!(cfg.inner_weight, 0.55);
+    assert_eq!(cfg.outer_weight, 0.14);
+    assert_eq!(cfg.thickness_front_ratio, 1.08);
+    assert_eq!(cfg.thickness_back_ratio, 0.92);
+    assert_eq!(cfg.bounce_strength, 0.08);
+    assert_eq!(cfg.bounce_rgb, [1.0, 0.92, 0.74]);
+    assert_eq!(cfg.intensity, 0.55);
+    assert_eq!(cfg.hdr_knee, 1.6);
+    assert_eq!(cfg.light_wrap, 0.08);
+    assert_eq!(cfg.depth_margin, 0.2);
+    assert_eq!(cfg.halo_depth_tilt, 0.8);
+    assert_eq!(cfg.head_depth, 0.0);
+    assert_eq!(cfg.has_head_depth, 0);
+    assert_eq!(cfg.input_is_linear, 0);
 }

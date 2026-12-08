@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (277/277, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (279/279, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_277_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_279_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,8 +87,8 @@ fn all_277_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 277,
-        "expected exactly 277 FDIT_API fdit_* declarations across headers"
+        total, 279,
+        "expected exactly 279 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
 }
@@ -412,6 +412,103 @@ fn wave_w11b_ben3_symbols_bound_with_zero_missing_and_zero_stale() {
             "missing BEN3 needle '{name}'"
         );
     }
+}
+
+#[test]
+fn wave_w16a_halo_3d_symbols_bound_with_zero_missing_and_zero_stale() {
+    // Wave FD-W16a: both `fdit_halo_3d_*` exports from fdit_halo_3d.h must be bound exactly once.
+    let src = ffi_source();
+    let expected = ["fdit_halo_3d_default_config", "fdit_halo_3d_render_rgb_f32"];
+    let mut missing: Vec<String> = Vec::new();
+    let mut duplicated: Vec<String> = Vec::new();
+    for name in expected {
+        let needle = format!("b\"{name}\\0\"");
+        let hits = src.matches(&needle).count();
+        if hits == 0 {
+            missing.push(name.to_string());
+        } else if hits > 1 {
+            duplicated.push(format!("{name} x{hits}"));
+        }
+    }
+    assert!(missing.is_empty(), "unbound Halo 3D symbols: {missing:?}");
+    assert!(
+        duplicated.is_empty(),
+        "duplicate/stale Halo 3D bindings: {duplicated:?}"
+    );
+
+    // Header-parsed parity checklist: all symbols are declared in fdit_halo_3d.h.
+    let header =
+        fs::read_to_string(include_dir().join("fdit_halo_3d.h")).expect("read fdit_halo_3d.h");
+    let declared: Vec<String> = fdit_api_names(&header);
+    assert_eq!(
+        declared.len(),
+        2,
+        "fdit_halo_3d.h must declare exactly 2 FDIT_API exports"
+    );
+    for name in expected {
+        assert!(
+            declared.iter().any(|d| d == name),
+            "'{}' missing from fdit_halo_3d.h FDIT_API checklist",
+            name
+        );
+    }
+
+    // #[repr(C)] layout contract for FditHalo3DConfig (pure-C11, pointer-free).
+    assert_eq!(size_of::<FditHalo3DConfig>(), 132);
+    assert_eq!(align_of::<FditHalo3DConfig>(), 4);
+    assert_eq!(offset_of!(FditHalo3DConfig, cx), 0);
+    assert_eq!(offset_of!(FditHalo3DConfig, cy), 4);
+    assert_eq!(offset_of!(FditHalo3DConfig, rx), 8);
+    assert_eq!(offset_of!(FditHalo3DConfig, ry), 12);
+    assert_eq!(offset_of!(FditHalo3DConfig, tilt_deg), 16);
+    assert_eq!(offset_of!(FditHalo3DConfig, core_sigma), 20);
+    assert_eq!(offset_of!(FditHalo3DConfig, core_rgb), 24);
+    assert_eq!(offset_of!(FditHalo3DConfig, inner_rgb), 36);
+    assert_eq!(offset_of!(FditHalo3DConfig, outer_rgb), 48);
+    assert_eq!(offset_of!(FditHalo3DConfig, inner_sigma_mult), 60);
+    assert_eq!(offset_of!(FditHalo3DConfig, outer_sigma_mult), 64);
+    assert_eq!(offset_of!(FditHalo3DConfig, inner_weight), 68);
+    assert_eq!(offset_of!(FditHalo3DConfig, outer_weight), 72);
+    assert_eq!(offset_of!(FditHalo3DConfig, thickness_front_ratio), 76);
+    assert_eq!(offset_of!(FditHalo3DConfig, thickness_back_ratio), 80);
+    assert_eq!(offset_of!(FditHalo3DConfig, bounce_strength), 84);
+    assert_eq!(offset_of!(FditHalo3DConfig, bounce_rgb), 88);
+    assert_eq!(offset_of!(FditHalo3DConfig, intensity), 100);
+    assert_eq!(offset_of!(FditHalo3DConfig, hdr_knee), 104);
+    assert_eq!(offset_of!(FditHalo3DConfig, light_wrap), 108);
+    assert_eq!(offset_of!(FditHalo3DConfig, depth_margin), 112);
+    assert_eq!(offset_of!(FditHalo3DConfig, halo_depth_tilt), 116);
+    assert_eq!(offset_of!(FditHalo3DConfig, head_depth), 120);
+    assert_eq!(offset_of!(FditHalo3DConfig, has_head_depth), 124);
+    assert_eq!(offset_of!(FditHalo3DConfig, input_is_linear), 128);
+
+    // CPU defaults mirror fdit_halo_3d_default_config exactly.
+    let cfg = FditHalo3DConfig::default();
+    assert_eq!(cfg.cx, 0.0);
+    assert_eq!(cfg.cy, 0.0);
+    assert_eq!(cfg.rx, 120.0);
+    assert_eq!(cfg.ry, 35.0);
+    assert_eq!(cfg.tilt_deg, 0.0);
+    assert_eq!(cfg.core_sigma, 6.0);
+    assert_eq!(cfg.core_rgb, [1.0, 0.96, 0.86]);
+    assert_eq!(cfg.inner_rgb, [1.0, 0.84, 0.56]);
+    assert_eq!(cfg.outer_rgb, [1.0, 0.78, 0.45]);
+    assert_eq!(cfg.inner_sigma_mult, 3.2);
+    assert_eq!(cfg.outer_sigma_mult, 10.0);
+    assert_eq!(cfg.inner_weight, 0.55);
+    assert_eq!(cfg.outer_weight, 0.14);
+    assert_eq!(cfg.thickness_front_ratio, 1.08);
+    assert_eq!(cfg.thickness_back_ratio, 0.92);
+    assert_eq!(cfg.bounce_strength, 0.08);
+    assert_eq!(cfg.bounce_rgb, [1.0, 0.92, 0.74]);
+    assert_eq!(cfg.intensity, 0.55);
+    assert_eq!(cfg.hdr_knee, 1.6);
+    assert_eq!(cfg.light_wrap, 0.08);
+    assert_eq!(cfg.depth_margin, 0.2);
+    assert_eq!(cfg.halo_depth_tilt, 0.8);
+    assert_eq!(cfg.head_depth, 0.0);
+    assert_eq!(cfg.has_head_depth, 0);
+    assert_eq!(cfg.input_is_linear, 0);
 }
 
 // ---- (b) repr(C) layout verification for every newly added C ABI struct ----

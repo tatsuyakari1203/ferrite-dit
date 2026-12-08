@@ -13,7 +13,8 @@
 //! - `cuda/include/fdit_depth.h` (6 exports: MoGe-2 metric depth/normal engine + physical linear-light optical bokeh)
 //! - `cuda/include/fdit_ben3.h` (4 exports: PramaLLC/BEN3 DINOv3 ViT-B/16 + DPT multi-hypothesis matting)
 //! - `cuda/include/fdit_helmlab.h` (7 exports: Helmlab 2026 Spec Rev 1 FP64 metric/gen transforms, ΔE map, GenSpace grading)
-//! - `cuda/include/fdit_pore_graft.h` (4 exports: pore-graft default config/workspace bytes/RGB grafting + COFb OKLCH mix; 277 total)
+//! - `cuda/include/fdit_pore_graft.h` (4 exports: pore-graft default config/workspace bytes/RGB grafting + COFb OKLCH mix)
+//! - `cuda/include/fdit_halo_3d.h` (2 exports: physical 3D-occluded smooth optical angel-halo renderer + default config; 279 total)
 //!
 //! Optional extension groups are resolved individually via capability flags (`EngineCapabilities`),
 //! so partial DLL builds degrade gracefully without crashing.
@@ -1771,6 +1772,78 @@ impl Default for FditPoreGraftConfig {
     }
 }
 
+// ---- Exact #[repr(C)] struct mirroring fdit_halo_3d.h (Wave FD-W16a Halo 3D) ----
+
+/// Pure-C11 halo renderer configuration mirroring `FditHalo3DConfig` in
+/// `cuda/include/fdit_halo_3d.h` byte-for-byte (25 fields, sizeof = 132, alignof = 4).
+/// Defaults via `fdit_halo_3d_default_config`: cx=0, cy=0, rx=120, ry=35, tilt_deg=0,
+/// core_sigma=6, core_rgb={1,0.96,0.86}, inner_rgb={1,0.84,0.56}, outer_rgb={1,0.78,0.45},
+/// inner_sigma_mult=3.2, outer_sigma_mult=10, inner_weight=0.55, outer_weight=0.14,
+/// thickness_front_ratio=1.08, thickness_back_ratio=0.92, bounce_strength=0.08,
+/// bounce_rgb={1,0.92,0.74}, intensity=0.55, hdr_knee=1.6, light_wrap=0.08,
+/// depth_margin=0.2, halo_depth_tilt=0.8, head_depth=0, has_head_depth=0, input_is_linear=0.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditHalo3DConfig {
+    pub cx: f32,
+    pub cy: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub tilt_deg: f32,
+    pub core_sigma: f32,
+    pub core_rgb: [f32; 3],
+    pub inner_rgb: [f32; 3],
+    pub outer_rgb: [f32; 3],
+    pub inner_sigma_mult: f32,
+    pub outer_sigma_mult: f32,
+    pub inner_weight: f32,
+    pub outer_weight: f32,
+    pub thickness_front_ratio: f32,
+    pub thickness_back_ratio: f32,
+    pub bounce_strength: f32,
+    pub bounce_rgb: [f32; 3],
+    pub intensity: f32,
+    pub hdr_knee: f32,
+    pub light_wrap: f32,
+    pub depth_margin: f32,
+    pub halo_depth_tilt: f32,
+    pub head_depth: f32,
+    pub has_head_depth: i32,
+    pub input_is_linear: i32,
+}
+
+impl Default for FditHalo3DConfig {
+    fn default() -> Self {
+        Self {
+            cx: 0.0,
+            cy: 0.0,
+            rx: 120.0,
+            ry: 35.0,
+            tilt_deg: 0.0,
+            core_sigma: 6.0,
+            core_rgb: [1.0, 0.96, 0.86],
+            inner_rgb: [1.0, 0.84, 0.56],
+            outer_rgb: [1.0, 0.78, 0.45],
+            inner_sigma_mult: 3.2,
+            outer_sigma_mult: 10.0,
+            inner_weight: 0.55,
+            outer_weight: 0.14,
+            thickness_front_ratio: 1.08,
+            thickness_back_ratio: 0.92,
+            bounce_strength: 0.08,
+            bounce_rgb: [1.0, 0.92, 0.74],
+            intensity: 0.55,
+            hdr_knee: 1.6,
+            light_wrap: 0.08,
+            depth_margin: 0.2,
+            halo_depth_tilt: 0.8,
+            head_depth: 0.0,
+            has_head_depth: 0,
+            input_is_linear: 0,
+        }
+    }
+}
+
 // ---- Exact #[repr(C)] structs mirroring fdit_edit_ops.h ----
 
 #[repr(C)]
@@ -2712,6 +2785,17 @@ pub struct OpticalV4Symbols {
         f32,
         f32,
         i32,
+        CudaStream,
+    ) -> i32,
+    pub halo_3d_default_config: unsafe extern "C" fn(*mut FditHalo3DConfig),
+    pub halo_3d_render_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditHalo3DConfig,
         CudaStream,
     ) -> i32,
 }
@@ -3904,6 +3988,8 @@ unsafe fn probe_optical_v4(lib: &Library) -> Option<OpticalV4Symbols> {
             pore_graft_workspace_bytes: load_sym(lib, b"fdit_pore_graft_workspace_bytes\0")?,
             pore_graft_rgb_f32: load_sym(lib, b"fdit_pore_graft_rgb_f32\0")?,
             cofb_oklch_mix_rgb_f32: load_sym(lib, b"fdit_cofb_oklch_mix_rgb_f32\0")?,
+            halo_3d_default_config: load_sym(lib, b"fdit_halo_3d_default_config\0")?,
+            halo_3d_render_rgb_f32: load_sym(lib, b"fdit_halo_3d_render_rgb_f32\0")?,
         })
     }
 }
