@@ -23,7 +23,10 @@ use serde_json::{Value, json};
 use ferrite_studio_core::StudioService;
 use ferrite_studio_core::recipe::{FerriteRecipe, StudioMode};
 
-use crate::cli::{Cli, Command, EditArgs, GenArgs, SamplerArg};
+use crate::cli::{
+    AlphaModeArg, Cli, ColorFixArg, Command, EditArgs, EditModeArg, GenArgs, GuidanceModeArg,
+    SamplerArg, ScheduleArg, StepCacheArg,
+};
 
 /// CLI failure. Error strings never contain API keys or credentials.
 #[derive(Debug)]
@@ -151,6 +154,25 @@ async fn dispatch_generate(
         steps: args.steps,
         cfg: args.cfg,
         sampler: args.sampler,
+        schedule: args.schedule,
+        guidance_mode: args.guidance_mode,
+        cfg_zero_init_steps: args.cfg_zero_init_steps,
+        apg_momentum: args.apg_momentum,
+        fresca_scale_low: args.fresca_scale_low,
+        fresca_scale_high: args.fresca_scale_high,
+        step_cache: args.step_cache,
+        step_cache_threshold: args.step_cache_threshold,
+        step_cache_interval: args.step_cache_interval,
+        step_cache_warmup: args.step_cache_warmup,
+        detail_daemon: args.detail_daemon,
+        edit_mode: None,
+        alpha_mode: None,
+        kv_load: args.kv_load.as_deref(),
+        kv_save: args.kv_save.as_deref(),
+        ref_images: &args.ref_images,
+        optical_v4: args.optical_v4,
+        vae_despike: args.vae_despike,
+        color_fix: args.color_fix,
         mode: StudioMode::Create,
     });
     match remote {
@@ -203,6 +225,25 @@ async fn dispatch_edit(
         steps: args.steps,
         cfg: args.cfg,
         sampler: args.sampler,
+        schedule: args.schedule,
+        guidance_mode: args.guidance_mode,
+        cfg_zero_init_steps: args.cfg_zero_init_steps,
+        apg_momentum: args.apg_momentum,
+        fresca_scale_low: args.fresca_scale_low,
+        fresca_scale_high: args.fresca_scale_high,
+        step_cache: args.step_cache,
+        step_cache_threshold: args.step_cache_threshold,
+        step_cache_interval: args.step_cache_interval,
+        step_cache_warmup: args.step_cache_warmup,
+        detail_daemon: args.detail_daemon,
+        edit_mode: args.edit_mode,
+        alpha_mode: args.alpha_mode,
+        kv_load: args.kv_load.as_deref(),
+        kv_save: args.kv_save.as_deref(),
+        ref_images: &args.ref_images,
+        optical_v4: args.optical_v4,
+        vae_despike: args.vae_despike,
+        color_fix: args.color_fix,
         mode: StudioMode::EditRef,
     });
     match remote {
@@ -253,7 +294,12 @@ async fn dispatch_upscale(
             let input_sha = asset_sha(&c.upload_asset(&args.input).await?)?;
             let body = json!({
                 "kind": "upscale",
-                "request": { "target_width": target_w, "target_height": target_h, "seed": args.seed },
+                "request": {
+                    "target_width": target_w,
+                    "target_height": target_h,
+                    "seed": args.seed,
+                    "color_fix": args.color_fix.as_str(),
+                },
                 "input_asset_sha256": input_sha,
             });
             run_remote_job(c, body, cli::Format::Png, args.output.as_deref(), cli.json).await
@@ -263,6 +309,7 @@ async fn dispatch_upscale(
             &args.input,
             args.scale,
             args.seed,
+            args.color_fix.as_str(),
             args.output.as_deref(),
             cli.json,
         ),
@@ -438,20 +485,40 @@ fn asset_sha(meta: &Value) -> Result<String, CliError> {
         })
 }
 
-struct RecipeArgs<'a> {
-    model: &'a str,
-    prompt: &'a str,
-    negative: &'a str,
-    seed: u64,
-    width: u32,
-    height: u32,
-    steps: u32,
-    cfg: f32,
-    sampler: SamplerArg,
-    mode: StudioMode,
+/// Wave FD-W6b/W8/W9 flag bundle forwarded verbatim into the recipe JSON.
+pub struct RecipeArgs<'a> {
+    pub model: &'a str,
+    pub prompt: &'a str,
+    pub negative: &'a str,
+    pub seed: u64,
+    pub width: u32,
+    pub height: u32,
+    pub steps: u32,
+    pub cfg: f32,
+    pub sampler: SamplerArg,
+    pub schedule: ScheduleArg,
+    pub guidance_mode: GuidanceModeArg,
+    pub cfg_zero_init_steps: u32,
+    pub apg_momentum: f32,
+    pub fresca_scale_low: f32,
+    pub fresca_scale_high: f32,
+    pub step_cache: StepCacheArg,
+    pub step_cache_threshold: f32,
+    pub step_cache_interval: i32,
+    pub step_cache_warmup: i32,
+    pub detail_daemon: Option<f32>,
+    pub edit_mode: Option<EditModeArg>,
+    pub alpha_mode: Option<AlphaModeArg>,
+    pub kv_load: Option<&'a Path>,
+    pub kv_save: Option<&'a Path>,
+    pub ref_images: &'a [PathBuf],
+    pub optical_v4: bool,
+    pub vae_despike: bool,
+    pub color_fix: ColorFixArg,
+    pub mode: StudioMode,
 }
 
-fn build_recipe(args: RecipeArgs) -> Value {
+pub fn build_recipe(args: RecipeArgs) -> Value {
     let RecipeArgs {
         model,
         prompt,
@@ -462,6 +529,25 @@ fn build_recipe(args: RecipeArgs) -> Value {
         steps,
         cfg,
         sampler,
+        schedule,
+        guidance_mode,
+        cfg_zero_init_steps,
+        apg_momentum,
+        fresca_scale_low,
+        fresca_scale_high,
+        step_cache,
+        step_cache_threshold,
+        step_cache_interval,
+        step_cache_warmup,
+        detail_daemon,
+        edit_mode,
+        alpha_mode,
+        kv_load,
+        kv_save,
+        ref_images,
+        optical_v4,
+        vae_despike,
+        color_fix,
         mode,
     } = args;
     let mut recipe = serde_json::to_value(FerriteRecipe {
@@ -483,8 +569,62 @@ fn build_recipe(args: RecipeArgs) -> Value {
             .cloned()
             .unwrap_or_default();
         advanced.insert("sampler".to_string(), json!(sampler.as_str()));
+        advanced.insert("scheduler".to_string(), json!(schedule.as_str()));
+        advanced.insert("guidance".to_string(), json!(guidance_mode.as_str()));
+        advanced.insert(
+            "cfg_zero_init_steps".to_string(),
+            json!(cfg_zero_init_steps),
+        );
+        advanced.insert("apg_momentum".to_string(), json!(apg_momentum));
+        advanced.insert("fresca_scale_low".to_string(), json!(fresca_scale_low));
+        advanced.insert("fresca_scale_high".to_string(), json!(fresca_scale_high));
+        advanced.insert("step_cache_mode".to_string(), json!(step_cache.as_str()));
+        advanced.insert(
+            "step_cache_threshold".to_string(),
+            json!(step_cache_threshold),
+        );
+        advanced.insert(
+            "step_cache_interval".to_string(),
+            json!(step_cache_interval),
+        );
+        advanced.insert("step_cache_warmup".to_string(), json!(step_cache_warmup));
+        if let Some(dd) = detail_daemon {
+            advanced.insert("detail_daemon".to_string(), json!(dd));
+        }
+        advanced.insert("color_fix".to_string(), json!(color_fix.as_str()));
+        // `--alpha-mode` maps onto the recipe's only alpha knob: `advanced.alpha_rgba`
+        // (any explicit mode requests RGBA alpha handling; recipe.rs has no `alpha_mode` field).
+        if alpha_mode.is_some() {
+            advanced.insert("alpha_rgba".to_string(), json!(true));
+        }
         obj.insert("advanced".to_string(), json!(advanced));
         obj.insert("cfg".to_string(), json!(cfg));
+        obj.insert("optical_v4_apply".to_string(), json!(optical_v4));
+        obj.insert("vae_despike".to_string(), json!(vae_despike));
+        obj.insert(
+            "ref_images".to_string(),
+            json!(
+                ref_images
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+            ),
+        );
+        if let Some(p) = kv_load {
+            obj.insert(
+                "kv_cache_load_path".to_string(),
+                json!(p.display().to_string()),
+            );
+        }
+        if let Some(p) = kv_save {
+            obj.insert(
+                "kv_cache_save_path".to_string(),
+                json!(p.display().to_string()),
+            );
+        }
+        if let Some(em) = edit_mode {
+            obj.insert("edit_mode".to_string(), json!(em.as_str()));
+        }
     }
     recipe
 }

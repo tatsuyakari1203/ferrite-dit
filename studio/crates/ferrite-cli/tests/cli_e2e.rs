@@ -2,18 +2,25 @@
 //! protected) exercised through `ferrite_cli::run`, plus local-mode commands.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine;
+use clap::Parser;
 use serde_json::Value;
 
-use ferrite_cli::cli::{Cli, Command, GenArgs, LoraCmd, ModelsCmd, UpscaleArgs};
-use ferrite_cli::{CliError, run, url::validate_server_url};
+use ferrite_cli::cli::{
+    AlphaModeArg, Cli, ColorFixArg, Command, EditModeArg, GenArgs, GuidanceModeArg, LoraCmd,
+    ModelsCmd, SamplerArg, ScheduleArg, StepCacheArg, UpscaleArgs,
+};
+use ferrite_cli::{CliError, RecipeArgs, build_recipe, run, url::validate_server_url};
 use ferrite_server::assets::AssetStore;
 use ferrite_server::{ServerConfig, ServerState, build_router};
 use ferrite_studio_core::StudioService;
-use ferrite_studio_core::recipe::FerriteRecipe;
+use ferrite_studio_core::recipe::{
+    ColorFixMode, FerriteRecipe, GuidanceMode, SamplerKind, SchedulerKind, StepCacheMode,
+    StudioMode,
+};
 use ferrite_studio_core::shot_store::StoredShot;
 
 /// 1x1 transparent PNG (valid image bytes for uploads / output verification).
@@ -430,4 +437,225 @@ async fn local_mode_health_models_generate() {
         generated.get("id").and_then(Value::as_str).is_some(),
         "generate returns a shot id: {generated}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-W6d: new flag parsing + recipe wiring (CPU-only)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gen_wave_flags_parse_and_defaults_preserved() {
+    // Backward compat: the legacy invocation still parses with untouched defaults.
+    let cli =
+        Cli::try_parse_from(["ferrite", "generate", "--prompt", "legacy"]).expect("legacy parse");
+    match cli.command {
+        Command::Generate(g) => {
+            assert_eq!(g.prompt, "legacy");
+            assert_eq!(g.sampler.as_str(), "euler");
+            assert_eq!(g.schedule.as_str(), "flux2");
+            assert_eq!(g.guidance_mode.as_str(), "standard");
+            assert_eq!(g.step_cache.as_str(), "none");
+            assert_eq!(g.color_fix.as_str(), "lab");
+            assert!(!g.optical_v4 && !g.vae_despike);
+            assert!(g.kv_load.is_none() && g.kv_save.is_none());
+            assert!(g.ref_images.is_empty() && g.detail_daemon.is_none());
+        }
+        other => panic!("expected Generate, got {other:?}"),
+    }
+
+    // Full Wave FD-W6b/W8/W9 flag surface parses cleanly.
+    let cli = Cli::try_parse_from([
+        "ferrite",
+        "generate",
+        "--prompt",
+        "p",
+        "--sampler",
+        "heun_pp",
+        "--schedule",
+        "gits",
+        "--guidance-mode",
+        "apg",
+        "--cfg-zero-init-steps",
+        "3",
+        "--apg-momentum",
+        "0.5",
+        "--fresca-scale-low",
+        "0.8",
+        "--fresca-scale-high",
+        "1.2",
+        "--step-cache",
+        "taylorseer",
+        "--step-cache-threshold",
+        "0.1",
+        "--step-cache-interval",
+        "2",
+        "--step-cache-warmup",
+        "1",
+        "--detail-daemon=-0.02",
+        "--kv-load",
+        "/tmp/a.fditkv",
+        "--kv-save",
+        "/tmp/b.fditkv",
+        "--ref-image",
+        "/tmp/r1.png",
+        "--ref-image",
+        "/tmp/r2.png",
+        "--optical-v4",
+        "--vae-despike",
+        "--color-fix",
+        "adain",
+    ])
+    .expect("wave flags parse");
+    match cli.command {
+        Command::Generate(g) => {
+            assert_eq!(g.sampler.as_str(), "heun_pp");
+            assert_eq!(g.schedule.as_str(), "gits");
+            assert_eq!(g.guidance_mode.as_str(), "apg");
+            assert_eq!(g.cfg_zero_init_steps, 3);
+            assert_eq!(g.apg_momentum, 0.5);
+            assert_eq!(g.fresca_scale_low, 0.8);
+            assert_eq!(g.fresca_scale_high, 1.2);
+            assert_eq!(g.step_cache.as_str(), "taylorseer");
+            assert_eq!(g.step_cache_threshold, 0.1);
+            assert_eq!(g.step_cache_interval, 2);
+            assert_eq!(g.step_cache_warmup, 1);
+            assert_eq!(g.detail_daemon, Some(-0.02));
+            assert_eq!(g.kv_load.as_deref(), Some(Path::new("/tmp/a.fditkv")));
+            assert_eq!(g.kv_save.as_deref(), Some(Path::new("/tmp/b.fditkv")));
+            assert_eq!(g.ref_images.len(), 2);
+            assert!(g.optical_v4 && g.vae_despike);
+            assert_eq!(g.color_fix.as_str(), "adain");
+        }
+        other => panic!("expected Generate, got {other:?}"),
+    }
+}
+
+#[test]
+fn edit_and_upscale_wave_flags_parse() {
+    let cli = Cli::try_parse_from([
+        "ferrite",
+        "edit",
+        "--input",
+        "/tmp/in.png",
+        "--prompt",
+        "p",
+        "--mask",
+        "/tmp/m.png",
+        "--edit-mode",
+        "eraser",
+        "--alpha-mode",
+        "premultiplied",
+        "--guidance-mode",
+        "fresca",
+        "--step-cache",
+        "magcache",
+        "--schedule",
+        "gits",
+        "--sampler",
+        "res_3s",
+        "--optical-v4",
+        "--vae-despike",
+        "--color-fix",
+        "wavelet",
+    ])
+    .expect("edit wave flags parse");
+    match cli.command {
+        Command::Edit(e) => {
+            assert_eq!(e.edit_mode.unwrap().as_str(), "eraser");
+            assert_eq!(e.alpha_mode.unwrap().as_str(), "premultiplied");
+            assert_eq!(e.guidance_mode.as_str(), "fresca");
+            assert_eq!(e.step_cache.as_str(), "magcache");
+            assert_eq!(e.schedule.as_str(), "gits");
+            assert_eq!(e.sampler.as_str(), "res_3s");
+            assert!(e.optical_v4 && e.vae_despike);
+            assert_eq!(e.color_fix.as_str(), "wavelet");
+        }
+        other => panic!("expected Edit, got {other:?}"),
+    }
+
+    // Upscale carries `--color-fix` only (routed through `upscale_seedvr2_opt` locally;
+    // optical/despike knobs live on the generate/edit recipe surface).
+    let cli = Cli::try_parse_from([
+        "ferrite",
+        "upscale",
+        "--input",
+        "/tmp/in.png",
+        "--color-fix",
+        "adain",
+    ])
+    .expect("upscale wave flags parse");
+    match cli.command {
+        Command::Upscale(u) => {
+            assert_eq!(u.color_fix.as_str(), "adain");
+        }
+        other => panic!("expected Upscale, got {other:?}"),
+    }
+}
+
+#[test]
+fn build_recipe_wires_wave_flags_and_round_trips() {
+    let refs = vec![PathBuf::from("/tmp/r1.png"), PathBuf::from("/tmp/r2.png")];
+    let recipe = build_recipe(RecipeArgs {
+        model: "klein-4b",
+        prompt: "p",
+        negative: "",
+        seed: 7,
+        width: 64,
+        height: 64,
+        steps: 8,
+        cfg: 4.0,
+        sampler: SamplerArg::HeunPp,
+        schedule: ScheduleArg::Gits,
+        guidance_mode: GuidanceModeArg::CfgZeroStar,
+        cfg_zero_init_steps: 2,
+        apg_momentum: 0.4,
+        fresca_scale_low: 0.9,
+        fresca_scale_high: 1.1,
+        step_cache: StepCacheArg::Magcache,
+        step_cache_threshold: 0.05,
+        step_cache_interval: 3,
+        step_cache_warmup: 1,
+        detail_daemon: Some(-0.02),
+        edit_mode: Some(EditModeArg::Inpaint),
+        alpha_mode: Some(AlphaModeArg::Straight),
+        kv_load: Some(Path::new("/tmp/a.fditkv")),
+        kv_save: None,
+        ref_images: &refs,
+        optical_v4: true,
+        vae_despike: true,
+        color_fix: ColorFixArg::Adain,
+        mode: StudioMode::Create,
+    });
+    let adv = recipe.get("advanced").expect("advanced block");
+    assert_eq!(adv["sampler"], "heun_pp");
+    assert_eq!(adv["scheduler"], "gits");
+    assert_eq!(adv["guidance"], "cfg_zero_star");
+    assert_eq!(adv["cfg_zero_init_steps"], 2);
+    assert!((adv["apg_momentum"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+    assert!((adv["fresca_scale_low"].as_f64().unwrap() - 0.9).abs() < 1e-6);
+    assert!((adv["fresca_scale_high"].as_f64().unwrap() - 1.1).abs() < 1e-6);
+    assert_eq!(adv["step_cache_mode"], "magcache");
+    assert!((adv["step_cache_threshold"].as_f64().unwrap() - 0.05).abs() < 1e-6);
+    assert_eq!(adv["step_cache_interval"], 3);
+    assert_eq!(adv["step_cache_warmup"], 1);
+    assert!((adv["detail_daemon"].as_f64().unwrap() + 0.02).abs() < 1e-6);
+    assert_eq!(adv["color_fix"], "adain");
+    assert_eq!(recipe["optical_v4_apply"], true);
+    assert_eq!(recipe["vae_despike"], true);
+    assert_eq!(recipe["edit_mode"], "inpaint");
+    // `alpha_mode` intentionally not emitted: `FerriteRecipe` has no such field (recipe.rs).
+    assert_eq!(recipe["kv_cache_load_path"], "/tmp/a.fditkv");
+    assert_eq!(recipe["ref_images"].as_array().map(Vec::len), Some(2));
+
+    // Round-trip through the real recipe type (unknown keys are ignored by serde).
+    let rt: FerriteRecipe = serde_json::from_value(recipe).expect("recipe round-trip");
+    assert_eq!(rt.advanced.sampler, SamplerKind::HeunPp);
+    assert_eq!(rt.advanced.scheduler, SchedulerKind::Gits);
+    assert_eq!(rt.advanced.guidance, GuidanceMode::CfgZeroStar);
+    assert_eq!(rt.advanced.step_cache_mode, StepCacheMode::Magcache);
+    assert_eq!(rt.advanced.color_fix, ColorFixMode::Adain);
+    assert_eq!(rt.advanced.detail_daemon, -0.02);
+    assert_eq!(rt.edit_mode.as_deref(), Some("inpaint"));
+    assert_eq!(rt.kv_cache_load_path.as_deref(), Some("/tmp/a.fditkv"));
+    assert_eq!(rt.ref_images.len(), 2);
 }
