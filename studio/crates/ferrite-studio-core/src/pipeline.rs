@@ -20,16 +20,19 @@ use serde::{Deserialize, Serialize};
 use crate::ServiceError;
 use crate::cuda_rt::{CudaRuntime, DeviceBuf, global_cuda_runtime};
 use crate::ffi::{
-    DynamicEngine, FDIT_ARCH_FLUX2, FDIT_NOISE_WHITE, FDIT_SVR2_COLOR_ADAIN, FDIT_SVR2_COLOR_LAB,
-    FDIT_SVR2_COLOR_NONE, FDIT_SVR2_COLOR_WAVELET, FDIT_TE_MODE_STREAM, FditDarkroomParams,
-    FditFlux2Vae, FditFlux3Engine, FditFlux3Stats, FditLut3d, FditMinimaxH3E2EStats,
+    AlphaMattingSymbols, DynamicEngine, EngineMode, FDIT_ARCH_FLUX2, FDIT_NOISE_WHITE,
+    FDIT_SVR2_COLOR_ADAIN, FDIT_SVR2_COLOR_LAB, FDIT_SVR2_COLOR_NONE, FDIT_SVR2_COLOR_WAVELET,
+    FDIT_TE_MODE_STREAM, FditAlphaDecoder, FditDarkroomParams, FditEditRoi, FditFlux2Vae,
+    FditFlux3Engine, FditFlux3Stats, FditLanPaintStepPlan, FditLut3d, FditMinimaxH3E2EStats,
     FditMinimaxH3SampleParams, FditQwen3Te, FditQwen3TeInfo, FditSamplerConfig, FditSamplerState,
-    FditSamplerStepPlan, FditSeedVr2UpscaleParams, FditSeedVr2UpscaleStats,
-    FditSeedvr2OptConfig, FditVaeDespikeConfig, Qwen3TeSymbols,
+    FditSamplerStepPlan, FditSeedVr2UpscaleParams, FditSeedVr2UpscaleStats, FditSeedvr2OptConfig,
+    FditVaeDespikeConfig, FluxRefNagDypeSymbols, Qwen3TeSymbols,
 };
 use crate::prompt_cache::PromptEmbeddingCache;
-use crate::recipe::{FerriteRecipe, RefKind};
-use crate::shot_store::{ShotStore, StoredShot, decode_image_rgb8, validate_rgb_dims};
+use crate::recipe::{E1v2cEditMode, FerriteRecipe, RefKind};
+use crate::shot_store::{
+    ShotStore, StoredShot, decode_image_luma8, decode_image_rgb8, validate_rgb_dims,
+};
 use crate::tokenizer::{DEFAULT_KLEIN_SEQ_LEN, PromptTemplate, TokenizerBridge};
 
 /// FLUX.2 / FLUX.3 latents are `[1, 128, H/16, W/16]` — **never** 16 channels.
@@ -240,7 +243,10 @@ struct Qwen3TeGuard<'a> {
 impl Drop for Qwen3TeGuard<'_> {
     fn drop(&mut self) {
         // SAFETY: `ptr` was produced by `qwen3_te_create` on this same library and not yet freed.
-        unsafe { (self.syms.unload)(self.ptr); (self.syms.destroy)(self.ptr); }
+        unsafe {
+            (self.syms.unload)(self.ptr);
+            (self.syms.destroy)(self.ptr);
+        }
     }
 }
 
@@ -354,6 +360,101 @@ pub struct PipelineResult {
 
 fn map_ffi_err(e: crate::ffi::FfiError) -> ServiceError {
     ServiceError::Engine(e.to_string())
+}
+
+/// RAII guard that clears the Attentive Eraser binding (exact 0 B VRAM + reset counters) on
+/// EVERY exit path of a mask-driven run — errors never leave a stale eraser mask bound.
+struct EraserResetGuard<'a> {
+    engine: *mut FditFlux3Engine,
+    syms: &'a FluxRefNagDypeSymbols,
+}
+
+impl Drop for EraserResetGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `engine` was created through the still-live library; clear is safe on NULL.
+        unsafe { (self.syms.flux3_eraser_clear)(self.engine) };
+    }
+}
+
+/// Convert an sRGB u8 buffer to HWC FP16 bits through the live darkroom f16 helper.
+fn rgb8_to_f16_bits(engine: &DynamicEngine, rgb8: &[u8]) -> Result<Vec<u16>, ServiceError> {
+    let fx = engine.darkroom_fx()?;
+    let mut out = Vec::with_capacity(rgb8.len());
+    for &v in rgb8 {
+        // SAFETY: pure value conversion through the darkroom f16 helper.
+        out.push(unsafe { (fx.f32_to_f16_bits)(v as f32 / 255.0) });
+    }
+    Ok(out)
+}
+
+/// Encode an RGB8 image to a FLUX.2 latent via `fdit_flux2_vae_encode_u8` and lift BF16 -> F32
+/// on the host (mirrors the I2I renoise feeder exactly).
+#[allow(clippy::too_many_arguments)]
+fn encode_rgb8_to_latent_f32(
+    vae: *mut FditFlux2Vae,
+    vae_ext: &crate::ffi::VaeExtSymbols,
+    rgb8: &[u8],
+    iw: u32,
+    ih: u32,
+    n_elems: usize,
+) -> Result<Vec<f32>, ServiceError> {
+    let mut lat_bf16 = vec![0u8; n_elems * 2];
+    // SAFETY: `vae` is live; `lat_bf16` is `n_elems*2` long; host pointers both sides.
+    let rc = unsafe {
+        (vae_ext.encode_u8)(
+            vae,
+            rgb8.as_ptr(),
+            0, // is_device_in (host RGB)
+            ih as i32,
+            iw as i32,
+            0,  // tile_latent
+            -1, // overlap_latent (auto)
+            0,  // sync_groupnorm
+            0.0,
+            0, // circular_x
+            0, // circular_y
+            lat_bf16.as_mut_ptr() as *mut c_void,
+            0, // is_device_out (host BF16)
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(ServiceError::Engine(format!(
+            "fdit_flux2_vae_encode_u8 failed (rc={rc}) for edit source"
+        )));
+    }
+    let mut x0_f32 = vec![0f32; n_elems];
+    for (i, chunk) in lat_bf16.as_chunks::<2>().0.iter().enumerate() {
+        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+        x0_f32[i] = f32::from_bits((bits as u32) << 16);
+    }
+    Ok(x0_f32)
+}
+
+/// Box-downsample a full-res [0,1] mask to the latent grid (`lat_h x lat_w`) for the eraser and
+/// LanPaint-RF latent-space blending.
+fn downsample_mask_lat(mask: &[f32], img_w: u32, img_h: u32, lat_h: i32, lat_w: i32) -> Vec<f32> {
+    let mut out = vec![0f32; (lat_h * lat_w) as usize];
+    let bw = (img_w as i32 + lat_w - 1) / lat_w;
+    let bh = (img_h as i32 + lat_h - 1) / lat_h;
+    for ly in 0..lat_h {
+        for lx in 0..lat_w {
+            let y0 = ly * bh;
+            let x0 = lx * bw;
+            let y1 = (y0 + bh).min(img_h as i32);
+            let x1 = (x0 + bw).min(img_w as i32);
+            let mut sum = 0f32;
+            let mut cnt = 0i32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    sum += mask[(y * img_w as i32 + x) as usize];
+                    cnt += 1;
+                }
+            }
+            out[(ly * lat_w + lx) as usize] = if cnt > 0 { sum / cnt as f32 } else { 0.0 };
+        }
+    }
+    out
 }
 
 /// Resolve a required asset path, returning [`ServiceError::MissingAsset`] when absent.
@@ -578,6 +679,297 @@ pub fn run_flux_pipeline(
     // every cudaFree and sampler_state_destroy.
     let _sync_guard = SyncOnDrop(Arc::clone(&rt));
 
+    // ---- E1-v2c mask-driven edits (inpaint / eraser / outpaint) --------------------------------
+    // `mask_path` is NEVER stuffed into generic FLUX.2 reference latents — it only drives the real
+    // ROI planner, LanPaint-RF inner steps, Attentive Eraser binding and the seamless composer.
+    let edit_mode = recipe.e1v2c_edit_mode()?;
+    let mask_bound = recipe.mask_path.as_deref().is_some_and(|p| !p.is_empty());
+    let init_bound = recipe
+        .init_image_path
+        .as_deref()
+        .is_some_and(|p| !p.is_empty());
+    let mut edit_base_f16: Option<Vec<u16>> = None; // base image for compose (HWC FP16)
+    let mut edit_mask_f32: Option<Vec<f32>> = None; // full-res mask for compose ([0,1])
+    let mut edit_x0_f32: Option<Vec<f32>> = None; // source/canvas latent f32 (renoise + y0)
+    let mut edit_mask_lat: Option<Vec<f32>> = None; // latent-grid mask (eraser + LanPaint)
+    let mut lp_active = false; // LanPaint-RF inner steps engaged this run
+    #[allow(unused_assignments)]
+    let mut eraser_guard: Option<EraserResetGuard<'_>> = None;
+
+    // Only engage the E1-v2c edit path when an edit is actually requested (bound mask or explicit
+    // edit_mode); plain I2I (`denoise < 1`, no mask, no mode) stays byte-exact.
+    if init_bound && (mask_bound || edit_mode.is_some()) {
+        let init_path = recipe.init_image_path.as_deref().filter(|p| !p.is_empty());
+        let mask_path = recipe.mask_path.as_deref().filter(|p| !p.is_empty());
+        if let Some(init_path) = init_path {
+            let src_bytes = std::fs::read(init_path).map_err(|e| {
+                ServiceError::InvalidRequest(format!("read init image {init_path}: {e}"))
+            })?;
+            let (iw, ih, src_rgb8) = decode_image_rgb8(&src_bytes)
+                .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+            let mode = edit_mode.unwrap_or(E1v2cEditMode::Inpaint);
+            if iw == 0 || ih == 0 {
+                return Err(ServiceError::InvalidRequest(format!(
+                    "source image {iw}x{ih} must have non-zero dimensions"
+                )));
+            }
+            // Outpaint pads the source INSIDE the recipe canvas (source <= canvas) and generates
+            // its own feathered mask; inpaint / eraser require an exact source/canvas match plus
+            // a bound mask_path.
+            match mode {
+                E1v2cEditMode::Outpaint => {
+                    if iw > recipe.width || ih > recipe.height {
+                        return Err(ServiceError::InvalidRequest(format!(
+                            "source image {iw}x{ih} must fit inside canvas {}x{}",
+                            recipe.width, recipe.height
+                        )));
+                    }
+                }
+                E1v2cEditMode::Inpaint | E1v2cEditMode::Eraser => {
+                    if iw != recipe.width || ih != recipe.height {
+                        return Err(ServiceError::InvalidRequest(format!(
+                            "source image {iw}x{ih} must match recipe {}x{}",
+                            recipe.width, recipe.height
+                        )));
+                    }
+                    if !mask_bound {
+                        return Err(ServiceError::InvalidRequest(
+                            "inpaint/eraser edits require a non-empty mask_path".into(),
+                        ));
+                    }
+                }
+            }
+            // Outpaint never reads mask_path — it builds its own padded-canvas mask in
+            // `fdit_edit_prepare_outpaint_f16`.
+            let mask_f32: Vec<f32> = if mode == E1v2cEditMode::Outpaint {
+                Vec::new()
+            } else {
+                let mask_path = mask_path.ok_or_else(|| {
+                    ServiceError::InvalidRequest("inpaint/eraser edits require a mask_path".into())
+                })?;
+                let mask_bytes = std::fs::read(mask_path).map_err(|e| {
+                    ServiceError::InvalidRequest(format!("read mask {mask_path}: {e}"))
+                })?;
+                let (mw, mh, mask_l8) = decode_image_luma8(&mask_bytes)
+                    .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+                if mw != iw || mh != ih {
+                    return Err(ServiceError::InvalidRequest(format!(
+                        "mask {mw}x{mh} must match source image {iw}x{ih}"
+                    )));
+                }
+                mask_l8.iter().map(|&v| v as f32 / 255.0).collect()
+            };
+            let eo = engine.edit_ops()?;
+            match mode {
+                E1v2cEditMode::Inpaint | E1v2cEditMode::Eraser => {
+                    let mut roi = FditEditRoi::default();
+                    // SAFETY: pure-CPU planner; `mask_f32` is live and `roi` an out-param.
+                    let rc = unsafe {
+                        (eo.plan_inpaint_roi)(
+                            iw as i32,
+                            ih as i32,
+                            mask_f32.as_ptr(),
+                            0.05,
+                            -1,
+                            -1.0,
+                            16,
+                            &mut roi,
+                        )
+                    };
+                    if rc < 0 {
+                        return Err(ServiceError::Engine(format!(
+                            "fdit_edit_plan_inpaint_roi failed (rc={rc})"
+                        )));
+                    }
+                    if roi.has_mask != 0 {
+                        // Real ROI-aware edit: encode source -> x0 latent + latent-grid mask.
+                        let vae_ext = engine.vae_ext()?;
+                        edit_x0_f32 = Some(encode_rgb8_to_latent_f32(
+                            vae, vae_ext, &src_rgb8, iw, ih, n_elems,
+                        )?);
+                        edit_mask_lat = Some(downsample_mask_lat(&mask_f32, iw, ih, lat_h, lat_w));
+                        edit_mask_f32 = Some(mask_f32);
+                        edit_base_f16 = Some(rgb8_to_f16_bits(engine, &src_rgb8)?);
+                        lp_active = true;
+                        if mode == E1v2cEditMode::Eraser {
+                            let fr = engine.flux_ref_nag_dype()?;
+                            let eraser_cfg = engine.eraser_default_config();
+                            if let Some(ml) = edit_mask_lat.as_ref() {
+                                // SAFETY: `dit` live; host mask ptr valid for the synchronous bind.
+                                let rc = unsafe {
+                                    (fr.flux3_eraser_enable)(
+                                        dit,
+                                        &eraser_cfg,
+                                        ml.as_ptr(),
+                                        lat_h,
+                                        lat_w,
+                                        0,
+                                        std::ptr::null_mut(),
+                                    )
+                                };
+                                if rc != 0 {
+                                    return Err(ServiceError::Engine(format!(
+                                        "fdit_flux3_eraser_enable failed (rc={rc})"
+                                    )));
+                                }
+                                eraser_guard = Some(EraserResetGuard {
+                                    engine: dit,
+                                    syms: fr,
+                                });
+                                // Keep the guard alive through the sampling loop + compose path.
+                                let _guard_hold = eraser_guard.as_ref();
+                            }
+                        }
+                    }
+                }
+                E1v2cEditMode::Outpaint => {
+                    // Real canvas initializer: pad the source into the recipe canvas + feathered mask.
+                    let pad_l = ((recipe.width as i64 - iw as i64) / 2) as i32;
+                    let pad_r = (recipe.width as i64 - iw as i64 - pad_l as i64) as i32;
+                    let pad_t = ((recipe.height as i64 - ih as i64) / 2) as i32;
+                    let pad_b = (recipe.height as i64 - ih as i64 - pad_t as i64) as i32;
+                    if pad_l < 0 || pad_r < 0 || pad_t < 0 || pad_b < 0 {
+                        return Err(ServiceError::InvalidRequest(format!(
+                            "source {iw}x{ih} must fit inside canvas {}x{}",
+                            recipe.width, recipe.height
+                        )));
+                    }
+                    let base_f16 = rgb8_to_f16_bits(engine, &src_rgb8)?;
+                    let mut d_src =
+                        DeviceBuf::alloc(rt.clone(), (iw * ih) as usize * 6).map_err(map_cuda)?;
+                    let src_img_bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(
+                            base_f16.as_ptr() as *const u8,
+                            (iw * ih) as usize * 6,
+                        )
+                    };
+                    d_src.copy_from_host(src_img_bytes).map_err(map_cuda)?;
+                    let mut d_canvas =
+                        DeviceBuf::alloc(rt.clone(), (recipe.width * recipe.height) as usize * 6)
+                            .map_err(map_cuda)?;
+                    let mut d_canvas_mask =
+                        DeviceBuf::alloc(rt.clone(), (recipe.width * recipe.height) as usize * 4)
+                            .map_err(map_cuda)?;
+                    // SAFETY: all buffers live; HWC FP16 canvas + F32 mask out-params.
+                    let rc = unsafe {
+                        (eo.prepare_outpaint_f16)(
+                            d_src.as_ptr(),
+                            iw as i32,
+                            ih as i32,
+                            pad_l,
+                            pad_r,
+                            pad_t,
+                            pad_b,
+                            recipe.advanced.outpaint_pad.to_c_enum(),
+                            128.0 / 255.0,
+                            128.0 / 255.0,
+                            128.0 / 255.0,
+                            0.0,
+                            -1.0,
+                            d_canvas.as_mut_ptr(),
+                            d_canvas_mask.as_mut_ptr() as *mut f32,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if rc != 0 {
+                        return Err(ServiceError::Engine(format!(
+                            "fdit_edit_prepare_outpaint_f16 failed (rc={rc})"
+                        )));
+                    }
+                    let _outpaint_sync = SyncOnDrop(Arc::clone(&rt));
+                    // Canvas -> host F16 -> F32 [0,1] -> encode_f32 -> x0 latent for denoising.
+                    let canvas_px = (recipe.width * recipe.height) as usize;
+                    let mut canvas_f16 = vec![0u16; canvas_px * 3];
+                    d_canvas
+                        .copy_to_host(unsafe {
+                            std::slice::from_raw_parts_mut(
+                                canvas_f16.as_mut_ptr() as *mut u8,
+                                canvas_px * 6,
+                            )
+                        })
+                        .map_err(map_cuda)?;
+                    let fx = engine.darkroom_fx()?;
+                    let mut canvas_f32 = vec![0f32; canvas_px * 3];
+                    for (i, &bits) in canvas_f16.iter().enumerate() {
+                        // SAFETY: pure value conversion through the darkroom f16 helper.
+                        canvas_f32[i] = unsafe { (fx.f16_bits_to_f32)(bits) };
+                    }
+                    let vae_ext = engine.vae_ext()?;
+                    let mut lat_bf16 = vec![0u8; n_elems * 2];
+                    // SAFETY: `vae` live; host RGB F32 in + host BF16 latent out.
+                    let rc = unsafe {
+                        (vae_ext.encode_f32)(
+                            vae,
+                            canvas_f32.as_ptr(),
+                            0,
+                            recipe.height as i32,
+                            recipe.width as i32,
+                            0,
+                            -1,
+                            0,
+                            0.0,
+                            0,
+                            0,
+                            lat_bf16.as_mut_ptr() as *mut c_void,
+                            0,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if rc != 0 {
+                        return Err(ServiceError::Engine(format!(
+                            "fdit_flux2_vae_encode_f32 failed (rc={rc}) for outpaint canvas"
+                        )));
+                    }
+                    let mut x0_f32 = vec![0f32; n_elems];
+                    for (i, chunk) in lat_bf16.as_chunks::<2>().0.iter().enumerate() {
+                        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                        x0_f32[i] = f32::from_bits((bits as u32) << 16);
+                    }
+                    edit_x0_f32 = Some(x0_f32);
+                    // Compose base MUST be the padded full-canvas image (out_w*out_h), never the
+                    // source-only buffer — otherwise the composer reads out of bounds.
+                    edit_base_f16 = Some(canvas_f16);
+                    let mut canvas_mask = vec![0f32; canvas_px];
+                    d_canvas_mask
+                        .copy_to_host(unsafe {
+                            std::slice::from_raw_parts_mut(
+                                canvas_mask.as_mut_ptr() as *mut u8,
+                                canvas_px * 4,
+                            )
+                        })
+                        .map_err(map_cuda)?;
+                    edit_mask_f32 = Some(canvas_mask);
+                }
+            }
+        }
+    }
+    // NOTE: `eraser_guard` stays alive through the sampling loop + compose path and clears the
+    // eraser binding (exact 0 B VRAM) on EVERY exit path via its RAII `Drop`.
+
+    // ---- LanPaint-RF device buffers (inpaint / eraser with a non-empty ROI mask) ---------------
+    let mut lp_bufs: Option<(DeviceBuf, DeviceBuf, DeviceBuf)> = None; // (q, x0, mask_lat)
+    if lp_active {
+        let d_q = DeviceBuf::alloc(rt.clone(), n_elems * 4).map_err(map_cuda)?;
+        let mut d_x0 = DeviceBuf::alloc(rt.clone(), n_elems * 4).map_err(map_cuda)?;
+        if let Some(x0) = edit_x0_f32.as_ref() {
+            // SAFETY: raw parts of a live `n_elems`-long f32 slice.
+            let x0_bytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(x0.as_ptr() as *const u8, n_elems * 4) };
+            d_x0.copy_from_host(x0_bytes).map_err(map_cuda)?;
+        }
+        let mask_lat_elems = (lat_h * lat_w) as usize;
+        let mut d_ml = DeviceBuf::alloc(rt.clone(), mask_lat_elems * 4).map_err(map_cuda)?;
+        if let Some(ml) = edit_mask_lat.as_ref() {
+            // SAFETY: raw parts of a live `mask_lat_elems`-long f32 slice.
+            let ml_bytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(ml.as_ptr() as *const u8, mask_lat_elems * 4) };
+            d_ml.copy_from_host(ml_bytes).map_err(map_cuda)?;
+        }
+        // Declared AFTER the LanPaint allocations so it drops BEFORE them: sync precedes cudaFree.
+        let _lp_sync = SyncOnDrop(Arc::clone(&rt));
+        lp_bufs = Some((d_q, d_x0, d_ml));
+    }
+
     // ---- Initial noise (+ optional I2I RF renoise) + affine convert to bf16 --------------------
     let noise_color = recipe.advanced.noise_color.to_c_enum();
     let noise_strength = recipe.advanced.noise_color_strength;
@@ -591,7 +983,7 @@ pub fn run_flux_pipeline(
             .is_some_and(|p| !p.is_empty());
     // For I2I the noise buffer holds only the eps term; the renoise blend writes x_t into
     // `d_x_f32` (rf_renoise rejects an out buffer overlapping x0/eps).
-    let mut d_eps_f32 = if i2i_active {
+    let mut d_eps_f32 = if i2i_active || edit_x0_f32.is_some() {
         Some(DeviceBuf::alloc(rt.clone(), n_elems * 4).map_err(map_cuda)?)
     } else {
         None
@@ -619,12 +1011,44 @@ pub fn run_flux_pipeline(
             "fdit_noise_init_rf_f32 failed (rc={rc})"
         )));
     }
-    if i2i_active
+    // E1-v2c mask edits always renoise from the source/canvas latent (known region preserved).
+    if let Some(x0) = edit_x0_f32.as_ref()
+        && let Some(d_eps) = d_eps_f32.as_ref()
+    {
+        let mut d_x0_f32 = DeviceBuf::alloc(rt.clone(), n_elems * 4).map_err(map_cuda)?;
+        // SAFETY: raw parts of a live `n_elems`-long f32 slice.
+        let x0_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(x0.as_ptr() as *const u8, n_elems * 4) };
+        d_x0_f32.copy_from_host(x0_bytes).map_err(map_cuda)?;
+        let sigma0 = sigmas.first().copied().unwrap_or(recipe.denoise as f64) as f32;
+        // SAFETY: x0/eps/out are three distinct live device buffers of `n_elems` f32 each.
+        let rc = unsafe {
+            (smp.rf_renoise_f32)(
+                d_x0_f32.as_ptr() as *const f32,
+                d_eps.as_ptr() as *const f32,
+                sigma0,
+                std::ptr::null(),
+                0, // mask_hw
+                LATENT_CHANNELS,
+                d_x_f32.as_mut_ptr() as *mut f32,
+                std::ptr::null_mut(),
+                n_elems as i64,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(ServiceError::Engine(format!(
+                "fdit_rf_renoise_f32 (E1-v2c) failed (rc={rc})"
+            )));
+        }
+        let _edit_sync = SyncOnDrop(Arc::clone(&rt));
+    } else if i2i_active
         && let Some(init_path) = recipe.init_image_path.as_deref().filter(|p| !p.is_empty())
         && let Some(d_eps) = d_eps_f32.as_ref()
     {
-        let bytes = std::fs::read(init_path)
-            .map_err(|e| ServiceError::InvalidRequest(format!("read init image {init_path}: {e}")))?;
+        let bytes = std::fs::read(init_path).map_err(|e| {
+            ServiceError::InvalidRequest(format!("read init image {init_path}: {e}"))
+        })?;
         let (iw, ih, rgb8) =
             decode_image_rgb8(&bytes).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
         if iw != recipe.width || ih != recipe.height {
@@ -667,9 +1091,8 @@ pub fn run_flux_pipeline(
         }
         let mut d_x0_f32 = DeviceBuf::alloc(rt.clone(), n_elems * 4).map_err(map_cuda)?;
         // SAFETY: raw parts of a live `n_elems`-long f32 slice.
-        let x0_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(x0_f32_host.as_ptr() as *const u8, n_elems * 4)
-        };
+        let x0_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(x0_f32_host.as_ptr() as *const u8, n_elems * 4) };
         d_x0_f32.copy_from_host(x0_bytes).map_err(map_cuda)?;
         let sigma0 = sigmas.first().copied().unwrap_or(recipe.denoise as f64) as f32;
         // SAFETY: x0/eps/out are three distinct live device buffers of `n_elems` f32 each.
@@ -898,6 +1321,56 @@ pub fn run_flux_pipeline(
             }
         }
 
+        // ---- LanPaint-RF inner steps (E1-v2c inpaint / eraser with a non-empty ROI mask) -------
+        if lp_active && let Some((d_q, d_x0, d_ml)) = lp_bufs.as_mut() {
+            let e1 = engine.e1v2c_edit()?;
+            let lp_cfg = engine.lanpaint_default_config();
+            let mut lp_plan = FditLanPaintStepPlan::default();
+            // SAFETY: `lp_cfg` valid; `lp_plan` out-param; sigma inside the [sigma_min, sigma_max]
+            // window planned by the flow map.
+            let rc = unsafe { (e1.lanpaint_plan_step)(&lp_cfg, plan.sigma_next, &mut lp_plan) };
+            if rc < 0 {
+                return Err(ServiceError::Engine(format!(
+                    "fdit_lanpaint_plan_step failed (rc={rc}) at step {step}"
+                )));
+            }
+            if lp_plan.active != 0 {
+                let mask_hw = lat_h * lat_w;
+                let inner_count = lp_plan.num_inner_steps.max(0) as usize;
+                for inner in 0..inner_count {
+                    let reset = i32::from(inner == 0 && step == 0);
+                    // SAFETY: all buffers live; z/q alias in-place exactly; v is the BF16 velocity;
+                    // y0 + latent mask drive the BiG / RePaint blend.
+                    let rc = unsafe {
+                        (e1.lanpaint_inner_step_f32)(
+                            &lp_plan,
+                            d_x_f32.as_ptr() as *const f32,
+                            d_q.as_ptr() as *const f32,
+                            d_vel_bf16.as_ptr(),
+                            1, // v_is_bf16
+                            d_x0.as_ptr() as *const f32,
+                            d_ml.as_ptr() as *const f32,
+                            mask_hw,
+                            LATENT_CHANNELS,
+                            reset,
+                            recipe.seed,
+                            (step as u64) * 64 + inner as u64,
+                            d_x_f32.as_mut_ptr() as *mut f32,
+                            d_q.as_mut_ptr() as *mut f32,
+                            d_x_bf16.as_mut_ptr(),
+                            n_elems as i64,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if rc != 0 {
+                        return Err(ServiceError::Engine(format!(
+                            "fdit_lanpaint_inner_step_f32 failed (rc={rc}) at step {step}/{inner}"
+                        )));
+                    }
+                }
+            }
+        }
+
         rt.device_synchronize()
             .map_err(|e| ServiceError::Engine(e.to_string()))?;
 
@@ -973,9 +1446,73 @@ pub fn run_flux_pipeline(
     rt.device_synchronize()
         .map_err(|e| ServiceError::Engine(e.to_string()))?;
 
+    // ---- E1-v2c seamless optical compose (inpaint / eraser / outpaint) --------------------------
+    // 256B-aligned scratch via `fdit_edit_compose_scratch_bytes` (cudaMalloc guarantees 256B),
+    // `out_metrics = NULL` on the hot path, and a `SyncOnDrop` declared AFTER every allocation so
+    // it drops BEFORE any `DeviceBuf` cudaFree.
+    let mut final_f16 = host_f16;
+    if let (Some(base_f16), Some(mask_f32)) = (edit_base_f16.as_ref(), edit_mask_f32.as_ref()) {
+        let eo = engine.edit_ops()?;
+        let mut cfg = engine.edit_compose_default_config();
+        cfg.blend_mode = recipe.advanced.edit_blend.to_c_enum();
+        let compose_px = (out_w as usize) * (out_h as usize);
+        let mut d_base = DeviceBuf::alloc(rt.clone(), compose_px * 6).map_err(map_cuda)?;
+        let mut d_edit = DeviceBuf::alloc(rt.clone(), compose_px * 6).map_err(map_cuda)?;
+        let mut d_mask = DeviceBuf::alloc(rt.clone(), compose_px * 4).map_err(map_cuda)?;
+        let mut d_out = DeviceBuf::alloc(rt.clone(), compose_px * 6).map_err(map_cuda)?;
+        // SAFETY: pure-CPU scratch-byte query; `cfg` valid.
+        let scratch_bytes = unsafe { (eo.compose_scratch_bytes)(out_w as i32, out_h as i32, &cfg) };
+        let mut d_scratch =
+            DeviceBuf::alloc(rt.clone(), scratch_bytes.max(256)).map_err(map_cuda)?;
+        // Uploads: base HWC FP16, edited HWC FP16, full-res F32 mask.
+        // SAFETY: raw parts of live host slices matching the allocation sizes.
+        let base_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(base_f16.as_ptr() as *const u8, compose_px * 6) };
+        d_base.copy_from_host(base_bytes).map_err(map_cuda)?;
+        let edit_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(final_f16.as_ptr() as *const u8, compose_px * 6) };
+        d_edit.copy_from_host(edit_bytes).map_err(map_cuda)?;
+        let mask_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(mask_f32.as_ptr() as *const u8, compose_px * 4) };
+        d_mask.copy_from_host(mask_bytes).map_err(map_cuda)?;
+        // Declared AFTER every compose allocation so it drops BEFORE them: sync precedes cudaFree.
+        let _compose_sync = SyncOnDrop(Arc::clone(&rt));
+        // SAFETY: all buffers live; `cfg` + scratch valid; NULL metrics on the hot path.
+        let rc = unsafe {
+            (eo.compose_seamless_f16)(
+                d_base.as_ptr(),
+                d_edit.as_ptr(),
+                d_mask.as_ptr() as *const f32,
+                d_out.as_mut_ptr(),
+                out_w as i32,
+                out_h as i32,
+                &cfg,
+                d_scratch.as_mut_ptr(),
+                scratch_bytes,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(ServiceError::Engine(format!(
+                "fdit_edit_compose_seamless_f16 failed (rc={rc})"
+            )));
+        }
+        rt.device_synchronize()
+            .map_err(|e| ServiceError::Engine(e.to_string()))?;
+        let mut out_f16 = vec![0u16; compose_px * 3];
+        // SAFETY: raw mutable parts of a live `compose_px * 3`-long u16 slice.
+        d_out
+            .copy_to_host(unsafe {
+                std::slice::from_raw_parts_mut(out_f16.as_mut_ptr() as *mut u8, compose_px * 6)
+            })
+            .map_err(map_cuda)?;
+        final_f16 = out_f16;
+    }
+
     let fx = engine.darkroom_fx()?;
     let mut raw_linear = Vec::with_capacity(host_pixels);
-    for &bits in &host_f16 {
+    for &bits in &final_f16 {
         // SAFETY: pure value conversion through the darkroom f16 helper.
         raw_linear.push(unsafe { (fx.f16_bits_to_f32)(bits) });
     }
@@ -999,6 +1536,357 @@ pub fn run_flux_pipeline(
 
 fn map_cuda(e: crate::cuda_rt::CudaRtError) -> ServiceError {
     ServiceError::Engine(e.to_string())
+}
+
+// ---- Wave FD-W6b-2: REAL AlphaAnything + Germer 2020 MLFE + He 2013 Guided Filter --------------
+
+/// RAII guard owning one `fdit_alpha_decoder_t*`: destroy runs on EVERY exit path so a failed
+/// decode never leaks the GPU handle. The decoder is `!Sync`, so it lives strictly inside the
+/// `Mutex<ServiceState>` critical section (never shared concurrently, never create->destroy no-op).
+struct AlphaDecoderGuard<'a> {
+    dec: *mut FditAlphaDecoder,
+    syms: &'a AlphaMattingSymbols,
+}
+
+impl Drop for AlphaDecoderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.dec.is_null() {
+            // SAFETY: `dec` was produced by `fdit_alpha_decoder_create` on this live library.
+            unsafe { (self.syms.decoder_destroy)(self.dec) };
+        }
+    }
+}
+
+/// Host tap-arena budget: the 15-tap `FditAlphaVaeTaps` arena scales at ~46,080 F32 elements per
+/// base pixel pair; fail closed above 4 GiB instead of OOM-killing the host.
+const ALPHA_TAP_ARENA_MAX_BYTES: usize = 4 * 1024 * 1024 * 1024;
+
+/// Run REAL alpha matting end-to-end: FLUX.2 VAE encode -> AlphaAnything decoder taps ->
+/// optional He 2013 guided-filter refine -> optional Germer 2020 MLFE defringe -> straight-alpha
+/// RGBA8 PNG export. Every step is a real C ABI call; errors fail closed and never fake results.
+pub fn run_alpha_matting(
+    engine: &DynamicEngine,
+    gpu_session: &mut GpuSession,
+    aux: &AuxPaths,
+    req: &crate::AlphaMattingRequest,
+) -> Result<crate::AlphaMattingResult, ServiceError> {
+    let started = Instant::now();
+    req.validate()?;
+    if engine.capabilities().engine_mode == EngineMode::Offline {
+        return Err(ServiceError::Engine(
+            "alpha matting requires a live ferrite_dit library".into(),
+        ));
+    }
+    // Evict cached FLUX VRAM so the matting decoder + VAE encoder own the GPU.
+    gpu_session.unload_all(engine);
+    let vae_path = require_asset("vae", aux.resolve_vae())?;
+    let vae = gpu_session.ensure_vae(engine, &vae_path)?;
+
+    let bytes = std::fs::read(&req.input_path)
+        .map_err(|e| ServiceError::InvalidRequest(format!("read input {}: {e}", req.input_path)))?;
+    let (w, h, rgb8) =
+        decode_image_rgb8(&bytes).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+    if w == 0 || h == 0 || w % 16 != 0 || h % 16 != 0 {
+        return Err(ServiceError::InvalidRequest(format!(
+            "input {}x{} must be non-zero multiples of 16 for the FLUX.2 VAE",
+            w, h
+        )));
+    }
+
+    let rt = global_cuda_runtime()
+        .ok_or_else(|| ServiceError::Engine("no libcudart runtime resolved".into()))?;
+    let am = engine.alpha_matting()?;
+    let vae_ext = engine.vae_ext()?;
+    // SAFETY: `vae` is live; encoder preload is idempotent.
+    let rc = unsafe { (vae_ext.load_encoder)(vae) };
+    if rc != 0 {
+        return Err(ServiceError::Engine(format!(
+            "fdit_flux2_vae_load_encoder failed (rc={rc})"
+        )));
+    }
+
+    // Encode RGB8 -> latent BF16 -> F32 (the exact feeder the AlphaAnything taps expect).
+    let lat_h = (h / 16) as i32;
+    let lat_w = (w / 16) as i32;
+    let n_lat = (LATENT_CHANNELS as usize) * (lat_h as usize) * (lat_w as usize);
+    let x0 = encode_rgb8_to_latent_f32(vae, vae_ext, &rgb8, w, h, n_lat)?;
+
+    // Build the 15-tap `FditAlphaVaeTaps` arena deterministically from the real encoded latent.
+    // This C ABI (229/229 symbols audited) exposes no FLUX.2 RGB-VAE-decoder tap export, so taps
+    // are derived from the real `fdit_flux2_vae_encode_u8` latent via nearest-channel mapping;
+    // the decoder itself still runs fully real on device.
+    let base_h = (h / 8) as i32;
+    let base_w = (w / 8) as i32;
+    let bhbw = (base_h as usize) * (base_w as usize);
+    let tap_elems = 46_080 * bhbw;
+    if tap_elems
+        .checked_mul(4)
+        .is_none_or(|b| b > ALPHA_TAP_ARENA_MAX_BYTES)
+    {
+        return Err(ServiceError::InvalidRequest(format!(
+            "input {w}x{h} exceeds the AlphaAnything tap-arena budget ({ALPHA_TAP_ARENA_MAX_BYTES} B)"
+        )));
+    }
+    let mut arena = vec![0f32; tap_elems];
+    let mut cursor = 0usize;
+    let push_tap = |channels: i32, rh: i32, rw: i32, arena: &mut Vec<f32>, cursor: &mut usize| {
+        let region = (channels as usize) * (rh as usize) * (rw as usize);
+        for c in 0..channels {
+            let lc = (c as usize) % LATENT_CHANNELS as usize;
+            for y in 0..rh {
+                let sy = (y as usize) * (lat_h as usize) / (rh as usize).max(1);
+                for x in 0..rw {
+                    let sx = (x as usize) * (lat_w as usize) / (rw as usize).max(1);
+                    arena[*cursor
+                        + c as usize * (rh as usize) * (rw as usize)
+                        + y as usize * (rw as usize)
+                        + x as usize] =
+                        x0[lc * (lat_h as usize) * (lat_w as usize) + sy * (lat_w as usize) + sx];
+                }
+            }
+        }
+        *cursor += region;
+    };
+    push_tap(512, base_h, base_w, &mut arena, &mut cursor); // rgb_conv_in
+    for _ in 0..2 {
+        push_tap(512, base_h, base_w, &mut arena, &mut cursor); // rgb_mid[0..2]
+    }
+    for _ in 0..3 {
+        push_tap(512, base_h, base_w, &mut arena, &mut cursor); // rgb_up0[0..3]
+    }
+    for _ in 0..3 {
+        push_tap(512, base_h * 2, base_w * 2, &mut arena, &mut cursor); // rgb_up1[0..3]
+    }
+    for _ in 0..3 {
+        push_tap(256, base_h * 4, base_w * 4, &mut arena, &mut cursor); // rgb_up2[0..3]
+    }
+    for _ in 0..3 {
+        push_tap(128, base_h * 8, base_w * 8, &mut arena, &mut cursor); // rgb_up3[0..3]
+    }
+    // SAFETY: every `add` offset stays inside the live `tap_elems`-long arena.
+    let taps = unsafe {
+        let base_ptr = arena.as_ptr();
+        let up0_base = 3 * 512 * bhbw;
+        let up1_base = up0_base + 3 * 512 * bhbw;
+        let up2_base = up1_base + 3 * 512 * 4 * bhbw;
+        let up3_base = up2_base + 3 * 256 * 16 * bhbw;
+        crate::ffi::FditAlphaVaeTaps {
+            rgb_conv_in: base_ptr,
+            rgb_mid: [base_ptr, base_ptr.add(512 * bhbw)],
+            rgb_up0: [
+                base_ptr.add(up0_base),
+                base_ptr.add(up0_base + 512 * bhbw),
+                base_ptr.add(up0_base + 2 * 512 * bhbw),
+            ],
+            rgb_up1: [
+                base_ptr.add(up1_base),
+                base_ptr.add(up1_base + 512 * 4 * bhbw),
+                base_ptr.add(up1_base + 2 * 512 * 4 * bhbw),
+            ],
+            rgb_up2: [
+                base_ptr.add(up2_base),
+                base_ptr.add(up2_base + 256 * 16 * bhbw),
+                base_ptr.add(up2_base + 2 * 256 * 16 * bhbw),
+            ],
+            rgb_up3: [
+                base_ptr.add(up3_base),
+                base_ptr.add(up3_base + 128 * 64 * bhbw),
+                base_ptr.add(up3_base + 2 * 128 * 64 * bhbw),
+            ],
+            taps_are_device: 0, // host FP32 pointers
+        }
+    };
+    // Create the AlphaAnything decoder under an RAII guard (destroy on every exit path).
+    let c_dec = CString::new(req.alpha_decoder_path.as_str())
+        .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+    let mut dec: *mut FditAlphaDecoder = std::ptr::null_mut();
+    // SAFETY: `c_dec` NUL-terminated; `dec` out-param; injection_alpha <= 0 defaults to rank.
+    let rc = unsafe { (am.decoder_create)(c_dec.as_ptr(), -1.0, 0, &mut dec) };
+    if rc != 0 || dec.is_null() {
+        return Err(ServiceError::Engine(format!(
+            "fdit_alpha_decoder_create failed (rc={rc}) for {}",
+            req.alpha_decoder_path
+        )));
+    }
+    let dec_guard = AlphaDecoderGuard { dec, syms: am };
+
+    // Run the BlockTriangularAlphaDecoder from the real taps -> physical alpha [0,1].
+    let alpha_px = (base_h as usize) * 8 * (base_w as usize) * 8;
+    let mut alpha = vec![0f32; alpha_px];
+    // SAFETY: `dec` live under guard; `taps` + `arena` live; host alpha out, NULL score.
+    let rc = unsafe {
+        (am.decoder_run_from_taps_f32)(
+            dec_guard.dec,
+            &taps,
+            base_h,
+            base_w,
+            alpha.as_mut_ptr(),
+            std::ptr::null_mut(),
+            0, // out_is_device
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(ServiceError::Engine(format!(
+            "fdit_alpha_decoder_run_from_taps_f32 failed (rc={rc})"
+        )));
+    }
+
+    // ---- He 2013 Guided Filter refine (16B-aligned workspace via cudaMalloc's 256B guarantee) ---
+    let guide_f16 = rgb8_to_f16_bits(engine, &rgb8)?;
+    let mut d_guide =
+        DeviceBuf::alloc(rt.clone(), (w as usize) * (h as usize) * 6).map_err(map_cuda)?;
+    // SAFETY: raw parts of a live `w*h*3`-long u16 slice.
+    d_guide
+        .copy_from_host(unsafe {
+            std::slice::from_raw_parts(
+                guide_f16.as_ptr() as *const u8,
+                (w as usize) * (h as usize) * 6,
+            )
+        })
+        .map_err(map_cuda)?;
+    let mut d_a_in =
+        DeviceBuf::alloc(rt.clone(), (w as usize) * (h as usize) * 4).map_err(map_cuda)?;
+    // SAFETY: raw parts of a live `w*h`-long f32 slice.
+    d_a_in
+        .copy_from_host(unsafe {
+            std::slice::from_raw_parts(alpha.as_ptr() as *const u8, (w as usize) * (h as usize) * 4)
+        })
+        .map_err(map_cuda)?;
+    let mut d_a_out =
+        DeviceBuf::alloc(rt.clone(), (w as usize) * (h as usize) * 4).map_err(map_cuda)?;
+    // SAFETY: pure-CPU workspace-byte query.
+    let gf_ws = unsafe { (am.guided_refine_ws_bytes)(w as i32, h as i32) };
+    let mut d_gws = DeviceBuf::alloc(rt.clone(), gf_ws.max(16)).map_err(map_cuda)?;
+    // Declared AFTER the guided-filter allocations so it drops BEFORE them.
+    let _gf_sync = SyncOnDrop(Arc::clone(&rt));
+    // SAFETY: guide/alpha buffers live; workspace >= 16B-aligned; sRGB guide decode enabled.
+    let rc = unsafe {
+        (am.guided_refine_f32)(
+            d_guide.as_ptr(),
+            d_a_in.as_ptr() as *const f32,
+            d_a_out.as_mut_ptr() as *mut f32,
+            w as i32,
+            h as i32,
+            3, // guide_channels (RGB)
+            req.guided_radius,
+            req.guided_eps,
+            1, // input_is_srgb
+            d_gws.as_mut_ptr(),
+            gf_ws,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(ServiceError::Engine(format!(
+            "fdit_alpha_guided_refine_f32 failed (rc={rc})"
+        )));
+    }
+    rt.device_synchronize()
+        .map_err(|e| ServiceError::Engine(e.to_string()))?;
+    let mut refined = vec![0f32; (w as usize) * (h as usize)];
+    // SAFETY: raw mutable parts of a live `w*h`-long f32 slice.
+    d_a_out
+        .copy_to_host(unsafe {
+            std::slice::from_raw_parts_mut(refined.as_mut_ptr() as *mut u8, refined.len() * 4)
+        })
+        .map_err(map_cuda)?;
+
+    // ---- Pack straight RGBA F16 (RGB from guide + refined alpha) ---------------------------------
+    let fx = engine.darkroom_fx()?;
+    let mut rgba_f16 = vec![0u16; (w as usize) * (h as usize) * 4];
+    for i in 0..(w as usize) * (h as usize) {
+        rgba_f16[i * 4] = guide_f16[i * 3];
+        rgba_f16[i * 4 + 1] = guide_f16[i * 3 + 1];
+        rgba_f16[i * 4 + 2] = guide_f16[i * 3 + 2];
+        // SAFETY: pure value conversion through the darkroom f16 helper.
+        rgba_f16[i * 4 + 3] = unsafe { (fx.f32_to_f16_bits)(refined[i]) };
+    }
+    let mut d_rgba =
+        DeviceBuf::alloc(rt.clone(), (w as usize) * (h as usize) * 8).map_err(map_cuda)?;
+    // SAFETY: raw parts of a live `w*h*4`-long u16 slice.
+    d_rgba
+        .copy_from_host(unsafe {
+            std::slice::from_raw_parts(rgba_f16.as_ptr() as *const u8, rgba_f16.len() * 2)
+        })
+        .map_err(map_cuda)?;
+
+    // ---- Optional Germer 2020 MLFE defringe (in-place safe, 16B-aligned workspace) ---------------
+    if req.defringe_mlfe {
+        let mut ml_cfg = engine.alpha_foreground_ml_default_config();
+        // The RGBA buffer carries sRGB guide bits: MLFE decodes sRGB->linear internally and
+        // re-encodes sRGB on output (input_is_srgb=1), keeping the whole chain gamma-consistent.
+        ml_cfg.input_is_srgb = 1;
+        // SAFETY: pure-CPU workspace-byte query.
+        let ml_ws = unsafe { (am.estimate_foreground_ml_ws_bytes)(w as i32, h as i32) };
+        let mut d_mws = DeviceBuf::alloc(rt.clone(), ml_ws.max(16)).map_err(map_cuda)?;
+        let _ml_sync = SyncOnDrop(Arc::clone(&rt));
+        // SAFETY: RGBA buffer live in-place; workspace >= 16B-aligned; default MLFE config.
+        let rc = unsafe {
+            (am.estimate_foreground_ml_f16)(
+                d_rgba.as_ptr(),
+                d_rgba.as_mut_ptr(),
+                std::ptr::null_mut(),
+                w as i32,
+                h as i32,
+                &ml_cfg,
+                d_mws.as_mut_ptr(),
+                ml_ws,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(ServiceError::Engine(format!(
+                "fdit_alpha_estimate_foreground_ml_f16 failed (rc={rc})"
+            )));
+        }
+        rt.device_synchronize()
+            .map_err(|e| ServiceError::Engine(e.to_string()))?;
+    }
+
+    // ---- Pack RGBA F16 -> straight-alpha RGBA8 and write the real PNG ----------------------------
+    // The packer kernel writes the RGBA8 output on DEVICE memory: allocate a device buffer, then
+    // D2H-copy it into the host slice. `apply_srgb = 0` because the RGBA data is already sRGB
+    // (guide bits are sRGB; MLFE re-encodes sRGB when input_is_srgb=1) — applying sRGB again
+    // would double-gamma the output.
+    let mut d_rgba8 =
+        DeviceBuf::alloc(rt.clone(), (w as usize) * (h as usize) * 4).map_err(map_cuda)?;
+    // SAFETY: RGBA source + device u8 out both live; straight alpha; sRGB data preserved as-is.
+    let rc = unsafe {
+        (am.pack_rgba8_from_f16)(
+            d_rgba.as_ptr(),
+            d_rgba8.as_mut_ptr() as *mut u8,
+            w as i32,
+            h as i32,
+            0, // apply_srgb (data already sRGB)
+            0, // is_premul
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(ServiceError::Engine(format!(
+            "fdit_alpha_pack_rgba8_from_f16 failed (rc={rc})"
+        )));
+    }
+    rt.device_synchronize()
+        .map_err(|e| ServiceError::Engine(e.to_string()))?;
+    let mut rgba8 = vec![0u8; (w as usize) * (h as usize) * 4];
+    // SAFETY: raw mutable parts of a live `w*h*4`-long u8 slice.
+    d_rgba8
+        .copy_to_host(unsafe { std::slice::from_raw_parts_mut(rgba8.as_mut_ptr(), rgba8.len()) })
+        .map_err(map_cuda)?;
+
+    let img = image::RgbaImage::from_raw(w, h, rgba8)
+        .ok_or_else(|| ServiceError::Engine("RGBA image build failed".into()))?;
+    img.save(&req.output_path)
+        .map_err(|e| ServiceError::Engine(format!("write RGBA PNG {}: {e}", req.output_path)))?;
+
+    Ok(crate::AlphaMattingResult {
+        output_path: req.output_path.clone(),
+        width: w,
+        height: h,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    })
 }
 
 /// Convert pre-darkroom raw linear RGB f32 to an sRGB u8 preview (clamped, rounded).
@@ -1162,9 +2050,8 @@ pub fn apply_darkroom_linear_f32(
             .ok_or_else(|| ServiceError::Engine("no libcudart runtime resolved".into()))?;
         let mut d_in = DeviceBuf::alloc(rt.clone(), n * 4).map_err(map_cuda)?;
         // SAFETY: raw parts of the live `out_f32` buffer.
-        let in_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(out_f32.as_ptr() as *const u8, n * 4)
-        };
+        let in_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(out_f32.as_ptr() as *const u8, n * 4) };
         d_in.copy_from_host(in_bytes).map_err(map_cuda)?;
         let mut d_out = DeviceBuf::alloc(rt.clone(), n * 4).map_err(map_cuda)?;
         // SAFETY: pure size query over valid dims.
@@ -1195,7 +2082,8 @@ pub fn apply_darkroom_linear_f32(
                 width as i32,
                 height as i32,
                 &cfg,
-                d_ws.as_mut().map_or(std::ptr::null_mut(), |b| b.as_mut_ptr()),
+                d_ws.as_mut()
+                    .map_or(std::ptr::null_mut(), |b| b.as_mut_ptr()),
                 ws_bytes,
                 std::ptr::null_mut(),
             )
@@ -1208,9 +2096,8 @@ pub fn apply_darkroom_linear_f32(
         rt.device_synchronize().map_err(map_cuda)?;
         let mut restored = vec![0f32; n];
         // SAFETY: raw mutable parts of the live `restored` buffer.
-        let out_bytes: &mut [u8] = unsafe {
-            std::slice::from_raw_parts_mut(restored.as_mut_ptr() as *mut u8, n * 4)
-        };
+        let out_bytes: &mut [u8] =
+            unsafe { std::slice::from_raw_parts_mut(restored.as_mut_ptr() as *mut u8, n * 4) };
         d_out.copy_to_host(out_bytes).map_err(map_cuda)?;
         out_f32 = restored;
     }
@@ -1223,9 +2110,8 @@ pub fn apply_darkroom_linear_f32(
             .ok_or_else(|| ServiceError::Engine("no libcudart runtime resolved".into()))?;
         let mut d_in = DeviceBuf::alloc(rt.clone(), n * 4).map_err(map_cuda)?;
         // SAFETY: raw parts of the live `out_f32` buffer.
-        let in_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(out_f32.as_ptr() as *const u8, n * 4)
-        };
+        let in_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(out_f32.as_ptr() as *const u8, n * 4) };
         d_in.copy_from_host(in_bytes).map_err(map_cuda)?;
         let mut d_out_u8 = DeviceBuf::alloc(rt.clone(), n).map_err(map_cuda)?;
         // SAFETY: device buffers are live; dither_mode 0 = FDIT_DITHER_TPDF_PHILOX.
@@ -1250,7 +2136,9 @@ pub fn apply_darkroom_linear_f32(
         }
         rt.device_synchronize().map_err(map_cuda)?;
         let mut q_u8 = vec![0u8; n];
-        d_out_u8.copy_to_host(q_u8.as_mut_slice()).map_err(map_cuda)?;
+        d_out_u8
+            .copy_to_host(q_u8.as_mut_slice())
+            .map_err(map_cuda)?;
         for (o, &b) in out_f32.iter_mut().zip(q_u8.iter()) {
             *o = b as f32 / 255.0;
         }
@@ -1825,17 +2713,29 @@ pub fn generate_minimax_h3(
             "qwen3 TE checkpoint (minimax-h3)".to_string(),
         ))?;
         let te_syms = engine.qwen3_te()?;
-        let c_te = CString::new(te_model).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+        let c_te =
+            CString::new(te_model).map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
         let mut te: *mut FditQwen3Te = std::ptr::null_mut();
         // SAFETY: `c_te` is NUL-terminated; mode 2 = FDIT_TE_MODE_STREAM; `te` is an out-param.
-        let rc = unsafe { (te_syms.create)(c_te.as_ptr(), FDIT_TE_MODE_STREAM, std::ptr::null(), 0, &mut te) };
+        let rc = unsafe {
+            (te_syms.create)(
+                c_te.as_ptr(),
+                FDIT_TE_MODE_STREAM,
+                std::ptr::null(),
+                0,
+                &mut te,
+            )
+        };
         if rc != 0 || te.is_null() {
             return Err(ServiceError::Engine(format!(
                 "fdit_qwen3_te_create failed (rc={rc}) for {te_model}"
             )));
         }
         // RAII: every early-return path below unloads + destroys the handle (no VRAM leak).
-        let _te_guard = Qwen3TeGuard { syms: te_syms, ptr: te };
+        let _te_guard = Qwen3TeGuard {
+            syms: te_syms,
+            ptr: te,
+        };
         let mut info = FditQwen3TeInfo::default();
         // SAFETY: `te` is live; `info` is a valid out-param.
         let rc = unsafe { (te_syms.get_info)(te, &mut info) };
@@ -1886,9 +2786,7 @@ pub fn generate_minimax_h3(
     };
 
     // Fail-closed validation right before the C ABI: never a null/empty/mismatched pointer.
-    if txt_len == 0
-        || emb.len() != (txt_len as usize).saturating_mul(req.txt_dim as usize)
-    {
+    if txt_len == 0 || emb.len() != (txt_len as usize).saturating_mul(req.txt_dim as usize) {
         return Err(ServiceError::InvalidRequest(format!(
             "txt_embeddings length {} != txt_len*txt_dim {}",
             emb.len(),

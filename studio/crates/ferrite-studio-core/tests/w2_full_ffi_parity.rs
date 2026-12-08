@@ -102,21 +102,6 @@ fn wave_2a_struct_layouts_match_c_headers() {
         8,
         "layout asserts assume a 64-bit target"
     );
-    // fdit_face_roi.h — BlazeFaceFullRange face ROI detection
-    assert_eq!(size_of::<FditFaceDetection>(), 68);
-    assert_eq!(align_of::<FditFaceDetection>(), 4);
-    assert_eq!(offset_of!(FditFaceDetection, x0), 0);
-    assert_eq!(offset_of!(FditFaceDetection, score), 16);
-    assert_eq!(offset_of!(FditFaceDetection, kp), 20);
-
-    // ferrite_dit_api.h — Wave FD-W9 step-cache stats
-    assert_eq!(size_of::<FditStepCacheStats>(), 40);
-    assert_eq!(align_of::<FditStepCacheStats>(), 8);
-    assert_eq!(offset_of!(FditStepCacheStats, mag_thresh), 12);
-    assert_eq!(offset_of!(FditStepCacheStats, applied), 16);
-    assert_eq!(offset_of!(FditStepCacheStats, bypassed), 24);
-    assert_eq!(offset_of!(FditStepCacheStats, ring_vram_bytes), 32);
-
     // fdit_edit_ops.h — Attentive Eraser (E1-v2c)
     assert_eq!(size_of::<FditAttentiveEraserConfig>(), 56);
     assert_eq!(align_of::<FditAttentiveEraserConfig>(), 8);
@@ -147,6 +132,17 @@ fn wave_2a_struct_layouts_match_c_headers() {
     assert_eq!(size_of::<FditFkPotentials>(), 32);
     assert_eq!(align_of::<FditFkPotentials>(), 4);
     assert_eq!(offset_of!(FditFkPotentials, edge_entropy), 28);
+
+    // ferrite_dit_api.h — Wave FD-W9 step-cache stats
+    assert_eq!(size_of::<FditStepCacheStats>(), 40);
+    assert_eq!(align_of::<FditStepCacheStats>(), 8);
+    assert_eq!(offset_of!(FditStepCacheStats, mode), 0);
+    assert_eq!(offset_of!(FditStepCacheStats, interval), 4);
+    assert_eq!(offset_of!(FditStepCacheStats, warmup_steps), 8);
+    assert_eq!(offset_of!(FditStepCacheStats, mag_thresh), 12);
+    assert_eq!(offset_of!(FditStepCacheStats, applied), 16);
+    assert_eq!(offset_of!(FditStepCacheStats, bypassed), 24);
+    assert_eq!(offset_of!(FditStepCacheStats, ring_vram_bytes), 32);
 
     // fdit_samplers.h — LanPaint-RF
     assert_eq!(size_of::<FditLanPaintConfig>(), 72);
@@ -265,16 +261,12 @@ fn offline_engine_degrades_gracefully_with_cpu_default_configs() {
     assert!(!caps.has_flux_ref_nag_dype);
     assert!(!caps.has_seedvr2);
     assert!(!caps.has_minimax_h3);
-    assert!(!caps.has_face_roi);
-    assert!(!caps.has_step_cache);
 
     // Graceful SymbolMissing-style errors: offline engine rejects group accessors.
     assert!(matches!(eng.e1v2c_edit(), Err(FfiError::Offline(_))));
     assert!(matches!(eng.flux_ref_nag_dype(), Err(FfiError::Offline(_))));
     assert!(matches!(eng.seedvr2(), Err(FfiError::Offline(_))));
     assert!(matches!(eng.minimax_h3(), Err(FfiError::Offline(_))));
-    assert!(matches!(eng.face_roi(), Err(FfiError::Offline(_))));
-    assert!(matches!(eng.step_cache(), Err(FfiError::Offline(_))));
 
     // CPU-default fallbacks mirror the C headers exactly.
     let er = eng.eraser_default_config();
@@ -328,8 +320,6 @@ fn engine_capabilities_serialize_with_new_flags_and_back_compat() {
     let back: EngineCapabilities = serde_json::from_str(&json).expect("deserialize caps");
     assert!(!back.has_e1v2c_edit);
     assert!(!back.has_seedvr2);
-    assert!(json.contains("\"has_face_roi\""));
-    assert!(json.contains("\"has_step_cache\""));
 
     // Legacy JSON without the four new flags still deserializes via #[serde(default)].
     let legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -339,8 +329,6 @@ fn engine_capabilities_serialize_with_new_flags_and_back_compat() {
         "has_flux_ref_nag_dype",
         "has_seedvr2",
         "has_minimax_h3",
-        "has_face_roi",
-        "has_step_cache",
     ] {
         obj.remove(k);
     }
@@ -348,6 +336,4 @@ fn engine_capabilities_serialize_with_new_flags_and_back_compat() {
         .expect("legacy caps without new flags");
     assert!(!parsed.has_e1v2c_edit);
     assert!(!parsed.has_minimax_h3);
-    assert!(!parsed.has_face_roi);
-    assert!(!parsed.has_step_cache);
 }

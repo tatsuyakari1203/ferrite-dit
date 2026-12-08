@@ -284,6 +284,18 @@ pub fn decode_image_rgb8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ShotError>
     Ok((w, h, rgb.into_raw()))
 }
 
+/// Decode any supported image to a single-channel L8 luma buffer + dimensions (E1-v2c masks).
+/// Strictly rejects zero dimensions so callers never plan an empty ROI against a blank mask.
+pub fn decode_image_luma8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ShotError> {
+    let img = image::load_from_memory(bytes).map_err(|e| ShotError::DecodeFailed(e.to_string()))?;
+    let gray = img.to_luma8();
+    let (w, h) = gray.dimensions();
+    if w == 0 || h == 0 {
+        return Err(ShotError::InvalidDimensions);
+    }
+    Ok((w, h, gray.into_raw()))
+}
+
 /// PNG-encode then base64-encode (standard alphabet) — convenient for JSON/IPC payloads.
 pub fn encode_png_b64(buf: &[u8], width: u32, height: u32) -> Result<String, ShotError> {
     let png = encode_png_rgb8(buf, width, height)?;

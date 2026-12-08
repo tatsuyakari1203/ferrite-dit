@@ -441,6 +441,81 @@ __global__ void vae_patch_bn_kernel(
     if (out_bf16 != nullptr) out_bf16[idx] = __float2bfloat16(val);
 }
 
+/* ============================================================================
+ * Wave FD-W7a1: FLUX.1 / Z-Image-Turbo 16-ch VAE affine scaling (STACK:0 LOCAL:0).
+ * ComfyUI/Diffusers AutoencoderKL constants for FLUX.1 & Z-Image-Turbo ae.safetensors:
+ *   scaling_factor = 0.3611, shift_factor = 0.1159.
+ * Latent is [16, H/8, W/8] NCHW directly (NO 2x2 pixel-unshuffle like FLUX.2's
+ * packed [128, H/16, W/16]); the decoder upsamples 8x total via up.3..up.1.
+ * ========================================================================= */
+constexpr float kFlux1Scaling = 0.3611f;
+constexpr float kFlux1Shift   = 0.1159f;
+
+/* Extract a [z_ch, th, tw] NCHW BF16 latent tile from [z_ch, lh, lw] with optional toroidal wrap. */
+__global__ void vae_extract_latent_ch_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int32_t z_ch, int32_t lh, int32_t lw,
+    int32_t y0, int32_t x0,
+    int32_t sy, int32_t sx,
+    int32_t th, int32_t tw,
+    int32_t wrap_y, int32_t wrap_x)
+{
+    const int64_t total = static_cast<int64_t>(z_ch) * th * tw;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int32_t tx = static_cast<int32_t>(idx % tw);
+    const int64_t t1 = idx / tw;
+    const int32_t ty = static_cast<int32_t>(t1 % th);
+    const int32_t ch = static_cast<int32_t>(t1 / th);
+    int32_t py = y0 + ty * sy;
+    int32_t px = x0 + tx * sx;
+    if (wrap_y != 0) { py %= lh; if (py < 0) py += lh; }
+    if (wrap_x != 0) { px %= lw; if (px < 0) px += lw; }
+    dst[idx] = src[(static_cast<int64_t>(ch) * lh + py) * lw + px];
+}
+
+/* Decode affine: [16, th, tw] NCHW BF16 -> [th, tw, 16] NHWC BF16: z_dec = z / scaling + shift. */
+__global__ void vae_flux1_dec_affine_kernel(
+    const __nv_bfloat16* __restrict__ z_nchw,
+    __nv_bfloat16* __restrict__ out_nhwc,
+    int32_t th, int32_t tw,
+    float scaling_factor, float shift_factor)
+{
+    const int64_t total = static_cast<int64_t>(16) * th * tw;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int32_t x = static_cast<int32_t>(idx % tw);
+    const int64_t t1 = idx / tw;
+    const int32_t y = static_cast<int32_t>(t1 % th);
+    const int32_t c = static_cast<int32_t>(t1 / th);
+    const float zv = __bfloat162float(z_nchw[(static_cast<int64_t>(c) * th + y) * tw + x]);
+    out_nhwc[(static_cast<int64_t>(y) * tw + x) * 16LL + c] =
+        __float2bfloat16(zv / scaling_factor + shift_factor);
+}
+
+/* Encode affine: [th, tw, 32] NHWC BF16 (first 16 ch = posterior mean/mode) -> [16, th, tw] NCHW
+ * F32 (+ optional BF16): z_enc = (mean - shift) * scaling. */
+__global__ void vae_flux1_enc_affine_kernel(
+    const __nv_bfloat16* __restrict__ in_nhwc32,
+    float* __restrict__ out_f32,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int32_t th, int32_t tw,
+    float scaling_factor, float shift_factor)
+{
+    const int64_t total = static_cast<int64_t>(16) * th * tw;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int32_t x = static_cast<int32_t>(idx % tw);
+    const int64_t t1 = idx / tw;
+    const int32_t y = static_cast<int32_t>(t1 % th);
+    const int32_t c = static_cast<int32_t>(t1 / th);
+    const float mv = __bfloat162float(in_nhwc32[(static_cast<int64_t>(y) * tw + x) * 32LL + c]);
+    const float zv = (mv - shift_factor) * scaling_factor;
+    if (out_f32 != nullptr) out_f32[idx] = zv;
+    if (out_bf16 != nullptr) out_bf16[idx] = __float2bfloat16(zv);
+}
+
 /* S0-b: Disjoint F32 [n] -> IEEE-754 FP16 (uint16_t bits) [n] for 0-ms single-tile EXR export. */
 __global__ void vae_f32_to_f16_kernel(
     const float* __restrict__ src,
@@ -3744,8 +3819,15 @@ struct FditFlux2Vae {
 
     float* d_bn_mean = nullptr; /* [128] */
     float* d_bn_std  = nullptr; /* [128] */
-    ConvW post_quant_conv;      /* 32 -> 32, 1x1 */
-    ConvW conv_in;              /* 32 -> 512, 3x3 */
+    /* Wave FD-W7a1: FLUX.1 / Z-Image-Turbo 16-ch VAE (no bn.*, decoder.conv_in [512,16,3,3]). */
+    bool    is_flux1_16ch      = false;
+    int32_t z_channels         = 128;   /* latent channels: 128 (FLUX.2 packed) | 16 (FLUX.1) */
+    float   scaling_factor     = kFlux1Scaling;
+    float   shift_factor       = kFlux1Shift;
+    bool    has_post_quant_conv = true;  /* decoder post_quant_conv: optional in ae.safetensors */
+    bool    has_enc_quant_conv  = true;  /* encoder quant_conv: optional in ae.safetensors */
+    ConvW post_quant_conv;      /* 32 -> 32, 1x1 (FLUX.2) | C -> C, 1x1 (FLUX.1, optional) */
+    ConvW conv_in;              /* 32 -> 512, 3x3 (FLUX.2) | 16 -> 512, 3x3 (FLUX.1) */
     ResBlockW mid_b1;           /* 512 -> 512 */
     AttnBlockW mid_attn;        /* 512 */
     ResBlockW mid_b2;           /* 512 -> 512 */
@@ -3783,6 +3865,7 @@ struct FditFlux2Vae {
         enc_norm_out = GnW{};
         enc_conv_out = ConvW{};
         enc_quant_conv = ConvW{};
+        has_enc_quant_conv = true;
         ext_stats.enc_weights_vram_bytes = 0;
         ext_stats.encoder_loaded = 0;
     }
@@ -3885,11 +3968,13 @@ struct FditFlux2Vae {
     }
 
     bool ensure_scratch(int32_t max_th, int32_t max_tw) {
-        size_t need_pix = static_cast<size_t>(max_th) * 16u * static_cast<size_t>(max_tw) * 16u;
-        size_t need_z = static_cast<size_t>(128) * static_cast<size_t>(max_th) * static_cast<size_t>(max_tw);
-        /* Need enough im2col for at least 1 row of up.0 (W=16*tw, Cin=256) or up.1 (W=8*tw, Cin=512), plus 3 halo rows,
-         * and >= 16 MiB for online-softmax mid.attn_1 (512x4096 F32/BF16 tiles). */
-        size_t w_full = static_cast<size_t>(max_tw) * 16u;
+        /* Wave FD-W7a1: FLUX.1 16-ch pixel tiles are th*8 x tw*8 (spatial scale 8x); FLUX.2 keeps 16x. */
+        const size_t px_scale = is_flux1_16ch ? 8u : 16u;
+        size_t need_pix = static_cast<size_t>(max_th) * px_scale * static_cast<size_t>(max_tw) * px_scale;
+        size_t need_z = static_cast<size_t>(z_channels) * static_cast<size_t>(max_th) * static_cast<size_t>(max_tw);
+        /* Need enough im2col for at least 1 row of up.0 (W=scale*tw, Cin=256) or up.1 (W=scale*tw/2, Cin=512),
+         * plus 3 halo rows, and >= 16 MiB for online-softmax mid.attn_1 (512x4096 F32/BF16 tiles). */
+        size_t w_full = static_cast<size_t>(max_tw) * px_scale;
         size_t min_col_up0 = align_up(3u * w_full * 256u * 2u) + align_up(w_full * 9u * 256u * 2u);
         size_t min_col_up1 = align_up(3u * (w_full / 2u) * 512u * 2u) + align_up((w_full / 2u) * 9u * 512u * 2u);
         /* Query active device L2 once; safe fallback to 24 MiB on any CUDA error. */
@@ -5612,8 +5697,10 @@ struct FditFlux2Vae {
                             bool need_lat, float* out_f32, __nv_bfloat16* out_bf16, cudaStream_t stream) {
         pending_rgb_ev = nullptr;
         clear_gn_stat();
-        int32_t H = th * 16;
-        int32_t W = tw * 16;
+        /* Wave FD-W7a1: FLUX.1 latent tile [16, th, tw] <-> pixel tile [th*8, tw*8] (encoder
+         * downsamples 8x total); FLUX.2 pixel tile is [th*16, tw*16] (8x + 2x2 patchify). */
+        int32_t H = is_flux1_16ch ? th * 8 : th * 16;
+        int32_t W = is_flux1_16ch ? tw * 8 : tw * 16;
         /* conv_in: [H, W, 8] in d_buf_b -> [H, W, 128] in d_buf_a */
         cudaError_t e = run_conv3x3(d_buf_b, d_buf_a, H, W, enc_conv_in, nullptr, -1, 0, 0.0f,
                                     nullptr, false, nullptr, stream, nullptr, /*want_gn=*/false);
@@ -5643,6 +5730,24 @@ struct FditFlux2Vae {
         const int32_t gn_last = gn_cur++; /* 22 total GN layers <= kNumGnLayers(30) */
         if (!need_lat) {
             return prepare_gn(d_buf_a, H, W, enc_norm_out, gn_last, gn_mode, gn_alpha, stream);
+        }
+        if (is_flux1_16ch) {
+            /* Wave FD-W7a1: norm_out + SiLU + conv_out (512 -> 32): d_buf_a -> d_buf_b; optional
+             * quant_conv (C->C 1x1) skipped cleanly when absent; first 16 ch = posterior mean. */
+            e = run_conv3x3(d_buf_a, d_buf_b, H, W, enc_conv_out, &enc_norm_out, gn_last, gn_mode, gn_alpha,
+                            nullptr, false, nullptr, stream, nullptr, /*want_gn=*/false);
+            if (e != cudaSuccess) return e;
+            const __nv_bfloat16* latent_src = d_buf_b;
+            if (has_enc_quant_conv) {
+                e = run_conv1x1(d_buf_b, d_buf_a, H * W, enc_quant_conv, false, stream);
+                if (e != cudaSuccess) return e;
+                latent_src = d_buf_a;
+            }
+            /* z_enc = (mean - shift) * scaling -> NCHW [16, th, tw] F32 (+ optional BF16). */
+            const int64_t total = static_cast<int64_t>(16) * th * tw;
+            vae_flux1_enc_affine_kernel<<<static_cast<uint32_t>((total + 255LL) / 256LL), 256, 0, stream>>>(
+                latent_src, out_f32, out_bf16, th, tw, scaling_factor, shift_factor);
+            return cudaGetLastError();
         }
         /* norm_out + SiLU + conv_out (512 -> 64): d_buf_a -> d_buf_b */
         e = run_conv3x3(d_buf_a, d_buf_b, H, W, enc_conv_out, &enc_norm_out, gn_last, gn_mode, gn_alpha,
@@ -5781,13 +5886,37 @@ struct FditFlux2Vae {
             !load_res_enc("encoder.mid.block_2", 512, 512, enc_mid_b2)) {
             free_encoder_weights(); return -7;
         }
-        /* 4. norm_out + conv_out (512->64) + quant_conv (64->64, supports encoder.quant_conv or quant_conv) */
-        const bool has_eqc = (hdr.find("encoder.quant_conv.weight") != hdr.end());
-        const std::string qc_key = has_eqc ? "encoder.quant_conv" : "quant_conv";
-        if (!load_gn("encoder.norm_out", 512, enc_norm_out) ||
-            !load_conv_padin("encoder.conv_out", 64, 512, 512, 3, enc_conv_out) ||
-            !load_conv_padin(qc_key, 64, 64, 64, 1, enc_quant_conv)) {
-            free_encoder_weights(); return -9;
+        /* 4. norm_out + conv_out + quant_conv (optional; supports encoder.quant_conv or quant_conv) */
+        if (is_flux1_16ch) {
+            /* Wave FD-W7a1: FLUX.1 conv_out is 512->32 (mean+logvar); quant_conv optional. */
+            bool has_eqc = (hdr.find("encoder.quant_conv.weight") != hdr.end());
+            if (!has_eqc) has_eqc = (hdr.find("quant_conv.weight") != hdr.end());
+            const std::string qc_key = (hdr.find("encoder.quant_conv.weight") != hdr.end()) ? "encoder.quant_conv" : "quant_conv";
+            if (!load_gn("encoder.norm_out", 512, enc_norm_out) ||
+                !load_conv_padin("encoder.conv_out", 32, 512, 512, 3, enc_conv_out)) {
+                free_encoder_weights(); return -9;
+            }
+            if (has_eqc) {
+                auto qw = hdr.find(qc_key + ".weight");
+                const bool ok_shape = (qw != hdr.end() && qw->second.shape.size() == 4 &&
+                                       qw->second.shape[0] == qw->second.shape[1] &&
+                                       qw->second.shape[2] == 1 && qw->second.shape[3] == 1);
+                const int32_t qc = ok_shape ? static_cast<int32_t>(qw->second.shape[0]) : 0;
+                /* Wave FD-W7a1: FLUX.1 encoder quant_conv is exactly [32, 32, 1, 1] (mean+logvar). */
+                if (qc != 32 || !load_conv_padin(qc_key, qc, qc, qc, 1, enc_quant_conv)) { free_encoder_weights(); return -9; }
+                has_enc_quant_conv = true;
+            } else {
+                has_enc_quant_conv = false;   /* skip cleanly when absent from the header */
+            }
+        } else {
+            const bool has_eqc = (hdr.find("encoder.quant_conv.weight") != hdr.end());
+            const std::string qc_key = has_eqc ? "encoder.quant_conv" : "quant_conv";
+            if (!load_gn("encoder.norm_out", 512, enc_norm_out) ||
+                !load_conv_padin("encoder.conv_out", 64, 512, 512, 3, enc_conv_out) ||
+                !load_conv_padin(qc_key, 64, 64, 64, 1, enc_quant_conv)) {
+                free_encoder_weights(); return -9;
+            }
+            has_enc_quant_conv = true;
         }
 
         std::unique_ptr<uint8_t[]> h_blob(new (std::nothrow) uint8_t[total_bytes]);
@@ -5890,20 +6019,43 @@ struct FditFlux2Vae {
         /* K-20a: track prior tile's async d_rgb_tile D2H; invalidate any stale GN cache descriptor. */
         pending_rgb_ev = wait_rgb_free_ev;
         clear_gn_stat();
-        int32_t H = th * 2;
-        int32_t W = tw * 2;
-        int64_t zn = static_cast<int64_t>(th) * tw * 128LL;
-        vae_bn_unpatchify_kernel<<<static_cast<uint32_t>((zn + 255LL) / 256LL), 256, 0, stream>>>(
-            d_z_tile, d_bn_mean, d_bn_std, d_buf_a, th, tw);
-        cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) return e;
+        /* Wave FD-W7a1: FLUX.1 16-ch latent tile is [16, th, tw] at pixel/8 resolution (NO 2x2
+         * unpatchify); FLUX.2 keeps [128, th, tw] -> BN de-norm -> 2x2 unpatchify -> [2th, 2tw, 32]. */
+        int32_t H = is_flux1_16ch ? th : th * 2;
+        int32_t W = is_flux1_16ch ? tw : tw * 2;
+        cudaError_t e = cudaSuccess;
+        if (is_flux1_16ch) {
+            const int64_t zn = static_cast<int64_t>(16) * th * tw;
+            /* Optional post_quant_conv path: affine -> buf_a, pqc buf_a -> buf_b, conv_in buf_b -> buf_a.
+             * Without pqc: affine writes buf_b directly so conv_in never aliases in/out. */
+            __nv_bfloat16* aff_out = has_post_quant_conv ? d_buf_a : d_buf_b;
+            vae_flux1_dec_affine_kernel<<<static_cast<uint32_t>((zn + 255LL) / 256LL), 256, 0, stream>>>(
+                d_z_tile, aff_out, th, tw, scaling_factor, shift_factor);
+            e = cudaGetLastError();
+            if (e != cudaSuccess) return e;
+            if (has_post_quant_conv) {
+                /* Optional post_quant_conv (C->C 1x1): buf_a -> buf_b. */
+                e = run_conv1x1(d_buf_a, d_buf_b, H * W, post_quant_conv, false, stream);
+                if (e != cudaSuccess) return e;
+            }
+            /* conv_in (C->512 3x3): pqc output (buf_b; affine wrote buf_b directly when pqc absent)
+             * -> buf_a. Never aliases in/out. */
+            e = run_conv3x3(d_buf_b, d_buf_a, H, W, conv_in, nullptr, -1, 0, 0.0f, nullptr, false, nullptr, stream);
+            if (e != cudaSuccess) return e;
+        } else {
+            int64_t zn = static_cast<int64_t>(th) * tw * 128LL;
+            vae_bn_unpatchify_kernel<<<static_cast<uint32_t>((zn + 255LL) / 256LL), 256, 0, stream>>>(
+                d_z_tile, d_bn_mean, d_bn_std, d_buf_a, th, tw);
+            e = cudaGetLastError();
+            if (e != cudaSuccess) return e;
 
-        /* post_quant_conv (32->32 1x1): buf_a -> buf_b */
-        e = run_conv1x1(d_buf_a, d_buf_b, H * W, post_quant_conv, false, stream);
-        if (e != cudaSuccess) return e;
-        /* conv_in (32->512 3x3): buf_b -> buf_a */
-        e = run_conv3x3(d_buf_b, d_buf_a, H, W, conv_in, nullptr, -1, 0, 0.0f, nullptr, false, nullptr, stream);
-        if (e != cudaSuccess) return e;
+            /* post_quant_conv (32->32 1x1): buf_a -> buf_b */
+            e = run_conv1x1(d_buf_a, d_buf_b, H * W, post_quant_conv, false, stream);
+            if (e != cudaSuccess) return e;
+            /* conv_in (32->512 3x3): buf_b -> buf_a */
+            e = run_conv3x3(d_buf_b, d_buf_a, H, W, conv_in, nullptr, -1, 0, 0.0f, nullptr, false, nullptr, stream);
+            if (e != cudaSuccess) return e;
+        }
 
         int32_t gn_cur = 0;
         e = run_resblock(mid_b1, H, W, gn_cur, gn_mode, gn_alpha, stream); if (e != cudaSuccess) return e;
@@ -6320,25 +6472,58 @@ FDIT_API int32_t fdit_flux2_vae_create(const char* safetensors_path, FditFlux2Va
             return true;
         };
 
-        /* 1. BatchNorm stats (128 channels) */
-        std::vector<float> bn_m, bn_v;
-        if (!load_vec_f32("bn.running_mean", 128, bn_m) || !load_vec_f32("bn.running_var", 128, bn_v)) {
-            delete vae; return -6;
+        /* Wave FD-W7a1: auto-detect the 16-ch FLUX.1 / Z-Image-Turbo VAE (ae.safetensors):
+         * bn.* stats absent AND decoder.conv_in.weight == [512, 16, 3, 3]. The existing 32-ch
+         * FLUX.2 path (bn.* + post_quant_conv/quant_conv) stays 100% bit-exact. */
+        {
+            const bool has_bn = (hdr.find("bn.running_mean") != hdr.end());
+            auto ci_it = hdr.find("decoder.conv_in.weight");
+            const bool ci_16 = (ci_it != hdr.end() && ci_it->second.shape.size() == 4 &&
+                                ci_it->second.shape[0] == 512 && ci_it->second.shape[1] == 16 &&
+                                ci_it->second.shape[2] == 3 && ci_it->second.shape[3] == 3);
+            if (!has_bn && ci_16) { vae->is_flux1_16ch = true; vae->z_channels = 16; }
         }
-        std::vector<float> bn_s(128);
-        for (int i = 0; i < 128; ++i) {
-            if (!isfinite(bn_m[i]) || !isfinite(bn_v[i]) || bn_v[i] < 0.0f) { delete vae; return -6; }
-            bn_s[i] = sqrtf(bn_v[i] + kBnEps);
-        }
-        if (!stage_small(bn_m.data(), 128 * 4u, reinterpret_cast<void**>(&vae->d_bn_mean)) ||
-            !stage_small(bn_s.data(), 128 * 4u, reinterpret_cast<void**>(&vae->d_bn_std))) { delete vae; return -5; }
 
-        /* 2. post_quant_conv (supports both decoder.post_quant_conv and post_quant_conv) + conv_in */
-        bool has_dec_pqc = (hdr.find("decoder.post_quant_conv.weight") != hdr.end());
-        std::string pqc_key = has_dec_pqc ? "decoder.post_quant_conv" : "post_quant_conv";
-        if (!load_conv(pqc_key, 32, 32, 1, 32, vae->post_quant_conv) ||
-            !load_conv("decoder.conv_in", 512, 32, 3, 512, vae->conv_in)) {
-            delete vae; return -6;
+        /* 1. BatchNorm stats (128 channels; skipped for the 16-ch FLUX.1 model) */
+        if (!vae->is_flux1_16ch) {
+            std::vector<float> bn_m, bn_v;
+            if (!load_vec_f32("bn.running_mean", 128, bn_m) || !load_vec_f32("bn.running_var", 128, bn_v)) {
+                delete vae; return -6;
+            }
+            std::vector<float> bn_s(128);
+            for (int i = 0; i < 128; ++i) {
+                if (!isfinite(bn_m[i]) || !isfinite(bn_v[i]) || bn_v[i] < 0.0f) { delete vae; return -6; }
+                bn_s[i] = sqrtf(bn_v[i] + kBnEps);
+            }
+            if (!stage_small(bn_m.data(), 128 * 4u, reinterpret_cast<void**>(&vae->d_bn_mean)) ||
+                !stage_small(bn_s.data(), 128 * 4u, reinterpret_cast<void**>(&vae->d_bn_std))) { delete vae; return -5; }
+        }
+
+        /* 2. post_quant_conv (optional; supports decoder.post_quant_conv / post_quant_conv) + conv_in */
+        if (vae->is_flux1_16ch) {
+            bool has_pqc = (hdr.find("decoder.post_quant_conv.weight") != hdr.end());
+            std::string pqc_key = "decoder.post_quant_conv";
+            if (!has_pqc && hdr.find("post_quant_conv.weight") != hdr.end()) { has_pqc = true; pqc_key = "post_quant_conv"; }
+            if (has_pqc) {
+                auto pw = hdr.find(pqc_key + ".weight");
+                const bool ok_shape = (pw != hdr.end() && pw->second.shape.size() == 4 &&
+                                       pw->second.shape[0] == pw->second.shape[1] &&
+                                       pw->second.shape[2] == 1 && pw->second.shape[3] == 1);
+                const int32_t pc = ok_shape ? static_cast<int32_t>(pw->second.shape[0]) : 0;
+                /* Wave FD-W7a1: FLUX.1 post_quant_conv is exactly [16, 16, 1, 1]. */
+                if (pc != 16 || !load_conv(pqc_key, pc, pc, 1, pc, vae->post_quant_conv)) { delete vae; return -6; }
+                vae->has_post_quant_conv = true;
+            } else {
+                vae->has_post_quant_conv = false;   /* skip cleanly when absent from the header */
+            }
+            if (!load_conv("decoder.conv_in", 512, 16, 3, 512, vae->conv_in)) { delete vae; return -6; }
+        } else {
+            bool has_dec_pqc = (hdr.find("decoder.post_quant_conv.weight") != hdr.end());
+            std::string pqc_key = has_dec_pqc ? "decoder.post_quant_conv" : "post_quant_conv";
+            if (!load_conv(pqc_key, 32, 32, 1, 32, vae->post_quant_conv) ||
+                !load_conv("decoder.conv_in", 512, 32, 3, 512, vae->conv_in)) {
+                delete vae; return -6;
+            }
         }
 
         /* 3. mid */
@@ -6598,7 +6783,8 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
 
     try {
         auto t0 = std::chrono::steady_clock::now();
-        constexpr int32_t kScale = 16;
+        /* Wave FD-W7a1: FLUX.1 16-ch latent is [16, H/8, W/8] (spatial scale 8x). */
+        const int32_t kScale = vae->is_flux1_16ch ? 8 : 16;
         const int32_t out_h = lat_h * kScale;
         const int32_t out_w = lat_w * kScale;
 
@@ -6622,6 +6808,37 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
 
         std::vector<uint16_t> h_tile_stage;
         auto upload_sub = [&](int32_t y0, int32_t x0, int32_t sy, int32_t sx, int32_t th, int32_t tw) -> cudaError_t {
+            if (vae->is_flux1_16ch) {
+                /* Wave FD-W7a1: strictly BF16 latent [z_ch, lh, lw] -> tile-local d_z_tile. */
+                const int64_t tot = static_cast<int64_t>(vae->z_channels) * th * tw;
+                if (is_device_ptr != 0) {
+                    vae_extract_latent_ch_kernel<<<static_cast<uint32_t>((tot + 255LL) / 256LL), 256, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(latent_bf16), vae->d_z_tile, vae->z_channels, lat_h, lat_w,
+                        y0, x0, sy, sx, th, tw, 0, 0);
+                    return cudaGetLastError();
+                }
+                const uint16_t* hs = static_cast<const uint16_t*>(latent_bf16);
+                const size_t plane = static_cast<size_t>(lat_h) * static_cast<size_t>(lat_w);
+                const size_t tplane = static_cast<size_t>(th) * static_cast<size_t>(tw);
+                h_tile_stage.resize(static_cast<size_t>(vae->z_channels) * tplane);
+                for (int32_t c = 0; c < vae->z_channels; ++c) {
+                    const uint16_t* sc = hs + static_cast<size_t>(c) * plane;
+                    uint16_t* dc = h_tile_stage.data() + static_cast<size_t>(c) * tplane;
+                    for (int32_t ty = 0; ty < th; ++ty) {
+                        const uint16_t* sr = sc + static_cast<size_t>(y0 + ty * sy) * static_cast<size_t>(lat_w) + static_cast<size_t>(x0);
+                        uint16_t* dr = dc + static_cast<size_t>(ty) * static_cast<size_t>(tw);
+                        if (sx == 1) {
+                            memcpy(dr, sr, static_cast<size_t>(tw) * 2u);
+                        } else {
+                            for (int32_t tx = 0; tx < tw; ++tx) dr[tx] = sr[tx * sx];
+                        }
+                    }
+                }
+                cudaError_t ce = cudaMemcpyAsync(vae->d_z_tile, h_tile_stage.data(),
+                                                 h_tile_stage.size() * 2u, cudaMemcpyHostToDevice, stream);
+                if (ce != cudaSuccess) return ce;
+                return cudaStreamSynchronize(stream);
+            }
             if (is_device_ptr != 0) {
                 int64_t tot = static_cast<int64_t>(128) * th * tw;
                 vae_extract_latent_kernel<<<static_cast<uint32_t>((tot + 255LL) / 256LL), 256, 0, stream>>>(
@@ -6939,7 +7156,9 @@ static int32_t decode_hann_core(
 
     try {
         auto t0 = std::chrono::steady_clock::now();
-        constexpr int32_t kScale = 16;
+        /* Wave FD-W7a1: FLUX.1 16-ch latent is [16, H/8, W/8] (spatial scale 8x, NO 2x2
+         * unpatchify); FLUX.2 keeps the packed [128, H/16, W/16] 16x scale. */
+        const int32_t kScale = vae->is_flux1_16ch ? 8 : 16;
         const int32_t out_h = lat_h * kScale;
         const int32_t out_w = lat_w * kScale;
         const size_t full_pix = static_cast<size_t>(out_h) * static_cast<size_t>(out_w);
@@ -6967,6 +7186,43 @@ static int32_t decode_hann_core(
         std::vector<uint16_t> h_tile_stage;
         auto upload_sub = [&](int32_t y0, int32_t x0, int32_t sy, int32_t sx,
                               int32_t th, int32_t tw, bool wy_wrap, bool wx_wrap) -> cudaError_t {
+            if (vae->is_flux1_16ch) {
+                /* Wave FD-W7a1: strictly BF16 latent [z_ch, lh, lw] -> tile-local d_z_tile. */
+                const int64_t tot = static_cast<int64_t>(vae->z_channels) * th * tw;
+                if (is_device_ptr != 0) {
+                    vae_extract_latent_ch_kernel<<<static_cast<uint32_t>((tot + 255LL) / 256LL), 256, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(latent_bf16), vae->d_z_tile, vae->z_channels, lat_h, lat_w,
+                        y0, x0, sy, sx, th, tw, wy_wrap ? 1 : 0, wx_wrap ? 1 : 0);
+                    return cudaGetLastError();
+                }
+                const uint16_t* hs = static_cast<const uint16_t*>(latent_bf16);
+                const size_t plane = static_cast<size_t>(lat_h) * static_cast<size_t>(lat_w);
+                const size_t tplane = static_cast<size_t>(th) * static_cast<size_t>(tw);
+                h_tile_stage.resize(static_cast<size_t>(vae->z_channels) * tplane);
+                for (int32_t c = 0; c < vae->z_channels; ++c) {
+                    const uint16_t* sc = hs + static_cast<size_t>(c) * plane;
+                    uint16_t* dc = h_tile_stage.data() + static_cast<size_t>(c) * tplane;
+                    for (int32_t ty = 0; ty < th; ++ty) {
+                        int32_t gy = y0 + ty * sy;
+                        if (wy_wrap) gy = pos_mod_i32(gy, lat_h);
+                        const uint16_t* sr = sc + static_cast<size_t>(gy) * static_cast<size_t>(lat_w);
+                        uint16_t* dr = dc + static_cast<size_t>(ty) * static_cast<size_t>(tw);
+                        if (sx == 1 && !wx_wrap) {
+                            memcpy(dr, sr + static_cast<size_t>(x0), static_cast<size_t>(tw) * 2u);
+                        } else {
+                            for (int32_t tx = 0; tx < tw; ++tx) {
+                                int32_t gx = x0 + tx * sx;
+                                if (wx_wrap) gx = pos_mod_i32(gx, lat_w);
+                                dr[tx] = sr[gx];
+                            }
+                        }
+                    }
+                }
+                cudaError_t ce = cudaMemcpyAsync(vae->d_z_tile, h_tile_stage.data(),
+                                                 h_tile_stage.size() * 2u, cudaMemcpyHostToDevice, stream);
+                if (ce != cudaSuccess) return ce;
+                return cudaStreamSynchronize(stream);
+            }
             if (is_device_ptr != 0) {
                 const int64_t tot = static_cast<int64_t>(128) * th * tw;
                 if (wy_wrap || wx_wrap) {
@@ -7411,7 +7667,9 @@ static int32_t encode_hann_core(
     cudaStream_t stream)
 {
     if (!vae || !rgb_in || !out_latent_bf16) return -1;
-    if (img_h <= 0 || img_w <= 0 || (img_h & 15) != 0 || (img_w & 15) != 0) return -1;
+    /* Wave FD-W7a1: 16-ch FLUX.1 latents are [., H/8, W/8] -> accept any multiple of 8; FLUX.2 keeps 16. */
+    const int32_t dim_mask = vae->is_flux1_16ch ? 7 : 15;
+    if (img_h <= 0 || img_w <= 0 || (img_h & dim_mask) != 0 || (img_w & dim_mask) != 0) return -1;
     if (img_h > 16384 || img_w > 16384) return -1;
     if (!isfinite(gn_blend_alpha)) return -1;
     if (gn_blend_alpha < 0.0f) gn_blend_alpha = 0.0f;
@@ -7428,7 +7686,9 @@ static int32_t encode_hann_core(
         if (lrc != 0) return lrc;
 
         auto t0 = std::chrono::steady_clock::now();
-        constexpr int32_t kScale = 16;
+        /* Wave FD-W7a1: FLUX.1 16-ch latent is [16, H/8, W/8] (spatial scale 8x); FLUX.2 keeps
+         * the packed [128, H/16, W/16] 16x scale. */
+        const int32_t kScale = vae->is_flux1_16ch ? 8 : 16;
         const int32_t lat_h = img_h / kScale;
         const int32_t lat_w = img_w / kScale;
 
@@ -7531,10 +7791,12 @@ static int32_t encode_hann_core(
         }
 
         const size_t lat_plane = static_cast<size_t>(lat_h) * static_cast<size_t>(lat_w);
-        const size_t lat_total = static_cast<size_t>(128) * lat_plane;
+        const size_t lat_total = static_cast<size_t>(vae->z_channels) * lat_plane;
         if (!multi_tile && !any_circ) {
             cudaError_t e = upload_rgb(0, 0, 1, 1, img_h, img_w, false, false);
             if (e != cudaSuccess) return -12;
+            /* Wave FD-W7a1: strictly BF16 latent for BOTH models; FLUX.1 differs only in
+             * z_channels=16 / kScale=8 (lat_total already accounts for z_channels). */
             if (is_device_out != 0) {
                 e = vae->encode_tile(lat_h, lat_w, 0, 0.0f, true, nullptr,
                                      static_cast<__nv_bfloat16*>(out_latent_bf16), stream);
@@ -7570,7 +7832,7 @@ static int32_t encode_hann_core(
                                          vae->d_rgb_tile, nullptr, stream);
                     if (e != cudaSuccess) return -21;
                     const size_t tplane = static_cast<size_t>(sy.len) * static_cast<size_t>(sx.len);
-                    const size_t tz = static_cast<size_t>(128) * tplane;
+                    const size_t tz = static_cast<size_t>(vae->z_channels) * tplane;
                     h_z_tile.resize(tz);
                     e = cudaMemcpyAsync(h_z_tile.data(), vae->d_rgb_tile, tz * sizeof(float),
                                         cudaMemcpyDeviceToHost, stream);
@@ -7587,7 +7849,7 @@ static int32_t encode_hann_core(
                             wr[gx] += rwy * wx[static_cast<size_t>(dx)];
                         }
                     }
-                    for (int32_t c = 0; c < 128; ++c) {
+                    for (int32_t c = 0; c < vae->z_channels; ++c) {
                         const float* sc = h_z_tile.data() + static_cast<size_t>(c) * tplane;
                         float* dc = acc.get() + static_cast<size_t>(c) * lat_plane;
                         for (int32_t dy = 0; dy < sy.len; ++dy) {
@@ -7604,6 +7866,7 @@ static int32_t encode_hann_core(
                 }
             }
 
+            /* Wave FD-W7a1: strictly BF16 latent output for BOTH models (z_channels-aware). */
             std::vector<uint16_t> h_out_tmp;
             uint16_t* dst_u16 = (is_device_out == 0) ? static_cast<uint16_t*>(out_latent_bf16) : nullptr;
             if (is_device_out != 0) {
@@ -7612,7 +7875,7 @@ static int32_t encode_hann_core(
             }
             const float* wp = wsum.get();
             const float* ap = acc.get();
-            for (int32_t c = 0; c < 128; ++c) {
+            for (int32_t c = 0; c < vae->z_channels; ++c) {
                 const float* ac = ap + static_cast<size_t>(c) * lat_plane;
                 uint16_t* dc = dst_u16 + static_cast<size_t>(c) * lat_plane;
                 for (size_t p = 0; p < lat_plane; ++p) {
