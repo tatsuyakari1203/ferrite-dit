@@ -48,10 +48,52 @@ def _detect_num_single_blocks(keys: List[str]) -> int:
     return (max_idx + 1) if max_idx >= 0 else 28
 
 
-def _is_sensitive_layer(weight_key: str, profile: str, num_single: Optional[int] = None) -> bool:
+def _strip_comfy_prefix(key: str) -> str:
+    """Strip the ComfyUI single-file `model.diffusion_model.` prefix (Z-Image / FLUX alike)."""
+    pre = "model.diffusion_model."
+    return key[len(pre):] if key.startswith(pre) else key
+
+
+def _detect_arch(keys: List[str]) -> str:
+    """Detect checkpoint family: 'zimage' (Tongyi-MAI Z-Image S3-DiT), 'flux2', or 'flux3'."""
+    pat = re.compile(r"(?:^|\.)((?:noise_refiner|context_refiner|layers)\.(\d+)\.)")
+    for k in keys:
+        ks = _strip_comfy_prefix(k)
+        if pat.search(ks):
+            return "zimage"
+        if "double_blocks." in ks:
+            return "flux2"
+    return "flux3"
+
+
+def _zimage_block_index(weight_key: str) -> Optional[int]:
+    """Return the main `layers.N` index of a Z-Image block linear weight, else None.
+
+    Only modulated main blocks (`layers.N.`) are W4A8 candidates; the unmodulated
+    `context_refiner.N.` and the 2 `noise_refiner.N.` refiners stay BF16/INT8."""
+    ks = _strip_comfy_prefix(weight_key)
+    m = re.search(r"(?:^|\.)layers\.(\d+)\.", ks)
+    return int(m.group(1)) if m is not None else None
+
+
+def _is_sensitive_layer(weight_key: str, profile: str, num_single: Optional[int] = None,
+                        arch: str = "flux3", num_layers: Optional[int] = None) -> bool:
     """Return True if this I8 layer should STAY in full INT8 ConvRot."""
     if profile == "all_w4a8":
         return False
+    if arch == "zimage":
+        ks = _strip_comfy_prefix(weight_key)
+        # Embedders / refiners / final layer / adaLN modulation always stay INT8 ConvRot.
+        if any(p in ks for p in ("x_embedder.", "cap_embedder.", "t_embedder.", "final_layer.",
+                                 "noise_refiner.", "context_refiner.", "adaLN_modulation.",
+                                 "all_x_embedder.", "all_final_layer.")):
+            return True
+        nl = num_layers if (num_layers is not None and num_layers > 0) else 30
+        idx = _zimage_block_index(ks)
+        if idx is None:
+            return True
+        # Boundary blocks (first + last main layer) stay INT8 for crisp edges.
+        return idx == 0 or idx == nl - 1
     ns = num_single if (num_single is not None and num_single > 0) else 28
     last_s = f"single_blocks.{ns - 1}."
     # Always keep boundary image/double/single blocks in INT8 for crisp edges
@@ -116,7 +158,14 @@ def convert_int8_to_mixed_w4a8(
 
     with safe_open(src_path, framework="pt", device="cpu") as sf:
         keys = list(sf.keys())
+        arch = _detect_arch(keys)
         num_single = _detect_num_single_blocks(keys)
+        zlayer_pat = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+        num_zlayers = 0
+        for k in keys:
+            m = zlayer_pat.search(_strip_comfy_prefix(k))
+            if m is not None:
+                num_zlayers = max(num_zlayers, int(m.group(1)) + 1)
         skip = set()
         for k in keys:
             if k in skip:
@@ -142,7 +191,8 @@ def convert_int8_to_mixed_w4a8(
             sc = sf.get_tensor(scale_k)
             bytes_before_i8 += q_i8.numel() + sc.numel() * 4
 
-            if _is_sensitive_layer(k, profile, num_single=num_single) or (q_i8.shape[1] % convrot_groupsize != 0):
+            if _is_sensitive_layer(k, profile, num_single=num_single,
+                                   arch=arch, num_layers=num_zlayers) or (q_i8.shape[1] % convrot_groupsize != 0):
                 out_tensors[k] = q_i8
                 out_tensors[scale_k] = sc
                 out_tensors[cq_k] = sf.get_tensor(cq_k)
