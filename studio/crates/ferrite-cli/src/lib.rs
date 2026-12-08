@@ -1,0 +1,577 @@
+//! `ferrite-cli` — unified dual-mode CLI for Ferrite-DiT.
+//!
+//! Two execution modes share one command surface:
+//! * **Remote**: `--server <URL>` (+ optional `--api-key`) talks to a networked
+//!   `ferrite-server` over HTTP/SSE.
+//! * **Local**: no `--server` → in-process [`ferrite_studio_core::StudioService`].
+
+#![deny(clippy::all)]
+
+pub mod cli;
+pub mod local;
+pub mod remote;
+pub mod url;
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::{Value, json};
+
+use ferrite_studio_core::StudioService;
+use ferrite_studio_core::recipe::{FerriteRecipe, StudioMode};
+
+use crate::cli::{Cli, Command, EditArgs, GenArgs, SamplerArg};
+
+/// CLI failure. Error strings never contain API keys or credentials.
+#[derive(Debug)]
+pub enum CliError {
+    /// Bad configuration (invalid server URL, bad flag combination, ...).
+    Config(String),
+    /// Transport/HTTP failure carrying the parsed server `{error}` message.
+    Http { status: u16, message: String },
+    /// Filesystem / encoding failure.
+    Io(String),
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Config(m) => write!(f, "config error: {m}"),
+            Self::Http { status, message } if *status == 0 => write!(f, "{message}"),
+            Self::Http { status, message } => write!(f, "HTTP {status}: {message}"),
+            Self::Io(m) => write!(f, "io error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+impl From<std::io::Error> for CliError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
+}
+
+/// Dispatch one parsed CLI invocation. Returns the command's metadata payload.
+pub async fn run(cli: Cli) -> Result<Value, CliError> {
+    let remote = match &cli.server {
+        Some(url) => Some(remote::RemoteClient::new(url, cli.api_key.clone())?),
+        None => None,
+    };
+    let value = match &cli.command {
+        Command::Health => match &remote {
+            Some(c) => c.health().await?,
+            None => local::health(&*local_service(&cli)?),
+        },
+        Command::Models { cmd } => match (&remote, cmd) {
+            (Some(c), cli::ModelsCmd::List) => c.list_models().await?,
+            (Some(c), cli::ModelsCmd::Load { kind, path, id }) => {
+                c.load_model(kind, path, id.as_deref()).await?
+            }
+            (Some(c), cli::ModelsCmd::Unload) => c.unload_models().await?,
+            (None, cli::ModelsCmd::List) => local::list_models(&*local_service(&cli)?),
+            (None, cli::ModelsCmd::Load { kind, path, id }) => {
+                local::load_model(&*local_service(&cli)?, kind, path, id.as_deref())?
+            }
+            (None, cli::ModelsCmd::Unload) => local::unload_models(&*local_service(&cli)?),
+        },
+        Command::Generate(args) => dispatch_generate(&cli, &remote, args).await?,
+        Command::Edit(args) => dispatch_edit(&cli, &remote, args).await?,
+        Command::Upscale(args) => dispatch_upscale(&cli, &remote, args).await?,
+        Command::Darkroom(args) => dispatch_darkroom(&cli, &remote, args).await?,
+        Command::Lora { cmd } => match (&remote, cmd) {
+            (Some(c), cli::LoraCmd::DryRun { path, scale, model }) => {
+                c.lora_dry_run(path, *scale, model.as_deref()).await?
+            }
+            (
+                Some(c),
+                cli::LoraCmd::Fold {
+                    path,
+                    scale,
+                    model,
+                    out,
+                },
+            ) => {
+                c.lora_fold(path, *scale, model.as_deref(), out.as_deref())
+                    .await?
+            }
+            (None, cli::LoraCmd::DryRun { path, scale, model }) => {
+                local::lora_dry_run(&*local_service(&cli)?, path, *scale, model.as_deref())
+            }
+            (
+                None,
+                cli::LoraCmd::Fold {
+                    path,
+                    scale,
+                    model,
+                    out,
+                },
+            ) => local::lora_fold(
+                &*local_service(&cli)?,
+                path,
+                *scale,
+                model.as_deref(),
+                out.as_deref(),
+            ),
+        },
+        Command::Serve(args) => return local::serve(&cli, args).await,
+    };
+    emit(&value, cli.json);
+    Ok(value)
+}
+
+/// Build the local [`StudioService`] wired from the global hardware flags.
+fn local_service(cli: &Cli) -> Result<Arc<StudioService>, CliError> {
+    local::build_service(
+        cli.lib.as_deref(),
+        &cli.models,
+        cli.vae.as_deref(),
+        cli.te.as_deref(),
+        cli.tokenizer.as_deref(),
+        cli.seedvr2_vae.as_deref(),
+        cli.minimax_vae.as_deref(),
+    )
+}
+
+async fn dispatch_generate(
+    cli: &Cli,
+    remote: &Option<remote::RemoteClient>,
+    args: &GenArgs,
+) -> Result<Value, CliError> {
+    let recipe = build_recipe(RecipeArgs {
+        model: &args.model,
+        prompt: &args.prompt,
+        negative: &args.negative,
+        seed: args.seed,
+        width: args.width,
+        height: args.height,
+        steps: args.steps,
+        cfg: args.cfg,
+        sampler: args.sampler,
+        mode: StudioMode::Create,
+    });
+    match remote {
+        Some(c) => {
+            let mut ref_shas = Vec::new();
+            for p in &args.refs {
+                let meta = c.upload_asset(p).await?;
+                ref_shas.push(asset_sha(&meta)?);
+            }
+            let mask_sha = match &args.mask {
+                Some(p) => Some(asset_sha(&c.upload_asset(p).await?)?),
+                None => None,
+            };
+            let body = json!({
+                "kind": "generate",
+                "recipe": recipe,
+                "ref_asset_sha256s": ref_shas,
+                "mask_asset_sha256": mask_sha,
+            });
+            run_remote_job(c, body, args.format, args.output.as_deref(), cli.json).await
+        }
+        None => {
+            // Local mode reads ref/mask files straight off disk, so they belong in the
+            // recipe as real paths (the remote server resolves them from asset SHAs).
+            let mut local_recipe = recipe;
+            push_local_refs(&mut local_recipe, &args.refs, args.mask.as_deref());
+            local::generate(
+                &*local_service(cli)?,
+                &local_recipe,
+                args.format,
+                args.output.as_deref(),
+                cli.json,
+            )
+        }
+    }
+}
+
+async fn dispatch_edit(
+    cli: &Cli,
+    remote: &Option<remote::RemoteClient>,
+    args: &EditArgs,
+) -> Result<Value, CliError> {
+    let recipe = build_recipe(RecipeArgs {
+        model: &args.model,
+        prompt: &args.prompt,
+        negative: "",
+        seed: args.seed,
+        width: args.width,
+        height: args.height,
+        steps: args.steps,
+        cfg: args.cfg,
+        sampler: args.sampler,
+        mode: StudioMode::EditRef,
+    });
+    match remote {
+        Some(c) => {
+            let input_sha = asset_sha(&c.upload_asset(&args.input).await?)?;
+            let mask_sha = match &args.mask {
+                Some(p) => Some(asset_sha(&c.upload_asset(p).await?)?),
+                None => None,
+            };
+            let body = json!({
+                "kind": "generate",
+                "recipe": recipe,
+                "ref_asset_sha256s": [input_sha],
+                "mask_asset_sha256": mask_sha,
+            });
+            run_remote_job(c, body, args.format, args.output.as_deref(), cli.json).await
+        }
+        None => {
+            // Client-local paths only ever go into the local recipe; the remote server
+            // rebuilds `refs` from `ref_asset_sha256s` and would ENOENT on these paths.
+            let mut local_recipe = recipe;
+            push_local_refs(
+                &mut local_recipe,
+                std::slice::from_ref(&args.input),
+                args.mask.as_deref(),
+            );
+            local::generate(
+                &*local_service(cli)?,
+                &local_recipe,
+                args.format,
+                args.output.as_deref(),
+                cli.json,
+            )
+        }
+    }
+}
+
+async fn dispatch_upscale(
+    cli: &Cli,
+    remote: &Option<remote::RemoteClient>,
+    args: &cli::UpscaleArgs,
+) -> Result<Value, CliError> {
+    let (w, h) = image_dims(&args.input)?;
+    let target_w = w.saturating_mul(args.scale.multiplier()).max(16);
+    let target_h = h.saturating_mul(args.scale.multiplier()).max(16);
+    match remote {
+        Some(c) => {
+            let input_sha = asset_sha(&c.upload_asset(&args.input).await?)?;
+            let body = json!({
+                "kind": "upscale",
+                "request": { "target_width": target_w, "target_height": target_h, "seed": args.seed },
+                "input_asset_sha256": input_sha,
+            });
+            run_remote_job(c, body, cli::Format::Png, args.output.as_deref(), cli.json).await
+        }
+        None => local::upscale(
+            &*local_service(cli)?,
+            &args.input,
+            args.scale,
+            args.seed,
+            args.output.as_deref(),
+            cli.json,
+        ),
+    }
+}
+
+async fn dispatch_darkroom(
+    cli: &Cli,
+    remote: &Option<remote::RemoteClient>,
+    args: &cli::DarkroomArgs,
+) -> Result<Value, CliError> {
+    let body = args.to_request_json();
+    match remote {
+        Some(c) => {
+            if args.format == cli::DarkroomFormat::Exr {
+                // Carry the requested grade into the export recipe: the server re-grades
+                // the shot's raw linear RGB with `recipe.film_stock` + sliders.
+                let mut recipe = default_recipe_value();
+                if let (Some(obj), Some(src)) = (recipe.as_object_mut(), body.as_object()) {
+                    for key in ["sliders", "film_stock", "pop_strength"] {
+                        if let Some(v) = src.get(key) {
+                            obj.insert(key.to_string(), v.clone());
+                        }
+                    }
+                }
+                let export = json!({
+                    "format": "exr16",
+                    "out_path": "ferrite-cli-darkroom.exr",
+                    "recipe": recipe,
+                    "shot_id": args.shot_id,
+                    "download": true,
+                });
+                let bytes = c.export_download(export).await?;
+                write_or_report(&bytes, args.output.as_deref())?;
+                Ok(json!({ "ok": true, "format": "exr", "bytes": bytes.len() }))
+            } else {
+                let mut request = body;
+                if let Some(obj) = request.as_object_mut()
+                    && !obj.contains_key("film_stock")
+                {
+                    obj.insert("film_stock".to_string(), json!("agx_neutral"));
+                }
+                let render = json!({
+                    "shot_id": args.shot_id,
+                    "request": request,
+                    "format": args.format.as_str(),
+                });
+                let bytes = c.darkroom_render(render).await?;
+                write_or_report(&bytes, args.output.as_deref())?;
+                Ok(json!({ "ok": true, "format": args.format.as_str(), "bytes": bytes.len() }))
+            }
+        }
+        None => local::darkroom(
+            &*local_service(cli)?,
+            &args.shot_id,
+            &body,
+            args.format,
+            args.output.as_deref(),
+            cli.json,
+        ),
+    }
+}
+
+/// Submit a job, stream SSE progress (polling fallback), then resolve output bytes.
+async fn run_remote_job(
+    client: &remote::RemoteClient,
+    body: Value,
+    format: cli::Format,
+    output: Option<&Path>,
+    _json_mode: bool,
+) -> Result<Value, CliError> {
+    let rec = client.post_job(body).await?;
+    let id = rec
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CliError::Http {
+            status: 0,
+            message: "job response missing id".into(),
+        })?
+        .to_string();
+    let final_rec = client.wait_job(&id).await?;
+    let status = final_rec
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if status != "completed" {
+        let message = final_rec
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("job did not complete")
+            .to_string();
+        return Err(CliError::Http {
+            status: 500,
+            message,
+        });
+    }
+    let sha = final_rec.get("asset_sha256").and_then(Value::as_str);
+    let shot_id = final_rec.get("shot_id").and_then(Value::as_str);
+    let engine_mode = final_rec
+        .get("result")
+        .and_then(|r| r.get("engine_mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let bytes = match (sha, shot_id, format) {
+        (Some(s), _, cli::Format::Png) => client.get_asset_bytes(s).await?,
+        (None, None, _) => {
+            // Job with no asset and no shot: nothing to export; skip writing a 0-byte file.
+            return Ok(strip_null_asset_sha(final_rec));
+        }
+        (None, Some(_), _) if engine_mode == "offline" => {
+            // Offline job with a shot but no asset: nothing to export; skip writing a 0-byte file.
+            return Ok(strip_null_asset_sha(final_rec));
+        }
+        (_, _, fmt) => {
+            let export_fmt = match fmt {
+                cli::Format::Jpg => "jpg95",
+                cli::Format::Exr => "exr16",
+                cli::Format::Png => "png8",
+            };
+            let recipe_value = final_rec
+                .get("result")
+                .and_then(|r| r.get("recipe"))
+                .cloned()
+                .unwrap_or_else(default_recipe_value);
+            let export = json!({
+                "format": export_fmt,
+                "out_path": "ferrite-cli-export.bin",
+                "recipe": recipe_value,
+                "shot_id": shot_id,
+                "download": true,
+            });
+            client.export_download(export).await?
+        }
+    };
+    write_or_report(&bytes, output)?;
+    Ok(final_rec)
+}
+
+/// Append local filesystem ref/mask entries to a recipe (local mode only — remote
+/// recipes must not carry client paths; the server resolves asset SHAs itself).
+fn push_local_refs(recipe: &mut Value, refs: &[PathBuf], mask: Option<&Path>) {
+    if refs.is_empty() && mask.is_none() {
+        return;
+    }
+    let mut entries = Vec::new();
+    for p in refs {
+        entries.push(local_ref_entry(p, "input"));
+    }
+    if let Some(m) = mask {
+        entries.push(local_ref_entry(m, "mask"));
+    }
+    if let Some(obj) = recipe.as_object_mut() {
+        obj.insert("refs".to_string(), json!(entries));
+    }
+}
+
+fn local_ref_entry(path: &Path, fallback_name: &str) -> Value {
+    json!({
+        "path": path.display().to_string(),
+        "name": path.file_name().and_then(|n| n.to_str()).unwrap_or(fallback_name),
+        "kind": "image",
+        "weight": 1.0,
+    })
+}
+
+fn asset_sha(meta: &Value) -> Result<String, CliError> {
+    meta.get("sha256")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| CliError::Http {
+            status: 0,
+            message: "asset response missing sha256".into(),
+        })
+}
+
+struct RecipeArgs<'a> {
+    model: &'a str,
+    prompt: &'a str,
+    negative: &'a str,
+    seed: u64,
+    width: u32,
+    height: u32,
+    steps: u32,
+    cfg: f32,
+    sampler: SamplerArg,
+    mode: StudioMode,
+}
+
+fn build_recipe(args: RecipeArgs) -> Value {
+    let RecipeArgs {
+        model,
+        prompt,
+        negative,
+        seed,
+        width,
+        height,
+        steps,
+        cfg,
+        sampler,
+        mode,
+    } = args;
+    let mut recipe = serde_json::to_value(FerriteRecipe {
+        model: model.to_string(),
+        prompt: prompt.to_string(),
+        negative_prompt: negative.to_string(),
+        seed,
+        width,
+        height,
+        steps,
+        mode,
+        ..FerriteRecipe::default()
+    })
+    .unwrap_or_else(|_| json!({}));
+    if let Some(obj) = recipe.as_object_mut() {
+        let mut advanced = obj
+            .get("advanced")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        advanced.insert("sampler".to_string(), json!(sampler.as_str()));
+        obj.insert("advanced".to_string(), json!(advanced));
+        obj.insert("cfg".to_string(), json!(cfg));
+    }
+    recipe
+}
+
+fn default_recipe_value() -> Value {
+    serde_json::to_value(FerriteRecipe::default()).unwrap_or_else(|_| json!({}))
+}
+
+fn image_dims(path: &Path) -> Result<(u32, u32), CliError> {
+    let reader = image::ImageReader::open(path)
+        .map_err(|e| CliError::Io(format!("open {}: {e}", path.display())))?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| CliError::Io(format!("read dims {}: {e}", path.display())))?;
+    Ok((w, h))
+}
+
+/// Write bytes to `-o` atomically (temp + rename); without `-o` just report the size.
+/// Drop an explicit `asset_sha256: null` so "no asset" reads as absent, not null.
+fn strip_null_asset_sha(mut rec: Value) -> Value {
+    if rec.get("asset_sha256") == Some(&Value::Null)
+        && let Some(obj) = rec.as_object_mut()
+    {
+        obj.remove("asset_sha256");
+    }
+    rec
+}
+
+fn write_or_report(bytes: &[u8], output: Option<&Path>) -> Result<(), CliError> {
+    match output {
+        Some(p) => atomic_write(p, bytes),
+        None => {
+            eprintln!("{} bytes produced (no --output given)", bytes.len());
+            Ok(())
+        }
+    }
+}
+
+/// Atomic write: create a unique temp file next to the target, flush, then rename.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    let tmp = unique_tmp_path(path);
+    let result = (|| -> Result<(), CliError> {
+        // `create_new` refuses to clobber an existing file at the temp path (e.g. a
+        // pre-planted symlink), so the write can never be redirected outside the target.
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        drop(f);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let pid = std::process::id();
+    // PID alone collides within one process (repeated writes); add a monotonic counter.
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ferrite-out");
+    path.with_file_name(format!(".{name}.tmp-{pid}-{seq}"))
+}
+
+/// stdout emission: pretty JSON with `--json`, a one-line summary otherwise.
+fn emit(value: &Value, json_mode: bool) {
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+        );
+        return;
+    }
+    let summary = value
+        .get("message")
+        .or_else(|| value.get("status"))
+        .or_else(|| value.get("ok"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| value.to_string());
+    println!("{summary}");
+}

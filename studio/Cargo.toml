@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/ferrite-studio-core",
+  "crates/ferrite-cli",
 ]
 # The workspace root IS the `ferrite-server` package (its sources live under
 # `crates/ferrite-server/`, wired in via explicit `[lib]`/`[[bin]]`/`[[test]]` paths below).
