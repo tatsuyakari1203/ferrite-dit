@@ -41,6 +41,7 @@ add_library(ferrite_dit SHARED
   src/fdit_flux3_engine.cpp
   src/fdit_depth_moge2.cu
   src/fdit_depth_bokeh.cu
+  src/fdit_ben3.cu
 )
 target_include_directories(ferrite_dit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_definitions(ferrite_dit PRIVATE FERRITE_DIT_BUILD_DLL)
@@ -126,6 +127,14 @@ if(MSVC)
 else()
   target_compile_options(test_depth_bokeh PRIVATE -Wall -Wextra)
 endif()
+add_executable(test_ben3 tests/test_ben3.cpp)
+target_link_libraries(test_ben3 PRIVATE ferrite_dit CUDA::cudart)
+if(MSVC)
+  target_compile_definitions(test_ben3 PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(test_ben3 PRIVATE /W4 /EHsc /utf-8)
+else()
+  target_compile_options(test_ben3 PRIVATE -Wall -Wextra)
+endif()
 if(UNIX)
-  set_target_properties(test_fwht256 ferrite_dit_cli test_samplers test_optical_v4 test_face_roi test_zimage test_depth_bokeh PROPERTIES BUILD_RPATH "$ORIGIN")
+  set_target_properties(test_fwht256 ferrite_dit_cli test_samplers test_optical_v4 test_face_roi test_zimage test_depth_bokeh test_ben3 PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()

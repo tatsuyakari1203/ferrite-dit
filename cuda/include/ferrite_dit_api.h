@@ -661,5 +661,6 @@ FDIT_API void fdit_qwen3_te_destroy(fdit_qwen3_te_t* te);
 #include "fdit_optical_latents.h"
 #include "fdit_zimage.h"
 #include "fdit_depth.h"
+#include "fdit_ben3.h"
 
 #endif /* FERRITE_DIT_API_H */

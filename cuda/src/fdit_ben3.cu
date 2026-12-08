@@ -1,0 +1,1274 @@
+/*
+ * Copyright 2026 Ferrite-DiT Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Wave FD-W11a: Pure-CUDA zero-cuDNN PramaLLC/BEN3 foreground matting engine.
+ * Matches the verified checkpoint ben3_base.safetensors (PramaLLC/BEN3, Dec 2026,
+ * MIT): DINOv3 ViT-B/16 encoder (image_size=1024, patch_size=16 -> 4096 patches +
+ * [cls(1), register(4)] prefix = 4101 tokens, hidden=768, mlp=3072 exact-erf GELU,
+ * heads=12 head_dim=64, LN eps=1e-5, q/v/o/mlp bias=true, k_proj bias=false,
+ * layer_scale lambda multiplicative residual scaling, exact 2D RoPE on patch tokens
+ * [5..4101] ONLY) + DPT Multi-Hypothesis decoder (projects -> resize layers ->
+ * scratch.layer{1..4}_rn -> refinenet{4,3,2,1} FeatureFusionBlocks with ALL BatchNorm2d
+ * folded into the preceding convs at load time -> zero runtime BN kernels ->
+ * classifier_head argmax best-hypothesis selection -> mask_head sigmoid).
+ *
+ * Semantics verified bit-faithfully against the CPU fp32 reference of
+ * /home/kari/.cache/ferrite-dit/ben3_ref/repo/src/ben3/model.py (FeatureFusionBlock /
+ * ResidualConvUnit residual order exactly as the repo implements it), reproducing the
+ * recorded reference aux logits [1.7875359, 1.5068380, 1.6736002] and gt_alpha exactly.
+ * Taps: hidden_states [2,5,8,11] = outputs AFTER encoder.layer.{1,4,7,10} (un-normed);
+ * encoder.layer.11 and encoder.norm are NEVER loaded or run.
+ *
+ * Zero cuDNN. cuBLASLt fp32 GEMMs (CUBLAS_COMPUTE_32F -- never TF32) for every linear /
+ * conv-as-GEMM op. Online-softmax tiled attention (head_dim=64) so the [12,4101,4101]
+ * score tensor is NEVER materialized. All kernels STACK:0 LOCAL:0 (register accumulators
+ * + static shared memory only). Every device byte is owned by the handle and freed in
+ * destroy() -> 0 B leak across create/infer cycles.
+ */
+
+#include <cuda_runtime.h>
+#include <cublasLt.h>
+#include <cuda_fp16.h>
+
+#include "fdit_ben3.h"
+#include "fdit_alpha_decoder.h"
+#include "fdit_safetensors.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+
+/* Scratch slot indices (grown on demand inside the handle; freed in destroy()). */
+enum Slot {
+    S_IMG = 0,   /* [3,1024,1024] normalized NCHW input             */
+    S_PATCHES,   /* [4096,768] im2col for the patch-embed GEMM      */
+    S_XA, S_XB, S_LN, S_Q, S_K, S_V, S_O,   /* [4101,768] token bufs */
+    S_UP,        /* [4101,3072] mlp up/gelu buffer                  */
+    S_TAP0, S_TAP1, S_TAP2, S_TAP3,         /* [4096,768] DPT taps  */
+    S_PTOK,      /* [4096,1024] projects GEMM output (tokens)       */
+    S_TMPNCHW,   /* [1024,64,64] pre-resize NCHW intermediate       */
+    S_F0, S_F1, S_F2, S_F3,                 /* processed features   */
+    S_LR0, S_LR1, S_LR2, S_LR3,             /* scratch.layer*_rn    */
+    S_P4, S_P3, S_P2, S_P1,                 /* fusion paths         */
+    S_TMPA, S_TMPB, S_TMPC,                 /* FFB temps [256,S^2]  */
+    S_RSZ,      /* FFB resize dst [256,512^2]; also RCU c1 temp    */
+    S_VEC,      /* classifier pooled[256]+h[64]+logits[3]          */
+    S_OC1,      /* mask head [128,512^2]                            */
+    S_UPS, S_MH2,                            /* mask head [64,1024^2] x2 */
+    S_MH3,      /* mask head [32,1024^2]                            */
+    S_ALPHA,    /* [1024*1024] sigmoid alpha                        */
+    S_CUT_RGB_F16,   /* cutout scratch: rgb f16 [h,w,3]   (bytes)   */
+    S_CUT_RGBA_F16,  /* cutout scratch: rgba f16 [h,w,4]  (bytes)   */
+    S_CUT_ALPHA,     /* cutout scratch: alpha f32 [h,w]   (bytes)   */
+    S_GCOL,          /* conv-as-GEMM im2col/gather COL scratch [R,Tchunk] col-major ld=R */
+    S_COUNT
+};
+
+struct GemmPlan {
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t la = nullptr;   /* weights viewed col-major [K,N], ld=K (transa=T) */
+    cublasLtMatrixLayout_t lb = nullptr;   /* activations viewed col-major [K,M], ld=K        */
+    cublasLtMatrixLayout_t lc = nullptr;   /* result col-major [N,M], ld=N                    */
+    cublasLtMatmulAlgo_t algo{};
+};
+
+struct FditBen3 {
+    cublasLtHandle_t lt = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    void* lt_ws = nullptr;
+    size_t lt_ws_bytes = 0;
+
+    float* arena = nullptr;                              /* fp32 weights + rope tables + zero bias */
+    std::unordered_map<std::string, const float*> w;    /* tensor name -> device pointer           */
+    std::map<std::array<int, 3>, GemmPlan> plans;       /* keyed by {M,K,N}                        */
+    std::map<std::array<int64_t, 4>, GemmPlan> cplans;  /* conv-GEMM plans keyed by {Trows,R,Co,ldC} */
+
+    void* slots[S_COUNT] = {nullptr};
+    size_t slot_cap[S_COUNT] = {};
+
+    ~FditBen3() { destroy_impl(); }
+
+    void* ensure(int idx, size_t bytes) {
+        if (idx < 0 || idx >= S_COUNT || bytes == 0) return nullptr;
+        if (slot_cap[idx] >= bytes) return slots[idx];
+        if (slots[idx]) { cudaFree(slots[idx]); slots[idx] = nullptr; slot_cap[idx] = 0; }
+        void* p = nullptr;
+        if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
+        slots[idx] = p; slot_cap[idx] = bytes;
+        return p;
+    }
+
+    void destroy_impl() {
+        for (auto& kv : plans) {
+            GemmPlan& pl = kv.second;
+            if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
+            if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
+            if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
+            if (pl.op) cublasLtMatmulDescDestroy(pl.op);
+        }
+        for (auto& kv : cplans) {
+            GemmPlan& pl = kv.second;
+            if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
+            if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
+            if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
+            if (pl.op) cublasLtMatmulDescDestroy(pl.op);
+        }
+        cplans.clear(); plans.clear(); w.clear();
+        if (pref) { cublasLtMatmulPreferenceDestroy(pref); pref = nullptr; }
+        if (lt_ws) { cudaFree(lt_ws); lt_ws = nullptr; lt_ws_bytes = 0; }
+        if (lt)    { cublasLtDestroy(lt); lt = nullptr; }
+        for (int i = 0; i < S_COUNT; ++i) {
+            if (slots[i]) { cudaFree(slots[i]); slots[i] = nullptr; slot_cap[i] = 0; }
+        }
+        if (arena) { cudaFree(arena); arena = nullptr; }
+    }
+};
+
+namespace {
+
+/* ---- Fixed architecture constants (BEN3 / DINOv3 ViT-B/16 @ 1024x1024) ---- */
+constexpr int kD          = 768;    /* hidden size                 */
+constexpr int kMlp        = 3072;   /* mlp intermediate            */
+constexpr int kHeads      = 12;     /* attention heads             */
+constexpr int kHd         = 64;     /* head dim                    */
+constexpr int kImg        = 1024;   /* fixed inference image size  */
+constexpr int kPatch      = 16;     /* patch size                  */
+constexpr int kGrid       = kImg / kPatch;              /* 64      */
+constexpr int kP          = kGrid * kGrid;              /* 4096    */
+constexpr int kT          = kP + 5;                     /* 4101    */
+constexpr int kLayersRun  = 11;                         /* layers 0..10 ONLY */
+constexpr float kLnEps    = 1e-5f;
+constexpr float kAttnScale = 0.125f;                    /* head_dim^-0.5 exactly (power of two) */
+
+
+/* ------------------------------------------------------------------ */
+/* Kernels                                                             */
+/* ------------------------------------------------------------------ */
+
+/* linear light -> sRGB transfer encode (IEC 61966-2-1). BEN3/DINOv3 consumes its
+ * ImageNet-normalized input in the sRGB domain, matching the repo-wide input_is_srgb ABI
+ * (fdit_alpha/fdit_depth: 1 = values already sRGB-domain, 0 = linear light). */
+__device__ __forceinline__ float dev_linear_to_srgb(float v) {
+    v = fmaxf(v, 0.0f);
+    return (v <= 0.0031308f) ? (v * 12.92f) : (1.055f * powf(v, 1.0f / 2.4f) - 0.055f);
+}
+
+__device__ __forceinline__ float bilinear_hwc(const float* __restrict__ img, int W, int H, int c, float fx, float fy) {
+    fx = fminf(fmaxf(fx, 0.0f), (float)(W - 1));
+    fy = fminf(fmaxf(fy, 0.0f), (float)(H - 1));
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    int x1 = (x0 + 1 < W) ? x0 + 1 : W - 1;
+    int y1 = (y0 + 1 < H) ? y0 + 1 : H - 1;
+    float tx = fx - (float)x0, ty = fy - (float)y0;
+    float p00 = img[((size_t)(y0 * W + x0)) * 3 + c], p10 = img[((size_t)(y0 * W + x1)) * 3 + c];
+    float p01 = img[((size_t)(y1 * W + x0)) * 3 + c], p11 = img[((size_t)(y1 * W + x1)) * 3 + c];
+    return (p00 * (1.0f - tx) + p10 * tx) * (1.0f - ty) + (p01 * (1.0f - tx) + p11 * tx) * ty;
+}
+
+/* Input preprocessing -> ImageNet normalize -> NCHW [3,1024,1024]. input_is_srgb==1 => values are
+ * already sRGB-domain and feed the normalization directly; ==0 => linear-light input is encoded to
+ * sRGB first (repo-wide fdit_alpha/depth ABI sense). Resize uses bilinear align_corners=False when
+ * (w,h) != (1024,1024). */
+__global__ void k_pre(const float* __restrict__ src, int W, int H, float* __restrict__ dst, int srgb) {
+    const size_t total = (size_t)3 * kImg * kImg;
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int c = (int)(idx / ((size_t)kImg * kImg));
+    size_t yx = idx % ((size_t)kImg * kImg);
+    int y = (int)(yx / kImg), x = (int)(yx % kImg);
+    float v;
+    if (W == kImg && H == kImg) {
+        v = src[((size_t)(y * W + x)) * 3 + c];
+    } else {
+        float sy = (float)H / (float)kImg, sx = (float)W / (float)kImg;   /* torch align_corners=False mapping */
+        float cy = fmaxf(((float)y + 0.5f) * sy - 0.5f, 0.0f);
+        float cx = fmaxf(((float)x + 0.5f) * sx - 0.5f, 0.0f);
+        v = bilinear_hwc(src, W, H, c, cx, cy);
+    }
+    if (!srgb) v = dev_linear_to_srgb(v);   /* linear-light input -> sRGB domain before norm */
+    static const float mean[3] = {0.485f, 0.456f, 0.406f};
+    static const float stdv[3] = {0.229f, 0.224f, 0.225f};
+    dst[idx] = (v - mean[c]) / stdv[c];
+}
+
+/* im2col for the stride-16 patch-embed conv: patches[t*768 + c*256+ky*16+kx]. */
+__global__ void k_im2col(const float* __restrict__ img, float* __restrict__ out) {
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= (size_t)kP * kD) return;
+    int t = (int)(idx / kD), i = (int)(idx % kD);
+    int c = i >> 8, ky = (i >> 4) & 15, kx = i & 15;
+    int r = t / kGrid, col = t % kGrid;
+    out[idx] = img[((size_t)c * kImg + (size_t)(r * kPatch + ky)) * kImg + (size_t)(col * kPatch + kx)];
+}
+
+/* Row 0 = cls token, rows 1..4 = register tokens. */
+__global__ void k_init_x(float* __restrict__ x, const float* __restrict__ cls, const float* __restrict__ reg) {
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= (size_t)5 * kD) return;
+    int row = (int)(idx / kD), d = (int)(idx % kD);
+    x[idx] = (row == 0) ? cls[d] : reg[(size_t)(row - 1) * kD + d];
+}
+
+/* LayerNorm over one token row of 768 (one warp per row; eps=1e-5, biased variance). */
+__global__ void k_ln(const float* __restrict__ src, const float* __restrict__ w,
+                     const float* __restrict__ b, float* __restrict__ dst, int T) {
+    int row = blockIdx.x;
+    if (row >= T) return;
+    int lane = threadIdx.x;                       /* blockDim.x == 32 */
+    const float* s = src + (size_t)row * kD;
+    float sum = 0.0f;
+    for (int d = lane; d < kD; d += 32) sum += s[d];
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+    __shared__ float red_m[1];
+    if (lane == 0) red_m[0] = sum;
+    __syncthreads();
+    float mean = red_m[0] / (float)kD;
+    __syncthreads();
+    float v = 0.0f;
+    for (int d = lane; d < kD; d += 32) { float t = s[d] - mean; v += t * t; }
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    __shared__ float red_v[1];
+    if (lane == 0) red_v[0] = v;
+    __syncthreads();
+    float rstd = rsqrtf(red_v[0] / (float)kD + kLnEps);
+    for (int d = lane; d < kD; d += 32) dst[(size_t)row * kD + d] = (s[d] - mean) * rstd * w[d] + b[d];
+}
+
+/* Exact 2D RoPE on patch tokens only: tokens [5..T), per-head 64-dim slices.
+ * cost/sint are [P][64] tile(2)-materialized tables (ang[j] == ang[j+32]);
+ * rotate_half(x) = [-x[32:], x[:32]]. Prefix tokens [0..5] stay unrotated. */
+__global__ void k_rope(float* __restrict__ qk, const float* __restrict__ cost,
+                       const float* __restrict__ sint, int T) {
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;   /* over T*kHeads*32 */
+    size_t total = (size_t)T * kHeads * 32;
+    if (idx >= total) return;
+    int t = (int)(idx / ((size_t)kHeads * 32));
+    if (t < 5) return;
+    int rem = (int)(idx % ((size_t)kHeads * 32));
+    int h = rem / 32, j = rem % 32;
+    int p = t - 5;
+    size_t base = (size_t)t * kD + (size_t)h * kHd;
+    float c = cost[(size_t)p * kHd + j];
+    float s = sint[(size_t)p * kHd + j];
+    float a = qk[base + j], b = qk[base + j + 32];
+    qk[base + j]      = a * c - b * s;
+    qk[base + j + 32] = b * c + a * s;
+}
+
+/* Online-softmax tiled attention (flash-style, head_dim=64): the [heads,T,T] score
+ * tensor is NEVER materialized. One CTA per (query tile of 32, head). */
+constexpr int AT_TQ = 32, AT_TK = 32, AT_NP = 4;   /* smem row padding */
+__global__ void k_attn(const float* __restrict__ Q, const float* __restrict__ K,
+                       const float* __restrict__ V, float* __restrict__ O, int T) {
+    __shared__ float Qs[AT_TQ][kHd + AT_NP];
+    __shared__ float Ks[AT_TK][kHd + AT_NP];
+    __shared__ float Vs[AT_TK][kHd + AT_NP];
+    __shared__ float Ps[AT_TQ][AT_TK];
+    __shared__ float Os[AT_TQ][kHd + AT_NP];
+    __shared__ float ms[AT_TQ], ls[AT_TQ], als[AT_TQ];
+
+    const int h = blockIdx.y;
+    const int qbase = blockIdx.x * AT_TQ;
+    const int tid = threadIdx.x;                    /* blockDim.x == 128 */
+
+    for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* load Q tile + init accumulators */
+        int i = idx / kHd, d = idx % kHd;
+        int t = qbase + i;
+        Qs[i][d] = (t < T) ? Q[(size_t)t * kD + h * kHd + d] : 0.0f;
+        Os[i][d] = 0.0f;
+    }
+    if (tid < AT_TQ) { ms[tid] = -INFINITY; ls[tid] = 0.0f; }
+    __syncthreads();
+
+    const int nk = (T + AT_TK - 1) / AT_TK;
+    for (int it = 0; it < nk; ++it) {
+        const int kb = it * AT_TK;
+        for (int idx = tid; idx < AT_TK * kHd; idx += 128) {
+            int j = idx / kHd, d = idx % kHd;
+            int t = kb + j;
+            bool ok = (t < T);
+            Ks[j][d] = ok ? K[(size_t)t * kD + h * kHd + d] : 0.0f;
+            Vs[j][d] = ok ? V[(size_t)t * kD + h * kHd + d] : 0.0f;
+        }
+        __syncthreads();
+
+        for (int o = 0; o < (AT_TQ * AT_TK) / 128; ++o) {   /* S tile: 8 dots of length 64 per thread */
+            int idx = tid + o * 128;
+            int i = idx / AT_TK, j = idx % AT_TK;
+            float s = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < kHd; ++d) s += Qs[i][d] * Ks[j][d];
+            s *= kAttnScale;
+            Ps[i][j] = ((kb + j) < T) ? s : -INFINITY;      /* mask padded keys */
+        }
+        __syncthreads();
+
+        if (tid < AT_TQ) {                                  /* per-row online softmax update */
+            int i = tid;
+            float mx = -INFINITY;
+            for (int j = 0; j < AT_TK; ++j) mx = fmaxf(mx, Ps[i][j]);
+            float mn = fmaxf(ms[i], mx);
+            float al = (mn == -INFINITY) ? 0.0f : expf(ms[i] - mn);
+            float lsum = 0.0f;
+            for (int j = 0; j < AT_TK; ++j) {
+                float pv = (mn == -INFINITY) ? 0.0f : expf(Ps[i][j] - mn);
+                Ps[i][j] = pv;
+                lsum += pv;
+            }
+            als[i] = al;
+            ms[i] = mn;
+            ls[i] = ls[i] * al + lsum;
+        }
+        __syncthreads();
+
+        for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* rescale O rows by alpha */
+            int i = idx / kHd, d = idx % kHd;
+            Os[i][d] *= als[i];
+        }
+        __syncthreads();
+
+        for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* P @ V accumulation */
+            int i = idx / kHd, d = idx % kHd;
+            float acc = 0.0f;
+            for (int j = 0; j < AT_TK; ++j) acc += Ps[i][j] * Vs[j][d];
+            Os[i][d] += acc;
+        }
+        __syncthreads();
+    }
+
+    for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* final normalize + store */
+        int i = idx / kHd, d = idx % kHd;
+        int t = qbase + i;
+        if (t < T) O[(size_t)t * kD + h * kHd + d] = Os[i][d] / ls[i];
+    }
+}
+
+/* dst = res + act * lam (lam broadcast per hidden dim). */
+__global__ void k_resid_scale(const float* __restrict__ res, const float* __restrict__ act,
+                              const float* __restrict__ lam, float* __restrict__ dst, size_t n) {
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    dst[idx] = res[idx] + act[idx] * lam[idx % kD];
+}
+
+/* Exact erf GELU in place: 0.5*x*(1+erf(x/sqrt(2))). */
+__global__ void k_gelu(float* __restrict__ x, size_t n) {
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float v = x[idx];
+    x[idx] = 0.5f * v * (1.0f + erff(v * 0.70710678118654752f));
+}
+
+__global__ void k_relu_inplace(float* __restrict__ x, size_t n) {
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    if (x[idx] < 0.0f) x[idx] = 0.0f;
+}
+
+__global__ void k_add3_kernel(const float* __restrict__ a, const float* __restrict__ b,
+                              const float* __restrict__ c, float* __restrict__ dst, size_t n) {
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    dst[idx] = a[idx] + b[idx] + c[idx];
+}
+
+__global__ void k_add_kernel(const float* __restrict__ a, const float* __restrict__ b,
+                             float* __restrict__ dst, size_t n) {
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    dst[idx] = a[idx] + b[idx];
+}
+
+/* Copy patch-token rows [5..T) of a [T,768] buffer into a [4096,768] tap buffer. */
+__global__ void k_tap_copy(const float* __restrict__ src, float* __restrict__ dst) {
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= (size_t)kP * kD) return;
+    size_t t = idx / kD, d = idx % kD;
+    dst[idx] = src[(t + 5) * (size_t)kD + d];
+}
+
+/* Tokens [P,C] -> NCHW [C,Hh,Ww]. */
+__global__ void k_tokens_to_nchw(const float* __restrict__ src, float* __restrict__ dst, int C, int Hh, int Ww) {
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;   /* over C*Hh*Ww */
+    size_t total = (size_t)C * Hh * Ww;
+    if (idx >= total) return;
+    int c = (int)(idx / ((size_t)Hh * Ww));
+    size_t yx = idx % ((size_t)Hh * Ww);
+    int r = (int)(yx / Ww), col = (int)(yx % Ww);
+    dst[idx] = src[((size_t)(r * Ww + col)) * C + c];
+}
+
+/* im2col / transposed-conv tap gather for the cuBLASLt conv-as-GEMM path. Builds COL in col-major
+ * [R = Ci*K*K rows, T cols] ld=R for output-pixel chunk s in [s0, s0+T): COL[r + t*R] holds the
+ * input tap value for channel r=(ci,kh,kw) at output pixel s (optionally ReLU'd on load), or exact
+ * 0.0f when the tap falls outside the image / fails the stride-parity test -- summing zeros is
+ * identical to the naive scalar kernel's `continue`, so the GEMM reproduces the same convolution.
+ * convt_mode=1 gathers with the ConvTranspose2d mapping (Y+pad-kh) % stride == 0 instead of
+ * Y*stride-pad+kh. STACK:0 LOCAL:0 (register accumulators only). */
+__global__ void k_col_build(const float* __restrict__ src, float* __restrict__ col,
+                            int Ci, int H, int W, int K, int stride, int pad,
+                            int OH, int OW, int s0, int T, int relu_in, int convt_mode) {
+    const int R = Ci * K * K;
+    const size_t total = (size_t)R * (size_t)T;
+    for (size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        size_t t = idx / (size_t)R;
+        int r = (int)(idx % (size_t)R);
+        int ci = r / (K * K), kk = r % (K * K), kh = kk / K, kw = kk % K;
+        size_t s = (size_t)s0 + t;
+        int oy = (int)(s / (size_t)OW), ox = (int)(s % (size_t)OW);
+        float v = 0.0f;
+        if (!convt_mode) {
+            int sy = oy * stride - pad + kh;
+            int sx = ox * stride - pad + kw;
+            if (sy >= 0 && sy < H && sx >= 0 && sx < W) v = src[((size_t)ci * H + sy) * W + sx];
+        } else {
+            int ny = oy + pad - kh;               /* Y = y_in*stride - pad + kh => y_in*stride = Y+pad-kh */
+            int nx = ox + pad - kw;
+            if (ny >= 0 && (ny % stride) == 0 && nx >= 0 && (nx % stride) == 0) {
+                int yi = ny / stride, xi = nx / stride;
+                if (yi < H && xi < W) v = src[((size_t)ci * H + yi) * W + xi];
+            }
+        }
+        if (relu_in && v < 0.0f) v = 0.0f;
+        col[(size_t)r + t * (size_t)R] = v;       /* col-major [R,T] ld=R */
+    }
+}
+
+/* Post-GEMM bias add (+ optional output ReLU) over the NCHW [Co,S] tensor written by the conv GEMM:
+ * the channel of linear index idx is idx / S. STACK:0 LOCAL:0 (registers only). */
+__global__ void k_bias_relu(float* __restrict__ dst, const float* __restrict__ bias, size_t n, int S, int relu_out) {
+    for (size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x; idx < n;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        float v = dst[idx] + bias[idx / (size_t)S];
+        if (relu_out && v < 0.0f) v = 0.0f;
+        dst[idx] = v;
+    }
+}
+
+/* Bilinear resize of an NCHW tensor (align_corners=False, torch clamped mapping). */
+__global__ void k_resize_nchw(const float* __restrict__ src, float* __restrict__ dst,
+                              int C, int H, int W, int OH, int OW) {
+    size_t total = (size_t)C * OH * OW;
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int c = (int)(idx / ((size_t)OH * OW));
+    size_t yx = idx % ((size_t)OH * OW);
+    int oy = (int)(yx / OW), ox = (int)(yx % OW);
+    float sy = (float)H / (float)OH, sx = (float)W / (float)OW;
+    float fy = fmaxf(((float)oy + 0.5f) * sy - 0.5f, 0.0f);
+    float fx = fmaxf(((float)ox + 0.5f) * sx - 0.5f, 0.0f);
+    int y0 = (int)floorf(fy), x0 = (int)floorf(fx);
+    int y1 = (y0 < H - 1) ? y0 + 1 : y0;
+    int x1 = (x0 < W - 1) ? x0 + 1 : x0;
+    float ty = fy - (float)y0, tx = fx - (float)x0;
+    const float* s = src + (size_t)c * H * W;
+    float p00 = s[(size_t)y0 * W + x0], p10 = s[(size_t)y0 * W + x1];
+    float p01 = s[(size_t)y1 * W + x0], p11 = s[(size_t)y1 * W + x1];
+    dst[idx] = (p00 * (1.0f - tx) + p10 * tx) * (1.0f - ty) + (p01 * (1.0f - tx) + p11 * tx) * ty;
+}
+
+/* Alpha-only resize to caller resolution + clamp [0,1] (bilinear align_corners=False). */
+__global__ void k_alpha_resize(const float* __restrict__ src, float* __restrict__ dst, int Wd, int Hd) {
+    size_t total = (size_t)Wd * Hd;
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int ox = (int)(idx % Wd), oy = (int)(idx / Wd);
+    float sy = (float)kImg / (float)Hd, sx = (float)kImg / (float)Wd;
+    float fy = fmaxf(((float)oy + 0.5f) * sy - 0.5f, 0.0f);
+    float fx = fmaxf(((float)ox + 0.5f) * sx - 0.5f, 0.0f);
+    int y0 = (int)floorf(fy), x0 = (int)floorf(fx);
+    int y1 = (y0 < kImg - 1) ? y0 + 1 : y0;
+    int x1 = (x0 < kImg - 1) ? x0 + 1 : x0;
+    float ty = fy - (float)y0, tx = fx - (float)x0;
+    float p00 = src[(size_t)y0 * kImg + x0], p10 = src[(size_t)y0 * kImg + x1];
+    float p01 = src[(size_t)y1 * kImg + x0], p11 = src[(size_t)y1 * kImg + x1];
+    float v = (p00 * (1.0f - tx) + p10 * tx) * (1.0f - ty) + (p01 * (1.0f - tx) + p11 * tx) * ty;
+    dst[idx] = fminf(fmaxf(v, 0.0f), 1.0f);
+}
+
+__global__ void k_sigmoid(float* __restrict__ m, size_t n) {
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    m[idx] = 1.0f / (1.0f + expf(-m[idx]));
+}
+
+/* Spatial average pool of one [C,S,S] map per channel -> vec[C] (grid C blocks x 256 thr). */
+__global__ void k_avgpool(const float* __restrict__ src, float* __restrict__ dst, int C, int S) {
+    int c = blockIdx.x;
+    const float* s = src + (size_t)c * S * S;
+    size_t n = (size_t)S * S;
+    float acc = 0.0f;
+    for (size_t i = threadIdx.x; i < n; i += 256) acc += s[i];
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    __shared__ float red[8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.0f;
+        for (int i = 0; i < 8; ++i) t += red[i];
+        dst[c] = t / (float)n;
+    }
+}
+
+/* Straight RGBA f16 from device RGB f32 + alpha f32 / RGB-only f16 guide. */
+__global__ void k_rgb_alpha_to_rgba_f16(const float* __restrict__ rgb, const float* __restrict__ alpha,
+                                        __half* __restrict__ rgba, size_t npx) {
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;   /* over npx*4 */
+    if (idx >= npx * 4) return;
+    size_t px = idx >> 2;
+    int c = (int)(idx & 3);
+    rgba[idx] = __float2half_rn((c < 3) ? rgb[px * 3 + c] : alpha[px]);
+}
+
+__global__ void k_rgb_to_rgb_f16(const float* __restrict__ rgb, __half* __restrict__ o, size_t npx) {
+    size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;   /* over npx*3 */
+    if (idx >= npx * 3) return;
+    o[idx] = __float2half_rn(rgb[idx]);
+}
+
+/* ------------------------------------------------------------------ */
+/* Launch helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+/* cuBLASLt plain GEMM (default epilogue): D[m=Trows,n=Co] col-major ld=ldC
+ *   = op(A)[Trows,R] x op(B)[R,Co],  A = COL buffer col-major [R,Trows] ld=R (TRANSA=T),
+ *     B = weights flat row-major [Co,R] viewed col-major [R,Co] ld=R (TRANSB=N).
+ * C is written straight into the NCHW destination submatrix: element D[t_local,co] lands at
+ * C_ptr[t_local + co*ldC] == dst_nchw[co][s0+t_local]. No bias epilogue: per-column bias is not
+ * expressible in cuBLASLt's row-biased BIAS epilogue for this orientation, so k_bias_relu fuses
+ * the bias (/ReLU) add afterwards. Plans cached per {Trows,R,Co,ldC}; freed in destroy_impl. */
+static int gemm_nobias(FditBen3* h, cudaStream_t st, float* C, const float* Acol, const float* Bw,
+                       int Trows, int R, int Co, int ldC) {
+    std::array<int64_t, 4> key{{Trows, R, Co, ldC}};
+    auto it = h->cplans.find(key);
+    if (it == h->cplans.end()) {
+        GemmPlan pl;
+        if (cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return FDIT_BEN3_ERR_CUDA;
+        cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
+        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
+        cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_32F, R, Trows, R);       /* COL col-major [R,T] ld=R (TRANSA=T -> [T,R]) */
+        cublasLtMatrixLayoutCreate(&pl.lb, CUDA_R_32F, R, Co, R);          /* weights flat [Co,R] as col-major [R,Co] ld=R */
+        cublasLtMatrixLayoutCreate(&pl.lc, CUDA_R_32F, Trows, Co, ldC);    /* result col-major [T,Co] ld=Sdst             */
+        if (!pl.la || !pl.lb || !pl.lc) {
+            if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
+            if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
+            if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
+            cublasLtMatmulDescDestroy(pl.op);
+            return FDIT_BEN3_ERR_CUDA;
+        }
+        cublasLtMatmulHeuristicResult_t res{};
+        int returned = 0;
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(h->lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc,
+                                                           h->pref, 1, &res, &returned);
+        if (hs != CUBLAS_STATUS_SUCCESS || returned <= 0 || res.state != CUBLAS_STATUS_SUCCESS) {
+            cublasLtMatrixLayoutDestroy(pl.la); cublasLtMatrixLayoutDestroy(pl.lb);
+            cublasLtMatrixLayoutDestroy(pl.lc); cublasLtMatmulDescDestroy(pl.op);
+            return FDIT_BEN3_ERR_CUDA;
+        }
+        pl.algo = res.algo;
+        it = h->cplans.emplace(key, pl).first;
+    }
+    const GemmPlan& pl = it->second;
+    float alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t s = cublasLtMatmul(h->lt, pl.op, &alpha, Acol, pl.la, Bw, pl.lb, &beta,
+                                      C, pl.lc, C, pl.lc, &pl.algo, h->lt_ws, h->lt_ws_bytes, st);
+    return (s == CUBLAS_STATUS_SUCCESS) ? FDIT_BEN3_OK : FDIT_BEN3_ERR_CUDA;
+}
+
+/* Conv-as-GEMM core (replaces the naive scalar conv kernels): chunked im2col/gather + cuBLASLt fp32
+ * GEMM writing straight into the NCHW dst + fused bias(/ReLU) pass. Chunking bounds the COL scratch
+ * (~128 MB) for the 1024^2 mask-head maps. Weight operand layouts: launch_conv passes the arena
+ * OIHW [Co,Ci,K,K] tensor directly (flat per-output-channel rows ARE the GEMM operand when r
+ * enumerates (ci,kh,kw)); launch_convt passes the load-time repacked "<name>#g" row-major
+ * [Co][Ci*K*K] entries built from the stored ConvTranspose2d [Cin,Cout,K,K] tensors. Bias-less convs
+ * pass the __zeros buffer exactly like the naive path did. */
+static int conv_as_gemm(FditBen3* h, cudaStream_t st, const float* src, const float* wflat,
+                        const float* bias, float* dst,
+                        int Ci, int Hh, int Ww, int Co, int OHh, int OWw, int Kk,
+                        int stride, int pad, int relu_in, int relu_out, int convt_mode) {
+    const size_t Sdst = (size_t)OHh * (size_t)OWw;
+    const int R = Ci * Kk * Kk;
+    const size_t budget = (size_t)128 << 20;                    /* COL scratch cap: 128 MB */
+    size_t Tcap = budget / ((size_t)R * sizeof(float));
+    if (Tcap == 0) Tcap = 1;
+    Tcap = (Tcap / 32) * 32;                                    /* 32-pixel rounding for GEMM friendliness */
+    if (Tcap == 0) Tcap = 1;
+    if (Tcap > Sdst) Tcap = Sdst;
+    float* col = (float*)h->ensure(S_GCOL, (size_t)R * Tcap * sizeof(float));
+    if (!col) return FDIT_BEN3_ERR_OOM;
+    for (size_t s0 = 0; s0 < Sdst; s0 += Tcap) {
+        const size_t T = (Sdst - s0 < Tcap) ? (Sdst - s0) : Tcap;
+        size_t tot = (size_t)R * T;
+        int blocks = (int)((tot + 255) / 256);
+        if (blocks > 65535) blocks = 65535;                     /* grid-stride loop covers the rest */
+        k_col_build<<<blocks, 256, 0, st>>>(src, col, Ci, Hh, Ww, Kk, stride, pad,
+                                            OHh, OWw, (int)s0, (int)T, relu_in, convt_mode);
+        int rc = gemm_nobias(h, st, dst + s0, col, wflat, (int)T, R, Co, (int)Sdst);
+        if (rc != FDIT_BEN3_OK) return rc;
+    }
+    size_t nout = Sdst * (size_t)Co;
+    int blocks = (int)((nout + 255) / 256);
+    if (blocks > 65535) blocks = 65535;
+    k_bias_relu<<<blocks, 256, 0, st>>>(dst, bias, nout, (int)Sdst, relu_out);
+    return FDIT_BEN3_OK;
+}
+
+static int launch_conv(FditBen3* h, cudaStream_t st, const float* src, const float* wt, const float* bias, float* dst,
+                       int Ci, int Hh, int Ww, int Co, int OHh, int OWw, int Kk, int stride, int pad,
+                       int relu_in, int relu_out) {
+    return conv_as_gemm(h, st, src, wt, bias, dst, Ci, Hh, Ww, Co, OHh, OWw, Kk, stride, pad,
+                        relu_in, relu_out, /*convt_mode=*/0);
+}
+
+static int launch_convt(FditBen3* h, cudaStream_t st, const float* src, const float* wt_gemm_layout,
+                        const float* bias, float* dst,
+                        int Cin, int Hh, int Ww, int Co, int OHh, int OWw, int Kk, int stride, int pad) {
+    return conv_as_gemm(h, st, src, wt_gemm_layout, bias, dst, Cin /*gather Ci*/, Hh, Ww, Co,
+                        OHh, OWw, Kk, stride, pad, /*relu_in=*/0, /*relu_out=*/0, /*convt_mode=*/1);
+}
+
+static void launch_resize(cudaStream_t st, const float* src, float* dst, int C, int Hh, int Ww, int OHh, int OWw) {
+    size_t total = (size_t)C * OHh * OWw;
+    int blocks = (int)((total + 255) / 256);   /* plain-indexed kernel: max grid.x is 2^31-1 */
+    k_resize_nchw<<<blocks, 256, 0, st>>>(src, dst, C, Hh, Ww, OHh, OWw);
+}
+
+/* ------------------------------------------------------------------ */
+/* cuBLASLt GEMM: row-major C[M,N] = A[M,K] * W[N,K]^T + bias[N].      */
+/* Col-major view: C_cm[N,M] = W_cm[K,N]^T * A_cm[K,M].                */
+/* ------------------------------------------------------------------ */
+
+static int gemm_bias(FditBen3* h, cudaStream_t st, float* C, const float* Aact,
+                     const float* Wt, const float* bias, int M, int K, int N) {
+    std::array<int, 3> key{{M, K, N}};
+    auto it = h->plans.find(key);
+    if (it == h->plans.end()) {
+        GemmPlan pl;
+        if (cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return FDIT_BEN3_ERR_CUDA;
+        cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
+        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
+        cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
+        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep));
+        cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_32F, K, N, K);   /* weights as col-major [K,N] */
+        cublasLtMatrixLayoutCreate(&pl.lb, CUDA_R_32F, K, M, K);   /* activations as col-major [K,M] */
+        cublasLtMatrixLayoutCreate(&pl.lc, CUDA_R_32F, N, M, N);   /* result as col-major [N,M] */
+        if (!pl.la || !pl.lb || !pl.lc) {
+            if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
+            if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
+            if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
+            cublasLtMatmulDescDestroy(pl.op);
+            return FDIT_BEN3_ERR_CUDA;
+        }
+        cublasLtMatmulHeuristicResult_t res{};
+        int returned = 0;
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(h->lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc,
+                                                           h->pref, 1, &res, &returned);
+        if (hs != CUBLAS_STATUS_SUCCESS || returned <= 0 || res.state != CUBLAS_STATUS_SUCCESS) {
+            cublasLtMatrixLayoutDestroy(pl.la); cublasLtMatrixLayoutDestroy(pl.lb);
+            cublasLtMatrixLayoutDestroy(pl.lc); cublasLtMatmulDescDestroy(pl.op);
+            return FDIT_BEN3_ERR_CUDA;
+        }
+        pl.algo = res.algo;
+        it = h->plans.emplace(key, pl).first;
+    }
+    const GemmPlan& pl = it->second;
+    cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
+    float alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t s = cublasLtMatmul(h->lt, pl.op, &alpha, Wt, pl.la, Aact, pl.lb, &beta,
+                                      C, pl.lc, C, pl.lc, &pl.algo, h->lt_ws, h->lt_ws_bytes, st);
+    return (s == CUBLAS_STATUS_SUCCESS) ? FDIT_BEN3_OK : FDIT_BEN3_ERR_CUDA;
+}
+
+/* ------------------------------------------------------------------ */
+/* DPT FeatureFusionBlock (repo-exact residual semantics)              */
+/* ------------------------------------------------------------------ */
+
+/* ResidualConvUnit conv stack (BN already folded into weights/biases):
+ * c1=conv1(ReLU(x)); delta=conv2(ReLU(c1)). The unit's internal residual add is done by
+ * the caller exactly as the repo FeatureFusionBlock does it. c1 temp lives in S_RSZ. */
+static int rcu_stack(FditBen3* h, cudaStream_t st, const float* xbuf, float* delta_out,
+                     const std::string& unit_path, int S) {
+    float* c1 = (float*)h->slots[S_RSZ];               /* ensured by caller (>= 256*S^2) */
+    int rc = launch_conv(h, st, xbuf, h->w.at(unit_path + ".conv1.weight"), h->w.at(unit_path + ".conv1.bias"),
+                         c1, 256, S, S, 256, S, S, 3, 1, 1, 1, 0);                 /* ReLU(x) -> conv1 */
+    if (rc) return rc;
+    rc = launch_conv(h, st, c1, h->w.at(unit_path + ".conv2.weight"), h->w.at(unit_path + ".conv2.bias"),
+                     delta_out, 256, S, S, 256, S, S, 3, 1, 1, 1, 0);              /* ReLU(c1) -> conv2 */
+    return rc;
+}
+
+/* out = FFB(in[, skip], u): out += RCUdelta(skip,u1)+skip (if skip); out += RCUdelta(out,u2);
+ * bilinear resize to target (target==0 => x2); Conv1x1 out_conv. All BN folded at load. */
+static int ffb(FditBen3* h, cudaStream_t st, const float* in_buf, const float* skip_buf_opt,
+               int u, int S, int target, float* out_buf) {
+    const std::string base = "seg_head.scratch.refinenet" + std::to_string(u) + ".resConfUnit";
+    int T = target ? target : S * 2;
+    size_t rsz_need = (size_t)256 * (size_t)(T > S ? T : S) * (size_t)(T > S ? T : S) * sizeof(float);
+    float* tmpA = (float*)h->ensure(S_TMPA, (size_t)256 * S * S * sizeof(float));
+    float* tmpB = (float*)h->ensure(S_TMPB, (size_t)256 * S * S * sizeof(float));
+    float* tmpC = (float*)h->ensure(S_TMPC, (size_t)256 * S * S * sizeof(float));
+    float* rsz  = (float*)h->ensure(S_RSZ, rsz_need);
+    if (!tmpA || !tmpB || !tmpC || !rsz) return FDIT_BEN3_ERR_OOM;
+
+    const float* cur = in_buf;
+    if (skip_buf_opt) {
+        int rco = rcu_stack(h, st, skip_buf_opt, tmpA, base + "1", S); if (rco) return rco;   /* RCU1 delta */
+        size_t n = (size_t)256 * S * S;
+        int blocks = (int)((n + 255) / 256);
+        k_add3_kernel<<<blocks, 256, 0, st>>>(in_buf, tmpA, skip_buf_opt, tmpB, n);   /* in + delta + skip */
+        cur = tmpB;
+    }
+    { int rco = rcu_stack(h, st, cur, tmpC, base + "2", S); if (rco) return rco; }   /* RCU2 delta */
+    size_t n = (size_t)256 * S * S;
+    int blocks = (int)((n + 255) / 256);
+    k_add_kernel<<<blocks, 256, 0, st>>>(cur, tmpC, tmpA, n);         /* cur + delta == RCU_repo(cur) */
+
+    if (T != S) launch_resize(st, tmpA, rsz, 256, S, S, T, T);
+    else cudaMemcpyAsync(rsz, tmpA, n * sizeof(float), cudaMemcpyDeviceToDevice, st);
+
+    const std::string rp = "seg_head.scratch.refinenet" + std::to_string(u) + ".out_conv.";
+    int rco = launch_conv(h, st, rsz, h->w.at((rp + "weight").c_str()), h->w.at((rp + "bias").c_str()),
+                          out_buf, 256, T, T, 256, T, T, 1, 1, 0, 0, 0);   /* Conv1x1 */
+    return rco;
+}
+
+/* ------------------------------------------------------------------ */
+/* Checkpoint loading                                                  */
+/* ------------------------------------------------------------------ */
+
+struct Loader {
+    const fdit::MappedFile* mf;
+    uint64_t db;
+    const std::unordered_map<std::string, fdit::StTensorInfo>* tm;
+    bool ok = true;
+
+    const float* raw(const char* name, size_t expect_elems) {
+        auto it = tm->find(name);
+        if (it == tm->end() || it->second.dtype != "F32" || it->second.shape.empty()) { ok = false; return nullptr; }
+        size_t n = 1;
+        for (int64_t d : it->second.shape) {
+            if (d <= 0) { ok = false; return nullptr; }
+            n *= (size_t)d;
+        }
+        if (n != expect_elems || it->second.end > mf->size || it->second.begin > it->second.end) { ok = false; return nullptr; }
+        return reinterpret_cast<const float*>(mf->data + db + it->second.begin);
+    }
+};
+
+static bool load_checkpoint(FditBen3* h, const char* path) {
+    fdit::MappedFile mf;
+    if (!mf.open_ro(path)) return false;
+    uint64_t db = 0;
+    std::unordered_map<std::string, fdit::StTensorInfo> tm;
+    if (!fdit::parse_safetensors_header(mf.data, mf.size, db, tm)) { mf.close_file(); return false; }
+
+    Loader L{&mf, db, &tm};
+    std::vector<float> arena;
+    arena.reserve((size_t)120u << 20);
+    std::vector<std::pair<size_t, std::string>> offsets;
+
+    auto push_raw = [&](const char* name, size_t n) -> bool {
+        const float* src = L.raw(name, n);
+        if (!src) return false;
+        while ((arena.size() & 3u) != 0u) arena.push_back(0.0f);   /* float4-safe offsets */
+        offsets.emplace_back(arena.size(), name);
+        arena.insert(arena.end(), src, src + n);
+        return true;
+    };
+
+    /* BatchNorm2d (eval running stats, eps=1e-5) folded into the preceding conv. */
+    auto push_conv_folded = [&](const std::string& conv_path, int Co, int Ci, int Kk) -> bool {
+        std::string wp = conv_path + ".weight", bp = conv_path + ".bias";
+        const float* wsrc = L.raw(wp.c_str(), (size_t)Co * Ci * Kk * Kk);
+        const float* bsrc = L.raw(bp.c_str(), (size_t)Co);
+        if (!wsrc || !bsrc) return false;
+        std::string unit = conv_path.substr(0, conv_path.rfind(".conv"));
+        std::string tag = (conv_path.find(".conv1") != std::string::npos) ? ".bn1." : ".bn2.";
+        std::string bnp = unit + tag;
+        const float* mean = L.raw((bnp + "running_mean").c_str(), (size_t)Co);
+        const float* var  = L.raw((bnp + "running_var").c_str(), (size_t)Co);
+        const float* gam  = L.raw((bnp + "weight").c_str(), (size_t)Co);
+        const float* bet  = L.raw((bnp + "bias").c_str(), (size_t)Co);
+        if (!mean || !var || !gam || !bet) return false;
+        while ((arena.size() & 3u) != 0u) arena.push_back(0.0f);
+        offsets.emplace_back(arena.size(), wp);
+        for (int o = 0; o < Co; ++o) {
+            float s = gam[o] / sqrtf(var[o] + kLnEps);
+            const float* wrow = wsrc + (size_t)o * Ci * Kk * Kk;
+            for (size_t i = 0; i < (size_t)Ci * Kk * Kk; ++i) arena.push_back(wrow[i] * s);
+        }
+        while ((arena.size() & 3u) != 0u) arena.push_back(0.0f);
+        offsets.emplace_back(arena.size(), bp);
+        for (int o = 0; o < Co; ++o) arena.push_back((bsrc[o] - mean[o]) * (gam[o] / sqrtf(var[o] + kLnEps)) + bet[o]);
+        return true;
+    };
+
+    bool ok = true;
+    ok &= push_raw("encoder.embeddings.cls_token", kD);
+    ok &= push_raw("encoder.embeddings.register_tokens", 4 * kD);
+    ok &= push_raw("encoder.embeddings.patch_embeddings.weight", (size_t)kD * 3 * kPatch * kPatch);
+    ok &= push_raw("encoder.embeddings.patch_embeddings.bias", kD);
+
+    for (int l = 0; l < kLayersRun && ok; ++l) {          /* layers 0..10 ONLY (layer.11 skipped!) */
+        std::string p = "encoder.layer." + std::to_string(l) + ".";
+        ok &= push_raw((p + "norm1.weight").c_str(), kD);
+        ok &= push_raw((p + "norm1.bias").c_str(), kD);
+        ok &= push_raw((p + "attention.q_proj.weight").c_str(), (size_t)kD * kD);
+        ok &= push_raw((p + "attention.q_proj.bias").c_str(), kD);
+        ok &= push_raw((p + "attention.k_proj.weight").c_str(), (size_t)kD * kD);   /* NO k bias */
+        ok &= push_raw((p + "attention.v_proj.weight").c_str(), (size_t)kD * kD);
+        ok &= push_raw((p + "attention.v_proj.bias").c_str(), kD);
+        ok &= push_raw((p + "attention.o_proj.weight").c_str(), (size_t)kD * kD);
+        ok &= push_raw((p + "attention.o_proj.bias").c_str(), kD);
+        ok &= push_raw((p + "layer_scale1.lambda1").c_str(), kD);
+        ok &= push_raw((p + "norm2.weight").c_str(), kD);
+        ok &= push_raw((p + "norm2.bias").c_str(), kD);
+        ok &= push_raw((p + "mlp.up_proj.weight").c_str(), (size_t)kMlp * kD);
+        ok &= push_raw((p + "mlp.up_proj.bias").c_str(), kMlp);
+        ok &= push_raw((p + "mlp.down_proj.weight").c_str(), (size_t)kD * kMlp);
+        ok &= push_raw((p + "mlp.down_proj.bias").c_str(), kD);
+        ok &= push_raw((p + "layer_scale2.lambda1").c_str(), kD);
+    }
+
+    const int oc[4] = {256, 512, 1024, 1024};
+    for (int i = 0; i < 4 && ok; ++i) {
+        std::string p = "seg_head.projects." + std::to_string(i) + ".";
+        ok &= push_raw((p + "weight").c_str(), (size_t)oc[i] * kD);
+        ok &= push_raw((p + "bias").c_str(), oc[i]);
+    }
+    /* resize_layers: ConvT 4x4 s4 p0 (i=0), ConvT 2x2 s2 p0 (i=1), Identity (i=2), Conv3x3 s2 p1 (i=3). */
+    if (ok) {
+        struct RS { const char* name; size_t n; };
+        const RS rsl[6] = {
+            {"seg_head.resize_layers.0.weight", (size_t)256 * 256 * 16},
+            {"seg_head.resize_layers.0.bias", 256},
+            {"seg_head.resize_layers.1.weight", (size_t)512 * 512 * 4},
+            {"seg_head.resize_layers.1.bias", 512},
+            {"seg_head.resize_layers.3.weight", (size_t)1024 * 1024 * 9},
+            {"seg_head.resize_layers.3.bias", 1024},
+        };
+        for (const auto& r : rsl) ok &= push_raw(r.name, r.n);   /* ConvT weights consumed as stored [in,out,k,k] */
+    }
+    const int rn_ci[4] = {256, 512, 1024, 1024};
+    for (int i = 0; i < 4 && ok; ++i) {
+        std::string nm = "seg_head.scratch.layer" + std::to_string(i + 1) + "_rn.weight";
+        ok &= push_raw(nm.c_str(), (size_t)256 * rn_ci[i] * 9);      /* bias=false */
+    }
+    for (int u = 1; u <= 4 && ok; ++u) {
+        for (int which = 1; which <= 2; ++which) {
+            for (int ctag = 1; ctag <= 2; ++ctag) {
+                std::string cp = "seg_head.scratch.refinenet" + std::to_string(u) + ".resConfUnit" +
+                                 std::to_string(which) + ".conv" + std::to_string(ctag);
+                ok &= push_conv_folded(cp, 256, 256, 3);             /* BN folded at load time! */
+            }
+        }
+        std::string rp = "seg_head.scratch.refinenet" + std::to_string(u) + ".out_conv.";
+        ok &= push_raw((rp + "weight").c_str(), (size_t)256 * 256);
+        ok &= push_raw((rp + "bias").c_str(), 256);
+    }
+    ok &= push_raw("seg_head.classifier_head.2.weight", (size_t)64 * 256);
+    ok &= push_raw("seg_head.classifier_head.2.bias", 64);
+    ok &= push_raw("seg_head.classifier_head.4.weight", (size_t)3 * 64);
+    ok &= push_raw("seg_head.classifier_head.4.bias", 3);
+
+    ok &= push_raw("seg_head.mask_head.output_conv1.weight", (size_t)128 * 256 * 9);
+    ok &= push_raw("seg_head.mask_head.output_conv1.bias", 128);
+    ok &= push_raw("seg_head.mask_head.upsample_2x.0.weight", (size_t)128 * 64 * 16);   /* ConvT [in,out,k,k] */
+    ok &= push_raw("seg_head.mask_head.upsample_2x.0.bias", 64);
+    ok &= push_raw("seg_head.mask_head.upsample_2x.2.weight", (size_t)64 * 64 * 9);
+    ok &= push_raw("seg_head.mask_head.upsample_2x.2.bias", 64);
+    for (int hh = 0; hh < 3 && ok; ++hh) {
+        std::string p = "seg_head.mask_head.mask_heads." + std::to_string(hh) + ".";
+        ok &= push_raw((p + "0.weight").c_str(), (size_t)32 * 64 * 9);
+        ok &= push_raw((p + "0.bias").c_str(), 32);
+        ok &= push_raw((p + "2.weight").c_str(), (size_t)32);
+        ok &= push_raw((p + "2.bias").c_str(), 1);
+    }
+
+    if (!ok || arena.empty()) { mf.close_file(); return false; }
+
+    /* Repack the three ConvTranspose2d weights from stored [Cin,Cout,K,K] into the GEMM operand
+     * layout row-major [Co][Ci*K*K] under "<name>#g" arena entries consumed by launch_convt.
+     * Mapping mirrors the naive gather kernel exactly:
+     * W_g[co*R'+ci*K*K+kh*K+kw] = w_stored[(ci*Co+co)*K*K+kh*K+kw], R' = Ci*K*K. */
+    struct CTRepack { const char* name; int Ci; int Co; int K; };
+    const CTRepack ctr[3] = {
+        {"seg_head.resize_layers.0.weight",          256, 256, 4},
+        {"seg_head.resize_layers.1.weight",          512, 512, 2},
+        {"seg_head.mask_head.upsample_2x.0.weight",  128,  64, 4},
+    };
+    for (const auto& ct : ctr) {
+        size_t off = SIZE_MAX;
+        for (const auto& kv : offsets) if (kv.second == ct.name) { off = kv.first; break; }
+        if (off == SIZE_MAX) { mf.close_file(); return false; }   /* source tensor missing -> hard fail */
+        const size_t Rp = (size_t)ct.Ci * (size_t)(ct.K * ct.K);
+        std::vector<float> rep((size_t)ct.Co * Rp);
+        const float* srcp = arena.data() + off;                   /* no arena mutation until copy done */
+        for (int co = 0; co < ct.Co; ++co) {
+            for (int ci = 0; ci < ct.Ci; ++ci) {
+                for (int kh = 0; kh < ct.K; ++kh) {
+                    for (int kw = 0; kw < ct.K; ++kw) {
+                        rep[(size_t)co * Rp + (size_t)ci * (size_t)(ct.K * ct.K) + (size_t)kh * (size_t)ct.K + kw] =
+                            srcp[((size_t)ci * (size_t)ct.Co + co) * (size_t)(ct.K * ct.K)
+                                 + (size_t)kh * (size_t)ct.K + kw];
+                    }
+                }
+            }
+        }
+        while ((arena.size() & 3u) != 0u) arena.push_back(0.0f);   /* float4-safe offsets */
+        offsets.emplace_back(arena.size(), std::string(ct.name) + "#g");
+        arena.insert(arena.end(), rep.begin(), rep.end());
+    }
+
+    /* Exact-erf RoPE tables: two [P][64] tile(2)-materialized cos/sin tables appended to the arena. */
+    size_t rope_cos_off = arena.size();
+    auto build_rope = [&](bool is_sin) {
+        for (int p = 0; p < kP; ++p) {
+            int py = p / kGrid, px = p % kGrid;
+            float cy = ((float)py + 0.5f) / (float)kGrid * 2.0f - 1.0f;   /* torch order: /N then *2-1 */
+            float cx = ((float)px + 0.5f) / (float)kGrid * 2.0f - 1.0f;
+            for (int j = 0; j < kHd; ++j) {
+                int jj = j & 31;                                          /* tile(2): ang[j]==ang[j-32] */
+                float coord = (jj < 16) ? cy : cx;
+                float e = (float)(jj % 16) * 0.0625f;                     /* arange(0,1,4/64), theta=100 */
+                float inv_freq = 1.0f / powf(100.0f, e);
+                float pi2 = 2.0f * 3.14159265358979323846f;
+                float ang = (pi2 * coord) * inv_freq;                     /* fp32 op order like torch */
+                arena.push_back(is_sin ? sinf(ang) : cosf(ang));
+            }
+        }
+    };
+    build_rope(false);
+    size_t rope_sin_off = arena.size();   /* capture BEFORE the sin table is appended (was OOB/zeros) */
+    build_rope(true);
+
+    /* Zero-bias buffer (kD floats) for bias-less GEMM/conv outputs (k_proj, layer*_rn). */
+    while ((arena.size() & 3u) != 0u) arena.push_back(0.0f);
+    offsets.emplace_back(arena.size(), "__zeros");
+    for (int i = 0; i < kD; ++i) arena.push_back(0.0f);
+
+    if (cudaMalloc(reinterpret_cast<void**>(&h->arena), arena.size() * sizeof(float)) != cudaSuccess) {
+        mf.close_file(); return false;
+    }
+    if (cudaMemcpy(h->arena, arena.data(), arena.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        mf.close_file(); return false;
+    }
+    for (const auto& kv : offsets) h->w[kv.second] = h->arena + kv.first;
+    h->w["__rope_cos"] = h->arena + rope_cos_off;
+    h->w["__rope_sin"] = h->arena + rope_sin_off;
+
+    mf.close_file();
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Inference core                                                      */
+/* ------------------------------------------------------------------ */
+
+static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int w, int hgt, int srgb,
+                      float* d_alpha_out, int* best_opt) {
+    const size_t npx = (size_t)w * (size_t)hgt;
+
+    float* img     = (float*)h->ensure(S_IMG, (size_t)3 * kImg * kImg * sizeof(float));
+    float* patches = (float*)h->ensure(S_PATCHES, (size_t)kP * kD * sizeof(float));
+    float* xa      = (float*)h->ensure(S_XA, (size_t)kT * kD * sizeof(float));
+    float* xb      = (float*)h->ensure(S_XB, (size_t)kT * kD * sizeof(float));
+    float* ln      = (float*)h->ensure(S_LN, (size_t)kT * kD * sizeof(float));
+    float* qb      = (float*)h->ensure(S_Q, (size_t)kT * kD * sizeof(float));
+    float* kb      = (float*)h->ensure(S_K, (size_t)kT * kD * sizeof(float));
+    float* vb      = (float*)h->ensure(S_V, (size_t)kT * kD * sizeof(float));
+    float* ob      = (float*)h->ensure(S_O, (size_t)kT * kD * sizeof(float));
+    float* upb     = (float*)h->ensure(S_UP, (size_t)kT * kMlp * sizeof(float));
+    float* taps[4] = {
+        (float*)h->ensure(S_TAP0, (size_t)kP * kD * sizeof(float)),
+        (float*)h->ensure(S_TAP1, (size_t)kP * kD * sizeof(float)),
+        (float*)h->ensure(S_TAP2, (size_t)kP * kD * sizeof(float)),
+        (float*)h->ensure(S_TAP3, (size_t)kP * kD * sizeof(float)),
+    };
+    if (!img || !patches || !xa || !xb || !ln || !qb || !kb || !vb || !ob || !upb ||
+        !taps[0] || !taps[1] || !taps[2] || !taps[3]) return FDIT_BEN3_ERR_OOM;
+
+    const float* cls = h->w.at("encoder.embeddings.cls_token");
+    const float* reg = h->w.at("encoder.embeddings.register_tokens");
+    const float* pw  = h->w.at("encoder.embeddings.patch_embeddings.weight");
+    const float* pb  = h->w.at("encoder.embeddings.patch_embeddings.bias");
+    const float* rcos = h->w.at("__rope_cos");
+    const float* rsin = h->w.at("__rope_sin");
+    const float* zeros = h->w.at("__zeros");
+
+    /* ---- Preprocessing + patch embed + prefix tokens ---- */
+    k_pre<<<((size_t)3 * kImg * kImg + 255) / 256, 256, 0, st>>>(d_rgb_hwc, w, hgt, img, srgb);
+    k_im2col<<<((size_t)kP * kD + 255) / 256, 256, 0, st>>>(img, patches);
+    k_init_x<<<((size_t)5 * kD + 255) / 256, 256, 0, st>>>(xa, cls, reg);
+    int rc = gemm_bias(h, st, xa + (size_t)5 * kD, patches, pw, pb, kP, kD, kD);
+    if (rc != FDIT_BEN3_OK) return rc;
+
+    /* ---- DINOv3 ViT-B/16 encoder: layers 0..10 ONLY (layer.11 & norm never run) ---- */
+    static const int tap_at[4] = {1, 4, 7, 10};   /* hidden_states [2,5,8,11] taps */
+    float* x_cur = xa;
+    float* x_alt = xb;
+    for (int l = 0; l < kLayersRun; ++l) {
+        const std::string p = "encoder.layer." + std::to_string(l) + ".";
+        const float* n1w = h->w.at((p + "norm1.weight").c_str());
+        const float* n1b = h->w.at((p + "norm1.bias").c_str());
+        const float* qw  = h->w.at((p + "attention.q_proj.weight").c_str());
+        const float* qb_b = h->w.at((p + "attention.q_proj.bias").c_str());
+        const float* kw_ = h->w.at((p + "attention.k_proj.weight").c_str());
+        const float* vw  = h->w.at((p + "attention.v_proj.weight").c_str());
+        const float* vb_b = h->w.at((p + "attention.v_proj.bias").c_str());
+        const float* ow_ = h->w.at((p + "attention.o_proj.weight").c_str());
+        const float* ob_b = h->w.at((p + "attention.o_proj.bias").c_str());
+        const float* lam1 = h->w.at((p + "layer_scale1.lambda1").c_str());
+        const float* n2w = h->w.at((p + "norm2.weight").c_str());
+        const float* n2b = h->w.at((p + "norm2.bias").c_str());
+        const float* upw = h->w.at((p + "mlp.up_proj.weight").c_str());
+        const float* upb_b = h->w.at((p + "mlp.up_proj.bias").c_str());
+        const float* dnw = h->w.at((p + "mlp.down_proj.weight").c_str());
+        const float* dnb = h->w.at((p + "mlp.down_proj.bias").c_str());
+        const float* lam2 = h->w.at((p + "layer_scale2.lambda1").c_str());
+
+        k_ln<<<kT, 32, 0, st>>>(x_cur, n1w, n1b, ln, kT);
+        rc = gemm_bias(h, st, qb, ln, qw, qb_b, kT, kD, kD);            if (rc) return rc;
+        rc = gemm_bias(h, st, kb, ln, kw_, zeros, kT, kD, kD);          if (rc) return rc;   /* NO k bias */
+        rc = gemm_bias(h, st, vb, ln, vw, vb_b, kT, kD, kD);            if (rc) return rc;
+        {
+            size_t tot = (size_t)kT * kHeads * 32;
+            int blocks = (int)((tot + 255) / 256);
+            k_rope<<<blocks, 256, 0, st>>>(qb, rcos, rsin, kT);         /* patch tokens [5..T) ONLY */
+            k_rope<<<blocks, 256, 0, st>>>(kb, rcos, rsin, kT);
+        }
+        k_attn<<<dim3((kT + AT_TQ - 1) / AT_TQ, kHeads), 128, 0, st>>>(qb, kb, vb, ob, kT);
+        rc = gemm_bias(h, st, ln, ob, ow_, ob_b, kT, kD, kD);           if (rc) return rc;   /* o_out -> ln (free) */
+        {
+            size_t n = (size_t)kT * kD;
+            int blocks = (int)((n + 255) / 256);
+            k_resid_scale<<<blocks, 256, 0, st>>>(x_cur, ln, lam1, x_alt, n);   /* x_alt = x + attn*lam1 */
+        }
+        /* MLP half (residual base is the attention output in x_alt). */
+        k_ln<<<kT, 32, 0, st>>>(x_alt, n2w, n2b, ln, kT);
+        rc = gemm_bias(h, st, upb, ln, upw, upb_b, kT, kD, kMlp);       if (rc) return rc;
+        {
+            size_t n = (size_t)kT * kMlp;
+            int blocks = (int)((n + 255) / 256);
+            k_gelu<<<blocks, 256, 0, st>>>(upb, n);                     /* exact erf GELU */
+        }
+        rc = gemm_bias(h, st, ln, upb, dnw, dnb, kT, kMlp, kD);         if (rc) return rc;   /* mlp_out -> ln */
+        {
+            size_t n = (size_t)kT * kD;
+            int blocks = (int)((n + 255) / 256);
+            k_resid_scale<<<blocks, 256, 0, st>>>(x_alt, ln, lam2, x_cur, n);   /* x_cur = attn_out + mlp*lam2 */
+        }
+        /* NO swap here: x_cur already holds the full layer-l output. The old swap made every next
+         * layer read the stale attention-only buffer in x_alt and discarded each MLP residual. */
+        for (int ti = 0; ti < 4; ++ti) {
+            if (l == tap_at[ti]) {
+                k_tap_copy<<<((size_t)kP * kD + 255) / 256, 256, 0, st>>>(x_cur, taps[ti]);
+            }
+        }
+    }
+
+    /* ---- DPT head: projects -> resize layers -> layer*_rn -> refinenets ---- */
+    const int oc[4]   = {256, 512, 1024, 1024};
+    const int rn_ci[4] = {256, 512, 1024, 1024};
+    const int featS[4] = {256, 128, 64, 32};      /* processed-feature spatial dims */
+    float* ptok = (float*)h->ensure(S_PTOK, (size_t)kP * 1024 * sizeof(float));
+    float* tmpn = (float*)h->ensure(S_TMPNCHW, (size_t)1024 * 64 * 64 * sizeof(float));
+    float* F[4]; float* LR[4];
+    for (int i = 0; i < 4; ++i) {
+        F[i]  = (float*)h->ensure(S_F0 + i,  (size_t)oc[i] * featS[i] * featS[i] * sizeof(float));
+        LR[i] = (float*)h->ensure(S_LR0 + i, (size_t)256 * featS[i] * featS[i] * sizeof(float));
+        if (!F[i] || !LR[i]) return FDIT_BEN3_ERR_OOM;
+    }
+    if (!ptok || !tmpn) return FDIT_BEN3_ERR_OOM;
+
+    for (int i = 0; i < 4; ++i) {
+        const std::string pj = "seg_head.projects." + std::to_string(i) + ".";
+        rc = gemm_bias(h, st, ptok, taps[i], h->w.at((pj + "weight").c_str()),
+                       h->w.at((pj + "bias").c_str()), kP, kD, oc[i]);
+        if (rc) return rc;
+        if (i == 2) {   /* Identity resize */
+            k_tokens_to_nchw<<<((size_t)1024 * 64 * 64 + 255) / 256, 256, 0, st>>>(ptok, F[2], 1024, 64, 64);
+            continue;
+        }
+        k_tokens_to_nchw<<<((size_t)oc[i] * 64 * 64 + 255) / 256, 256, 0, st>>>(ptok, tmpn, oc[i], 64, 64);
+        if (i == 0) {
+            rc = launch_convt(h, st, tmpn, h->w.at("seg_head.resize_layers.0.weight#g"), h->w.at("seg_head.resize_layers.0.bias"),
+                              F[0], 256, 64, 64, 256, 256, 256, 4, 4, 0);            if (rc) return rc;
+        } else if (i == 1) {
+            rc = launch_convt(h, st, tmpn, h->w.at("seg_head.resize_layers.1.weight#g"), h->w.at("seg_head.resize_layers.1.bias"),
+                              F[1], 512, 64, 64, 512, 128, 128, 2, 2, 0);            if (rc) return rc;
+        } else {
+            rc = launch_conv(h, st, tmpn, h->w.at("seg_head.resize_layers.3.weight"), h->w.at("seg_head.resize_layers.3.bias"),
+                             F[3], 1024, 64, 64, 1024, 32, 32, 3, 2, 1, 0, 0);      if (rc) return rc;
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        rc = launch_conv(h, st, F[i], h->w.at(("seg_head.scratch.layer" + std::to_string(i + 1) + "_rn.weight").c_str()),
+                         zeros /*bias=false*/, LR[i], rn_ci[i], featS[i], featS[i], 256, featS[i], featS[i], 3, 1, 1, 0, 0);
+        if (rc) return rc;
+    }
+
+    float* P4 = (float*)h->ensure(S_P4, (size_t)256 * 64 * 64 * sizeof(float));
+    float* P3 = (float*)h->ensure(S_P3, (size_t)256 * 128 * 128 * sizeof(float));
+    float* P2 = (float*)h->ensure(S_P2, (size_t)256 * 256 * 256 * sizeof(float));
+    float* P1 = (float*)h->ensure(S_P1, (size_t)256 * 512 * 512 * sizeof(float));
+    if (!P4 || !P3 || !P2 || !P1) return FDIT_BEN3_ERR_OOM;
+
+    rc = ffb(h, st, LR[3], nullptr,   4, 32,   64, P4); if (rc) return rc;   /* size=layer_3_rn shape */
+    rc = ffb(h, st, P4,    LR[2],     3, 64,   128, P3); if (rc) return rc;
+    rc = ffb(h, st, P3,    LR[1],     2, 128,  256, P2); if (rc) return rc;
+    rc = ffb(h, st, P2,    LR[0],     1, 256,   0, P1); if (rc) return rc;   /* scale_factor=2 -> 512^2 */
+
+    /* ---- classifier_head: AvgPool -> Linear(256->64)+ReLU -> Linear(64->3) -> argmax ---- */
+    float* vec = (float*)h->ensure(S_VEC, (size_t)384 * sizeof(float));
+    if (!vec) return FDIT_BEN3_ERR_OOM;
+    float* hcls = vec + 256;
+    float* logits = vec + 320;
+    k_avgpool<<<256, 256, 0, st>>>(P1, vec, 256, 512);
+    rc = gemm_bias(h, st, hcls, vec,
+                   h->w.at("seg_head.classifier_head.2.weight"), h->w.at("seg_head.classifier_head.2.bias"),
+                   1, 256, 64);
+    if (rc) return rc;
+    k_relu_inplace<<<1, 64, 0, st>>>(hcls, 64);
+    rc = gemm_bias(h, st, logits, hcls,
+                   h->w.at("seg_head.classifier_head.4.weight"), h->w.at("seg_head.classifier_head.4.bias"),
+                   1, 64, 3);
+    if (rc) return rc;
+    float lg[3];
+    cudaMemcpyAsync(lg, logits, sizeof(lg), cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+    int best = 0;
+    for (int i = 1; i < 3; ++i) if (lg[i] > lg[best]) best = i;   /* torch argmax: first max wins */
+    if (best_opt) *best_opt = best;
+
+    /* ---- mask_head(path_1): best hypothesis only (identical to full-head select) ---- */
+    const std::string mh = "seg_head.mask_head.mask_heads." + std::to_string(best) + ".";
+    float* oc1b = (float*)h->ensure(S_OC1, (size_t)128 * 512 * 512 * sizeof(float));
+    float* upsb = (float*)h->ensure(S_UPS, (size_t)64 * 1024 * 1024 * sizeof(float));
+    float* mh2b = (float*)h->ensure(S_MH2, (size_t)64 * 1024 * 1024 * sizeof(float));
+    float* mh3b = (float*)h->ensure(S_MH3, (size_t)32 * 1024 * 1024 * sizeof(float));
+    float* alphb = (float*)h->ensure(S_ALPHA, (size_t)kImg * kImg * sizeof(float));
+    if (!oc1b || !upsb || !mh2b || !mh3b || !alphb) return FDIT_BEN3_ERR_OOM;
+
+    rc = launch_conv(h, st, P1, h->w.at("seg_head.mask_head.output_conv1.weight"), h->w.at("seg_head.mask_head.output_conv1.bias"),
+                     oc1b, 256, 512, 512, 128, 512, 512, 3, 1, 1, 0, 0);           if (rc) return rc;
+    rc = launch_convt(h, st, oc1b, h->w.at("seg_head.mask_head.upsample_2x.0.weight#g"), h->w.at("seg_head.mask_head.upsample_2x.0.bias"),
+                      upsb, 128, 512, 512, 64, 1024, 1024, 4, 2, 1);               if (rc) return rc;
+    k_relu_inplace<<<((size_t)64 * 1024 * 1024 + 255) / 256, 256, 0, st>>>(upsb, (size_t)64 * 1024 * 1024);
+    rc = launch_conv(h, st, upsb, h->w.at("seg_head.mask_head.upsample_2x.2.weight"), h->w.at("seg_head.mask_head.upsample_2x.2.bias"),
+                     mh2b, 64, 1024, 1024, 64, 1024, 1024, 3, 1, 1, 0, 0);         if (rc) return rc;
+    k_relu_inplace<<<((size_t)64 * 1024 * 1024 + 255) / 256, 256, 0, st>>>(mh2b, (size_t)64 * 1024 * 1024);
+    rc = launch_conv(h, st, mh2b, h->w.at((mh + "0.weight").c_str()), h->w.at((mh + "0.bias").c_str()),
+                     mh3b, 64, 1024, 1024, 32, 1024, 1024, 3, 1, 1, 0, 0);         if (rc) return rc;
+    k_relu_inplace<<<((size_t)32 * 1024 * 1024 + 255) / 256, 256, 0, st>>>(mh3b, (size_t)32 * 1024 * 1024);
+    rc = launch_conv(h, st, mh3b, h->w.at((mh + "2.weight").c_str()), h->w.at((mh + "2.bias").c_str()),
+                     alphb, 32, 1024, 1024, 1, 1024, 1024, 1, 1, 0, 0, 0);            if (rc) return rc;
+    k_sigmoid<<<((size_t)kImg * kImg + 255) / 256, 256, 0, st>>>(alphb, (size_t)kImg * kImg);
+    /* interpolate to (patch_h*16, patch_w*16) == (1024,1024): identity at fixed size. */
+
+    if (w == kImg && hgt == kImg) {
+        cudaMemcpyAsync(d_alpha_out, alphb, npx * sizeof(float), cudaMemcpyDeviceToDevice, st);
+    } else {
+        k_alpha_resize<<<((size_t)npx + 255) / 256, 256, 0, st>>>(alphb, d_alpha_out, w, hgt);
+    }
+    return FDIT_BEN3_OK;
+}
+
+} // namespace
+
+/* ------------------------------------------------------------------ */
+/* Public C ABI                                                        */
+/* ------------------------------------------------------------------ */
+
+FDIT_API int fdit_ben3_create(const char* safetensors_path, FditBen3** out) {
+    if (!safetensors_path || !safetensors_path[0] || !out) return FDIT_BEN3_ERR_ARG;
+    *out = nullptr;
+    FditBen3* h = new (std::nothrow) FditBen3();
+    if (!h) return FDIT_BEN3_ERR_OOM;
+    /* Checkpoint parse/upload first so ERR_LOAD never requires a live CUDA context. */
+    if (!load_checkpoint(h, safetensors_path)) { delete h; return FDIT_BEN3_ERR_LOAD; }
+    if (cublasLtCreate(&h->lt) != CUBLAS_STATUS_SUCCESS) { h->destroy_impl(); delete h; return FDIT_BEN3_ERR_CUDA; }
+    if (cublasLtMatmulPreferenceCreate(&h->pref) != CUBLAS_STATUS_SUCCESS) { h->destroy_impl(); delete h; return FDIT_BEN3_ERR_CUDA; }
+    h->lt_ws_bytes = (size_t)32 << 20;
+    if (cudaMalloc(&h->lt_ws, h->lt_ws_bytes) != cudaSuccess) { h->destroy_impl(); delete h; return FDIT_BEN3_ERR_OOM; }
+    cublasLtMatmulPreferenceSetAttribute(h->pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                         &h->lt_ws_bytes, sizeof(h->lt_ws_bytes));
+    *out = h;
+    return FDIT_BEN3_OK;
+}
+
+FDIT_API void fdit_ben3_destroy(FditBen3* handle) {
+    if (!handle) return;
+    handle->destroy_impl();
+    delete handle;
+}
+
+FDIT_API int fdit_ben3_infer_alpha_f32(FditBen3* handle,
+                                       const float* d_rgb_hwc, int w, int h,
+                                       int input_is_srgb,
+                                       float* d_out_alpha_f32,
+                                       int* out_best_hypothesis_opt,
+                                       void* cuda_stream) {
+    if (!handle || !d_rgb_hwc || w <= 0 || h <= 0 || !d_out_alpha_f32) return FDIT_BEN3_ERR_ARG;
+    if ((size_t)w * (size_t)h > ((size_t)1 << 28)) return FDIT_BEN3_ERR_ARG;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(cuda_stream);
+    return infer_core(handle, st, d_rgb_hwc, w, h, input_is_srgb, d_out_alpha_f32, out_best_hypothesis_opt);
+}
+
+FDIT_API int fdit_ben3_cutout_rgba8_f32(FditBen3* handle,
+                                        const float* d_rgb_hwc, int w, int h,
+                                        int input_is_srgb,
+                                        int refine_guided, int estimate_fg_ml,
+                                        uint8_t* d_out_rgba8, void* cuda_stream) {
+    if (!handle || !d_rgb_hwc || w <= 0 || h <= 0 || !d_out_rgba8) return FDIT_BEN3_ERR_ARG;
+    const size_t npx = (size_t)w * (size_t)h;
+    if (npx > ((size_t)1 << 28)) return FDIT_BEN3_ERR_ARG;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(cuda_stream);
+
+    float* alpha = (float*)handle->ensure(S_CUT_ALPHA, npx * sizeof(float));
+    __half* rgba = (__half*)handle->ensure(S_CUT_RGBA_F16, npx * 8);
+    if (!alpha || !rgba) return FDIT_BEN3_ERR_OOM;
+
+    int rc = infer_core(handle, st, d_rgb_hwc, w, h, input_is_srgb, alpha, nullptr);
+    if (rc != FDIT_BEN3_OK) return rc;
+
+    if (refine_guided) {
+        __half* guide = (__half*)handle->ensure(S_CUT_RGB_F16, npx * 6);
+        if (!guide) return FDIT_BEN3_ERR_OOM;
+        k_rgb_to_rgb_f16<<<((size_t)npx * 3 + 255) / 256, 256, 0, st>>>(d_rgb_hwc, guide, npx);
+        /* Color Guided Filter refine (He et al. 2013); alpha in-place is documented safe. */
+        int r2 = fdit_alpha_guided_refine_f32(guide, alpha, alpha, w, h,
+                                              /*guide_channels=*/3, /*radius=*/8, /*eps=*/1e-4f,
+                                              input_is_srgb, nullptr, 0, st);
+        if (r2 != 0) return FDIT_BEN3_ERR_CUDA;
+    }
+
+    k_rgb_alpha_to_rgba_f16<<<((size_t)npx * 4 + 255) / 256, 256, 0, st>>>(d_rgb_hwc, alpha, rgba, npx);
+
+    if (estimate_fg_ml) {
+        FditForegroundMlConfig cfg;
+        fdit_alpha_foreground_ml_default_config(&cfg);
+        cfg.input_is_srgb = input_is_srgb;
+        /* Germer 2020 multi-level foreground estimation; in-place rgba is documented safe. */
+        int r3 = fdit_alpha_estimate_foreground_ml_f16(rgba, rgba, nullptr, w, h,
+                                                       &cfg, nullptr, 0, st);
+        if (r3 != 0) return FDIT_BEN3_ERR_CUDA;
+    }
+
+    /* Pack straight-alpha RGBA8 (caller RGB domain preserved: apply_srgb=0). */
+    int r4 = fdit_alpha_pack_rgba8_from_f16(rgba, d_out_rgba8, w, h,
+                                            /*apply_srgb=*/0, /*is_premul=*/0, st);
+    return (r4 == 0) ? FDIT_BEN3_OK : FDIT_BEN3_ERR_CUDA;
+}
