@@ -8,7 +8,7 @@
 - **Compiler:** GCC `11+` / Clang `15+` (Linux) or MSVC 2022 / `clang-cl` (Windows 10/11).
 - **CMake:** `>= 3.22`.
 - **Runtime Dependencies:** Only `CUDA::cudart` and `CUDA::cublasLt` (zero Python, PyTorch, cuDNN, or libpng needed for `ferrite_dit_cli` / `libferrite_dit`).
-- **Optional Python Helpers:** Python `3.10+`, `torch`, `safetensors`, `numpy`, `Pillow` (only needed for offline checkpoint re-quantization, ComfyUI custom nodes, or encoding text prompts / I2I source images).
+- **Optional Python Helpers:** Python `3.10+`, `torch`, `safetensors`, `numpy`, `Pillow` (only needed for offline checkpoint re-quantization and ComfyUI custom nodes — prompt encoding via the native C++/CUDA Qwen3 TE and I2I source-image encoding via the native FLUX.2 VAE Encoder are zero-Python).
 
 ---
 
@@ -38,9 +38,11 @@ cmake --build /tmp/ferrite-dit-build -j"$(nproc)"
 ```
 
 Build outputs are placed under `<build_dir>/bin/`:
-- `libferrite_dit.so` — Shared library exporting exactly `50` `FDIT_API` C ABI functions.
+- `libferrite_dit.so` — Shared library exporting exactly **`229`** `FDIT_API` C ABI functions across **`11` public headers** (`cuda/include/*.h`).
 - `ferrite_dit_cli` — Standalone zero-Python T2I / I2I / VAE-only CLI (`RFC-2083` PNG & `P6` PPM output).
 - `test_fwht256` — Unit parity & HBM bandwidth benchmark for Regular FWHT-256 ConvRot kernels.
+- `test_samplers` — Unified sampler/scheduler/guidance unit suite (6 samplers · 6 schedulers · CFG-Zero\* / APG / FreSca).
+- `test_optical_v4` — Optical V4.1/V4.2 pipeline & rubric unit suite.
 
 ### Windows 10 / 11 (MSVC 2022 + CUDA 12.8+/13.x)
 
@@ -49,7 +51,7 @@ Build outputs are placed under `<build_dir>/bin/`:
 .\scripts\build_windows.ps1 -Archs "86;120" -Config Release
 ```
 
-Produces `ferrite_dit.dll`, `ferrite_dit_cli.exe`, and `test_fwht256.exe` in the same `bin\Release` directory (no `PATH` changes needed) and verifies `dumpbin /exports` contains exact `50 / 50` `fdit_*` entry points. Optional flags: `-BuildDir <path>`, `-Generator Ninja`, `-CudaVersion 12.8`.
+Produces `ferrite_dit.dll`, `ferrite_dit_cli.exe`, `test_fwht256.exe`, `test_samplers.exe`, and `test_optical_v4.exe` in the same `bin\Release` directory (no `PATH` changes needed) and verifies `dumpbin /exports` contains exact **`229 / 229`** `fdit_*` entry points. Optional flags: `-BuildDir <path>`, `-Generator Ninja`, `-CudaVersion 12.8`.
 
 #### Windows Silicon Tuning Guide (WDDM & ComfyUI)
 
@@ -224,6 +226,14 @@ FDIT_NVFP4_1PASS=1 FDIT_RESIDENT_BLOCKS=8 ./bin/ferrite_dit_cli ...
 | `--vae-gn-alpha <float>` | `1.0` | GroupNorm sync blend factor `[0.0, 1.0]` |
 | `--out-png / --out-ppm` | none | Output RGB8 image path (zero-dep RFC-2083 PNG or P6 PPM) |
 | `--verify-dump <dir>` | none | Verify single-step cosine/RMSE against PyTorch oracle (`meta.txt`, `x.bin`, `txt.bin`, `ref_out.bin`) |
+| `--te-model <path>` | none | Native C++/CUDA Qwen3 TE (`4B` / `8B` / `32B AWQ`); encodes prompts without Python (`--te-only` mode) |
+| `--ref-latent <path> <h> <w>` | none | Reference latent for Ref-KV / reference-conditioned generation |
+| `--dype` (+`--dype-base/-strength/-exp/-reset`) | off | Dynamic y-PE positional scaling |
+| `--untwist <beta>` (+`--untwist-hf`) | `0.0` / `1.0` | Untwist RoPE reference correction |
+| `--nag-scale <float>` | `0.0` | NAG (Normalized Attention Guidance) scale |
+| `--detail-daemon` | off | Detail Daemon high-frequency refinement (`--detail-amount 0.03` default) |
+| `--diff-mask <path>` | none | Diffusion mask for masked editing (implies Euler mode) |
+| `--save-ref-kv <path>` / `--load-ref-kv <path>` | none | Save / load `.fditkv` reference KV bank |
 
 ---
 
@@ -280,13 +290,66 @@ Copy or symlink `comfy_node/` into `<ComfyUI>/custom_nodes/ferrite_dit` (require
 ln -s /path/to/ferrite-dit/comfy_node /path/to/ComfyUI/custom_nodes/ferrite_dit
 ```
 
-Four nodes appear under the **`Ferrite-DiT`** category:
+**`14` nodes** appear under the **`Ferrite-DiT`** category — `4` legacy Local-CUDA nodes plus `10` production nodes spanning Local CUDA and Remote Server SSE backends:
+
+*Local CUDA nodes:*
 1. **`FerriteDiTFlux3SampleStandalone`** — Standalone C++/CUDA `FLUX.2`/`FLUX.3` Euler sampler (`INT8`/`W6A8`/`W4A8`/`NVFP4`, 1-pass NVFP4, Sol/SpargeAttn, FBC, TaylorSeer, `fdit_pinned_ring` streaming).
 2. **`FerriteDiTVAEDecodeCpp`** — Direct zero-cuDNN C++/CUDA Hann-tiled VAE decoder (`~642–1,052 MiB` VRAM at `4K`).
 3. **`FerriteDiTVAEDecodeHannTiled`** — Hann-tiled VAE decoder with selectable `cpp_zero_cudnn` or `pytorch_bf16` backend.
 4. **`FerriteDiTLoraFoldConvRot`** — Single-rotation Regular Hadamard LoRA folding or exact rank-$r$ BF16 bypass.
 
+*Production nodes (Local CUDA + Remote Server SSE):*
+5. **`FerriteRemoteServerConfig`** — Remote `ferrite-server` connection config (URL, Bearer token).
+6. **`FerriteLoadModel`** — Load Model (Remote / Local) with live VRAM reporting.
+7. **`FerriteQwen3TextEncode`** — Native C++/CUDA Qwen3 TE text encoding (`4B` / `8B` / `32B AWQ`).
+8. **`FerriteRefKVAttach`** — Attach `.fditkv` reference KV bank for reference-conditioned generation.
+9. **`FerriteGenerate`** — Generate (T2I / Ref-KV / NAG / DyPE) with SSE step progress & cancel.
+10. **`FerriteEditE1v2c`** — E1-v2c Edit (Inpaint / Outpaint / Attentive Eraser / LanPaint-RF) — **remote-only** (requires a connected `ferrite-server`; runs as an `expand_inpaint` job with SSE progress).
+11. **`FerriteDarkroomFX`** — Darkroom Post-FX (Optical V4.2 chain, binary `/v1/darkroom/render`).
+12. **`FerriteSeedVR2Upscale`** — SeedVR2 `3B` / `7B-sharp` 1-step super-resolution (4K–8K).
+13. **`FerriteAlphaAnything`** — AlphaAnything + MLFE RGBA matting / defringe.
+14. **`FerriteMiniMaxH3Generate`** — MiniMax H3 `20B W4A8` image T2I generation.
+
 Set `FERRITE_DIT_LIB=/path/to/libferrite_dit.so` (or `.dll` on Windows) if the library is built outside `~/.cache/ferrite-dit/cuda-build/bin/` or `cuda/build/bin/`.
+
+---
+
+## Rust Workspace (`studio/Cargo.toml`)
+
+The Rust workspace ships three binaries plus the headless core library:
+
+```bash
+# Build everything (ferrite-studio-core, ferrite-server, ferrite CLI, ferrite-mcp)
+cargo build --manifest-path studio/Cargo.toml --release
+
+# Full workspace gate: fmt + clippy (-D warnings) + tests
+cargo fmt --manifest-path studio/Cargo.toml --check
+cargo clippy --manifest-path studio/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path studio/Cargo.toml
+```
+
+- **`ferrite-server`** — Unified networked server: `/v1/*` HTTP/SSE/WS routes, SHA-256 constant-time Bearer auth, content-addressed `/v1/assets`, single-writer async GPU job queue with mid-step cancellation, binary `/v1/darkroom/render`, safe `/v1/export`, `/v1/mcp` JSON-RPC 2.0 endpoint, and `--serve-ui` static bundle serving.
+- **`ferrite` CLI** — Dual-mode: local CUDA `StudioService` mode or remote `--server /v1/*` mode (`health`, `models`, `generate`, `edit`, `upscale`, `darkroom`, `lora`, `serve`).
+- **`ferrite-mcp`** — Dual-mode MCP server: `--stdio` JSON-RPC 2.0 or the server's `/v1/mcp` endpoint.
+
+> **Wave 6B status:** native CUDA engines supported for MiniMax H3 (`fdit_minimax_h3.cu` / `fdit_minimax_vae.cu`, `20B W4A8` Image T2I), E1-v2c edit ops, Optical V4.2, and AlphaAnything; full Studio/Server wiring for these engines is in progress.
+
+### Studio UI & `--serve-ui`
+
+```bash
+cd studio
+npm ci && npm run build          # Vite production bundle -> studio/dist
+```
+
+Launch the server with the bundled UI:
+
+```bash
+ferrite-server --serve-ui --api-key <Bearer token>
+# Serves the Studio Web UI at http://127.0.0.1:<port>/ with Bearer auth
+# (API key also via FERRITE_API_KEY; SSE/WS use ?token= query auth)
+```
+
+The Studio Web/Tauri v2 UI supports Light/Dark themes, a Server Switcher (Local/Remote), Job Queue drawer with live SSE step progress & mid-step cancel, and responsive layout from `390 px` mobile to `2560 px` ultrawide.
 
 ---
 

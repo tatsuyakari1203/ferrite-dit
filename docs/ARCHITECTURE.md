@@ -1,15 +1,17 @@
 # Ferrite-DiT Architecture
 
-Ferrite-DiT is a standalone, cross-platform C++17 / CUDA 17 inference library and CLI for open-weight FLUX diffusion transformers (`FLUX.2` and `FLUX.3`, with `FLUX.1` planned on the roadmap). Its runtime links **only** `libcudart` and `libcublasLt` — no Python interpreter, no PyTorch, no cuDNN, no zlib/libpng, and no runtime shader compiler are required.
+Ferrite-DiT is a standalone, cross-platform C++17 / CUDA 17 inference library and CLI for open-weight FLUX diffusion transformers (`FLUX.2` and `FLUX.3`, with `FLUX.1` planned on the roadmap), plus native Qwen3 TE, FLUX.2 VAE Encoder + Decoder, SeedVR2 SR, and MiniMax H3 engines. Its runtime links **only** `libcudart` and `libcublasLt` — no Python interpreter, no PyTorch, no cuDNN, no zlib/libpng, and no runtime shader compiler are required.
 
 ## System Overview
+
+Ferrite-DiT is a **4-tier architecture**: the C++/CUDA core (`229` C ABI exports across `11` public headers) → `ferrite-studio-core` (Rust, `229/229` FFI bindings) → `ferrite-server` (`/v1/*` HTTP/SSE/WS) → four first-class clients (Studio Web/Tauri v2 UI, `14` ComfyUI nodes, dual-mode `ferrite` CLI, `ferrite-mcp`).
 
 ```mermaid
 flowchart LR
     subgraph Offline["Stage 1: Conditioning & Optional Quantization"]
-        TE["Text Encoder<br/>(Qwen3-VL-4B / Qwen3-8B)<br/>cached BF16 .bin"]
+        TE["Native C++/CUDA Qwen3 TE<br/>(4B / 8B / 32B AWQ)<br/>or cached BF16 .bin"]
         QUANT["Offline Re-Quantizer<br/>(FWHT-256 ConvRot / SmoothQuant NVFP4)"]
-        IMG["Optional Init Image<br/>VAE Encode -> x0.bin (I2I)"]
+        IMG["Optional Init Image<br/>Native VAE Encoder -> x0.bin (I2I)"]
     end
 
     subgraph Runtime["Zero-Python C++/CUDA Runtime (libferrite_dit.so / .dll)"]
@@ -17,7 +19,7 @@ flowchart LR
         RING["Optional fdit_pinned_ring<br/>Double-Buffered PCIe<br/>Block Streamer (6-8 GB GPUs)"]
         DIT["FditFlux3Engine<br/>(FLUX.2 & FLUX.3 Auto-Detect)<br/>AdaLN + QKNorm+RoPE +<br/>SageAttn-2 / Sol / Sparge +<br/>NVFP4 / W4A8 / W6A8 / INT8 GEMM"]
         EULER["GPU-Resident FP32 Euler Loop<br/>(fdit_euler_step_f32_bf16)<br/>T2I & I2I (denoise in (0,1])"]
-        VAE["FditFlux2Vae<br/>Zero-cuDNN Winograd F(2,3) &<br/>Implicit GEMM Decoder<br/>2D-Hann Tiling + Sync GroupNorm"]
+        VAE["FditFlux2Vae<br/>Native Encoder + Decoder<br/>Zero-cuDNN Winograd F(2,3) & IGEMM<br/>Hann Tiling · 8K O(1) Strip · EXR16"]
         PNG["Parallel Zero-Dep<br/>RFC-2083 PNG / P6 PPM Writer<br/>(Slice-by-8 CRC-32 + Adler-32)"]
     end
 
@@ -81,30 +83,60 @@ The FLUX.2 / FLUX.3 VAE uses 128 latent channels (32 channels × 2×2 patchify w
 
 ## C ABI Stability Contract
 
-`cuda/include/ferrite_dit_api.h` exposes **exactly 50** `extern "C"` `FDIT_API` symbols (`nm -D --defined-only` `ALL_T == 50`, zero leaked internal symbols). All internal fused helpers reside in `namespace fdit_detail` with `FDIT_DETAIL_HIDDEN` (`__attribute__((visibility("hidden")))` on ELF, omitted `__declspec(dllexport)` on Windows PE).
+The public C ABI spans **`11` headers** in `cuda/include/` (`ferrite_dit_api.h`, `fdit_vae_ext.h`, `fdit_darkroom_fx.h`, `fdit_lora_fold.h`, `fdit_optical_v4.h`, `fdit_optical_latents.h`, `fdit_edit_ops.h`, `fdit_seedvr2.h`, `fdit_minimax_h3.h`, `fdit_alpha_decoder.h`, `fdit_samplers.h`) exposing **exactly `229`** `extern "C"` `FDIT_API` symbols (`nm -D --defined-only` `ALL_T == 229`, zero leaked internal symbols). All internal fused helpers reside in `namespace fdit_detail` with `FDIT_DETAIL_HIDDEN` (`__attribute__((visibility("hidden")))` on ELF, omitted `__declspec(dllexport)` on Windows PE).
 
 ## Repository Layout
 
 ```text
 ferrite-dit/
 ├── cuda/
-│   ├── CMakeLists.txt           # Dual/triple-arch CUDA build (links only cudart + cublasLt)
-│   ├── include/ferrite_dit_api.h # 50 exported C ABI entry points
+│   ├── CMakeLists.txt           # Quad-arch CUDA build (links only cudart + cublasLt)
+│   ├── include/                 # 11 public headers · 229 exported C ABI entry points
+│   │   ├── ferrite_dit_api.h    # Core DiT/TE/VAE/sampler API
+│   │   ├── fdit_vae_ext.h       # VAE encoder / EXR / 8K strip extensions
+│   │   ├── fdit_darkroom_fx.h   # Darkroom Post-FX + Optical V4.2 + Despike
+│   │   ├── fdit_lora_fold.h     # ConvRot LoRA folder
+│   │   ├── fdit_optical_v4.h    # Optical V4.1/V4.2 chain & rubric
+│   │   ├── fdit_optical_latents.h # FK Steering / FluxSpace / ConceptAttention latents
+│   │   ├── fdit_edit_ops.h      # E1-v2c Inpaint/Outpaint/Eraser/LanPaint-RF
+│   │   ├── fdit_seedvr2.h       # SeedVR2 3B/7B-sharp 1-step SR
+│   │   ├── fdit_minimax_h3.h    # MiniMax H3 20B W4A8 engine
+│   │   ├── fdit_alpha_decoder.h # AlphaAnything + MLFE matting
+│   │   ├── fdit_samplers.h      # 6 samplers / 6 schedulers / CFG-Zero* / APG / FreSca
+│   │   ├── fdit_pinned_ring.hpp # (internal) double-buffered PCIe block streamer
+│   │   └── fdit_safetensors.hpp # (internal) mmap safetensors loader
 │   ├── src/
 │   │   ├── fdit_convrot_fwht256.cu  # Regular FWHT-256 & triple-fused AdaLN/SwiGLU INT8 quant
 │   │   ├── fdit_flux3_ops.cu        # AdaLN, QKNorm+4D RoPE, FlashAttn-2 BF16, Euler, W4/W6
 │   │   ├── fdit_int8_gemm.cu        # cuBLASLt IMMA INT8 / BF16 GEMM & fused epilogues
 │   │   ├── fdit_nvfp4.cu            # Native sm_120 NVFP4 (W4A4 E2M1 + UE4M3 g16) & speculative S0
 │   │   ├── fdit_sage_attn.cu        # Deterministic INT8 SageAttn-2 + Sol/Sparge + NVFP4 epilogue
-│   │   ├── fdit_flux2_vae.cu        # Zero-cuDNN Winograd/IGEMM Hann-tiled VAE decoder
+│   │   ├── fdit_flux2_vae.cu        # Zero-cuDNN Winograd/IGEMM Hann-tiled VAE decoder + encoder
+│   │   ├── fdit_qwen3_te.cu         # Native zero-Python Qwen3 TE (4B/8B/32B AWQ)
+│   │   ├── fdit_seedvr2.cu          # SeedVR2 DiT (1-step SR)
+│   │   ├── fdit_seedvr2_vae.cu      # SeedVR2 VAE
+│   │   ├── fdit_minimax_h3.cu       # MiniMax H3 20B W4A8 DiT
+│   │   ├── fdit_minimax_vae.cu      # MiniMax H3 24L ViT VAE
+│   │   ├── fdit_darkroom_fx.cu      # Darkroom Post-FX + Optical V4.1/V4.2 + Despike
+│   │   ├── fdit_optical_latents.cu  # FK Steering / FluxSpace / ConceptAttention latents
+│   │   ├── fdit_edit_ops.cu         # E1-v2c edit ops (Inpaint/Outpaint/Eraser/LanPaint)
+│   │   ├── fdit_alpha_decoder.cu    # AlphaAnything + MLFE matting decoder
+│   │   ├── fdit_samplers.cu         # Unified samplers/schedulers/guidance kernels
+│   │   ├── fdit_lora_fold.cpp       # ConvRot LoRA folder runtime
 │   │   └── fdit_flux3_engine.cpp    # Opaque FLUX.2/FLUX.3 runtime, mmap loader, pinned ring
-│   └── tests/
-│       ├── test_fwht256.cu          # FWHT-256 parity & HBM bandwidth benchmark
-│       └── test_flux3_engine.cpp    # Standalone `ferrite_dit_cli` binary
+│   └── tests/                       # test_fwht256, test_samplers, test_optical_v4, ferrite_dit_cli, ...
+├── studio/                      # Rust workspace (studio/Cargo.toml)
+│   ├── crates/
+│   │   ├── ferrite-studio-core/ # 229/229 FFI bindings, RAII CUDA pipeline, ShotStore, tokenizer
+│   │   ├── ferrite-server/      # /v1/* HTTP/SSE/WS server, jobs, assets, Darkroom, MCP, --serve-ui
+│   │   ├── ferrite-cli/         # Dual-mode `ferrite` CLI (local CUDA + remote --server)
+│   │   └── ferrite-mcp/         # Dual-mode ferrite-mcp (--stdio JSON-RPC 2.0)
+│   ├── src/                     # React 19 + TypeScript Studio Web UI (Light/Dark, 390–2560px)
+│   └── src-tauri/               # Tauri v2 desktop shell
+├── comfy_node/                  # 14 ComfyUI nodes (nodes.py) + zero-dep HTTP/SSE client (client.py)
 ├── src/                         # Python bindings, offline quantizers (NVFP4/W4A8/TE), LoRA fold
-├── comfy_node/                  # Opt-in ComfyUI custom nodes (zero core modifications)
 ├── scripts/                     # Windows PowerShell build, 3-stage zero-swap runner
 ├── benchmarks/                  # Step oracle dumper & multi-stage benchmark driver
-├── tests/                       # VRAM leak & determinism stress suite
+├── tests/                       # VRAM leak & determinism stress suite + ComfyUI node tests
 └── docs/                        # Architecture, kernels, build guide, benchmarks, showcase assets
 ```

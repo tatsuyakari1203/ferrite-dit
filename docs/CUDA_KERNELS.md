@@ -1,16 +1,15 @@
 # CUDA Kernels Reference
 
-All CUDA kernels in `cuda/src/` compile cleanly with zero warnings across `sm_80` (Ampere datacenter), `sm_86` (Ampere consumer), and `sm_120` (Blackwell consumer) using C++17 / CUDA 17 with only `CUDA::cudart` and `CUDA::cublasLt`.
+All CUDA kernels in `cuda/src/` compile cleanly with zero warnings across `sm_80` (Ampere datacenter), `sm_86` (Ampere consumer), `sm_89` (Ada), and `sm_120` (Blackwell consumer) using C++17 / CUDA 17 with only `CUDA::cudart` and `CUDA::cublasLt`.
 
-## Static Resource Audit (`cuobjdump -res-usage`, triple-arch `sm_80;86;120`)
+## Static Resource Audit (`cuobjdump -res-usage`, quad-arch `sm_80;86;89;120`)
 
-| Architecture | Target GPUs | Kernel Functions | `STACK:0` | `LOCAL:0` | Notes |
-|---|---|---:|---:|---:|---|
-| `sm_80` | A100-SXM4-40GB / 80GB | `128` | **`128 / 128` (100%)** | **`128 / 128` (100%)** | Zero spills across all kernels |
-| `sm_86` | RTX 3060 / 3080 / 3090 | `128` | **`128 / 128` (100%)** | **`128 / 128` (100%)** | Zero spills across all kernels |
-| `sm_120` | RTX 5060 Ti / 5070 / 5080 / 5090 | `128` | **`122 / 128` (95.3%)** | **`128 / 128` (100%)** | `12/12` GEMM kernels `STACK:0`; `3/4` Sol/SpargeAttn `STACK:0` (CUDA 12.8; only dense/emitted `sage_attn` + `qknorm` use 8–32 B) |
+| Architecture | Target GPUs | Kernel Instances | `LOCAL:0` | Notes |
+|---|---|---:|---:|---|
+| `sm_80;86;89;120` (quad-arch, `5d22da7`) | A100 · RTX 30 / 40 / 50 series | **`1716`** | **`1716 / 1716` (100%)** | Zero local-memory spills across all kernel instances |
+| Historical triple-arch audit (`c0edc7a`, `sm_80;86;120`) | A100 · RTX 30 · RTX 50 | `128` | `128 / 128` (100%) | `STACK:0`: `128/128` on `sm_80` & `sm_86`; `122/128` on `sm_120` (`12/12` GEMM + `3/4` Sol/SpargeAttn `STACK:0`) |
 
-Dynamic symbol table (`nm -D --defined-only libferrite_dit.so`): **exact `50 / 50` `FDIT_API` `T` symbols** (`0` leaked internal symbols), `18` device cubins.
+Dynamic symbol table (`nm -D --defined-only libferrite_dit.so`): **exact `229 / 229` `FDIT_API` `T` symbols** across `11` public headers (`0` leaked internal symbols), `1716 / 1716 LOCAL:0` kernel instances on `sm_80;86;89;120`.
 
 ---
 
@@ -80,3 +79,24 @@ Zero-dependency, deterministic FlashAttention-2 with quantized inner loops (`hea
 - **Persistent Disk-Cached `cuBLASLt` Tuning:** Saves best batched Winograd / `mid.attn_1` algorithms to `vae_lt_v1.txt` (`FDIT_VAE_LT_NO_TUNE=1` skips warmup tuning for lowest cold-start).
 - **Per-Tile CUDA Graph Cache (`FDIT_VAE_CUDA_GRAPH`):** 8-entry LRU graph cache keyed by tile geometry, GroupNorm mode/alpha, output mode, and runtime env signature; warms `cuBLASLt` `algo_cache` eagerly on tile 0, hoists prior-tile `ev_d2h_done` wait outside capture, and automatically accelerates multi-tile 4K decodes (`-114..-119 ms` on RTX 3060 WDDM, `0 B` extra VRAM, 100% bit-exact; unset = auto multi-tile only, `1` = all tiles, `0` = off).
 - **Mode Selection (`FDIT_VAE_CONV_MODE`):** `auto` (default, mixes `wino` + `igemm` per layer shape) | `wino` | `igemm` | `im2col`.
+
+---
+
+## New Kernel Modules (Waves 1–6, `5d22da7`)
+
+Quad-arch build (`sm_80;86;89;120`), exact `229/229` `FDIT_API` exports across `11` public headers, `1716/1716 LOCAL:0`:
+
+| Module | File(s) | Role |
+|---|---|---|
+| `fdit_qwen3_te` | `fdit_qwen3_te.cu` | Native zero-Python Qwen3 TE (`4B` / `8B` / `32B AWQ`; NVFP4/FP8/BF16/W4A8, resident + `<300 MiB` stream) |
+| `fdit_seedvr2` + `fdit_seedvr2_vae` | `fdit_seedvr2.cu`, `fdit_seedvr2_vae.cu` | SeedVR2 `3B` / `7B-sharp` 1-step super-resolution DiT + VAE |
+| `fdit_minimax_h3` + `fdit_minimax_vae` | `fdit_minimax_h3.cu`, `fdit_minimax_vae.cu` | MiniMax H3 `20B W4A8` Image T2I DiT + 24L ViT VAE |
+| `fdit_darkroom_fx` | `fdit_darkroom_fx.cu` | Darkroom Post-FX, Optical V4.1/V4.2 chain, VAE Despike, anti-plastic rubric |
+| `fdit_optical_v4` | (via `fdit_darkroom_fx.cu`, `fdit_optical_v4.h`) | Optical V4.2 3D-Pop finishes & rubric exports |
+| `fdit_optical_latents` | `fdit_optical_latents.cu` | FK Steering, FluxSpace, ConceptAttention latent kernels |
+| `fdit_edit_ops` | `fdit_edit_ops.cu` | E1-v2c Inpaint / Outpaint / Attentive Eraser / LanPaint-RF |
+| `fdit_alpha_decoder` | `fdit_alpha_decoder.cu` | AlphaAnything + MLFE matting decoder (FP16 NHWC) |
+| `fdit_samplers` | `fdit_samplers.cu` | 6 samplers / 6 schedulers / CFG-Zero* / APG / FreSca guidance |
+| `fdit_lora_fold` | `fdit_lora_fold.cpp` | ConvRot LoRA folder runtime |
+
+Plus: **S=4608 token-chunked SwiGLU MLP** scratch (Wave 2B, `kMlpChunkRows=4608` across FLUX.3/FLUX.2 double, single, and Ref-KV blocks; `1024²` stays unchunked, bit-exact), native **VAE encoder**, and **O(1) 8K row-strip** streaming (`0.889 GiB`).

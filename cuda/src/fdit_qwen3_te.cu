@@ -35,6 +35,11 @@
 #include "fdit_pinned_ring.hpp"
 #include "fdit_safetensors.hpp"
 
+#ifdef __linux__
+  #include <sys/mman.h>
+  #include <unistd.h>
+#endif
+
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1506,6 +1511,44 @@ static const fdit::StTensorInfo* find_tensor(const fdit_qwen3_te* te, const std:
     return tensor_bytes_match(it->second) ? &it->second : nullptr;
 }
 
+#ifdef __linux__
+/* Best-effort page-cache eviction of [lo,hi) inside an mmap region. Start is rounded UP
+ * and end rounded DOWN to page boundaries so adjacent unread tensors sharing a boundary
+ * page are never evicted prematurely. */
+static void fdit_madvise_dontneed_range(const void* mmap_base, uint64_t lo, uint64_t hi) {
+    if (!mmap_base || hi <= lo) return;
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    const uint64_t psm = (ps > 0) ? static_cast<uint64_t>(ps) : 4096u;
+    const uint64_t start = ((lo + psm - 1u) / psm) * psm; /* round UP */
+    const uint64_t end   = (hi / psm) * psm;              /* round DOWN */
+    if (end <= start) return;
+    const uint8_t* base_u8 = static_cast<const uint8_t*>(mmap_base);
+    (void)::madvise(reinterpret_cast<void*>(const_cast<uint8_t*>(base_u8 + start)),
+                    static_cast<size_t>(end - start), MADV_DONTNEED);
+}
+
+/* Per-tensor source byte ranges [lo,hi) inside the mmap covered by one resident layer. */
+static void layer_source_ranges(const fdit_qwen3_te* te, const LayerSpec& ls,
+                                std::vector<std::pair<uint64_t, uint64_t>>& out) {
+    out.clear();
+    const auto consider = [&](const std::string& key) {
+        if (key.empty()) return;
+        const auto* ti = find_tensor(te, key);
+        if (!ti || ti->end <= ti->begin) return;
+        out.emplace_back(ti->begin, ti->end);
+    };
+    consider(ls.k_in_norm);
+    consider(ls.k_post_norm);
+    if (ls.has_qk_norm) { consider(ls.k_q_norm); consider(ls.k_k_norm); }
+    const LinearSpec* lps[7] = {&ls.q_proj, &ls.k_proj, &ls.v_proj, &ls.o_proj,
+                                &ls.gate_proj, &ls.up_proj, &ls.down_proj};
+    for (const LinearSpec* lp : lps) {
+        consider(lp->k_w); consider(lp->k_s); consider(lp->k_sch); consider(lp->k_cb);
+        consider(lp->k_inv_smooth); consider(lp->k_bias);
+    }
+}
+#endif
+
 static bool parse_linear_spec(
     const fdit_qwen3_te* te,
     const std::string& stem,
@@ -1971,6 +2014,18 @@ static int32_t load_gpu_resources(fdit_qwen3_te* te) {
                     fdit_qwen3_te_unload(te);
                     return -15;
                 }
+#ifdef __linux__
+                {
+                    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+                    layer_source_ranges(te, te->layers[static_cast<size_t>(i)], ranges);
+                    for (const auto& r : ranges) {
+                        /* Per-tensor range only: never span non-contiguous gaps. */
+                        fdit_madvise_dontneed_range(te->mmap_file.data,
+                                                    te->data_base_off + r.first,
+                                                    te->data_base_off + r.second);
+                    }
+                }
+#endif
             }
         } else {
             for (int32_t i = 0; i < te->info.num_layers_active; ++i) {
@@ -1984,8 +2039,25 @@ static int32_t load_gpu_resources(fdit_qwen3_te* te) {
                     fdit_qwen3_te_unload(te);
                     return -15;
                 }
+#ifdef __linux__
+                {
+                    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+                    layer_source_ranges(te, te->layers[static_cast<size_t>(i)], ranges);
+                    for (const auto& r : ranges) {
+                        /* Per-tensor range only: never span non-contiguous gaps. */
+                        fdit_madvise_dontneed_range(te->mmap_file.data,
+                                                    te->data_base_off + r.first,
+                                                    te->data_base_off + r.second);
+                    }
+                }
+#endif
             }
         }
+#ifdef __linux__
+        /* Full resident upload finished (streaming == false): drop all page-cache pages. */
+        (void)::madvise(const_cast<void*>(static_cast<const void*>(te->mmap_file.data)),
+                        te->mmap_file.size, MADV_DONTNEED);
+#endif
         te->info.active_mode = FDIT_TE_MODE_RESIDENT;
         te->info.weights_vram_bytes = te->total_packed_bytes;
         te->info.pinned_host_bytes = 0;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   attachLibraryApi,
   cancelJobApi,
@@ -121,6 +121,12 @@ export function App() {
 
   const [shots, setShots] = useState<HistoryShot[]>([]);
   const [activeShotId, setActiveShotId] = useState<string | null>(null);
+  // Actual pixel dimensions of the active shot's rendered image, measured from the
+  // displayed blob (server shots may differ from the recipe, e.g. server clamps to
+  // native 1024x1024). Null when no shot is active → HUD falls back to recipe dims.
+  const [activeShotDims, setActiveShotDims] = useState<{ width: number; height: number } | null>(
+    null,
+  );
 
   // Expand / Inpaint brush state
   const [maskBrushRadius, setMaskBrushRadius] = useState(44);
@@ -237,6 +243,52 @@ export function App() {
   // Offline or local dropped images fall back to the CSS-filter preview in DarkroomCanvas.
   const activeShot = shots.find((s) => s.id === activeShotId) ?? null;
   const serverShotId = activeShot?.shotId ?? null;
+
+  // Measure the active shot's real (width, height) from its rendered image so the
+  // EXIF HUD reflects the actual shot instead of a stale recipe preset.
+  const dimsKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const src = gpuGradedUrl ?? afterUrl ?? beforeUrl;
+    const key = activeShot ? `${activeShot.id}|${afterUrl}|${beforeUrl}` : null;
+    // Clear stale measured dims whenever the active shot or its source changes,
+    // so old dimensions never linger while a new image loads or fails.
+    if (dimsKeyRef.current !== key) {
+      dimsKeyRef.current = key;
+      setActiveShotDims(null);
+    }
+    if (!activeShot || !src) return;
+    let cancelled = false;
+    const img = new Image();
+    img.onload = () => {
+      if (cancelled) return;
+      const w = img.naturalWidth;
+      const h = img.naturalHeight;
+      if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+        setActiveShotDims({ width: w, height: h });
+      } else {
+        setActiveShotDims(null);
+      }
+    };
+    img.onerror = () => {
+      if (!cancelled) setActiveShotDims(null);
+    };
+    img.src = src;
+    return () => {
+      cancelled = true;
+      img.onload = null;
+      img.onerror = null;
+    };
+  }, [activeShot, gpuGradedUrl, afterUrl, beforeUrl]);
+
+  // Recipe handed to the canvas/HUD: active shot's real dims when available,
+  // otherwise the live recipe (initial preset stays cleanly in sync with TopBar).
+  const canvasRecipe = useMemo(
+    () =>
+      activeShotDims
+        ? { ...recipe, width: activeShotDims.width, height: activeShotDims.height }
+        : recipe,
+    [recipe, activeShotDims],
+  );
   useEffect(() => {
     if (!online || !serverShotId) {
       if (gpuUrlRef.current) {
@@ -1088,7 +1140,7 @@ export function App() {
         <div className="center-column">
           <DarkroomCanvas
             ref={canvasRef}
-            recipe={recipe}
+            recipe={canvasRecipe}
             beforeUrl={beforeUrl}
             afterUrl={afterUrl}
             sourceLabel={sourceLabel}
