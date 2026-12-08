@@ -126,9 +126,9 @@ class FerriteDiTLoraFoldConvRot:
         import folder_paths
         torch = _torch()
         from src.fold_lora_convrot import fold_loras_inplace_comfy_model
-        from src.lora_bypass_int8 import attach_exact_lora_bypass_comfy
+        from src.lora_bypass_int8 import attach_scoped_lora_bypass_comfy
 
-        if strength_model == 0.0:
+        if abs(float(strength_model)) < 1e-6:
             return (model,)
         lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
         m = model.clone()
@@ -136,8 +136,33 @@ class FerriteDiTLoraFoldConvRot:
         if mode == "hadamard_sr_single_rot":
             fold_loras_inplace_comfy_model(m, [(lora_path, float(strength_model))], device=dev, rounding="stochastic")
         else:
-            attach_exact_lora_bypass_comfy(m, [(lora_path, float(strength_model))], device=dev)
+            attach_scoped_lora_bypass_comfy(m, [(lora_path, float(strength_model))], device=dev)
         return (m,)
+
+
+def _ensure_cpp_vae_vram_headroom(tile_latent: int) -> None:
+    """Release PyTorch allocator slack (and minimal ComfyUI blocks only if needed) before cudaMalloc."""
+    torch = _torch()  # [P0-1] lazy accessor: headless imports/calls never raise NameError.
+    if not torch.cuda.is_available():
+        return
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    # C++ Hann VAE physical footprint: ~594 MiB @ tile<=48, ~920 MiB @ tile<=64, ~1.4 GiB @ tile>64
+    need_mib = 768 if tile_latent <= 48 else (1152 if tile_latent <= 64 else 1664)
+    need_bytes = need_mib * 1024 * 1024
+    try:
+        free_phys, _ = torch.cuda.mem_get_info()
+        if free_phys < need_bytes:
+            try:
+                import comfy.model_management as mm
+
+                mm.free_memory(need_bytes, torch.device("cuda"))
+                mm.soft_empty_cache()
+            except Exception:
+                pass
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 def _decode_vae_cpp_path(
@@ -149,9 +174,11 @@ def _decode_vae_cpp_path(
 
     if lat.ndim != 4 or lat.shape[0] != 1 or lat.shape[1] != 128:
         raise ValueError(f"Expected latent [1, 128, H, W], got {tuple(lat.shape)}")
+    lat_cpu = lat.detach().cpu().contiguous()
+    _ensure_cpp_vae_vram_headroom(int(tile_latent))
     with FditFlux2VaeRunner(vae_path) as cv:
         arr = cv.decode_rgb8(
-            lat.detach().cpu(),
+            lat_cpu,
             tile_latent=int(tile_latent),
             overlap_latent=int(overlap_latent),
             sync_groupnorm=bool(sync_groupnorm),

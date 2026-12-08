@@ -623,6 +623,7 @@ __global__ void q3_qknorm_rope_neox_bf16_kernel(
     const __nv_bfloat16* __restrict__ q_norm_w, /* nullable (Llama/Mistral-3) */
     const __nv_bfloat16* __restrict__ k_norm_w, /* nullable */
     const float* __restrict__ inv_freq,         /* [64], FP64-derived */
+    const float* __restrict__ pos_ids,          /* nullable: [M], custom RoPE position per token */
     int32_t M,
     int32_t q_heads,
     int32_t kv_heads,
@@ -661,7 +662,7 @@ __global__ void q3_qknorm_rope_neox_bf16_kernel(
         x3 = __bfloat162float(__float2bfloat16_rn(x3 * inv * __bfloat162float(nw[lane + 96])));
     }
 
-    const float pos = static_cast<float>(tok);
+    const float pos = (pos_ids != nullptr) ? pos_ids[tok] : static_cast<float>(tok);
     float sn0 = 0.0f, cs0 = 1.0f, sn1 = 0.0f, cs1 = 1.0f;
     __sincosf(pos * inv_freq[lane], &sn0, &cs0);
     __sincosf(pos * inv_freq[lane + 32], &sn1, &cs1);
@@ -1466,10 +1467,13 @@ struct fdit_qwen3_te {
     __nv_bfloat16* d_w_deq = nullptr;      /* FP8 / cc<120 NVFP4 [max_dequant_elems] */
     __nv_bfloat16* d_smooth_tmp = nullptr; /* optional inv_smooth temp for cc<120 NVFP4 */
     uint8_t*       d_mask = nullptr;       /* [M_pad16] optional attn_mask */
+    float*         d_pos_ids = nullptr;    /* [M_pad16] optional custom RoPE position_ids (Qwen3-VL) */
     __nv_bfloat16* d_out_stage = nullptr;  /* [M, out_dim] only when out_is_device==0 */
 
-    /* Reusable CPU staging buffer for embed_tokens lookup (zero realloc across calls) */
+    /* Reusable CPU staging buffers (zero realloc across calls) */
     std::vector<uint8_t> h_embed_stage;
+    std::vector<float>   h_pos_stage;
+    bool                 is_vl = false;
 };
 
 namespace {
@@ -2085,6 +2089,7 @@ static int32_t ensure_scratch(fdit_qwen3_te* te, int32_t seq_len, bool need_out_
     }
 
     size_t off_mask = slot(static_cast<size_t>(cap));
+    size_t off_pos  = slot(static_cast<size_t>(cap) * sizeof(float));
     size_t off_out = 0;
     if (has_out) {
         off_out = slot(static_cast<size_t>(cap) * static_cast<size_t>(te->info.out_dim) * 2u);
@@ -2122,6 +2127,7 @@ static int32_t ensure_scratch(fdit_qwen3_te* te, int32_t seq_len, bool need_out_
     te->d_w_deq      = (te->max_dequant_elems > 0) ? reinterpret_cast<__nv_bfloat16*>(b + off_wdeq) : nullptr;
     te->d_smooth_tmp = te->need_inv_smooth_tmp ? reinterpret_cast<__nv_bfloat16*>(b + off_smtmp) : nullptr;
     te->d_mask       = b + off_mask;
+    te->d_pos_ids    = reinterpret_cast<float*>(b + off_pos);
     te->d_out_stage  = has_out ? reinterpret_cast<__nv_bfloat16*>(b + off_out) : nullptr;
 
     te->info.scratch_vram_bytes = cur + kLtWsBytes + static_cast<size_t>(te->info.head_dim / 2) * sizeof(float);
@@ -2510,6 +2516,7 @@ FDIT_API int32_t fdit_qwen3_te_create(
     te->info.native_nvfp4_hw   = 0;
     const bool is_vl = (find_tensor(te.get(), "visual.patch_embed.proj.weight") != nullptr) ||
                        (find_tensor(te.get(), "model.visual.patch_embed.proj.weight") != nullptr);
+    te->is_vl                  = is_vl;
     te->info.rope_theta        = env_f32_or("FDIT_TE_ROPE_THETA", is_vl ? 5000000.0f : 1000000.0f);
     te->info.rms_norm_eps      = env_f32_or("FDIT_TE_RMS_EPS", 1e-6f);
 
@@ -2634,14 +2641,34 @@ FDIT_API int32_t fdit_qwen3_te_encode_ids(
 
     __nv_bfloat16* d_out = need_out_stage ? te->d_out_stage : static_cast<__nv_bfloat16*>(out_bf16);
 
-    /* Optional attention mask upload (1=valid key, 0=masked pad key). */
+    /* Optional attention mask upload (1=valid key, 0=masked pad key) + Qwen3-VL position_ids
+     * matching transformers 4.57 / ComfyUI Flux3Qwen3VL: (cumsum(mask)-1).masked_fill(mask==0, 1). */
     const uint8_t* d_mask_use = nullptr;
+    const float* d_pos_use = nullptr;
     if (attn_mask_host != nullptr) {
         if (cudaMemcpyAsync(te->d_mask, attn_mask_host, static_cast<size_t>(M),
                             cudaMemcpyHostToDevice, stream) != cudaSuccess) {
             return -23;
         }
         d_mask_use = te->d_mask;
+        if (te->is_vl) {
+            te->h_pos_stage.resize(static_cast<size_t>(M));
+            int32_t csum = 0;
+            for (int32_t t = 0; t < M; ++t) {
+                if (attn_mask_host[t] != 0) {
+                    ++csum;
+                    te->h_pos_stage[static_cast<size_t>(t)] = static_cast<float>(csum - 1);
+                } else {
+                    te->h_pos_stage[static_cast<size_t>(t)] = 1.0f;
+                }
+            }
+            if (cudaMemcpyAsync(te->d_pos_ids, te->h_pos_stage.data(),
+                                static_cast<size_t>(M) * sizeof(float),
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                return -23;
+            }
+            d_pos_use = te->d_pos_ids;
+        }
     }
 
     /* Zero-VRAM CPU mmap embed_tokens lookup + optional GPU Regular FWHT-256 un-rotate. */
@@ -2761,7 +2788,7 @@ FDIT_API int32_t fdit_qwen3_te_encode_ids(
 
         /* 3. Fused QKNorm + 1D Split-Half NeoX RoPE (single launch for Q & K). */
         q3_qknorm_rope_neox_bf16_kernel<<<rope_grid, 128, 0, stream>>>(
-            d_q, d_k, q_nw, k_nw, te->d_inv_freq, M, q_h, kv_h, eps);
+            d_q, d_k, q_nw, k_nw, te->d_inv_freq, d_pos_use, M, q_h, kv_h, eps);
 
         /* 4. Causal GQA FlashAttention-2 (mma.sync.m16n8k16, D=128, zero [M,M] GMEM!). */
         q3_causal_gqa_flash_attn_bf16_kernel<<<fa_grid, 128, 0, stream>>>(
@@ -2890,7 +2917,7 @@ FDIT_API void fdit_qwen3_te_unload(fdit_qwen3_te_t* te) {
     te->scratch_has_out_stage = false;
     te->d_x = te->d_norm = te->d_delta = nullptr;
     te->d_work = te->d_qx = te->d_bsx = te->d_mask = nullptr;
-    te->d_tsx = te->d_alpha_beta = te->d_cta_max = te->d_si8 = nullptr;
+    te->d_tsx = te->d_alpha_beta = te->d_cta_max = te->d_si8 = te->d_pos_ids = nullptr;
     te->d_qi8 = nullptr;
     te->d_scr_i32 = nullptr;
     te->d_w_deq = te->d_smooth_tmp = te->d_out_stage = nullptr;

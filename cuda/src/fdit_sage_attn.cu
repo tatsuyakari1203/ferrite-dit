@@ -2081,7 +2081,7 @@ static cudaError_t launch_sage_attn_impl(
             sage_attn_int8_kernel<true, false, false, false, true><<<g_attn, 256, kSmemSolBytes, stream>>>(
                 qkv, k_i8, k_scale, v_f16, v_head_scale, k_summary, v_summary, k_sim,
                 static_cast<__nv_bfloat16*>(out_bf16), N, N_pad, num_heads, sol_tau, k_sim_thr,
-                nullptr, SageNvfp4Out{}, 0, out_lse_log2);
+                nullptr, SageNvfp4Out{}, 0, out_lse_log2, d_sol_tau);
         } else {
             sage_attn_int8_kernel<false, false, false, false, true><<<g_attn, 256, kSmemDenseBytes, stream>>>(
                 qkv, k_i8, k_scale, v_f16, v_head_scale, nullptr, nullptr, nullptr,

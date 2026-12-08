@@ -1253,10 +1253,10 @@ int main(int argc, char** argv) {
                     cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
                     fdit_flux3_destroy(eng); return 2;
                 }
-                std::vector<uint8_t> hm, hinit, hnoi;
+                std::vector<uint8_t> hm, hinit_diff, hnoi;
                 const size_t mb = static_cast<size_t>(hw) * sizeof(float);
                 if (!read_bin(diff_mask_bin, hm) || hm.size() != mb ||
-                    !read_bin(init_lat_bin, hinit) || hinit.size() != x_bytes) {
+                    !read_bin(init_lat_bin, hinit_diff) || hinit_diff.size() != x_bytes) {
                     fprintf(stderr, "Failed to read --diff-mask (%zu B) or --init-latent\n", mb);
                     free_euler_aux(); cudaStreamDestroy(stream);
                     cudaFree(dx); cudaFree(dtxt); cudaFree(dout);
@@ -1279,7 +1279,7 @@ int main(int argc, char** argv) {
                     fdit_flux3_destroy(eng); return 1;
                 }
                 cudaMemcpyAsync(ddiff_mask, hm.data(), mb, cudaMemcpyHostToDevice, stream);
-                cudaMemcpyAsync(dx_src, hinit.data(), x_bytes, cudaMemcpyHostToDevice, stream);
+                cudaMemcpyAsync(dx_src, hinit_diff.data(), x_bytes, cudaMemcpyHostToDevice, stream);
                 cudaMemcpyAsync(dnoise, hnoi.data(), x_bytes, cudaMemcpyHostToDevice, stream);
                 /* Initialize x_f32 = (1 - sigma0)*x_src + sigma0*eps when diff_mask used at denoise=1.0 too. */
                 if (denoise == 1.0f) {
