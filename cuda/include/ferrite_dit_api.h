@@ -361,6 +361,33 @@ FDIT_API int32_t fdit_flux3_get_fbc_skips(const FditFlux3Engine* engine);
 FDIT_API float   fdit_flux3_get_fbc_last_l1(const FditFlux3Engine* engine);
 FDIT_API int32_t fdit_flux3_get_stats(const FditFlux3Engine* engine, FditFlux3Stats* out_stats);
 
+/* Wave FD-W9: native TaylorSeer + MagCache zero-training multi-step caching.
+ * mode: 0 = OFF (bit-exact zero-overhead), 1 = TAYLOR_SEER (order 1..2 finite-difference
+ * Taylor extrapolation on the final DiT output residual), 2 = MAG_CACHE (magnitude-ratio
+ * adaptive skip calibrated per step). The cache lives in a fixed pre-allocated BF16 ring of
+ * <= 3 latent-sized buffers (zero per-step cudaMalloc, CUDA-Graph safe) and auto-bypasses on
+ * warmup steps, shape/batch change, LanPaint / inpaint-renoise / CFG-Zero* boundaries and the
+ * final step. Invalid args are rejected cleanly (mode clamped to {0,1,2}). */
+#define FDIT_STEP_CACHE_OFF          0
+#define FDIT_STEP_CACHE_TAYLOR_SEER  1
+#define FDIT_STEP_CACHE_MAG_CACHE    2
+
+typedef struct FditStepCacheStats {
+    int32_t mode;            /* effective mode after clamping */
+    int32_t interval;        /* cache cadence (>= 1) */
+    int32_t warmup_steps;    /* steps < warmup always bypass */
+    float   mag_thresh;      /* MagCache magnitude-ratio skip threshold */
+    int64_t applied;         /* forwards where the cache path ran */
+    int64_t bypassed;        /* forwards forced through full forward + history reset */
+    size_t  ring_vram_bytes; /* fixed BF16 ring footprint (0 while OFF / unallocated) */
+} FditStepCacheStats;
+
+FDIT_API void    fdit_flux3_set_step_cache(FditFlux3Engine* engine, int32_t mode, int32_t interval, int32_t warmup_steps, float mag_thresh);
+FDIT_API int32_t fdit_flux3_get_step_cache_stats(const FditFlux3Engine* engine, FditStepCacheStats* out_stats);
+/* Force a step-cache boundary (LanPaint / inpaint-renoise / CFG-Zero* applied outside the
+ * engine): resets the cached residual history + sticky step counter so warmup re-applies. */
+FDIT_API void    fdit_flux3_step_cache_boundary(FditFlux3Engine* engine);
+
 /* Run one full 43-block FLUX.3 denoising step (B=1, no-ref t2i; txt_states cached automatically when reuse_txt != 0!).
  * x_in_bf16 & out_bf16: [1, 128, lat_h, lat_w] on device.
  * txt_bf16: [1, txt_len, 20480] on device (ignored when reuse_txt != 0 and cache valid).

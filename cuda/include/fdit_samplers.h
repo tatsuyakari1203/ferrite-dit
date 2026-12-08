@@ -41,7 +41,9 @@ typedef enum FditSamplerType {
     FDIT_SAMPLER_RES_2S   = 2, /* 2 NFE/step (2T-1) — 2nd-order explicit RK-EI (c2=0.5) */
     FDIT_SAMPLER_ER_SDE   = 3, /* 1 NFE/step — 3rd-order CONST RF ER-SDE (arXiv:2309.06169) */
     FDIT_SAMPLER_GRAD_EST = 4, /* 1 NFE/step — Gradient Estimation (arXiv:2306.04848) */
-    FDIT_SAMPLER_DPMPP_2M = 5  /* 1 NFE/step — DPM-Solver++(2M) parity baseline (arXiv:2211.01095) */
+    FDIT_SAMPLER_DPMPP_2M = 5, /* 1 NFE/step — DPM-Solver++(2M) parity baseline (arXiv:2211.01095) */
+    FDIT_SAMPLER_HEUN_PP  = 6, /* 2 NFE/step — Heun++ 2nd-order predictor-corrector (velocity space) */
+    FDIT_SAMPLER_RES_3S   = 7  /* 1 NFE/step — RES4LYF 3rd-order exponential integrator res_3s */
 } FditSamplerType;
 
 typedef enum FditSchedulerType {
@@ -50,7 +52,8 @@ typedef enum FditSchedulerType {
     FDIT_SCHED_BETA             = 2, /* Generalized Beta(alpha, beta) PPF + flux2 shift */
     FDIT_SCHED_BONG_TANGENT     = 3, /* 1- or 2-stage normalized atan S-curve (RES4LYF) */
     FDIT_SCHED_LINEAR_QUADRATIC = 4, /* Genmo Mochi / ComfyUI C1 linear + quadratic */
-    FDIT_SCHED_KL_OPTIMAL       = 5  /* tan/atan KL-optimal schedule */
+    FDIT_SCHED_KL_OPTIMAL       = 5, /* tan/atan KL-optimal schedule */
+    FDIT_SCHED_GITS             = 6  /* optimal GITS geometric log-space schedule (4..50 steps) */
 } FditSchedulerType;
 
 typedef enum FditNoiseColorMode {
