@@ -41,6 +41,9 @@ pub struct Cli {
     /// MiniMax VAE checkpoint path.
     #[arg(long = "minimax-vae", global = true)]
     pub minimax_vae: Option<PathBuf>,
+    /// MoGe-2 depth checkpoint path (registered into the local service's AuxPaths).
+    #[arg(long, global = true)]
+    pub moge2: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -60,6 +63,7 @@ impl std::fmt::Debug for Cli {
             .field("tokenizer", &self.tokenizer)
             .field("seedvr2_vae", &self.seedvr2_vae)
             .field("minimax_vae", &self.minimax_vae)
+            .field("moge2", &self.moge2)
             .field("command", &self.command)
             .finish()
     }
@@ -82,6 +86,11 @@ pub enum Command {
     Upscale(UpscaleArgs),
     /// Darkroom grade a stored shot.
     Darkroom(DarkroomArgs),
+    /// MoGe-2 metric depth estimate / physical optical bokeh (Wave FD-W10c2).
+    Depth {
+        #[command(subcommand)]
+        cmd: DepthCmd,
+    },
     /// LoRA dry-run / fold.
     Lora {
         #[command(subcommand)]
@@ -97,7 +106,7 @@ pub enum ModelsCmd {
     List,
     /// Load/register a model asset.
     Load {
-        /// Model slot: `dit` (default), `vae`, `te`, `tokenizer`, `library`, `seedvr2_vae`, `minimax_vae`.
+        /// Model slot: `dit` (default), `vae`, `te`, `tokenizer`, `library`, `seedvr2_vae`, `minimax_vae`, or `moge2`.
         #[arg(long, default_value_t = String::from("dit"))]
         kind: String,
         /// Checkpoint path.
@@ -702,4 +711,60 @@ pub struct ServeArgs {
     /// CORS origin (repeatable; empty = allow any).
     #[arg(long = "cors-origin")]
     pub cors_origins: Vec<String>,
+}
+
+/// Wave FD-W10c2 depth modes: MoGe-2 metric depth estimate and physical optical bokeh.
+#[derive(Subcommand, Debug)]
+pub enum DepthCmd {
+    /// Estimate MoGe-2 metric depth (+ optional normal/mask assets) from an input image.
+    Estimate(DepthEstimateArgs),
+    /// Apply physical linear-light optical depth bokeh to an input image.
+    Bokeh(DepthBokehArgs),
+}
+
+#[derive(clap::Args, Debug)]
+pub struct DepthEstimateArgs {
+    /// Input image path (PNG/JPEG/WebP).
+    #[arg(long)]
+    pub input: PathBuf,
+    /// Write the normalized depth preview PNG here.
+    #[arg(short = 'o', long = "output")]
+    pub output: Option<PathBuf>,
+    /// Also request an L2-normal surface-normal PNG asset.
+    #[arg(long)]
+    pub normal: bool,
+    /// Also request a sigmoid confidence-mask PNG asset.
+    #[arg(long)]
+    pub mask: bool,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct DepthBokehArgs {
+    /// Input image path (PNG/JPEG/WebP).
+    #[arg(long)]
+    pub input: PathBuf,
+    /// Write the bokeh preview PNG here.
+    #[arg(short = 'o', long = "output")]
+    pub output: Option<PathBuf>,
+    /// Metric depth plane rendered sharp (m); server default 2.0 when unset.
+    #[arg(long = "focus-depth")]
+    pub focus_depth: Option<f32>,
+    /// Max |CoC| radius in pixels (cap 128); server default 18 when unset.
+    #[arg(long = "aperture-radius-px")]
+    pub aperture_radius_px: Option<f32>,
+    /// CoC slope for depth < focus_depth; server default 18 when unset.
+    #[arg(long = "near-scale")]
+    pub near_scale: Option<f32>,
+    /// CoC slope for depth > focus_depth; server default 24 when unset.
+    #[arg(long = "far-scale")]
+    pub far_scale: Option<f32>,
+    /// Polygonal iris blades; 0 => circular; server default 6 when unset.
+    #[arg(long)]
+    pub blades: Option<i32>,
+    /// Specular boost multiplier; server default 1.5 when unset.
+    #[arg(long = "highlight-gain")]
+    pub highlight_gain: Option<f32>,
+    /// Linear-light luma threshold for the specular boost; server default 0.8 when unset.
+    #[arg(long = "highlight-thresh")]
+    pub highlight_thresh: Option<f32>,
 }

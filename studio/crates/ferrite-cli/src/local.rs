@@ -19,7 +19,9 @@ use crate::cli::{DarkroomFormat, ServeArgs};
 use crate::{CliError, atomic_write};
 
 /// Build a [`StudioService`] wired from the global hardware flags (same wiring as
-/// `ferrite-server`'s own binary).
+/// `ferrite-server`'s own binary). One argument per global hardware flag; the flat
+/// signature mirrors the CLI surface 1:1.
+#[allow(clippy::too_many_arguments)]
 pub fn build_service(
     lib: Option<&Path>,
     models: &[String],
@@ -28,6 +30,7 @@ pub fn build_service(
     tokenizer: Option<&Path>,
     seedvr2_vae: Option<&Path>,
     minimax_vae: Option<&Path>,
+    moge2: Option<&Path>,
 ) -> Result<Arc<StudioService>, CliError> {
     let service = Arc::new(StudioService::new_auto());
     if let Some(lib) = lib {
@@ -61,6 +64,9 @@ pub fn build_service(
     }
     if let Some(p) = minimax_vae {
         service.register_minimax_vae_path(p.display().to_string());
+    }
+    if let Some(p) = moge2 {
+        service.register_moge2_path(p.display().to_string());
     }
     Ok(service)
 }
@@ -116,9 +122,13 @@ pub fn load_model(
             service.register_minimax_vae_path(path_str);
             json!({ "ok": true, "kind": kind })
         }
+        "moge2" => {
+            service.register_moge2_path(path_str);
+            json!({ "ok": true, "kind": kind })
+        }
         other => {
             return Err(CliError::Config(format!(
-                "unknown model kind '{other}' (expected dit|vae|te|tokenizer|library|seedvr2_vae|minimax_vae)"
+                "unknown model kind '{other}' (expected dit|vae|te|tokenizer|library|seedvr2_vae|minimax_vae|moge2)"
             )));
         }
     };
@@ -375,6 +385,7 @@ pub async fn serve(cli: &crate::cli::Cli, args: &ServeArgs) -> Result<Value, Cli
         cli.tokenizer.as_deref(),
         cli.seedvr2_vae.as_deref(),
         cli.minimax_vae.as_deref(),
+        cli.moge2.as_deref(),
     )?;
     let asset_dir = args
         .asset_dir

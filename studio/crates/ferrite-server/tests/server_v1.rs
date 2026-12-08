@@ -616,7 +616,7 @@ async fn mcp_jsonrpc() {
     );
     let rpc = r.json();
     let tools = rpc["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 11, "expected exactly 11 tools");
+    assert_eq!(tools.len(), 13, "expected exactly 13 tools");
     for t in tools {
         assert!(
             t["inputSchema"].is_object(),
@@ -767,8 +767,8 @@ async fn models_load_kinds() {
         r.json()
     );
 
-    // Explicit dit + aux VAE/TE/seedvr2/minimax kinds all report ok.
-    for kind in ["dit", "vae", "te", "seedvr2_vae", "minimax_vae"] {
+    // Explicit dit + aux VAE/TE/seedvr2/minimax/moge2 kinds all report ok.
+    for kind in ["dit", "vae", "te", "seedvr2_vae", "minimax_vae", "moge2"] {
         let r = post_json(
             &env,
             "/v1/models/load",
@@ -1493,3 +1493,183 @@ async fn wave_w7c_zimage_model_and_vae_path_forwarding() {
 
 // Keep `Path` import used for signature clarity in helpers.
 const _: fn(&Path) -> () = |_| ();
+
+// ---------------------------------------------------------------------------
+// Wave FD-W10c2: MoGe-2 depth endpoints (validation, honest offline 503, MCP tools)
+// ---------------------------------------------------------------------------
+
+/// 1x1 transparent PNG (valid image bytes for inline base64 payloads).
+const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w10c2_depth_endpoints_validation_and_offline_503() {
+    let env = TestEnv::new(None, false).await;
+
+    // Missing image source -> 400 on both /v1 and /api aliases (estimate + bokeh).
+    for path in [
+        "/v1/depth/estimate",
+        "/api/depth/estimate",
+        "/v1/depth/bokeh",
+        "/api/depth/bokeh",
+    ] {
+        let r = post_json(&env, path, None, &json!({}));
+        assert_eq!(r.status, 400, "{path}: {:?}", r.json());
+    }
+
+    // Invalid base64 payload -> 400.
+    let r = post_json(
+        &env,
+        "/v1/depth/estimate",
+        None,
+        &json!({ "image_png_b64": "not-base64!!" }),
+    );
+    assert_eq!(r.status, 400, "{:?}", r.json());
+
+    // Malformed sha -> 400; well-formed but unknown sha -> 404.
+    let r = post_json(
+        &env,
+        "/v1/depth/estimate",
+        None,
+        &json!({ "image_sha256": "nope" }),
+    );
+    assert_eq!(r.status, 400, "{:?}", r.json());
+    let r = post_json(
+        &env,
+        "/v1/depth/estimate",
+        None,
+        &json!({ "image_sha256": "a".repeat(64) }),
+    );
+    assert_eq!(r.status, 404, "{:?}", r.json());
+
+    // Offline engine: validation passes first, then an honest 503 (never a panic / 500).
+    let r = post_json(
+        &env,
+        "/v1/depth/estimate",
+        None,
+        &json!({ "image_png_b64": TINY_PNG_B64 }),
+    );
+    assert_eq!(r.status, 503, "{:?}", r.json());
+    assert!(
+        r.json()["error"].as_str().unwrap_or(".").contains("depth")
+            || r.json()["error"]
+                .as_str()
+                .unwrap_or(".")
+                .contains("library"),
+        "offline estimate error must be honest: {:?}",
+        r.json()
+    );
+
+    // Bokeh knob validation happens BEFORE any engine touch: bad aperture/blades -> 400 even offline.
+    let r = post_json(
+        &env,
+        "/v1/depth/bokeh",
+        None,
+        &json!({ "image_png_b64": TINY_PNG_B64, "aperture_radius_px": 200.0 }),
+    );
+    assert_eq!(r.status, 400, "{:?}", r.json());
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap_or(".")
+            .contains("aperture"),
+        "{:?}",
+        r.json()
+    );
+    let r = post_json(
+        &env,
+        "/v1/depth/bokeh",
+        None,
+        &json!({ "image_png_b64": TINY_PNG_B64, "blades": 3 }),
+    );
+    assert_eq!(
+        r.status,
+        400,
+        "degenerate blades must be rejected: {:?}",
+        r.json()
+    );
+    // Nested `config` object (ComfyUI shape) is honoured for validation too.
+    let r = post_json(
+        &env,
+        "/v1/depth/bokeh",
+        None,
+        &json!({ "image_png_b64": TINY_PNG_B64, "config": { "aperture_radius_px": 500.0 } }),
+    );
+    assert_eq!(r.status, 400, "nested config must validate: {:?}", r.json());
+
+    // Valid knobs but offline engine -> honest 503 on bokeh as well.
+    let r = post_json(
+        &env,
+        "/v1/depth/bokeh",
+        None,
+        &json!({ "image_png_b64": TINY_PNG_B64 }),
+    );
+    assert_eq!(r.status, 503, "{:?}", r.json());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w10c2_mcp_depth_tools_listed_and_validated() {
+    let env = TestEnv::new(None, false).await;
+
+    // tools/list advertises both depth tools with strict schemas.
+    let r = post_json(
+        &env,
+        "/v1/mcp",
+        None,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    );
+    let resp = r.json();
+    let tools = resp["result"]["tools"].as_array().expect("tools array");
+    for name in ["ferrite_depth_estimate", "ferrite_depth_bokeh"] {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == Value::String(name.into()))
+            .unwrap_or_else(|| panic!("tool {name} missing from tools/list"));
+        let schema = &tool["inputSchema"];
+        assert_eq!(
+            schema["additionalProperties"],
+            Value::Bool(false),
+            "{name} schema loose"
+        );
+        assert!(
+            schema["anyOf"].is_array(),
+            "{name} schema lacks image-source anyOf"
+        );
+    }
+
+    // Invocation without an image source -> isError content block (strict validation).
+    let r = post_json(
+        &env,
+        "/v1/mcp",
+        None,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                  "params": { "name": "ferrite_depth_estimate", "arguments": {} } }),
+    );
+    assert_eq!(r.json()["result"]["isError"], Value::Bool(true));
+    let resp = r.json();
+    let text = resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error text");
+    assert!(
+        text.contains("image"),
+        "missing-image error must mention image: {text}"
+    );
+
+    // Degenerate blades rejected through the MCP surface too.
+    let r = post_json(
+        &env,
+        "/v1/mcp",
+        None,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                  "params": { "name": "ferrite_depth_bokeh",
+                              "arguments": { "image_png_b64": TINY_PNG_B64, "blades": 3 } } }),
+    );
+    assert_eq!(r.json()["result"]["isError"], Value::Bool(true));
+    let resp = r.json();
+    let text = resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error text");
+    assert!(
+        text.contains("blades"),
+        "blades error must mention blades: {text}"
+    );
+}

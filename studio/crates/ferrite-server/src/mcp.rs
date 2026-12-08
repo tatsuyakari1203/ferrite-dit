@@ -93,8 +93,8 @@ pub fn handle_rpc(state: &ServerState, req: &Value) -> (axum::http::StatusCode, 
     }
 }
 
-/// The crisp tools advertised by `tools/list` (Wave FD-W6c-v2 adds the three image tools).
-const TOOL_NAMES: [&str; 11] = [
+/// The crisp tools advertised by `tools/list` (Wave FD-W10c2 adds the two MoGe-2 depth tools).
+const TOOL_NAMES: [&str; 13] = [
     "ferrite_health",
     "ferrite_list_models",
     "ferrite_generate",
@@ -103,6 +103,8 @@ const TOOL_NAMES: [&str; 11] = [
     "ferrite_upscale",
     "ferrite_upscale_image",
     "ferrite_darkroom",
+    "ferrite_depth_estimate",
+    "ferrite_depth_bokeh",
     "ferrite_job_status",
     "ferrite_job_cancel",
     "ferrite_unload_models",
@@ -266,6 +268,55 @@ fn tool_defs() -> Value {
                     "format": { "type": "string", "enum": ["png", "jpeg", "webp"] }
                 },
                 "required": ["shot_id", "request"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ferrite_depth_estimate",
+            "description": "Run MoGe-2 monocular metric depth estimation on an image (asset SHA or inline base64 PNG); stores depth/normal/mask PNG assets and returns their SHAs plus stats.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "image_sha256": { "type": "string", "description": "Uploaded-asset SHA key of the input image" },
+                    "image_png_b64": { "type": "string", "description": "Inline base64-encoded input image" },
+                    "image_bytes_b64": { "type": "string", "description": "Alias of image_png_b64" },
+                    "want_normal_png": { "type": "boolean", "description": "Also store an L2-normal PNG asset" },
+                    "want_mask_png": { "type": "boolean", "description": "Also store a sigmoid confidence-mask PNG asset" }
+                },
+                "anyOf": [
+                    { "required": ["image_sha256"] },
+                    { "required": ["image_png_b64"] },
+                    { "required": ["image_bytes_b64"] }
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ferrite_depth_bokeh",
+            "description": "Apply physical linear-light optical depth bokeh (signed-CoC polygonal iris) to an image; chains a MoGe-2 estimate first unless depth_sha256 supplies an explicit metric depth plane. Returns shot_id, stats, and stored asset SHAs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "image_sha256": { "type": "string" },
+                    "image_png_b64": { "type": "string" },
+                    "image_bytes_b64": { "type": "string" },
+                    "depth_sha256": { "type": "string", "description": "Raw little-endian f32 metric depth plane asset ([H, W])" },
+                    "focus_depth": { "type": "number" },
+                    "aperture_radius_px": { "type": "number" },
+                    "near_scale": { "type": "number" },
+                    "far_scale": { "type": "number" },
+                    "blades": { "type": "integer" },
+                    "highlight_gain": { "type": "number" },
+                    "highlight_thresh": { "type": "number" },
+                    "cats_eye": { "anyOf": [ { "type": "boolean" }, { "type": "integer" } ] },
+                    "input_is_srgb": { "anyOf": [ { "type": "boolean" }, { "type": "integer" } ] },
+                    "output_as_srgb": { "anyOf": [ { "type": "boolean" }, { "type": "integer" } ] }
+                },
+                "anyOf": [
+                    { "required": ["image_sha256"] },
+                    { "required": ["image_png_b64"] },
+                    { "required": ["image_bytes_b64"] }
+                ],
                 "additionalProperties": false
             }
         },
@@ -484,6 +535,20 @@ fn call_tool(state: &ServerState, name: &str, args: &Value) -> Result<String, St
         "ferrite_unload_models" => {
             state.service.unload_models();
             Ok("all models unloaded".into())
+        }
+        // Wave FD-W10c2: MoGe-2 depth estimate / physical optical bokeh share the HTTP handler
+        // cores (identical validation + AssetStore wiring as POST /v1/depth/*).
+        "ferrite_depth_estimate" => {
+            let body: crate::DepthEstimateBody =
+                serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+            let v = crate::depth_estimate_core(state, &body).map_err(|e| e.to_string())?;
+            serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
+        }
+        "ferrite_depth_bokeh" => {
+            let body: crate::DepthBokehBody =
+                serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+            let v = crate::depth_bokeh_core(state, &body).map_err(|e| e.to_string())?;
+            serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown tool: {other}")),
     }

@@ -10,8 +10,9 @@ use clap::Parser;
 use serde_json::Value;
 
 use ferrite_cli::cli::{
-    AlphaModeArg, Cli, ColorFixArg, Command, EditModeArg, GenArgs, GuidanceModeArg, LoraCmd,
-    ModelsCmd, SamplerArg, ScheduleArg, StepCacheArg, UpscaleArgs,
+    AlphaModeArg, Cli, ColorFixArg, Command, DepthBokehArgs, DepthCmd, DepthEstimateArgs,
+    EditModeArg, GenArgs, GuidanceModeArg, LoraCmd, ModelsCmd, SamplerArg, ScheduleArg,
+    StepCacheArg, UpscaleArgs,
 };
 use ferrite_cli::{
     CliError, RecipeArgs, build_recipe, dispatch_generate, generate_job_body, run,
@@ -121,6 +122,7 @@ fn cli(server: Option<String>, api_key: Option<String>, command: Command) -> Cli
         tokenizer: None,
         seedvr2_vae: None,
         minimax_vae: None,
+        moge2: None,
         command,
     }
 }
@@ -761,4 +763,190 @@ async fn zimage_vae_path_forwarded_in_dispatch_generate() {
         remote_value.get("status").and_then(Value::as_str),
         Some("completed")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-W10c2: ferrite depth (estimate/bokeh) arg parsing + offline handling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wave_w10c2_depth_subcommand_args_parse() {
+    let cli = Cli::try_parse_from([
+        "ferrite",
+        "--moge2",
+        "/tmp/moge2_vits_fp16.safetensors",
+        "depth",
+        "estimate",
+        "--input",
+        "/tmp/a.png",
+        "--output",
+        "/tmp/d.png",
+        "--normal",
+    ])
+    .expect("parse depth estimate");
+    assert_eq!(
+        cli.moge2.as_deref(),
+        Some(Path::new("/tmp/moge2_vits_fp16.safetensors"))
+    );
+    match &cli.command {
+        Command::Depth {
+            cmd: DepthCmd::Estimate(a),
+        } => {
+            assert_eq!(a.input, PathBuf::from("/tmp/a.png"));
+            assert_eq!(a.output.as_deref(), Some(Path::new("/tmp/d.png")));
+            assert!(a.normal && !a.mask);
+        }
+        other => panic!("expected depth estimate command: {other:?}"),
+    }
+
+    let cli = Cli::try_parse_from([
+        "ferrite",
+        "depth",
+        "bokeh",
+        "--input",
+        "/tmp/a.png",
+        "--focus-depth",
+        "3.5",
+        "--aperture-radius-px",
+        "24",
+        "--blades",
+        "8",
+    ])
+    .expect("parse depth bokeh");
+    match &cli.command {
+        Command::Depth {
+            cmd: DepthCmd::Bokeh(a),
+        } => {
+            assert_eq!(a.focus_depth, Some(3.5));
+            assert_eq!(a.aperture_radius_px, Some(24.0));
+            assert_eq!(a.blades, Some(8));
+            assert!(a.near_scale.is_none() && a.far_scale.is_none());
+        }
+        other => panic!("expected depth bokeh command: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w10c2_depth_local_offline_and_models_load_moge2() {
+    // models load --kind moge2 registers the checkpoint into the local service.
+    let value = run(cli(
+        None,
+        None,
+        Command::Models {
+            cmd: ModelsCmd::Load {
+                kind: "moge2".to_string(),
+                path: PathBuf::from("/tmp/moge2_vits_fp16.safetensors"),
+                id: None,
+            },
+        },
+    ))
+    .await
+    .expect("models load moge2 locally");
+    assert_eq!(value.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(value.get("kind").and_then(Value::as_str), Some("moge2"));
+
+    // Local depth estimate without a live engine fails honestly (offline -> 503-class error).
+    let (_guard, png_path) = write_temp_file("depth-local-input.png", &tiny_png());
+    let err = run(cli(
+        None,
+        None,
+        Command::Depth {
+            cmd: DepthCmd::Estimate(DepthEstimateArgs {
+                input: png_path.clone(),
+                output: None,
+                normal: false,
+                mask: false,
+            }),
+        },
+    ))
+    .await
+    .expect_err("offline depth estimate must fail");
+    assert!(err.to_string().contains("depth"), "{err}");
+
+    // Degenerate blades are rejected as a config error before any engine touch.
+    let err = run(cli(
+        None,
+        None,
+        Command::Depth {
+            cmd: DepthCmd::Bokeh(DepthBokehArgs {
+                input: png_path,
+                output: None,
+                focus_depth: None,
+                aperture_radius_px: None,
+                near_scale: None,
+                far_scale: None,
+                blades: Some(3),
+                highlight_gain: None,
+                highlight_thresh: None,
+            }),
+        },
+    ))
+    .await
+    .expect_err("bad blades must fail locally");
+    assert!(err.to_string().contains("blades"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w10c2_depth_remote_offline_503_and_moge2_load() {
+    let env = TestEnv::new(None).await;
+    let (_guard, png_path) = write_temp_file("depth-remote-input.png", &tiny_png());
+
+    // Remote estimate against an offline server -> honest HTTP 503 with the server message.
+    let err = run(cli(
+        Some(env.url()),
+        None,
+        Command::Depth {
+            cmd: DepthCmd::Estimate(DepthEstimateArgs {
+                input: png_path.clone(),
+                output: None,
+                normal: false,
+                mask: false,
+            }),
+        },
+    ))
+    .await
+    .expect_err("offline remote depth must fail");
+    match err {
+        CliError::Http { status, message } => {
+            assert_eq!(status, 503, "{message}");
+            assert!(
+                message.contains("depth") || message.contains("library"),
+                "{message}"
+            );
+        }
+        other => panic!("expected Http 503, got {other:?}"),
+    }
+
+    // Remote bokeh knob validation rides through the server too (400 on degenerate blades).
+    let err = run(cli(
+        Some(env.url()),
+        None,
+        Command::Depth {
+            cmd: DepthCmd::Bokeh(DepthBokehArgs {
+                input: png_path,
+                output: None,
+                focus_depth: None,
+                aperture_radius_px: None,
+                near_scale: None,
+                far_scale: None,
+                blades: Some(2),
+                highlight_gain: None,
+                highlight_thresh: None,
+            }),
+        },
+    ))
+    .await
+    .expect_err("bad blades remotely must fail");
+    match err {
+        CliError::Http { status, .. } => assert_eq!(status, 400),
+        other => panic!("expected Http 400, got {other:?}"),
+    }
+
+    // Server-side models/load kind=moge2 registers cleanly over HTTP.
+    let client = ferrite_cli::remote::RemoteClient::new(&env.url(), None).expect("client");
+    let v = client
+        .load_model("moge2", Path::new("/tmp/moge2_vits_fp16.safetensors"), None)
+        .await
+        .expect("remote models load moge2");
+    assert_eq!(v.get("ok").and_then(Value::as_bool), Some(true));
 }

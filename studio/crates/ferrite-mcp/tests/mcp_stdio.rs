@@ -187,7 +187,7 @@ async fn local_stdio_e2e() {
     assert_eq!(out[1]["result"], json!({}));
 
     let tools = out[2]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 11, "expected exactly 11 tools");
+    assert_eq!(tools.len(), 13, "expected exactly 13 tools");
     for t in tools {
         let name = t["name"].as_str().expect("tool name");
         assert!(name.starts_with("ferrite_"), "tool {name} not ferrite_*");
@@ -494,7 +494,7 @@ async fn remote_stdio_open_server() {
         json!("ferrite-server")
     );
     let tools = out[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 13);
     assert_eq!(out[2]["result"]["isError"], json!(false));
     assert_eq!(out[3]["result"]["isError"], json!(false));
     let text = out[3]["result"]["content"][0]["text"]
@@ -540,4 +540,74 @@ async fn remote_stdio_protected_server() {
     assert_eq!(out[0]["error"]["code"], json!(-32000));
     let msg = out[0]["error"]["message"].as_str().expect("message");
     assert!(!msg.contains(key), "api key leaked in error: {msg}");
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-W10c2: MoGe-2 depth MCP tools over stdio (listing + strict validation)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave_w10c2_depth_tools_listed_and_validated() {
+    let dir = temp_dir("ferrite-mcp-test-depth");
+    let cli = Cli::try_parse_from([
+        "ferrite-mcp",
+        "--asset-dir",
+        dir.to_str().expect("utf8 dir"),
+    ])
+    .expect("parse cli");
+    let backend = McpBackend::Local(build_local_state(&cli).expect("local state"));
+
+    const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let inputs = vec![
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        // Missing image source -> strict validation error content block.
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "ferrite_depth_estimate", "arguments": {} } }),
+        // Degenerate blades rejected before any engine touch.
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "ferrite_depth_bokeh",
+                            "arguments": { "image_png_b64": TINY_PNG_B64, "blades": 3 } } }),
+    ];
+    let out = run_stdio(backend, &inputs, "").await;
+
+    // initialize + tools/list + 2 tool calls = 4 lines.
+    assert_eq!(out.len(), 4, "unexpected stdout lines: {out:#?}");
+
+    let tools = out[1]["result"]["tools"].as_array().expect("tools array");
+    for name in ["ferrite_depth_estimate", "ferrite_depth_bokeh"] {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == json!(name))
+            .unwrap_or_else(|| panic!("tool {name} missing from tools/list"));
+        assert_eq!(
+            tool["inputSchema"]["additionalProperties"],
+            json!(false),
+            "{name} schema must be strict"
+        );
+        assert!(
+            tool["inputSchema"]["anyOf"].is_array(),
+            "{name} schema lacks image-source anyOf"
+        );
+    }
+
+    assert_eq!(out[2]["id"], json!(3));
+    assert_eq!(out[2]["result"]["isError"], json!(true));
+    let text = out[2]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error text");
+    assert!(
+        text.contains("image"),
+        "missing-image error must mention image: {text}"
+    );
+
+    assert_eq!(out[3]["id"], json!(4));
+    assert_eq!(out[3]["result"]["isError"], json!(true));
+    let text = out[3]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error text");
+    assert!(
+        text.contains("blades"),
+        "blades error must mention blades: {text}"
+    );
 }

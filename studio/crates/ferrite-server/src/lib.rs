@@ -25,7 +25,10 @@ use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use ferrite_studio_core::pipeline::SeedVr2UpscaleOptRequest;
+use ferrite_studio_core::pipeline::{
+    DepthBokehRequest, DepthEstimateRequest, SeedVr2UpscaleOptRequest, depth_stats,
+    normalize_depth_to_rgb8,
+};
 use ferrite_studio_core::shot_store::{encode_jpeg_rgb8, encode_png_rgb8, encode_webp_rgb8};
 use ferrite_studio_core::{
     ClassifyRequest, DarkroomPreviewRequest, ExportFormat, ExportImageRequest, LoraDryRunRequest,
@@ -112,6 +115,9 @@ pub enum ApiError {
     Unauthorized,
     #[error("payload too large")]
     PayloadTooLarge,
+    /// The depth engine / MoGe-2 checkpoint is not available (offline server): honest 503.
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
     #[error("{0}")]
     Internal(String),
 }
@@ -137,6 +143,7 @@ impl IntoResponse for ApiError {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "payload too large".to_string(),
             ),
+            ApiError::ServiceUnavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
             ApiError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
         };
         (status, Json(serde_json::json!({ "error": msg }))).into_response()
@@ -171,6 +178,9 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/darkroom/render", post(darkroom_render))
         .route("/v1/shots", get(list_shots))
         .route("/v1/shots/{id}/image", get(shot_image))
+        // Wave FD-W10c2: MoGe-2 metric depth estimate + physical optical bokeh
+        .route("/v1/depth/estimate", post(depth_estimate))
+        .route("/v1/depth/bokeh", post(depth_bokeh))
         // lora + export
         .route("/v1/lora/dry-run", post(lora_dry_run))
         .route("/v1/lora/fold", post(lora_fold))
@@ -183,6 +193,8 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/classify", post(classify_files))
         .route("/api/generate", post(generate_sync))
         .route("/api/darkroom/preview", post(darkroom_preview))
+        .route("/api/depth/estimate", post(depth_estimate))
+        .route("/api/depth/bokeh", post(depth_bokeh))
         .route("/api/lora/dry-run", post(lora_dry_run))
         .route("/api/lora/fold", post(lora_fold))
         .route("/api/recipe/export", post(recipe_export))
@@ -376,7 +388,7 @@ struct LoadModelBody {
     id: String,
     path: String,
     /// Model slot to attach: `dit` (default), `vae`, `te`, `tokenizer`, `library`,
-    /// `seedvr2_vae`, or `minimax_vae`.
+    /// `seedvr2_vae`, `minimax_vae`, or `moge2` (MoGe-2 depth checkpoint).
     #[serde(default)]
     kind: Option<String>,
 }
@@ -423,8 +435,13 @@ async fn load_model(
                 st.service.register_minimax_vae_path(path);
                 Ok(serde_json::json!({ "ok": true, "kind": kind }))
             }
+            "moge2" => {
+                reject_parent_dir("path", &path)?;
+                st.service.register_moge2_path(path);
+                Ok(serde_json::json!({ "ok": true, "kind": kind }))
+            }
             other => Err(ApiError::BadRequest(format!(
-                "unknown model kind '{other}' (expected dit|vae|te|tokenizer|library|seedvr2_vae|minimax_vae)"
+                "unknown model kind '{other}' (expected dit|vae|te|tokenizer|library|seedvr2_vae|minimax_vae|moge2)"
             ))),
         }
     })
@@ -443,6 +460,445 @@ async fn unload_models(
     })
     .await
     .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+    Ok(Json(v))
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-W10c2: MoGe-2 depth estimate + physical optical bokeh
+// ---------------------------------------------------------------------------
+
+/// Map a depth-pipeline [`ServiceError`] onto HTTP semantics: client mistakes are 400s; an
+/// offline engine / missing MoGe-2 checkpoint is an honest 503 (`ServiceUnavailable`).
+fn map_depth_error(e: ServiceError) -> ApiError {
+    match e {
+        ServiceError::InvalidRequest(m) => ApiError::BadRequest(m),
+        ServiceError::Engine(m) | ServiceError::MissingAsset(m) => ApiError::ServiceUnavailable(m),
+        other => ApiError::Internal(other.to_string()),
+    }
+}
+
+/// Decode an inline base64 image payload (standard alphabet, whitespace tolerated).
+fn decode_b64_image(b64: &str) -> Result<Vec<u8>, ApiError> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| ApiError::BadRequest(format!("base64 image decode failed: {e}")))
+}
+
+/// Resolve input image bytes from either an AssetStore SHA key or an inline base64 payload.
+fn resolve_depth_image_bytes(
+    assets: &AssetStore,
+    image_sha256: Option<String>,
+    image_png_b64: Option<String>,
+    image_bytes_b64: Option<String>,
+) -> Result<Vec<u8>, ApiError> {
+    if let Some(sha) = image_sha256.as_deref() {
+        if !crate::assets::is_valid_sha256(sha) {
+            return Err(ApiError::BadRequest(format!(
+                "invalid image_sha256 '{sha}'"
+            )));
+        }
+        let (bytes, _) = assets
+            .get(sha)
+            .ok_or_else(|| ApiError::NotFound(format!("asset {sha} not found")))?;
+        return Ok(bytes);
+    }
+    let b64 = image_png_b64
+        .as_deref()
+        .or(image_bytes_b64.as_deref())
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "depth request requires image_sha256 or inline image_png_b64/image_bytes_b64"
+                    .to_string(),
+            )
+        })?;
+    decode_b64_image(b64)
+}
+
+/// `POST /v1/depth/estimate` body: asset-SHA or inline-base64 image plus optional output flags.
+#[derive(Deserialize)]
+pub(crate) struct DepthEstimateBody {
+    #[serde(default)]
+    pub image_sha256: Option<String>,
+    #[serde(default)]
+    pub image_png_b64: Option<String>,
+    #[serde(default)]
+    pub image_bytes_b64: Option<String>,
+    #[serde(default = "default_true")]
+    pub want_normal_png: bool,
+    #[serde(default = "default_true")]
+    pub want_mask_png: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Run the real MoGe-2 depth estimate and store depth/normal/mask PNGs in the [`AssetStore`].
+pub(crate) fn depth_estimate_core(
+    state: &ServerState,
+    body: &DepthEstimateBody,
+) -> Result<serde_json::Value, ApiError> {
+    let input_bytes = resolve_depth_image_bytes(
+        &state.assets,
+        body.image_sha256.clone(),
+        body.image_png_b64.clone(),
+        body.image_bytes_b64.clone(),
+    )?;
+    let req = DepthEstimateRequest {
+        input_bytes,
+        want_normal_png: body.want_normal_png,
+        want_mask_png: body.want_mask_png,
+    };
+    let resp = state
+        .service
+        .depth_estimate(&req)
+        .map_err(map_depth_error)?;
+    let mut out = serde_json::json!({
+        "ok": true,
+        "kind": "depth_estimate",
+        "tag": "moge2",
+        "width": resp.width,
+        "height": resp.height,
+        "elapsed_ms": resp.elapsed_ms,
+        "min_depth_m": resp.min_depth_m,
+        "max_depth_m": resp.max_depth_m,
+        "median_depth_m": resp.median_depth_m,
+        "preview_png_b64": resp.preview_png_b64,
+    });
+    // Metric depth plane -> normalized gray PNG asset (ComfyUI nodes download it by SHA).
+    let gray = normalize_depth_to_rgb8(&resp.depth_f32, resp.min_depth_m, resp.max_depth_m);
+    let png = encode_png_rgb8(&gray, resp.width, resp.height)
+        .map_err(|e| ApiError::Internal(format!("depth PNG encode failed: {e}")))?;
+    let meta = state
+        .assets
+        .put(&png, "image/png")
+        .map_err(|e| ApiError::Internal(format!("asset store put failed: {e}")))?;
+    out["depth_asset_sha256"] = serde_json::json!(meta.sha256);
+    if let Some(b64) = resp.normal_png_b64.as_deref() {
+        let bytes = decode_b64_image(b64)?;
+        let meta = state
+            .assets
+            .put(&bytes, "image/png")
+            .map_err(|e| ApiError::Internal(format!("asset store put failed: {e}")))?;
+        out["normal_asset_sha256"] = serde_json::json!(meta.sha256);
+    }
+    if let Some(b64) = resp.mask_png_b64.as_deref() {
+        let bytes = decode_b64_image(b64)?;
+        let meta = state
+            .assets
+            .put(&bytes, "image/png")
+            .map_err(|e| ApiError::Internal(format!("asset store put failed: {e}")))?;
+        out["mask_asset_sha256"] = serde_json::json!(meta.sha256);
+    }
+    Ok(out)
+}
+
+async fn depth_estimate(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<DepthEstimateBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let v = tokio::task::spawn_blocking(move || depth_estimate_core(&st, &body))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(Json(v))
+}
+
+/// Accept JSON booleans *or* integers `0`/`1` (some ComfyUI-style payloads send int flags);
+/// reject anything else so malformed knobs fail closed instead of silently coercing.
+fn lenient_opt_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct LenientBool;
+    impl serde::de::Visitor<'_> for LenientBool {
+        type Value = Option<bool>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a boolean or integer 0/1")
+        }
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            match v {
+                0 => Ok(Some(false)),
+                1 => Ok(Some(true)),
+                _ => Err(E::custom(format!("expected boolean or 0/1, got {v}"))),
+            }
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            match v {
+                0 => Ok(Some(false)),
+                1 => Ok(Some(true)),
+                _ => Err(E::custom(format!("expected boolean or 0/1, got {v}"))),
+            }
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(LenientBool)
+}
+
+/// Optional bokeh knob overrides; nested `config` object wins over flat top-level fields.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct DepthBokehKnobs {
+    pub focus_depth: Option<f32>,
+    pub aperture_radius_px: Option<f32>,
+    pub near_scale: Option<f32>,
+    pub far_scale: Option<f32>,
+    pub blades: Option<i32>,
+    pub highlight_gain: Option<f32>,
+    pub highlight_thresh: Option<f32>,
+    #[serde(default, deserialize_with = "lenient_opt_bool")]
+    pub cats_eye: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt_bool")]
+    pub input_is_srgb: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_opt_bool")]
+    pub output_as_srgb: Option<bool>,
+}
+
+/// Resolved bokeh knobs with the physical defaults from `FerriteDepthBokeh` INPUT_TYPES.
+pub(crate) struct ResolvedBokehKnobs {
+    pub focus_depth: f32,
+    pub aperture_radius_px: f32,
+    pub near_scale: f32,
+    pub far_scale: f32,
+    pub blades: i32,
+    pub highlight_gain: f32,
+    pub highlight_thresh: f32,
+    pub cats_eye: bool,
+    pub input_is_srgb: bool,
+    pub output_as_srgb: bool,
+}
+
+impl ResolvedBokehKnobs {
+    fn resolve(config: Option<&DepthBokehKnobs>, flat: &DepthBokehKnobs) -> Self {
+        let pickf = |a: Option<f32>, b: Option<f32>, d: f32| a.or(b).unwrap_or(d);
+        let cfg = config;
+        Self {
+            focus_depth: pickf(cfg.and_then(|c| c.focus_depth), flat.focus_depth, 2.0),
+            aperture_radius_px: pickf(
+                cfg.and_then(|c| c.aperture_radius_px),
+                flat.aperture_radius_px,
+                18.0,
+            ),
+            near_scale: pickf(cfg.and_then(|c| c.near_scale), flat.near_scale, 18.0),
+            far_scale: pickf(cfg.and_then(|c| c.far_scale), flat.far_scale, 24.0),
+            blades: cfg.and_then(|c| c.blades).or(flat.blades).unwrap_or(6),
+            highlight_gain: pickf(cfg.and_then(|c| c.highlight_gain), flat.highlight_gain, 1.5),
+            highlight_thresh: pickf(
+                cfg.and_then(|c| c.highlight_thresh),
+                flat.highlight_thresh,
+                0.8,
+            ),
+            cats_eye: cfg
+                .and_then(|c| c.cats_eye)
+                .or(flat.cats_eye)
+                .unwrap_or(true),
+            input_is_srgb: cfg
+                .and_then(|c| c.input_is_srgb)
+                .or(flat.input_is_srgb)
+                .unwrap_or(true),
+            output_as_srgb: cfg
+                .and_then(|c| c.output_as_srgb)
+                .or(flat.output_as_srgb)
+                .unwrap_or(true),
+        }
+    }
+}
+
+/// `POST /v1/depth/bokeh` body (ComfyUI sends a nested `config`; CLI/MCP may send flat knobs).
+#[derive(Deserialize)]
+pub(crate) struct DepthBokehBody {
+    #[serde(default)]
+    pub image_sha256: Option<String>,
+    #[serde(default)]
+    pub image_png_b64: Option<String>,
+    #[serde(default)]
+    pub image_bytes_b64: Option<String>,
+    /// Raw little-endian f32 metric depth plane asset ([H, W] row-major); MoGe-2 infers when absent.
+    #[serde(default)]
+    pub depth_sha256: Option<String>,
+    #[serde(default)]
+    pub config: Option<DepthBokehKnobs>,
+    #[serde(flatten)]
+    pub knobs: DepthBokehKnobs,
+}
+
+/// Exact signed-CoC formula from `cuda/include/fdit_depth.h` / `fdit_depth_bokeh.cu`:
+/// `coc = clamp((depth - focus_depth) / max(depth, 1e-4) * scale, -max_r, +max_r)` with
+/// `scale = near_scale` when `depth < focus_depth`, else `far_scale`; non-finite depth
+/// contributes zero CoC (kernel contract).
+fn coc_of(depth: f32, k: &ResolvedBokehKnobs) -> f32 {
+    if !depth.is_finite() {
+        return 0.0;
+    }
+    let dd = depth.max(1e-4);
+    let scale = if depth < k.focus_depth {
+        k.near_scale
+    } else {
+        k.far_scale
+    };
+    let coc = (depth - k.focus_depth) / dd * scale;
+    coc.clamp(-k.aperture_radius_px, k.aperture_radius_px)
+}
+
+/// Focus-mask soft ramp mirroring `k_bokeh_pre` exactly:
+/// `mask = max_r > 0 ? clamp(1 - |coc| / max_r, 0, 1) : 1`, quantized to u8 gray.
+fn focus_mask_u8(plane: &[f32], k: &ResolvedBokehKnobs) -> Vec<u8> {
+    plane
+        .iter()
+        .map(|&d| {
+            let coc = coc_of(d, k);
+            let m = if k.aperture_radius_px > 0.0 {
+                (1.0 - coc.abs() / k.aperture_radius_px).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (m * 255.0).round() as u8
+        })
+        .collect()
+}
+
+/// Run physical optical depth bokeh (chaining a MoGe-2 estimate first when no explicit depth
+/// plane is supplied), store the result PNG + focus mask as assets, and return shot metadata.
+pub(crate) fn depth_bokeh_core(
+    state: &ServerState,
+    body: &DepthBokehBody,
+) -> Result<serde_json::Value, ApiError> {
+    let input_bytes = resolve_depth_image_bytes(
+        &state.assets,
+        body.image_sha256.clone(),
+        body.image_png_b64.clone(),
+        body.image_bytes_b64.clone(),
+    )?;
+    let knobs = ResolvedBokehKnobs::resolve(body.config.as_ref(), &body.knobs);
+
+    // Explicit caller depth plane (raw LE f32 asset) wins over MoGe-2 inference.
+    let depth_plane: Option<Vec<f32>> = match body.depth_sha256.as_deref() {
+        Some(sha) => {
+            if !crate::assets::is_valid_sha256(sha) {
+                return Err(ApiError::BadRequest(format!(
+                    "invalid depth_sha256 '{sha}'"
+                )));
+            }
+            let (bytes, _) = state
+                .assets
+                .get(sha)
+                .ok_or_else(|| ApiError::NotFound(format!("asset {sha} not found")))?;
+            if bytes.is_empty() || bytes.len() % 4 != 0 {
+                return Err(ApiError::BadRequest(
+                    "depth asset must be a non-empty little-endian f32 plane".to_string(),
+                ));
+            }
+            Some(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect(),
+            )
+        }
+        None => None,
+    };
+
+    let mut req = DepthBokehRequest {
+        input_bytes: input_bytes.clone(),
+        depth_f32: depth_plane.clone(),
+        focus_depth: knobs.focus_depth,
+        aperture_radius_px: knobs.aperture_radius_px,
+        near_scale: knobs.near_scale,
+        far_scale: knobs.far_scale,
+        blades: knobs.blades,
+        highlight_gain: knobs.highlight_gain,
+        highlight_thresh: knobs.highlight_thresh,
+        cats_eye: knobs.cats_eye,
+        input_is_srgb: knobs.input_is_srgb,
+        output_as_srgb: knobs.output_as_srgb,
+    };
+    // Fail-closed knob validation BEFORE any engine touch so an offline server still answers 400s.
+    req.validate().map_err(map_depth_error)?;
+
+    // Depth stats + plane for the focus mask: explicit asset wins; otherwise chain a MoGe-2
+    // estimate (same semantics as the ComfyUI node's remote chaining path).
+    let (plane_for_mask, stats) = match depth_plane {
+        Some(plane) => {
+            let (mn, mx, md) = depth_stats(&plane);
+            (Some(plane), (mn, mx, md))
+        }
+        None => {
+            let est = state
+                .service
+                .depth_estimate(&DepthEstimateRequest {
+                    input_bytes: input_bytes.clone(),
+                    want_normal_png: false,
+                    want_mask_png: false,
+                })
+                .map_err(map_depth_error)?;
+            (
+                Some(est.depth_f32.clone()),
+                (est.min_depth_m, est.max_depth_m, est.median_depth_m),
+            )
+        }
+    };
+
+    req.depth_f32 = plane_for_mask.clone();
+    let resp = state.service.depth_bokeh(&req).map_err(map_depth_error)?;
+
+    let mut out = serde_json::json!({
+        "ok": true,
+        "kind": "depth_bokeh",
+        "tag": "bokeh",
+        "shot_id": resp.shot_id,
+        "width": resp.width,
+        "height": resp.height,
+        "elapsed_ms": resp.elapsed_ms,
+        "min_depth_m": stats.0,
+        "max_depth_m": stats.1,
+        "median_depth_m": stats.2,
+        "preview_png_b64": resp.preview_png_b64,
+    });
+    // Store the final bokeh frame as an asset so ComfyUI can download it losslessly by SHA.
+    let png_bytes = decode_b64_image(&resp.preview_png_b64)?;
+    let meta = state
+        .assets
+        .put(&png_bytes, "image/png")
+        .map_err(|e| ApiError::Internal(format!("asset store put failed: {e}")))?;
+    out["image_asset_sha256"] = serde_json::json!(meta.sha256);
+    if let Some(plane) = plane_for_mask.as_ref()
+        && plane.len() == (resp.width as usize) * (resp.height as usize)
+    {
+        let mask = focus_mask_u8(plane, &knobs);
+        let rgb = mask.iter().flat_map(|&g| [g, g, g]).collect::<Vec<u8>>();
+        let mask_png = encode_png_rgb8(&rgb, resp.width, resp.height)
+            .map_err(|e| ApiError::Internal(format!("focus mask PNG encode failed: {e}")))?;
+        let meta = state
+            .assets
+            .put(&mask_png, "image/png")
+            .map_err(|e| ApiError::Internal(format!("asset store put failed: {e}")))?;
+        out["focus_mask_asset_sha256"] = serde_json::json!(meta.sha256);
+    }
+    Ok(out)
+}
+
+async fn depth_bokeh(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<DepthBokehBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let v = tokio::task::spawn_blocking(move || depth_bokeh_core(&st, &body))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
     Ok(Json(v))
 }
 
@@ -1498,4 +1954,87 @@ fn resolve_ui_file(ui_dir: &Path, request_path: &str) -> Option<PathBuf> {
     // SPA fallback: non-file GETs serve index.html.
     let index = root.join("index.html");
     index.is_file().then_some(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_parent_dir_blocks_traversal_in_model_paths() {
+        assert!(reject_parent_dir("path", "../etc/passwd").is_err());
+        assert!(reject_parent_dir("path", "/tmp/../moge2.safetensors").is_err());
+        assert!(reject_parent_dir("path", "/tmp/moge2_vits_fp16.safetensors").is_ok());
+    }
+
+    #[test]
+    fn lenient_bool_knobs_accept_bool_or_int_flags_only() {
+        for v in [
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(0),
+            serde_json::json!(1),
+        ] {
+            let nested = serde_json::from_value::<DepthBokehBody>(serde_json::json!({
+                "image_png_b64": "x",
+                "config": { "cats_eye": v }
+            }))
+            .ok();
+            assert!(nested.is_some(), "nested config must accept cats_eye={v}");
+            let flat = serde_json::from_value::<DepthBokehBody>(serde_json::json!({
+                "image_png_b64": "x",
+                "input_is_srgb": v
+            }))
+            .ok();
+            assert!(flat.is_some(), "flat knob must accept input_is_srgb={v}");
+        }
+        for bad in [
+            serde_json::json!(2),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("yes"),
+        ] {
+            let body = serde_json::from_value::<DepthBokehBody>(serde_json::json!({
+                "image_png_b64": "x",
+                "config": { "cats_eye": bad }
+            }));
+            assert!(body.is_err(), "cats_eye={bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn focus_mask_matches_kernel_coc_formula() {
+        let k = ResolvedBokehKnobs {
+            focus_depth: 2.0,
+            aperture_radius_px: 18.0,
+            near_scale: 18.0,
+            far_scale: 24.0,
+            blades: 6,
+            highlight_gain: 1.5,
+            highlight_thresh: 0.8,
+            cats_eye: true,
+            input_is_srgb: true,
+            output_as_srgb: true,
+        };
+        // Near side: depth 1 m -> coc = (1-2)/1*18 = -18 -> saturated bokeh mask 0.
+        // In focus (2 m) and non-finite depth (zero CoC per kernel contract) stay sharp.
+        // Far side: depth 4 m -> coc = (4-2)/4*24 = 12 -> mask = 1 - 12/18 = 1/3 -> ~85.
+        let plane = [1.0f32, 2.0, f32::NAN, 4.0];
+        let mask = focus_mask_u8(&plane, &k);
+        assert_eq!(
+            mask[0], 0,
+            "saturated near-side CoC must be fully out of focus"
+        );
+        assert_eq!(mask[1], 255, "in-focus pixel must stay sharp");
+        assert_eq!(mask[2], 255, "non-finite depth contributes zero CoC");
+        assert!(
+            (mask[3] as i32 - 85).abs() <= 1,
+            "far-side soft ramp mismatch: {}",
+            mask[3]
+        );
+        // Aperture 0 => identity pass-through: every pixel stays sharp.
+        let mut k0 = k;
+        k0.aperture_radius_px = 0.0;
+        assert!(focus_mask_u8(&plane, &k0).iter().all(|&m| m == 255));
+    }
 }

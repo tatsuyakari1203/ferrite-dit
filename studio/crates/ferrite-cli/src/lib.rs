@@ -20,12 +20,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
+use ferrite_studio_core::ServiceError;
 use ferrite_studio_core::StudioService;
+use ferrite_studio_core::pipeline::{DepthBokehRequest, DepthEstimateRequest};
 use ferrite_studio_core::recipe::{FerriteRecipe, StudioMode};
 
 use crate::cli::{
-    AlphaModeArg, Cli, ColorFixArg, Command, EditArgs, EditModeArg, GenArgs, GuidanceModeArg,
-    SamplerArg, ScheduleArg, StepCacheArg,
+    AlphaModeArg, Cli, ColorFixArg, Command, DepthCmd, EditArgs, EditModeArg, GenArgs,
+    GuidanceModeArg, SamplerArg, ScheduleArg, StepCacheArg,
 };
 
 /// CLI failure. Error strings never contain API keys or credentials.
@@ -85,6 +87,7 @@ pub async fn run(cli: Cli) -> Result<Value, CliError> {
         Command::Edit(args) => dispatch_edit(&cli, &remote, args).await?,
         Command::Upscale(args) => dispatch_upscale(&cli, &remote, args).await?,
         Command::Darkroom(args) => dispatch_darkroom(&cli, &remote, args).await?,
+        Command::Depth { cmd } => dispatch_depth(&cli, &remote, cmd).await?,
         Command::Lora { cmd } => match (&remote, cmd) {
             (Some(c), cli::LoraCmd::DryRun { path, scale, model }) => {
                 c.lora_dry_run(path, *scale, model.as_deref()).await?
@@ -136,6 +139,7 @@ fn local_service(cli: &Cli) -> Result<Arc<StudioService>, CliError> {
         cli.tokenizer.as_deref(),
         cli.seedvr2_vae.as_deref(),
         cli.minimax_vae.as_deref(),
+        cli.moge2.as_deref(),
     )
 }
 
@@ -719,6 +723,201 @@ fn unique_tmp_path(path: &Path) -> PathBuf {
         .and_then(|n| n.to_str())
         .unwrap_or("ferrite-out");
     path.with_file_name(format!(".{name}.tmp-{pid}-{seq}"))
+}
+
+/// Wave FD-W10c2: MoGe-2 depth estimate / physical optical bokeh over either execution mode.
+pub async fn dispatch_depth(
+    cli: &Cli,
+    remote: &Option<remote::RemoteClient>,
+    cmd: &DepthCmd,
+) -> Result<Value, CliError> {
+    match cmd {
+        DepthCmd::Estimate(args) => match remote {
+            Some(c) => {
+                let meta = c.upload_asset(&args.input).await?;
+                let sha = asset_sha(&meta)?;
+                let body = json!({
+                    "image_sha256": sha,
+                    "want_normal_png": args.normal,
+                    "want_mask_png": args.mask,
+                });
+                let mut value =
+                    post_server_json(c.base(), cli.api_key.as_deref(), "/v1/depth/estimate", body)
+                        .await?;
+                write_preview_output(&value, args.output.as_deref())?;
+                if let Some(p) = &args.output {
+                    value["output"] = json!(p.display().to_string());
+                }
+                Ok(value)
+            }
+            None => {
+                let service = local_service(cli)?;
+                let bytes = fs::read(&args.input)
+                    .map_err(|e| CliError::Io(format!("read {}: {e}", args.input.display())))?;
+                let req = DepthEstimateRequest {
+                    input_bytes: bytes,
+                    want_normal_png: args.normal,
+                    want_mask_png: args.mask,
+                };
+                let resp = service
+                    .depth_estimate(&req)
+                    .map_err(map_depth_service_error)?;
+                let mut out = json!({
+                    "ok": true,
+                    "kind": "depth_estimate",
+                    "tag": "moge2",
+                    "width": resp.width,
+                    "height": resp.height,
+                    "elapsed_ms": resp.elapsed_ms,
+                    "min_depth_m": resp.min_depth_m,
+                    "max_depth_m": resp.max_depth_m,
+                    "median_depth_m": resp.median_depth_m,
+                });
+                if let Some(p) = &args.output {
+                    use base64::Engine;
+                    let png = base64::engine::general_purpose::STANDARD
+                        .decode(resp.preview_png_b64.trim())
+                        .map_err(|e| CliError::Io(format!("base64 preview decode: {e}")))?;
+                    atomic_write(p, &png)?;
+                    out["output"] = json!(p.display().to_string());
+                }
+                Ok(out)
+            }
+        },
+        DepthCmd::Bokeh(args) => match remote {
+            Some(c) => {
+                let meta = c.upload_asset(&args.input).await?;
+                let sha = asset_sha(&meta)?;
+                let body = json!({
+                    "image_sha256": sha,
+                    "focus_depth": args.focus_depth,
+                    "aperture_radius_px": args.aperture_radius_px,
+                    "near_scale": args.near_scale,
+                    "far_scale": args.far_scale,
+                    "blades": args.blades,
+                    "highlight_gain": args.highlight_gain,
+                    "highlight_thresh": args.highlight_thresh,
+                });
+                let mut value =
+                    post_server_json(c.base(), cli.api_key.as_deref(), "/v1/depth/bokeh", body)
+                        .await?;
+                write_preview_output(&value, args.output.as_deref())?;
+                if let Some(p) = &args.output {
+                    value["output"] = json!(p.display().to_string());
+                }
+                Ok(value)
+            }
+            None => {
+                let service = local_service(cli)?;
+                let bytes = fs::read(&args.input)
+                    .map_err(|e| CliError::Io(format!("read {}: {e}", args.input.display())))?;
+                // Unset knobs fall back to the same physical defaults the server applies.
+                let req = DepthBokehRequest {
+                    input_bytes: bytes,
+                    depth_f32: None,
+                    focus_depth: args.focus_depth.unwrap_or(2.0),
+                    aperture_radius_px: args.aperture_radius_px.unwrap_or(18.0),
+                    near_scale: args.near_scale.unwrap_or(18.0),
+                    far_scale: args.far_scale.unwrap_or(24.0),
+                    blades: args.blades.unwrap_or(6),
+                    highlight_gain: args.highlight_gain.unwrap_or(1.5),
+                    highlight_thresh: args.highlight_thresh.unwrap_or(0.8),
+                    cats_eye: true,
+                    input_is_srgb: true,
+                    output_as_srgb: true,
+                };
+                let resp = service.depth_bokeh(&req).map_err(map_depth_service_error)?;
+                let mut out = json!({
+                    "ok": true,
+                    "kind": "depth_bokeh",
+                    "tag": "bokeh",
+                    "shot_id": resp.shot_id,
+                    "width": resp.width,
+                    "height": resp.height,
+                    "elapsed_ms": resp.elapsed_ms,
+                });
+                if let Some(p) = &args.output {
+                    use base64::Engine;
+                    let png = base64::engine::general_purpose::STANDARD
+                        .decode(resp.preview_png_b64.trim())
+                        .map_err(|e| CliError::Io(format!("base64 preview decode: {e}")))?;
+                    atomic_write(p, &png)?;
+                    out["output"] = json!(p.display().to_string());
+                }
+                Ok(out)
+            }
+        },
+    }
+}
+
+/// Decode a server `preview_png_b64` payload and atomically write it when `--output` is set.
+fn write_preview_output(value: &Value, output: Option<&Path>) -> Result<(), CliError> {
+    let Some(p) = output else {
+        return Ok(());
+    };
+    let b64 = value
+        .get("preview_png_b64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CliError::Http {
+            status: 500,
+            message: "server response lacks preview_png_b64".into(),
+        })?;
+    use base64::Engine;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| CliError::Io(format!("base64 preview decode: {e}")))?;
+    atomic_write(p, &png)
+}
+
+/// Map a depth-pipeline [`ServiceError`] onto CLI errors: client mistakes are config errors;
+/// an offline engine / missing MoGe-2 checkpoint is an honest 503.
+fn map_depth_service_error(e: ServiceError) -> CliError {
+    match e {
+        ServiceError::InvalidRequest(m) => CliError::Config(m),
+        ServiceError::Engine(m) | ServiceError::MissingAsset(m) => CliError::Http {
+            status: 503,
+            message: m,
+        },
+        other => CliError::Http {
+            status: 500,
+            message: other.to_string(),
+        },
+    }
+}
+
+/// POST JSON to a ferrite-server path (bearer key attached only; never logged).
+async fn post_server_json(
+    base: &str,
+    api_key: Option<&str>,
+    path: &str,
+    body: Value,
+) -> Result<Value, CliError> {
+    let http = reqwest::Client::builder()
+        // Never follow redirects: a 3xx could bounce the validated origin (and the Bearer key).
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| CliError::Config(format!("http client: {e}")))?;
+    let mut builder = http.post(format!("{base}{path}")).json(&body);
+    if let Some(key) = api_key {
+        builder = builder.bearer_auth(key);
+    }
+    let resp = builder.send().await.map_err(|e| CliError::Http {
+        status: 0,
+        message: format!("POST {path} failed: {e}"),
+    })?;
+    let status = resp.status().as_u16();
+    let bytes = resp.bytes().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        let message = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(CliError::Http { status, message });
+    }
+    serde_json::from_slice::<Value>(&bytes).map_err(|e| CliError::Http {
+        status: 0,
+        message: format!("decode JSON from {path}: {e}"),
+    })
 }
 
 /// stdout emission: pretty JSON with `--json`, a one-line summary otherwise.
