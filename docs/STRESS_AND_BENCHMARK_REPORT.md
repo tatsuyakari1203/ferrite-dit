@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W28d Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `66112b1`)
+
+BEN3 DINOv3 ViT Fused BF16 Pipeline (load-time fused QKV weights/biases + 4 zero-spill fused kernels + shared cached BF16 cuBLASLt plans) — verified with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W28d (`66112b1`) | BEN3 DINOv3 ViT Fused BF16 Pipeline (`cuda/src/fdit_ben3.cu`, `cuda/tests/test_ben3_vit_fused_bf16.cpp`) | Load-time fused `[3*kD, kD]` QKV weights & `[3*kD]` biases (`qkv#w` / `qkv#b`, 16B-aligned in `arena`/`arena_bf16`, **0 B** extra VRAM, `S_UP` reused as QKV output buffer); 4 zero-spill fused kernels (`SM_80`+`SM_120`, `NM_GLOBAL_CLEAN`, `STACK:0/LOCAL:0`) — `k_ln_to_bf16` (25 regs, 3,088 B SMEM), `k_resid_scale_ln_bf16` (25 regs, 3,088 B SMEM), `k_qkv_split_rope` (24 regs, 0 barriers, `dim3(T) x dim3(384)`, zero div/mod), `k_gelu_to_bf16` (16 regs); `gemm_bias_precast_bf16` shares cached `{M,K,N}` BF16 cuBLASLt plans with zero redundant `k_f32_to_bf16` launches across all 11 ViT layers (~2.0 GB DRAM round-trips eliminated); live RTX 5060 Ti BEN3 `1024x1024` warm E2E ABBA **95.84 → 92.58 ms** (**-3.26 ms**, **1.035×** over FD-W28c unfused ViT, cumulative **5.58×** vs original `516.9 ms`) |
+
+Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `FDIT_API` exports in rebuilt `libferrite_dit.so`, **0** leaked symbols; **95/95** PASS (unit parity of all 4 fused kernels vs FP64 CPU ref across `T in {1,5,17,4101}`, CUDA Graph capture/replay bit-exact, `alpha cosine=1.000000`, `mae=0.000002`, **0 B** VRAM leak across 3 create/infer/destroy cycles); opt-out `FDIT_BEN3_VIT_FUSED_OFF=1` added alongside preserved `FDIT_BEN3_CONV3X3_CO64_OFF=1`, `FDIT_BEN3_CONV3X3_LEGACY=1`, `FDIT_BEN3_DECODER_LEGACY=1`, `FDIT_BEN3_FP32_EXACT=1`, `FDIT_BEN3_PRECISION=bf16|tf32|fp32`
+
+---
+
 ## Wave FD-W28c Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `2591bf4`)
 
 BEN3 Sub-100ms Breakthrough — 64-Co Pure-PTX BF16 Tensor-Core Conv3x3 (`k_ben3_conv3x3_bf16_co64`) — verified with **0 B** VRAM leak:

@@ -2,6 +2,14 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W28d — BEN3 DINOv3 ViT Fused BF16 Pipeline (HEAD `66112b1`)
+
+### Added
+- **FD-W28d (`66112b1`) — BEN3 DINOv3 ViT Fused BF16 Pipeline:** `cuda/src/fdit_ben3.cu` + `cuda/tests/test_ben3_vit_fused_bf16.cpp` — load-time fused `[3*kD, kD]` QKV weights & `[3*kD]` biases (`qkv#w` / `qkv#b`, 16B-aligned in `arena`/`arena_bf16`, **0 B** extra VRAM, `S_UP` reused as QKV output buffer); 4 zero-spill fused kernels (`SM_80`+`SM_120`, `NM_GLOBAL_CLEAN`, `STACK:0/LOCAL:0`) — `k_ln_to_bf16` (25 regs, 3,088 B SMEM), `k_resid_scale_ln_bf16` (25 regs, 3,088 B SMEM), `k_qkv_split_rope` (24 regs, 0 barriers, `dim3(T) x dim3(384)`, zero div/mod), `k_gelu_to_bf16` (16 regs); `gemm_bias_precast_bf16` shares cached `{M,K,N}` BF16 cuBLASLt plans with zero redundant `k_f32_to_bf16` launches across all 11 ViT layers (~2.0 GB DRAM round-trips eliminated); opt-out `FDIT_BEN3_VIT_FUSED_OFF=1`.
+
+### Verified
+- FD-W28d live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): BEN3 `1024x1024` E2E ABBA warm median **95.84 → 92.58 ms** (**-3.26 ms**, **1.035×** over FD-W28c unfused ViT, cumulative **5.58×** vs original `516.9 ms`); **95/95** PASS (unit parity of all 4 fused kernels vs FP64 CPU ref across `T in {1,5,17,4101}`, CUDA Graph capture/replay bit-exact, `alpha cosine=1.000000`, `mae=0.000002`, **0 B** VRAM leak across 3 create/infer/destroy cycles); public C ABI unchanged at **385/385** exact dynamic exports.
+
 ## Wave FD-W28c — BEN3 Sub-100ms Breakthrough: 64-Co Pure-PTX BF16 Tensor-Core Conv3x3 (`k_ben3_conv3x3_bf16_co64`) (HEAD `2591bf4`)
 
 ### Added
