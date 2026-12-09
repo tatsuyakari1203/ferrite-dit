@@ -214,40 +214,32 @@ __global__ void k_add_cls_pos(const float* __restrict__ patch, const float* __re
 
 __global__ void k_ln(const float* __restrict__ x, const float* __restrict__ w,
                      const float* __restrict__ b, float* __restrict__ out, int T, float eps) {
-    __shared__ float sx[kDim];
     __shared__ float red[8];
     int row = blockIdx.x;
     int tid = threadIdx.x;                 /* 128 threads, 3 elems each */
-    float s = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 3; ++i) {
-        float v = x[row * kDim + tid + i * 128];
-        sx[tid + i * 128] = v;
-        s += v;
-    }
+    /* Register-staged elements (no shared-memory staging buffer): identical
+     * accumulation order as before -> bit-exact parity, zero SMEM traffic. */
+    const float v0 = x[row * kDim + tid];
+    const float v1 = x[row * kDim + tid + 128];
+    const float v2 = x[row * kDim + tid + 256];
+    float s = v0 + v1 + v2;
     s = warp_reduce_sum(s);
     if ((tid & 31) == 0) red[tid >> 5] = s;
     __syncthreads();
     if (tid < 32) { float t2 = (tid < 4 ? red[tid] : 0.0f); t2 = warp_reduce_sum(t2); if (tid == 0) red[0] = t2; }
     __syncthreads();
     float mean = red[0] / (float)kDim;
-    float var = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 3; ++i) {
-        float d = sx[tid + i * 128] - mean;
-        var += d * d;
-    }
+    float d0 = v0 - mean, d1 = v1 - mean, d2 = v2 - mean;
+    float var = d0 * d0 + d1 * d1 + d2 * d2;
     var = warp_reduce_sum(var);
     if ((tid & 31) == 0) red[tid >> 5] = var;
     __syncthreads();
     if (tid < 32) { float t2 = (tid < 4 ? red[tid] : 0.0f); t2 = warp_reduce_sum(t2); if (tid == 0) red[0] = t2; }
     __syncthreads();
     float rstd = rsqrtf(red[0] / (float)kDim + eps);
-    #pragma unroll
-    for (int i = 0; i < 3; ++i) {
-        int col = tid + i * 128;
-        out[row * kDim + col] = (sx[col] - mean) * rstd * w[col] + b[col];
-    }
+    out[row * kDim + tid]         = d0 * rstd * w[tid]         + b[tid];
+    out[row * kDim + tid + 128]   = d1 * rstd * w[tid + 128]   + b[tid + 128];
+    out[row * kDim + tid + 256]   = d2 * rstd * w[tid + 256]   + b[tid + 256];
 }
 
 struct GemmSpec {
@@ -342,6 +334,51 @@ __global__ void k_softmax(const float* __restrict__ scores, float* out,
     __shared__ float red[8];
     int row = blockIdx.x;
     int tid = threadIdx.x;                 /* 256 threads */
+    /* Fast path: T <= 6*256 fits in six scalar register slots per thread
+     * (covers MoGe-2's T=1370), eliminating all shared-memory round-trips
+     * and the second global read. Same -1e30f max-shift and identical expf
+     * inputs -> bit-exact parity. Caller passes 0 dynamic smem here. */
+    if (T <= 6 * 256) {
+        const float* src = scores + row * T;
+        float mx = -1e30f;
+        float a0 = -1e30f, a1 = -1e30f, a2 = -1e30f, a3 = -1e30f, a4 = -1e30f, a5 = -1e30f;
+        bool h0 = tid < T, h1 = tid + 256 < T, h2 = tid + 512 < T,
+             h3 = tid + 768 < T, h4 = tid + 1024 < T, h5 = tid + 1280 < T;
+        if (h0) { a0 = src[tid] * scale;            mx = fmaxf(mx, a0); }
+        if (h1) { a1 = src[tid + 256] * scale;      mx = fmaxf(mx, a1); }
+        if (h2) { a2 = src[tid + 512] * scale;      mx = fmaxf(mx, a2); }
+        if (h3) { a3 = src[tid + 768] * scale;      mx = fmaxf(mx, a3); }
+        if (h4) { a4 = src[tid + 1024] * scale;     mx = fmaxf(mx, a4); }
+        if (h5) { a5 = src[tid + 1280] * scale;     mx = fmaxf(mx, a5); }
+        mx = warp_reduce_max(mx);
+        if ((tid & 31) == 0) red[tid >> 5] = mx;
+        __syncthreads();
+        if (tid < 32) { float t2 = (tid < 8 ? red[tid] : -1e30f); t2 = warp_reduce_max(t2); if (tid == 0) red[0] = t2; }
+        __syncthreads();
+        mx = red[0];
+        float sum = 0.0f;
+        if (h0) { a0 = expf(a0 - mx); sum += a0; }
+        if (h1) { a1 = expf(a1 - mx); sum += a1; }
+        if (h2) { a2 = expf(a2 - mx); sum += a2; }
+        if (h3) { a3 = expf(a3 - mx); sum += a3; }
+        if (h4) { a4 = expf(a4 - mx); sum += a4; }
+        if (h5) { a5 = expf(a5 - mx); sum += a5; }
+        sum = warp_reduce_sum(sum);
+        if ((tid & 31) == 0) red[tid >> 5] = sum;
+        __syncthreads();
+        if (tid < 32) { float t2 = (tid < 8 ? red[tid] : 0.0f); t2 = warp_reduce_sum(t2); if (tid == 0) red[0] = t2; }
+        __syncthreads();
+        float inv = 1.0f / red[0];
+        float* dstp = out + row * T;
+        if (h0) dstp[tid]         = a0 * inv;
+        if (h1) dstp[tid + 256]   = a1 * inv;
+        if (h2) dstp[tid + 512]   = a2 * inv;
+        if (h3) dstp[tid + 768]   = a3 * inv;
+        if (h4) dstp[tid + 1024]  = a4 * inv;
+        if (h5) dstp[tid + 1280]  = a5 * inv;
+        return;
+    }
+    /* General path: shared-memory staging for arbitrary T. */
     float mx = -1e30f;
     for (int s = tid; s < T; s += 256) {
         float v = scores[row * T + s] * scale;
@@ -1203,7 +1240,8 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
             GemmSpec gs{qh + (size_t)hh * T * kHeadDim, kh + (size_t)hh * T * kHeadDim,
                         nullptr, nullptr, nullptr, T, T, kHeadDim, T, 0};
             launch_gemm(gs, sc, st);
-            k_softmax<<<T, 256, (size_t)T * sizeof(float), st>>>(sc, sc, T, 1.0f / 8.0f);
+            /* Kernel fast path (T <= 6*256) needs no dynamic smem. */
+            k_softmax<<<T, 256, T <= 6 * 256 ? 0u : (size_t)T * sizeof(float), st>>>(sc, sc, T, 1.0f / 8.0f);
             GemmSpec gp{sc, vh + (size_t)hh * kHeadDim * T, nullptr, nullptr, nullptr,
                         T, kHeadDim, T, kDim, 0};
             launch_gemm(gp, att + hh * kHeadDim, st);
