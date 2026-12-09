@@ -20,8 +20,10 @@
  * Taps: hidden_states [2,5,8,11] = outputs AFTER encoder.layer.{1,4,7,10} (un-normed);
  * encoder.layer.11 and encoder.norm are NEVER loaded or run.
  *
- * Zero cuDNN. cuBLASLt fp32 GEMMs (CUBLAS_COMPUTE_32F -- never TF32) for every linear /
- * conv-as-GEMM op. Online-softmax tiled attention (head_dim=64) so the [12,4101,4101]
+ * Zero cuDNN. cuBLASLt Tensor-Core GEMMs for every linear / conv-as-GEMM op:
+ * CUBLAS_COMPUTE_32F_FAST_TF32 on SM>=80 with a per-plan exact CUBLAS_COMPUTE_32F
+ * fallback whenever the TF32 heuristic rejects a shape/alignment; FDIT_BEN3_FP32_EXACT=1
+ * opts out entirely to pure FP32 scalar-CUDA-core GEMMs for reproducibility. Online-softmax tiled attention (head_dim=64) so the [12,4101,4101]
  * score tensor is NEVER materialized. All kernels STACK:0 LOCAL:0 (register accumulators
  * + static shared memory only). Every device byte is owned by the handle and freed in
  * destroy() -> 0 B leak across create/infer cycles.
@@ -39,6 +41,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
@@ -85,6 +88,7 @@ struct FditBen3 {
     cublasLtMatmulPreference_t pref = nullptr;
     void* lt_ws = nullptr;
     size_t lt_ws_bytes = 0;
+    bool use_tf32 = false;   /* SM>=80 TF32 Tensor-Core GEMMs; FDIT_BEN3_FP32_EXACT opts out */
 
     float* arena = nullptr;                              /* fp32 weights + rope tables + zero bias */
     std::unordered_map<std::string, const float*> w;    /* tensor name -> device pointer           */
@@ -484,6 +488,39 @@ __global__ void k_rgb_to_rgb_f16(const float* __restrict__ rgb, __half* __restri
 /* Launch helpers                                                      */
 /* ------------------------------------------------------------------ */
 
+/* Try to build one cuBLASLt matmul descriptor + heuristic algo for compute type `ct` on top of
+ * the caller-created layouts pl.la/pl.lb/pl.lc (left alive on success). On ANY failure every
+ * partially created object is destroyed (0 leaks) and false is returned so the caller can retry
+ * with the next compute type. bias_epilogue selects the CUBLASLT_EPILOGUE_BIAS desc attribute.
+ * Static helper: internal linkage, zero leaked global symbols in libferrite_dit.so. */
+static bool lt_try_compute(FditBen3* h, GemmPlan& pl, cublasComputeType_t ct, bool bias_epilogue) {
+    if (cublasLtMatmulDescCreate(&pl.op, ct, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+    cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
+    cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
+    if (bias_epilogue) {
+        cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
+        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep));
+    }
+    cublasLtMatmulHeuristicResult_t res{};
+    int returned = 0;
+    cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(h->lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc,
+                                                       h->pref, 1, &res, &returned);
+    if (hs != CUBLAS_STATUS_SUCCESS || returned <= 0 || res.state != CUBLAS_STATUS_SUCCESS) {
+        cublasLtMatmulDescDestroy(pl.op); pl.op = nullptr;
+        return false;
+    }
+    pl.algo = res.algo;
+    return true;
+}
+
+/* Compute-type ladder for a plan: TF32 Tensor-Core first when h->use_tf32 (SM>=80 and not
+ * FDIT_BEN3_FP32_EXACT), then exact FP32 fallback before returning failure. */
+static bool lt_make_plan(FditBen3* h, GemmPlan& pl, bool bias_epilogue) {
+    if (h->use_tf32 && lt_try_compute(h, pl, CUBLAS_COMPUTE_32F_FAST_TF32, bias_epilogue)) return true;
+    return lt_try_compute(h, pl, CUBLAS_COMPUTE_32F, bias_epilogue);
+}
+
 /* cuBLASLt plain GEMM (default epilogue): D[m=Trows,n=Co] col-major ld=ldC
  *   = op(A)[Trows,R] x op(B)[R,Co],  A = COL buffer col-major [R,Trows] ld=R (TRANSA=T),
  *     B = weights flat row-major [Co,R] viewed col-major [R,Co] ld=R (TRANSB=N).
@@ -497,10 +534,6 @@ static int gemm_nobias(FditBen3* h, cudaStream_t st, float* C, const float* Acol
     auto it = h->cplans.find(key);
     if (it == h->cplans.end()) {
         GemmPlan pl;
-        if (cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return FDIT_BEN3_ERR_CUDA;
-        cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
-        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
-        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
         cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_32F, R, Trows, R);       /* COL col-major [R,T] ld=R (TRANSA=T -> [T,R]) */
         cublasLtMatrixLayoutCreate(&pl.lb, CUDA_R_32F, R, Co, R);          /* weights flat [Co,R] as col-major [R,Co] ld=R */
         cublasLtMatrixLayoutCreate(&pl.lc, CUDA_R_32F, Trows, Co, ldC);    /* result col-major [T,Co] ld=Sdst             */
@@ -508,19 +541,13 @@ static int gemm_nobias(FditBen3* h, cudaStream_t st, float* C, const float* Acol
             if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
             if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
             if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
-            cublasLtMatmulDescDestroy(pl.op);
             return FDIT_BEN3_ERR_CUDA;
         }
-        cublasLtMatmulHeuristicResult_t res{};
-        int returned = 0;
-        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(h->lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc,
-                                                           h->pref, 1, &res, &returned);
-        if (hs != CUBLAS_STATUS_SUCCESS || returned <= 0 || res.state != CUBLAS_STATUS_SUCCESS) {
+        if (!lt_make_plan(h, pl, /*bias_epilogue=*/false)) {
             cublasLtMatrixLayoutDestroy(pl.la); cublasLtMatrixLayoutDestroy(pl.lb);
-            cublasLtMatrixLayoutDestroy(pl.lc); cublasLtMatmulDescDestroy(pl.op);
+            cublasLtMatrixLayoutDestroy(pl.lc);
             return FDIT_BEN3_ERR_CUDA;
         }
-        pl.algo = res.algo;
         it = h->cplans.emplace(key, pl).first;
     }
     const GemmPlan& pl = it->second;
@@ -599,12 +626,6 @@ static int gemm_bias(FditBen3* h, cudaStream_t st, float* C, const float* Aact,
     auto it = h->plans.find(key);
     if (it == h->plans.end()) {
         GemmPlan pl;
-        if (cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return FDIT_BEN3_ERR_CUDA;
-        cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
-        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
-        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
-        cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
-        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep));
         cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_32F, K, N, K);   /* weights as col-major [K,N] */
         cublasLtMatrixLayoutCreate(&pl.lb, CUDA_R_32F, K, M, K);   /* activations as col-major [K,M] */
         cublasLtMatrixLayoutCreate(&pl.lc, CUDA_R_32F, N, M, N);   /* result as col-major [N,M] */
@@ -612,19 +633,13 @@ static int gemm_bias(FditBen3* h, cudaStream_t st, float* C, const float* Aact,
             if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
             if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
             if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
-            cublasLtMatmulDescDestroy(pl.op);
             return FDIT_BEN3_ERR_CUDA;
         }
-        cublasLtMatmulHeuristicResult_t res{};
-        int returned = 0;
-        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(h->lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc,
-                                                           h->pref, 1, &res, &returned);
-        if (hs != CUBLAS_STATUS_SUCCESS || returned <= 0 || res.state != CUBLAS_STATUS_SUCCESS) {
+        if (!lt_make_plan(h, pl, /*bias_epilogue=*/true)) {
             cublasLtMatrixLayoutDestroy(pl.la); cublasLtMatrixLayoutDestroy(pl.lb);
-            cublasLtMatrixLayoutDestroy(pl.lc); cublasLtMatmulDescDestroy(pl.op);
+            cublasLtMatrixLayoutDestroy(pl.lc);
             return FDIT_BEN3_ERR_CUDA;
         }
-        pl.algo = res.algo;
         it = h->plans.emplace(key, pl).first;
     }
     const GemmPlan& pl = it->second;
@@ -1619,6 +1634,19 @@ FDIT_API int fdit_ben3_create(const char* safetensors_path, FditBen3** out) {
     *out = nullptr;
     FditBen3* h = new (std::nothrow) FditBen3();
     if (!h) return FDIT_BEN3_ERR_OOM;
+    /* TF32 Tensor-Core cuBLASLt GEMMs on SM>=80 (Ampere+), decided once per handle before any
+     * GEMM plan is created. FDIT_BEN3_FP32_EXACT set to any non-empty value other than "0"
+     * opts out to exact CUBLAS_COMPUTE_32F for reproducibility & honest ABBA benchmarking. */
+    {
+        int dev = 0, cc_major = 0;
+        h->use_tf32 = false;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            h->use_tf32 = (cc_major >= 8);
+        }
+        const char* env_exact = std::getenv("FDIT_BEN3_FP32_EXACT");
+        if (env_exact && env_exact[0] != '\0' && std::strcmp(env_exact, "0") != 0) h->use_tf32 = false;
+    }
     /* Checkpoint parse/upload first so ERR_LOAD never requires a live CUDA context. */
     if (!load_checkpoint(h, safetensors_path)) { delete h; return FDIT_BEN3_ERR_LOAD; }
     if (cublasLtCreate(&h->lt) != CUBLAS_STATUS_SUCCESS) { h->destroy_impl(); delete h; return FDIT_BEN3_ERR_CUDA; }
