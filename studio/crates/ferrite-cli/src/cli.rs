@@ -107,6 +107,10 @@ pub enum Command {
     Qwen21Run(Qwen21RunArgs),
     /// Zero-Python Qwen-Image-2.1 zero-reload multi-photo batch via a JSON manifest (Wave FD-W24d).
     Qwen21Batch(Qwen21BatchArgs),
+    /// V8 3-band OKLab optical skin-blotch evening with chain shield (Wave FD-W25h).
+    SkinBlotchV8(SkinBlotchV8Args),
+    /// Zero-Python 0-ULP post-composite chain & multi-ROI restore (Wave FD-W25h).
+    RoiChainLock(RoiChainLockArgs),
     /// Run the ferrite-server HTTP API in-process.
     Serve(ServeArgs),
 }
@@ -811,6 +815,83 @@ pub struct OpticalSculptArgs {
     /// Sculpt blend opacity in `[0.0, 1.0]`.
     #[arg(long, default_value_t = 1.0)]
     pub opacity: f32,
+    /// Override path to `libferrite_dit.so` / `ferrite_dit.dll`.
+    #[arg(long = "lib-path", value_name = "PATH")]
+    pub lib_path: Option<PathBuf>,
+}
+
+/// Wave FD-W25h skin-blotch preset selector (maps onto
+/// [`ferrite_studio_core::SkinBlotchV8Preset`]).
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SkinBlotchV8PresetArg {
+    /// Exact 0-ULP passthrough (opacity forced to 0.0; kernel bit-copies source).
+    #[value(name = "off")]
+    Off,
+    /// Standard skin gates (`is_angel_tan = 0`; default).
+    #[value(name = "standard")]
+    #[default]
+    Standard,
+    /// Angel-tan gates (`is_angel_tan = 1`) plus the cool a/b chroma shift.
+    #[value(name = "angel-tan")]
+    AngelTan,
+}
+
+/// Wave FD-W25h: native zero-Python V8 skin-blotch evening over an input image.
+#[derive(clap::Args, Debug)]
+pub struct SkinBlotchV8Args {
+    /// Input image path (PNG/JPG).
+    #[arg(long, value_name = "PATH")]
+    pub input: PathBuf,
+    /// Output image path (PNG/JPG by extension; atomic write).
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+    /// Skin-blotch preset.
+    #[arg(long, value_enum, default_value_t = SkinBlotchV8PresetArg::Standard)]
+    pub preset: SkinBlotchV8PresetArg,
+    /// Blend opacity in `[0.0, 1.0]`.
+    #[arg(long, default_value_t = 1.0)]
+    pub opacity: f32,
+    /// Optional grayscale protect mask (PNG/JPG; must match --input dims).
+    #[arg(long = "protect-mask", value_name = "PATH")]
+    pub protect_mask: Option<PathBuf>,
+    /// Optional grayscale chain-shield mask (PNG/JPG; must match --input dims).
+    #[arg(long = "chain-mask", value_name = "PATH")]
+    pub chain_mask: Option<PathBuf>,
+    /// Treat the input as linear light (`input_is_linear = 1`).
+    #[arg(long)]
+    pub linear: bool,
+    /// Override path to `libferrite_dit.so` / `ferrite_dit.dll`.
+    #[arg(long = "lib-path", value_name = "PATH")]
+    pub lib_path: Option<PathBuf>,
+}
+
+/// Wave FD-W25h: native zero-Python 0-ULP post-composite chain & multi-ROI restore.
+#[derive(clap::Args, Debug)]
+pub struct RoiChainLockArgs {
+    /// Composited image path (PNG/JPG).
+    #[arg(long, value_name = "PATH")]
+    pub composited: PathBuf,
+    /// Original reference image path (PNG/JPG; must match --composited dims).
+    #[arg(long, value_name = "PATH")]
+    pub orig: PathBuf,
+    /// Output image path (lossless PNG unless `.jpg`/`.jpeg`; atomic write).
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+    /// Optional grayscale chain mask (PNG/JPG; must match --composited dims).
+    #[arg(long = "chain-mask", value_name = "PATH")]
+    pub chain_mask: Option<PathBuf>,
+    /// Chain-mask threshold; pixels above it receive the exact original byte.
+    #[arg(long = "chain-threshold", default_value_t = 0.15)]
+    pub chain_threshold: f32,
+    /// Axis-aligned rect `x0,y0,x1,y1[,feather]` (repeatable; <= 16 shapes total).
+    #[arg(long, value_name = "SPEC")]
+    pub rect: Vec<String>,
+    /// Rotated ellipse `cx,cy,rx,ry,angle_rad[,feather]` (repeatable; <= 16 shapes total).
+    #[arg(long, value_name = "SPEC")]
+    pub ellipse: Vec<String>,
+    /// Mark --rect/--ellipse coordinates as normalized `[0..1]`.
+    #[arg(long)]
+    pub normalized: bool,
     /// Override path to `libferrite_dit.so` / `ferrite_dit.dll`.
     #[arg(long = "lib-path", value_name = "PATH")]
     pub lib_path: Option<PathBuf>,

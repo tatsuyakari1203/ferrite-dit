@@ -14,14 +14,20 @@ use ferrite_server::{ServerConfig, ServerState, build_router};
 use ferrite_studio_core::pipeline::SeedVr2UpscaleOptRequest;
 use ferrite_studio_core::recipe::FerriteRecipe;
 use ferrite_studio_core::{
-    DarkroomPreviewRequest, ExportFormat, ExportImageRequest, OpticalSculptPreset,
-    Qwen21ModelPaths, Qwen21RefImage, Qwen21RunParams, StudioService, apply_optical_sculpt_rgb_f32,
-    optical_sculpt_config_for_preset, run_qwen21_pipeline_rgb_f32,
+    DarkroomPreviewRequest, ExportFormat, ExportImageRequest, FDIT_ROI_MAX_SHAPES,
+    OpticalSculptPreset, ProtectedShape, Qwen21ModelPaths, Qwen21RefImage, Qwen21RunParams,
+    SkinBlotchV8Preset, StudioService, apply_optical_sculpt_rgb_f32,
+    apply_skin_blotch_v8_rgb_f32, optical_sculpt_config_for_preset,
+    restore_roi_chain_lock_u8, run_qwen21_pipeline_rgb_f32,
+    skin_blotch_v8_config_for_preset,
 };
 
 use ferrite_studio_core::qwen21_sculpt::{Qwen21BatchJob, run_qwen21_batch_rgb_f32};
 
-use crate::cli::{DarkroomFormat, OpticalSculptArgs, Qwen21BatchArgs, Qwen21RunArgs, ServeArgs};
+use crate::cli::{
+    DarkroomFormat, OpticalSculptArgs, Qwen21BatchArgs, Qwen21RunArgs, RoiChainLockArgs,
+    ServeArgs, SkinBlotchV8Args,
+};
 use crate::{CliError, atomic_write};
 
 /// Build a [`StudioService`] wired from the global hardware flags (same wiring as
@@ -519,6 +525,340 @@ pub fn optical_sculpt(args: &OpticalSculptArgs) -> Result<Value, CliError> {
         "opacity": args.opacity,
         "elapsed_ms": start.elapsed().as_millis(),
         "output": args.output.display().to_string(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-W25h: native zero-Python V8 skin-blotch evening + ROI chain-lock restore.
+// Both commands execute directly against the probed C ABI engine (no HTTP server).
+// ---------------------------------------------------------------------------
+
+/// Decode a PNG/JPEG/WebP file into raw 8-bit HWC RGB bytes (lossless for ROI restore).
+fn load_rgb_u8(path: &Path) -> Result<(u32, u32, Vec<u8>), CliError> {
+    let img =
+        image::open(path).map_err(|e| CliError::Io(format!("open {}: {e}", path.display())))?;
+    let rgb = img.to_rgb8();
+    Ok((rgb.width(), rgb.height(), rgb.into_raw()))
+}
+
+/// Decode a PNG/JPEG/WebP file into a `[0, 1]` f32 grayscale luma plane `[H, W]`.
+fn load_luma_f32(path: &Path) -> Result<(u32, u32, Vec<f32>), CliError> {
+    let img =
+        image::open(path).map_err(|e| CliError::Io(format!("open {}: {e}", path.display())))?;
+    let gray = img.to_luma8();
+    let out = gray.pixels().map(|p| p.0[0] as f32 / 255.0).collect();
+    Ok((gray.width(), gray.height(), out))
+}
+
+/// Load a grayscale mask plane and verify it matches the image dimensions exactly.
+fn load_luma_plane_checked(
+    path: &Path,
+    width: u32,
+    height: u32,
+    flag: &str,
+) -> Result<Vec<f32>, CliError> {
+    let (w, h, plane) = load_luma_f32(path)?;
+    if w != width || h != height {
+        return Err(CliError::Config(format!(
+            "--{flag} mask {} is {w}x{h} but the image is {width}x{height}",
+            path.display()
+        )));
+    }
+    Ok(plane)
+}
+
+/// Write raw 8-bit HWC RGB bytes to `path` (lossless PNG unless `.jpg`/`.jpeg`).
+fn save_rgb_u8(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(), CliError> {
+    if rgb.len() != width as usize * height as usize * 3 {
+        return Err(CliError::Config(format!(
+            "output slice len {} but expected width*height*3 = {}",
+            rgb.len(),
+            width as usize * height as usize * 3
+        )));
+    }
+    use image::{ColorType, ImageEncoder};
+    let color = ColorType::Rgb8.into();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut out = Vec::new();
+    match ext.as_str() {
+        "jpg" | "jpeg" => {
+            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+            enc.write_image(rgb, width, height, color)
+                .map_err(|e| CliError::Io(format!("encode jpg {}: {e}", path.display())))?;
+        }
+        _ => {
+            let enc = image::codecs::png::PngEncoder::new(&mut out);
+            enc.write_image(rgb, width, height, color)
+                .map_err(|e| CliError::Io(format!("encode png {}: {e}", path.display())))?;
+        }
+    }
+    atomic_write(path, &out)
+}
+
+/// Map the CLI preset selector onto the core [`SkinBlotchV8Preset`].
+fn skin_preset_of(arg: crate::cli::SkinBlotchV8PresetArg) -> SkinBlotchV8Preset {
+    match arg {
+        crate::cli::SkinBlotchV8PresetArg::Off => SkinBlotchV8Preset::Off,
+        crate::cli::SkinBlotchV8PresetArg::Standard => SkinBlotchV8Preset::Standard,
+        crate::cli::SkinBlotchV8PresetArg::AngelTan => SkinBlotchV8Preset::AngelTan,
+    }
+}
+
+fn skin_preset_name(arg: crate::cli::SkinBlotchV8PresetArg) -> &'static str {
+    match arg {
+        crate::cli::SkinBlotchV8PresetArg::Off => "off",
+        crate::cli::SkinBlotchV8PresetArg::Standard => "standard",
+        crate::cli::SkinBlotchV8PresetArg::AngelTan => "angel-tan",
+    }
+}
+
+/// Parse one comma-separated float field of a shape spec with a clean indexed error.
+fn parse_shape_field(
+    spec: &str,
+    kind: &str,
+    idx: usize,
+    name: &str,
+    raw: &str,
+) -> Result<f32, CliError> {
+    let value = raw.trim().parse::<f32>().map_err(|e| {
+        CliError::Config(format!(
+            "--{kind} '{spec}': field {idx} ({name}) = '{raw}' is not a float: {e}"
+        ))
+    })?;
+    if !value.is_finite() {
+        return Err(CliError::Config(format!(
+            "--{kind} '{spec}': field {idx} ({name}) = '{raw}' must be finite"
+        )));
+    }
+    Ok(value)
+}
+
+/// Parse one `--rect` spec: `x0,y0,x1,y1[,feather]` (exactly 4 or 5 fields).
+fn parse_rect_spec(spec: &str, normalized: bool) -> Result<ProtectedShape, CliError> {
+    let fields: Vec<&str> = spec.split(',').map(str::trim).collect();
+    if fields.len() != 4 && fields.len() != 5 {
+        return Err(CliError::Config(format!(
+            "--rect '{spec}' must have exactly 4 fields (x0,y0,x1,y1) or 5 (x0,y0,x1,y1,feather)"
+        )));
+    }
+    let names = ["x0", "y0", "x1", "y1", "feather"];
+    let mut vals = [0.0f32; 4];
+    for (i, raw) in fields.iter().enumerate().take(4) {
+        vals[i] = parse_shape_field(spec, "rect", i + 1, names[i], raw)?;
+    }
+    let feather = if fields.len() == 5 {
+        parse_shape_field(spec, "rect", 5, names[4], fields[4])?
+    } else {
+        0.0
+    };
+    if !(vals[2] > vals[0] && vals[3] > vals[1]) {
+        return Err(CliError::Config(format!(
+            "--rect '{spec}' must not be inverted (need x1 > x0 && y1 > y0)"
+        )));
+    }
+    if feather < 0.0 {
+        return Err(CliError::Config(format!(
+            "--rect '{spec}': feather={feather} must be >= 0.0"
+        )));
+    }
+    Ok(ProtectedShape::Rect {
+        x0: vals[0],
+        y0: vals[1],
+        x1: vals[2],
+        y1: vals[3],
+        feather_px: feather,
+        normalized,
+    })
+}
+
+/// Parse one `--ellipse` spec: `cx,cy,rx,ry,angle_rad[,feather]` (exactly 5 or 6 fields).
+fn parse_ellipse_spec(spec: &str, normalized: bool) -> Result<ProtectedShape, CliError> {
+    let fields: Vec<&str> = spec.split(',').map(str::trim).collect();
+    if fields.len() != 5 && fields.len() != 6 {
+        return Err(CliError::Config(format!(
+            "--ellipse '{spec}' must have exactly 5 fields (cx,cy,rx,ry,angle_rad) or 6 \
+             (cx,cy,rx,ry,angle_rad,feather)"
+        )));
+    }
+    let names = ["cx", "cy", "rx", "ry", "angle_rad", "feather"];
+    let mut vals = [0.0f32; 5];
+    for (i, raw) in fields.iter().enumerate().take(5) {
+        vals[i] = parse_shape_field(spec, "ellipse", i + 1, names[i], raw)?;
+    }
+    let feather = if fields.len() == 6 {
+        parse_shape_field(spec, "ellipse", 6, names[5], fields[5])?
+    } else {
+        0.0
+    };
+    if !(vals[2] > 0.0 && vals[3] > 0.0) {
+        return Err(CliError::Config(format!(
+            "--ellipse '{spec}' must have positive radii (rx > 0.0 && ry > 0.0)"
+        )));
+    }
+    if feather < 0.0 {
+        return Err(CliError::Config(format!(
+            "--ellipse '{spec}': feather={feather} must be >= 0.0"
+        )));
+    }
+    Ok(ProtectedShape::RotatedEllipse {
+        cx: vals[0],
+        cy: vals[1],
+        rx: vals[2],
+        ry: vals[3],
+        angle_rad: vals[4],
+        feather_px: feather,
+        normalized,
+    })
+}
+
+/// Parse + validate every `--rect`/`--ellipse` spec into protected shapes (at most
+/// [`FDIT_ROI_MAX_SHAPES`] total across both kinds).
+pub fn parse_protected_shapes(
+    rects: &[String],
+    ellipses: &[String],
+    normalized: bool,
+) -> Result<Vec<ProtectedShape>, CliError> {
+    let mut shapes = Vec::with_capacity(rects.len() + ellipses.len());
+    for spec in rects {
+        shapes.push(parse_rect_spec(spec, normalized)?);
+    }
+    for spec in ellipses {
+        shapes.push(parse_ellipse_spec(spec, normalized)?);
+    }
+    if shapes.len() > FDIT_ROI_MAX_SHAPES {
+        return Err(CliError::Config(format!(
+            "{} protected shapes exceeds FDIT_ROI_MAX_SHAPES={FDIT_ROI_MAX_SHAPES}",
+            shapes.len()
+        )));
+    }
+    Ok(shapes)
+}
+
+/// Wave FD-W25h: native zero-Python V8 skin-blotch evening over an input image.
+pub fn skin_blotch_v8(args: &SkinBlotchV8Args) -> Result<Value, CliError> {
+    if !args.opacity.is_finite() || !(0.0..=1.0).contains(&args.opacity) {
+        return Err(CliError::Config(format!(
+            "--opacity={} must be finite and within [0.0, 1.0]",
+            args.opacity
+        )));
+    }
+    let (width, height, src) = load_rgb_f32(&args.input)?;
+    let protect = match &args.protect_mask {
+        Some(p) => Some(load_luma_plane_checked(p, width, height, "protect-mask")?),
+        None => None,
+    };
+    let chain = match &args.chain_mask {
+        Some(p) => Some(load_luma_plane_checked(p, width, height, "chain-mask")?),
+        None => None,
+    };
+    let engine = probe_engine(args.lib_path.as_deref());
+    engine.photo_color_optics().map_err(|e| {
+        CliError::Config(format!(
+            "skin-blotch-v8 requires the ferrite_dit photo/color/optics engine \
+             (libferrite_dit.so / ferrite_dit.dll; pass --lib-path to override): {e}"
+        ))
+    })?;
+    let cfg = skin_blotch_v8_config_for_preset(
+        &engine,
+        skin_preset_of(args.preset),
+        args.opacity,
+        args.linear,
+    )
+    .map_err(|e| CliError::Config(format!("skin-blotch-v8: {e}")))?;
+    let start = Instant::now();
+    let dst = apply_skin_blotch_v8_rgb_f32(
+        &engine,
+        &src,
+        width as usize,
+        height as usize,
+        protect.as_deref(),
+        chain.as_deref(),
+        &cfg,
+    )
+    .map_err(|e| CliError::Http {
+        status: 503,
+        message: format!("skin-blotch-v8: {e}"),
+    })?;
+    save_rgb_f32(&args.out, width, height, &dst)?;
+    Ok(json!({
+        "message": format!(
+            "skin blotch v8 applied ({}x{}, preset {}, opacity {})",
+            width, height, skin_preset_name(args.preset), args.opacity
+        ),
+        "width": width,
+        "height": height,
+        "preset": skin_preset_name(args.preset),
+        "opacity": args.opacity,
+        "linear": args.linear,
+        "protect_mask": args.protect_mask.as_ref().map(|p| p.display().to_string()),
+        "chain_mask": args.chain_mask.as_ref().map(|p| p.display().to_string()),
+        "elapsed_ms": start.elapsed().as_millis(),
+        "output": args.out.display().to_string(),
+    }))
+}
+
+/// Wave FD-W25h: native zero-Python 0-ULP post-composite chain & multi-ROI restore.
+pub fn roi_chain_lock(args: &RoiChainLockArgs) -> Result<Value, CliError> {
+    let shapes = parse_protected_shapes(&args.rect, &args.ellipse, args.normalized)?;
+    if !args.chain_threshold.is_finite() {
+        return Err(CliError::Config(format!(
+            "--chain-threshold={} must be finite",
+            args.chain_threshold
+        )));
+    }
+    let (width, height, composited) = load_rgb_u8(&args.composited)?;
+    let (ow, oh, orig) = load_rgb_u8(&args.orig)?;
+    if ow != width || oh != height {
+        return Err(CliError::Config(format!(
+            "--orig {} is {ow}x{oh} but --composited {} is {width}x{height}",
+            args.orig.display(),
+            args.composited.display()
+        )));
+    }
+    let chain = match &args.chain_mask {
+        Some(p) => Some(load_luma_plane_checked(p, width, height, "chain-mask")?),
+        None => None,
+    };
+    let engine = probe_engine(args.lib_path.as_deref());
+    engine.photo_color_optics().map_err(|e| {
+        CliError::Config(format!(
+            "roi-chain-lock requires the ferrite_dit photo/color/optics engine \
+             (libferrite_dit.so / ferrite_dit.dll; pass --lib-path to override): {e}"
+        ))
+    })?;
+    let start = Instant::now();
+    let dst = restore_roi_chain_lock_u8(
+        &engine,
+        &composited,
+        &orig,
+        width as usize,
+        height as usize,
+        chain.as_deref(),
+        args.chain_threshold,
+        &shapes,
+    )
+    .map_err(|e| CliError::Http {
+        status: 503,
+        message: format!("roi-chain-lock: {e}"),
+    })?;
+    save_rgb_u8(&args.out, width, height, &dst)?;
+    Ok(json!({
+        "message": format!(
+            "roi chain lock restored ({}x{}, {} shapes, threshold {})",
+            width, height, shapes.len(), args.chain_threshold
+        ),
+        "width": width,
+        "height": height,
+        "num_shapes": shapes.len(),
+        "normalized": args.normalized,
+        "chain_threshold": args.chain_threshold,
+        "chain_mask": args.chain_mask.as_ref().map(|p| p.display().to_string()),
+        "elapsed_ms": start.elapsed().as_millis(),
+        "output": args.out.display().to_string(),
     }))
 }
 

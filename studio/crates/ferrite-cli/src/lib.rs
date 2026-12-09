@@ -130,6 +130,23 @@ pub async fn run(cli: Cli) -> Result<Value, CliError> {
         Command::Qwen21Run(args) => local::qwen21_run(args)?,
         // Wave FD-W24d: zero-reload batch runner (pure-local GPU work).
         Command::Qwen21Batch(args) => local::qwen21_batch(args)?,
+        // Wave FD-W25h: pure-local V8 skin blotch + ROI chain lock GPU runs; both reject --server.
+        Command::SkinBlotchV8(args) => {
+            if cli.server.is_some() {
+                return Err(CliError::Config(
+                    "skin-blotch-v8 is a pure-local GPU command; --server is not accepted".into(),
+                ));
+            }
+            local::skin_blotch_v8(args)?
+        }
+        Command::RoiChainLock(args) => {
+            if cli.server.is_some() {
+                return Err(CliError::Config(
+                    "roi-chain-lock is a pure-local GPU command; --server is not accepted".into(),
+                ));
+            }
+            local::roi_chain_lock(args)?
+        }
         Command::Serve(args) => return local::serve(&cli, args).await,
     };
     emit(&value, cli.json);
