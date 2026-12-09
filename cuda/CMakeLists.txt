@@ -50,6 +50,9 @@ add_library(ferrite_dit SHARED
   src/fdit_vision_metrics.cu
   src/fdit_mask_bank.cu
   src/fdit_spatial_lut.cu
+  src/fdit_optical_fingerprint.cu
+  src/fdit_mask_feather.cu
+  src/fdit_editorial_grade.cu
 )
 target_include_directories(ferrite_dit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_definitions(ferrite_dit PRIVATE FERRITE_DIT_BUILD_DLL)
@@ -239,7 +242,31 @@ if(MSVC)
 else()
   target_compile_options(test_spatial_lut PRIVATE -Wall -Wextra)
 endif()
+add_executable(test_optical_fingerprint tests/test_optical_fingerprint.cpp)
+target_link_libraries(test_optical_fingerprint PRIVATE ferrite_dit CUDA::cudart)
+if(MSVC)
+  target_compile_definitions(test_optical_fingerprint PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(test_optical_fingerprint PRIVATE /W4 /EHsc /utf-8)
+else()
+  target_compile_options(test_optical_fingerprint PRIVATE -Wall -Wextra)
+endif()
+add_executable(test_mask_feather tests/test_mask_feather.cpp)
+target_link_libraries(test_mask_feather PRIVATE ferrite_dit CUDA::cudart)
+if(MSVC)
+  target_compile_definitions(test_mask_feather PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(test_mask_feather PRIVATE /W4 /EHsc /utf-8)
+else()
+  target_compile_options(test_mask_feather PRIVATE -Wall -Wextra)
+endif()
+add_executable(test_editorial_grade tests/test_editorial_grade.cpp)
+target_link_libraries(test_editorial_grade PRIVATE ferrite_dit CUDA::cudart)
+if(MSVC)
+  target_compile_definitions(test_editorial_grade PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(test_editorial_grade PRIVATE /W4 /EHsc /utf-8)
+else()
+  target_compile_options(test_editorial_grade PRIVATE -Wall -Wextra)
+endif()
 if(UNIX)
-  set_target_properties(test_fwht256 ferrite_dit_cli test_samplers test_flux3_comfy_loader test_optical_v4 test_face_roi test_zimage test_depth_bokeh test_ben3 test_fcedit test_decflow test_ot_tone test_helmlab test_pore_graft test_halo_3d test_vision3_grain test_crystal_grade test_vision_metrics test_mask_bank test_spatial_lut PROPERTIES BUILD_RPATH "$ORIGIN")
+  set_target_properties(test_fwht256 ferrite_dit_cli test_samplers test_flux3_comfy_loader test_optical_v4 test_face_roi test_zimage test_depth_bokeh test_ben3 test_fcedit test_decflow test_ot_tone test_helmlab test_pore_graft test_halo_3d test_vision3_grain test_crystal_grade test_vision_metrics test_mask_bank test_spatial_lut test_optical_fingerprint test_mask_feather test_editorial_grade PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()
 
