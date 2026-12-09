@@ -173,6 +173,15 @@ static inline const __nv_bfloat16* w_bf16_of(const FditBen3* h, const float* w_f
 static __global__ void k_attn(const float* __restrict__ Q, const float* __restrict__ K,
                               const float* __restrict__ V, float* __restrict__ O, int T);
 
+/* FD-W26q forward declaration: k_attn_bf16 is a file-scope static __global__
+ * defined OUTSIDE this anonymous namespace (after k_attn) and is launched
+ * exclusively via cudaLaunchKernel inside infer_core (when h->use_bf16 is
+ * true) and through the extern "C" hidden-visibility bridge launcher
+ * fdit_w26q_ben3_attn_bf16_launch (NM_GLOBAL_CLEAN: nm -g never shows
+ * k_attn_bf16 or fdit_w26q_*). */
+static __global__ void k_attn_bf16(const float* __restrict__ Q, const float* __restrict__ K,
+                                   const float* __restrict__ V, float* __restrict__ O, int T);
+
 namespace {
 
 /* ---- Fixed architecture constants (BEN3 / DINOv3 ViT-B/16 @ 1024x1024) ---- */
@@ -1370,11 +1379,14 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
             k_rope<<<blocks, 256, 0, st>>>(qb, rcos, rsin, kT);         /* patch tokens [5..T) ONLY */
             k_rope<<<blocks, 256, 0, st>>>(kb, rcos, rsin, kT);
         }
-        {   /* FD-W26i: exclusive cudaLaunchKernel bridge (Br = 64 rows x 12 heads) */
+        {   /* FD-W26i/W26q: exclusive cudaLaunchKernel bridge (Br = 64 rows x 12 heads).
+             * FD-W26q: BF16 m16n8k16 Tensor-Core kernel when h->use_bf16 is true (half the
+             * SMEM, double the Tensor-Core throughput over TF32 m16n8k8), else TF32 k_attn. */
             int t_arg = kT;
             const void* args[] = {&qb, &kb, &vb, &ob, &t_arg};
-            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn),
-                                   dim3((kT + 63) / 64, kHeads), dim3(128),
+            const void* fn = h->use_bf16 ? reinterpret_cast<const void*>(k_attn_bf16)
+                                         : reinterpret_cast<const void*>(k_attn);
+            (void)cudaLaunchKernel(fn, dim3((kT + 63) / 64, kHeads), dim3(128),
                                    const_cast<void**>(args), 0, st);
         }
         rc = gemm_bias(h, st, ln, ob, ow_, ob_b, kT, kD, kD);           if (rc) return rc;   /* o_out -> ln (free) */
@@ -1971,6 +1983,362 @@ static __global__ void k_attn(const float* __restrict__ Q, const float* __restri
 #endif
 }
 
+/* ------------------------------------------------------------------ */
+/* FD-W26q — Pure-PTX BF16 Tensor-Core FlashAttention-2 k_attn_bf16    */
+/* (mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32). Same grid /  */
+/* block geometry as the TF32 k_attn: dim3((T+63)/64, 12) x dim3(128), */
+/* Br = 64 Q rows per block (4 warps x 16 rows), Bc = 32 keys per KV   */
+/* tile. SMEM holds PRE-PACKED BF16x2 words: Ks_u32[32][36] (K tile,   */
+/* 32 uint32 per key row packed along the head dim, stride 36) plus    */
+/* transposed Vs_T_u32[64][20] (V^T tile, 16 uint32 per dim row packed */
+/* along key pairs, stride 20) = 9,728 B total -- under half of the    */
+/* TF32 kernel's 17,920 B for higher SM occupancy. Q@K^T needs only 4  */
+/* m16n8k16 k-steps (vs 8 m16n8k8) and P@V only 2 k-steps (vs 4):      */
+/* double the Tensor-Core throughput. The online-softmax C fragments   */
+/* s[nt][0..3] already hold ADJACENT key pairs (nt*8+2*t4, +1) for one */
+/* bf16x2 word, so the P repack into A fragments is ZERO shuffles and  */
+/* ZERO SMEM round-trips. sm < 80 falls back to the identical scalar   */
+/* FP32 pipeline used by k_attn so the grid matches on every arch.     */
+/* ------------------------------------------------------------------ */
+
+__device__ __forceinline__ uint32_t ben3_pack_bf16x2(float lo, float hi) {
+    uint32_t r;
+    /* PTX cvt.rn.bf16x2.f32 d, a, b: low 16 bits <- b (lo), high 16 bits <- a (hi). */
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+
+static __global__ void k_attn_bf16(const float* __restrict__ Q, const float* __restrict__ K,
+                                   const float* __restrict__ V, float* __restrict__ O, int T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    /* ---- Pure-PTX BF16 Tensor-Core path (sm >= 80) ---- */
+    /* PRE-PACKED BF16x2 words: Ks_u32[c][dp] packs dims (2*dp, 2*dp+1) of key
+     * row j0+c; Vs_T_u32[d][jp] packs keys (j0+2*jp, j0+2*jp+1) of dim d
+     * (transposed so the P@V MMA reads column-major B fragments straight from
+     * SMEM). Strides 36 and 20 uint32 give 0-way bank conflicts on every MMA
+     * fragment read (36%32==4, 20%32==20 with group/t4 spanning all banks).
+     * Total SMEM: (32*36 + 64*20)*4 = 9,728 B. */
+    __shared__ uint32_t Ks_u32[32][36];
+    __shared__ uint32_t Vs_T_u32[64][20];
+
+    const int tid     = threadIdx.x;            /* dim3(128): 4 warps linear */
+    const int warp_id = tid >> 5;                /* 0..3: one warp per 16 rows */
+    const int lane    = tid & 31;
+    const int group   = lane >> 2;               /* 0..7 */
+    const int t4      = lane & 3;                /* 0..3 */
+    const int h       = blockIdx.y;              /* head 0..11 */
+    const int q_base  = blockIdx.x * 64 + warp_id * 16;
+    const int r0      = q_base + group;          /* MMA row r   of this warp */
+    const int r1      = r0 + 8;                  /* MMA row r+8 of this warp */
+
+    /* Preload Q*0.125 ONCE into BF16 A fragments: per k-step ks = 0..3
+     * (head dim 64 = 4 x k16) a0=(r0, kk+2*t4..+1), a1=(r1, same cols),
+     * a2=(r0, kk+2*t4+8..+9), a3=(r1, kk+2*t4+8..+9) with kk = ks*16. */
+    uint32_t q_frag[4][4];
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int kk = ks * 16;
+        const float* qp0 = Q + static_cast<size_t>(r0) * kD + h * kHd + kk;
+        const float* qp1 = Q + static_cast<size_t>(r1) * kD + h * kHd + kk;
+        const bool ok0 = (r0 < T), ok1 = (r1 < T);
+        q_frag[ks][0] = ok0 ? ben3_pack_bf16x2(qp0[2 * t4]     * kAttnScale, qp0[2 * t4 + 1] * kAttnScale) : 0u;
+        q_frag[ks][1] = ok1 ? ben3_pack_bf16x2(qp1[2 * t4]     * kAttnScale, qp1[2 * t4 + 1] * kAttnScale) : 0u;
+        q_frag[ks][2] = ok0 ? ben3_pack_bf16x2(qp0[2 * t4 + 8] * kAttnScale, qp0[2 * t4 + 9] * kAttnScale) : 0u;
+        q_frag[ks][3] = ok1 ? ben3_pack_bf16x2(qp1[2 * t4 + 8] * kAttnScale, qp1[2 * t4 + 9] * kAttnScale) : 0u;
+    }
+
+    /* O accumulators: o[dt][e], dt = output-dim tile (8 x 8 dims), e =
+     * C-fragment element of the m16n8k16 MMA. m/l per row pair. */
+    float o[8][4];
+    #pragma unroll
+    for (int dt = 0; dt < 8; ++dt)
+        o[dt][0] = o[dt][1] = o[dt][2] = o[dt][3] = 0.0f;
+    float m0 = -1e30f, m1 = -1e30f, l0 = 0.0f, l1 = 0.0f;
+
+    /* ---- KV tile loop: Bc = 32 keys/values per tile ---- */
+    for (int j0 = 0; j0 < T; j0 += 32) {
+        /* Cooperative load: c = tid >> 2 (key row 0..31), dc = (tid&3)*16
+         * (head-dim offset). K packs bf16x2 along the dim axis; V is stored
+         * TRANSPOSED and packed bf16x2 along KEY PAIRS -- the odd-key half of
+         * each pair arrives via ONE uniform lane^4 shuffle (key rows c and c^1
+         * live in lanes differing only in bit 2, i.e. inside the same warp).
+         * OOB rows zero-fill so padded keys never reach an MMA. */
+        const int c  = tid >> 2;
+        const int dc = (tid & 3) * 16;
+        {
+            const float* kp = K + static_cast<size_t>(j0 + c) * kD + h * kHd + dc;
+            if (j0 + c < T && (reinterpret_cast<uintptr_t>(kp) & 15u) == 0u) {
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float4 a = *reinterpret_cast<const float4*>(kp + u * 4);
+                    Ks_u32[c][dc / 2 + u * 2 + 0] = ben3_pack_bf16x2(a.x, a.y);
+                    Ks_u32[c][dc / 2 + u * 2 + 1] = ben3_pack_bf16x2(a.z, a.w);
+                }
+            } else {
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const bool ok = (j0 + c < T);
+                    Ks_u32[c][dc / 2 + u] = ok ? ben3_pack_bf16x2(kp[u * 2], kp[u * 2 + 1]) : 0u;
+                }
+            }
+        }
+        {
+            const float* vp = V + static_cast<size_t>(j0 + c) * kD + h * kHd + dc;
+            float vloc[16];
+            const bool self_ok = (j0 + c < T);
+            if (self_ok && (reinterpret_cast<uintptr_t>(vp) & 15u) == 0u) {
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float4 g = *reinterpret_cast<const float4*>(vp + u * 4);
+                    vloc[u * 4 + 0] = g.x; vloc[u * 4 + 1] = g.y;
+                    vloc[u * 4 + 2] = g.z; vloc[u * 4 + 3] = g.w;
+                }
+            } else {
+                #pragma unroll
+                for (int u = 0; u < 16; ++u) vloc[u] = self_ok ? vp[u] : 0.0f;
+            }
+            float vpar[16];
+            #pragma unroll
+            for (int u = 0; u < 16; ++u) vpar[u] = __shfl_sync(0xffffffffu, vloc[u], lane ^ 4);
+            if ((c & 1) == 0) {   /* even-key thread stores the packed key pair */
+                const bool part_ok = (j0 + c + 1 < T);
+                #pragma unroll
+                for (int u = 0; u < 16; ++u)
+                    Vs_T_u32[dc + u][c >> 1] = ben3_pack_bf16x2(vloc[u], part_ok ? vpar[u] : 0.0f);
+            }
+        }
+        __syncthreads();
+
+        /* (2) S = Q@K^T via mma.sync.aligned.m16n8k16.row.col.f32.bf16:
+         * A frags from q_frag, B frags from Ks_u32 (b0=(key nt*8+group,
+         * k=ks*8+t4 word), b1=(same key, k=ks*8+t4+4 word)). C layout:
+         * s[nt][e] holds keys nt*8+t4*2(+1), rows r0 / r0+8. */
+        float s[4][4];
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const uint32_t b0 = Ks_u32[nt * 8 + group][ks * 8 + t4    ];
+                const uint32_t b1 = Ks_u32[nt * 8 + group][ks * 8 + t4 + 4];
+                float d0 = s[nt][0], d1 = s[nt][1], d2 = s[nt][2], d3 = s[nt][3];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(q_frag[ks][0]), "r"(q_frag[ks][1]), "r"(q_frag[ks][2]), "r"(q_frag[ks][3]),
+                      "r"(b0), "r"(b1));
+                s[nt][0] = d0; s[nt][1] = d1; s[nt][2] = d2; s[nt][3] = d3;
+            }
+        }
+
+        /* (3) SINGLE-pass online softmax -- NO per-row continue before the
+         * shuffles: OOB rows/cols are masked to -1e30f up front so every
+         * lane reaches __shfl_xor_sync uniformly and padded keys produce
+         * exact 0.0 probability. ONE 4-lane butterfly max -> ONE alpha pair
+         * -> p written IN-PLACE over s -> ONE butterfly sum -> ONE o rescale
+         * per row pair over ALL FOUR nt blocks of this 32-key tile. */
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int k_even = j0 + nt * 8 + t4 * 2;
+            const int k_odd  = k_even + 1;
+            if (k_even >= T) { s[nt][0] = -1e30f; s[nt][2] = -1e30f; }
+            if (k_odd  >= T) { s[nt][1] = -1e30f; s[nt][3] = -1e30f; }
+            if (r0 >= T)     { s[nt][0] = -1e30f; s[nt][1] = -1e30f; }
+            if (r1 >= T)     { s[nt][2] = -1e30f; s[nt][3] = -1e30f; }
+        }
+        float me0 = -1e30f, me1 = -1e30f;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            me0 = fmaxf(me0, fmaxf(s[nt][0], s[nt][1]));
+            me1 = fmaxf(me1, fmaxf(s[nt][2], s[nt][3]));
+        }
+        me0 = fmaxf(me0, __shfl_xor_sync(0xffffffffu, me0, 1));
+        me0 = fmaxf(me0, __shfl_xor_sync(0xffffffffu, me0, 2));
+        me1 = fmaxf(me1, __shfl_xor_sync(0xffffffffu, me1, 1));
+        me1 = fmaxf(me1, __shfl_xor_sync(0xffffffffu, me1, 2));
+        const float m_blk0 = fmaxf(m0, me0);
+        const float m_blk1 = fmaxf(m1, me1);
+        /* Guard the very first tile: alpha starts at exactly 0 when m is
+         * still -1e30f -- never expf(-1e30 - (-1e30)) or NaN on inf-inf. */
+        const float alpha0 = (m0 <= -1e29f) ? 0.0f : expf(m0 - m_blk0);
+        const float alpha1 = (m1 <= -1e29f) ? 0.0f : expf(m1 - m_blk1);
+        float le0 = 0.0f, le1 = 0.0f;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int k_even = j0 + nt * 8 + t4 * 2;
+            const int k_odd  = k_even + 1;
+            const float p0 = (k_even < T) ? expf(s[nt][0] - m_blk0) : 0.0f;
+            const float p1 = (k_odd  < T) ? expf(s[nt][1] - m_blk0) : 0.0f;
+            const float p2 = (k_even < T) ? expf(s[nt][2] - m_blk1) : 0.0f;
+            const float p3 = (k_odd  < T) ? expf(s[nt][3] - m_blk1) : 0.0f;
+            s[nt][0] = p0; s[nt][1] = p1; s[nt][2] = p2; s[nt][3] = p3;  /* in-place P */
+            le0 += p0 + p1;
+            le1 += p2 + p3;
+        }
+        le0 += __shfl_xor_sync(0xffffffffu, le0, 1);
+        le0 += __shfl_xor_sync(0xffffffffu, le0, 2);
+        le1 += __shfl_xor_sync(0xffffffffu, le1, 1);
+        le1 += __shfl_xor_sync(0xffffffffu, le1, 2);
+        l0 = l0 * alpha0 + le0;
+        l1 = l1 * alpha1 + le1;
+        #pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            o[dt][0] *= alpha0; o[dt][1] *= alpha0;
+            o[dt][2] *= alpha1; o[dt][3] *= alpha1;
+        }
+        m0 = m_blk0; m1 = m_blk1;
+
+        /* (4) ZERO-SHUFFLE P repack FUSED with O += P@V: the S-MMA C fragments
+         * already hold ADJACENT key pairs per thread (s[nt][0..1] = row r0,
+         * keys nt*8+2*t4..+1; s[nt][2..3] = row r1), so each pair packs
+         * directly into ONE bf16x2 A fragment: kt=0 consumes s[0..1], kt=1
+         * consumes s[2..3]. Two m16n8k16 k-steps x eight dt output-dim tiles
+         * consume B fragments straight from the transposed V tile
+         * (b0=(dim dt*8+group, keys kt*8+t4 word), b1=(same dim, kt*8+t4+4)). */
+        #pragma unroll
+        for (int kt = 0; kt < 2; ++kt) {
+            const uint32_t a0 = ben3_pack_bf16x2(s[kt * 2 + 0][0], s[kt * 2 + 0][1]);
+            const uint32_t a1 = ben3_pack_bf16x2(s[kt * 2 + 0][2], s[kt * 2 + 0][3]);
+            const uint32_t a2 = ben3_pack_bf16x2(s[kt * 2 + 1][0], s[kt * 2 + 1][1]);
+            const uint32_t a3 = ben3_pack_bf16x2(s[kt * 2 + 1][2], s[kt * 2 + 1][3]);
+            #pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                const uint32_t b0 = Vs_T_u32[dt * 8 + group][kt * 8 + t4    ];
+                const uint32_t b1 = Vs_T_u32[dt * 8 + group][kt * 8 + t4 + 4];
+                float d0 = o[dt][0], d1 = o[dt][1], d2 = o[dt][2], d3 = o[dt][3];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+                      "r"(b0), "r"(b1));
+                o[dt][0] = d0; o[dt][1] = d1; o[dt][2] = d2; o[dt][3] = d3;
+            }
+        }
+        __syncthreads();
+    }
+
+    /* ---- epilogue: lane owns (row r0/r1, col dt*8 + t4*2..+1) ---- */
+    {
+        const float inv_l0 = 1.0f / l0;
+        const float inv_l1 = 1.0f / l1;
+        #pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            const int col = dt * 8 + t4 * 2;
+            if (r0 < T) {
+                float* ap = O + static_cast<size_t>(r0) * kD + h * kHd + col;
+                ap[0] = o[dt][0] * inv_l0;
+                ap[1] = o[dt][1] * inv_l0;
+            }
+            if (r1 < T) {
+                float* ap = O + static_cast<size_t>(r1) * kD + h * kHd + col;
+                ap[0] = o[dt][2] * inv_l1;
+                ap[1] = o[dt][3] * inv_l1;
+            }
+        }
+    }
+#else
+    /* ---- scalar FP32 CUDA-core fallback for sm < 80 ---- */
+    /* Br = 64 block with only 128 threads: two sequential sub = 0..1 passes
+     * over 32-row chunks (row base qbase = blockIdx.x*64 + sub*AT_TQ) so the
+     * grid is identical to the BF16 path on every arch. Each pass runs the
+     * pre-FD-W26i scalar pipeline verbatim (SMEM Q/K/V/P/O tiles + per-row
+     * online softmax over 4 threads per row). */
+    __shared__ float Qs[AT_TQ][kHd + AT_NP];
+    __shared__ float Ks[AT_TK][kHd + AT_NP];
+    __shared__ float Vs[AT_TK][kHd + AT_NP];
+    __shared__ float Ps[AT_TQ][AT_TK];
+    __shared__ float Os[AT_TQ][kHd + AT_NP];
+    __shared__ float ms[AT_TQ], ls[AT_TQ], als[AT_TQ];
+
+    const int h   = blockIdx.y;
+    const int tid = threadIdx.x;                    /* blockDim.x == 128 */
+
+    for (int sub = 0; sub < 2; ++sub) {
+        const int qbase = blockIdx.x * 64 + sub * AT_TQ;
+
+        for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* load Q tile + init accumulators */
+            int i = idx / kHd, d = idx % kHd;
+            int t = qbase + i;
+            Qs[i][d] = (t < T) ? Q[(size_t)t * kD + h * kHd + d] : 0.0f;
+            Os[i][d] = 0.0f;
+        }
+        if (tid < AT_TQ) { ms[tid] = -INFINITY; ls[tid] = 0.0f; }
+        __syncthreads();
+
+        const int nk = (T + AT_TK - 1) / AT_TK;
+        for (int it = 0; it < nk; ++it) {
+            const int kb = it * AT_TK;
+            for (int idx = tid; idx < AT_TK * kHd; idx += 128) {
+                int j = idx / kHd, d = idx % kHd;
+                int t = kb + j;
+                bool ok = (t < T);
+                Ks[j][d] = ok ? K[(size_t)t * kD + h * kHd + d] : 0.0f;
+                Vs[j][d] = ok ? V[(size_t)t * kD + h * kHd + d] : 0.0f;
+            }
+            __syncthreads();
+
+            for (int o = 0; o < (AT_TQ * AT_TK) / 128; ++o) {   /* S tile: 8 dots of length 64 per thread */
+                int idx = tid + o * 128;
+                int i = idx / AT_TK, j = idx % AT_TK;
+                float s = 0.0f;
+                #pragma unroll
+                for (int d = 0; d < kHd; ++d) s += Qs[i][d] * Ks[j][d];
+                s *= kAttnScale;
+                Ps[i][j] = ((kb + j) < T) ? s : -INFINITY;      /* mask padded keys */
+            }
+            __syncthreads();
+
+            {                                                    /* per-row online softmax update */
+                const int i    = tid >> 2;
+                const int lane = tid & 3;
+                float mx = -INFINITY;
+                #pragma unroll
+                for (int jj = 0; jj < 8; ++jj) mx = fmaxf(mx, Ps[i][lane * 8 + jj]);
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+                const float mn = fmaxf(ms[i], mx);
+                const float al = (mn == -INFINITY) ? 0.0f : expf(ms[i] - mn);
+                float lsum = 0.0f;
+                #pragma unroll
+                for (int jj = 0; jj < 8; ++jj) {
+                    float pv = (mn == -INFINITY) ? 0.0f : expf(Ps[i][lane * 8 + jj] - mn);
+                    Ps[i][lane * 8 + jj] = pv;
+                    lsum += pv;
+                }
+                lsum += __shfl_xor_sync(0xffffffffu, lsum, 1);
+                lsum += __shfl_xor_sync(0xffffffffu, lsum, 2);
+                if (lane == 0) {
+                    als[i] = al;
+                    ms[i]  = mn;
+                    ls[i]  = ls[i] * al + lsum;
+                }
+            }
+            __syncthreads();
+
+            for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* fused rescale-by-alpha + P @ V accumulation */
+                int i = idx / kHd, d = idx % kHd;
+                float acc = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < AT_TK; ++j) acc += Ps[i][j] * Vs[j][d];
+                Os[i][d] = Os[i][d] * als[i] + acc;
+            }
+            __syncthreads();
+        }
+
+        for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* final normalize + store */
+            int i = idx / kHd, d = idx % kHd;
+            int t = qbase + i;
+            if (t < T) O[(size_t)t * kD + h * kHd + d] = Os[i][d] / ls[i];
+        }
+        __syncthreads();   /* before the next sub pass reuses the SMEM tiles */
+    }
+#endif
+}
+
 /* Bridge launchers: the ONLY entry points the standalone test drives. Both
  * go through cudaLaunchKernel exclusively and carry hidden visibility so the
  * linker localizes them in the final binary (NM_GLOBAL_CLEAN). */
@@ -1989,6 +2357,17 @@ void fdit_w26i_ben3_attn_ref_launch(const float* Q, const float* K, const float*
     const void* args[] = {&Q, &K, &V, &O, &T};
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn_ref),
                            dim3((T + 31) / 32, kHeads), dim3(128),
+                           const_cast<void**>(args), 0, st);
+}
+
+/* FD-W26q: BF16 m16n8k16 Tensor-Core FlashAttention-2 bridge (hidden visibility,
+ * cudaLaunchKernel exclusively -- nm -g never shows k_attn_bf16 or fdit_w26q_*). */
+extern "C" FDIT_W26I_HIDDEN
+void fdit_w26q_ben3_attn_bf16_launch(const float* Q, const float* K, const float* V,
+                                     float* O, int T, cudaStream_t st) {
+    const void* args[] = {&Q, &K, &V, &O, &T};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn_bf16),
+                           dim3((T + 63) / 64, kHeads), dim3(128),
                            const_cast<void**>(args), 0, st);
 }
 
