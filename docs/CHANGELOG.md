@@ -2,6 +2,22 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W29c — MoGe-2 Level-4 Fusion Pack (HEAD `18e06e6`)
+
+### Added
+- **FD-W29c (`18e06e6`) — MoGe-2 Level-4 Fusion Pack:** `cuda/src/fdit_depth_moge2.cu` + `cuda/tests/test_moge2_level4_fusion.cpp` — three fusion pillars (opt-out `FDIT_MOGE2_W29C_OFF=1`, `SM_80`+`SM_120`, `-Wall -Werror` clean, zero public C ABI changes) — (1) fused bilinear 2x upsample + XOR-swizzled pre-packed BF16 Conv3x3 `k_up2_conv3x3_bf16_co32_w16` (**12,416 B** SMEM, `62` regs on `sm_120` / `96` regs on `sm_80`, **`0 B`** spills) eliminating 4x `k_up2` passes (**-720 MB** DRAM/frame), shrinking `S_RTA` by **-64.00 MiB**, **2.229×** faster (`0.549 ms` vs `1.224 ms` @ `592x592`); (2) exact-FP32 `float4` `k_uv_proj_add` (`32` regs on BOTH `sm_80`/`sm_120`, **`0 B`** spills) replacing the `K=2` neck `input_blocks.{1..4}` GEMMs & eliminating neck level-4 `k_copy`; (3) zero-`k_copy` level-4 head dispatch + exact-FP32 `float4` `k_head_out_c32` (**`0 B`** spills) replacing 3x `95–98%`-empty `K=32, Cout in {1,3}` head output GEMMs.
+
+### Verified
+- FD-W29c live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): `cuda/tests/test_moge2_level4_fusion.cpp` **54/54** PASS (exact-int `0`-mismatch across 4 shapes incl. `296x296->592x592`, CUDA Graph capture/replay bit-exact, **0 B** VRAM leak); MoGe-2 E2E ABBA warm median **26.94 → 23.90 ms** (**-3.04 ms**, **1.127×** over FD-W29b, **1.76×** cumulative vs pre-W27 `41.98 ms`) with `depth_cosine = 0.9999999`, `normal_cosine = 0.9999999`, `mask_mae = 2.042e-4`; peak VRAM `811,139,072 → 744,030,208 B` (**-64.00 MiB**); **`0 B`** stack/local spills on BOTH `sm_80` and `sm_120`; runtime opt-out `FDIT_MOGE2_W29C_OFF=1` for honest same-binary ABBA.
+
+## Wave FD-W28i — BEN3 End-to-End BF16-IO Mask-Head Pipeline (HEAD `0793459`)
+
+### Added
+- **FD-W28i (`0793459`) — BEN3 End-to-End BF16-IO Mask-Head Pipeline:** `cuda/src/fdit_ben3.cu` + `cuda/tests/test_ben3_maskhead_bf16_io.cpp` — switches all 4 BEN3 `mask_head` scratch buffers (`S_OC1`, `S_UPS`, `S_MH2`, `S_MH3`) from FP32 to raw `__nv_bfloat16` via zero-duplication templated helpers (`ben3_conv3x3_bf16_co64_impl`, `ben3_convt4_ps_bf16_co64_impl`, `ben3_conv3x3_bf16_co32_fast_impl`) + `k_conv1x1_c32_to_1_sigmoid_bf16` (`29` regs on `sm_80` / `32` regs on `sm_120`, **`0 B`** spills across all 5 new kernels on BOTH `sm_80` and `sm_120`) — opt-out `FDIT_BEN3_MASKHEAD_BF16_OFF=1`, `-Wall -Werror` clean, zero public C ABI changes.
+
+### Verified
+- FD-W28i live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): `cuda/tests/test_ben3_maskhead_bf16_io.cpp` **82/82** PASS (**56/56** exact-int `0.0` bit-parity, CUDA Graph bit-exact on poisoned outputs, **0 B** leak); BEN3 `1024x1024` E2E ABBA warm median **79.28 → 77.71 ms** (**-1.57 ms**, **1.020×** over FD-W28h, cumulative **6.65×** vs original `516.9 ms`) with `alpha cosine = 1.000000`, `mae = 0.000000`, best 0 vs 0; peak scratch VRAM `3,159,949,312 → 2,757,296,128 B` (**-402,653,184 B = -384.00 MiB**, **-773 MiB** cumulative across W28e+f+g+h+i!); runtime opt-out `FDIT_BEN3_MASKHEAD_BF16_OFF=1` added alongside preserved prior BEN3 opt-outs.
+
 ## Wave FD-W29b — MoGe-2 High-Occupancy 64-Co XOR-Swizzled Pre-Packed BF16 Conv3x3 (HEAD `900b082`)
 
 ### Added
