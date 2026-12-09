@@ -766,6 +766,61 @@ static inline int ceildiv(int a, int b) { return (a + b - 1) / b; }
 } /* namespace */
 
 /* ------------------------------------------------------------------ */
+/* FD-W29d pillar 1 — fused resize + normalize + patch im2col.         */
+/* EXACT same bilinear / antialiased box-average math, optional        */
+/* dev_lin_to_srgb and (v - mean[c]) / std[c] normalization as         */
+/* k_resize_norm above (bit-for-bit identical pixel value for every    */
+/* (y, x, c) with TH = 14*bh, TW = 14*bw), but writes DIRECTLY into    */
+/* the patch-major [P0, 588] layout consumed by k_gemm_bf16 -- the     */
+/* NCHW S_IMG buffer (-3.07 MiB peak scratch at 592x592) and the       */
+/* scalar stride-588-uncoalesced k_patch_embed loop both disappear     */
+/* from the hot path. Static __global__ at FILE scope: nm -g never     */
+/* shows the kernel name.                                              */
+/* ------------------------------------------------------------------ */
+static __global__ void k_resize_norm_patch_im2col(const float* __restrict__ src,
+                                                  const float* __restrict__ mean,
+                                                  const float* __restrict__ std,
+                                                  float* __restrict__ dst_patches,
+                                                  int H, int W, int bh, int bw, int srgb) {
+    const int TH = 14 * bh, TW = 14 * bw;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= TH * TW * 3) return;
+    int c = idx % 3;
+    int x = (idx / 3) % TW;
+    int y = idx / (3 * TW);
+    float sy = (float)H / (float)TH, sx = (float)W / (float)TW;
+    float cy = ((float)y + 0.5f) * sy - 0.5f;
+    float cx = ((float)x + 0.5f) * sx - 0.5f;
+    float v;
+    if (sy <= 1.0f && sx <= 1.0f) {
+        /* Upscale / identity: plain bilinear align_corners=False. */
+        v = bilinear_hwc(src, W, H, c, cx, cy);
+    } else {
+        /* Antialiased downscale: box-average the bilinear signal over the
+         * output pixel's source-space footprint [c - s/2, c + s/2]. */
+        float lo_y = cy - 0.5f * sy, hi_y = cy + 0.5f * sy;
+        float lo_x = cx - 0.5f * sx, hi_x = cx + 0.5f * sx;
+        int ky = (sy > 1.0f) ? (int)fminf(fmaxf((float)(int)ceilf(sy), 2.0f), 16.0f) : 1;
+        int kx = (sx > 1.0f) ? (int)fminf(fmaxf((float)(int)ceilf(sx), 2.0f), 16.0f) : 1;
+        float acc = 0.0f;
+        for (int j = 0; j < ky; ++j) {
+            float fy = lo_y + ((float)j + 0.5f) * (hi_y - lo_y) / (float)ky;
+            for (int i = 0; i < kx; ++i) {
+                float fx = lo_x + ((float)i + 0.5f) * (hi_x - lo_x) / (float)kx;
+                acc += bilinear_hwc(src, W, H, c, fx, fy);
+            }
+        }
+        v = acc / (float)(ky * kx);
+    }
+    if (!srgb) v = dev_lin_to_srgb(v);
+    const int pr = y / 14, pc = x / 14;
+    const int py = y - pr * 14, px = x - pc * 14;
+    const int t = pr * bw + pc;
+    dst_patches[static_cast<size_t>(t) * 588u + static_cast<size_t>(c) * 196u +
+                static_cast<size_t>(py) * 14u + static_cast<size_t>(px)] = (v - mean[c]) / std[c];
+}
+
+/* ------------------------------------------------------------------ */
 /* FD-W26f — TF32 Tensor-Core k_conv3x3 at FILE scope OUTSIDE the      */
 /* anonymous namespace. A kernel defined INSIDE the anonymous         */
 /* namespace whose address is taken by cudaLaunchKernel gets an       */
@@ -1745,10 +1800,13 @@ static __global__ void k_conv3x3_bf16_w16(const float* __restrict__ in, const __
  * still spilled (4 B spill stores + 8 B stack); the spec-mandated fallback
  * (256, 2) lifts the register budget to guarantee 0 B spills on BOTH
  * sm_80 AND sm_120 while keeping >= 2 CTAs/SM occupancy. */
-static __global__ __launch_bounds__(256, 2)
-void k_conv3x3_bf16_co64_w16(const float* __restrict__ in, const __nv_bfloat16* __restrict__ w_bf16,
+template <bool SrcBf16, bool DstBf16>
+static __device__ __forceinline__ void conv3x3_bf16_co64_w16_impl(
+                             const float* __restrict__ in, const __nv_bfloat16* __restrict__ in_bf16,
+                             const __nv_bfloat16* __restrict__ w_bf16,
                              const float* __restrict__ b, const float* __restrict__ res,
-                             float* __restrict__ out, int P, int Hh, int Ww, int Ci, int Co,
+                             float* __restrict__ out, __nv_bfloat16* __restrict__ out_bf16,
+                             int P, int Hh, int Ww, int Ci, int Co,
                              int relu, int add_res, int pre_relu) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int tid = threadIdx.x;              /* 0..255 (dim3(256)) */
@@ -1799,12 +1857,60 @@ void k_conv3x3_bf16_co64_w16(const float* __restrict__ in, const __nv_bfloat16* 
     }
 
     for (int k0 = 0; k0 < Ci; k0 += 16) {
-        /* Stage the replicate-padded halo ONCE per K-chunk: 10*10*16 BF16
-         * elements = 400 float4 quads over 256 threads (<= 2 loads/thread)
-         * with pre_relu fused and moge2_pack_bf16x2 applied exactly once per
-         * element pair on load (the INPUT is still FP32 -- only the weights
-         * are pre-packed). */
-        if ((Ci & 3) == 0 && k0 + 15 < Ci) {
+        /* Stage the replicate-padded halo ONCE per K-chunk. FD-W29d: when
+         * SrcBf16 && !pre_relu the raw BF16 input is staged with TWO uint4
+         * loads per halo cell (8 raw BF16x2 words = 16 BF16 elements) with
+         * ZERO moge2_pack_bf16x2; when pre_relu != 0 the BF16 taps are
+         * widened with __bfloat162float + fmaxf(v, 0.0f) and repacked. */
+        if (SrcBf16) {
+            if (!pre_relu && (Ci & 7) == 0 && k0 + 15 < Ci) {
+                for (int i = tid; i < 100; i += 256) {   /* 100 halo cells (hy,hx) */
+                    const int hy = i / 10;
+                    const int hx = i - hy * 10;
+                    int gy = y0 + hy - 1; gy = (gy < 0) ? 0 : ((gy >= Hh) ? Hh - 1 : gy);
+                    int gx = x0 + hx - 1; gx = (gx < 0) ? 0 : ((gx >= Ww) ? Ww - 1 : gx);
+                    const __nv_bfloat16* rowp = in_bf16 + static_cast<size_t>(gy) * Ww * Ci
+                                              + static_cast<size_t>(gx) * Ci + k0;
+                    if ((reinterpret_cast<uintptr_t>(rowp) & 15u) == 0) {
+                        const uint4 v0 = *reinterpret_cast<const uint4*>(rowp);
+                        const uint4 v1 = *reinterpret_cast<const uint4*>(rowp + 8);
+                        sIn[hy][hx][0 ^ (hx & 4)] = v0.x;
+                        sIn[hy][hx][1 ^ (hx & 4)] = v0.y;
+                        sIn[hy][hx][2 ^ (hx & 4)] = v0.z;
+                        sIn[hy][hx][3 ^ (hx & 4)] = v0.w;
+                        sIn[hy][hx][4 ^ (hx & 4)] = v1.x;
+                        sIn[hy][hx][5 ^ (hx & 4)] = v1.y;
+                        sIn[hy][hx][6 ^ (hx & 4)] = v1.z;
+                        sIn[hy][hx][7 ^ (hx & 4)] = v1.w;
+                    } else {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            sIn[hy][hx][j ^ (hx & 4)] =
+                                static_cast<uint32_t>(__bfloat16_as_ushort(rowp[j * 2]))
+                                | (static_cast<uint32_t>(__bfloat16_as_ushort(rowp[j * 2 + 1])) << 16);
+                        }
+                    }
+                }
+            } else {
+                for (int i = tid; i < 800; i += 256) {   /* scalar tail: zero-pad k >= Ci */
+                    const int hy = i / 80;
+                    const int rem = i - hy * 80;
+                    const int hx = rem >> 3;
+                    const int kw = rem & 7;
+                    int gy = y0 + hy - 1; gy = (gy < 0) ? 0 : ((gy >= Hh) ? Hh - 1 : gy);
+                    int gx = x0 + hx - 1; gx = (gx < 0) ? 0 : ((gx >= Ww) ? Ww - 1 : gx);
+                    const int k_lo = k0 + kw * 2, k_hi = k_lo + 1;
+                    float vlo = (k_lo < Ci)
+                        ? __bfloat162float(in_bf16[static_cast<size_t>(gy) * Ww * Ci
+                                                   + static_cast<size_t>(gx) * Ci + k_lo]) : 0.0f;
+                    float vhi = (k_hi < Ci)
+                        ? __bfloat162float(in_bf16[static_cast<size_t>(gy) * Ww * Ci
+                                                   + static_cast<size_t>(gx) * Ci + k_hi]) : 0.0f;
+                    if (pre_relu) { vlo = fmaxf(vlo, 0.0f); vhi = fmaxf(vhi, 0.0f); }
+                    sIn[hy][hx][kw ^ (hx & 4)] = moge2_pack_bf16x2(vlo, vhi);
+                }
+            }
+        } else if ((Ci & 3) == 0 && k0 + 15 < Ci) {
             for (int i = tid; i < 400; i += 256) {   /* 400 float4 quads */
                 const int hy = i / 40;
                 const int rem = i - hy * 40;
@@ -1939,7 +2045,7 @@ void k_conv3x3_bf16_co64_w16(const float* __restrict__ in, const __nv_bfloat16* 
 
     /* Epilogue: lane owns (pixel p0, col t4*2..+1) and the +8-pixel twin --
      * EXACT same bounds-checked loop as k_conv3x3_bf16_w16 with c0e based on
-     * co_base instead of co0. */
+     * co_base instead of co0. FD-W29d: DstBf16 writes __float2bfloat16(v). */
     const bool valid0 = (Y0 < Hh && X0 < Ww && Y0 * Ww + X0 < P);
     const bool valid1 = (Y1 < Hh && X1 < Ww && Y1 * Ww + X1 < P);
     const size_t base0 = static_cast<size_t>(Y0) * Ww * Co + static_cast<size_t>(X0) * Co;
@@ -1953,13 +2059,15 @@ void k_conv3x3_bf16_co64_w16(const float* __restrict__ in, const __nv_bfloat16* 
                 float v = acc[ni][0];
                 if (relu && v < 0.0f) v = 0.0f;
                 if (add_res && res) v += res[base0 + c0e];
-                out[base0 + c0e] = v;
+                if (DstBf16) out_bf16[base0 + c0e] = __float2bfloat16(v);
+                else         out[base0 + c0e] = v;
             }
             if (c1e < Co) {
                 float v = acc[ni][1];
                 if (relu && v < 0.0f) v = 0.0f;
                 if (add_res && res) v += res[base0 + c1e];
-                out[base0 + c1e] = v;
+                if (DstBf16) out_bf16[base0 + c1e] = __float2bfloat16(v);
+                else         out[base0 + c1e] = v;
             }
         }
         if (valid1) {
@@ -1967,13 +2075,15 @@ void k_conv3x3_bf16_co64_w16(const float* __restrict__ in, const __nv_bfloat16* 
                 float v = acc[ni][2];
                 if (relu && v < 0.0f) v = 0.0f;
                 if (add_res && res) v += res[base1 + c0e];
-                out[base1 + c0e] = v;
+                if (DstBf16) out_bf16[base1 + c0e] = __float2bfloat16(v);
+                else         out[base1 + c0e] = v;
             }
             if (c1e < Co) {
                 float v = acc[ni][3];
                 if (relu && v < 0.0f) v = 0.0f;
                 if (add_res && res) v += res[base1 + c1e];
-                out[base1 + c1e] = v;
+                if (DstBf16) out_bf16[base1 + c1e] = __float2bfloat16(v);
+                else         out[base1 + c1e] = v;
             }
         }
     }
@@ -2014,8 +2124,13 @@ void k_conv3x3_bf16_co64_w16(const float* __restrict__ in, const __nv_bfloat16* 
             int gy = y0 + hy - 1; gy = (gy < 0) ? 0 : ((gy >= Hh) ? Hh - 1 : gy);
             int gx = x0 + hx - 1; gx = (gx < 0) ? 0 : ((gx >= Ww) ? Ww - 1 : gx);
             const int kk = k0 + k;
-            float av = (kk < Ci) ? in[static_cast<size_t>(gy) * Ww * Ci
-                                      + static_cast<size_t>(gx) * Ci + kk] : 0.0f;
+            float av = 0.0f;
+            if (kk < Ci) {
+                av = SrcBf16
+                    ? __bfloat162float(in_bf16[static_cast<size_t>(gy) * Ww * Ci
+                                               + static_cast<size_t>(gx) * Ci + kk])
+                    : in[static_cast<size_t>(gy) * Ww * Ci + static_cast<size_t>(gx) * Ci + kk];
+            }
             if (pre_relu && av < 0.0f) av = 0.0f;
             sIn[hy][hx][k] = av;
         }
@@ -2058,11 +2173,47 @@ void k_conv3x3_bf16_co64_w16(const float* __restrict__ in, const __nv_bfloat16* 
                 float v = acc[j];
                 if (relu && v < 0.0f) v = 0.0f;
                 if (add_res && res) v += res[base_idx + cog];
-                out[base_idx + cog] = v;
+                if (DstBf16) out_bf16[base_idx + cog] = __float2bfloat16(v);
+                else         out[base_idx + cog] = v;
             }
         }
     }
 #endif
+}
+
+/* FD-W29d pillar 2 wrappers: the FP32-IO twin keeps the bit-exact unchanged
+ * body via <false, false>; bf16_in reads the raw __nv_bfloat16 input tile via
+ * <true, false>; bf16_out writes __float2bfloat16(v) via <false, true>. All
+ * three carry __launch_bounds__(256, 2) for the spec-mandated 0 B spills on
+ * BOTH sm_80 AND sm_120. */
+static __global__ __launch_bounds__(256, 2)
+void k_conv3x3_bf16_co64_w16(const float* __restrict__ in, const __nv_bfloat16* __restrict__ w_bf16,
+                             const float* __restrict__ b, const float* __restrict__ res,
+                             float* __restrict__ out, int P, int Hh, int Ww, int Ci, int Co,
+                             int relu, int add_res, int pre_relu) {
+    conv3x3_bf16_co64_w16_impl<false, false>(in, nullptr, w_bf16, b, res, out, nullptr,
+                                             P, Hh, Ww, Ci, Co, relu, add_res, pre_relu);
+}
+
+static __global__ __launch_bounds__(256, 2)
+void k_conv3x3_bf16_co64_w16_bf16_in(const __nv_bfloat16* __restrict__ in_bf16,
+                                     const __nv_bfloat16* __restrict__ w_bf16,
+                                     const float* __restrict__ b, const float* __restrict__ res,
+                                     float* __restrict__ out, int P, int Hh, int Ww, int Ci, int Co,
+                                     int relu, int add_res, int pre_relu) {
+    conv3x3_bf16_co64_w16_impl<true, false>(nullptr, in_bf16, w_bf16, b, res, out, nullptr,
+                                            P, Hh, Ww, Ci, Co, relu, add_res, pre_relu);
+}
+
+static __global__ __launch_bounds__(256, 2)
+void k_conv3x3_bf16_co64_w16_bf16_out(const float* __restrict__ in,
+                                      const __nv_bfloat16* __restrict__ w_bf16,
+                                      const float* __restrict__ b, const float* __restrict__ res,
+                                      __nv_bfloat16* __restrict__ out_bf16,
+                                      int P, int Hh, int Ww, int Ci, int Co,
+                                      int relu, int add_res, int pre_relu) {
+    conv3x3_bf16_co64_w16_impl<false, true>(in, nullptr, w_bf16, b, res, nullptr, out_bf16,
+                                            P, Hh, Ww, Ci, Co, relu, add_res, pre_relu);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3052,9 +3203,13 @@ static __global__ void k_convt2x2_bf16(const float* __restrict__ in, const float
 /* conversions and HALF the weight DRAM traffic). Static __global__ at   */
 /* FILE scope: nm -g never shows the kernel name.                        */
 /* ------------------------------------------------------------------ */
-static __global__ void k_convt2x2_bf16_w16(const float* __restrict__ in, const __nv_bfloat16* __restrict__ wt_bf16,
-                                           const float* __restrict__ b, float* __restrict__ out,
-                                           int Hi, int Wi, int Ci, int Co) {
+template <bool DstBf16>
+static __device__ __forceinline__ void convt2x2_bf16_w16_impl(const float* __restrict__ in,
+                                                              const __nv_bfloat16* __restrict__ wt_bf16,
+                                                              const float* __restrict__ b,
+                                                              float* __restrict__ out,
+                                                              __nv_bfloat16* __restrict__ out_bf16,
+                                                              int Hi, int Wi, int Ci, int Co) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int tid = threadIdx.x;               /* 0..127 (dim3(128)) */
     const int s = tid >> 5;                    /* parity slice owned by this warp */
@@ -3207,8 +3362,16 @@ static __global__ void k_convt2x2_bf16_w16(const float* __restrict__ in, const _
             #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
                 const int cB = c0 + ni * 8 + t4 * 2;
-                if (cB < Co)     out[out_base + cB]     = acc[mi][ni][rr * 2    ];
-                if (cB + 1 < Co) out[out_base + cB + 1] = acc[mi][ni][rr * 2 + 1];
+                if (cB < Co) {
+                    const float v = acc[mi][ni][rr * 2];
+                    if (DstBf16) out_bf16[out_base + cB] = __float2bfloat16(v);
+                    else         out[out_base + cB] = v;
+                }
+                if (cB + 1 < Co) {
+                    const float v = acc[mi][ni][rr * 2 + 1];
+                    if (DstBf16) out_bf16[out_base + cB + 1] = __float2bfloat16(v);
+                    else         out[out_base + cB + 1] = v;
+                }
             }
         }
     }
@@ -3283,11 +3446,30 @@ static __global__ void k_convt2x2_bf16_w16(const float* __restrict__ in, const _
         #pragma unroll
         for (int ci = 0; ci < 4; ++ci) {
             const int co = c0 + tx + ci * 8;
-            if (co < Co)
-                out[(static_cast<size_t>(oy) * Wo + ox) * Co + co] = acc[ri][ci];
+            if (co < Co) {
+                const float v = acc[ri][ci];
+                if (DstBf16) out_bf16[(static_cast<size_t>(oy) * Wo + ox) * Co + co] = __float2bfloat16(v);
+                else         out[(static_cast<size_t>(oy) * Wo + ox) * Co + co] = v;
+            }
         }
     }
 #endif
+}
+
+/* FD-W29d pillar 2 wrappers: the FP32-IO twin keeps the bit-exact unchanged
+ * body via <false>; k_convt2x2_bf16_w16_to_bf16 writes __float2bfloat16(v)
+ * to the __nv_bfloat16 output tile via <true> (BOTH sm >= 80 and sm < 80
+ * fallback paths). */
+static __global__ void k_convt2x2_bf16_w16(const float* __restrict__ in, const __nv_bfloat16* __restrict__ wt_bf16,
+                                           const float* __restrict__ b, float* __restrict__ out,
+                                           int Hi, int Wi, int Ci, int Co) {
+    convt2x2_bf16_w16_impl<false>(in, wt_bf16, b, out, nullptr, Hi, Wi, Ci, Co);
+}
+
+static __global__ void k_convt2x2_bf16_w16_to_bf16(const float* __restrict__ in, const __nv_bfloat16* __restrict__ wt_bf16,
+                                                   const float* __restrict__ b, __nv_bfloat16* __restrict__ out_bf16,
+                                                   int Hi, int Wi, int Ci, int Co) {
+    convt2x2_bf16_w16_impl<true>(in, wt_bf16, b, nullptr, out_bf16, Hi, Wi, Ci, Co);
 }
 
 /* FD-W26g: launch k_convt2x2 through cudaLaunchKernel so nvcc emits NO device
@@ -5642,9 +5824,35 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
      * launches for honest same-binary ABBA benchmarking. */
     const char* w29c_off_env = std::getenv("FDIT_MOGE2_W29C_OFF");
     const bool use_w29c = !(w29c_off_env && w29c_off_env[0] == '1');
+    /* FD-W29d: sub-20ms pack opt-out. Read ONCE per infer call so CUDA Graph
+     * capture/replay stays safe: FDIT_MOGE2_W29D_OFF=1 reverts the fused
+     * resize+normalize+patch-im2col tensor-core patch embed and the
+     * end-to-end BF16-IO S_RTA / S_NHID scratch to the untouched pre-FD-W29d
+     * launches for honest same-binary ABBA benchmarking. */
+    const char* w29d_off_env = std::getenv("FDIT_MOGE2_W29D_OFF");
+    const bool use_w29d = !(w29d_off_env && w29d_off_env[0] == '1');
+    /* FD-W27b/FD-W27d/FD-W29b env reads hoisted above the scratch allocation
+     * so the FD-W29d gates below can compose them once per infer call. */
+    const char* gemm_tf32_env = std::getenv("FDIT_MOGE2_GEMM_TF32");
+    const bool gemm_tf32 = (gemm_tf32_env && gemm_tf32_env[0] == '1');
+    const char* convt_tf32_env = std::getenv("FDIT_MOGE2_CONVT_TF32");
+    const bool convt_tf32 = (convt_tf32_env && convt_tf32_env[0] == '1');
+    const char* conv3x3_co64_off_env = std::getenv("FDIT_MOGE2_CONV3X3_CO64_OFF");
+    const bool use_conv3x3_co64 = !(conv3x3_co64_off_env && conv3x3_co64_off_env[0] == '1');
+    /* FD-W29c level-4 fusion gate (hoisted: S_RTA sizing depends on it). */
+    const bool w29c_fused = use_w29c && !conv3x3_tf32 && use_bf16_w;
+    /* FD-W29d gates: pillar 1 needs the BF16 GEMM path (S_MID holds
+     * T * kMlpDim = (P0+1)*1536 floats which is ALWAYS >= P0 * 588); pillar 2
+     * needs the FD-W29c level-4 fusion (so level 4 never touches S_RTA as
+     * FP32) plus the BF16 convt/conv3x3-co64 paths. */
+    const bool use_w29d_patch = use_w29d && !gemm_tf32;
+    const bool use_w29d_bf16_io = use_w29d && w29c_fused && !convt_tf32 && use_conv3x3_co64;
 
     /* ---- ensure scratch ---- */
-    float* img   = handle->ensure(S_IMG, (size_t)3 * TH * TW);
+    /* FD-W29d pillar 1: S_IMG (-3.07 MiB peak scratch at 592x592) is skipped
+     * entirely -- k_resize_norm_patch_im2col writes patch-major tokens
+     * straight into S_MID. */
+    float* img   = use_w29d_patch ? nullptr : handle->ensure(S_IMG, (size_t)3 * TH * TW);
     float* xa    = handle->ensure(S_XA, (size_t)T * kDim);
     float* xb    = handle->ensure(S_XB, (size_t)T * kDim);
     float* ln    = handle->ensure(S_LN, (size_t)T * kDim);
@@ -5671,21 +5879,27 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         hx[i]   = handle->ensure(S_HX0 + i, (size_t)pi * kCH[i]);
     }
     int p3 = (bh << 3) * (bw << 3), p4 = (bh << 4) * (bw << 4);
-    float* nhid = handle->ensure(S_NHID, (size_t)p3 * kCH[3]);
+    /* FD-W29d pillar 2: S_NHID holds raw BF16 across levels 1..3 -- exactly
+     * ceil(p3*kCH[3]/2) floats' worth of bytes (-10.69 MiB at 592x592). */
+    float* nhid = handle->ensure(S_NHID, use_w29d_bf16_io ? ((size_t)p3 * kCH[3] + 1u) / 2u
+                                                          : (size_t)p3 * kCH[3]);
     /* Level-4 resampler uses k_up2 (channels preserved: kCH[3]=64), so rta
      * must hold p4*kCH[3] floats -- not p4*kCH[4]. FD-W29c: when the fused
      * k_up2_conv3x3_bf16_co32_w16 path is active the level-4 bilinear never
      * touches rta, so it only needs max(p1*kCH[1], p2*kCH[2], p3*kCH[3]) =
      * p3*kCH[3] floats -- a -67.3 MiB peak scratch VRAM cut at 592x592. */
-    const bool w29c_fused = use_w29c && !conv3x3_tf32 && use_bf16_w;
-    float* rta  = handle->ensure(S_RTA, w29c_fused ? (size_t)p3 * kCH[3]
-                                                   : (size_t)p4 * kCH[3]);
+    /* FD-W29d pillar 2: S_RTA holds raw BF16 across levels 1..3 as well
+     * (-10.69 MiB at 592x592); the w29c_fused guard guarantees level 4 never
+     * touches S_RTA as FP32. */
+    float* rta  = handle->ensure(S_RTA, use_w29d_bf16_io ? ((size_t)p3 * kCH[3] + 1u) / 2u
+                                                    : (w29c_fused ? (size_t)p3 * kCH[3]
+                                                                  : (size_t)p4 * kCH[3]));
     float* rtb  = handle->ensure(S_RTB, (size_t)p4 * kCH[4]);
     float* raw  = handle->ensure(S_RAW, (size_t)p4 * 3);
     float* resp = handle->ensure(S_RESP, (size_t)h * w * 3);
     float* pts_lr = handle->ensure(S_PTS_LR, 64 * 64 * 3);
     float* mk_lr  = handle->ensure(S_MK_LR, 64 * 64);
-    if (!img || !xa || !xb || !ln || !qkv || !att || !mid || !qh || !kh || !vh || !sc ||
+    if ((!img && !use_w29d_patch) || !xa || !xb || !ln || !qkv || !att || !mid || !qh || !kh || !vh || !sc ||
         !tap5 || !tap11 || !enc || !feat0 || !pos || !h1 || !h2 || !ms || !nhid ||
         !rta || !rtb || !raw || !resp || !pts_lr || !mk_lr)
         return FDIT_DEPTH_ERR_OOM;
@@ -5695,14 +5909,29 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
     const float* mean_p = handle->wp("encoder.image_mean");
     const float* std_p  = handle->wp("encoder.image_std");
 
-    /* 1) resize + normalize -> NCHW [3, TH, TW]. */
-    k_resize_norm<<<ceildiv(TH * TW * 3, 256), 256, 0, st>>>(
-        d_rgb_hwc, mean_p, std_p, img, h, w, TH, TW, input_is_srgb ? 1 : 0);
-
-    /* 2) patch embed -> tokens rows 1..T-1. */
+    /* 1+2) FD-W29d pillar 1: fused resize + normalize + patch im2col writes
+     * DIRECTLY into mid (S_MID holds T * kMlpDim floats >= P0 * 588 and is
+     * completely unused before ViT block 0), then ONE tensor-core k_gemm_bf16
+     * patch embed into rows 1..P0 of xa (row 0 stays reserved for cls_token
+     * exactly like k_patch_embed). */
     const float* pe_w = handle->wp("encoder.backbone.patch_embed.proj.weight");
     const float* pe_b = handle->wp("encoder.backbone.patch_embed.proj.bias");
-    k_patch_embed<<<P0, 128, 0, st>>>(img, pe_w, pe_b, xa, bh, bw);
+    if (use_w29d_patch) {
+        const int srgb_flag = input_is_srgb ? 1 : 0;
+        const void* rip_args[] = {&d_rgb_hwc, &mean_p, &std_p, &mid, &h, &w, &bh, &bw, &srgb_flag};
+        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resize_norm_patch_im2col),
+                               dim3(ceildiv(TH * TW * 3, 256)), dim3(256),
+                               const_cast<void**>(rip_args), 0, st);
+        GemmSpec pe{mid, pe_w, pe_b, nullptr, nullptr, P0, kDim, 588, kDim, 0,
+                    use_bf16_w ? handle->w_bf16_of(pe_w) : nullptr};
+        launch_gemm(pe, xa + kDim, st, gemm_tf32);
+    } else {
+        /* Untouched pre-FD-W29d path: resize + normalize -> NCHW [3, TH, TW]. */
+        k_resize_norm<<<ceildiv(TH * TW * 3, 256), 256, 0, st>>>(
+            d_rgb_hwc, mean_p, std_p, img, h, w, TH, TW, input_is_srgb ? 1 : 0);
+        /* Patch embed -> tokens rows 1..T-1. */
+        k_patch_embed<<<P0, 128, 0, st>>>(img, pe_w, pe_b, xa, bh, bw);
+    }
 
     /* 3) positional embedding (direct when 37x37, else bicubic). */
     const float* pos_pe = handle->wp("encoder.backbone.pos_embed");
@@ -5734,21 +5963,6 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
      * k_gemm. Read ONCE on the host before the block loop so CUDA Graph
      * capture/replay stays safe (dynamic setenv/unsetenv in-process works
      * because the flag is re-read per fdit_moge2_infer call). */
-    const char* gemm_tf32_env = std::getenv("FDIT_MOGE2_GEMM_TF32");
-    const bool gemm_tf32 = (gemm_tf32_env && gemm_tf32_env[0] == '1');
-    /* FD-W27d: default is the Pure-PTX BF16 m16n8k16 kernel k_convt2x2_bf16;
-     * FDIT_MOGE2_CONVT_TF32=1 opts back into the TF32 m16n8k8 kernel
-     * k_convt2x2. Read ONCE on the host before the neck/head loops so CUDA
-     * Graph capture/replay stays safe (dynamic setenv/unsetenv in-process
-     * works because the flag is re-read per fdit_moge2_infer call). */
-    const char* convt_tf32_env = std::getenv("FDIT_MOGE2_CONVT_TF32");
-    const bool convt_tf32 = (convt_tf32_env && convt_tf32_env[0] == '1');
-    /* FD-W29b: high-occupancy 64-Co XOR-swizzled Conv3x3 fast path. Read
-     * ONCE per infer call so CUDA Graph capture/replay stays safe:
-     * FDIT_MOGE2_CONV3X3_CO64_OFF=1 opts back into k_conv3x3_bf16_w16 for
-     * honest same-binary ABBA benchmarking. */
-    const char* conv3x3_co64_off_env = std::getenv("FDIT_MOGE2_CONV3X3_CO64_OFF");
-    const bool use_conv3x3_co64 = !(conv3x3_co64_off_env && conv3x3_co64_off_env[0] == '1');
     /* FD-W27d: default is the Pure-PTX BF16 m16n8k16 fused dual-GEMM
      * k_enc_proj_bf16; FDIT_MOGE2_ENCPROJ_TF32=1 opts back into the TF32
      * m16n8k8 kernel k_enc_proj. Read ONCE on the host before the encoder
@@ -5869,12 +6083,23 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         if (i < 4) {
             const int hi = bh << (i - 1), wi = bw << (i - 1);
             const float* rsw = handle->wp((rs + "0.weight").c_str());
-            launch_k_convt2x2(
-                nout[i - 1], rsw,
-                handle->wp((rs + "0.bias").c_str()), rta, hi, wi, kCH[i - 1], kCH[i],
-                dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)), st,
-                convt_tf32,
-                (!convt_tf32 && use_bf16_w) ? handle->w_bf16_of(rsw) : nullptr);
+            const float* rsb = handle->wp((rs + "0.bias").c_str());
+            if (use_w29d_bf16_io) {
+                /* FD-W29d pillar 2: BF16-IO resampler up-conv writes S_RTA raw BF16. */
+                const __nv_bfloat16* rsw_b = handle->w_bf16_of(rsw);
+                __nv_bfloat16* rta_b = reinterpret_cast<__nv_bfloat16*>(rta);
+                const void* ct_args[] = {&nout[i - 1], &rsw_b, &rsb, &rta_b,
+                                         &hi, &wi, &kCH[i - 1], &kCH[i]};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_convt2x2_bf16_w16_to_bf16),
+                                       dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)),
+                                       dim3(128), const_cast<void**>(ct_args), 0, st);
+            } else {
+                launch_k_convt2x2(
+                    nout[i - 1], rsw, rsb, rta, hi, wi, kCH[i - 1], kCH[i],
+                    dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)), st,
+                    convt_tf32,
+                    (!convt_tf32 && use_bf16_w) ? handle->w_bf16_of(rsw) : nullptr);
+            }
         } else if (!l4_fuse) {
             k_up2<<<ceildiv(pi * kCH[i - 1], 256), 256, 0, st>>>(
                 nout[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
@@ -5882,13 +6107,29 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         std::string rc = nk + "resamplers." + std::to_string(i - 1) + ".1.";
         const float* rcw = handle->wp((rc + "weight").c_str());
         if (!l4_fuse) {
-            launch_k_conv3x3(
-                rta, rcw, handle->wp((rc + "bias").c_str()),
-                nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0,
-               dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
-               conv3x3_tf32,
-                (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(rcw) : nullptr,
-                use_conv3x3_co64);
+            if (use_w29d_bf16_io) {
+                /* FD-W29d pillar 2: raw-BF16 S_RTA input fast path -> FP32 rtb. */
+                const __nv_bfloat16* rcw_b = handle->w_bf16_of(rcw);
+                const float* rcb = handle->wp((rc + "bias").c_str());
+                const __nv_bfloat16* rta_b = reinterpret_cast<const __nv_bfloat16*>(rta);
+                const float* null_res = nullptr;
+                const int z0 = 0;
+                const int tH = bh << i, tW = bw << i;
+                const void* ci_args[] = {&rta_b, &rcw_b, &rcb, &null_res, &rtb,
+                                         &pi, &tH, &tW, &rs_ci, &kCH[i],
+                                         &z0, &z0, &z0};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_in),
+                                       dim3(ceildiv(kCH[i], 64), ceildiv(bw << i, 8), ceildiv(bh << i, 8)),
+                                       dim3(256), const_cast<void**>(ci_args), 0, st);
+            } else {
+                launch_k_conv3x3(
+                    rta, rcw, handle->wp((rc + "bias").c_str()),
+                    nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0,
+                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
+                   conv3x3_tf32,
+                    (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(rcw) : nullptr,
+                    use_conv3x3_co64);
+            }
         } else {
             const float* fus_in = nout[i - 1];
             const __nv_bfloat16* fus_w = handle->w_bf16_of(rcw);
@@ -5923,22 +6164,53 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
             std::string rb = nk + "res_blocks." + std::to_string(i) + ".0.layers.";
             /* Pre-activation block: nhid = ReLU(Conv2(ReLU(rtb))); ... */
             const float* r2w = handle->wp((rb + "2.weight").c_str());
-            launch_k_conv3x3(
-                rtb, r2w, handle->wp((rb + "2.bias").c_str()),
-                nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1,
-               dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
-               conv3x3_tf32,
-            (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r2w) : nullptr,
-            use_conv3x3_co64);
+            if (use_w29d_bf16_io) {
+                /* FD-W29d pillar 2: FP32 rtb input -> raw-BF16 S_NHID output. */
+                const __nv_bfloat16* r2w_b = handle->w_bf16_of(r2w);
+                const float* r2b = handle->wp((rb + "2.bias").c_str());
+                const float* null_res = nullptr;
+                const int o_relu = 1, o_add = 0, o_pre = 1;
+                const int tH = bh << i, tW = bw << i;
+                __nv_bfloat16* nhid_b = reinterpret_cast<__nv_bfloat16*>(nhid);
+                const void* co_args[] = {&rtb, &r2w_b, &r2b, &null_res, &nhid_b,
+                                         &pi, &tH, &tW, &kCH[i], &kCH[i],
+                                         &o_relu, &o_add, &o_pre};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_out),
+                                       dim3(ceildiv(kCH[i], 64), ceildiv(bw << i, 8), ceildiv(bh << i, 8)),
+                                       dim3(256), const_cast<void**>(co_args), 0, st);
+            } else {
+                launch_k_conv3x3(
+                    rtb, r2w, handle->wp((rb + "2.bias").c_str()),
+                    nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1,
+                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
+                   conv3x3_tf32,
+                (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r2w) : nullptr,
+                use_conv3x3_co64);
+            }
             /* ... out = rtb + Conv5(nhid) -- NO output ReLU (pre-activation). */
             const float* r5w = handle->wp((rb + "5.weight").c_str());
-            launch_k_conv3x3(
-                nhid, r5w, handle->wp((rb + "5.bias").c_str()),
-                rtb, nout[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0,
-               dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
-               conv3x3_tf32,
-            (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r5w) : nullptr,
-            use_conv3x3_co64);
+            if (use_w29d_bf16_io) {
+                /* FD-W29d pillar 2: raw-BF16 S_NHID input + FP32 residual -> nout[i]. */
+                const __nv_bfloat16* r5w_b = handle->w_bf16_of(r5w);
+                const float* r5b = handle->wp((rb + "5.bias").c_str());
+                const __nv_bfloat16* nhid_b = reinterpret_cast<const __nv_bfloat16*>(nhid);
+                const int a_relu = 0, a_add = 1, a_pre = 0;
+                const int tH = bh << i, tW = bw << i;
+                const void* ci_args[] = {&nhid_b, &r5w_b, &r5b, &rtb, &nout[i],
+                                         &pi, &tH, &tW, &kCH[i], &kCH[i],
+                                         &a_relu, &a_add, &a_pre};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_in),
+                                       dim3(ceildiv(kCH[i], 64), ceildiv(bw << i, 8), ceildiv(bh << i, 8)),
+                                       dim3(256), const_cast<void**>(ci_args), 0, st);
+            } else {
+                launch_k_conv3x3(
+                    nhid, r5w, handle->wp((rb + "5.bias").c_str()),
+                    rtb, nout[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0,
+                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
+                   conv3x3_tf32,
+                (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r5w) : nullptr,
+                use_conv3x3_co64);
+            }
         } else if (!use_w29c) {
             k_copy<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(rtb, nout[i], pi * kCH[i]);
         }
@@ -5965,12 +6237,23 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
             if (i < 4) {
                 const int hi = bh << (i - 1), wi = bw << (i - 1);
                 const float* rsw = handle->wp((rs + "0.weight").c_str());
-                launch_k_convt2x2(
-                    hx[i - 1], rsw,
-                    handle->wp((rs + "0.bias").c_str()), rta, hi, wi, kCH[i - 1], kCH[i],
-                    dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)), st,
-                    convt_tf32,
-                    (!convt_tf32 && use_bf16_w) ? handle->w_bf16_of(rsw) : nullptr);
+                const float* rsb = handle->wp((rs + "0.bias").c_str());
+                if (use_w29d_bf16_io) {
+                    /* FD-W29d pillar 2: BF16-IO resampler up-conv writes S_RTA raw BF16. */
+                    const __nv_bfloat16* rsw_b = handle->w_bf16_of(rsw);
+                    __nv_bfloat16* rta_b = reinterpret_cast<__nv_bfloat16*>(rta);
+                    const void* ct_args[] = {&hx[i - 1], &rsw_b, &rsb, &rta_b,
+                                             &hi, &wi, &kCH[i - 1], &kCH[i]};
+                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_convt2x2_bf16_w16_to_bf16),
+                                           dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)),
+                                           dim3(128), const_cast<void**>(ct_args), 0, st);
+                } else {
+                    launch_k_convt2x2(
+                        hx[i - 1], rsw, rsb, rta, hi, wi, kCH[i - 1], kCH[i],
+                        dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)), st,
+                        convt_tf32,
+                        (!convt_tf32 && use_bf16_w) ? handle->w_bf16_of(rsw) : nullptr);
+                }
             } else if (!l4_fuse) {
                 k_up2<<<ceildiv(pi * kCH[i - 1], 256), 256, 0, st>>>(
                     hx[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
@@ -5978,13 +6261,29 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
             std::string rc = hk + ".resamplers." + std::to_string(i - 1) + ".1.";
             const float* rcw = handle->wp((rc + "weight").c_str());
             if (!l4_fuse) {
-                launch_k_conv3x3(
-                    rta, rcw, handle->wp((rc + "bias").c_str()),
-                    nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0,
-                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
-                   conv3x3_tf32,
-                    (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(rcw) : nullptr,
-                    use_conv3x3_co64);
+                if (use_w29d_bf16_io) {
+                    /* FD-W29d pillar 2: raw-BF16 S_RTA input fast path -> FP32 rtb. */
+                    const __nv_bfloat16* rcw_b = handle->w_bf16_of(rcw);
+                    const float* rcb = handle->wp((rc + "bias").c_str());
+                    const __nv_bfloat16* rta_b = reinterpret_cast<const __nv_bfloat16*>(rta);
+                    const float* null_res = nullptr;
+                    const int z0 = 0;
+                    const int tH = bh << i, tW = bw << i;
+                    const void* ci_args[] = {&rta_b, &rcw_b, &rcb, &null_res, &rtb,
+                                             &pi, &tH, &tW, &rs_ci, &kCH[i],
+                                             &z0, &z0, &z0};
+                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_in),
+                                           dim3(ceildiv(kCH[i], 64), ceildiv(bw << i, 8), ceildiv(bh << i, 8)),
+                                           dim3(256), const_cast<void**>(ci_args), 0, st);
+                } else {
+                    launch_k_conv3x3(
+                        rta, rcw, handle->wp((rc + "bias").c_str()),
+                        nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0,
+                       dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
+                       conv3x3_tf32,
+                        (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(rcw) : nullptr,
+                        use_conv3x3_co64);
+                }
             } else {
                 const float* fus_in = hx[i - 1];
                 const __nv_bfloat16* fus_w = handle->w_bf16_of(rcw);
@@ -6013,21 +6312,52 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                 std::string rb = hk + ".res_blocks." + std::to_string(i) + ".0.layers.";
                 /* Pre-activation: hx[i] = rtb + Conv5(ReLU(Conv2(ReLU(rtb)))). */
                 const float* r2w = handle->wp((rb + "2.weight").c_str());
-                launch_k_conv3x3(
-                    rtb, r2w, handle->wp((rb + "2.bias").c_str()),
-                    nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1,
-               dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
-               conv3x3_tf32,
-                (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r2w) : nullptr,
-                use_conv3x3_co64);
+                if (use_w29d_bf16_io) {
+                    /* FD-W29d pillar 2: FP32 rtb input -> raw-BF16 S_NHID output. */
+                    const __nv_bfloat16* r2w_b = handle->w_bf16_of(r2w);
+                    const float* r2b = handle->wp((rb + "2.bias").c_str());
+                    const float* null_res = nullptr;
+                    const int o_relu = 1, o_add = 0, o_pre = 1;
+                    const int tH = bh << i, tW = bw << i;
+                    __nv_bfloat16* nhid_b = reinterpret_cast<__nv_bfloat16*>(nhid);
+                    const void* co_args[] = {&rtb, &r2w_b, &r2b, &null_res, &nhid_b,
+                                             &pi, &tH, &tW, &kCH[i], &kCH[i],
+                                             &o_relu, &o_add, &o_pre};
+                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_out),
+                                           dim3(ceildiv(kCH[i], 64), ceildiv(bw << i, 8), ceildiv(bh << i, 8)),
+                                           dim3(256), const_cast<void**>(co_args), 0, st);
+                } else {
+                    launch_k_conv3x3(
+                        rtb, r2w, handle->wp((rb + "2.bias").c_str()),
+                        nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1,
+                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
+                   conv3x3_tf32,
+                    (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r2w) : nullptr,
+                    use_conv3x3_co64);
+                }
                 const float* r5w = handle->wp((rb + "5.weight").c_str());
-                launch_k_conv3x3(
-                    nhid, r5w, handle->wp((rb + "5.bias").c_str()),
-                    rtb, hx[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0,
-               dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
-               conv3x3_tf32,
-                (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r5w) : nullptr,
-                use_conv3x3_co64);
+                if (use_w29d_bf16_io) {
+                    /* FD-W29d pillar 2: raw-BF16 S_NHID input + FP32 residual -> hx[i]. */
+                    const __nv_bfloat16* r5w_b = handle->w_bf16_of(r5w);
+                    const float* r5b = handle->wp((rb + "5.bias").c_str());
+                    const __nv_bfloat16* nhid_b = reinterpret_cast<const __nv_bfloat16*>(nhid);
+                    const int a_relu = 0, a_add = 1, a_pre = 0;
+                    const int tH = bh << i, tW = bw << i;
+                    const void* ci_args[] = {&nhid_b, &r5w_b, &r5b, &rtb, &hx[i],
+                                             &pi, &tH, &tW, &kCH[i], &kCH[i],
+                                             &a_relu, &a_add, &a_pre};
+                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_in),
+                                           dim3(ceildiv(kCH[i], 64), ceildiv(bw << i, 8), ceildiv(bh << i, 8)),
+                                           dim3(256), const_cast<void**>(ci_args), 0, st);
+                } else {
+                    launch_k_conv3x3(
+                        nhid, r5w, handle->wp((rb + "5.bias").c_str()),
+                        rtb, hx[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0,
+                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
+                   conv3x3_tf32,
+                    (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r5w) : nullptr,
+                    use_conv3x3_co64);
+                }
             } else if (!use_w29c) {
                 k_copy<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(rtb, hx[i], pi * kCH[i]);
             }
@@ -6742,4 +7072,56 @@ void moge2_w29c_head_out_c32_launch(const float* in, const float* w, const float
     if (blocks > 65535u) blocks = 65535u;
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_head_out_c32),
                            dim3(blocks), dim3(256), const_cast<void**>(args), 0, st);
+}
+
+/* ------------------------------------------------------------------ */
+/* FD-W29d test bridges: hidden-visibility weak extern "C" launchers for */
+/* the fused resize-norm-im2col kernel and the three BF16-IO conv      */
+/* kernels (nm -g never shows a kernel name; zero public C ABI changes). */
+/* ------------------------------------------------------------------ */
+
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void moge2_w29d_resize_norm_im2col_launch(const float* src, const float* mean,
+                                          const float* stdv, float* dst_patches,
+                                          int H, int W, int bh, int bw, int srgb,
+                                          cudaStream_t st) {
+    const int TH = 14 * bh, TW = 14 * bw;
+    const void* args[] = {&src, &mean, &stdv, &dst_patches, &H, &W, &bh, &bw, &srgb};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resize_norm_patch_im2col),
+                           dim3(ceildiv(TH * TW * 3, 256)), dim3(256),
+                           const_cast<void**>(args), 0, st);
+}
+
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void moge2_w29d_convt2x2_to_bf16_launch(const float* in, const __nv_bfloat16* wt_bf16,
+                                        const float* b, __nv_bfloat16* out_bf16,
+                                        int Hi, int Wi, int Ci, int Co, cudaStream_t st) {
+    const void* args[] = {&in, &wt_bf16, &b, &out_bf16, &Hi, &Wi, &Ci, &Co};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_convt2x2_bf16_w16_to_bf16),
+                           dim3(ceildiv(Co, FDIT_CONVT2X2_TN), ceildiv(Hi * Wi, FDIT_CONVT2X2_TM)),
+                           dim3(128), const_cast<void**>(args), 0, st);
+}
+
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void moge2_w29d_conv3x3_co64_bf16_in_launch(const __nv_bfloat16* in_bf16, const __nv_bfloat16* w_bf16,
+                                            const float* b, const float* res, float* out,
+                                            int P, int Hh, int Ww, int Ci, int Co,
+                                            int relu, int add_res, int pre_relu, cudaStream_t st) {
+    const void* args[] = {&in_bf16, &w_bf16, &b, &res, &out, &P, &Hh, &Ww, &Ci, &Co,
+                          &relu, &add_res, &pre_relu};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_in),
+                           dim3(ceildiv(Co, 64), ceildiv(Ww, 8), ceildiv(Hh, 8)),
+                           dim3(256), const_cast<void**>(args), 0, st);
+}
+
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void moge2_w29d_conv3x3_co64_bf16_out_launch(const float* in, const __nv_bfloat16* w_bf16,
+                                             const float* b, const float* res, __nv_bfloat16* out_bf16,
+                                             int P, int Hh, int Ww, int Ci, int Co,
+                                             int relu, int add_res, int pre_relu, cudaStream_t st) {
+    const void* args[] = {&in, &w_bf16, &b, &res, &out_bf16, &P, &Hh, &Ww, &Ci, &Co,
+                          &relu, &add_res, &pre_relu};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_out),
+                           dim3(ceildiv(Co, 64), ceildiv(Ww, 8), ceildiv(Hh, 8)),
+                           dim3(256), const_cast<void**>(args), 0, st);
 }
