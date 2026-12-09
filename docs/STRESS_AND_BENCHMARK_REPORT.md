@@ -160,6 +160,19 @@ Final state: C ABI surface unchanged by both waves — **385** exact dynamic `FD
 
 ---
 
+## Waves FD-W26i / FD-W26k Verified Milestones — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `e60c1b7`)
+
+BEN3 Pure-PTX TF32 Tensor-Core FlashAttention-2 & cuBLASLt TF32 tensor-core GEMMs — all runs with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W26i (`ad028e5`) | BEN3 `k_attn` pure-PTX TF32 tensor-core FlashAttention-2 (`cuda/src/fdit_ben3.cu`, `cuda/tests/test_ben3_flash_attn.cpp`) | Replaces the scalar per-thread FMA `k_attn` with pure-PTX `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` (`Br=64, Bc=32`, `4` warps = `128` threads, single-pass online softmax + fused register-only shuffle repack of `P`, `17,920 B` SMEM down from `39,296 B`, 0-way bank conflicts, `sm<80` fallback). ABBA vs verbatim pre-FD-W26i scalar SMEM `k_attn_ref`: **4.24×** @ `T=1029` (12 heads × 64d, `0.943 → 0.222 ms`) & **4.66×** @ `T=4101` (full `1024x1024` DINOv3 ViT-B/16, `13.618 → 2.925 ms`). `127` regs, `STACK:0/LOCAL:0`, `0` leaked global symbols. Standalone suite **31/31** checks PASS (bit-exact integer parity, boundary `T=1..65`, NaN isolation, poisoned CUDA Graph bit-exact replay); live E2E `test_ben3` (`ben3_base.safetensors`, `1024x1024`) vs PyTorch GT: `516.9 → 405.0 ms` (**1.28×**, `-111.9 ms`), `alpha cosine = 1.000000`, `mae = 0.000005`, **32/32** PASS |
+| FD-W26k (`e60c1b7`) | BEN3 TF32 tensor-core cuBLASLt GEMMs (`cuda/src/fdit_ben3.cu`, `cuda/tests/test_ben3_tf32_gemm.cpp`) | Upgrades BOTH `gemm_bias()` (all 12 DINOv3 ViT-B/16 encoder blocks) and `gemm_nobias()` (DPT conv-as-GEMMs) to `CUBLAS_COMPUTE_32F_FAST_TF32` on SM>=80 with automatic per-plan fallback to `CUBLAS_COMPUTE_32F` on pre-Ampere GPUs or unsupported shapes plus runtime exact-FP32 opt-out `FDIT_BEN3_FP32_EXACT=1`. Interleaved ABBA (8 timed runs/mode on non-blocking stream): warm E2E `1024x1024` (`FDIT_BEN3_FP32_EXACT=1` vs default TF32) **358.21 → 278.42 ms** (**1.287×** on top of FD-W26i; ~**1.86×** vs pre-FD-W26i `516.9 ms`); cold first-infer E2E `test_ben3` **516.9 → 405.0 ms (FD-W26i) → 324.2 ms (FD-W26k)**. **53/53** checks PASS; accuracy vs PyTorch GT: `alpha cosine = 1.000000`, `mae = 0.000012` (vs `3e-3` bar; `tf32_vs_fp32 cosine = 1.000000, mae = 0.000012`), dual `0x5A`/`0xA5` cutout poison audit `0/0`, `cutout alpha cosine = 0.998021`. `STACK:0/LOCAL:0`; cold first-infer E2E **32/32** PASS |
+
+Final state: Public C ABI unchanged by both waves — **385** exact dynamic `FDIT_API` exports in `libferrite_dit.so` across **55** public headers compiled from **63** pure-CUDA/C++ sources at HEAD `e60c1b7`, Rust FFI parity **385/385**, **0** leaked symbols (`0` leaked global symbols from the new FD-W26i kernel).
+
+---
+
 ## 1. Multi-Resolution T2I Matrix — `RTX 5060 Ti 16GB` (`sm_120`)
 
 All cases run **2 independent cold-process executions** (`--seed 42`, `4` Euler steps, `FDIT_NVFP4_1PASS=1`, real Qwen3 prompt embeddings, zero-dep RFC-2083 PNG output). Times report `min(run1, run2)`; SHA-256 compares the full output PNG file byte-for-byte.
