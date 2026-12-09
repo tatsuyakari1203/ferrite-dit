@@ -14,7 +14,12 @@
 //! - `cuda/include/fdit_ben3.h` (4 exports: PramaLLC/BEN3 DINOv3 ViT-B/16 + DPT multi-hypothesis matting)
 //! - `cuda/include/fdit_helmlab.h` (7 exports: Helmlab 2026 Spec Rev 1 FP64 metric/gen transforms, ΔE map, GenSpace grading)
 //! - `cuda/include/fdit_pore_graft.h` (4 exports: pore-graft default config/workspace bytes/RGB grafting + COFb OKLCH mix)
-//! - `cuda/include/fdit_halo_3d.h` (2 exports: physical 3D-occluded smooth optical angel-halo renderer + default config; 279 total)
+//! - `cuda/include/fdit_halo_3d.h` (2 exports: physical 3D-occluded smooth optical angel-halo renderer + default config; 279 through Wave FD-W16a)
+//! - `cuda/include/fdit_vision3_grain.h` (Wave FD-W16c FM-39: zero-workspace fused Vision3 film grain, +2 exports)
+//! - `cuda/include/fdit_crystal_grade.h` (Wave FD-W17a: crystal-clear full-range luxury grade, +2 exports)
+//! - `cuda/include/fdit_vision_metrics.h` (Wave FD-W17c: vision-to-math telemetry inspector, +2 exports)
+//! - `cuda/include/fdit_mask_bank.h` (Wave FD-W18a: luminosity masks / color qualifier / mask algebra / masked grade, +5 exports)
+//! - `cuda/include/fdit_spatial_lut.h` (Wave FD-W18c: mask-blended spatial tetrahedral 3D LUT, +2 exports; 292 total)
 //!
 //! Optional extension groups are resolved individually via capability flags (`EngineCapabilities`),
 //! so partial DLL builds degrade gracefully without crashing.
@@ -1844,6 +1849,314 @@ impl Default for FditHalo3DConfig {
     }
 }
 
+// ---- Exact #[repr(C)] structs mirroring fdit_vision3_grain.h (Wave FD-W16c Film Grain) ----
+
+/// Pure-C11 Vision3 grain configuration mirroring `FditVision3GrainConfig` in
+/// `cuda/include/fdit_vision3_grain.h` byte-for-byte (20 scalars, sizeof = 80, alignof = 4).
+/// Defaults via `fdit_vision3_grain_default_config`: amount=0.40, strength=1.0, size_px=1.65,
+/// roughness=0.45, chroma_ratio=0.35, size_scale_rgb={0.84,1.00,1.32}, mtf_sigma_px=0.42,
+/// env_l0=0.48, env_alpha=1.60, env_beta=1.73, opacity=26.0, monochrome=0, seed=5219,
+/// tile_y0=0, tile_x0=0, full_h=0, full_w=0, input_is_linear=0.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditVision3GrainConfig {
+    pub amount: f32,
+    pub strength: f32,
+    pub size_px: f32,
+    pub roughness: f32,
+    pub chroma_ratio: f32,
+    pub size_scale_rgb: [f32; 3],
+    pub mtf_sigma_px: f32,
+    pub env_l0: f32,
+    pub env_alpha: f32,
+    pub env_beta: f32,
+    pub opacity: f32,
+    pub monochrome: i32,
+    pub seed: i32,
+    pub tile_y0: i32,
+    pub tile_x0: i32,
+    pub full_h: i32,
+    pub full_w: i32,
+    pub input_is_linear: i32,
+}
+
+impl Default for FditVision3GrainConfig {
+    fn default() -> Self {
+        Self {
+            amount: 0.40,
+            strength: 1.0,
+            size_px: 1.65,
+            roughness: 0.45,
+            chroma_ratio: 0.35,
+            size_scale_rgb: [0.84, 1.00, 1.32],
+            mtf_sigma_px: 0.42,
+            env_l0: 0.48,
+            env_alpha: 1.60,
+            env_beta: 1.73,
+            opacity: 26.0,
+            monochrome: 0,
+            seed: 5219,
+            tile_y0: 0,
+            tile_x0: 0,
+            full_h: 0,
+            full_w: 0,
+            input_is_linear: 0,
+        }
+    }
+}
+
+// ---- Exact #[repr(C)] structs mirroring fdit_crystal_grade.h (Wave FD-W17a Crystal Grade) ----
+
+/// Pure-C11 crystal-grade configuration mirroring `FditCrystalGradeConfig` in
+/// `cuda/include/fdit_crystal_grade.h` byte-for-byte (sizeof = 64, alignof = 4).
+/// Defaults via `fdit_crystal_grade_default_config`: black_veil_rgb={0.025,0.015,0.015},
+/// black_anchor=0.003, white_ceiling=0.955, contrast_s=1.18, highlight_pop=0.14,
+/// shadow_depth=0.12, relief_3d_strength=0.28, chroma_punch=1.16, skin_chroma_gain=1.02,
+/// skin_luma_ceiling=0.91, skin_protect=0.85, opacity=1.0, relief_radius_px=4, input_is_linear=0.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditCrystalGradeConfig {
+    pub black_veil_rgb: [f32; 3],
+    pub black_anchor: f32,
+    pub white_ceiling: f32,
+    pub contrast_s: f32,
+    pub highlight_pop: f32,
+    pub shadow_depth: f32,
+    pub relief_3d_strength: f32,
+    pub chroma_punch: f32,
+    pub skin_chroma_gain: f32,
+    pub skin_luma_ceiling: f32,
+    pub skin_protect: f32,
+    pub opacity: f32,
+    pub relief_radius_px: i32,
+    pub input_is_linear: i32,
+}
+
+impl Default for FditCrystalGradeConfig {
+    fn default() -> Self {
+        Self {
+            black_veil_rgb: [0.025, 0.015, 0.015],
+            black_anchor: 0.003,
+            white_ceiling: 0.955,
+            contrast_s: 1.18,
+            highlight_pop: 0.14,
+            shadow_depth: 0.12,
+            relief_3d_strength: 0.28,
+            chroma_punch: 1.16,
+            skin_chroma_gain: 1.02,
+            skin_luma_ceiling: 0.91,
+            skin_protect: 0.85,
+            opacity: 1.0,
+            relief_radius_px: 4,
+            input_is_linear: 0,
+        }
+    }
+}
+
+// ---- Exact #[repr(C)] structs mirroring fdit_vision_metrics.h (Wave FD-W17c Vision Metrics) ----
+
+/// Pure-C11 vision-metrics configuration mirroring `FditVisionMetricsConfig` in
+/// `cuda/include/fdit_vision_metrics.h` byte-for-byte (sizeof = 16, alignof = 4).
+/// Defaults via `fdit_vision_metrics_default_config`: clip_thresh=0.996, crush_thresh=0.004,
+/// mask_thresh=0.5, input_is_linear=0.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditVisionMetricsConfig {
+    pub clip_thresh: f32,
+    pub crush_thresh: f32,
+    pub mask_thresh: f32,
+    pub input_is_linear: i32,
+}
+
+impl Default for FditVisionMetricsConfig {
+    fn default() -> Self {
+        Self {
+            clip_thresh: 0.996,
+            crush_thresh: 0.004,
+            mask_thresh: 0.5,
+            input_is_linear: 0,
+        }
+    }
+}
+
+/// Pure-C11 vision-metrics result mirroring `FditVisionMetricsResult` in
+/// `cuda/include/fdit_vision_metrics.h` byte-for-byte (24 scalars, sizeof = 96, alignof = 4).
+pub type FditVisionMetrics = FditVisionMetricsResult;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditVisionMetricsResult {
+    pub luma_p005: f32,
+    pub luma_p01: f32,
+    pub luma_p05: f32,
+    pub luma_p50: f32,
+    pub luma_p95: f32,
+    pub luma_p99: f32,
+    pub luma_p995: f32,
+    pub luma_mean: f32,
+    pub luma_std: f32,
+    pub clip_pct: f32,
+    pub crush_pct: f32,
+    pub black_veil_rgb: [f32; 3],
+    pub oklab_chroma_mean: f32,
+    pub oklab_chroma_p95: f32,
+    pub mtf_uhf_energy: f32,
+    pub mtf_mid_energy: f32,
+    pub skin_iline_angle_deg: f32,
+    pub skin_iline_spread_deg: f32,
+    pub skin_face_body_delta_e: f32,
+    pub dynamic_range_usage: f32,
+    pub skin_pixel_count: i32,
+    pub non_finite_count: i32,
+}
+
+// ---- Exact #[repr(C)] structs mirroring fdit_mask_bank.h (Wave FD-W18a Mask Bank) ----
+
+/// Pure-C11 luminosity-mask configuration mirroring `FditLumaMaskConfig` in
+/// `cuda/include/fdit_mask_bank.h` byte-for-byte (6 scalars, sizeof = 24, alignof = 4).
+pub const FDIT_LUMO_LIGHTS: i32 = 0;
+pub const FDIT_LUMO_DARKS: i32 = 1;
+pub const FDIT_LUMO_MIDTONES: i32 = 2;
+pub const FDIT_LUMO_ZONE: i32 = 3;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditLumaMaskConfig {
+    pub mode: i32,
+    pub degree: i32,
+    pub zone_center: f32,
+    pub zone_width: f32,
+    pub gamma: f32,
+    pub input_is_linear: i32,
+}
+
+impl Default for FditLumaMaskConfig {
+    fn default() -> Self {
+        Self {
+            mode: FDIT_LUMO_LIGHTS,
+            degree: 3,
+            zone_center: 0.5,
+            zone_width: 0.12,
+            gamma: 1.0,
+            input_is_linear: 0,
+        }
+    }
+}
+
+/// Pure-C11 OKLCh color-qualifier configuration mirroring `FditColorQualConfig` in
+/// `cuda/include/fdit_mask_bank.h` byte-for-byte (10 scalars, sizeof = 40, alignof = 4).
+pub type FditColorQualifierConfig = FditColorQualConfig;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditColorQualConfig {
+    pub hue_center_deg: f32,
+    pub hue_width_deg: f32,
+    pub chroma_min: f32,
+    pub chroma_max: f32,
+    pub chroma_softness: f32,
+    pub luma_min: f32,
+    pub luma_max: f32,
+    pub luma_softness: f32,
+    pub strength: f32,
+    pub input_is_linear: i32,
+}
+
+impl Default for FditColorQualConfig {
+    fn default() -> Self {
+        Self {
+            hue_center_deg: 30.0,
+            hue_width_deg: 45.0,
+            chroma_min: 0.01,
+            chroma_max: 0.25,
+            chroma_softness: 0.03,
+            luma_min: 0.15,
+            luma_max: 0.95,
+            luma_softness: 0.08,
+            strength: 1.0,
+            input_is_linear: 0,
+        }
+    }
+}
+
+/// Pure-C11 masked-grade configuration mirroring `FditMaskedGradeConfig` in
+/// `cuda/include/fdit_mask_bank.h` byte-for-byte (12 scalars, sizeof = 48, alignof = 4).
+pub const FDIT_MASK_OP_INTERSECT: i32 = 0;
+pub const FDIT_MASK_OP_SUBTRACT: i32 = 1;
+pub const FDIT_MASK_OP_UNION: i32 = 2;
+pub const FDIT_MASK_OP_INVERT: i32 = 3;
+pub const FDIT_MASK_OP_MIN: i32 = 4;
+pub const FDIT_MASK_OP_MAX: i32 = 5;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditMaskedGradeConfig {
+    pub exposure_ev: f32,
+    pub contrast: f32,
+    pub pivot: f32,
+    pub shadow_toe_clear: f32,
+    pub highlight_ceiling: f32,
+    pub highlight_knee: f32,
+    pub chroma_gain: f32,
+    pub subtractive_density: f32,
+    pub hi_chroma_taper: f32,
+    pub hue_shift_deg: f32,
+    pub opacity: f32,
+    pub input_is_linear: i32,
+}
+
+impl Default for FditMaskedGradeConfig {
+    fn default() -> Self {
+        Self {
+            exposure_ev: 0.0,
+            contrast: 1.0,
+            pivot: 0.48,
+            shadow_toe_clear: 0.0,
+            highlight_ceiling: 0.95,
+            highlight_knee: 0.72,
+            chroma_gain: 1.0,
+            subtractive_density: 0.0,
+            hi_chroma_taper: 0.0,
+            hue_shift_deg: 0.0,
+            opacity: 1.0,
+            input_is_linear: 0,
+        }
+    }
+}
+
+// ---- Exact #[repr(C)] structs mirroring fdit_spatial_lut.h (Wave FD-W18c Spatial LUT) ----
+
+/// Pure-C11 spatial-LUT configuration mirroring `FditSpatialLutConfig` in
+/// `cuda/include/fdit_spatial_lut.h` byte-for-byte (sizeof = 40, alignof = 4).
+/// Defaults via `fdit_spatial_lut_default_config`: lut_size=33, num_luts=1,
+/// lut_strength={1,0,0,0}, global_opacity=1.0, protect_thresh=0.999,
+/// normalize_weights=0, input_is_linear=0.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditSpatialLutConfig {
+    pub lut_size: i32,
+    pub num_luts: i32,
+    pub lut_strength: [f32; 4],
+    pub global_opacity: f32,
+    pub protect_thresh: f32,
+    pub normalize_weights: i32,
+    pub input_is_linear: i32,
+}
+
+impl Default for FditSpatialLutConfig {
+    fn default() -> Self {
+        Self {
+            lut_size: 33,
+            num_luts: 1,
+            lut_strength: [1.0, 0.0, 0.0, 0.0],
+            global_opacity: 1.0,
+            protect_thresh: 0.999,
+            normalize_weights: 0,
+            input_is_linear: 0,
+        }
+    }
+}
+
 // ---- Exact #[repr(C)] structs mirroring fdit_edit_ops.h ----
 
 #[repr(C)]
@@ -2796,6 +3109,94 @@ pub struct OpticalV4Symbols {
         i32,
         i32,
         *const FditHalo3DConfig,
+        CudaStream,
+    ) -> i32,
+    // Wave FD-W16c/W17/W18 exports (vision3 grain / crystal grade / vision metrics /
+    // mask bank / spatial LUT), resolved with the same required-sym convention as halo_3d.
+    pub vision3_grain_default_config: unsafe extern "C" fn(*mut FditVision3GrainConfig),
+    pub vision3_grain_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        *mut f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditVision3GrainConfig,
+        CudaStream,
+    ) -> i32,
+    pub crystal_grade_default_config: unsafe extern "C" fn(*mut FditCrystalGradeConfig),
+    pub crystal_grade_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditCrystalGradeConfig,
+        CudaStream,
+    ) -> i32,
+    pub vision_metrics_default_config: unsafe extern "C" fn(*mut FditVisionMetricsConfig),
+    pub vision_metrics_analyze_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditVisionMetricsConfig,
+        *mut FditVisionMetricsResult,
+        CudaStream,
+    ) -> i32,
+    pub mask_bank_default_configs: unsafe extern "C" fn(
+        *mut FditLumaMaskConfig,
+        *mut FditColorQualConfig,
+        *mut FditMaskedGradeConfig,
+    ),
+    pub luma_mask_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditLumaMaskConfig,
+        CudaStream,
+    ) -> i32,
+    pub color_qualifier_mask_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditColorQualConfig,
+        CudaStream,
+    ) -> i32,
+    pub mask_algebra_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        i32,
+        f32,
+        CudaStream,
+    ) -> i32,
+    pub masked_grade_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditMaskedGradeConfig,
+        CudaStream,
+    ) -> i32,
+    pub spatial_lut_default_config: unsafe extern "C" fn(*mut FditSpatialLutConfig),
+    pub spatial_lut_apply_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditSpatialLutConfig,
         CudaStream,
     ) -> i32,
 }
@@ -3990,6 +4391,23 @@ unsafe fn probe_optical_v4(lib: &Library) -> Option<OpticalV4Symbols> {
             cofb_oklch_mix_rgb_f32: load_sym(lib, b"fdit_cofb_oklch_mix_rgb_f32\0")?,
             halo_3d_default_config: load_sym(lib, b"fdit_halo_3d_default_config\0")?,
             halo_3d_render_rgb_f32: load_sym(lib, b"fdit_halo_3d_render_rgb_f32\0")?,
+            vision3_grain_default_config:
+                load_sym(lib, b"fdit_vision3_grain_default_config\0")?,
+            vision3_grain_rgb_f32: load_sym(lib, b"fdit_vision3_grain_rgb_f32\0")?,
+            crystal_grade_default_config:
+                load_sym(lib, b"fdit_crystal_grade_default_config\0")?,
+            crystal_grade_rgb_f32: load_sym(lib, b"fdit_crystal_grade_rgb_f32\0")?,
+            vision_metrics_default_config:
+                load_sym(lib, b"fdit_vision_metrics_default_config\0")?,
+            vision_metrics_analyze_rgb_f32:
+                load_sym(lib, b"fdit_vision_metrics_analyze_rgb_f32\0")?,
+            mask_bank_default_configs: load_sym(lib, b"fdit_mask_bank_default_configs\0")?,
+            luma_mask_f32: load_sym(lib, b"fdit_luma_mask_f32\0")?,
+            color_qualifier_mask_f32: load_sym(lib, b"fdit_color_qualifier_mask_f32\0")?,
+            mask_algebra_f32: load_sym(lib, b"fdit_mask_algebra_f32\0")?,
+            masked_grade_rgb_f32: load_sym(lib, b"fdit_masked_grade_rgb_f32\0")?,
+            spatial_lut_default_config: load_sym(lib, b"fdit_spatial_lut_default_config\0")?,
+            spatial_lut_apply_rgb_f32: load_sym(lib, b"fdit_spatial_lut_apply_rgb_f32\0")?,
         })
     }
 }
@@ -5550,5 +5968,32 @@ mod tests {
         assert_eq!(nan_p.atmosphere, 0.30);
         assert_eq!(nan_p.film_grade, 0.35);
         assert_eq!(nan_p.film_stock, 0);
+    }
+
+    /// Wave FD-W17/W18 FFI struct layouts must match the C header static_asserts byte-for-byte.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn w17_w18_ffi_struct_layouts_match_c_headers() {
+        // fdit_vision3_grain.h
+        assert_eq!(size_of::<FditVision3GrainConfig>(), 80);
+        assert_eq!(align_of::<FditVision3GrainConfig>(), 4);
+        // fdit_crystal_grade.h
+        assert_eq!(size_of::<FditCrystalGradeConfig>(), 64);
+        assert_eq!(align_of::<FditCrystalGradeConfig>(), 4);
+        // fdit_vision_metrics.h
+        assert_eq!(size_of::<FditVisionMetricsConfig>(), 16);
+        assert_eq!(align_of::<FditVisionMetricsConfig>(), 4);
+        assert_eq!(size_of::<FditVisionMetricsResult>(), 96);
+        assert_eq!(align_of::<FditVisionMetricsResult>(), 4);
+        // fdit_mask_bank.h
+        assert_eq!(size_of::<FditLumaMaskConfig>(), 24);
+        assert_eq!(align_of::<FditLumaMaskConfig>(), 4);
+        assert_eq!(size_of::<FditColorQualConfig>(), 40);
+        assert_eq!(align_of::<FditColorQualConfig>(), 4);
+        assert_eq!(size_of::<FditMaskedGradeConfig>(), 48);
+        assert_eq!(align_of::<FditMaskedGradeConfig>(), 4);
+        // fdit_spatial_lut.h
+        assert_eq!(size_of::<FditSpatialLutConfig>(), 40);
+        assert_eq!(align_of::<FditSpatialLutConfig>(), 4);
     }
 }
