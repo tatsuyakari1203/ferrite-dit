@@ -132,6 +132,23 @@ struct FditBen3 {
     }
 };
 
+/* ------------------------------------------------------------------ */
+/* FD-W26i forward declaration: k_attn is a file-scope static __global__ */
+/* defined OUTSIDE this anonymous namespace (after it closes) and is     */
+/* launched exclusively via cudaLaunchKernel inside infer_core and       */
+/* through the two extern "C" hidden-visibility bridge launchers         */
+/* fdit_w26i_ben3_attn_{opt,ref}_launch (NM_GLOBAL_CLEAN: nm -g never    */
+/* shows k_attn or fdit_w26i_*).                                         */
+/* ------------------------------------------------------------------ */
+#if defined(_WIN32) || defined(_MSC_VER)
+#define FDIT_W26I_HIDDEN
+#else
+#define FDIT_W26I_HIDDEN __attribute__((visibility("hidden")))
+#endif
+
+static __global__ void k_attn(const float* __restrict__ Q, const float* __restrict__ K,
+                              const float* __restrict__ V, float* __restrict__ O, int T);
+
 namespace {
 
 /* ---- Fixed architecture constants (BEN3 / DINOv3 ViT-B/16 @ 1024x1024) ---- */
@@ -271,100 +288,12 @@ __global__ void k_rope(float* __restrict__ qk, const float* __restrict__ cost,
     qk[base + j + 32] = b * c + a * s;
 }
 
-/* Online-softmax tiled attention (flash-style, head_dim=64): the [heads,T,T] score
- * tensor is NEVER materialized. One CTA per (query tile of 32, head). */
-constexpr int AT_TQ = 32, AT_TK = 32, AT_NP = 4;   /* smem row padding */
-__global__ void k_attn(const float* __restrict__ Q, const float* __restrict__ K,
-                       const float* __restrict__ V, float* __restrict__ O, int T) {
-    __shared__ float Qs[AT_TQ][kHd + AT_NP];
-    __shared__ float Ks[AT_TK][kHd + AT_NP];
-    __shared__ float Vs[AT_TK][kHd + AT_NP];
-    __shared__ float Ps[AT_TQ][AT_TK];
-    __shared__ float Os[AT_TQ][kHd + AT_NP];
-    __shared__ float ms[AT_TQ], ls[AT_TQ], als[AT_TQ];
-
-    const int h = blockIdx.y;
-    const int qbase = blockIdx.x * AT_TQ;
-    const int tid = threadIdx.x;                    /* blockDim.x == 128 */
-
-    for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* load Q tile + init accumulators */
-        int i = idx / kHd, d = idx % kHd;
-        int t = qbase + i;
-        Qs[i][d] = (t < T) ? Q[(size_t)t * kD + h * kHd + d] : 0.0f;
-        Os[i][d] = 0.0f;
-    }
-    if (tid < AT_TQ) { ms[tid] = -INFINITY; ls[tid] = 0.0f; }
-    __syncthreads();
-
-    const int nk = (T + AT_TK - 1) / AT_TK;
-    for (int it = 0; it < nk; ++it) {
-        const int kb = it * AT_TK;
-        for (int idx = tid; idx < AT_TK * kHd; idx += 128) {
-            int j = idx / kHd, d = idx % kHd;
-            int t = kb + j;
-            bool ok = (t < T);
-            Ks[j][d] = ok ? K[(size_t)t * kD + h * kHd + d] : 0.0f;
-            Vs[j][d] = ok ? V[(size_t)t * kD + h * kHd + d] : 0.0f;
-        }
-        __syncthreads();
-
-        for (int o = 0; o < (AT_TQ * AT_TK) / 128; ++o) {   /* S tile: 8 dots of length 64 per thread */
-            int idx = tid + o * 128;
-            int i = idx / AT_TK, j = idx % AT_TK;
-            float s = 0.0f;
-            #pragma unroll
-            for (int d = 0; d < kHd; ++d) s += Qs[i][d] * Ks[j][d];
-            s *= kAttnScale;
-            Ps[i][j] = ((kb + j) < T) ? s : -INFINITY;      /* mask padded keys */
-        }
-        __syncthreads();
-
-        {                                                    /* per-row online softmax update:
-         * all 128 threads active, 4 threads per query row (i = tid >> 2), each handling
-         * 8 contiguous columns lane*8..lane*8+7; groups of 4 consecutive lanes always
-         * lie inside one warp, so xor-shuffle reductions stay divergence-free. */
-            const int i    = tid >> 2;
-            const int lane = tid & 3;
-            float mx = -INFINITY;
-            #pragma unroll
-            for (int jj = 0; jj < 8; ++jj) mx = fmaxf(mx, Ps[i][lane * 8 + jj]);
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-            const float mn = fmaxf(ms[i], mx);
-            const float al = (mn == -INFINITY) ? 0.0f : expf(ms[i] - mn);
-            float lsum = 0.0f;
-            #pragma unroll
-            for (int jj = 0; jj < 8; ++jj) {
-                float pv = (mn == -INFINITY) ? 0.0f : expf(Ps[i][lane * 8 + jj] - mn);
-                Ps[i][lane * 8 + jj] = pv;
-                lsum += pv;
-            }
-            lsum += __shfl_xor_sync(0xffffffffu, lsum, 1);
-            lsum += __shfl_xor_sync(0xffffffffu, lsum, 2);
-            if (lane == 0) {
-                als[i] = al;
-                ms[i]  = mn;
-                ls[i]  = ls[i] * al + lsum;
-            }
-        }
-        __syncthreads();
-
-        for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* fused rescale-by-alpha + P @ V accumulation */
-            int i = idx / kHd, d = idx % kHd;
-            float acc = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < AT_TK; ++j) acc += Ps[i][j] * Vs[j][d];
-            Os[i][d] = Os[i][d] * als[i] + acc;
-        }
-        __syncthreads();
-    }
-
-    for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* final normalize + store */
-        int i = idx / kHd, d = idx % kHd;
-        int t = qbase + i;
-        if (t < T) O[(size_t)t * kD + h * kHd + d] = Os[i][d] / ls[i];
-    }
-}
+constexpr int AT_TQ = 32, AT_TK = 32, AT_NP = 4;   /* smem row padding (k_attn_ref tiles) */
+/* NOTE: the pre-FD-W26i scalar FP32 32x32 SMEM k_attn body moved OUT of this
+ * anonymous namespace to file scope as static __global__ k_attn_ref (100%
+ * VERBATIM copy below the namespace close); the new Pure-PTX TF32
+ * Tensor-Core FlashAttention-2 k_attn lives there too, launched exclusively
+ * via cudaLaunchKernel from infer_core and the fdit_w26i_* bridge launchers. */
 
 /* dst = res + act * lam (lam broadcast per hidden dim). */
 __global__ void k_resid_scale(const float* __restrict__ res, const float* __restrict__ act,
@@ -1064,7 +993,13 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
             k_rope<<<blocks, 256, 0, st>>>(qb, rcos, rsin, kT);         /* patch tokens [5..T) ONLY */
             k_rope<<<blocks, 256, 0, st>>>(kb, rcos, rsin, kT);
         }
-        k_attn<<<dim3((kT + AT_TQ - 1) / AT_TQ, kHeads), 128, 0, st>>>(qb, kb, vb, ob, kT);
+        {   /* FD-W26i: exclusive cudaLaunchKernel bridge (Br = 64 rows x 12 heads) */
+            int t_arg = kT;
+            const void* args[] = {&qb, &kb, &vb, &ob, &t_arg};
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn),
+                                   dim3((kT + 63) / 64, kHeads), dim3(128),
+                                   const_cast<void**>(args), 0, st);
+        }
         rc = gemm_bias(h, st, ln, ob, ow_, ob_b, kT, kD, kD);           if (rc) return rc;   /* o_out -> ln (free) */
         {
             size_t n = (size_t)kT * kD;
@@ -1202,6 +1137,478 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
 }
 
 } // namespace
+
+/* ------------------------------------------------------------------ */
+/* FD-W26i — Pure-PTX TF32 Tensor-Core FlashAttention-2 k_attn          */
+/* (mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32) replacing the   */
+/* pre-FD-W26i scalar FP32 32x32 SMEM kernel.                           */
+/*                                                                     */
+/* Grid = dim3((T + 63) / 64, 12): Br = 64 Q rows per block (4 warps x  */
+/* 16 rows), h in 0..11; block = dim3(128) = 4 warps, one warp per 16   */
+/* Q rows (warp_id = tid >> 5, lane = tid & 31, group = lane >> 2,      */
+/* t4 = lane & 3; q_base = blockIdx.x*64 + warp_id*16,                  */
+/* r0 = q_base+group, r1 = r0+8). BEN3 layout: separate Q, K, V, O      */
+/* buffers each [T, 768] (kD = 12 heads x 64 dims; 16-byte aligned rows */
+/* since 768*4 = 3072 % 16 == 0). Q*0.125f is preloaded ONCE into       */
+/* uint32_t q_frag[8][4] via ben3_cvt_tf32; SMEM holds PRE-CONVERTED    */
+/* TF32 bits: Ks_u32[32][68] (K tile) and transposed Vs_T_u32[64][36]   */
+/* (V^T tile) -- 17,920 B total, 0-way bank conflicts (68 % 32 == 4     */
+/* and 36 % 32 == 4). Per j0 += 32 tile: S = Q@K^T via MMA, SINGLE-pass */
+/* online softmax with NO per-row continue before __shfl_xor_sync       */
+/* (OOB rows/cols masked to -1e30f up front), register-only shuffle     */
+/* repack of P into MMA A fragments immediately consumed by O += P@V    */
+/* MMAs. sm < 80 falls back to the scalar FP32 loop over sub = 0..1     */
+/* two-32-row chunks so the grid is identical on all archs.             */
+/*                                                                     */
+/* k_attn_ref is a 100% VERBATIM copy of the pre-FD-W26i scalar 32x32   */
+/* kernel used as the honest AB baseline. Both are static __global__ at */
+/* FILE scope outside the anonymous namespace; the two extern "C"       */
+/* launchers below carry hidden visibility so nm -g never shows         */
+/* k_attn or fdit_w26i_*.                                               */
+/* ------------------------------------------------------------------ */
+
+__device__ __forceinline__ uint32_t ben3_cvt_tf32(float x) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+}
+
+/* 100% VERBATIM pre-FD-W26i scalar FP32 32x32 SMEM online-softmax attention
+ * (one CTA per query tile of 32 rows x head). Honest AB benchmark baseline. */
+static __global__ void k_attn_ref(const float* __restrict__ Q, const float* __restrict__ K,
+                       const float* __restrict__ V, float* __restrict__ O, int T) {
+    __shared__ float Qs[AT_TQ][kHd + AT_NP];
+    __shared__ float Ks[AT_TK][kHd + AT_NP];
+    __shared__ float Vs[AT_TK][kHd + AT_NP];
+    __shared__ float Ps[AT_TQ][AT_TK];
+    __shared__ float Os[AT_TQ][kHd + AT_NP];
+    __shared__ float ms[AT_TQ], ls[AT_TQ], als[AT_TQ];
+
+    const int h = blockIdx.y;
+    const int qbase = blockIdx.x * AT_TQ;
+    const int tid = threadIdx.x;                    /* blockDim.x == 128 */
+
+    for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* load Q tile + init accumulators */
+        int i = idx / kHd, d = idx % kHd;
+        int t = qbase + i;
+        Qs[i][d] = (t < T) ? Q[(size_t)t * kD + h * kHd + d] : 0.0f;
+        Os[i][d] = 0.0f;
+    }
+    if (tid < AT_TQ) { ms[tid] = -INFINITY; ls[tid] = 0.0f; }
+    __syncthreads();
+
+    const int nk = (T + AT_TK - 1) / AT_TK;
+    for (int it = 0; it < nk; ++it) {
+        const int kb = it * AT_TK;
+        for (int idx = tid; idx < AT_TK * kHd; idx += 128) {
+            int j = idx / kHd, d = idx % kHd;
+            int t = kb + j;
+            bool ok = (t < T);
+            Ks[j][d] = ok ? K[(size_t)t * kD + h * kHd + d] : 0.0f;
+            Vs[j][d] = ok ? V[(size_t)t * kD + h * kHd + d] : 0.0f;
+        }
+        __syncthreads();
+
+        for (int o = 0; o < (AT_TQ * AT_TK) / 128; ++o) {   /* S tile: 8 dots of length 64 per thread */
+            int idx = tid + o * 128;
+            int i = idx / AT_TK, j = idx % AT_TK;
+            float s = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < kHd; ++d) s += Qs[i][d] * Ks[j][d];
+            s *= kAttnScale;
+            Ps[i][j] = ((kb + j) < T) ? s : -INFINITY;      /* mask padded keys */
+        }
+        __syncthreads();
+
+        {                                                    /* per-row online softmax update:
+         * all 128 threads active, 4 threads per query row (i = tid >> 2), each handling
+         * 8 contiguous columns lane*8..lane*8+7; groups of 4 consecutive lanes always
+         * lie inside one warp, so xor-shuffle reductions stay divergence-free. */
+            const int i    = tid >> 2;
+            const int lane = tid & 3;
+            float mx = -INFINITY;
+            #pragma unroll
+            for (int jj = 0; jj < 8; ++jj) mx = fmaxf(mx, Ps[i][lane * 8 + jj]);
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+            const float mn = fmaxf(ms[i], mx);
+            const float al = (mn == -INFINITY) ? 0.0f : expf(ms[i] - mn);
+            float lsum = 0.0f;
+            #pragma unroll
+            for (int jj = 0; jj < 8; ++jj) {
+                float pv = (mn == -INFINITY) ? 0.0f : expf(Ps[i][lane * 8 + jj] - mn);
+                Ps[i][lane * 8 + jj] = pv;
+                lsum += pv;
+            }
+            lsum += __shfl_xor_sync(0xffffffffu, lsum, 1);
+            lsum += __shfl_xor_sync(0xffffffffu, lsum, 2);
+            if (lane == 0) {
+                als[i] = al;
+                ms[i]  = mn;
+                ls[i]  = ls[i] * al + lsum;
+            }
+        }
+        __syncthreads();
+
+        for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* fused rescale-by-alpha + P @ V accumulation */
+            int i = idx / kHd, d = idx % kHd;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < AT_TK; ++j) acc += Ps[i][j] * Vs[j][d];
+            Os[i][d] = Os[i][d] * als[i] + acc;
+        }
+        __syncthreads();
+    }
+
+    for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* final normalize + store */
+        int i = idx / kHd, d = idx % kHd;
+        int t = qbase + i;
+        if (t < T) O[(size_t)t * kD + h * kHd + d] = Os[i][d] / ls[i];
+    }
+}
+
+/* FD-W26i Pure-PTX TF32 Tensor-Core FlashAttention-2 kernel. */
+static __global__ void k_attn(const float* __restrict__ Q, const float* __restrict__ K,
+                              const float* __restrict__ V, float* __restrict__ O, int T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    /* ---- Pure-PTX TF32 Tensor-Core path (sm >= 80) ---- */
+    /* PRE-CONVERTED TF32 bits: Ks_u32[c][d] = cvt_tf32(K[j0+c, d]),
+     * Vs_T_u32[d][c] = cvt_tf32(V[j0+c, d]) (transposed so the P@V MMA
+     * reads column-major B fragments straight from SMEM). Strides 68 and
+     * 36 uint32 give 0-way bank conflicts (68%32==4, 36%32==4).
+     * Total SMEM: (32*68 + 64*36)*4 = 17,920 B. */
+    __shared__ uint32_t Ks_u32[32][68];
+    __shared__ uint32_t Vs_T_u32[64][36];
+
+    const int tid     = threadIdx.x;            /* dim3(128): 4 warps linear */
+    const int warp_id = tid >> 5;                /* 0..3: one warp per 16 rows */
+    const int lane    = tid & 31;
+    const int group   = lane >> 2;               /* 0..7 */
+    const int t4      = lane & 3;                /* 0..3 */
+    const int h       = blockIdx.y;              /* head 0..11 */
+    const int q_base  = blockIdx.x * 64 + warp_id * 16;
+    const int r0      = q_base + group;          /* MMA row r   of this warp */
+    const int r1      = r0 + 8;                  /* MMA row r+8 of this warp */
+
+    /* Preload Q*0.125 ONCE into TF32 A fragments: a0=(r,k) a1=(r+8,k)
+     * a2=(r,k+4) a3=(r+8,k+4) per k-tile ks = 0..7 (head dim 64). */
+    uint32_t q_frag[8][4];
+    #pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        const int kk = ks * 8;
+        const float* qp0 = Q + static_cast<size_t>(r0) * kD + h * kHd + kk;
+        const float* qp1 = Q + static_cast<size_t>(r1) * kD + h * kHd + kk;
+        q_frag[ks][0] = (r0 < T) ? ben3_cvt_tf32(qp0[t4]     * kAttnScale) : 0u;
+        q_frag[ks][1] = (r1 < T) ? ben3_cvt_tf32(qp1[t4]     * kAttnScale) : 0u;
+        q_frag[ks][2] = (r0 < T) ? ben3_cvt_tf32(qp0[t4 + 4] * kAttnScale) : 0u;
+        q_frag[ks][3] = (r1 < T) ? ben3_cvt_tf32(qp1[t4 + 4] * kAttnScale) : 0u;
+    }
+
+    /* O accumulators: o[dt][e], dt = output-dim tile (8 x 8 dims), e =
+     * C-fragment element of the m16n8k8 MMA. m/l per row pair. */
+    float o[8][4];
+    #pragma unroll
+    for (int dt = 0; dt < 8; ++dt)
+        o[dt][0] = o[dt][1] = o[dt][2] = o[dt][3] = 0.0f;
+    float m0 = -1e30f, m1 = -1e30f, l0 = 0.0f, l1 = 0.0f;
+
+    /* ---- KV tile loop: Bc = 32 keys/values per tile ---- */
+    for (int j0 = 0; j0 < T; j0 += 32) {
+        /* Cooperative load: c = tid >> 2 (row 0..31), dc = (tid&3)*16.
+         * K stored row-major, V stored TRANSPOSED, both pre-converted to
+         * TF32 bits ONCE at SMEM store time; OOB rows zero-fill. */
+        const int c  = tid >> 2;
+        const int dc = (tid & 3) * 16;
+        {
+            const float* kp = K + static_cast<size_t>(j0 + c) * kD + h * kHd + dc;
+            const float* vp = V + static_cast<size_t>(j0 + c) * kD + h * kHd + dc;
+            if (j0 + c < T && (reinterpret_cast<uintptr_t>(kp) & 15u) == 0u
+                            && (reinterpret_cast<uintptr_t>(vp) & 15u) == 0u) {
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float4 a = *reinterpret_cast<const float4*>(kp + u * 4);
+                    Ks_u32[c][dc + u*4+0] = ben3_cvt_tf32(a.x);
+                    Ks_u32[c][dc + u*4+1] = ben3_cvt_tf32(a.y);
+                    Ks_u32[c][dc + u*4+2] = ben3_cvt_tf32(a.z);
+                    Ks_u32[c][dc + u*4+3] = ben3_cvt_tf32(a.w);
+                    const float4 g = *reinterpret_cast<const float4*>(vp + u * 4);
+                    Vs_T_u32[dc + u*4+0][c] = ben3_cvt_tf32(g.x);
+                    Vs_T_u32[dc + u*4+1][c] = ben3_cvt_tf32(g.y);
+                    Vs_T_u32[dc + u*4+2][c] = ben3_cvt_tf32(g.z);
+                    Vs_T_u32[dc + u*4+3][c] = ben3_cvt_tf32(g.w);
+                }
+            } else {
+                #pragma unroll
+                for (int u = 0; u < 16; ++u) {
+                    const bool ok = (j0 + c < T);
+                    Ks_u32[c][dc + u]     = ok ? ben3_cvt_tf32(kp[u]) : 0u;
+                    Vs_T_u32[dc + u][c]   = ok ? ben3_cvt_tf32(vp[u]) : 0u;
+                }
+            }
+        }
+        __syncthreads();
+
+        /* (2) S = Q@K^T via mma.sync.aligned.m16n8k8.row.col.f32.tf32:
+         * A frags from q_frag, B frags from Ks_u32 (b0=(k_col,g), b1=(k_col,g+4)).
+         * C layout: s[nt][e] holds cols nt*8+t4*2(+1), rows r0 / r0+8. */
+        float s[4][4];
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const uint32_t b0 = Ks_u32[nt * 8 + group][ks * 8 + t4    ];
+                const uint32_t b1 = Ks_u32[nt * 8 + group][ks * 8 + t4 + 4];
+                float d0 = s[nt][0], d1 = s[nt][1], d2 = s[nt][2], d3 = s[nt][3];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(q_frag[ks][0]), "r"(q_frag[ks][1]), "r"(q_frag[ks][2]), "r"(q_frag[ks][3]),
+                      "r"(b0), "r"(b1));
+                s[nt][0] = d0; s[nt][1] = d1; s[nt][2] = d2; s[nt][3] = d3;
+            }
+        }
+
+        /* (3) SINGLE-pass online softmax -- NO per-row continue before the
+         * shuffles: OOB rows/cols are masked to -1e30f up front so every
+         * lane reaches __shfl_xor_sync uniformly. ONE 4-lane butterfly max
+         * -> ONE alpha pair -> p written IN-PLACE over s -> ONE butterfly
+         * sum -> ONE o rescale per row pair over ALL FOUR nt blocks of this
+         * 32-key tile. */
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int k_even = j0 + nt * 8 + t4 * 2;
+            const int k_odd  = k_even + 1;
+            if (k_even >= T) { s[nt][0] = -1e30f; s[nt][2] = -1e30f; }
+            if (k_odd  >= T) { s[nt][1] = -1e30f; s[nt][3] = -1e30f; }
+            if (r0 >= T)     { s[nt][0] = -1e30f; s[nt][1] = -1e30f; }
+            if (r1 >= T)     { s[nt][2] = -1e30f; s[nt][3] = -1e30f; }
+        }
+        float me0 = -1e30f, me1 = -1e30f;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            me0 = fmaxf(me0, fmaxf(s[nt][0], s[nt][1]));
+            me1 = fmaxf(me1, fmaxf(s[nt][2], s[nt][3]));
+        }
+        me0 = fmaxf(me0, __shfl_xor_sync(0xffffffffu, me0, 1));
+        me0 = fmaxf(me0, __shfl_xor_sync(0xffffffffu, me0, 2));
+        me1 = fmaxf(me1, __shfl_xor_sync(0xffffffffu, me1, 1));
+        me1 = fmaxf(me1, __shfl_xor_sync(0xffffffffu, me1, 2));
+        const float m_blk0 = fmaxf(m0, me0);
+        const float m_blk1 = fmaxf(m1, me1);
+        /* Guard the very first tile: alpha starts at exactly 0 when m is
+         * still -1e30f -- never expf(-1e30 - (-1e30)) or NaN on inf-inf. */
+        const float alpha0 = (m0 <= -1e29f) ? 0.0f : expf(m0 - m_blk0);
+        const float alpha1 = (m1 <= -1e29f) ? 0.0f : expf(m1 - m_blk1);
+        float le0 = 0.0f, le1 = 0.0f;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int k_even = j0 + nt * 8 + t4 * 2;
+            const int k_odd  = k_even + 1;
+            const float p0 = (k_even < T) ? expf(s[nt][0] - m_blk0) : 0.0f;
+            const float p1 = (k_odd  < T) ? expf(s[nt][1] - m_blk0) : 0.0f;
+            const float p2 = (k_even < T) ? expf(s[nt][2] - m_blk1) : 0.0f;
+            const float p3 = (k_odd  < T) ? expf(s[nt][3] - m_blk1) : 0.0f;
+            s[nt][0] = p0; s[nt][1] = p1; s[nt][2] = p2; s[nt][3] = p3;  /* in-place P */
+            le0 += p0 + p1;
+            le1 += p2 + p3;
+        }
+        le0 += __shfl_xor_sync(0xffffffffu, le0, 1);
+        le0 += __shfl_xor_sync(0xffffffffu, le0, 2);
+        le1 += __shfl_xor_sync(0xffffffffu, le1, 1);
+        le1 += __shfl_xor_sync(0xffffffffu, le1, 2);
+        l0 = l0 * alpha0 + le0;
+        l1 = l1 * alpha1 + le1;
+        #pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            o[dt][0] *= alpha0; o[dt][1] *= alpha0;
+            o[dt][2] *= alpha1; o[dt][3] *= alpha1;
+        }
+        m0 = m_blk0; m1 = m_blk1;
+
+        /* (4) Register-only shuffle repack FUSED with O += P@V: per kt the
+         * eight __shfl_sync gather the in-place P values into scalar MMA A
+         * fragments (a0=(r,k) a1=(r+8,k) a2=(r,k+4) a3=(r+8,k+4)) which are
+         * immediately consumed by eight dt MMAs against the transposed V tile
+         * (b frags from Vs_T_u32). No a_frag/p_all arrays -> low registers. */
+        #pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+            const int lane_base = lane & ~3;
+            const int src_lo = lane_base + (t4 >> 1);   /* holds keys kt*8+t4   */
+            const int src_hi = src_lo + 2;              /* holds keys kt*8+t4+4 */
+            const bool is_odd = (t4 & 1) != 0;
+            /* 8 register-only shuffles: both C-fragment elements of BOTH rows
+             * from each of the two source lanes. */
+            const float p0s = __shfl_sync(0xffffffffu, s[kt][0], src_lo);
+            const float p1s = __shfl_sync(0xffffffffu, s[kt][1], src_lo);
+            const float p2s = __shfl_sync(0xffffffffu, s[kt][2], src_lo);
+            const float p3s = __shfl_sync(0xffffffffu, s[kt][3], src_lo);
+            const float q0s = __shfl_sync(0xffffffffu, s[kt][0], src_hi);
+            const float q1s = __shfl_sync(0xffffffffu, s[kt][1], src_hi);
+            const float q2s = __shfl_sync(0xffffffffu, s[kt][2], src_hi);
+            const float q3s = __shfl_sync(0xffffffffu, s[kt][3], src_hi);
+            const uint32_t a0 = ben3_cvt_tf32(is_odd ? p1s : p0s);   /* a0: r0, key t4    */
+            const uint32_t a1 = ben3_cvt_tf32(is_odd ? p3s : p2s);   /* a1: r1, key t4    */
+            const uint32_t a2 = ben3_cvt_tf32(is_odd ? q1s : q0s);   /* a2: r0, key t4+4  */
+            const uint32_t a3 = ben3_cvt_tf32(is_odd ? q3s : q2s);   /* a3: r1, key t4+4  */
+            #pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                const uint32_t b0 = Vs_T_u32[dt * 8 + group][kt * 8 + t4    ];
+                const uint32_t b1 = Vs_T_u32[dt * 8 + group][kt * 8 + t4 + 4];
+                float d0 = o[dt][0], d1 = o[dt][1], d2 = o[dt][2], d3 = o[dt][3];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+                      "r"(b0), "r"(b1));
+                o[dt][0] = d0; o[dt][1] = d1; o[dt][2] = d2; o[dt][3] = d3;
+            }
+        }
+        __syncthreads();
+    }
+
+    /* ---- epilogue: lane owns (row r0/r1, col dt*8 + t4*2..+1) ---- */
+    {
+        const float inv_l0 = 1.0f / l0;
+        const float inv_l1 = 1.0f / l1;
+        #pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            const int col = dt * 8 + t4 * 2;
+            if (r0 < T) {
+                float* ap = O + static_cast<size_t>(r0) * kD + h * kHd + col;
+                ap[0] = o[dt][0] * inv_l0;
+                ap[1] = o[dt][1] * inv_l0;
+            }
+            if (r1 < T) {
+                float* ap = O + static_cast<size_t>(r1) * kD + h * kHd + col;
+                ap[0] = o[dt][2] * inv_l1;
+                ap[1] = o[dt][3] * inv_l1;
+            }
+        }
+    }
+#else
+    /* ---- scalar FP32 CUDA-core fallback for sm < 80 ---- */
+    /* Br = 64 block with only 128 threads: two sequential sub = 0..1 passes
+     * over 32-row chunks (row base qbase = blockIdx.x*64 + sub*AT_TQ) so the
+     * grid is identical to the TF32 path on every arch. Each pass runs the
+     * pre-FD-W26i scalar pipeline verbatim (SMEM Q/K/V/P/O tiles + per-row
+     * online softmax over 4 threads per row). */
+    __shared__ float Qs[AT_TQ][kHd + AT_NP];
+    __shared__ float Ks[AT_TK][kHd + AT_NP];
+    __shared__ float Vs[AT_TK][kHd + AT_NP];
+    __shared__ float Ps[AT_TQ][AT_TK];
+    __shared__ float Os[AT_TQ][kHd + AT_NP];
+    __shared__ float ms[AT_TQ], ls[AT_TQ], als[AT_TQ];
+
+    const int h   = blockIdx.y;
+    const int tid = threadIdx.x;                    /* blockDim.x == 128 */
+
+    for (int sub = 0; sub < 2; ++sub) {
+        const int qbase = blockIdx.x * 64 + sub * AT_TQ;
+
+        for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* load Q tile + init accumulators */
+            int i = idx / kHd, d = idx % kHd;
+            int t = qbase + i;
+            Qs[i][d] = (t < T) ? Q[(size_t)t * kD + h * kHd + d] : 0.0f;
+            Os[i][d] = 0.0f;
+        }
+        if (tid < AT_TQ) { ms[tid] = -INFINITY; ls[tid] = 0.0f; }
+        __syncthreads();
+
+        const int nk = (T + AT_TK - 1) / AT_TK;
+        for (int it = 0; it < nk; ++it) {
+            const int kb = it * AT_TK;
+            for (int idx = tid; idx < AT_TK * kHd; idx += 128) {
+                int j = idx / kHd, d = idx % kHd;
+                int t = kb + j;
+                bool ok = (t < T);
+                Ks[j][d] = ok ? K[(size_t)t * kD + h * kHd + d] : 0.0f;
+                Vs[j][d] = ok ? V[(size_t)t * kD + h * kHd + d] : 0.0f;
+            }
+            __syncthreads();
+
+            for (int o = 0; o < (AT_TQ * AT_TK) / 128; ++o) {   /* S tile: 8 dots of length 64 per thread */
+                int idx = tid + o * 128;
+                int i = idx / AT_TK, j = idx % AT_TK;
+                float s = 0.0f;
+                #pragma unroll
+                for (int d = 0; d < kHd; ++d) s += Qs[i][d] * Ks[j][d];
+                s *= kAttnScale;
+                Ps[i][j] = ((kb + j) < T) ? s : -INFINITY;      /* mask padded keys */
+            }
+            __syncthreads();
+
+            {                                                    /* per-row online softmax update */
+                const int i    = tid >> 2;
+                const int lane = tid & 3;
+                float mx = -INFINITY;
+                #pragma unroll
+                for (int jj = 0; jj < 8; ++jj) mx = fmaxf(mx, Ps[i][lane * 8 + jj]);
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+                const float mn = fmaxf(ms[i], mx);
+                const float al = (mn == -INFINITY) ? 0.0f : expf(ms[i] - mn);
+                float lsum = 0.0f;
+                #pragma unroll
+                for (int jj = 0; jj < 8; ++jj) {
+                    float pv = (mn == -INFINITY) ? 0.0f : expf(Ps[i][lane * 8 + jj] - mn);
+                    Ps[i][lane * 8 + jj] = pv;
+                    lsum += pv;
+                }
+                lsum += __shfl_xor_sync(0xffffffffu, lsum, 1);
+                lsum += __shfl_xor_sync(0xffffffffu, lsum, 2);
+                if (lane == 0) {
+                    als[i] = al;
+                    ms[i]  = mn;
+                    ls[i]  = ls[i] * al + lsum;
+                }
+            }
+            __syncthreads();
+
+            for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* fused rescale-by-alpha + P @ V accumulation */
+                int i = idx / kHd, d = idx % kHd;
+                float acc = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < AT_TK; ++j) acc += Ps[i][j] * Vs[j][d];
+                Os[i][d] = Os[i][d] * als[i] + acc;
+            }
+            __syncthreads();
+        }
+
+        for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* final normalize + store */
+            int i = idx / kHd, d = idx % kHd;
+            int t = qbase + i;
+            if (t < T) O[(size_t)t * kD + h * kHd + d] = Os[i][d] / ls[i];
+        }
+        __syncthreads();   /* before the next sub pass reuses the SMEM tiles */
+    }
+#endif
+}
+
+/* Bridge launchers: the ONLY entry points the standalone test drives. Both
+ * go through cudaLaunchKernel exclusively and carry hidden visibility so the
+ * linker localizes them in the final binary (NM_GLOBAL_CLEAN). */
+extern "C" FDIT_W26I_HIDDEN
+void fdit_w26i_ben3_attn_opt_launch(const float* Q, const float* K, const float* V,
+                                    float* O, int T, cudaStream_t st) {
+    const void* args[] = {&Q, &K, &V, &O, &T};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn),
+                           dim3((T + 63) / 64, kHeads), dim3(128),
+                           const_cast<void**>(args), 0, st);
+}
+
+extern "C" FDIT_W26I_HIDDEN
+void fdit_w26i_ben3_attn_ref_launch(const float* Q, const float* K, const float* V,
+                                    float* O, int T, cudaStream_t st) {
+    const void* args[] = {&Q, &K, &V, &O, &T};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn_ref),
+                           dim3((T + 31) / 32, kHeads), dim3(128),
+                           const_cast<void**>(args), 0, st);
+}
 
 /* ------------------------------------------------------------------ */
 /* Public C ABI                                                        */
