@@ -448,35 +448,53 @@ __global__ void k_conv3x3(const float* __restrict__ in, const float* __restrict_
                           const float* __restrict__ b, const float* __restrict__ res,
                           float* __restrict__ out, int P, int Hh, int Ww, int Ci, int Co,
                           int relu, int add_res, int pre_relu) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= P * Co) return;
-    int co = idx % Co;
-    int p = idx / Co;
-    int y = p / Ww, x = p % Ww;
-    const float* wp = w + co * 9 * Ci;
-    float acc = b ? b[co] : 0.0f;
-    const int C4 = Ci >> 2;
+    /* SMEM-tiled GEMM mirroring k_convt2x2: block(16,16); tx walks k/output
+     * channel tiles with fully coalesced loads, ty walks pixels/weight rows.
+     * No early returns -- every thread reaches all __syncthreads(). */
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int c0 = blockIdx.x * 16;   /* column block over Co */
+    const int m0 = blockIdx.y * 16;   /* row block over pixels */
+    const int co = c0 + tx;
+    const int p = m0 + ty;
+    const int y = (p < P) ? (p / Ww) : 0;
+    const int x = (p < P) ? (p % Ww) : 0;
+
+    __shared__ float sIn[16][17];   /* [pixel][k] tile (+pad) */
+    __shared__ float sW[16][17];    /* [co][k] tile (+pad) */
+
+    float acc = (p < P && co < Co && b != nullptr) ? b[co] : 0.0f;
     for (int ky = 0; ky < 3; ++ky) {
-        int yy = y + ky - 1;
-        yy = (yy < 0) ? 0 : ((yy >= Hh) ? Hh - 1 : yy);
+        const int yy_raw = y + ky - 1;
+        const int yy = (yy_raw < 0) ? 0 : ((yy_raw >= Hh) ? Hh - 1 : yy_raw);
         for (int kx = 0; kx < 3; ++kx) {
-            int xx = x + kx - 1;
-            xx = (xx < 0) ? 0 : ((xx >= Ww) ? Ww - 1 : xx);
-            const float4* ip4 = reinterpret_cast<const float4*>(in + (yy * Ww + xx) * Ci);
-            const float4* wp4 = reinterpret_cast<const float4*>(wp + (ky * 3 + kx) * Ci);
-            for (int i = 0; i < C4; ++i) {
-                float4 a = ip4[i], wv = wp4[i];
-                if (pre_relu) {
-                    a.x = fmaxf(a.x, 0.0f); a.y = fmaxf(a.y, 0.0f);
-                    a.z = fmaxf(a.z, 0.0f); a.w = fmaxf(a.w, 0.0f);
-                }
-                acc += a.x * wv.x + a.y * wv.y + a.z * wv.z + a.w * wv.w;
+            const int xx_raw = x + kx - 1;
+            const int xx = (xx_raw < 0) ? 0 : ((xx_raw >= Ww) ? Ww - 1 : xx_raw);
+            const float* in_row = in + static_cast<size_t>(yy) * Ww * Ci
+                                 + static_cast<size_t>(xx) * Ci;
+            const int co_load = c0 + ty;   /* ty walks output channel: one warp
+                                            loads ONE weight row across tx */
+            const float* w_row = w + (static_cast<size_t>(co_load) * 9
+                                      + (ky * 3 + kx)) * Ci;
+            for (int k0 = 0; k0 < Ci; k0 += 16) {
+                const int kk = k0 + tx;
+                float av = (p < P && kk < Ci) ? in_row[kk] : 0.0f;
+                if (pre_relu && av < 0.0f) av = 0.0f;
+                sIn[ty][tx] = av;
+                sW[ty][tx] = (co_load < Co && kk < Ci) ? w_row[kk] : 0.0f;
+                __syncthreads();
+                #pragma unroll
+                for (int k = 0; k < 16; ++k)
+                    acc = fmaf(sIn[ty][k], sW[tx][k], acc);
+                __syncthreads();
             }
         }
     }
-    if (relu) acc = fmaxf(acc, 0.0f);
-    if (add_res && res) acc += res[idx];
-    out[idx] = acc;
+    if (p < P && co < Co) {
+        if (relu && acc < 0.0f) acc = 0.0f;
+        const size_t idx = static_cast<size_t>(p) * Co + co;
+        if (add_res && res) acc += res[idx];
+        out[idx] = acc;
+    }
 }
 
 /* ConvTranspose2d(k=2, s=2): out[2y+a, 2x+b] = WT_{a,b} x[y,x] where the
@@ -1255,7 +1273,7 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                 nout[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
         }
         std::string rc = nk + "resamplers." + std::to_string(i - 1) + ".1.";
-        k_conv3x3<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+        k_conv3x3<<<dim3(ceildiv(kCH[i], 16), ceildiv(pi, 16)), dim3(16, 16), 0, st>>>(
             rta, handle->wp((rc + "weight").c_str()), handle->wp((rc + "bias").c_str()),
             nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0);
         GemmSpec ib{uv[i], handle->wp((nk + "input_blocks." + std::to_string(i) + ".weight").c_str()),
@@ -1265,11 +1283,11 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         if (i < 4) {
             std::string rb = nk + "res_blocks." + std::to_string(i) + ".0.layers.";
             /* Pre-activation block: nhid = ReLU(Conv2(ReLU(rtb))); ... */
-            k_conv3x3<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+            k_conv3x3<<<dim3(ceildiv(kCH[i], 16), ceildiv(pi, 16)), dim3(16, 16), 0, st>>>(
                 rtb, handle->wp((rb + "2.weight").c_str()), handle->wp((rb + "2.bias").c_str()),
                 nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1);
             /* ... out = rtb + Conv5(nhid) -- NO output ReLU (pre-activation). */
-            k_conv3x3<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+            k_conv3x3<<<dim3(ceildiv(kCH[i], 16), ceildiv(pi, 16)), dim3(16, 16), 0, st>>>(
                 nhid, handle->wp((rb + "5.weight").c_str()), handle->wp((rb + "5.bias").c_str()),
                 rtb, nout[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0);
         } else {
@@ -1300,7 +1318,7 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                     hx[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
             }
             std::string rc = hk + ".resamplers." + std::to_string(i - 1) + ".1.";
-            k_conv3x3<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+            k_conv3x3<<<dim3(ceildiv(kCH[i], 16), ceildiv(pi, 16)), dim3(16, 16), 0, st>>>(
                 rta, handle->wp((rc + "weight").c_str()), handle->wp((rc + "bias").c_str()),
                 nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0);
             GemmSpec ib{nout[i], handle->wp((hk + ".input_blocks." + std::to_string(i) + ".weight").c_str()),
@@ -1310,10 +1328,10 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
             if (i < 4) {
                 std::string rb = hk + ".res_blocks." + std::to_string(i) + ".0.layers.";
                 /* Pre-activation: hx[i] = rtb + Conv5(ReLU(Conv2(ReLU(rtb)))). */
-                k_conv3x3<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+                k_conv3x3<<<dim3(ceildiv(kCH[i], 16), ceildiv(pi, 16)), dim3(16, 16), 0, st>>>(
                     rtb, handle->wp((rb + "2.weight").c_str()), handle->wp((rb + "2.bias").c_str()),
                     nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1);
-                k_conv3x3<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+                k_conv3x3<<<dim3(ceildiv(kCH[i], 16), ceildiv(pi, 16)), dim3(16, 16), 0, st>>>(
                     nhid, handle->wp((rb + "5.weight").c_str()), handle->wp((rb + "5.bias").c_str()),
                     rtb, hx[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0);
             } else {
