@@ -59,10 +59,6 @@ enum Slot {
 /* Small device helpers                                                 */
 /* ------------------------------------------------------------------ */
 
-__device__ __forceinline__ float dev_gelu(float x) {
-    return 0.5f * x * (1.0f + erff(x * 0.70710678118654752f));
-}
-
 __device__ __forceinline__ float dev_lin_to_srgb(float c) {
     c = fminf(fmaxf(c, 0.0f), 1.0f);
     return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * powf(c, 1.0f / 2.4f) - 0.055f);
@@ -242,79 +238,8 @@ __global__ void k_ln(const float* __restrict__ x, const float* __restrict__ w,
     out[row * kDim + tid + 256]   = d2 * rstd * w[tid + 256]   + b[tid + 256];
 }
 
-struct GemmSpec {
-    const float* A;       /* [M, K] row-major             */
-    const float* W;       /* [N, K] row-major (out-major) */
-    const float* bias;    /* [N] or null                  */
-    const float* res;     /* [M, ldc] residual (mode 2/3) or null */
-    const float* gamma;   /* [N] scale (mode 2) or null   */
-    int M, N, K;
-    int ldc;              /* output row stride            */
-    int mode;             /* 0 bias | 1 gelu | 2 ls_res | 3 res | 4 relu */
-};
-
-__global__ void k_gemm(const GemmSpec s, float* __restrict__ C) {
-    __shared__ float As[64][9];
-    __shared__ float Ws[64][9];
-    const int m0 = blockIdx.y * 64;
-    const int n0 = blockIdx.x * 64;
-    const int tx = threadIdx.x, ty = threadIdx.y;   /* (16,16) -> 4x4 microtiles */
-    float acc[4][4];
-    #pragma unroll
-    for (int a = 0; a < 4; ++a)
-        #pragma unroll
-        for (int bb = 0; bb < 4; ++bb) acc[a][bb] = 0.0f;
-    for (int k0 = 0; k0 < s.K; k0 += 8) {
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            int idx = ty * 16 + tx + i * 256;
-            int row = idx >> 3, col = idx & 7;
-            int gm = m0 + row, gk = k0 + col;
-            As[row][col] = (gm < s.M && gk < s.K) ? s.A[gm * s.K + gk] : 0.0f;
-        }
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            int idx = ty * 16 + tx + i * 256;
-            int row = idx >> 3, col = idx & 7;
-            int gn = n0 + row, gk = k0 + col;
-            Ws[row][col] = (gn < s.N && gk < s.K) ? s.W[gn * s.K + gk] : 0.0f;
-        }
-        __syncthreads();
-        #pragma unroll
-        for (int kk = 0; kk < 8; ++kk) {
-            float a[4], b[4];
-            #pragma unroll
-            for (int tm = 0; tm < 4; ++tm) a[tm] = As[ty * 4 + tm][kk];
-            #pragma unroll
-            for (int tn = 0; tn < 4; ++tn) b[tn] = Ws[tx * 4 + tn][kk];
-            #pragma unroll
-            for (int tm = 0; tm < 4; ++tm)
-                #pragma unroll
-                for (int tn = 0; tn < 4; ++tn) acc[tm][tn] += a[tm] * b[tn];
-        }
-        __syncthreads();
-    }
-    #pragma unroll
-    for (int tm = 0; tm < 4; ++tm) {
-        int m = m0 + ty * 4 + tm;
-        if (m >= s.M) continue;
-        #pragma unroll
-        for (int tn = 0; tn < 4; ++tn) {
-            int n = n0 + tx * 4 + tn;
-            if (n >= s.N) continue;
-            float v = acc[tm][tn];
-            if (s.bias) v += s.bias[n];
-            switch (s.mode) {
-                case 1: v = dev_gelu(v); break;
-                case 2: v = (s.gamma ? s.gamma[n] : 1.0f) * v + s.res[m * s.ldc + n]; break;
-                case 3: v += s.res[m * s.ldc + n]; break;
-                case 4: v = fmaxf(v, 0.0f); break;
-                default: break;
-            }
-            C[m * s.ldc + n] = v;
-        }
-    }
-}
+/* struct GemmSpec / dev_gelu / k_gemm live at FILE scope OUTSIDE this
+ * anonymous namespace in the FD-W25q section below (strict symbol hygiene). */
 
 __global__ void k_split_qkv(const float* __restrict__ qkv, float* __restrict__ Qh,
                             float* __restrict__ Kh, float* __restrict__ VTh, int T) {
@@ -1082,18 +1007,339 @@ static float lm_solve_shift(const float* uv, const float* xy, const float* z, in
     return s;
 }
 
-/* ------------------------------------------------------------------ */
-/* Host: launch helpers                                                */
-/* ------------------------------------------------------------------ */
-
-static inline void launch_gemm(const GemmSpec& s, float* C, cudaStream_t st) {
-    dim3 grid((s.N + 63) / 64, (s.M + 63) / 64);
-    k_gemm<<<grid, dim3(16, 16), 0, st>>>(s, C);
-}
-
 static inline int ceildiv(int a, int b) { return (a + b - 1) / b; }
 
 } /* namespace */
+
+/* ------------------------------------------------------------------ */
+/* FD-W25q — TF32 Tensor-Core k_gemm + verbatim pre-FD-W25q baseline. */
+/*                                                                     */
+/* k_gemm is a pure-PTX mma.sync.aligned.m16n8k8.row.col.f32.tf32.    */
+/* tf32.f32 kernel (BM=BN=64, BK=16, dim3(128) = 4 warps in a 2x2     */
+/* grid, each warp owning a 32x32 output tile = 2 MMA-M x 4 MMA-N     */
+/* tiles, FP32 accumulation). k_gemm_ref is a 100% VERBATIM copy of   */
+/* the original 64x64x8 SMEM-tiled FP32 kernel (As/Ws[64][9],         */
+/* dim3(16,16), 4x4 microtile) used as the honest AB benchmark        */
+/* baseline. Both are static __global__ at FILE scope outside the     */
+/* anonymous namespace; the two extern "C" launchers below carry      */
+/* hidden visibility so nm -g never shows k_gemm / fdit_w25q_gemm.    */
+/* ------------------------------------------------------------------ */
+
+/* Portable hidden-visibility macro for the test-bridge launchers:
+ * GCC/Clang hide them from nm -D; MSVC has no visibility attribute (the
+ * symbols stay internal to the .o link unit there). */
+#if defined(_WIN32) || defined(_MSC_VER)
+#define FDIT_W25B_HIDDEN
+#else
+#define FDIT_W25B_HIDDEN __attribute__((visibility("hidden")))
+#endif
+
+__device__ __forceinline__ float dev_gelu(float x) {
+    return 0.5f * x * (1.0f + erff(x * 0.70710678118654752f));
+}
+
+struct GemmSpec {
+    const float* A;       /* [M, K] row-major             */
+    const float* W;       /* [N, K] row-major (out-major) */
+    const float* bias;    /* [N] or null                  */
+    const float* res;     /* [M, ldc] residual (mode 2/3) or null */
+    const float* gamma;   /* [N] scale (mode 2) or null   */
+    int M, N, K;
+    int ldc;              /* output row stride            */
+    int mode;             /* 0 bias | 1 gelu | 2 ls_res | 3 res | 4 relu */
+};
+
+/* Shared epilogue: ALL five modes, nullable bias/gamma/res, size_t row
+ * indexing; callers guarantee n < s.N so ldc > N guard columns are never
+ * touched. */
+__device__ __forceinline__ float gemm_epilogue(const GemmSpec& s, int m, int n, float v) {
+    if (s.bias) v += s.bias[n];
+    switch (s.mode) {
+        case 1: v = dev_gelu(v); break;
+        case 2: v = (s.gamma ? s.gamma[n] : 1.0f) * v
+                    + s.res[static_cast<size_t>(m) * s.ldc + n]; break;
+        case 3: v += s.res[static_cast<size_t>(m) * s.ldc + n]; break;
+        case 4: v = fmaxf(v, 0.0f); break;
+        default: break;
+    }
+    return v;
+}
+
+/* FP32 -> TF32 round-to-nearest-away conversion (PTX ISA cvt.rna.tf32.f32). */
+__device__ __forceinline__ uint32_t cvt_tf32(float x) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+}
+
+/* Global -> SMEM tile load shared by both k_gemm paths: 128 threads cover a
+ * 64x16 A tile and a 64x16 W tile per k-step (lrow = tid>>1 in 0..63,
+ * lcol = (tid&1)*8 in {0,8}); global rows are m0+lrow / n0+lrow and the
+ * global column is k0+lcol. Fast path: two float4 loads when K is a multiple
+ * of 4, the row base is 16-byte aligned and the whole 8-wide strip is in
+ * bounds; scalar fallback zero-pads odd K / unaligned bases / tails. */
+__device__ __forceinline__ void gemm_load_tile(const GemmSpec& s, int m0, int n0, int k0,
+                                               int tid, uint32_t (&As)[64][20], uint32_t (&Ws)[64][20]) {
+    const int lrow = tid >> 1;            /* 0..63  */
+    const int lcol = (tid & 1) * 8;       /* 0 or 8 */
+    const int gm = m0 + lrow;             /* global row of the A tile   */
+    const int gn = n0 + lrow;             /* global row of the W tile   */
+    const int gk = k0 + lcol;             /* global col of BOTH tiles   */
+    /* TF32 conversion happens ONCE here at SMEM store time: the mma loop
+     * below reads pre-converted uint32_t fragments straight from SMEM. */
+    const float* a_ptr = s.A + static_cast<size_t>(gm) * s.K + gk;
+    if ((s.K & 3) == 0 && gm < s.M && gk + 7 < s.K &&
+        (reinterpret_cast<uintptr_t>(a_ptr) & 15u) == 0u) {
+        const float4 v0 = *reinterpret_cast<const float4*>(a_ptr);
+        const float4 v1 = *reinterpret_cast<const float4*>(a_ptr + 4);
+        As[lrow][lcol + 0] = cvt_tf32(v0.x); As[lrow][lcol + 1] = cvt_tf32(v0.y);
+        As[lrow][lcol + 2] = cvt_tf32(v0.z); As[lrow][lcol + 3] = cvt_tf32(v0.w);
+        As[lrow][lcol + 4] = cvt_tf32(v1.x); As[lrow][lcol + 5] = cvt_tf32(v1.y);
+        As[lrow][lcol + 6] = cvt_tf32(v1.z); As[lrow][lcol + 7] = cvt_tf32(v1.w);
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            As[lrow][lcol + j] = cvt_tf32((gm < s.M && gk + j < s.K)
+                ? s.A[static_cast<size_t>(gm) * s.K + gk + j] : 0.0f);
+    }
+    const float* w_ptr = s.W + static_cast<size_t>(gn) * s.K + gk;
+    if ((s.K & 3) == 0 && gn < s.N && gk + 7 < s.K &&
+        (reinterpret_cast<uintptr_t>(w_ptr) & 15u) == 0u) {
+        const float4 v0 = *reinterpret_cast<const float4*>(w_ptr);
+        const float4 v1 = *reinterpret_cast<const float4*>(w_ptr + 4);
+        Ws[lrow][lcol + 0] = cvt_tf32(v0.x); Ws[lrow][lcol + 1] = cvt_tf32(v0.y);
+        Ws[lrow][lcol + 2] = cvt_tf32(v0.z); Ws[lrow][lcol + 3] = cvt_tf32(v0.w);
+        Ws[lrow][lcol + 4] = cvt_tf32(v1.x); Ws[lrow][lcol + 5] = cvt_tf32(v1.y);
+        Ws[lrow][lcol + 6] = cvt_tf32(v1.z); Ws[lrow][lcol + 7] = cvt_tf32(v1.w);
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            Ws[lrow][lcol + j] = cvt_tf32((gn < s.N && gk + j < s.K)
+                ? s.W[static_cast<size_t>(gn) * s.K + gk + j] : 0.0f);
+    }
+}
+
+static __global__ void k_gemm(const GemmSpec s, float* __restrict__ C) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    /* SMEM stride 20 uint32 (80 B): pad-4 keeps As[r][k] bank-conflict-free.
+     * Elements are stored PRE-CONVERTED to TF32 bits by gemm_load_tile so the
+     * mma loop never re-runs cvt.rna.tf32.f32. Total 10,240 B. */
+    __shared__ uint32_t As[64][20];
+    __shared__ uint32_t Ws[64][20];
+    const int tid = threadIdx.x;                 /* dim3(128): 4 warps linear */
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 64;
+    const int warp_id = tid >> 5;                /* 0..3  */
+    const int lane = tid & 31;                   /* 0..31 */
+    const int group = lane >> 2;                 /* 0..7  */
+    const int t4 = lane & 3;                     /* 0..3  */
+    const int warp_m = (warp_id >> 1) * 32;      /* 0 or 32 */
+    const int warp_n = (warp_id & 1) * 32;       /* 0 or 32 */
+
+    /* Each warp: 2 MMA-M tiles (16 rows) x 4 MMA-N tiles (8 cols) ->
+     * 2*4*4 = 32 FP32 accumulators. */
+    float acc[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
+        }
+
+    for (int k0 = 0; k0 < s.K; k0 += 16) {
+        gemm_load_tile(s, m0, n0, k0, tid, As, Ws);
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < 16; kk += 8) {
+            /* SMEM already holds TF32 bits; hoist this warp's A fragments
+             * af[2][4] (m16n8k8 row-major: a0=(r,k) a1=(r+8,k) a2=(r,k+4)
+             * a3=(r+8,k+4), PTX ISA sec. 9.7.14.5.1) and B fragments bf[4][2]
+             * (col-major 8x8 == row-major W[N,K]: b0=(n,k) b1=(n,k+4)) OUT of
+             * the mi/ni loop so each of the 8 mma ops reuses them. */
+            uint32_t af[2][4], bf[4][2];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int row0 = warp_m + mi * 16;
+                af[mi][0] = As[row0 + group    ][kk + t4    ];
+                af[mi][1] = As[row0 + group + 8][kk + t4    ];
+                af[mi][2] = As[row0 + group    ][kk + t4 + 4];
+                af[mi][3] = As[row0 + group + 8][kk + t4 + 4];
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int col0 = warp_n + ni * 8;
+                bf[ni][0] = Ws[col0 + group    ][kk + t4    ];
+                bf[ni][1] = Ws[col0 + group    ][kk + t4 + 4];
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    float d0 = acc[mi][ni][0], d1 = acc[mi][ni][1];
+                    float d2 = acc[mi][ni][2], d3 = acc[mi][ni][3];
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                        : "r"(af[mi][0]), "r"(af[mi][1]), "r"(af[mi][2]), "r"(af[mi][3]),
+                          "r"(bf[ni][0]), "r"(bf[ni][1]));
+                    acc[mi][ni][0] = d0; acc[mi][ni][1] = d1;
+                    acc[mi][ni][2] = d2; acc[mi][ni][3] = d3;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    /* Epilogue: lane owns (row0+group, col0+t4*2..+1) and the +8-row twin.
+     * Bounds-checked so ldc > N guard columns are never written. */
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int row0 = m0 + warp_m + mi * 16;          /* GLOBAL row base */
+            const int col0 = n0 + warp_n + ni * 8 + t4 * 2;  /* GLOBAL col base */
+            const int rA = row0 + group, rB = row0 + group + 8;
+            if (rA < s.M && col0 < s.N) {
+                const size_t baseA = static_cast<size_t>(rA) * s.ldc;
+                C[baseA + col0] = gemm_epilogue(s, rA, col0,     acc[mi][ni][0]);
+                if (col0 + 1 < s.N)
+                    C[baseA + col0 + 1] = gemm_epilogue(s, rA, col0 + 1, acc[mi][ni][1]);
+            }
+            if (rB < s.M && col0 < s.N) {
+                const size_t baseB = static_cast<size_t>(rB) * s.ldc;
+                C[baseB + col0] = gemm_epilogue(s, rB, col0,     acc[mi][ni][2]);
+                if (col0 + 1 < s.N)
+                    C[baseB + col0 + 1] = gemm_epilogue(s, rB, col0 + 1, acc[mi][ni][3]);
+            }
+        }
+    }
+#else
+    /* FP32 CUDA-core fallback for sm < 80: same 64x64 output tile and the
+     * same 128-thread block; each thread reduces one SMEM row strip of 32
+     * columns over the BK=16 tiles. */
+    __shared__ uint32_t As[64][20];
+    __shared__ uint32_t Ws[64][20];
+    const int tid = threadIdx.x;
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 64;
+    float acc[32];
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) acc[j] = 0.0f;
+    for (int k0 = 0; k0 < s.K; k0 += 16) {
+        gemm_load_tile(s, m0, n0, k0, tid, As, Ws);
+        __syncthreads();
+        const int r = tid >> 1;             /* 0..63: SMEM row this thread reduces */
+        const int c0 = (tid & 1) * 32;      /* 0 or 32: column strip start        */
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float a = __uint_as_float(As[r][kk]);   /* TF32 bits -> rounded FP32 */
+            #pragma unroll
+            for (int j = 0; j < 32; ++j) acc[j] += a * __uint_as_float(Ws[c0 + j][kk]);
+        }
+        __syncthreads();
+    }
+    const int m = m0 + (tid >> 1);
+    if (m < s.M) {
+        const int c0 = n0 + (tid & 1) * 32;               /* GLOBAL col strip start */
+        const size_t base = static_cast<size_t>(m) * s.ldc;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int n = c0 + j;
+            if (n < s.N) C[base + n] = gemm_epilogue(s, m, n, acc[j]);
+        }
+    }
+#endif
+}
+
+/* VERBATIM copy of the original pre-FD-W25q 64x64x8 SMEM-tiled FP32 k_gemm
+ * (As/Ws[64][9], dim3(16,16), 4x4 microtile) — the honest AB baseline. */
+static __global__ void k_gemm_ref(const GemmSpec s, float* __restrict__ C) {
+    __shared__ float As[64][9];
+    __shared__ float Ws[64][9];
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 64;
+    const int tx = threadIdx.x, ty = threadIdx.y;   /* (16,16) -> 4x4 microtiles */
+    float acc[4][4];
+    #pragma unroll
+    for (int a = 0; a < 4; ++a)
+        #pragma unroll
+        for (int bb = 0; bb < 4; ++bb) acc[a][bb] = 0.0f;
+    for (int k0 = 0; k0 < s.K; k0 += 8) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int idx = ty * 16 + tx + i * 256;
+            int row = idx >> 3, col = idx & 7;
+            int gm = m0 + row, gk = k0 + col;
+            As[row][col] = (gm < s.M && gk < s.K) ? s.A[gm * s.K + gk] : 0.0f;
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int idx = ty * 16 + tx + i * 256;
+            int row = idx >> 3, col = idx & 7;
+            int gn = n0 + row, gk = k0 + col;
+            Ws[row][col] = (gn < s.N && gk < s.K) ? s.W[gn * s.K + gk] : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            float a[4], b[4];
+            #pragma unroll
+            for (int tm = 0; tm < 4; ++tm) a[tm] = As[ty * 4 + tm][kk];
+            #pragma unroll
+            for (int tn = 0; tn < 4; ++tn) b[tn] = Ws[tx * 4 + tn][kk];
+            #pragma unroll
+            for (int tm = 0; tm < 4; ++tm)
+                #pragma unroll
+                for (int tn = 0; tn < 4; ++tn) acc[tm][tn] += a[tm] * b[tn];
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int tm = 0; tm < 4; ++tm) {
+        int m = m0 + ty * 4 + tm;
+        if (m >= s.M) continue;
+        #pragma unroll
+        for (int tn = 0; tn < 4; ++tn) {
+            int n = n0 + tx * 4 + tn;
+            if (n >= s.N) continue;
+            float v = acc[tm][tn];
+            if (s.bias) v += s.bias[n];
+            switch (s.mode) {
+                case 1: v = dev_gelu(v); break;
+                case 2: v = (s.gamma ? s.gamma[n] : 1.0f) * v + s.res[m * s.ldc + n]; break;
+                case 3: v += s.res[m * s.ldc + n]; break;
+                case 4: v = fmaxf(v, 0.0f); break;
+                default: break;
+            }
+            C[m * s.ldc + n] = v;
+        }
+    }
+}
+
+/* Host: launch helpers (file scope, outside the anonymous namespace). */
+static inline void launch_gemm(const GemmSpec& s, float* C, cudaStream_t st) {
+    dim3 grid((s.N + 63) / 64, (s.M + 63) / 64);
+    const void* args[] = {&s, &C};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_gemm), grid, dim3(128),
+                           const_cast<void**>(args), 0, st);
+}
+
+extern "C" FDIT_W25B_HIDDEN
+void fdit_w25q_gemm_opt_launch(const GemmSpec& s, float* C, cudaStream_t st) {
+    dim3 grid((s.N + 63) / 64, (s.M + 63) / 64);
+    const void* args[] = {&s, &C};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_gemm), grid, dim3(128),
+                           const_cast<void**>(args), 0, st);
+}
+
+extern "C" FDIT_W25B_HIDDEN
+void fdit_w25q_gemm_ref_launch(const GemmSpec& s, float* C, cudaStream_t st) {
+    dim3 grid((s.N + 63) / 64, (s.M + 63) / 64);
+    const void* args[] = {&s, &C};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_gemm_ref), grid, dim3(16, 16),
+                           const_cast<void**>(args), 0, st);
+}
 
 /* ---------------------------------------------------------------------- */
 /* Handle                                                                  */
@@ -1671,15 +1917,6 @@ static __global__ void k_conv3x3_ref(const float* __restrict__ in, const float* 
         out[idx] = acc;
     }
 }
-
-/* Portable hidden-visibility macro for the two test-bridge launchers below:
- * GCC/Clang hide them from nm -D; MSVC has no visibility attribute (the
- * symbols stay internal to the .o link unit there). */
-#if defined(_WIN32) || defined(_MSC_VER)
-#define FDIT_W25B_HIDDEN
-#else
-#define FDIT_W25B_HIDDEN __attribute__((visibility("hidden")))
-#endif
 
 extern "C" FDIT_W25B_HIDDEN
 void fdit_w25b_conv3x3_opt_launch(const float* in, const float* w,
