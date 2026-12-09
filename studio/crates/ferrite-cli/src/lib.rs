@@ -147,6 +147,15 @@ pub async fn run(cli: Cli) -> Result<Value, CliError> {
             }
             local::roi_chain_lock(args)?
         }
+        // Wave FD-W25n: pure-local 4-stage optical lens-match GPU run; rejects --server.
+        Command::LensMatch(args) => {
+            if cli.server.is_some() {
+                return Err(CliError::Config(
+                    "lens-match is a pure-local GPU command; --server is not accepted".into(),
+                ));
+            }
+            local::lens_match(args)?
+        }
         Command::Serve(args) => return local::serve(&cli, args).await,
     };
     emit(&value, cli.json);

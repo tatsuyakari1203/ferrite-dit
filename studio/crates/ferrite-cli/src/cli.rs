@@ -111,6 +111,8 @@ pub enum Command {
     SkinBlotchV8(SkinBlotchV8Args),
     /// Zero-Python 0-ULP post-composite chain & multi-ROI restore (Wave FD-W25h).
     RoiChainLock(RoiChainLockArgs),
+    /// Zero-Python 4-stage optical lens match, wide 13mm f/1.4 -> 27mm f/1.2 Pro character (Wave FD-W25n).
+    LensMatch(LensMatchArgs),
     /// Run the ferrite-server HTTP API in-process.
     Serve(ServeArgs),
 }
@@ -892,6 +894,32 @@ pub struct RoiChainLockArgs {
     /// Mark --rect/--ellipse coordinates as normalized `[0..1]`.
     #[arg(long)]
     pub normalized: bool,
+    /// Override path to `libferrite_dit.so` / `ferrite_dit.dll`.
+    #[arg(long = "lib-path", value_name = "PATH")]
+    pub lib_path: Option<PathBuf>,
+}
+
+/// Wave FD-W25n: native zero-Python 4-stage optical lens match over an input image.
+#[derive(clap::Args, Debug)]
+pub struct LensMatchArgs {
+    /// Input image path (PNG/JPEG/etc.; loaded as RGB f32 `[0, 1]`).
+    #[arg(short = 'i', long, value_name = "PATH")]
+    pub input: PathBuf,
+    /// Output image path (PNG/JPG by extension; atomic write).
+    #[arg(short = 'o', long, value_name = "PATH")]
+    pub out: PathBuf,
+    /// Lens-match preset: `off`, `wide-13to27` (alias `pro`), `subtle` (alias `natural`).
+    #[arg(long, default_value_t = String::from("wide-13to27"))]
+    pub preset: String,
+    /// Blend opacity in `[0.0, 1.0]`.
+    #[arg(long, default_value_t = 1.0)]
+    pub opacity: f32,
+    /// Treat the input as linear light (`input_is_linear = 1`).
+    #[arg(long)]
+    pub linear: bool,
+    /// Validate args + build the config and emit a JSON summary without loading GPU or writing output.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
     /// Override path to `libferrite_dit.so` / `ferrite_dit.dll`.
     #[arg(long = "lib-path", value_name = "PATH")]
     pub lib_path: Option<PathBuf>,

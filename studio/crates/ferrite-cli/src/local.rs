@@ -15,18 +15,18 @@ use ferrite_studio_core::pipeline::SeedVr2UpscaleOptRequest;
 use ferrite_studio_core::recipe::FerriteRecipe;
 use ferrite_studio_core::{
     DarkroomPreviewRequest, ExportFormat, ExportImageRequest, FDIT_ROI_MAX_SHAPES,
-    OpticalSculptPreset, ProtectedShape, Qwen21ModelPaths, Qwen21RefImage, Qwen21RunParams,
-    SkinBlotchV8Preset, StudioService, apply_optical_sculpt_rgb_f32,
-    apply_skin_blotch_v8_rgb_f32, optical_sculpt_config_for_preset,
-    restore_roi_chain_lock_u8, run_qwen21_pipeline_rgb_f32,
+    LensMatchPreset, OpticalSculptPreset, ProtectedShape, Qwen21ModelPaths, Qwen21RefImage,
+    Qwen21RunParams, SkinBlotchV8Preset, StudioService, apply_lens_match_rgb_f32,
+    apply_optical_sculpt_rgb_f32, apply_skin_blotch_v8_rgb_f32, lens_match_config_for_preset,
+    optical_sculpt_config_for_preset, restore_roi_chain_lock_u8, run_qwen21_pipeline_rgb_f32,
     skin_blotch_v8_config_for_preset,
 };
 
 use ferrite_studio_core::qwen21_sculpt::{Qwen21BatchJob, run_qwen21_batch_rgb_f32};
 
 use crate::cli::{
-    DarkroomFormat, OpticalSculptArgs, Qwen21BatchArgs, Qwen21RunArgs, RoiChainLockArgs,
-    ServeArgs, SkinBlotchV8Args,
+    DarkroomFormat, LensMatchArgs, OpticalSculptArgs, Qwen21BatchArgs, Qwen21RunArgs,
+    RoiChainLockArgs, ServeArgs, SkinBlotchV8Args,
 };
 use crate::{CliError, atomic_write};
 
@@ -857,6 +857,96 @@ pub fn roi_chain_lock(args: &RoiChainLockArgs) -> Result<Value, CliError> {
         "normalized": args.normalized,
         "chain_threshold": args.chain_threshold,
         "chain_mask": args.chain_mask.as_ref().map(|p| p.display().to_string()),
+        "elapsed_ms": start.elapsed().as_millis(),
+        "output": args.out.display().to_string(),
+    }))
+}
+
+/// Map the CLI `--preset` string onto the core [`LensMatchPreset`] (aliases included).
+pub fn lens_preset_of(name: &str) -> Result<LensMatchPreset, CliError> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(LensMatchPreset::Off),
+        "wide-13to27" | "pro" => Ok(LensMatchPreset::Wide13To27Pro),
+        "subtle" | "natural" => Ok(LensMatchPreset::SubtleNatural),
+        other => Err(CliError::Config(format!(
+            "unknown lens-match preset '{other}' (expected one of: off, \
+             wide-13to27 [alias pro], subtle [alias natural])"
+        ))),
+    }
+}
+
+/// Canonical receipt name for a resolved lens-match preset.
+pub fn lens_preset_name(preset: LensMatchPreset) -> &'static str {
+    match preset {
+        LensMatchPreset::Off => "off",
+        LensMatchPreset::Wide13To27Pro => "wide-13to27",
+        LensMatchPreset::SubtleNatural => "subtle",
+    }
+}
+
+/// Wave FD-W25n: native zero-Python 4-stage optical lens match over an input image.
+pub fn lens_match(args: &LensMatchArgs) -> Result<Value, CliError> {
+    if !args.opacity.is_finite() || !(0.0..=1.0).contains(&args.opacity) {
+        return Err(CliError::Config(format!(
+            "--opacity={} must be finite and within [0.0, 1.0]",
+            args.opacity
+        )));
+    }
+    let preset = lens_preset_of(&args.preset)?;
+    if args.dry_run {
+        // Validate args + build the config offline (CPU mirror fallback when the shared library
+        // is absent); never load the image, never acquire CUDA, never write output.
+        let engine = probe_engine(args.lib_path.as_deref());
+        let cfg = lens_match_config_for_preset(&engine, preset, args.opacity, args.linear)
+            .map_err(|e| CliError::Config(format!("lens-match: {e}")))?;
+        return Ok(json!({
+            "message": format!(
+                "lens-match dry run OK (preset {}, opacity {})",
+                lens_preset_name(preset), args.opacity
+            ),
+            "dry_run": true,
+            "preset": lens_preset_name(preset),
+            "opacity": args.opacity,
+            "linear": args.linear,
+            "input": args.input.display().to_string(),
+            "output": args.out.display().to_string(),
+            "config": {
+                "deveil_strength": cfg.deveil_strength,
+                "subtractive_chroma": cfg.subtractive_chroma,
+                "subtractive_density": cfg.subtractive_density,
+                "mtf_micro_contrast": cfg.mtf_micro_contrast,
+                "opacity": cfg.opacity,
+                "input_is_linear": cfg.input_is_linear,
+            },
+        }));
+    }
+    let (width, height, src) = load_rgb_f32(&args.input)?;
+    let engine = probe_engine(args.lib_path.as_deref());
+    engine.photo_color_optics().map_err(|e| {
+        CliError::Config(format!(
+            "lens-match requires the ferrite_dit photo/color/optics engine \
+             (libferrite_dit.so / ferrite_dit.dll; pass --lib-path to override): {e}"
+        ))
+    })?;
+    let cfg = lens_match_config_for_preset(&engine, preset, args.opacity, args.linear)
+        .map_err(|e| CliError::Config(format!("lens-match: {e}")))?;
+    let start = Instant::now();
+    let dst = apply_lens_match_rgb_f32(&engine, &src, width as usize, height as usize, &cfg)
+        .map_err(|e| CliError::Http {
+            status: 503,
+            message: format!("lens-match: {e}"),
+        })?;
+    save_rgb_f32(&args.out, width, height, &dst)?;
+    Ok(json!({
+        "message": format!(
+            "lens match applied ({}x{}, preset {}, opacity {})",
+            width, height, lens_preset_name(preset), args.opacity
+        ),
+        "width": width,
+        "height": height,
+        "preset": lens_preset_name(preset),
+        "opacity": args.opacity,
+        "linear": args.linear,
         "elapsed_ms": start.elapsed().as_millis(),
         "output": args.out.display().to_string(),
     }))
