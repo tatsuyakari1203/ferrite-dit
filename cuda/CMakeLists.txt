@@ -45,6 +45,7 @@ add_library(ferrite_dit SHARED
   src/fdit_helmlab.cu
   src/fdit_pore_graft.cu
   src/fdit_halo_3d.cu
+  src/fdit_vision3_grain.cu
 )
 target_include_directories(ferrite_dit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_definitions(ferrite_dit PRIVATE FERRITE_DIT_BUILD_DLL)
@@ -194,7 +195,15 @@ if(MSVC)
 else()
   target_compile_options(test_halo_3d PRIVATE -Wall -Wextra)
 endif()
+add_executable(test_vision3_grain tests/test_vision3_grain.cpp)
+target_link_libraries(test_vision3_grain PRIVATE ferrite_dit CUDA::cudart)
+if(MSVC)
+  target_compile_definitions(test_vision3_grain PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(test_vision3_grain PRIVATE /W4 /EHsc /utf-8)
+else()
+  target_compile_options(test_vision3_grain PRIVATE -Wall -Wextra)
+endif()
 if(UNIX)
-  set_target_properties(test_fwht256 ferrite_dit_cli test_samplers test_flux3_comfy_loader test_optical_v4 test_face_roi test_zimage test_depth_bokeh test_ben3 test_fcedit test_decflow test_ot_tone test_helmlab test_pore_graft test_halo_3d PROPERTIES BUILD_RPATH "$ORIGIN")
+  set_target_properties(test_fwht256 ferrite_dit_cli test_samplers test_flux3_comfy_loader test_optical_v4 test_face_roi test_zimage test_depth_bokeh test_ben3 test_fcedit test_decflow test_ot_tone test_helmlab test_pore_graft test_halo_3d test_vision3_grain PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()
 
