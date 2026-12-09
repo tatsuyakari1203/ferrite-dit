@@ -197,7 +197,7 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
-## Waves FD-W26q / FD-W26t Verified Milestones — Live RTX 5060 Ti 16GB (`sm_120`) (master `a32fc84`)
+## Waves FD-W26q / FD-W26t Verified Milestones — Live RTX 5060 Ti 16GB (`sm_120`) (master `bbd83a9`)
 
 BEN3 Pure-PTX BF16 `m16n8k16` FlashAttention-2 & 26MP Pure-CUDA Pore Grafting fast blurs + epilogue fusion — all runs with **0 B** VRAM leak:
 
@@ -207,6 +207,18 @@ BEN3 Pure-PTX BF16 `m16n8k16` FlashAttention-2 & 26MP Pure-CUDA Pore Grafting fa
 | FD-W26t (`a32fc84`) | Pore Graft fast blurs & epilogue fusion (`cuda/src/fdit_pore_graft.cu`, `cuda/tests/test_pore_graft_opt.cpp`) | Planar SMEM horizontal blur (`pg_k_blur_h_fast_ch3` `6,660 B` SMEM, `pg_k_blur_h_fast_ch1` `4,612 B` SMEM) with once-staged weights, coalesced loads, interior reflect-free fast path, zero 64-bit divisions, and symmetric Gaussian tap folding; warp-blocked `TH=128 x TC=32` vertical blur (`pg_k_blur_v_fast`, `33,284 B` SMEM, cutting R=43 halo waste 73% → 40%, 4-row register blocking); fused vertical blur + `delta_eff` (`pg_k_blur_v_delta_eff_fused`, `-208 MB` DRAM @ 26MP) and fused vertical blur + `composite` (`pg_k_blur_v_composite_fused`, `R_sp <= 24`, `-622 MB` DRAM @ 26MP); runtime opt-out `FDIT_PORE_GRAFT_LEGACY=1`; 100% ABI & workspace compatibility (**385** dynamic exports unchanged). Live RTX 5060 Ti **1,984/1,984** PASS (`test_pore_graft_opt` **1,361/1,361** + `test_pore_graft` **623/623**), `0 B` spills, `NM_GLOBAL_CLEAN`, **0 B** VRAM leak, `max_abs = 0.000e+00`, bitwise `protect >= 1.0f` lock; 26MP (`6240x4160`) ABBA: `bandpass_gate=1` **42.76 → 29.16 ms** (**1.47×**; `28.11 ms` in compat mode), `bandpass_gate=0` **16.99 → 12.74 ms** (**1.33×**) |
 
 Final state: Public C ABI unchanged by both waves — **385/385** exact dynamic `FDIT_API` exports in rebuilt `libferrite_dit.so`, **0** leaked symbols; Pore Grafting keeps 100% ABI & workspace compatibility.
+
+---
+
+## Wave FD-W26s Verified Milestones — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `f28282b`)
+
+BEN3 DPT `resize_layers.{0,1}` direct zero-`im2col` 1×1 GEMMs + coalesced pixel shuffle — verified with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W26s (`f28282b`) | BEN3 resize_layers direct zero-`im2col` GEMMs + pixel shuffle (`cuda/src/fdit_ben3.cu`, `cuda/tests/test_ben3_resize_ps.cpp`) | Exploits zero neighbor overlap (`K == stride`, `pad == 0`) in DPT `seg_head.resize_layers.0` (`ConvT 4×4 s4 p0`, `256→256`, `64²→256²`, previously `15/16`-zero `im2col`) and `seg_head.resize_layers.1` (`ConvT 2×2 s2 p0`, `512→512`, `64²→128²`, previously `3/4`-zero `im2col`) via load-time 16B-aligned `#ps` weight repacking (`[Co*S*S, Ci]`, automatically mirrored in `arena_bf16`) + `gemm_nobias_bf16(..., transA=1)` directly on `ptok [4096, Ci]` (skipping `k_tokens_to_nchw` AND `launch_convt` `im2col` completely) + coalesced `k_tokens_pixel_shuffle_bias` (`0 B` spills, `STACK:0/LOCAL:0`), preserving the `FDIT_BEN3_DECODER_LEGACY=1` opt-out. Live RTX 5060 Ti (`sm_120`): FP32 exact algebraic identity fast vs legacy cosine = **1.00000000**, mae = **0.00000000** (exact); BF16 default E2E (`1024×1024` 116M-param DINOv3+DPT) warm median **145.20 → 137.22 ms** (**3.77×** cumulative vs pre-FD-W26i `516.9 ms`; **1.837×** vs full `FDIT_BEN3_DECODER_LEGACY=1` `252.10 ms`; TF32 **201.72 → 189.86 ms**), cold infer **184.3 ms**, accuracy vs PyTorch GT `alpha cosine = 0.999996`, `mae = 0.000066`, dual `0x5A`/`0xA5` cutout poison audit `0/0` (`cutout alpha cosine = 0.997621`), **0 B** VRAM leak across 3 cycles; **177/177** PASS across 4 live BEN3 suites (`test_ben3_resize_ps` **45/45**, `test_ben3_decoder_opt` **33/33**, `test_ben3_bf16_gemm` **67/67**, `test_ben3` **32/32**) |
+
+Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `FDIT_API` exports in rebuilt `libferrite_dit.so`, **0** leaked symbols; `FDIT_BEN3_DECODER_LEGACY=1` opt-out preserved.
 
 ---
 

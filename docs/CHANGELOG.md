@@ -2,7 +2,15 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
-## Waves FD-W26q / FD-W26t — BEN3 Pure-PTX BF16 FlashAttention-2 & 26MP Pore Grafting Fast Blurs + Epilogue Fusion (master `a32fc84`)
+## Wave FD-W26s — BEN3 DPT `resize_layers.{0,1}` Direct Zero-`im2col` 1×1 GEMMs + Coalesced Pixel Shuffle (HEAD `f28282b`)
+
+### Added
+- **FD-W26s (`f28282b`) — BEN3 resize_layers direct zero-`im2col` 1×1 GEMMs + coalesced pixel shuffle:** `cuda/src/fdit_ben3.cu` + `cuda/tests/test_ben3_resize_ps.cpp` — exploits zero neighbor overlap (`K == stride`, `pad == 0`) in DPT `seg_head.resize_layers.0` (`ConvT 4×4 s4 p0`, `256→256`, `64²→256²`, previously `15/16`-zero `im2col`) and `seg_head.resize_layers.1` (`ConvT 2×2 s2 p0`, `512→512`, `64²→128²`, previously `3/4`-zero `im2col`): load-time 16B-aligned `#ps` weight repacking (`[Co*S*S, Ci]`, automatically mirrored in `arena_bf16`) + `gemm_nobias_bf16(..., transA=1)` directly on `ptok [4096, Ci]` (skipping `k_tokens_to_nchw` AND `launch_convt` `im2col` completely) + coalesced `k_tokens_pixel_shuffle_bias` (`0 B` spills, `STACK:0/LOCAL:0`), preserving the `FDIT_BEN3_DECODER_LEGACY=1` opt-out and **385/385** exact public C ABI exports (`0` leaked symbols).
+
+### Verified
+- FD-W26s live-verified on RTX 5060 Ti (`sm_120`): FP32 exact algebraic identity fast vs legacy cosine = **1.00000000**, mae = **0.00000000** (exact); BF16 default E2E (`1024×1024` 116M-param DINOv3+DPT) warm median **145.20 → 137.22 ms** (**3.77×** cumulative vs pre-FD-W26i `516.9 ms`; **1.837×** vs full `FDIT_BEN3_DECODER_LEGACY=1` `252.10 ms`; TF32 `201.72 → 189.86 ms`), cold infer **184.3 ms**, accuracy vs PyTorch GT: `alpha cosine = 0.999996`, `mae = 0.000066`, dual `0x5A`/`0xA5` cutout poison audit `0/0` (`cutout alpha cosine = 0.997621`), **0 B** VRAM leak across 3 cycles; **177/177** PASS across 4 live BEN3 suites (`test_ben3_resize_ps` **45/45**, `test_ben3_decoder_opt` **33/33**, `test_ben3_bf16_gemm` **67/67**, `test_ben3` **32/32**).
+
+## Waves FD-W26q / FD-W26t — BEN3 Pure-PTX BF16 FlashAttention-2 & 26MP Pore Grafting Fast Blurs + Epilogue Fusion (master `bbd83a9`)
 
 ### Added
 - **FD-W26q (`bbd83a9`) — BEN3 Pure-PTX BF16 `m16n8k16` FlashAttention-2 (`k_attn_bf16`):** `cuda/src/fdit_ben3.cu` + `cuda/tests/test_ben3_bf16_flash_attn.cpp` — pure-PTX `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` attention kernel (`101` regs, `0 B` spills, `9,728 B` SMEM down from `17,920 B`, zero-shuffle `P` repack, `NM_GLOBAL_CLEAN`), auto-selected under the default BF16 ladder on SM >= 80 with TF32 `k_attn` retained for `FDIT_BEN3_PRECISION=tf32|fp32`. Live RTX 5060 Ti (`sm_120`) microkernel ABBA vs TF32 `k_attn`: **`T=1029`** `0.2198 -> 0.1480 ms` (**1.486×**; **6.37×** vs original scalar `0.943 ms`) and **`T=4101`** (real BEN3) `2.9213 -> 1.8668 ms` (**1.565×** vs TF32; **7.30×** vs original scalar `13.618 ms`). Full `1024x1024` BEN3 E2E (116M-param DINOv3+DPT): warm median **`157.14 -> 145.20 ms`** (**3.56×** cumulative vs pre-FD-W26i `516.9 ms`!), cold infer **`193.1 ms`**, accuracy vs PyTorch GT: `alpha cosine = 0.999996`, `mae = 0.000066`, dual cutout poison audit `0/0`, **0 B** VRAM leak.
