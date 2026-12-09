@@ -1725,22 +1725,373 @@ static __global__ void k_conv3x3_bf16_w16(const float* __restrict__ in, const __
 #endif
 }
 
-/* FD-W25b/FD-W27c: launch the selected Conv3x3 kernel through cudaLaunchKernel
+/* ------------------------------------------------------------------ */
+/* FD-W29b — High-Occupancy 64-Co XOR-Swizzled Pre-Packed BF16 Conv3x3 */
+/* k_conv3x3_bf16_co64_w16: SAME MMA math / epilogue as                 */
+/* k_conv3x3_bf16_w16 above, but ONE CTA covers 64 output channels x an */
+/* 8x8 pixel patch with dim3(256) = 8 warps in a 4x2 warp grid:         */
+/*   wp = warp_id >> 1 owns 16 pixels of the patch (p0 = wp*16+group,   */
+/*   p1 = p0+8); wc = warp_id & 1 owns 32 output channels (ni = 0..3    */
+/*   MMA-N tiles of 8). BK = 16 BF16 elements = 8 bf16x2 words = ONE    */
+/*   m16n8k16 step per K-iteration. XOR-swizzled SMEM                   */
+/*   sIn[10][10][8] (word w at w ^ (hx & 4)) + sW[64][9][8] (word w at  */
+/*   w ^ (cl & 4)) = 21,632 B total (vs 31,040 B) -> 0-way bank         */
+/*   conflicts AND higher occupancy; HALF the CTAs -> HALVED halo DRAM  */
+/*   traffic per 64 output channels. Weights are read RAW BF16 from the */
+/*   load-time arena via uint4 fast path / scalar uint16 pair tail.     */
+/* Static __global__ at FILE scope: nm -g never shows the kernel name.  */
+/* ------------------------------------------------------------------ */
+/* FD-W29b: __launch_bounds__(256, 3) forced an 80-register cap on sm_80 that
+ * still spilled (4 B spill stores + 8 B stack); the spec-mandated fallback
+ * (256, 2) lifts the register budget to guarantee 0 B spills on BOTH
+ * sm_80 AND sm_120 while keeping >= 2 CTAs/SM occupancy. */
+static __global__ __launch_bounds__(256, 2)
+void k_conv3x3_bf16_co64_w16(const float* __restrict__ in, const __nv_bfloat16* __restrict__ w_bf16,
+                             const float* __restrict__ b, const float* __restrict__ res,
+                             float* __restrict__ out, int P, int Hh, int Ww, int Ci, int Co,
+                             int relu, int add_res, int pre_relu) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int tid = threadIdx.x;              /* 0..255 (dim3(256)) */
+    const int warp_id = tid >> 5;             /* 0..7 */
+    const int lane = tid & 31;
+    const int group = lane >> 2;              /* 0..7 */
+    const int t4 = lane & 3;                  /* 0..3 */
+    const int co0 = blockIdx.x * 64;          /* output-channel tile base   */
+    const int x0  = blockIdx.y * 8;           /* tile origin (x)             */
+    const int y0  = blockIdx.z * 8;           /* tile origin (y)             */
+
+    /* Warp ownership: wp = warp_id >> 1 owns 16 pixels of the 8x8 patch
+     * (p0 = wp*16+group and its +8 twin p1); wc = warp_id & 1 owns 32
+     * output channels via ni = 0..3 MMA-N tiles of 8. */
+    const int wp = warp_id >> 1;
+    const int wc = warp_id & 1;
+    const int co_base = co0 + wc * 32;
+    const int p0 = wp * 16 + group;
+    const int py0 = p0 >> 3, px0 = p0 & 7;
+    const int p1 = p0 + 8;
+    const int py1 = p1 >> 3, px1 = p1 & 7;
+    const int Y0 = y0 + py0, X0 = x0 + px0;
+    const int Y1 = y0 + py1, X1 = x0 + px1;
+
+    /* XOR-swizzled BF16x2-bit halo tile: [hy][hx][word], hy/hx in [0,10),
+     * word in [0,8) covering 16 BF16 elements per row (BK = 16). Word w is
+     * stored at w ^ (hx & 4): for fixed hy/kx every lane reads hx = px+kx
+     * spanning all 8 consecutive values while (t4 ^ (hx & 4)) spans all 8
+     * word slots, so (hx * 8 + swz) & 31 hits all 32 banks exactly once --
+     * mathematically 0-way conflicted. Weights: [cl][slice][word] with word
+     * w at w ^ (cl & 4); cl stride is 9*8 = 72 == 8 (mod 32), so
+     * (cl * 72 + slice * 8 + swz) & 31 also spans all 32 banks exactly once
+     * across group = 0..7, t4 = 0..3. Total static SMEM = 3,200 B +
+     * 18,432 B = 21,632 B (vs 31,040 B for k_conv3x3_bf16_w16). */
+    __shared__ uint32_t sIn[10][10][8];
+    __shared__ uint32_t sW[64][9][8];
+
+    /* ONLY 16 FP32 accumulator registers per thread (identical to
+     * k_conv3x3_bf16_w16). */
+    float acc[4][4];
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        const int cB = co_base + ni * 8 + t4 * 2;
+        const float v0 = (b != nullptr && cB < Co) ? b[cB] : 0.0f;
+        const float v1 = (b != nullptr && cB + 1 < Co) ? b[cB + 1] : 0.0f;
+        acc[ni][0] = v0; acc[ni][1] = v1;   /* pixel p0 fragment rows */
+        acc[ni][2] = v0; acc[ni][3] = v1;   /* pixel p1 fragment rows (same channels) */
+    }
+
+    for (int k0 = 0; k0 < Ci; k0 += 16) {
+        /* Stage the replicate-padded halo ONCE per K-chunk: 10*10*16 BF16
+         * elements = 400 float4 quads over 256 threads (<= 2 loads/thread)
+         * with pre_relu fused and moge2_pack_bf16x2 applied exactly once per
+         * element pair on load (the INPUT is still FP32 -- only the weights
+         * are pre-packed). */
+        if ((Ci & 3) == 0 && k0 + 15 < Ci) {
+            for (int i = tid; i < 400; i += 256) {   /* 400 float4 quads */
+                const int hy = i / 40;
+                const int rem = i - hy * 40;
+                const int hx = rem >> 2;
+                const int kq = rem & 3;
+                int gy = y0 + hy - 1; gy = (gy < 0) ? 0 : ((gy >= Hh) ? Hh - 1 : gy);
+                int gx = x0 + hx - 1; gx = (gx < 0) ? 0 : ((gx >= Ww) ? Ww - 1 : gx);
+                const float* rowp = in + static_cast<size_t>(gy) * Ww * Ci
+                                      + static_cast<size_t>(gx) * Ci + k0 + kq * 4;
+                float4 v;
+                if ((reinterpret_cast<uintptr_t>(rowp) & 15u) == 0) {
+                    v = *reinterpret_cast<const float4*>(rowp);
+                } else {
+                    v.x = rowp[0]; v.y = rowp[1]; v.z = rowp[2]; v.w = rowp[3];
+                }
+                if (pre_relu) {
+                    if (v.x < 0.0f) v.x = 0.0f;
+                    if (v.y < 0.0f) v.y = 0.0f;
+                    if (v.z < 0.0f) v.z = 0.0f;
+                    if (v.w < 0.0f) v.w = 0.0f;
+                }
+                const uint32_t w0 = kq * 2, w1 = kq * 2 + 1;
+                sIn[hy][hx][w0 ^ (hx & 4)] = moge2_pack_bf16x2(v.x, v.y);
+                sIn[hy][hx][w1 ^ (hx & 4)] = moge2_pack_bf16x2(v.z, v.w);
+            }
+        } else {
+            for (int i = tid; i < 800; i += 256) {   /* scalar tail: zero-pad k >= Ci */
+                const int hy = i / 80;
+                const int rem = i - hy * 80;
+                const int hx = rem >> 3;
+                const int kw = rem & 7;
+                int gy = y0 + hy - 1; gy = (gy < 0) ? 0 : ((gy >= Hh) ? Hh - 1 : gy);
+                int gx = x0 + hx - 1; gx = (gx < 0) ? 0 : ((gx >= Ww) ? Ww - 1 : gx);
+                const int k_lo = k0 + kw * 2, k_hi = k_lo + 1;
+                float vlo = (k_lo < Ci) ? in[static_cast<size_t>(gy) * Ww * Ci
+                                             + static_cast<size_t>(gx) * Ci + k_lo] : 0.0f;
+                float vhi = (k_hi < Ci) ? in[static_cast<size_t>(gy) * Ww * Ci
+                                             + static_cast<size_t>(gx) * Ci + k_hi] : 0.0f;
+                if (pre_relu) {
+                    if (vlo < 0.0f) vlo = 0.0f;
+                    if (vhi < 0.0f) vhi = 0.0f;
+                }
+                sIn[hy][hx][kw ^ (hx & 4)] = moge2_pack_bf16x2(vlo, vhi);
+            }
+        }
+        /* FD-W29b: stage PRE-PACKED weights once per K-chunk: RAW BF16 read
+         * straight from the arena -- uint4 fast path (8 BF16 = 4 bf16x2
+         * words, ZERO moge2_pack_bf16x2) when Ci is a multiple of 8 and the
+         * row base is 16-byte aligned, scalar uint16 pair tail otherwise.
+         * Weight layout OHWI: w[(co*9 + ky*3+kx)*Ci + ci]. */
+        if ((Ci & 7) == 0 && k0 + 15 < Ci) {
+            for (int i = tid; i < 1152; i += 256) {   /* 1152 uint4 loads */
+                const int cl = i / 18;
+                const int rem = i - cl * 18;
+                const int slice = rem >> 1;
+                const int half = rem & 1;
+                const int cog = co0 + cl;
+                uint32_t q[4] = {0u, 0u, 0u, 0u};
+                if (cog < Co) {
+                    const __nv_bfloat16* rowp = w_bf16 + static_cast<size_t>(cog) * 9 * Ci
+                                                + static_cast<size_t>(slice) * Ci + k0 + half * 8;
+                    if ((reinterpret_cast<uintptr_t>(rowp) & 15u) == 0) {
+                        const uint4 v = *reinterpret_cast<const uint4*>(rowp);
+                        q[0] = v.x; q[1] = v.y; q[2] = v.z; q[3] = v.w;
+                    } else {
+                        for (int j = 0; j < 4; ++j) {
+                            q[j] = static_cast<uint32_t>(__bfloat16_as_ushort(rowp[j * 2]))
+                                 | (static_cast<uint32_t>(__bfloat16_as_ushort(rowp[j * 2 + 1])) << 16);
+                        }
+                    }
+                }
+                const int w_base = half * 4;
+                sW[cl][slice][(w_base + 0) ^ (cl & 4)] = q[0];
+                sW[cl][slice][(w_base + 1) ^ (cl & 4)] = q[1];
+                sW[cl][slice][(w_base + 2) ^ (cl & 4)] = q[2];
+                sW[cl][slice][(w_base + 3) ^ (cl & 4)] = q[3];
+            }
+        } else {
+            for (int i = tid; i < 4608; i += 256) {   /* scalar tail: zero-pad */
+                const int cl = i / 72;
+                const int rem = i - cl * 72;
+                const int slice = rem >> 3;
+                const int kw = rem & 7;
+                const int cog = co0 + cl;
+                const int k_lo = k0 + kw * 2, k_hi = k_lo + 1;
+                uint32_t pw = 0u;
+                if (cog < Co) {
+                    const __nv_bfloat16* wrow = w_bf16 + static_cast<size_t>(cog) * 9 * Ci
+                                              + static_cast<size_t>(slice) * Ci;
+                    const uint32_t wlo = (k_lo < Ci)
+                        ? static_cast<uint32_t>(__bfloat16_as_ushort(wrow[k_lo])) : 0u;
+                    const uint32_t whi = (k_hi < Ci)
+                        ? static_cast<uint32_t>(__bfloat16_as_ushort(wrow[k_hi])) : 0u;
+                    pw = wlo | (whi << 16);
+                }
+                sW[cl][slice][kw ^ (cl & 4)] = pw;
+            }
+        }
+        __syncthreads();
+
+        /* Implicit GEMM: ONE m16n8k16 step per stencil tap (BK = 16 BF16
+         * elements = the full staged row). A fragments are hoisted ONCE
+         * across ni=0..3. */
+        #pragma unroll
+        for (int ky = 0; ky < 3; ++ky) {
+            #pragma unroll
+            for (int kx = 0; kx < 3; ++kx) {
+                const int slice = ky * 3 + kx;
+                const uint32_t a0 = sIn[py0 + ky][px0 + kx][t4 ^ ((px0 + kx) & 4)];
+                const uint32_t a1 = sIn[py1 + ky][px1 + kx][t4 ^ ((px1 + kx) & 4)];
+                const uint32_t a2 = sIn[py0 + ky][px0 + kx][(t4 + 4) ^ ((px0 + kx) & 4)];
+                const uint32_t a3 = sIn[py1 + ky][px1 + kx][(t4 + 4) ^ ((px1 + kx) & 4)];
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int cl = wc * 32 + ni * 8 + group;
+                    const uint32_t b0 = sW[cl][slice][t4 ^ (cl & 4)];
+                    const uint32_t b1 = sW[cl][slice][(t4 + 4) ^ (cl & 4)];
+                    float d0 = acc[ni][0], d1 = acc[ni][1];
+                    float d2 = acc[ni][2], d3 = acc[ni][3];
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                    acc[ni][0] = d0; acc[ni][1] = d1;
+                    acc[ni][2] = d2; acc[ni][3] = d3;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    /* Epilogue: lane owns (pixel p0, col t4*2..+1) and the +8-pixel twin --
+     * EXACT same bounds-checked loop as k_conv3x3_bf16_w16 with c0e based on
+     * co_base instead of co0. */
+    const bool valid0 = (Y0 < Hh && X0 < Ww && Y0 * Ww + X0 < P);
+    const bool valid1 = (Y1 < Hh && X1 < Ww && Y1 * Ww + X1 < P);
+    const size_t base0 = static_cast<size_t>(Y0) * Ww * Co + static_cast<size_t>(X0) * Co;
+    const size_t base1 = static_cast<size_t>(Y1) * Ww * Co + static_cast<size_t>(X1) * Co;
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        const int c0e = co_base + ni * 8 + t4 * 2;
+        const int c1e = c0e + 1;
+        if (valid0) {
+            if (c0e < Co) {
+                float v = acc[ni][0];
+                if (relu && v < 0.0f) v = 0.0f;
+                if (add_res && res) v += res[base0 + c0e];
+                out[base0 + c0e] = v;
+            }
+            if (c1e < Co) {
+                float v = acc[ni][1];
+                if (relu && v < 0.0f) v = 0.0f;
+                if (add_res && res) v += res[base0 + c1e];
+                out[base0 + c1e] = v;
+            }
+        }
+        if (valid1) {
+            if (c0e < Co) {
+                float v = acc[ni][2];
+                if (relu && v < 0.0f) v = 0.0f;
+                if (add_res && res) v += res[base1 + c0e];
+                out[base1 + c0e] = v;
+            }
+            if (c1e < Co) {
+                float v = acc[ni][3];
+                if (relu && v < 0.0f) v = 0.0f;
+                if (add_res && res) v += res[base1 + c1e];
+                out[base1 + c1e] = v;
+            }
+        }
+    }
+#else
+    /* FP32 CUDA-core fallback for sm < 80: IDENTICAL semantics to
+     * k_conv3x3_bf16_w16's fallback -- halo-tiled geometry over the
+     * dim3(256) block; each thread owns one pixel of the 8x8 patch x 16
+     * output channels with 16 register accumulators; weights are read RAW
+     * BF16 and widened with __bfloat162float (fully unrolled constant
+     * indices -> STACK:0 / LOCAL:0). */
+    const int tid = threadIdx.x;              /* 0..255 */
+    const int co0 = blockIdx.x * 64;          /* output-channel tile base   */
+    const int x0  = blockIdx.y * 8;           /* tile origin (x)             */
+    const int y0  = blockIdx.z * 8;           /* tile origin (y)             */
+
+    __shared__ float sIn[10][10][17];
+    __shared__ float sW[64][9][17];
+
+    const int p_local = tid & 63;             /* 0..63: pixel in the 8x8 patch */
+    const int py = p_local >> 3, px = p_local & 7;
+    const int cob = (tid >> 6) * 16;          /* 0/16/32/48: output-channel strip */
+    const int Y = y0 + py, X = x0 + px;
+    const bool valid = (Y < Hh && X < Ww && (Y * Ww + X) < P);
+
+    float acc[16];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int cog = co0 + cob + j;
+        acc[j] = (valid && cog < Co && b != nullptr) ? b[cog] : 0.0f;
+    }
+
+    for (int k0 = 0; k0 < Ci; k0 += 16) {
+        for (int i = tid; i < 1600; i += 256) {
+            const int hy = i / 160;
+            const int rem = i - hy * 160;
+            const int hx = rem >> 4;
+            const int k = rem & 15;
+            int gy = y0 + hy - 1; gy = (gy < 0) ? 0 : ((gy >= Hh) ? Hh - 1 : gy);
+            int gx = x0 + hx - 1; gx = (gx < 0) ? 0 : ((gx >= Ww) ? Ww - 1 : gx);
+            const int kk = k0 + k;
+            float av = (kk < Ci) ? in[static_cast<size_t>(gy) * Ww * Ci
+                                      + static_cast<size_t>(gx) * Ci + kk] : 0.0f;
+            if (pre_relu && av < 0.0f) av = 0.0f;
+            sIn[hy][hx][k] = av;
+        }
+        for (int i = tid; i < 9216; i += 256) {
+            const int cl = i / 144;
+            const int rem = i - cl * 144;
+            const int slice = rem >> 4;
+            const int k = rem & 15;
+            const int cog = co0 + cl;
+            const int kk = k0 + k;
+            sW[cl][slice][k] = (cog < Co && kk < Ci)
+                ? __bfloat162float(w_bf16[static_cast<size_t>(cog) * 9 * Ci
+                                          + static_cast<size_t>(slice) * Ci + kk])
+                : 0.0f;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int ky = 0; ky < 3; ++ky) {
+            #pragma unroll
+            for (int kx = 0; kx < 3; ++kx) {
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    const float av = sIn[py + ky][px + kx][k];
+                    #pragma unroll
+                    for (int j = 0; j < 16; ++j)
+                        acc[j] = fmaf(av, sW[cob + j][ky * 3 + kx][k], acc[j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid) {
+        const size_t base_idx = static_cast<size_t>(Y) * Ww * Co + static_cast<size_t>(X) * Co;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int cog = co0 + cob + j;
+            if (cog < Co) {
+                float v = acc[j];
+                if (relu && v < 0.0f) v = 0.0f;
+                if (add_res && res) v += res[base_idx + cog];
+                out[base_idx + cog] = v;
+            }
+        }
+    }
+#endif
+}
+
+/* FD-W25b/FD-W27c/FD-W29b: launch the selected Conv3x3 kernel through cudaLaunchKernel
  * so nvcc emits NO device stub T symbol carrying the kernel name -- the
  * <<<>>> syntax would leak __device_stub__... into nm -g --defined-only.
  * use_tf32 == true selects the TF32 m16n8k8 kernel k_conv3x3; otherwise the
- * FD-W27c BF16 m16n8k16 kernel k_conv3x3_bf16 is launched. */
+ * FD-W27c BF16 m16n8k16 kernel k_conv3x3_bf16 is launched. FD-W29b: when
+ * use_co64 is set AND an arena weight pointer is supplied AND Co >= 64, the
+ * high-occupancy 64-Co XOR-swizzled kernel k_conv3x3_bf16_co64_w16 takes the
+ * slot instead (grid recomputed for the 64-wide Co tile). */
 static inline void launch_k_conv3x3(const float* in, const float* w, const float* b,
                                     const float* res, float* out, int P, int Hh, int Ww,
                                     int Ci, int Co, int relu, int add_res, int pre_relu,
                                     dim3 grid, cudaStream_t st, bool use_tf32 = false,
-                                    const __nv_bfloat16* w_bf16 = nullptr) {
+                                    const __nv_bfloat16* w_bf16 = nullptr,
+                                    bool use_co64 = false) {
     /* FD-W29a: pre-packed BF16 weight fast path -- raw-BF16 kernel when the
      * caller supplies an arena pointer and TF32 is not selected. */
     if (!use_tf32 && w_bf16 != nullptr) {
         void* args[] = {(void*)&in, (void*)&w_bf16, (void*)&b, (void*)&res, (void*)&out,
                         (void*)&P, (void*)&Hh, (void*)&Ww, (void*)&Ci, (void*)&Co,
                         (void*)&relu, (void*)&add_res, (void*)&pre_relu};
+        /* FD-W29b: high-occupancy 64-Co kernel when enabled and Co >= 64. */
+        if (use_co64 && Co >= 64) {
+            const dim3 grid64(ceildiv(Co, 64), ceildiv(Ww, 8), ceildiv(Hh, 8));
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16),
+                                   grid64, dim3(256), args, 0, st);
+            return;
+        }
         (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_w16), grid, dim3(128), args, 0, st);
         return;
     }
@@ -4932,6 +5283,12 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
     const char* bf16_w_off_env = std::getenv("FDIT_MOGE2_BF16_WEIGHTS_OFF");
     const bool use_bf16_w = (handle->arena_bf16 != nullptr) &&
                             !(bf16_w_off_env && bf16_w_off_env[0] == '1');
+    /* FD-W29b: high-occupancy 64-Co XOR-swizzled Conv3x3 fast path. Read
+     * ONCE per infer call so CUDA Graph capture/replay stays safe:
+     * FDIT_MOGE2_CONV3X3_CO64_OFF=1 opts back into k_conv3x3_bf16_w16 for
+     * honest same-binary ABBA benchmarking. */
+    const char* conv3x3_co64_off_env = std::getenv("FDIT_MOGE2_CONV3X3_CO64_OFF");
+    const bool use_conv3x3_co64 = !(conv3x3_co64_off_env && conv3x3_co64_off_env[0] == '1');
     /* FD-W27d: default is the Pure-PTX BF16 m16n8k16 fused dual-GEMM
      * k_enc_proj_bf16; FDIT_MOGE2_ENCPROJ_TF32=1 opts back into the TF32
      * m16n8k8 kernel k_enc_proj. Read ONCE on the host before the encoder
@@ -5066,7 +5423,8 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
             nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0,
                dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
                conv3x3_tf32,
-            (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(rcw) : nullptr);
+            (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(rcw) : nullptr,
+            use_conv3x3_co64);
         const float* ibw = handle->wp((nk + "input_blocks." + std::to_string(i) + ".weight").c_str());
         GemmSpec ib{uv[i], ibw,
                     handle->wp((nk + "input_blocks." + std::to_string(i) + ".bias").c_str()),
@@ -5082,7 +5440,8 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                 nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1,
                dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
                conv3x3_tf32,
-            (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r2w) : nullptr);
+            (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r2w) : nullptr,
+            use_conv3x3_co64);
             /* ... out = rtb + Conv5(nhid) -- NO output ReLU (pre-activation). */
             const float* r5w = handle->wp((rb + "5.weight").c_str());
             launch_k_conv3x3(
@@ -5090,7 +5449,8 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                 rtb, nout[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0,
                dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
                conv3x3_tf32,
-            (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r5w) : nullptr);
+            (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r5w) : nullptr,
+            use_conv3x3_co64);
         } else {
             k_copy<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(rtb, nout[i], pi * kCH[i]);
         }
@@ -5131,7 +5491,8 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                 nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0,
                dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
                conv3x3_tf32,
-            (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(rcw) : nullptr);
+            (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(rcw) : nullptr,
+            use_conv3x3_co64);
             const float* ibw = handle->wp((hk + ".input_blocks." + std::to_string(i) + ".weight").c_str());
             GemmSpec ib{nout[i], ibw,
                         handle->wp((hk + ".input_blocks." + std::to_string(i) + ".bias").c_str()),
@@ -5147,14 +5508,16 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                     nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1,
                dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
                conv3x3_tf32,
-                (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r2w) : nullptr);
+                (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r2w) : nullptr,
+                use_conv3x3_co64);
                 const float* r5w = handle->wp((rb + "5.weight").c_str());
                 launch_k_conv3x3(
                     nhid, r5w, handle->wp((rb + "5.bias").c_str()),
                     rtb, hx[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0,
                dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
                conv3x3_tf32,
-                (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r5w) : nullptr);
+                (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r5w) : nullptr,
+                use_conv3x3_co64);
             } else {
                 k_copy<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(rtb, hx[i], pi * kCH[i]);
             }
@@ -5768,6 +6131,22 @@ void moge2_w29a_convt2x2_bf16_w16_launch(const float* in, const __nv_bfloat16* w
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_convt2x2_bf16_w16),
                            dim3(ceildiv(Co, FDIT_CONVT2X2_TN), ceildiv(Hi * Wi, FDIT_CONVT2X2_TM)),
                            dim3(128), const_cast<void**>(args), 0, st);
+}
+
+/* FD-W29b test bridge: hidden-visibility weak extern "C" launcher for the
+ * high-occupancy 64-Co XOR-swizzled kernel (nm -g never shows
+ * k_conv3x3_bf16_co64_w16; zero public C ABI changes). */
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void moge2_w29b_conv3x3_bf16_co64_launch(const float* in, const __nv_bfloat16* w_bf16,
+                                         const float* b, const float* res,
+                                         float* out, int P, int Hh, int Ww,
+                                         int Ci, int Co, int relu, int add_res,
+                                         int pre_relu, cudaStream_t st) {
+    const void* args[] = {&in, &w_bf16, &b, &res, &out, &P, &Hh, &Ww, &Ci, &Co,
+                          &relu, &add_res, &pre_relu};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16),
+                           dim3(ceildiv(Co, 64), ceildiv(Ww, 8), ceildiv(Hh, 8)),
+                           dim3(256), const_cast<void**>(args), 0, st);
 }
 
 extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
