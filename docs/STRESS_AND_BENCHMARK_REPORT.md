@@ -134,6 +134,19 @@ Final state: C ABI surface unchanged by both waves — **385** `FDIT_API` export
 
 ---
 
+## Waves FD-W26c / FD-W26d Verified Milestones — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `345f148`)
+
+Pure-PTX TF32 Tensor-Core fused MoGe-2 encoder-projection dual-GEMM & fused Multi-Head FlashAttention-2 — all runs with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W26c (`178a03a`) | MoGe-2 `k_enc_proj` pure-PTX TF32 tensor-core fused dual-GEMM (`cuda/src/fdit_depth_moge2.cu`, `cuda/tests/test_moge2_encproj.cpp`) | One pure-PTX `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` fused dual-GEMM replacing the pre-FD-W26c `16x16` baseline path. Interleaved ABBA vs VERBATIM pre-FD-W26c baseline: **5.87×** @ `P=576` (`0.246 → 0.042 ms`) & **10.58×** @ `P=1369` (`0.589 → 0.056 ms`). `63` regs, `10,240 B` SMEM, `STACK:0/LOCAL:0`. **57/57** checks PASS (exact-integer `0.0`, CLS-row NaN isolation, poisoned CUDA Graph bit-exact replay) |
+| FD-W26d (`345f148`) | MoGe-2 `k_moge2_flash_attn` pure-PTX TF32 tensor-core fused Multi-Head FlashAttention-2 (`cuda/src/fdit_depth_moge2.cu`, `cuda/tests/test_moge2_flash_attn.cpp`) | Replaces the per-ViT-block 19-kernel attention sequence (`k_split_qkv` + `6` heads × [`Q@K^T` GEMM + `k_softmax` + `P@V` GEMM]) with ONE single `cudaLaunchKernel` and ZERO `T x T` DRAM score-matrix traffic (`Br=64, Bc=32`, `4` warps = `128` threads, single-pass online softmax + fused register-only shuffle repack of `P` into MMA A fragments, `Ks_u32[32][68]` + transposed `Vs_T_u32[64][36]` = `17,920 B` SMEM with 0-way bank conflicts, `sm<80` scalar fallback). Interleaved ABBA vs VERBATIM 19-kernel TF32 ref: **5.23×** @ `T=577` (`0.276 → 0.053 ms`) & **3.67×** @ `T=1370` (`0.704 → 0.192 ms`). `125` regs, `STACK:0/LOCAL:0`. **122/122** checks PASS (parity sweeps incl. extreme `[-20,+20]` logits, lossless pow2 `<= 1e-6`, multi-head & single-head NaN isolation, poisoned CUDA Graph bit-exact replay); live end-to-end MoGe-2 inference vs PyTorch GT: `depth_cosine = 1.000000`, `normal_mean_cos = 1.000000`, `mask_mae = 8.637e-07`, **96/96** PASS |
+
+Final state: C ABI surface unchanged by both waves — **385** exact dynamic `FDIT_API` exports in `libferrite_dit.so` across **55** public headers compiled from **63** pure-CUDA/C++ sources at HEAD `345f148`, Rust FFI parity **385/385**, **0** leaked symbols (file-scope `static __global__`).
+
+---
+
 ## 1. Multi-Resolution T2I Matrix — `RTX 5060 Ti 16GB` (`sm_120`)
 
 All cases run **2 independent cold-process executions** (`--seed 42`, `4` Euler steps, `FDIT_NVFP4_1PASS=1`, real Qwen3 prompt embeddings, zero-dep RFC-2083 PNG output). Times report `min(run1, run2)`; SHA-256 compares the full output PNG file byte-for-byte.

@@ -2,6 +2,15 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Waves FD-W26c / FD-W26d — Pure-PTX TF32 Tensor-Core MoGe-2 Fused Enc-Proj Dual-GEMM & FlashAttention-2 (HEAD `345f148`)
+
+### Added
+- **FD-W26c (`178a03a`) — Pure-PTX TF32 Tensor-Core fused MoGe-2 encoder-projection dual-GEMM `k_enc_proj`:** `cuda/src/fdit_depth_moge2.cu` + `cuda/tests/test_moge2_encproj.cpp` — one pure-PTX `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` fused dual-GEMM kernel replacing the pre-FD-W26c `16x16` baseline path. Live RTX 5060 Ti interleaved ABBA vs VERBATIM pre-FD-W26c baseline: **`5.87x`** @ `P=576` (`0.246 ms -> 0.042 ms`) and **`10.58x`** @ `P=1369` (`0.589 ms -> 0.056 ms`). Resource footprint (`sm_120`): `63` registers, `10,240 B` SMEM, `0 B` stack frame / `0 B` spills (`STACK:0/LOCAL:0`). Verification: **57/57** checks PASS (exact-integer `0.0`, CLS-row NaN isolation, poisoned CUDA Graph bit-exact replay, `0 B` VRAM leak).
+- **FD-W26d (`345f148`) — Pure-PTX TF32 Tensor-Core fused Multi-Head FlashAttention-2 `k_moge2_flash_attn`:** `cuda/src/fdit_depth_moge2.cu` + `cuda/tests/test_moge2_flash_attn.cpp` — replaces the per-ViT-block 19-kernel attention sequence (`k_split_qkv` + `6` heads × [`Q@K^T` GEMM + `k_softmax` + `P@V` GEMM]) with ONE single `cudaLaunchKernel` and ZERO `T x T` DRAM score-matrix traffic (`Br=64, Bc=32`, `4` warps = `128` threads, single-pass online softmax + fused register-only shuffle repack of `P` into MMA A fragments, `Ks_u32[32][68]` + transposed `Vs_T_u32[64][36]` = `17,920 B` SMEM with 0-way bank conflicts, `sm<80` scalar fallback). Live RTX 5060 Ti interleaved ABBA vs VERBATIM 19-kernel TF32 ref: **`5.23x`** @ `T=577` (`0.276 ms -> 0.053 ms`) and **`3.67x`** @ `T=1370` (`0.704 ms -> 0.192 ms`). Resource footprint (`sm_120`): `125` registers, `17,920 B` SMEM, `0 B` stack frame / `0 B` spills (`STACK:0/LOCAL:0`). Verification: **122/122** checks PASS (parity sweeps incl. extreme `[-20,+20]` logits, lossless pow2 `<= 1e-6`, multi-head & single-head NaN isolation, poisoned CUDA Graph bit-exact replay, `0 B` VRAM leak); live end-to-end MoGe-2 inference vs PyTorch GT: `depth_cosine = 1.000000`, `normal_mean_cos = 1.000000`, `mask_mae = 8.637e-07`, **96/96** PASS, `0 B` VRAM leak.
+
+### Verified
+- Both kernels use file-scope `static __global__` (FD-W26c under the existing `FDIT_W25B_HIDDEN` guard) with zero symbol leaks — C ABI surface unchanged by these waves: **385/385** exact dynamic exports in `libferrite_dit.so` across **55** public headers compiled from **63** pure-CUDA/C++ sources at HEAD `345f148`.
+
 ## Waves FD-W25q / FD-W26a — Pure-PTX TF32 Tensor-Core MoGe-2 GEMM & Silicon Speed-of-Light Bokeh (master `da5a2ac`)
 
 ### Added
