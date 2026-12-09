@@ -1,5 +1,5 @@
 //! Wave FD-W25h CLI tests: clap parsing for `skin-blotch-v8` / `roi-chain-lock`, shape-spec
-//! parsing & validation errors, >16-shape rejection, `--server` rejection, invalid opacity /
+//! parsing & validation errors, >16-shape rejection, `--server` remote routing, invalid opacity /
 //! chain-threshold / mask dims, and clean missing-DLL errors — all fully offline (temp dirs via
 //! [`std::env::temp_dir`]; no hardcoded `/home/` or `/tmp/` paths).
 
@@ -384,31 +384,30 @@ fn parse_shapes_rejects_more_than_16() {
 }
 
 // ---------------------------------------------------------------------------
-// --server rejection (pure-local commands)
+// --server remote routing (Wave FD-W25p: no longer rejected)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn server_rejected_for_skin_blotch_v8() {
+async fn server_routes_skin_blotch_v8_to_remote_upload() {
     let cli = cli_with(
         Some("http://127.0.0.1:9".to_string()),
         Command::SkinBlotchV8(skin_args("in.png", "out.png")),
     );
     let err = ferrite_cli::run(cli).await.unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("--server"), "{msg}");
-    assert!(msg.contains("skin-blotch-v8"), "{msg}");
+    // No longer rejected outright: remote mode is wired and fails reading the missing input.
+    assert!(!err.to_string().contains("--server"), "{err}");
+    assert!(matches!(err, ferrite_cli::CliError::Io(_)), "{err:?}");
 }
 
 #[tokio::test]
-async fn server_rejected_for_roi_chain_lock() {
+async fn server_routes_roi_chain_lock_to_remote_upload() {
     let cli = cli_with(
         Some("http://127.0.0.1:9".to_string()),
         Command::RoiChainLock(roi_args("comp.png", "orig.png", "out.png")),
     );
     let err = ferrite_cli::run(cli).await.unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("--server"), "{msg}");
-    assert!(msg.contains("roi-chain-lock"), "{msg}");
+    assert!(!err.to_string().contains("--server"), "{err}");
+    assert!(matches!(err, ferrite_cli::CliError::Io(_)), "{err:?}");
 }
 
 // ---------------------------------------------------------------------------

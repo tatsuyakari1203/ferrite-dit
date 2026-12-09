@@ -6,8 +6,11 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
-use crate::CliError;
+use ferrite_studio_core::ProtectedShape;
+
+use crate::cli::{LensMatchArgs, RoiChainLockArgs, SkinBlotchV8Args, SkinBlotchV8PresetArg};
 use crate::url::validate_server_url;
+use crate::{CliError, atomic_write};
 
 /// Thin HTTP client bound to one validated server origin. The API key is attached as a
 /// Bearer token only; it never appears in error strings or logs.
@@ -334,6 +337,180 @@ impl RemoteClient {
             obj.insert("seed".to_string(), json!(0u32));
         }
         self.post_json("/v1/lora/fold", body).await
+    }
+
+    /// Wave FD-W25p: remote `skin-blotch-v8` via `POST /v1/v8/skin-blotch`.
+    ///
+    /// The endpoint takes no mask planes, so `--protect-mask` / `--chain-mask` are rejected up
+    /// front; `--opacity` is validated finite + `[0.0, 1.0]` before any HTTP traffic. The input is
+    /// uploaded as an asset, the server runs the V8 kernel over the stored bytes, and the returned
+    /// PNG is downloaded and written atomically to `--out`.
+    pub async fn v8_skin_blotch(&self, args: &SkinBlotchV8Args) -> Result<Value, CliError> {
+        validate_v8_opacity(args.opacity)?;
+        if args.protect_mask.is_some() || args.chain_mask.is_some() {
+            return Err(CliError::Config(
+                "--protect-mask / --chain-mask are not supported by POST /v1/v8/skin-blotch; \
+                 run skin-blotch-v8 locally (without --server) to use mask planes"
+                    .into(),
+            ));
+        }
+        let image_sha256 = self.upload_asset_sha(&args.input).await?;
+        let body = json!({
+            "image_sha256": image_sha256,
+            "preset": skin_preset_wire_name(args.preset),
+            "opacity": args.opacity,
+            "linear": args.linear,
+            "dry_run": false,
+        });
+        let rec = self.post_json("/v1/v8/skin-blotch", body).await?;
+        self.download_to(&rec, &args.out).await?;
+        Ok(with_output(rec, &args.out))
+    }
+
+    /// Wave FD-W25p: remote `lens-match` via `POST /v1/v8/lens-match`.
+    ///
+    /// `--opacity` is validated finite + `[0.0, 1.0]` and the preset name fails closed before any
+    /// upload traffic. With `--dry-run` the server's summary receipt is returned WITHOUT downloading
+    /// or writing `--out`; otherwise the output PNG is downloaded and written atomically.
+    pub async fn v8_lens_match(&self, args: &LensMatchArgs) -> Result<Value, CliError> {
+        validate_v8_opacity(args.opacity)?;
+        // Fail closed on unknown preset names before any upload traffic.
+        crate::local::lens_preset_of(&args.preset)?;
+        let image_sha256 = self.upload_asset_sha(&args.input).await?;
+        let body = json!({
+            "image_sha256": image_sha256,
+            "preset": args.preset,
+            "opacity": args.opacity,
+            "linear": args.linear,
+            "dry_run": args.dry_run,
+        });
+        let rec = self.post_json("/v1/v8/lens-match", body).await?;
+        if args.dry_run {
+            // Dry-run summary only: no download, no output write.
+            return Ok(rec);
+        }
+        self.download_to(&rec, &args.out).await?;
+        Ok(with_output(rec, &args.out))
+    }
+
+    /// Wave FD-W25p: remote `roi-chain-lock` via `POST /v1/v8/roi-chain-lock`.
+    ///
+    /// The endpoint accepts no chain-mask plane, so `--chain-mask` is rejected up front and
+    /// `--chain-threshold` only matters locally (the server restores source bytes inside every
+    /// protected shape with its fixed mask-free threshold). Both images are uploaded as assets and
+    /// the restored PNG is downloaded and written atomically to `--out`.
+    pub async fn v8_roi_chain_lock(&self, args: &RoiChainLockArgs) -> Result<Value, CliError> {
+        if args.chain_mask.is_some() {
+            return Err(CliError::Config(
+                "--chain-mask is not supported by POST /v1/v8/roi-chain-lock; \
+                 run roi-chain-lock locally (without --server) to use a chain mask plane"
+                    .into(),
+            ));
+        }
+        if !args.chain_threshold.is_finite() {
+            return Err(CliError::Config(format!(
+                "--chain-threshold={} must be finite",
+                args.chain_threshold
+            )));
+        }
+        let shapes =
+            crate::local::parse_protected_shapes(&args.rect, &args.ellipse, args.normalized)?;
+        let shapes_json: Vec<Value> = shapes.iter().map(shape_to_json).collect();
+        let source_sha256 = self.upload_asset_sha(&args.orig).await?;
+        let edited_sha256 = self.upload_asset_sha(&args.composited).await?;
+        let body = json!({
+            "source_sha256": source_sha256,
+            "edited_sha256": edited_sha256,
+            "shapes": shapes_json,
+        });
+        let rec = self.post_json("/v1/v8/roi-chain-lock", body).await?;
+        self.download_to(&rec, &args.out).await?;
+        Ok(with_output(rec, &args.out))
+    }
+
+    /// Upload a file and pull its `sha256` out of the asset-store receipt.
+    async fn upload_asset_sha(&self, path: &Path) -> Result<String, CliError> {
+        let meta = self.upload_asset(path).await?;
+        meta.get("sha256")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| CliError::Http {
+                status: 0,
+                message: "asset upload receipt missing sha256".into(),
+            })
+    }
+
+    /// Download the receipt's `asset_sha256` from `/v1/assets/{sha}` and write it atomically.
+    async fn download_to(&self, rec: &Value, out: &Path) -> Result<(), CliError> {
+        let sha = rec
+            .get("asset_sha256")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CliError::Http {
+                status: 0,
+                message: "server receipt missing asset_sha256".into(),
+            })?;
+        let bytes = self.get_asset_bytes(sha).await?;
+        atomic_write(out, &bytes)
+    }
+}
+
+/// Attach the local `--out` path to a server receipt for the CLI's JSON output.
+fn with_output(mut rec: Value, out: &Path) -> Value {
+    if let Some(obj) = rec.as_object_mut() {
+        obj.insert("output".to_string(), json!(out.display().to_string()));
+    }
+    rec
+}
+
+/// Validate the shared `[0.0, 1.0]` finite opacity gate before any HTTP traffic.
+fn validate_v8_opacity(opacity: f32) -> Result<(), CliError> {
+    if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+        return Err(CliError::Config(format!(
+            "--opacity={opacity} must be finite and within [0.0, 1.0]"
+        )));
+    }
+    Ok(())
+}
+
+/// Wire name for a CLI skin-blotch preset (all three are accepted by the server).
+fn skin_preset_wire_name(preset: SkinBlotchV8PresetArg) -> &'static str {
+    match preset {
+        SkinBlotchV8PresetArg::Off => "off",
+        SkinBlotchV8PresetArg::Standard => "standard",
+        SkinBlotchV8PresetArg::AngelTan => "angel-tan",
+    }
+}
+
+/// Serialize one parsed protected shape into the server's tagged `RoiShapeBody` JSON form.
+fn shape_to_json(shape: &ProtectedShape) -> Value {
+    match shape {
+        ProtectedShape::Rect {
+            x0,
+            y0,
+            x1,
+            y1,
+            feather_px,
+            normalized,
+        } => json!({
+            "kind": "rect",
+            "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+            "feather_px": feather_px, "normalized": normalized,
+        }),
+        ProtectedShape::RotatedEllipse {
+            cx,
+            cy,
+            rx,
+            ry,
+            angle_rad,
+            feather_px,
+            normalized,
+        } => json!({
+            "kind": "rotated_ellipse",
+            "cx": cx, "cy": cy, "rx": rx, "ry": ry,
+            "angle_rad": angle_rad, "feather_px": feather_px, "normalized": normalized,
+        }),
     }
 }
 

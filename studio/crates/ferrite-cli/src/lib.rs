@@ -130,32 +130,20 @@ pub async fn run(cli: Cli) -> Result<Value, CliError> {
         Command::Qwen21Run(args) => local::qwen21_run(args)?,
         // Wave FD-W24d: zero-reload batch runner (pure-local GPU work).
         Command::Qwen21Batch(args) => local::qwen21_batch(args)?,
-        // Wave FD-W25h: pure-local V8 skin blotch + ROI chain lock GPU runs; both reject --server.
-        Command::SkinBlotchV8(args) => {
-            if cli.server.is_some() {
-                return Err(CliError::Config(
-                    "skin-blotch-v8 is a pure-local GPU command; --server is not accepted".into(),
-                ));
-            }
-            local::skin_blotch_v8(args)?
-        }
-        Command::RoiChainLock(args) => {
-            if cli.server.is_some() {
-                return Err(CliError::Config(
-                    "roi-chain-lock is a pure-local GPU command; --server is not accepted".into(),
-                ));
-            }
-            local::roi_chain_lock(args)?
-        }
-        // Wave FD-W25n: pure-local 4-stage optical lens-match GPU run; rejects --server.
-        Command::LensMatch(args) => {
-            if cli.server.is_some() {
-                return Err(CliError::Config(
-                    "lens-match is a pure-local GPU command; --server is not accepted".into(),
-                ));
-            }
-            local::lens_match(args)?
-        }
+        // Wave FD-W25p: V8 skin blotch + ROI chain lock + lens match run locally against the
+        // probed C ABI engine, or remotely via `--server` when one is set.
+        Command::SkinBlotchV8(args) => match &remote {
+            Some(c) => c.v8_skin_blotch(args).await?,
+            None => local::skin_blotch_v8(args)?,
+        },
+        Command::RoiChainLock(args) => match &remote {
+            Some(c) => c.v8_roi_chain_lock(args).await?,
+            None => local::roi_chain_lock(args)?,
+        },
+        Command::LensMatch(args) => match &remote {
+            Some(c) => c.v8_lens_match(args).await?,
+            None => local::lens_match(args)?,
+        },
         Command::Serve(args) => return local::serve(&cli, args).await,
     };
     emit(&value, cli.json);
