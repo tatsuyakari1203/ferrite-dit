@@ -29,7 +29,10 @@ use ferrite_studio_core::pipeline::{
     Ben3MattingRequest, DepthBokehRequest, DepthEstimateRequest, SeedVr2UpscaleOptRequest,
     depth_stats, normalize_depth_to_rgb8,
 };
-use ferrite_studio_core::shot_store::{encode_jpeg_rgb8, encode_png_rgb8, encode_webp_rgb8};
+use ferrite_studio_core::shot_store::{
+    decode_image_rgb8, encode_jpeg_rgb8, encode_png_rgb8, encode_webp_rgb8,
+};
+use ferrite_studio_core::ffi::{DynamicEngine, FditLensMatchConfig, FditSkinBlotchV8Config};
 use ferrite_studio_core::{
     ClassifyRequest, DarkroomPreviewRequest, ExportFormat, ExportImageRequest, LoraDryRunRequest,
     LoraFoldRequest, PreviewFormat, RecipeExportRequest, RecipeImportRequest, ServiceError,
@@ -38,6 +41,12 @@ use ferrite_studio_core::{
         EditBlendMode, EditTaskMode, FerriteRecipe, GuidanceMode, OutpaintPadMode, SamplerKind,
         SchedulerKind, StepCacheMode,
     },
+};
+// Wave FD-W25l-v2: zero-Python V8 safe RAII engines exposed over HTTP + MCP.
+use ferrite_studio_core::{
+    FDIT_ROI_MAX_SHAPES, LensMatchPreset, ProtectedShape, SkinBlotchV8Preset,
+    apply_lens_match_rgb_f32, apply_skin_blotch_v8_rgb_f32, lens_match_config_for_preset,
+    restore_roi_chain_lock_u8, skin_blotch_v8_config_for_preset,
 };
 
 use crate::assets::{AssetMeta, AssetStore};
@@ -85,6 +94,10 @@ pub struct ServerState {
     pub config: Arc<ServerConfig>,
     /// Process start instant, reported as `uptime_s` by `/v1/health`.
     pub started: std::time::Instant,
+    /// Wave FD-W25l-v2: dedicated probed handle for the zero-Python V8 photo/color-optics engines
+    /// (skin blotch V8 / optical lens match / ROI chain lock). Probed once at construction; an
+    /// offline host keeps every live path answering a clean 503 while `dry_run` stays fully offline.
+    pub engine: Arc<DynamicEngine>,
 }
 
 impl ServerState {
@@ -100,6 +113,7 @@ impl ServerState {
             assets,
             config,
             started: std::time::Instant::now(),
+            engine: Arc::new(DynamicEngine::probe_auto()),
         }
     }
 }
@@ -183,6 +197,10 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/depth/bokeh", post(depth_bokeh))
         // Wave FD-W11d: PramaLLC/BEN3 foreground matting
         .route("/v1/matting/ben3", post(matting_ben3))
+        // Wave FD-W25l-v2: zero-Python V8 skin-blotch / optical lens-match / ROI chain-lock engines
+        .route("/v1/v8/skin-blotch", post(v8_skin_blotch))
+        .route("/v1/v8/lens-match", post(v8_lens_match))
+        .route("/v1/v8/roi-chain-lock", post(v8_roi_chain_lock))
         // lora + export
         .route("/v1/lora/dry-run", post(lora_dry_run))
         .route("/v1/lora/fold", post(lora_fold))
@@ -347,7 +365,10 @@ async fn health(
             "/v1/mcp",
             "/v1/darkroom/render",
             "/v1/shots",
-            "/v1/export"
+            "/v1/export",
+            "/v1/v8/skin-blotch",
+            "/v1/v8/lens-match",
+            "/v1/v8/roi-chain-lock"
         ]);
         let svc = Arc::clone(&state.service);
         let vram = tokio::task::spawn_blocking(move || svc.vram_info())
@@ -992,6 +1013,529 @@ async fn matting_ben3(
 ) -> ApiResult<Json<serde_json::Value>> {
     let st = Arc::clone(&state);
     let v = tokio::task::spawn_blocking(move || matting_ben3_core(&st, &body))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(Json(v))
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-W25l-v2: V8 skin-blotch / optical lens-match / ROI chain-lock endpoints
+// ---------------------------------------------------------------------------
+
+/// Default blend opacity for the V8 preset endpoints (full strength).
+fn default_full_opacity() -> f32 {
+    1.0
+}
+
+/// Map a request preset name onto the core [`SkinBlotchV8Preset`]; unknown names fail closed with a
+/// clean 400 BEFORE any asset / CUDA touch. `natural` (alias `standard`) and `editorial` (alias
+/// `angel-tan`) are the public HTTP spellings of the two gated looks.
+fn skin_blotch_preset_of(name: &str) -> Result<SkinBlotchV8Preset, ApiError> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(SkinBlotchV8Preset::Off),
+        "natural" | "standard" => Ok(SkinBlotchV8Preset::Standard),
+        "editorial" | "angel-tan" => Ok(SkinBlotchV8Preset::AngelTan),
+        other => Err(ApiError::BadRequest(format!(
+            "unknown skin-blotch preset '{other}' (expected one of: natural [alias standard], \
+             editorial [alias angel-tan], off)"
+        ))),
+    }
+}
+
+/// Canonical receipt name for a resolved skin-blotch preset.
+fn skin_blotch_preset_name(preset: SkinBlotchV8Preset) -> &'static str {
+    match preset {
+        SkinBlotchV8Preset::Off => "off",
+        SkinBlotchV8Preset::Standard => "natural",
+        SkinBlotchV8Preset::AngelTan => "editorial",
+    }
+}
+
+/// Map a request preset name onto the core [`LensMatchPreset`] (CLI aliases included); unknown names
+/// fail closed with a clean 400 BEFORE any asset / CUDA touch.
+fn lens_match_preset_of(name: &str) -> Result<LensMatchPreset, ApiError> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(LensMatchPreset::Off),
+        "wide-13to27" | "pro" => Ok(LensMatchPreset::Wide13To27Pro),
+        "subtle" | "natural" => Ok(LensMatchPreset::SubtleNatural),
+        other => Err(ApiError::BadRequest(format!(
+            "unknown lens-match preset '{other}' (expected one of: off, \
+             wide-13to27 [alias pro], subtle [alias natural])"
+        ))),
+    }
+}
+
+/// Canonical receipt name for a resolved lens-match preset.
+fn lens_match_preset_name(preset: LensMatchPreset) -> &'static str {
+    match preset {
+        LensMatchPreset::Off => "off",
+        LensMatchPreset::Wide13To27Pro => "wide-13to27",
+        LensMatchPreset::SubtleNatural => "subtle",
+    }
+}
+
+/// Validate the shared `[0.0, 1.0]` finite opacity gate before any asset / CUDA touch.
+fn validate_v8_opacity(opacity: f32) -> Result<(), ApiError> {
+    if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+        return Err(ApiError::BadRequest(format!(
+            "opacity {opacity} must be finite and within [0.0, 1.0]"
+        )));
+    }
+    Ok(())
+}
+
+/// Map a core engine error string onto HTTP semantics: missing symbols / absent CUDA runtime are an
+/// honest 503; everything else (allocation, copy, kernel rc) is an internal fault.
+fn map_v8_engine_error(e: String) -> ApiError {
+    if e.contains("symbols unavailable") || e.contains("no CUDA runtime") {
+        ApiError::ServiceUnavailable(e)
+    } else {
+        ApiError::Internal(e)
+    }
+}
+
+/// Look up + decode one stored asset into RGB8 bytes (400 on malformed SHA / undecodable image,
+/// 404 on unknown asset).
+fn fetch_asset_rgb8(state: &ServerState, sha: &str) -> Result<(u32, u32, Vec<u8>), ApiError> {
+    if !crate::assets::is_valid_sha256(sha) {
+        return Err(ApiError::BadRequest(format!(
+            "invalid image_sha256 '{sha}'"
+        )));
+    }
+    let (bytes, _) = state
+        .assets
+        .get(sha)
+        .ok_or_else(|| ApiError::NotFound(format!("asset {sha} not found")))?;
+    decode_image_rgb8(&bytes)
+        .map_err(|e| ApiError::BadRequest(format!("asset {sha} image decode failed: {e}")))
+}
+
+/// Existence-only asset check used by every V8 path (including offline `dry_run`): no decode, no
+/// CUDA — just the store lookup that turns an unknown SHA into a clean 404.
+fn require_asset_exists(state: &ServerState, sha: &str) -> Result<(), ApiError> {
+    if !crate::assets::is_valid_sha256(sha) {
+        return Err(ApiError::BadRequest(format!(
+            "invalid image_sha256 '{sha}'"
+        )));
+    }
+    if state.assets.get(sha).is_none() {
+        return Err(ApiError::NotFound(format!("asset {sha} not found")));
+    }
+    Ok(())
+}
+
+/// Serialize the resolved V8 skin-blotch config for the offline dry-run summary.
+fn skin_blotch_config_summary(cfg: &FditSkinBlotchV8Config) -> serde_json::Value {
+    serde_json::json!({
+        "luma_lift_strength": cfg.luma_lift_strength,
+        "chroma_even_strength": cfg.chroma_even_strength,
+        "max_dl_lift": cfg.max_dl_lift,
+        "sigma_uhf_4k": cfg.sigma_uhf_4k,
+        "r_mid_4k": cfg.r_mid_4k,
+        "r_broad_4k": cfg.r_broad_4k,
+        "eps_mid": cfg.eps_mid,
+        "eps_broad": cfg.eps_broad,
+        "eps_chroma": cfg.eps_chroma,
+        "edge_var_lo": cfg.edge_var_lo,
+        "edge_var_hi": cfg.edge_var_hi,
+        "max_lin": cfg.max_lin,
+        "opacity": cfg.opacity,
+        "is_angel_tan": cfg.is_angel_tan,
+        "input_is_linear": cfg.input_is_linear,
+    })
+}
+
+/// Serialize the resolved optical lens-match config for the offline dry-run summary.
+fn lens_match_config_summary(cfg: &FditLensMatchConfig) -> serde_json::Value {
+    serde_json::json!({
+        "deveil_strength": cfg.deveil_strength,
+        "deveil_max_frac": cfg.deveil_max_frac,
+        "veiling_base_r": cfg.veiling_base_r,
+        "veiling_base_g": cfg.veiling_base_g,
+        "veiling_base_b": cfg.veiling_base_b,
+        "vignette_lift": cfg.vignette_lift,
+        "vignette_warm": cfg.vignette_warm,
+        "tstop_ev": cfg.tstop_ev,
+        "coating_warmth": cfg.coating_warmth,
+        "coating_tint": cfg.coating_tint,
+        "spectral_sep": cfg.spectral_sep,
+        "skin_hue_restore_deg": cfg.skin_hue_restore_deg,
+        "cobalt_hue_shift_deg": cfg.cobalt_hue_shift_deg,
+        "pearl_knee": cfg.pearl_knee,
+        "pearl_ceil": cfg.pearl_ceil,
+        "subtractive_chroma": cfg.subtractive_chroma,
+        "subtractive_density": cfg.subtractive_density,
+        "skin_protect": cfg.skin_protect,
+        "mtf_micro_contrast": cfg.mtf_micro_contrast,
+        "mtf_fine_px": cfg.mtf_fine_px,
+        "mtf_coarse_px": cfg.mtf_coarse_px,
+        "mtf_halo_tau": cfg.mtf_halo_tau,
+        "opacity": cfg.opacity,
+        "input_is_linear": cfg.input_is_linear,
+    })
+}
+
+/// Round-trip an f32 HWC RGB plane back to uint8 for PNG encoding.
+fn f32_rgb_to_u8(rgb: &[f32]) -> Vec<u8> {
+    rgb.iter()
+        .map(|&v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect()
+}
+
+/// `POST /v1/v8/skin-blotch` body: stored-asset SHA plus the V8 preset knobs.
+#[derive(Deserialize)]
+pub(crate) struct V8SkinBlotchBody {
+    pub image_sha256: String,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default = "default_full_opacity")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub linear: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// `POST /v1/v8/lens-match` body: stored-asset SHA plus the optical lens-match knobs.
+#[derive(Deserialize)]
+pub(crate) struct V8LensMatchBody {
+    pub image_sha256: String,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default = "default_full_opacity")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub linear: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// One protected-shape spec mirroring [`ProtectedShape`] (tagged by `kind`).
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum RoiShapeBody {
+    Rect {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        #[serde(default)]
+        feather_px: f32,
+        #[serde(default)]
+        normalized: bool,
+    },
+    RotatedEllipse {
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        angle_rad: f32,
+        #[serde(default)]
+        feather_px: f32,
+        #[serde(default)]
+        normalized: bool,
+    },
+}
+
+impl RoiShapeBody {
+    /// Convert to the core [`ProtectedShape`] after validating every coordinate finite plus the
+    /// geometric guards via the core's exact C-POD conversion (JSON cannot carry NaN/Inf literals,
+    /// but overflowed floats such as `1e39` arrive as infinities and fail here).
+    fn to_protected(&self) -> Result<ProtectedShape, ApiError> {
+        let shape = match self {
+            RoiShapeBody::Rect {
+                x0,
+                y0,
+                x1,
+                y1,
+                feather_px,
+                normalized,
+            } => ProtectedShape::Rect {
+                x0: *x0,
+                y0: *y0,
+                x1: *x1,
+                y1: *y1,
+                feather_px: *feather_px,
+                normalized: *normalized,
+            },
+            RoiShapeBody::RotatedEllipse {
+                cx,
+                cy,
+                rx,
+                ry,
+                angle_rad,
+                feather_px,
+                normalized,
+            } => ProtectedShape::RotatedEllipse {
+                cx: *cx,
+                cy: *cy,
+                rx: *rx,
+                ry: *ry,
+                angle_rad: *angle_rad,
+                feather_px: *feather_px,
+                normalized: *normalized,
+            },
+        };
+        // Upfront finite + geometry validation through the core's exact conversion guard.
+        shape.to_ffi().map_err(ApiError::BadRequest)?;
+        Ok(shape)
+    }
+
+    /// Offline dry-run summary of one shape spec.
+    fn summary(&self) -> serde_json::Value {
+        match self {
+            RoiShapeBody::Rect {
+                x0,
+                y0,
+                x1,
+                y1,
+                feather_px,
+                normalized,
+            } => serde_json::json!({
+                "kind": "rect",
+                "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                "feather_px": feather_px, "normalized": normalized,
+            }),
+            RoiShapeBody::RotatedEllipse {
+                cx,
+                cy,
+                rx,
+                ry,
+                angle_rad,
+                feather_px,
+                normalized,
+            } => serde_json::json!({
+                "kind": "rotated_ellipse",
+                "cx": cx, "cy": cy, "rx": rx, "ry": ry, "angle_rad": angle_rad,
+                "feather_px": feather_px, "normalized": normalized,
+            }),
+        }
+    }
+}
+
+/// `POST /v1/v8/roi-chain-lock` body: source + edited asset SHAs and the protected-shape list.
+#[derive(Deserialize)]
+pub(crate) struct V8RoiChainLockBody {
+    pub source_sha256: String,
+    pub edited_sha256: String,
+    pub shapes: Vec<RoiShapeBody>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Run the V8 skin-blotch evening over a stored asset and store the output PNG. Shared by
+/// `POST /v1/v8/skin-blotch` and the `ferrite_skin_blotch_v8` MCP tool.
+pub(crate) fn v8_skin_blotch_core(
+    state: &ServerState,
+    body: &V8SkinBlotchBody,
+) -> Result<serde_json::Value, ApiError> {
+    // ---- Upfront validation (BEFORE any decode / CUDA touch) ----
+    let preset = match body.preset.as_deref() {
+        Some(name) => skin_blotch_preset_of(name)?,
+        None => SkinBlotchV8Preset::Standard, // default look == "natural"
+    };
+    validate_v8_opacity(body.opacity)?;
+    require_asset_exists(state, &body.image_sha256)?;
+
+    // Resolve the full config offline (the CPU mirror seeds defaults when the library is absent).
+    let cfg = skin_blotch_v8_config_for_preset(&state.engine, preset, body.opacity, body.linear)
+        .map_err(ApiError::BadRequest)?;
+    if body.dry_run {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "kind": "v8_skin_blotch",
+            "dry_run": true,
+            "preset": skin_blotch_preset_name(preset),
+            "opacity": body.opacity,
+            "linear": body.linear,
+            "config_summary": skin_blotch_config_summary(&cfg),
+        }));
+    }
+
+    let started = std::time::Instant::now();
+    let (width, height, rgb8) = fetch_asset_rgb8(state, &body.image_sha256)?;
+    let rgb: Vec<f32> = rgb8.iter().map(|&b| b as f32 / 255.0).collect();
+    let out = apply_skin_blotch_v8_rgb_f32(
+        &state.engine,
+        &rgb,
+        width as usize,
+        height as usize,
+        None,
+        None,
+        &cfg,
+    )
+    .map_err(map_v8_engine_error)?;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let png = encode_png_rgb8(&f32_rgb_to_u8(&out), width, height)
+        .map_err(|e| ApiError::Internal(format!("skin blotch PNG encode failed: {e}")))?;
+    let meta = state
+        .assets
+        .put(&png, "image/png")
+        .map_err(|e| ApiError::Internal(format!("asset store put failed: {e}")))?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "kind": "v8_skin_blotch",
+        "dry_run": false,
+        "asset_sha256": meta.sha256,
+        "width": width,
+        "height": height,
+        "preset": skin_blotch_preset_name(preset),
+        "elapsed_ms": elapsed_ms,
+    }))
+}
+
+/// Run the 4-stage optical lens match over a stored asset and store the output PNG. Shared by
+/// `POST /v1/v8/lens-match` and the `ferrite_lens_match` MCP tool.
+pub(crate) fn v8_lens_match_core(
+    state: &ServerState,
+    body: &V8LensMatchBody,
+) -> Result<serde_json::Value, ApiError> {
+    // ---- Upfront validation (BEFORE any decode / CUDA touch) ----
+    let preset = match body.preset.as_deref() {
+        Some(name) => lens_match_preset_of(name)?,
+        None => LensMatchPreset::Wide13To27Pro, // calibrated default look
+    };
+    validate_v8_opacity(body.opacity)?;
+    require_asset_exists(state, &body.image_sha256)?;
+
+    let cfg = lens_match_config_for_preset(&state.engine, preset, body.opacity, body.linear)
+        .map_err(ApiError::BadRequest)?;
+    if body.dry_run {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "kind": "v8_lens_match",
+            "dry_run": true,
+            "preset": lens_match_preset_name(preset),
+            "opacity": body.opacity,
+            "linear": body.linear,
+            "config_summary": lens_match_config_summary(&cfg),
+        }));
+    }
+
+    let started = std::time::Instant::now();
+    let (width, height, rgb8) = fetch_asset_rgb8(state, &body.image_sha256)?;
+    let rgb: Vec<f32> = rgb8.iter().map(|&b| b as f32 / 255.0).collect();
+    let out = apply_lens_match_rgb_f32(&state.engine, &rgb, width as usize, height as usize, &cfg)
+        .map_err(map_v8_engine_error)?;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let png = encode_png_rgb8(&f32_rgb_to_u8(&out), width, height)
+        .map_err(|e| ApiError::Internal(format!("lens match PNG encode failed: {e}")))?;
+    let meta = state
+        .assets
+        .put(&png, "image/png")
+        .map_err(|e| ApiError::Internal(format!("asset store put failed: {e}")))?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "kind": "v8_lens_match",
+        "dry_run": false,
+        "asset_sha256": meta.sha256,
+        "width": width,
+        "height": height,
+        "preset": lens_match_preset_name(preset),
+        "elapsed_ms": elapsed_ms,
+    }))
+}
+
+/// Run the 0-ULP ROI chain-lock restore (source bytes win inside every protected shape) over a
+/// stored source/edited asset pair. Shared by `POST /v1/v8/roi-chain-lock` and the
+/// `ferrite_roi_chain_lock` MCP tool.
+pub(crate) fn v8_roi_chain_lock_core(
+    state: &ServerState,
+    body: &V8RoiChainLockBody,
+) -> Result<serde_json::Value, ApiError> {
+    // ---- Upfront validation (BEFORE any decode / CUDA touch) ----
+    if body.shapes.len() > FDIT_ROI_MAX_SHAPES {
+        return Err(ApiError::BadRequest(format!(
+            "{} shapes exceeds FDIT_ROI_MAX_SHAPES={FDIT_ROI_MAX_SHAPES}",
+            body.shapes.len()
+        )));
+    }
+    let mut shapes = Vec::with_capacity(body.shapes.len());
+    for spec in &body.shapes {
+        shapes.push(spec.to_protected()?);
+    }
+    require_asset_exists(state, &body.source_sha256)?;
+    require_asset_exists(state, &body.edited_sha256)?;
+
+    if body.dry_run {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "kind": "roi_chain_lock",
+            "dry_run": true,
+            "source_sha256": body.source_sha256,
+            "edited_sha256": body.edited_sha256,
+            "num_shapes": shapes.len(),
+            "shapes": body.shapes.iter().map(RoiShapeBody::summary).collect::<Vec<_>>(),
+        }));
+    }
+
+    let started = std::time::Instant::now();
+    let (sw, sh, src) = fetch_asset_rgb8(state, &body.source_sha256)?;
+    let (ew, eh, edited) = fetch_asset_rgb8(state, &body.edited_sha256)?;
+    if (sw, sh) != (ew, eh) {
+        return Err(ApiError::BadRequest(format!(
+            "source {sw}x{sh} and edited {ew}x{eh} dimensions must match"
+        )));
+    }
+    // No chain mask on this endpoint: the threshold only matters when a mask plane is supplied.
+    let out = restore_roi_chain_lock_u8(
+        &state.engine,
+        &edited,
+        &src,
+        ew as usize,
+        eh as usize,
+        None,
+        0.15,
+        &shapes,
+    )
+    .map_err(map_v8_engine_error)?;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let png = encode_png_rgb8(&out, ew, eh)
+        .map_err(|e| ApiError::Internal(format!("roi chain lock PNG encode failed: {e}")))?;
+    let meta = state
+        .assets
+        .put(&png, "image/png")
+        .map_err(|e| ApiError::Internal(format!("asset store put failed: {e}")))?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "kind": "roi_chain_lock",
+        "dry_run": false,
+        "asset_sha256": meta.sha256,
+        "width": ew,
+        "height": eh,
+        "num_shapes": shapes.len(),
+        "elapsed_ms": elapsed_ms,
+    }))
+}
+
+async fn v8_skin_blotch(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<V8SkinBlotchBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let v = tokio::task::spawn_blocking(move || v8_skin_blotch_core(&st, &body))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(Json(v))
+}
+
+async fn v8_lens_match(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<V8LensMatchBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let v = tokio::task::spawn_blocking(move || v8_lens_match_core(&st, &body))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(Json(v))
+}
+
+async fn v8_roi_chain_lock(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<V8RoiChainLockBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let v = tokio::task::spawn_blocking(move || v8_roi_chain_lock_core(&st, &body))
         .await
         .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
     Ok(Json(v))

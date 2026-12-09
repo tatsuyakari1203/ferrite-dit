@@ -94,8 +94,9 @@ pub fn handle_rpc(state: &ServerState, req: &Value) -> (axum::http::StatusCode, 
 }
 
 /// The crisp tools advertised by `tools/list` (Wave FD-W10c2 adds the two MoGe-2 depth tools;
-/// Wave FD-W11d adds the PramaLLC/BEN3 foreground-matting tool).
-const TOOL_NAMES: [&str; 14] = [
+/// Wave FD-W11d adds the PramaLLC/BEN3 foreground-matting tool; Wave FD-W25l-v2 adds the three
+/// zero-Python V8 skin-blotch / lens-match / ROI chain-lock tools).
+const TOOL_NAMES: [&str; 17] = [
     "ferrite_health",
     "ferrite_list_models",
     "ferrite_generate",
@@ -107,6 +108,9 @@ const TOOL_NAMES: [&str; 14] = [
     "ferrite_depth_estimate",
     "ferrite_depth_bokeh",
     "ferrite_matting_ben3",
+    "ferrite_skin_blotch_v8",
+    "ferrite_lens_match",
+    "ferrite_roi_chain_lock",
     "ferrite_job_status",
     "ferrite_job_cancel",
     "ferrite_unload_models",
@@ -341,6 +345,74 @@ fn tool_defs() -> Value {
                     { "required": ["image_png_b64"] },
                     { "required": ["image_bytes_b64"] }
                 ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ferrite_skin_blotch_v8",
+            "description": "Run the zero-Python V8 skin-blotch evening (Wave FD-W25l-v2) on a stored asset; dry_run=true returns the resolved config summary fully offline (no CUDA, no image decode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "image_sha256": { "type": "string", "description": "Stored-asset SHA key of the input image" },
+                    "preset": { "type": "string", "enum": ["natural", "editorial", "angel-tan", "off"] },
+                    "opacity": { "type": "number", "description": "Blend opacity in [0.0, 1.0] (default 1.0)" },
+                    "linear": { "type": "boolean", "description": "Input is linear-light RGB" },
+                    "dry_run": { "type": "boolean", "description": "Return the resolved config summary without executing" }
+                },
+                "required": ["image_sha256"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ferrite_lens_match",
+            "description": "Run the zero-Python 4-stage optical lens match (Wave FD-W25l-v2) on a stored asset; dry_run=true returns the resolved config summary fully offline (no CUDA, no image decode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "image_sha256": { "type": "string", "description": "Stored-asset SHA key of the input image" },
+                    "preset": { "type": "string", "enum": ["wide-13to27", "pro", "subtle", "natural", "off"] },
+                    "opacity": { "type": "number", "description": "Blend opacity in [0.0, 1.0] (default 1.0)" },
+                    "linear": { "type": "boolean", "description": "Input is linear-light RGB" },
+                    "dry_run": { "type": "boolean", "description": "Return the resolved config summary without executing" }
+                },
+                "required": ["image_sha256"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ferrite_roi_chain_lock",
+            "description": "Run the zero-Python 0-ULP ROI chain-lock restore (Wave FD-W25l-v2): source bytes win inside every protected shape over the edited composite; dry_run=true returns the shape summary fully offline (no CUDA, no image decode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_sha256": { "type": "string", "description": "Stored-asset SHA key of the original source image" },
+                    "edited_sha256": { "type": "string", "description": "Stored-asset SHA key of the edited composite image" },
+                    "shapes": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["rect", "rotated_ellipse"] },
+                                "x0": { "type": "number" },
+                                "y0": { "type": "number" },
+                                "x1": { "type": "number" },
+                                "y1": { "type": "number" },
+                                "cx": { "type": "number" },
+                                "cy": { "type": "number" },
+                                "rx": { "type": "number" },
+                                "ry": { "type": "number" },
+                                "angle_rad": { "type": "number" },
+                                "feather_px": { "type": "number" },
+                                "normalized": { "type": "boolean" }
+                            },
+                            "required": ["kind"]
+                        }
+                    },
+                    "dry_run": { "type": "boolean", "description": "Return the shape summary without executing" }
+                },
+                "required": ["source_sha256", "edited_sha256"],
                 "additionalProperties": false
             }
         },
@@ -580,6 +652,26 @@ fn call_tool(state: &ServerState, name: &str, args: &Value) -> Result<String, St
             let body: crate::MattingBen3Body =
                 serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
             let v = crate::matting_ben3_core(state, &body).map_err(|e| e.to_string())?;
+            serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
+        }
+        // Wave FD-W25l-v2: the three zero-Python V8 engines share the HTTP handler cores
+        // (identical upfront validation + AssetStore wiring as POST /v1/v8/*).
+        "ferrite_skin_blotch_v8" => {
+            let body: crate::V8SkinBlotchBody =
+                serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+            let v = crate::v8_skin_blotch_core(state, &body).map_err(|e| e.to_string())?;
+            serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
+        }
+        "ferrite_lens_match" => {
+            let body: crate::V8LensMatchBody =
+                serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+            let v = crate::v8_lens_match_core(state, &body).map_err(|e| e.to_string())?;
+            serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
+        }
+        "ferrite_roi_chain_lock" => {
+            let body: crate::V8RoiChainLockBody =
+                serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+            let v = crate::v8_roi_chain_lock_core(state, &body).map_err(|e| e.to_string())?;
             serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown tool: {other}")),

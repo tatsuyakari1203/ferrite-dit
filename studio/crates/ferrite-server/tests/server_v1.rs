@@ -18,6 +18,12 @@ use ferrite_studio_core::StudioService;
 use ferrite_studio_core::recipe::FerriteRecipe;
 use ferrite_studio_core::shot_store::StoredShot;
 
+// Wave FD-W25l-v2: the V8 skin-blotch / lens-match / ROI chain-lock integration tests live in their
+// own file; the workspace-root package wires it in here because `studio/Cargo.toml` owns the single
+// explicit `[[test]]` target list (the file stays standalone-runnable if it is ever registered).
+#[path = "w25l_v8_http_mcp.rs"]
+mod w25l_v8_http_mcp;
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -616,7 +622,7 @@ async fn mcp_jsonrpc() {
     );
     let rpc = r.json();
     let tools = rpc["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 14, "expected exactly 14 tools");
+    assert_eq!(tools.len(), 17, "expected exactly 17 tools");
     for t in tools {
         assert!(
             t["inputSchema"].is_object(),
@@ -1803,7 +1809,7 @@ async fn wave_w11d_mcp_matting_ben3_tool_listed_and_validated() {
     );
     let resp = r.json();
     let tools = resp["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 14, "expected exactly 14 tools");
+    assert_eq!(tools.len(), 17, "expected exactly 17 tools");
     let tool = tools
         .iter()
         .find(|t| t["name"] == Value::String("ferrite_matting_ben3".into()))
