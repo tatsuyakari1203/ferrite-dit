@@ -335,44 +335,10 @@ __global__ void k_softmax(const float* __restrict__ scores, float* out,
 /* Kernels: encoder taps / projections / uv / concat                   */
 /* ------------------------------------------------------------------ */
 
-/* Tiled dual-GEMM: enc[t,c] = b0[c]+b1[c]+ sum_k tap5[t+1,k]*w0[c,k]
- *                                          + tap11[t+1,k]*w1[c,k].
- * Grid (ceildiv(kDim,16), ceildiv(P,16)), block (16,16). K chunked by 16;
- * every load walks contiguous global memory (fully coalesced). smem padded
- * [16][17] to kill bank conflicts on sw*[tx][kk]. All __syncthreads() are
- * uniform (no early returns before/inside the K loop). */
-static __global__ void k_enc_proj(const float* __restrict__ tap5, const float* __restrict__ tap11,
-                                  const float* __restrict__ w0, const float* __restrict__ b0,
-                                  const float* __restrict__ w1, const float* __restrict__ b1,
-                                  float* __restrict__ enc, int P) {
-    const int tx = threadIdx.x, ty = threadIdx.y;
-    const int c0 = blockIdx.x * 16;   /* column block over kDim */
-    const int t0 = blockIdx.y * 16;   /* row block over P       */
-    const int t   = t0 + ty;
-    const int c   = c0 + tx;
-    const int cw  = c0 + ty;   /* weight-tile ROW index (warp loads one row) */
-
-    __shared__ float s5[16][17], s11[16][17];   /* [t][k] tiles (+pad) */
-    __shared__ float sw0[16][17], sw1[16][17];  /* [c][k] tiles (+pad) */
-
-    float acc = 0.0f;
-    for (int k0 = 0; k0 < kDim; k0 += 16) {
-        /* Coalesced loads along contiguous k: taps tile rows use ty, weight
-         * tile rows use ty too (each warp loads ONE weight row across tx),
-         * so every access walks a contiguous 64B segment of global memory. */
-        s5[ty][tx]  = (t < P)       ? tap5[(t + 1) * kDim + k0 + tx]  : 0.0f;
-        s11[ty][tx] = (t < P)       ? tap11[(t + 1) * kDim + k0 + tx] : 0.0f;
-        sw0[ty][tx] = (cw < kDim)   ? w0[cw * kDim + k0 + tx] : 0.0f;
-        sw1[ty][tx] = (cw < kDim)   ? w1[cw * kDim + k0 + tx] : 0.0f;
-        __syncthreads();
-        #pragma unroll
-        for (int kk = 0; kk < 16; ++kk)
-            acc += s5[ty][kk] * sw0[tx][kk] + s11[ty][kk] * sw1[tx][kk];
-        __syncthreads();
-    }
-    if (t < P && c < kDim)
-        enc[t * kDim + c] = acc + b0[c] + b1[c];
-}
+/* The FD-W26c fused dual-GEMM k_enc_proj and its VERBATIM pre-FD-W26c
+ * 16x16 scalar baseline k_enc_proj_ref live at FILE scope OUTSIDE this
+ * anonymous namespace in the FD-W26c section below (strict symbol hygiene);
+ * production launches them through cudaLaunchKernel. */
 
 __global__ void k_uv(float* __restrict__ uv, int Wl, int Hl, float span_x, float span_y) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1341,6 +1307,278 @@ void fdit_w25q_gemm_ref_launch(const GemmSpec& s, float* C, cudaStream_t st) {
                            const_cast<void**>(args), 0, st);
 }
 
+/* ------------------------------------------------------------------ */
+/* FD-W26c — TF32 Tensor-Core fused dual-GEMM k_enc_proj.             */
+/*                                                                     */
+/* enc[t,c] = b0[c]+b1[c]+ sum_k tap5[t+1,k]*w0[c,k]                  */
+/*                     + tap11[t+1,k]*w1[c,k]   (row 0 of each tap is */
+/* the CLS token and is SKIPPED). Pure-PTX mma.sync.aligned.          */
+/* m16n8k8.row.col.f32.tf32.tf32.f32 pattern from FD-W25q: BM=BN=64,  */
+/* BK=16, dim3(128) = 4 warps in a 2x2 grid, each warp owning a       */
+/* 32x32 tile = 2 MMA-M x 4 MMA-N tiles with 32 FP32 accumulators.    */
+/* TWO sequential K-loops run inside ONE kernel into the SAME acc     */
+/* registers: tap5 @ w0 first, then tap11 @ w1 -- zero extra SMEM     */
+/* (As/Ws[64][20] = 10,240 B total) and zero extra DRAM roundtrip for */
+/* enc. k_enc_proj_ref is a 100% VERBATIM copy of the pre-FD-W26c     */
+/* 16x16 scalar SMEM-tiled kernel used as the honest AB baseline.     */
+/* Both are static __global__ at FILE scope outside the anonymous     */
+/* namespace; the two extern "C" launchers below carry hidden         */
+/* visibility so nm -g never shows k_enc_proj / fdit_w26c_encproj.    */
+/* ------------------------------------------------------------------ */
+
+
+/* Global -> SMEM tile load for the fused dual-GEMM: 128 threads cover a
+ * 64x16 A tile (tap rows t0+lrow, GLOBAL row gm+1 to skip the CLS row 0)
+ * and a 64x16 W tile (weight rows n0+lrow) per k-step. Fast path: two
+ * float4 loads when K is a multiple of 4, the row base is 16-byte aligned
+ * and the whole 8-wide strip is in bounds; scalar fallback zero-pads.
+ * TF32 conversion happens ONCE here at SMEM store time. */
+__device__ __forceinline__ void encproj_load_tile(const float* __restrict__ tap,
+                                                  const float* __restrict__ w,
+                                                  int t0, int n0, int k0, int P, int tid,
+                                                  uint32_t (&As)[64][20], uint32_t (&Ws)[64][20]) {
+    const int lrow = tid >> 1;            /* 0..63  */
+    const int lcol = (tid & 1) * 8;       /* 0 or 8 */
+    const int gm = t0 + lrow;             /* local patch row (global tap row gm+1) */
+    const int gn = n0 + lrow;             /* global weight row */
+    const int gk = k0 + lcol;             /* global col of BOTH tiles */
+    const float* a_ptr = tap + static_cast<size_t>(gm + 1) * kDim + gk;
+    if ((kDim & 3) == 0 && gm < P && gk + 7 < kDim &&
+        (reinterpret_cast<uintptr_t>(a_ptr) & 15u) == 0u) {
+        const float4 v0 = *reinterpret_cast<const float4*>(a_ptr);
+        const float4 v1 = *reinterpret_cast<const float4*>(a_ptr + 4);
+        As[lrow][lcol + 0] = cvt_tf32(v0.x); As[lrow][lcol + 1] = cvt_tf32(v0.y);
+        As[lrow][lcol + 2] = cvt_tf32(v0.z); As[lrow][lcol + 3] = cvt_tf32(v0.w);
+        As[lrow][lcol + 4] = cvt_tf32(v1.x); As[lrow][lcol + 5] = cvt_tf32(v1.y);
+        As[lrow][lcol + 6] = cvt_tf32(v1.z); As[lrow][lcol + 7] = cvt_tf32(v1.w);
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            As[lrow][lcol + j] = cvt_tf32((gm < P && gk + j < kDim)
+                ? tap[static_cast<size_t>(gm + 1) * kDim + gk + j] : 0.0f);
+    }
+    const float* w_ptr = w + static_cast<size_t>(gn) * kDim + gk;
+    if ((kDim & 3) == 0 && gn < kDim && gk + 7 < kDim &&
+        (reinterpret_cast<uintptr_t>(w_ptr) & 15u) == 0u) {
+        const float4 v0 = *reinterpret_cast<const float4*>(w_ptr);
+        const float4 v1 = *reinterpret_cast<const float4*>(w_ptr + 4);
+        Ws[lrow][lcol + 0] = cvt_tf32(v0.x); Ws[lrow][lcol + 1] = cvt_tf32(v0.y);
+        Ws[lrow][lcol + 2] = cvt_tf32(v0.z); Ws[lrow][lcol + 3] = cvt_tf32(v0.w);
+        Ws[lrow][lcol + 4] = cvt_tf32(v1.x); Ws[lrow][lcol + 5] = cvt_tf32(v1.y);
+        Ws[lrow][lcol + 6] = cvt_tf32(v1.z); Ws[lrow][lcol + 7] = cvt_tf32(v1.w);
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            Ws[lrow][lcol + j] = cvt_tf32((gn < kDim && gk + j < kDim)
+                ? w[static_cast<size_t>(gn) * kDim + gk + j] : 0.0f);
+    }
+}
+
+static __global__ void k_enc_proj(const float* __restrict__ tap5, const float* __restrict__ tap11,
+                                  const float* __restrict__ w0, const float* __restrict__ b0,
+                                  const float* __restrict__ w1, const float* __restrict__ b1,
+                                  float* __restrict__ enc, int P) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    /* SMEM stride 20 uint32 (80 B): pad-4 keeps As[r][k] bank-conflict-free.
+     * Elements are stored PRE-CONVERTED to TF32 bits so the mma loop never
+     * re-runs cvt.rna.tf32.f32. Total 10,240 B. */
+    __shared__ uint32_t As[64][20];
+    __shared__ uint32_t Ws[64][20];
+    const int tid = threadIdx.x;                 /* dim3(128): 4 warps linear */
+    const int m0 = blockIdx.y * 64;              /* row block over P          */
+    const int n0 = blockIdx.x * 64;              /* col block over kDim       */
+    const int warp_id = tid >> 5;                /* 0..3  */
+    const int lane = tid & 31;                   /* 0..31 */
+    const int group = lane >> 2;                 /* 0..7  */
+    const int t4 = lane & 3;                     /* 0..3  */
+    const int warp_m = (warp_id >> 1) * 32;      /* 0 or 32 */
+    const int warp_n = (warp_id & 1) * 32;       /* 0 or 32 */
+
+    /* Each warp: 2 MMA-M tiles (16 rows) x 4 MMA-N tiles (8 cols) ->
+     * 2*4*4 = 32 FP32 accumulators, kept ALIVE across BOTH K-loops. */
+    float acc[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
+        }
+
+    /* TWO sequential K-loops in ONE fused kernel: tap5 @ w0 first, then
+     * tap11 @ w1 directly into the SAME acc registers. */
+    for (int pass = 0; pass < 2; ++pass) {
+        const float* tap = (pass == 0) ? tap5 : tap11;
+        const float* w   = (pass == 0) ? w0   : w1;
+        for (int k0 = 0; k0 < kDim; k0 += 16) {
+            encproj_load_tile(tap, w, m0, n0, k0, P, tid, As, Ws);
+            __syncthreads();
+            #pragma unroll
+            for (int kk = 0; kk < 16; kk += 8) {
+                /* Hoist this warp's A fragments af[2][4] (m16n8k8 row-major:
+                 * a0=(r,k) a1=(r+8,k) a2=(r,k+4) a3=(r+8,k+4)) and B
+                 * fragments bf[4][2] (col-major 8x8 == row-major W[N,K]:
+                 * b0=(n,k) b1=(n,k+4)) OUT of the mi/ni loop. */
+                uint32_t af[2][4], bf[4][2];
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const int row0 = warp_m + mi * 16;
+                    af[mi][0] = As[row0 + group    ][kk + t4    ];
+                    af[mi][1] = As[row0 + group + 8][kk + t4    ];
+                    af[mi][2] = As[row0 + group    ][kk + t4 + 4];
+                    af[mi][3] = As[row0 + group + 8][kk + t4 + 4];
+                }
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int col0 = warp_n + ni * 8;
+                    bf[ni][0] = Ws[col0 + group    ][kk + t4    ];
+                    bf[ni][1] = Ws[col0 + group    ][kk + t4 + 4];
+                }
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        float d0 = acc[mi][ni][0], d1 = acc[mi][ni][1];
+                        float d2 = acc[mi][ni][2], d3 = acc[mi][ni][3];
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                            : "r"(af[mi][0]), "r"(af[mi][1]), "r"(af[mi][2]), "r"(af[mi][3]),
+                              "r"(bf[ni][0]), "r"(bf[ni][1]));
+                        acc[mi][ni][0] = d0; acc[mi][ni][1] = d1;
+                        acc[mi][ni][2] = d2; acc[mi][ni][3] = d3;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    /* Epilogue: lane owns (row0+group, col0+t4*2..+1) and the +8-row twin.
+     * GLOBAL row = m0 + warp_m + mi*16 + group (+8); GLOBAL col =
+     * n0 + warp_n + ni*8 + t4*2 (+1); bounds-checked r < P && col < kDim. */
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int row0 = m0 + warp_m + mi * 16;          /* GLOBAL row base */
+            const int col0 = n0 + warp_n + ni * 8 + t4 * 2;  /* GLOBAL col base */
+            const int rA = row0 + group, rB = row0 + group + 8;
+            if (rA < P && col0 < kDim) {
+                const size_t baseA = static_cast<size_t>(rA) * kDim;
+                enc[baseA + col0]     = acc[mi][ni][0] + b0[col0]     + b1[col0];
+                if (col0 + 1 < kDim)
+                    enc[baseA + col0 + 1] = acc[mi][ni][1] + b0[col0 + 1] + b1[col0 + 1];
+            }
+            if (rB < P && col0 < kDim) {
+                const size_t baseB = static_cast<size_t>(rB) * kDim;
+                enc[baseB + col0]     = acc[mi][ni][2] + b0[col0]     + b1[col0];
+                if (col0 + 1 < kDim)
+                    enc[baseB + col0 + 1] = acc[mi][ni][3] + b0[col0 + 1] + b1[col0 + 1];
+            }
+        }
+    }
+#else
+    /* FP32 CUDA-core fallback for sm < 80: same 64x64 output tile and the
+     * same 128-thread block; each thread reduces one SMEM row strip of 32
+     * columns over the BK=16 tiles, for BOTH tap passes into the same
+     * accumulators. */
+    __shared__ uint32_t As[64][20];
+    __shared__ uint32_t Ws[64][20];
+    const int tid = threadIdx.x;
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 64;
+    float acc[32];
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) acc[j] = 0.0f;
+    for (int pass = 0; pass < 2; ++pass) {
+        const float* tap = (pass == 0) ? tap5 : tap11;
+        const float* w   = (pass == 0) ? w0   : w1;
+        for (int k0 = 0; k0 < kDim; k0 += 16) {
+            encproj_load_tile(tap, w, m0, n0, k0, P, tid, As, Ws);
+            __syncthreads();
+            const int r = tid >> 1;             /* 0..63: SMEM row this thread reduces */
+            const int c0 = (tid & 1) * 32;      /* 0 or 32: column strip start        */
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                const float a = __uint_as_float(As[r][kk]);   /* TF32 bits -> rounded FP32 */
+                #pragma unroll
+                for (int j = 0; j < 32; ++j) acc[j] += a * __uint_as_float(Ws[c0 + j][kk]);
+            }
+            __syncthreads();
+        }
+    }
+    const int m = m0 + (tid >> 1);
+    if (m < P) {
+        const int c0 = n0 + (tid & 1) * 32;               /* GLOBAL col strip start */
+        const size_t base = static_cast<size_t>(m) * kDim;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int col = c0 + j;
+            if (col < kDim)
+                enc[base + col] = acc[j] + b0[col] + b1[col];
+        }
+    }
+#endif
+}
+
+/* VERBATIM copy of the pre-FD-W26c 16x16 scalar SMEM-tiled k_enc_proj —
+ * the honest AB benchmark baseline. */
+static __global__ void k_enc_proj_ref(const float* __restrict__ tap5, const float* __restrict__ tap11,
+                                      const float* __restrict__ w0, const float* __restrict__ b0,
+                                      const float* __restrict__ w1, const float* __restrict__ b1,
+                                      float* __restrict__ enc, int P) {
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int c0 = blockIdx.x * 16;   /* column block over kDim */
+    const int t0 = blockIdx.y * 16;   /* row block over P       */
+    const int t   = t0 + ty;
+    const int c   = c0 + tx;
+    const int cw  = c0 + ty;   /* weight-tile ROW index (warp loads one row) */
+
+    __shared__ float s5[16][17], s11[16][17];   /* [t][k] tiles (+pad) */
+    __shared__ float sw0[16][17], sw1[16][17];  /* [c][k] tiles (+pad) */
+
+    float acc = 0.0f;
+    for (int k0 = 0; k0 < kDim; k0 += 16) {
+        /* Coalesced loads along contiguous k: taps tile rows use ty, weight
+         * tile rows use ty too (each warp loads ONE weight row across tx),
+         * so every access walks a contiguous 64B segment of global memory. */
+        s5[ty][tx]  = (t < P)       ? tap5[(t + 1) * kDim + k0 + tx]  : 0.0f;
+        s11[ty][tx] = (t < P)       ? tap11[(t + 1) * kDim + k0 + tx] : 0.0f;
+        sw0[ty][tx] = (cw < kDim)   ? w0[cw * kDim + k0 + tx] : 0.0f;
+        sw1[ty][tx] = (cw < kDim)   ? w1[cw * kDim + k0 + tx] : 0.0f;
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk)
+            acc += s5[ty][kk] * sw0[tx][kk] + s11[ty][kk] * sw1[tx][kk];
+        __syncthreads();
+    }
+    if (t < P && c < kDim)
+        enc[t * kDim + c] = acc + b0[c] + b1[c];
+}
+
+extern "C" FDIT_W25B_HIDDEN
+void fdit_w26c_encproj_opt_launch(const float* tap5, const float* tap11,
+                                  const float* w0, const float* b0,
+                                  const float* w1, const float* b1,
+                                  float* enc, int P, cudaStream_t st) {
+    const void* args[] = {&tap5, &tap11, &w0, &b0, &w1, &b1, &enc, &P};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_enc_proj),
+                           dim3(ceildiv(kDim, 64), ceildiv(P, 64)),
+                           dim3(128), const_cast<void**>(args), 0, st);
+}
+
+extern "C" FDIT_W25B_HIDDEN
+void fdit_w26c_encproj_ref_launch(const float* tap5, const float* tap11,
+                                  const float* w0, const float* b0,
+                                  const float* w1, const float* b1,
+                                  float* enc, int P, cudaStream_t st) {
+    const void* args[] = {&tap5, &tap11, &w0, &b0, &w1, &b1, &enc, &P};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_enc_proj_ref),
+                           dim3(ceildiv(kDim, 16), ceildiv(P, 16)),
+                           dim3(16, 16), const_cast<void**>(args), 0, st);
+}
+
 /* ---------------------------------------------------------------------- */
 /* Handle                                                                  */
 /* ---------------------------------------------------------------------- */
@@ -1661,7 +1899,15 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
     const float* op0b = handle->wp("encoder.output_projections.0.bias");
     const float* op1w = handle->wp("encoder.output_projections.1.weight");
     const float* op1b = handle->wp("encoder.output_projections.1.bias");
-    k_enc_proj<<<dim3(ceildiv(kDim, 16), ceildiv(P0, 16)), dim3(16, 16), 0, st>>>(tap5, tap11, op0w, op0b, op1w, op1b, enc, P0);
+    /* FD-W26c: fused TF32 Tensor-Core dual-GEMM via cudaLaunchKernel so nvcc
+     * emits NO device-side stub for k_enc_proj (grid covers the full 384-wide
+     * output; tap rows skip the CLS row inside the kernel). */
+    {
+        const void* ep_args[] = {&tap5, &tap11, &op0w, &op0b, &op1w, &op1b, &enc, &P0};
+        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_enc_proj),
+                               dim3(ceildiv(kDim, 64), ceildiv(P0, 64)),
+                               dim3(128), const_cast<void**>(ep_args), 0, st);
+    }
 
     /* 7) scale_head MLP on cls_tok -> ms_raw (metric_scale = exp(ms_raw)). */
     GemmSpec m0{tap11, handle->wp("scale_head.0.weight"), handle->wp("scale_head.0.bias"),
