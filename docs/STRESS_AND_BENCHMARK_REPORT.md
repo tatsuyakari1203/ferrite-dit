@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W28g Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `7aab9db`)
+
+BEN3 4-Pillar Fusion Pack (Inter-Layer ViT `resid+LN`, FFB `k_add_resize_to_bf16`, `k_conv1x1_c32_to_1_sigmoid`, 2-Blocks/SM `k_ben3_conv3x3_bf16_co32_fast`) — verified with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W28g (`7aab9db`) | BEN3 4-Pillar Fusion Pack (`cuda/src/fdit_ben3.cu`, `cuda/tests/test_ben3_sub80ms_fusion.cpp`) | Four zero-spill fused pillars (opt-out `FDIT_BEN3_W28G_OFF=1`, zero compiler warnings, `SM_80`+`SM_120`, `NM_GLOBAL_CLEAN`, `STACK:0/LOCAL:0`) — inter-layer ViT `k_resid_scale_ln_bf16` fusion across layers `0..9` (reuses existing kernel, `-10` launches, `-252 MB` DRAM); `k_add_resize_to_bf16` (`30` regs on `sm_120` / `31` regs on `sm_80`, `0` barriers, `0 B` spills) fusing FFB `cur + tmpC` add + bilinear resize + BF16 cast straight into `S_ACT_BF16` feeding precast `out_conv` (`-8` launches, ~`900 MB` DRAM eliminated, **`S_RSZ` cut from `268.4 → 67.1 MB` = `-192.00 MiB` (`201,326,592 B`) peak scratch VRAM saved!**); `k_conv1x1_c32_to_1_sigmoid` (`34` regs on `sm_120` / `32` regs on `sm_80`, `132 B` SMEM, `0 B` spills) fusing `mask_heads.{best}.2` (`32 → 1 @ 1024x1024`) + bias + sigmoid (`-3` launches, `-200 MB` DRAM); 2-blocks/SM `k_ben3_conv3x3_bf16_co32_fast` (`__launch_bounds__(256, 2)`, `32 Co x 16 H x 16 W` XOR-swizzled, `127` regs on `sm_120` / `106` regs on `sm_80`, **27,776 B** SMEM, `0 B` spills, `#c3` repack of `mask_heads.{0,1,2}.0.weight` `Ci=64, Co=32`) accelerating `1024x1024 64→32` from **2.771 → 2.311 ms** (**1.199×**, `13.95 → 16.73 TFLOP/s`) |
+
+Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `FDIT_API` exports in rebuilt `libferrite_dit.so`, **0** leaked symbols (zero compiler warnings); **357/357** PASS (`275/275` exact-integer `0.0`, `63/63` random parity, `15/15` `k_add_resize_to_bf16`, `35/35` `k_conv1x1_c32_to_1_sigmoid`, CUDA Graph capture/replay bit-exact, `alpha cosine=1.000000`, `mae=0.000001`, **0 B** VRAM leak across 3 create/infer/destroy cycles); BEN3 `1024x1024` E2E ABBA warm median **83.06 → 80.57 ms** (**-2.49 ms**, **1.031×** over FD-W28f, cumulative **6.42×** vs original `516.9 ms`), rebuilt `libferrite_dit.so` `test_ben3_resize_ps` (`45/45` PASS) warm median **80.78 ms** (**2.9996×** vs legacy `242.31 ms`, `fast vs GT cosine=0.999999`, `mae=0.000041`), peak scratch VRAM saved **201,326,592 B (~192.00 MiB)** (`3,386,441,728 → 3,185,115,136 B`, cumulative **~365 MiB** scratch cut across W28e+W28f+W28g!); opt-out `FDIT_BEN3_W28G_OFF=1` added alongside preserved `FDIT_BEN3_ATTN_BF16_IO_OFF=1`, `FDIT_BEN3_VIT_FUSED_OFF=1`, `FDIT_BEN3_CONVT4_PS_LEGACY=1`, `FDIT_BEN3_CONV3X3_CO64_OFF=1`, `FDIT_BEN3_CONV3X3_LEGACY=1`, `FDIT_BEN3_DECODER_LEGACY=1`, `FDIT_BEN3_FP32_EXACT=1`, `FDIT_BEN3_PRECISION=bf16\|tf32\|fp32`
+
+---
+
 ## Wave FD-W28f Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `c9490d3`)
 
 BEN3 Head-Major BF16-IO FlashAttention-2 (`k_qkv_split_rope_bf16` + `k_attn_bf16_io`) & Precast BF16 `o_proj` — verified with **0 B** VRAM leak:
