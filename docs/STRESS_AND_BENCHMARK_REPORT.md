@@ -147,6 +147,19 @@ Final state: C ABI surface unchanged by both waves — **385** exact dynamic `FD
 
 ---
 
+## Waves FD-W26f / FD-W26g Verified Milestones — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `946f0a3`)
+
+Pure-PTX TF32 Tensor-Core halo-tiled MoGe-2 conv3x3 implicit-GEMM & fused 4-parity convt2x2 GEMM — completing 100% Pure-PTX TF32 Tensor-Core acceleration across EVERY compute kernel in MoGe-2; all runs with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W26f (`226aff8`) | MoGe-2 `k_conv3x3` pure-PTX TF32 tensor-core halo-tiled implicit-GEMM (`cuda/src/fdit_depth_moge2.cu`, `cuda/tests/test_moge2_conv3x3_tf32.cpp`) | Upgrades the pre-FD-W26f FD-W25b halo-tiled baseline to pure-PTX `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` (`dim3(128)` = `4` warps, M=64 8x8 spatial tile x N=32 Co x BK=16 Ci, `sIn[10][10][20]` + `sW[32][9][20]` = `31,040 B` SMEM with 0-way bank conflicts, `float4` fast path, `sm<80` scalar fallback). Interleaved ABBA vs VERBATIM pre-FD-W26f FD-W25b halo-tiled baseline: **2.07×** @ `148x148 Ci=128 Co=128` (`1.086 → 0.526 ms`, ~`8.7×` over the original naive kernel) & **1.93×** @ `296x296 Ci=64 Co=64` (`1.109 → 0.573 ms`, ~`8.0×` over the original naive kernel). `64` regs, `STACK:0/LOCAL:0`. **215/215** checks PASS (160/160 exact-integer `0.0` across all 8 relu/add_res/pre_relu combos, NaN 3x3 neighborhood isolation, poisoned CUDA Graph bit-exact replay); live end-to-end MoGe-2 inference vs PyTorch GT: `depth_cosine = 1.000000`, `normal_mean_cos = 1.000000`, `mask_mae = 8.523e-07`, **96/96** PASS |
+| FD-W26g (`946f0a3`) | MoGe-2 `k_convt2x2` pure-PTX TF32 tensor-core fused 4-parity GEMM (`cuda/src/fdit_depth_moge2.cu`, `cuda/tests/test_moge2_convt2x2_tf32.cpp`) | Upgrades the pre-FD-W26g FD-W25k 4-parity scalar baseline to pure-PTX `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` (`dim3(128)` = `4` warps with 1 warp per parity s=0..3, TM=32 x TN=32 x TK=16, shared `sA[32][20]` + `sW[4][32][20]` = `12,800 B` SMEM with 0-way bank conflicts, hoisted `af[2][4]`/`bf[4][2]`, `sm<80` scalar fallback). Interleaved ABBA vs VERBATIM pre-FD-W26g FD-W25k 4-parity scalar baseline: **3.47×** @ `74x74 Ci=256 Co=128` (`0.357 → 0.103 ms`, ~`10.1×` over the original grid.z=4 kernel) & **3.28×** @ `148x148 Ci=128 Co=64` (`0.354 → 0.108 ms`, ~`9.4×` over the original grid.z=4 kernel). `80` regs, `STACK:0/LOCAL:0`. **70/70** checks PASS (w25k bridge bit-exact, 24/24 exact-integer `0.0`, exact 2x2 NaN block isolation, poisoned CUDA Graph bit-exact replay); live 100%-TF32 end-to-end MoGe-2 inference vs PyTorch GT: `depth_cosine = 1.000000`, `normal_mean_cos = 1.000000`, `mask_mae = 8.635e-07`, **96/96** PASS |
+
+Final state: C ABI surface unchanged by both waves — **385** exact dynamic `FDIT_API` exports in `libferrite_dit.so` across **55** public headers compiled from **63** pure-CUDA/C++ sources at HEAD `946f0a3`, Rust FFI parity **385/385**, **0** leaked symbols (file-scope `static __global__`).
+
+---
+
 ## 1. Multi-Resolution T2I Matrix — `RTX 5060 Ti 16GB` (`sm_120`)
 
 All cases run **2 independent cold-process executions** (`--seed 42`, `4` Euler steps, `FDIT_NVFP4_1PASS=1`, real Qwen3 prompt embeddings, zero-dep RFC-2083 PNG output). Times report `min(run1, run2)`; SHA-256 compares the full output PNG file byte-for-byte.
