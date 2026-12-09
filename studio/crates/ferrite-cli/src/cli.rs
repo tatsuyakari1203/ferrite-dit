@@ -105,6 +105,8 @@ pub enum Command {
     OpticalSculpt(OpticalSculptArgs),
     /// Zero-Python Qwen-Image-2.1 text-to-image run via the native FD-Q21 pipeline (Wave FD-W24c).
     Qwen21Run(Qwen21RunArgs),
+    /// Zero-Python Qwen-Image-2.1 zero-reload multi-photo batch via a JSON manifest (Wave FD-W24d).
+    Qwen21Batch(Qwen21BatchArgs),
     /// Run the ferrite-server HTTP API in-process.
     Serve(ServeArgs),
 }
@@ -874,6 +876,36 @@ pub struct Qwen21RunArgs {
     /// Disable Turbo mode (`is_turbo = false`; default is Turbo).
     #[arg(long)]
     pub base: bool,
+    /// Override path to `libferrite_dit.so` / `ferrite_dit.dll`.
+    #[arg(long = "lib-path", value_name = "PATH")]
+    pub lib_path: Option<PathBuf>,
+}
+
+/// Wave FD-W24d: native zero-Python Qwen-Image-2.1 zero-reload batch run (1..=64 photos
+/// in ONE `fdit_qwen21_pipeline_run_batch_f32` call — no redundant model reloads).
+#[derive(clap::Args, Debug)]
+pub struct Qwen21BatchArgs {
+    /// JSON manifest file containing an array of 1..=64 job objects.
+    #[arg(long, value_name = "PATH")]
+    pub manifest: PathBuf,
+    /// DiT safetensors checkpoint path.
+    #[arg(long)]
+    pub dit: PathBuf,
+    /// Text-encoder safetensors checkpoint path.
+    #[arg(long)]
+    pub te: PathBuf,
+    /// VAE safetensors checkpoint path.
+    #[arg(long)]
+    pub vae: PathBuf,
+    /// HuggingFace tokenizer directory path.
+    #[arg(long = "tokenizer-dir", value_name = "PATH")]
+    pub tokenizer_dir: PathBuf,
+    /// Optional LoRA checkpoint path.
+    #[arg(long)]
+    pub lora: Option<PathBuf>,
+    /// Optional FunControlNet checkpoint path.
+    #[arg(long = "fun-ctrl", value_name = "PATH")]
+    pub fun_ctrl: Option<PathBuf>,
     /// Override path to `libferrite_dit.so` / `ferrite_dit.dll`.
     #[arg(long = "lib-path", value_name = "PATH")]
     pub lib_path: Option<PathBuf>,

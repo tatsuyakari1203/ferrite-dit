@@ -128,6 +128,8 @@ pub async fn run(cli: Cli) -> Result<Value, CliError> {
         // engine (no HTTP server involvement, even when `--server` is set).
         Command::OpticalSculpt(args) => local::optical_sculpt(args)?,
         Command::Qwen21Run(args) => local::qwen21_run(args)?,
+        // Wave FD-W24d: zero-reload batch runner (pure-local GPU work).
+        Command::Qwen21Batch(args) => local::qwen21_batch(args)?,
         Command::Serve(args) => return local::serve(&cli, args).await,
     };
     emit(&value, cli.json);
@@ -1203,6 +1205,128 @@ mod tests {
             lib_path: None,
         })
         .expect_err("width 1000 is not a multiple of 16");
+        assert!(!err.to_string().is_empty());
+    }
+
+    fn qwen21_batch_args(extra: &[&str]) -> cli::Qwen21BatchArgs {
+        let mut argv = vec![
+            "ferrite",
+            "qwen21-batch",
+            "--manifest",
+            "manifest.json",
+            "--dit",
+            "dit.safetensors",
+            "--te",
+            "te.safetensors",
+            "--vae",
+            "vae.safetensors",
+            "--tokenizer-dir",
+            "tokdir",
+        ];
+        argv.extend_from_slice(extra);
+        let cli = parse(&argv).expect("qwen21-batch parses");
+        match cli.command {
+            Command::Qwen21Batch(args) => args,
+            other => panic!("expected Qwen21Batch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn qwen21_batch_parses_required_flags() {
+        let args = qwen21_batch_args(&[
+            "--lora",
+            "lora.safetensors",
+            "--fun-ctrl",
+            "ctrl.safetensors",
+            "--lib-path",
+            "/tmp/libferrite_dit.so",
+        ]);
+        assert_eq!(args.manifest, PathBuf::from("manifest.json"));
+        assert_eq!(args.dit, PathBuf::from("dit.safetensors"));
+        assert_eq!(args.te, PathBuf::from("te.safetensors"));
+        assert_eq!(args.vae, PathBuf::from("vae.safetensors"));
+        assert_eq!(args.tokenizer_dir, PathBuf::from("tokdir"));
+        assert_eq!(args.lora, Some(PathBuf::from("lora.safetensors")));
+        assert_eq!(args.fun_ctrl, Some(PathBuf::from("ctrl.safetensors")));
+        assert_eq!(args.lib_path, Some(PathBuf::from("/tmp/libferrite_dit.so")));
+    }
+
+    #[test]
+    fn qwen21_batch_manifest_defaults_and_overrides() {
+        let text = r#"[
+            {"prompt": "a red fox", "output": "out/a.png"},
+            {"prompt": "b night city", "output": "out/b.png",
+             "width": 512, "height": 768, "steps": 4, "cfg_scale": 2.0,
+             "uncond": "blurry background", "seed": 7, "base": true,
+             "refs": ["r1.png", "r2.png"]}
+        ]"#;
+        let items = local::parse_qwen21_batch_manifest(text).expect("valid manifest parses");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].prompt, "a red fox");
+        assert_eq!(items[0].output, PathBuf::from("out/a.png"));
+        assert_eq!(items[0].uncond, None);
+        assert!(items[0].refs.is_empty());
+        // Defaults mirror Qwen21RunArgs.
+        assert_eq!(items[0].width, 1024);
+        assert_eq!(items[0].height, 1024);
+        assert_eq!(items[0].steps, 8);
+        assert!((items[0].cfg_scale - 1.0).abs() < f32::EPSILON);
+        assert!((items[0].shift - 3.0).abs() < f32::EPSILON);
+        assert!((items[0].lora_strength - 0.80).abs() < f32::EPSILON);
+        assert!((items[0].ctrl_strength - 1.0).abs() < f32::EPSILON);
+        assert_eq!(items[0].seed, 42);
+        assert!(!items[0].base);
+        // Explicit overrides on item 2.
+        assert_eq!(items[1].width, 512);
+        assert_eq!(items[1].height, 768);
+        assert_eq!(items[1].steps, 4);
+        assert!((items[1].cfg_scale - 2.0).abs() < f32::EPSILON);
+        assert_eq!(items[1].uncond.as_deref(), Some("blurry background"));
+        assert_eq!(items[1].seed, 7);
+        assert!(items[1].base);
+        assert_eq!(items[1].refs.len(), 2);
+    }
+
+    #[test]
+    fn qwen21_batch_manifest_rejects_empty_and_oversized() {
+        let err =
+            local::parse_qwen21_batch_manifest("[]").expect_err("empty manifest must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("between 1 and 64"), "{msg}");
+
+        let mut many = String::from("[");
+        for i in 0..65 {
+            if i > 0 {
+                many.push(',');
+            }
+            many.push_str(r#"{"prompt": "p", "output": "o.png"}"#);
+        }
+        many.push(']');
+        let err = local::parse_qwen21_batch_manifest(&many)
+            .expect_err("65-item manifest must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("between 1 and 64"), "{msg}");
+    }
+
+    #[test]
+    fn qwen21_batch_manifest_rejects_five_refs() {
+        let text = r#"[{"prompt": "p", "output": "o.png",
+                        "refs": ["a.png", "b.png", "c.png", "d.png", "e.png"]}]"#;
+        let err = local::parse_qwen21_batch_manifest(text).expect_err("5 refs must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("maximum is 4"), "{msg}");
+    }
+
+    #[test]
+    fn qwen21_batch_manifest_rejects_bad_dims() {
+        let text = r#"[{"prompt": "p", "output": "o.png", "width": 1000}]"#;
+        let err =
+            local::parse_qwen21_batch_manifest(text).expect_err("width 1000 must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("multiple of 16"), "{msg}");
+
+        let text = r#"[{"prompt": "p", "output": "o.png", "height": 0}]"#;
+        let err = local::parse_qwen21_batch_manifest(text).expect_err("height 0 must be rejected");
         assert!(!err.to_string().is_empty());
     }
 }

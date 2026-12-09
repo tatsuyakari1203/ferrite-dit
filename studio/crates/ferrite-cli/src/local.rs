@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use ferrite_server::assets::AssetStore;
@@ -18,7 +19,9 @@ use ferrite_studio_core::{
     optical_sculpt_config_for_preset, run_qwen21_pipeline_rgb_f32,
 };
 
-use crate::cli::{DarkroomFormat, OpticalSculptArgs, Qwen21RunArgs, ServeArgs};
+use ferrite_studio_core::qwen21_sculpt::{Qwen21BatchJob, run_qwen21_batch_rgb_f32};
+
+use crate::cli::{DarkroomFormat, OpticalSculptArgs, Qwen21BatchArgs, Qwen21RunArgs, ServeArgs};
 use crate::{CliError, atomic_write};
 
 /// Build a [`StudioService`] wired from the global hardware flags (same wiring as
@@ -595,6 +598,220 @@ pub fn qwen21_run(args: &Qwen21RunArgs) -> Result<Value, CliError> {
         "num_refs": refs.len(),
         "elapsed_ms": start.elapsed().as_millis(),
         "output": args.output.display().to_string(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-W24d: zero-Python `ferrite qwen21-batch` manifest-driven batch runner.
+// ---------------------------------------------------------------------------
+
+fn default_qb_width() -> u32 {
+    1024
+}
+fn default_qb_height() -> u32 {
+    1024
+}
+fn default_qb_steps() -> i32 {
+    8
+}
+fn default_qb_cfg_scale() -> f32 {
+    1.0
+}
+fn default_qb_shift() -> f32 {
+    3.0
+}
+fn default_qb_lora_strength() -> f32 {
+    0.80
+}
+fn default_qb_ctrl_strength() -> f32 {
+    1.0
+}
+fn default_qb_seed() -> u64 {
+    42
+}
+
+/// One job inside a `ferrite qwen21-batch` manifest. Defaults mirror [`Qwen21RunArgs`].
+#[derive(Debug, Deserialize)]
+pub struct Qwen21BatchManifestItem {
+    /// UTF-8 prompt text (required).
+    pub prompt: String,
+    /// Output image path (required; PNG by extension unless `.jpg`/`.jpeg`).
+    pub output: std::path::PathBuf,
+    /// Negative/unconditional prompt (required when `cfg_scale > 1.001`).
+    #[serde(default)]
+    pub uncond: Option<String>,
+    /// Edit reference image paths (maximum 4).
+    #[serde(default)]
+    pub refs: Vec<std::path::PathBuf>,
+    /// Output width in pixels (multiple of 16).
+    #[serde(default = "default_qb_width")]
+    pub width: u32,
+    /// Output height in pixels (multiple of 16).
+    #[serde(default = "default_qb_height")]
+    pub height: u32,
+    /// Denoising steps in `[1, 100]`.
+    #[serde(default = "default_qb_steps")]
+    pub steps: i32,
+    /// Classifier-free guidance scale in `[1.0, 10.0]`.
+    #[serde(default = "default_qb_cfg_scale")]
+    pub cfg_scale: f32,
+    /// FlowMatch shift (> 0).
+    #[serde(default = "default_qb_shift")]
+    pub shift: f32,
+    /// LoRA strength scale in `[-2.0, 2.0]`.
+    #[serde(default = "default_qb_lora_strength")]
+    pub lora_strength: f32,
+    /// FunControlNet residual strength in `[0.0, 2.0]`.
+    #[serde(default = "default_qb_ctrl_strength")]
+    pub ctrl_strength: f32,
+    /// Deterministic seed.
+    #[serde(default = "default_qb_seed")]
+    pub seed: u64,
+    /// Disable Turbo mode (`is_turbo = false`; default is Turbo).
+    #[serde(default)]
+    pub base: bool,
+}
+
+/// Parse + validate the JSON manifest text into clean job items with clear errors.
+pub fn parse_qwen21_batch_manifest(text: &str) -> Result<Vec<Qwen21BatchManifestItem>, CliError> {
+    let items: Vec<Qwen21BatchManifestItem> = serde_json::from_str(text)
+        .map_err(|e| CliError::Config(format!("manifest JSON invalid: {e}")))?;
+    validate_qwen21_batch_manifest(&items)?;
+    Ok(items)
+}
+
+/// Pure validation for a parsed manifest: `1..=64` items, at most 4 refs per job and
+/// non-zero `% 16 == 0` output dims (mirrors `validate_qwen21_run_args`).
+pub fn validate_qwen21_batch_manifest(items: &[Qwen21BatchManifestItem]) -> Result<(), CliError> {
+    if items.is_empty() || items.len() > 64 {
+        return Err(CliError::Config(format!(
+            "manifest must contain between 1 and 64 job objects (got {})",
+            items.len()
+        )));
+    }
+    for (i, item) in items.iter().enumerate() {
+        if item.refs.len() > 4 {
+            return Err(CliError::Config(format!(
+                "job[{i}] supplies {} refs; maximum is 4",
+                item.refs.len()
+            )));
+        }
+        for (name, v) in [("width", item.width), ("height", item.height)] {
+            if v == 0 || !v.is_multiple_of(16) {
+                return Err(CliError::Config(format!(
+                    "job[{i}]: {name}={v} must be a non-zero multiple of 16"
+                )));
+            }
+        }
+        if !(1..=100).contains(&item.steps) {
+            return Err(CliError::Config(format!(
+                "job[{i}]: steps={} must be within [1, 100]",
+                item.steps
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Wave FD-W24d: native zero-Python Qwen-Image-2.1 zero-reload batch run over a JSON
+/// manifest (ONE `run_qwen21_batch_rgb_f32` call — zero redundant model reloads).
+pub fn qwen21_batch(args: &Qwen21BatchArgs) -> Result<Value, CliError> {
+    let text = std::fs::read_to_string(&args.manifest)
+        .map_err(|e| CliError::Io(format!("read manifest {}: {e}", args.manifest.display())))?;
+    let items = parse_qwen21_batch_manifest(&text)?;
+
+    let engine = probe_engine(args.lib_path.as_deref());
+    engine.qwen21_stack().map_err(|e| {
+        CliError::Config(format!(
+            "qwen21-batch requires the FD-Q21 stack (libferrite_dit.so / ferrite_dit.dll; \
+             pass --lib-path to override): {e}"
+        ))
+    })?;
+    engine.qwen21_tokenizer().map_err(|e| {
+        CliError::Config(format!(
+            "qwen21-batch requires the FD-Q21 tokenizer symbols (libferrite_dit.so / \
+             ferrite_dit.dll; pass --lib-path to override): {e}"
+        ))
+    })?;
+
+    // Load every manifest reference image up front so all borrow lists stay valid.
+    let mut loaded_all: Vec<Vec<(u32, u32, Vec<f32>)>> = Vec::with_capacity(items.len());
+    for item in &items {
+        let mut per_item = Vec::with_capacity(item.refs.len());
+        for p in &item.refs {
+            per_item.push(load_rgb_f32(p)?);
+        }
+        loaded_all.push(per_item);
+    }
+    let ref_views: Vec<Vec<Qwen21RefImage<'_>>> = loaded_all
+        .iter()
+        .map(|per| {
+            per.iter()
+                .map(|(w, h, d)| Qwen21RefImage {
+                    rgb_hwc_f32: d,
+                    width: *w,
+                    height: *h,
+                })
+                .collect()
+        })
+        .collect();
+    let jobs: Vec<Qwen21BatchJob<'_>> = items
+        .iter()
+        .zip(ref_views.iter())
+        .map(|(item, refs)| Qwen21BatchJob {
+            params: Qwen21RunParams {
+                width: item.width,
+                height: item.height,
+                num_steps: item.steps,
+                out_channels: 3,
+                cfg_scale: item.cfg_scale,
+                shift: item.shift,
+                lora_strength: item.lora_strength,
+                ctrl_strength: item.ctrl_strength,
+                seed: item.seed,
+                use_prefix_cache: false,
+                vae_tile_size_px: 0,
+                is_turbo: !item.base,
+            },
+            prompt_utf8: &item.prompt,
+            uncond_opt: item.uncond.as_deref(),
+            refs,
+            ctrl_opt: None,
+        })
+        .collect();
+    let paths = Qwen21ModelPaths {
+        dit: args.dit.clone(),
+        te: args.te.clone(),
+        vae: args.vae.clone(),
+        lora: args.lora.clone(),
+        fun_ctrl: args.fun_ctrl.clone(),
+        tokenizer_dir: args.tokenizer_dir.clone(),
+    };
+    let start = Instant::now();
+    // ONE zero-reload batch call across ALL jobs (no per-item model reloads).
+    let outs = run_qwen21_batch_rgb_f32(&engine, &paths, &jobs).map_err(|e| CliError::Http {
+        status: 503,
+        message: format!("qwen21 batch: {e}"),
+    })?;
+    if outs.len() != items.len() {
+        return Err(CliError::Http {
+            status: 503,
+            message: format!(
+                "qwen21 batch returned {} outputs for {} jobs",
+                outs.len(),
+                items.len()
+            ),
+        });
+    }
+    let mut outputs = Vec::with_capacity(items.len());
+    for (item, out) in items.iter().zip(outs.iter()) {
+        save_rgb_f32(&item.output, item.width, item.height, out)?;
+        outputs.push(item.output.display().to_string());
+    }
+    Ok(json!({
+        "num_items": items.len(),
+        "elapsed_ms": start.elapsed().as_millis(),
+        "outputs": outputs,
     }))
 }
 
