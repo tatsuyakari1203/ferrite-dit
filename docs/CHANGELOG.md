@@ -2,6 +2,17 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Waves FD-W26q / FD-W26t — BEN3 Pure-PTX BF16 FlashAttention-2 & 26MP Pore Grafting Fast Blurs + Epilogue Fusion (master `a32fc84`)
+
+### Added
+- **FD-W26q (`bbd83a9`) — BEN3 Pure-PTX BF16 `m16n8k16` FlashAttention-2 (`k_attn_bf16`):** `cuda/src/fdit_ben3.cu` + `cuda/tests/test_ben3_bf16_flash_attn.cpp` — pure-PTX `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` attention kernel (`101` regs, `0 B` spills, `9,728 B` SMEM down from `17,920 B`, zero-shuffle `P` repack, `NM_GLOBAL_CLEAN`), auto-selected under the default BF16 ladder on SM >= 80 with TF32 `k_attn` retained for `FDIT_BEN3_PRECISION=tf32|fp32`. Live RTX 5060 Ti (`sm_120`) microkernel ABBA vs TF32 `k_attn`: **`T=1029`** `0.2198 -> 0.1480 ms` (**1.486×**; **6.37×** vs original scalar `0.943 ms`) and **`T=4101`** (real BEN3) `2.9213 -> 1.8668 ms` (**1.565×** vs TF32; **7.30×** vs original scalar `13.618 ms`). Full `1024x1024` BEN3 E2E (116M-param DINOv3+DPT): warm median **`157.14 -> 145.20 ms`** (**3.56×** cumulative vs pre-FD-W26i `516.9 ms`!), cold infer **`193.1 ms`**, accuracy vs PyTorch GT: `alpha cosine = 0.999996`, `mae = 0.000066`, dual cutout poison audit `0/0`, **0 B** VRAM leak.
+- **FD-W26t (`a32fc84`) — 26MP Pure-CUDA Pore Grafting Fast Blurs & Epilogue Fusion:** `cuda/src/fdit_pore_graft.cu` + `cuda/tests/test_pore_graft_opt.cpp` — planar SMEM horizontal blur (`pg_k_blur_h_fast_ch3` `6,660 B` SMEM, `pg_k_blur_h_fast_ch1` `4,612 B` SMEM) with once-staged weights, coalesced loads, interior reflect-free fast path, zero 64-bit divisions, and symmetric Gaussian tap folding; warp-blocked `TH=128 x TC=32` vertical blur (`pg_k_blur_v_fast`, `33,284 B` SMEM, cutting R=43 halo waste 73% -> 40%, 4-row register blocking); fused vertical blur + `delta_eff` (`pg_k_blur_v_delta_eff_fused`, `-208 MB` DRAM @ 26MP) and fused vertical blur + `composite` (`pg_k_blur_v_composite_fused`, `R_sp <= 24`, `-622 MB` DRAM @ 26MP); runtime opt-out `FDIT_PORE_GRAFT_LEGACY=1`; 100% ABI & workspace compatibility (**385** dynamic exports unchanged).
+
+### Verified
+- FD-W26q: all 5 BEN3 suites live-verified on RTX 5060 Ti (`sm_120`): **223/223** PASS (`test_ben3_bf16_flash_attn` **60/60**, `test_ben3_bf16_gemm` **67/67**, `test_ben3_decoder_opt` **33/33**, `test_ben3` **32/32**, `test_ben3_flash_attn` **31/31**), **0 B** VRAM leak.
+- FD-W26t: **1,984/1,984** PASS on RTX 5060 Ti (`sm_120`) (`test_pore_graft_opt` **1,361/1,361** + `test_pore_graft` **623/623**), `0 B` spills, `NM_GLOBAL_CLEAN`, **0 B** VRAM leak, `max_abs = 0.000e+00`, bitwise `protect >= 1.0f` lock; 26MP (`6240x4160`) ABBA: `bandpass_gate=1` **42.76 -> 29.16 ms** (**1.47×**; `28.11 ms` in compat mode), `bandpass_gate=0` **16.99 -> 12.74 ms** (**1.33×**).
+- Public C ABI unchanged by these waves: **385/385** exact dynamic exports in rebuilt `libferrite_dit.so`, **0** leaked symbols; Pore Grafting keeps 100% ABI & workspace compatibility.
+
 ## Wave FD-W26p — BEN3 BF16 Tensor-Core GEMM Ladder (HEAD `935938e`)
 
 ### Added
