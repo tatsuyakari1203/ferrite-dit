@@ -23,11 +23,17 @@
  *      never on launch geometry, so repeated runs are bit-identical.
  *  (5) NaN handling downstream uses std::isnan / uint32_t bit comparisons (test-suite side).
  * All static __global__ kernels live OUTSIDE anonymous namespaces with internal linkage, so the
- * dynamic symbol table exports ONLY the three FDIT_API T symbols declared in the public header
- * (default_config, run_f32, run_with_ctrl_f32).
+ * dynamic symbol table exports ONLY the four FDIT_API T symbols declared in the public header
+ * (default_config, run_f32, run_with_ctrl_f32, run_batch_f32).
  *
  * FD-Q21-W5c: run_with_ctrl_f32 adds LIVE per-even-block FunControlNet residual injection through
  * fdit_qwen21_dit_forward_step_with_hook_f32's decoupled block hook (run_f32 forwards with NULL).
+ *
+ * FD-Q21-W7: run_batch_f32 executes the SAME four stages ONCE across up to 64 items (zero redundant
+ * engine reloads / LoRA folds): TE encodes every item to host staging -> optional VAE ref/ctrl encode
+ * to host -> ONE resident DiT per distinct LoRA-strength group denoises every item through the shared
+ * denoise_flowmatch_item helper (bit-identical to standalone by construction; prefix cache cleared
+ * between items) -> ONE resident VAE decodes every item (D2H for host output buffers).
  */
 
 #include "fdit_qwen21_pipeline.h"
@@ -49,6 +55,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 /* ===================================================================== kernels == */
 /* Static __global__ kernels: file scope, OUTSIDE any anonymous namespace, internal linkage. */
@@ -307,11 +314,103 @@ static void fill_vae_cfg(FditQwen21VaeConfig* vcfg, const FditQwen21PipelineConf
     vcfg->output_rgba = (cfg->out_channels == 4) ? 1 : 0;
 }
 
+/* ---- FD-Q21-W7 shared FlowMatch Euler denoise loop ----------------------------------------
+ * ZERO code divergence between single-image run_with_ctrl_f32 stage 3 and batch stage 3: BOTH call
+ * this one helper, so a batch item is bit-identical to its standalone run by construction.
+ * Caller owns + poisons x/v buffers and uploads cond/uncond context BEFORE calling; this function
+ * only generates the deterministic noise, builds the sigma schedule and steps the DiT. */
+struct DenoiseJob {
+    FditQwen21Dit* dit = nullptr;
+    const FditQwen21PipelineConfig* cfg = nullptr; /* num_steps/shift/cfg_scale/use_prefix_cache/seed */
+    int h_lat = 0;
+    int w_lat = 0;
+    unsigned long long n_lat = 0;
+    float* cond_dev = nullptr;
+    int cond_out_len = 0;
+    float* uncond_dev = nullptr;   /* NULL when cfg_scale <= 1.001f (no CFG branch) */
+    int uncond_out_len = 0;
+    const FditQwen21RefLatent* refs = nullptr; /* NULL when num_refs == 0 */
+    int num_refs = 0;
+    float* x_dev = nullptr;
+    float* v_cond_dev = nullptr;
+    float* v_uncond_dev = nullptr; /* NULL when no CFG branch */
+    FditQwen21BlockHookFn hook_fn = nullptr; /* W5c per-block hook (NULL => text-only step) */
+    void* hook_ctx = nullptr;
+    cudaStream_t stream = nullptr;
+};
+
+static int32_t denoise_flowmatch_item(const DenoiseJob& j) {
+    const FditQwen21PipelineConfig* cfg = j.cfg;
+
+    /* Deterministic Philox/Box-Muller N(0,1) initial noise x ~ N(0,1), shape [64, h/16, w/16].
+     * The full u64 seed reaches the kernel untouched; splitmix64 avalanches it into the key. */
+    launch_gauss(cfg->seed, j.x_dev, j.n_lat, j.stream);
+    if (cudaGetLastError() != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+
+    /* Shifted FlowMatch sigma schedule: t_i = 1 - i/N, sigma_i = shift*t/(1+(shift-1)*t). */
+    float sigmas[101]; /* num_steps <= 100 validated by callers => at most 101 entries */
+    for (int i = 0; i <= cfg->num_steps; ++i) {
+        sigmas[i] = fdit_qwen21_pipeline_sigma_at(i, cfg->num_steps, cfg->shift);
+    }
+
+    const float* last_txt = nullptr; /* prefix-cache reset tracker (context-switch aware) */
+
+    for (int i = 0; i < cfg->num_steps; ++i) {
+        FditQwen21StepInput in;
+        memset(&in, 0, sizeof(in));
+        in.x_64chw_dev = j.x_dev;
+        in.h_lat = j.h_lat;
+        in.w_lat = j.w_lat;
+        in.sigma = sigmas[i];
+        in.txt_bf16_or_f32_dev = j.cond_dev; /* TE emits F32 hidden states */
+        in.txt_len = j.cond_out_len;
+        in.txt_is_bf16 = 0;
+        in.refs = j.refs;
+        in.num_refs = j.num_refs;
+        in.reset_prefix_cache = (last_txt == j.cond_dev) ? 0 : 1; /* rebuild cache on context switch */
+        last_txt = j.cond_dev;
+        in.use_prefix_cache = cfg->use_prefix_cache;
+
+        /* Conditional branch carries the W5c hook (NULL when ctrl inactive => bit-identical
+         * to the frozen W5b call). The CFG uncond branch below stays text-only / hook-free. */
+        int32_t rc = fdit_qwen21_dit_forward_step_with_hook_f32(j.dit, &in, j.hook_fn, j.hook_ctx,
+                                                                j.v_cond_dev, j.stream);
+        if (rc != 0) return eng_rc(rc);
+
+        if (cfg->cfg_scale > 1.001f) {
+            /* The unconditional branch is a TEXT-ONLY encode: never splice reference latents or
+             * cond-derived slot indices into it (the next loop iteration rebuilds `in` fresh). */
+            in.refs = nullptr;
+            in.num_refs = 0;
+            in.txt_bf16_or_f32_dev = j.uncond_dev;
+            in.txt_len = j.uncond_out_len;
+            in.reset_prefix_cache = (last_txt == j.uncond_dev) ? 0 : 1;
+            last_txt = j.uncond_dev;
+            rc = fdit_qwen21_dit_forward_step_f32(j.dit, &in, j.v_uncond_dev, j.stream);
+            if (rc != 0) return eng_rc(rc);
+
+            const unsigned int blocks =
+                (unsigned int)std::min<unsigned long long>((j.n_lat + 255ull) / 256ull, 65535ull);
+            fdit_q21_w5b_cfg_combine_kernel<<<blocks, 256, 0, j.stream>>>(j.n_lat, j.v_cond_dev,
+                                                                          j.v_uncond_dev, cfg->cfg_scale);
+            if (cudaGetLastError() != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+        }
+
+        /* Euler FlowMatch update: dx = (sigma_{i+1} - sigma_i) * v with sigma decreasing 1 -> 0. */
+        const float coef = sigmas[i + 1] - sigmas[i];
+        const unsigned int blocks =
+            (unsigned int)std::min<unsigned long long>((j.n_lat + 255ull) / 256ull, 65535ull);
+        fdit_q21_w5b_euler_update_kernel<<<blocks, 256, 0, j.stream>>>(j.n_lat, j.x_dev, j.v_cond_dev, coef);
+        if (cudaGetLastError() != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+    }
+    return FDIT_QWEN21_PIPE_OK;
+}
+
 } /* namespace */
 
 /* ===================================================================== exports == */
 /* Linkage comes from the extern "C" declarations in the public header; FDIT_API visibility is
- * repeated on the definitions so nm -g shows exactly these two T symbols. */
+ * repeated on the definitions so nm -g shows exactly these four T symbols. */
 
 extern "C" FDIT_API void fdit_qwen21_pipeline_default_config(FditQwen21PipelineConfig* out_cfg) {
     if (!out_cfg) return;
@@ -700,68 +799,28 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_with_ctrl_f32(
             hook_ctx_arg = &w5c_args;
         }
 
-        /* Deterministic Philox/Box-Muller N(0,1) initial noise x ~ N(0,1), shape [64, h/16, w/16].
-         * The full u64 seed reaches the kernel untouched; splitmix64 avalanches it into the key. */
-        launch_gauss(cfg->seed, g.x_dev, n_lat, stream);
-        if (cudaGetLastError() != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
-
-        /* Shifted FlowMatch sigma schedule: t_i = 1 - i/N, sigma_i = shift*t/(1+(shift-1)*t). */
-        float sigmas[101]; /* num_steps <= 100 validated above => at most 101 entries */
-        for (int i = 0; i <= cfg->num_steps; ++i) {
-            sigmas[i] = fdit_qwen21_pipeline_sigma_at(i, cfg->num_steps, cfg->shift);
-        }
-
-        const FditQwen21RefLatent* refs_arg = (num_refs > 0) ? ref_arr : nullptr;
-        const float* last_txt = nullptr; /* prefix-cache reset tracker (context-switch aware) */
-
-        for (int i = 0; i < cfg->num_steps; ++i) {
-            FditQwen21StepInput in;
-            memset(&in, 0, sizeof(in));
-            in.x_64chw_dev = g.x_dev;
-            in.h_lat = h_lat;
-            in.w_lat = w_lat;
-            in.sigma = sigmas[i];
-            in.txt_bf16_or_f32_dev = g.cond_dev; /* TE emits F32 hidden states */
-            in.txt_len = cond_out_len;
-            in.txt_is_bf16 = 0;
-            in.refs = refs_arg;
-            in.num_refs = num_refs;
-            in.reset_prefix_cache = (last_txt == g.cond_dev) ? 0 : 1; /* rebuild cache on context switch */
-            last_txt = g.cond_dev;
-            in.use_prefix_cache = cfg->use_prefix_cache;
-
-            /* Conditional branch carries the W5c hook (NULL when ctrl inactive => bit-identical
-             * to the frozen W5b call). The CFG uncond branch below stays text-only / hook-free. */
-            rc = fdit_qwen21_dit_forward_step_with_hook_f32(g.dit, &in, hook_fn_arg, hook_ctx_arg,
-                                                            g.v_cond_dev, stream);
-            if (rc != 0) return eng_rc(rc);
-
-            if (do_cfg) {
-                /* The unconditional branch is a TEXT-ONLY encode: never splice reference latents or
-                 * cond-derived slot indices into it (the next loop iteration rebuilds `in` fresh). */
-                in.refs = nullptr;
-                in.num_refs = 0;
-                in.txt_bf16_or_f32_dev = g.uncond_dev;
-                in.txt_len = uncond_out_len;
-                in.reset_prefix_cache = (last_txt == g.uncond_dev) ? 0 : 1;
-                last_txt = g.uncond_dev;
-                rc = fdit_qwen21_dit_forward_step_f32(g.dit, &in, g.v_uncond_dev, stream);
-                if (rc != 0) return eng_rc(rc);
-
-                const unsigned int blocks =
-                    (unsigned int)std::min<unsigned long long>((n_lat + 255ull) / 256ull, 65535ull);
-                fdit_q21_w5b_cfg_combine_kernel<<<blocks, 256, 0, stream>>>(n_lat, g.v_cond_dev, g.v_uncond_dev,
-                                                                            cfg->cfg_scale);
-                if (cudaGetLastError() != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
-            }
-
-            /* Euler FlowMatch update: dx = (sigma_{i+1} - sigma_i) * v with sigma decreasing 1 -> 0. */
-            const float coef = sigmas[i + 1] - sigmas[i];
-            const unsigned int blocks =
-                (unsigned int)std::min<unsigned long long>((n_lat + 255ull) / 256ull, 65535ull);
-            fdit_q21_w5b_euler_update_kernel<<<blocks, 256, 0, stream>>>(n_lat, g.x_dev, g.v_cond_dev, coef);
-            if (cudaGetLastError() != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
-        }
+        /* FD-Q21-W7: ONE shared denoise loop for single AND batch runs (zero code divergence =>
+         * a batch item is bit-identical to its standalone run by construction). */
+        DenoiseJob job{};
+        job.dit = g.dit;
+        job.cfg = cfg;
+        job.h_lat = h_lat;
+        job.w_lat = w_lat;
+        job.n_lat = n_lat;
+        job.cond_dev = g.cond_dev;
+        job.cond_out_len = cond_out_len;
+        job.uncond_dev = g.uncond_dev;
+        job.uncond_out_len = uncond_out_len;
+        job.refs = (num_refs > 0) ? ref_arr : nullptr;
+        job.num_refs = num_refs;
+        job.x_dev = g.x_dev;
+        job.v_cond_dev = g.v_cond_dev;
+        job.v_uncond_dev = g.v_uncond_dev;
+        job.hook_fn = hook_fn_arg;
+        job.hook_ctx = hook_ctx_arg;
+        job.stream = stream;
+        const int32_t drc = denoise_flowmatch_item(job);
+        if (drc != FDIT_QWEN21_PIPE_OK) return drc;
 
         /* Settle the stream BEFORE any free: every velocity/x write must be complete so no in-flight
          * kernel can touch memory that fdit_qwen21_dit_free / cudaFree are about to release. */
@@ -804,6 +863,701 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_with_ctrl_f32(
 
         std::printf("[fdit-q21-w5b] stage4 decode: %.2f ms | E2E wall: %.2f ms (%dx%d, %d ch)\n", ms_since(t_stage),
                     ms_since(t_start), cfg->width, cfg->height, cfg->out_channels);
+    }
+
+    return FDIT_QWEN21_PIPE_OK; /* guard releases every remaining buffer => strictly 0 B leak */
+}
+
+/* ===================================================================== FD-Q21-W7 batch == */
+namespace {
+
+/* Zero-reload multi-image batch guard: owns engine handles + every cudaMalloc'd device buffer +
+ * LoRA-folded temp checkpoint paths; releases ALL of them on destruction (success OR error) after
+ * settling the caller stream => strictly 0 B VRAM/host leak on every path. Engine frees are NULL-safe. */
+struct BatchGuard {
+    cudaStream_t stream = nullptr;
+    FditQwen3VlTe* te = nullptr;            /* stage 1 (freed explicitly after all encodes)    */
+    FditQwen21Vae* vae = nullptr;           /* stage 2 and/or stage 4 slot                     */
+    FditQwen21Dit* dit = nullptr;           /* stage 3 (one resident load per LoRA group)      */
+    FditQwen21FunCtrl* fun_ctrl = nullptr;  /* stage 3 per-item control conditioning           */
+    std::vector<float*> owned;              /* every cudaMalloc'd device buffer                */
+    std::vector<std::string> temp_paths;    /* LoRA-folded temp checkpoints (removed on exit)  */
+
+    ~BatchGuard() {
+        /* Settle the caller stream first so no in-flight kernel can touch memory we release — this
+         * covers EVERY early-return/error path, not just the happy path. stream == nullptr means the
+         * DEFAULT stream: cudaStreamSynchronize(nullptr) settles the whole device, so ALWAYS sync
+         * (skipping it would free buffers while default-stream work may still be in flight). */
+        cudaStreamSynchronize(stream);
+        (void)cudaGetLastError();
+        if (fun_ctrl) { fdit_qwen21_fun_ctrl_free(fun_ctrl); fun_ctrl = nullptr; }
+        if (dit)      { fdit_qwen21_dit_free(dit);           dit = nullptr; }
+        if (vae)      { fdit_qwen21_vae_free(vae);           vae = nullptr; }
+        if (te)       { fdit_qwen3vl_te_free(te);            te = nullptr; }
+        for (float* p : owned) if (p) cudaFree(p);
+        owned.clear();
+        for (const std::string& s : temp_paths) if (!s.empty()) std::remove(s.c_str());
+        temp_paths.clear();
+    }
+
+    /* Guard-tracked allocation: EVERY cudaMalloc in the batch path goes through here so the
+     * destructor can release whatever survived an early error return (0 B leak on error paths). */
+    float* alloc(size_t bytes) {
+        float* p = nullptr;
+        if (bytes == 0 || cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
+        owned.push_back(p);
+        return p;
+    }
+
+    /* Explicit early free (idempotent / NULL-safe): keeps transient staging out of VRAM while big
+     * engines load. Nulls the tracked slot so the destructor never double-frees. Caller-owned
+     * pointers are NEVER passed here (only g.alloc results). */
+    void release(float* p) {
+        if (!p) return;
+        for (float*& q : owned) {
+            if (q == p) { cudaFree(q); q = nullptr; return; }
+        }
+    }
+};
+
+/* Per-item host staging produced by stages 1-3 and consumed by stages 3-4. All vectors are plain
+ * host memory (std::vector auto-cleans); device copies are transient and guard-tracked. */
+struct BatchItemState {
+    int h_lat = 0;
+    int w_lat = 0;
+    bool do_cfg = false;                  /* cfg_scale > 1.001f => uncond branch required */
+    /* Stage 1 outputs (host compact [out_len, 4096] TE hidden states): */
+    std::vector<float> cond_host;
+    int cond_out_len = 0;
+    std::vector<float> uncond_host;       /* empty when !do_cfg */
+    int uncond_out_len = 0;
+    int ref_slot_idx[4] = {0, 0, 0, 0};   /* TE image_slots[] -> DiT ref splice points */
+    /* Stage 2 outputs (host compact latents): */
+    int ref_rh[4] = {0, 0, 0, 0};
+    int ref_rw[4] = {0, 0, 0, 0};
+    std::vector<std::vector<float>> ref_lat_host; /* [r] => [64, rh, rw] CHW floats */
+    std::vector<float> ctrl_129_host;             /* [129, h_lat, w_lat]; empty iff no ctrl */
+    /* Stage 3 output: */
+    std::vector<float> latent_host;               /* [64, h_lat, w_lat] denoised latent */
+};
+
+/* One DiT residency group: items sharing the same effective load path (folded-LoRA temp per distinct
+ * lora_strength, raw checkpoint when no fold is needed) AND the same use_prefix_cache flag. The common
+ * batch case (all strengths equal) yields EXACTLY ONE group => fold ONCE + load DiT ONCE. */
+struct DiTGroup {
+    bool fold = false;             /* true => a folded temp checkpoint exists for lora_strength */
+    float lora_strength = 0.0f;    /* meaningful when fold == true */
+    int use_prefix_cache = 1;      /* frozen into the resident DiT config at load time */
+    std::vector<int> members;      /* item indices served by this single DiT load */
+};
+
+/* Hygiene #1/#2 helpers: host<->device moves ALWAYS go through cudaMalloc'd buffers with explicit
+ * sizeof(float)-multiplied byte counts — host std::vector::data() is never handed to a kernel. */
+static bool upload_floats(BatchGuard& g, const std::vector<float>& src, float** out_dev) {
+    const size_t n = src.size();
+    if (n == 0) { *out_dev = nullptr; return true; }
+    float* d = g.alloc(n * sizeof(float));   /* sizeof-multiplied byte count */
+    if (!d) return false;
+    if (cudaMemcpy(d, src.data(), n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        g.release(d);
+        return false;
+    }
+    *out_dev = d;
+    return true;
+}
+
+static bool download_floats(std::vector<float>& dst, const float* src, size_t n_floats) {
+    dst.resize(n_floats);
+    if (n_floats && cudaMemcpy(dst.data(), src, n_floats * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        dst.clear();
+        return false;
+    }
+    return true;
+}
+
+} /* namespace (batch helpers) */
+
+extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_batch_f32(
+    const FditQwen21PipelinePaths* paths,
+    const FditQwen21BatchItem* items,
+    int32_t num_items,
+    cudaStream_t stream) {
+
+    const auto t_start = Clock::now();
+
+    /* ---- Stage 0: strict upfront validation BEFORE any model load / CUDA work (pure host).
+     * Every failure returns FDIT_QWEN21_PIPE_ERR_ARG with 0 B VRAM allocated (no guard yet). ---- */
+    if (!paths || !items) return FDIT_QWEN21_PIPE_ERR_ARG;
+    if (num_items < 1 || num_items > 64) return FDIT_QWEN21_PIPE_ERR_ARG;
+    if (!paths->dit_path || !paths->te_path || !paths->vae_path) return FDIT_QWEN21_PIPE_ERR_ARG;
+
+    for (int32_t k = 0; k < num_items; ++k) {
+        const FditQwen21BatchItem& it = items[k];
+        if (!valid_cfg(it.cfg)) return FDIT_QWEN21_PIPE_ERR_ARG;            /* also rejects NULL cfg */
+        if (!it.cond_token_ids || it.cond_len <= 0) return FDIT_QWEN21_PIPE_ERR_ARG;
+        if (!it.out_img_hwc_ptr) return FDIT_QWEN21_PIPE_ERR_ARG;
+        if (it.reserved0 != 0) return FDIT_QWEN21_PIPE_ERR_ARG;
+        if (it.out_is_device != 0 && it.out_is_device != 1) return FDIT_QWEN21_PIPE_ERR_ARG;
+        if (it.cfg->cfg_scale > 1.001f && (!it.uncond_token_ids_opt || it.uncond_len <= 0))
+            return FDIT_QWEN21_PIPE_ERR_ARG;
+        if (it.num_refs < 0 || it.num_refs > 4) return FDIT_QWEN21_PIPE_ERR_ARG;
+        if (it.num_refs > 0 && !it.ref_images_opt) return FDIT_QWEN21_PIPE_ERR_ARG; /* NULL array guard */
+        for (int32_t r = 0; r < it.num_refs; ++r) {
+            const FditQwen21PipelineRefImage& ref = it.ref_images_opt[r];
+            if (!ref.rgb_hwc_ptr) return FDIT_QWEN21_PIPE_ERR_ARG;
+            if (ref.width <= 0 || (ref.width % 16) != 0) return FDIT_QWEN21_PIPE_ERR_ARG;
+            if (ref.height <= 0 || (ref.height % 16) != 0) return FDIT_QWEN21_PIPE_ERR_ARG;
+            if (ref.is_device != 0 && ref.is_device != 1) return FDIT_QWEN21_PIPE_ERR_ARG;
+        }
+        if (!ctrl_input_valid(it.ctrl_opt)) return FDIT_QWEN21_PIPE_ERR_ARG;
+        if (it.ctrl_opt && !paths->fun_ctrl_path_opt) return FDIT_QWEN21_PIPE_ERR_ARG;
+    }
+
+    BatchGuard g;
+    g.stream = stream;
+
+    std::vector<BatchItemState> st((size_t)num_items);
+    for (int32_t k = 0; k < num_items; ++k) {
+        st[(size_t)k].h_lat = items[k].cfg->height / 16;
+        st[(size_t)k].w_lat = items[k].cfg->width / 16;
+        st[(size_t)k].do_cfg = (items[k].cfg->cfg_scale > 1.001f);
+    }
+
+    /* ------------------------------------------------- Stage 1: TE encode ONCE for all -- */
+    {
+        const auto t_stage = Clock::now();
+        FditQwen3VlTeConfig tecfg;
+        fdit_qwen3vl_te_default_config(&tecfg);
+        int32_t rc = fdit_qwen3vl_te_load(paths->te_path, &tecfg, &g.te);
+        if (rc != 0) return eng_rc(rc);
+        if (!g.te) return FDIT_QWEN21_PIPE_INTERNAL;
+
+        for (int32_t k = 0; k < num_items; ++k) {
+            const FditQwen21BatchItem& it = items[k];
+            BatchItemState& s = st[(size_t)k];
+
+            /* Forward reference images verbatim (host-or-device per is_device; TE stages internally —
+             * the frozen W4 contract, identical to the standalone path). */
+            FditQwen3VlRefImage te_refs[4];
+            for (int32_t r = 0; r < it.num_refs; ++r) {
+                te_refs[r].rgb_hwc_host_or_dev = it.ref_images_opt[r].rgb_hwc_ptr;
+                te_refs[r].width = it.ref_images_opt[r].width;
+                te_refs[r].height = it.ref_images_opt[r].height;
+                te_refs[r].is_device = it.ref_images_opt[r].is_device;
+            }
+
+            /* Encode only strips/drops tokens => out_seq_len <= input len; +64 margin on capacity. */
+            const int cap = it.cond_len + 64;
+            float* cond_dev = g.alloc((size_t)cap * (size_t)FDIT_QWEN3VL_TE_HIDDEN_DIM * sizeof(float));
+            if (!cond_dev) return FDIT_QWEN21_PIPE_ERR_OOM;
+
+            FditQwen3VlEncodeOutput meta;
+            memset(&meta, 0, sizeof(meta));
+            rc = fdit_qwen3vl_te_encode_tokens_f32(g.te, it.cond_token_ids, it.cond_len,
+                                                   it.num_refs > 0 ? te_refs : nullptr, it.num_refs,
+                                                   cond_dev, cap, &meta, stream);
+            if (rc != 0) return eng_rc(rc);   /* guard releases cond_dev */
+            s.cond_out_len = meta.out_seq_len;
+            if (s.cond_out_len <= 0 || s.cond_out_len > cap) return FDIT_QWEN21_PIPE_INTERNAL;
+
+            /* keep_vision_tokens==0 drops every image span and records its surviving-output index in
+             * image_slots[] — exactly the DiT ref splice points. Demand one slot per supplied ref. */
+            if (it.num_refs > 0 && meta.num_image_slots != it.num_refs) return FDIT_QWEN21_PIPE_ERR_FORMAT;
+            for (int32_t r = 0; r < it.num_refs; ++r) s.ref_slot_idx[r] = meta.image_slots[r];
+
+            /* Settle FIRST so the encode kernels can no longer read the device buffer, THEN compact
+             * [out_len, 4096] F32 -> host staging (hygiene #2: sizeof-multiplied DtoH). */
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+            if (!download_floats(s.cond_host, cond_dev,
+                                 (size_t)s.cond_out_len * (size_t)FDIT_QWEN3VL_TE_HIDDEN_DIM))
+                return FDIT_QWEN21_PIPE_ERR_CUDA;
+            g.release(cond_dev);   /* device copy is transient: stage 3 re-uploads from host */
+
+            if (s.do_cfg) {
+                /* TEXT-ONLY unconditional encode sized from uncond_len — NOT from cond_len. */
+                const int cap_u = it.uncond_len + 64;
+                float* uncond_dev = g.alloc((size_t)cap_u * (size_t)FDIT_QWEN3VL_TE_HIDDEN_DIM * sizeof(float));
+                if (!uncond_dev) return FDIT_QWEN21_PIPE_ERR_OOM;
+                memset(&meta, 0, sizeof(meta));
+                rc = fdit_qwen3vl_te_encode_tokens_f32(g.te, it.uncond_token_ids_opt, it.uncond_len,
+                                                       nullptr, 0, uncond_dev, cap_u, &meta, stream);
+                if (rc != 0) return eng_rc(rc);
+                s.uncond_out_len = meta.out_seq_len;
+                if (s.uncond_out_len <= 0 || s.uncond_out_len > cap_u) return FDIT_QWEN21_PIPE_INTERNAL;
+                if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+                if (!download_floats(s.uncond_host, uncond_dev,
+                                     (size_t)s.uncond_out_len * (size_t)FDIT_QWEN3VL_TE_HIDDEN_DIM))
+                    return FDIT_QWEN21_PIPE_ERR_CUDA;
+                g.release(uncond_dev);
+            }
+        }
+
+        /* Settle the stream before releasing TE-owned buffers that encode kernels may still read. */
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+        fdit_qwen3vl_te_free(g.te); /* release the streamed TE COMPLETELY before Stage 2 */
+        g.te = nullptr;
+        std::printf("[fdit-q21-w7] stage1 TE encode x%d: %.2f ms\n", num_items, ms_since(t_stage));
+    }
+
+    /* ------------------------- Stage 2: VAE ref/ctrl encode ONCE (skipped for pure T2I) -- */
+    {
+        int first_need = -1;
+        for (int32_t k = 0; k < num_items; ++k) {
+            if (items[k].num_refs > 0 || items[k].ctrl_opt) { first_need = k; break; }
+        }
+        if (first_need < 0) {
+            std::printf("[fdit-q21-w7] stage2 skipped: pure T2I batch (no refs/ctrl)\n");
+        } else {
+            const auto t_stage = Clock::now();
+            FditQwen21VaeConfig vcfg;
+            fill_vae_cfg(&vcfg, items[(size_t)first_need].cfg); /* encode ignores tile/rgba knobs */
+            int32_t rc = fdit_qwen21_vae_load(paths->vae_path, &vcfg, &g.vae);
+            if (rc != 0) return eng_rc(rc);
+
+            for (int32_t k = 0; k < num_items; ++k) {
+                const FditQwen21BatchItem& it = items[k];
+                BatchItemState& s = st[(size_t)k];
+
+                /* ---- reference-image latents -> compact host [64, rh, rw] (~1 MiB each) ---- */
+                s.ref_lat_host.resize((size_t)it.num_refs);
+                for (int32_t r = 0; r < it.num_refs; ++r) {
+                    const FditQwen21PipelineRefImage& ref = it.ref_images_opt[r];
+                    const int rh = ref.height / 16;
+                    const int rw = ref.width / 16;
+                    s.ref_rh[r] = rh;
+                    s.ref_rw[r] = rw;
+
+                    /* Hygiene rule #1/#2: host pointers are staged HtoD with sizeof-multiplied counts —
+                     * never handed to a kernel directly. Device pointers are used as-is. */
+                    const float* img_dev = ref.rgb_hwc_ptr;
+                    float* staging = nullptr;
+                    if (!ref.is_device) {
+                        const size_t img_bytes = (size_t)ref.width * (size_t)ref.height * 3u * sizeof(float);
+                        staging = g.alloc(img_bytes);
+                        if (!staging) return FDIT_QWEN21_PIPE_ERR_OOM;
+                        if (cudaMemcpy(staging, ref.rgb_hwc_ptr, img_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                            return FDIT_QWEN21_PIPE_ERR_CUDA;
+                        img_dev = staging;
+                    }
+
+                    const unsigned long long n_ref_lat =
+                        64ull * (unsigned long long)rh * (unsigned long long)rw;
+                    float* lat = g.alloc((size_t)n_ref_lat * sizeof(float));
+                    if (!lat) return FDIT_QWEN21_PIPE_ERR_OOM;
+                    launch_poison(lat, n_ref_lat, stream); /* hygiene #3 */
+
+                    rc = fdit_qwen21_vae_encode_f32(g.vae, img_dev, ref.width, ref.height, 3, lat, stream);
+                    if (rc != 0) return eng_rc(rc);
+
+                    /* Settle so no in-flight kernel can read these buffers, download the compact latent
+                     * to host, THEN release both device copies (zero resident surplus into stage 3). */
+                    if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+                    if (!download_floats(s.ref_lat_host[(size_t)r], lat, (size_t)n_ref_lat))
+                        return FDIT_QWEN21_PIPE_ERR_CUDA;
+                    g.release(staging);
+                    g.release(lat);
+                }
+
+                /* ---- FD-Q21-W5c-equivalent: pack the live 129-ch ctrl conditioning to host ---- */
+                if (it.ctrl_opt) {
+                    const FditQwen21PipelineControlInput* c = it.ctrl_opt;
+                    const int CW = it.cfg->width, CHGT = it.cfg->height; /* source pixel dims == output dims */
+                    const size_t h_l = (size_t)s.h_lat, w_l = (size_t)s.w_lat;
+
+                    /* Hygiene #1/#2: host pointers staged HtoD into guard-owned buffers with
+                     * sizeof-multiplied byte counts; device pointers used as-is (never freed here).
+                     * Slots mirror the standalone ctrl_staging[3]: 0=src, 1=mask, 2=control rgb. */
+                    const float* cdev[3] = {nullptr, nullptr, nullptr};
+                    float* cowned[3] = {nullptr, nullptr, nullptr};
+                    auto stage_rgb = [&](const float* p, int is_device, size_t n_floats, int slot) -> bool {
+                        if (is_device) { cdev[slot] = p; return true; }
+                        float* d = g.alloc(n_floats * sizeof(float));
+                        if (!d) return false;
+                        if (cudaMemcpy(d, p, n_floats * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                            g.release(d);
+                            return false;
+                        }
+                        cdev[slot] = d;
+                        cowned[slot] = d;
+                        return true;
+                    };
+
+                    const bool has_inpaint = (c->inpaint_src_rgb_opt != nullptr);
+                    if (has_inpaint) {
+                        if (!stage_rgb(c->inpaint_src_rgb_opt, c->is_device,
+                                       (size_t)CW * (size_t)CHGT * 3u, 0)) return FDIT_QWEN21_PIPE_ERR_OOM;
+                        if (!stage_rgb(c->inpaint_mask_hw_opt, c->is_device,
+                                       (size_t)CW * (size_t)CHGT, 1)) return FDIT_QWEN21_PIPE_ERR_OOM;
+                    }
+                    if (c->control_rgb_opt) {
+                        if (!stage_rgb(c->control_rgb_opt, c->is_device,
+                                       (size_t)CW * (size_t)CHGT * 3u, 2)) return FDIT_QWEN21_PIPE_ERR_OOM;
+                    }
+
+                    const size_t keep_bytes = h_l * w_l * sizeof(float);
+                    const size_t rgb_bytes = (size_t)CW * (size_t)CHGT * 3u * sizeof(float);
+                    const size_t lat64_bytes = 64ull * h_l * w_l * sizeof(float);
+                    float* inpaint_rgb = g.alloc(rgb_bytes);
+                    float* keep_lat    = g.alloc(keep_bytes);
+                    float* inpaint_64  = g.alloc(lat64_bytes);
+                    float* ctrl_64     = cdev[2] ? g.alloc(lat64_bytes) : nullptr;
+                    float* ctrl_129    = g.alloc(129ull * h_l * w_l * sizeof(float));
+                    if (!inpaint_rgb || !keep_lat || !inpaint_64 || !ctrl_129 || (cdev[2] && !ctrl_64))
+                        return FDIT_QWEN21_PIPE_ERR_OOM; /* guard frees whatever got allocated */
+
+                    /* Hygiene #3: poison every device output buffer before use. */
+                    launch_poison(keep_lat, h_l * w_l, stream);
+                    launch_poison(inpaint_64, 64ull * h_l * w_l, stream);
+                    if (ctrl_64) launch_poison(ctrl_64, 64ull * h_l * w_l, stream);
+                    launch_poison(ctrl_129, 129ull * h_l * w_l, stream);
+
+                    int32_t crc;
+                    if (has_inpaint) {
+                        crc = fdit_qwen21_fun_ctrl_prepare_inpaint_image_f32(cdev[0], cdev[1], CW, CHGT,
+                                                                             inpaint_rgb, keep_lat,
+                                                                             (int)h_l, (int)w_l, stream);
+                        if (crc != 0) return eng_rc(crc);
+                        crc = fdit_qwen21_vae_encode_f32(g.vae, inpaint_rgb, CW, CHGT, 3, inpaint_64, stream);
+                        if (crc != 0) return eng_rc(crc);
+                    } else {
+                        if (cudaMemsetAsync(keep_lat, 0, keep_bytes, stream) != cudaSuccess)
+                            return FDIT_QWEN21_PIPE_ERR_CUDA;
+                        if (cudaMemsetAsync(inpaint_64, 0, lat64_bytes, stream) != cudaSuccess)
+                            return FDIT_QWEN21_PIPE_ERR_CUDA;
+                    }
+                    if (cdev[2]) {
+                        crc = fdit_qwen21_vae_encode_f32(g.vae, cdev[2], CW, CHGT, 3, ctrl_64, stream);
+                        if (crc != 0) return eng_rc(crc);
+                    } else {
+                        ctrl_64 = nullptr;   /* pack_129 treats a NULL control plane as an exact zero plane */
+                    }
+                    crc = fdit_qwen21_fun_ctrl_pack_129_f32(ctrl_64, keep_lat, inpaint_64,
+                                                            (int)h_l, (int)w_l, ctrl_129, stream);
+                    if (crc != 0) return eng_rc(crc);
+
+                    /* Settle BEFORE releasing temps / downloading: no in-flight kernel can touch them. */
+                    if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+                    if (!download_floats(s.ctrl_129_host, ctrl_129, 129ull * h_l * w_l))
+                        return FDIT_QWEN21_PIPE_ERR_CUDA;
+
+                    /* Every temporary + host staging copy is freed BEFORE the VAE unloads. */
+                    g.release(inpaint_rgb); g.release(keep_lat); g.release(inpaint_64);
+                    g.release(ctrl_64);     g.release(ctrl_129);
+                    for (int i = 0; i < 3; ++i) g.release(cowned[i]);
+                }
+            }
+
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+            fdit_qwen21_vae_free(g.vae); /* release the VAE COMPLETELY before Stage 3 */
+            g.vae = nullptr;
+            std::printf("[fdit-q21-w7] stage2 ref+ctrl encode: %.2f ms\n", ms_since(t_stage));
+        }
+    }
+
+    /* ------------------------------------- Stage 3: DiT denoise ONCE per LoRA group -- */
+    {
+        const auto t_stage = Clock::now();
+
+        /* FunCtrl residency cache: items sharing identical (strength, start_percent, end_percent)
+         * reuse ONE resident load instead of reloading per item; freed COMPLETELY after the last
+         * group below, before Stage 4 reloads the VAE (sentinels force the first load). */
+        float fc_key_strength = -1e30f, fc_key_start = -1e30f, fc_key_end = -1e30f;
+
+        /* Group items by effective DiT load config: folded-LoRA temp per distinct lora_strength
+         * (+ use_prefix_cache frozen into the resident config). Common case => ONE group => fold
+         * ONCE + load DiT ONCE for the whole batch. */
+        std::vector<DiTGroup> groups;
+        for (int32_t k = 0; k < num_items; ++k) {
+            const FditQwen21PipelineConfig* c = items[k].cfg;
+            const bool fold_k = (paths->lora_path_opt != nullptr && fabsf(c->lora_strength) > 1e-6f);
+            DiTGroup* grp = nullptr;
+            for (DiTGroup& cand : groups) {
+                if (cand.fold == fold_k && cand.use_prefix_cache == c->use_prefix_cache &&
+                    (!fold_k || cand.lora_strength == c->lora_strength)) { grp = &cand; break; }
+            }
+            if (!grp) {
+                groups.push_back(DiTGroup());
+                grp = &groups.back();
+                grp->fold = fold_k;
+                grp->lora_strength = c->lora_strength;
+                grp->use_prefix_cache = c->use_prefix_cache;
+            }
+            grp->members.push_back(k);
+        }
+
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            const DiTGroup& grp = groups[gi];
+
+            /* Optional W5a LoRA: fold ONCE per distinct strength into an atomic temp checkpoint and
+             * load THAT. Never fails silently — fold errors propagate with stats. */
+            const char* dit_load_path = paths->dit_path;
+            std::string folded_tmp;   /* stable storage outliving the load call below */
+            if (grp.fold) {
+                folded_tmp = std::string(paths->dit_path) + ".q21w7.lora-folded." +
+                             std::to_string((long)gi) + ".tmp";
+                FditLoraFoldOptions opts;
+                fdit_lora_fold_options_default(&opts); /* deterministic per-key CRC32 seeding (seed=0) */
+                const char* lora_paths[1] = {paths->lora_path_opt};
+                const float lora_strengths[1] = {grp.lora_strength};
+                FditLoraFoldStats stats;
+                memset(&stats, 0, sizeof(stats));
+                /* Track the temp path BEFORE folding so a partially written checkpoint is removed on
+                 * EVERY exit path (fold failure included — the guard deletes it in its destructor). */
+                g.temp_paths.push_back(folded_tmp);
+                const int32_t frc = fdit_lora_fold_convrot(paths->dit_path, lora_paths, lora_strengths, 1,
+                                                           folded_tmp.c_str(), &opts, nullptr, nullptr,
+                                                           &stats);
+                if (frc != FDIT_LORA_OK) {
+                    std::fprintf(stderr, "[fdit-q21-w7] LoRA fold failed (%d): %s\n", frc, stats.error_msg);
+                    return eng_rc(frc);   /* guard removes any partially written temp file */
+                }
+                dit_load_path = folded_tmp.c_str();
+                std::printf("[fdit-q21-w7] LoRA folded (strength=%.3f): %.2f ms (%d mapped, %d i8 layers)\n",
+                            grp.lora_strength, stats.elapsed_ms, stats.mapped_count, stats.i8_layers_folded);
+            }
+
+            FditQwen21DitConfig dcfg;
+            fdit_qwen21_dit_default_config(&dcfg);
+            dcfg.use_prefix_kv_cache = grp.use_prefix_cache; /* turbo auto-detected from checkpoint keys */
+            int32_t rc = fdit_qwen21_dit_load(dit_load_path, &dcfg, &g.dit);
+            if (rc != 0) return eng_rc(rc);
+
+            for (size_t mi = 0; mi < grp.members.size(); ++mi) {
+                const int32_t k = grp.members[mi];
+                const FditQwen21BatchItem& it = items[k];
+                BatchItemState& s = st[(size_t)k];
+                const int h_lat = s.h_lat, w_lat = s.w_lat;
+                const unsigned long long n_lat =
+                    64ull * (unsigned long long)h_lat * (unsigned long long)w_lat;
+
+                /* 100% item independence: drop ANY prefix-cache state left by the previous item. */
+                fdit_qwen21_dit_clear_prefix_cache(g.dit);
+
+                /* Upload this item's host-staged context/refs to fresh device buffers. */
+                float* cond_dev = nullptr;
+                float* uncond_dev = nullptr;
+                if (!upload_floats(g, s.cond_host, &cond_dev)) return FDIT_QWEN21_PIPE_ERR_OOM;
+                if (s.do_cfg && !upload_floats(g, s.uncond_host, &uncond_dev)) return FDIT_QWEN21_PIPE_ERR_OOM;
+
+                FditQwen21RefLatent ref_arr[4];
+                float* ref_lat_dev[4] = {nullptr, nullptr, nullptr, nullptr};
+                for (int32_t r = 0; r < it.num_refs; ++r) {
+                    float* rl = nullptr;
+                    if (!upload_floats(g, s.ref_lat_host[(size_t)r], &rl)) return FDIT_QWEN21_PIPE_ERR_OOM;
+                    ref_lat_dev[r] = rl;
+                    ref_arr[r].latent_64chw_dev = rl;
+                    ref_arr[r].h_lat = s.ref_rh[r];
+                    ref_arr[r].w_lat = s.ref_rw[r];
+                    ref_arr[r].slot_idx = s.ref_slot_idx[r]; /* TE-recorded splice point */
+                }
+
+                /* Allocate + poison (hygiene #3) the running latent and velocity buffers. */
+                const size_t lat_bytes = (size_t)n_lat * sizeof(float);
+                float* x_dev = g.alloc(lat_bytes);
+                float* v_cond_dev = g.alloc(lat_bytes);
+                float* v_uncond_dev = s.do_cfg ? g.alloc(lat_bytes) : nullptr;
+                if (!x_dev || !v_cond_dev || (s.do_cfg && !v_uncond_dev)) return FDIT_QWEN21_PIPE_ERR_OOM;
+                launch_poison(x_dev, n_lat, stream);
+                launch_poison(v_cond_dev, n_lat, stream);
+                if (s.do_cfg) launch_poison(v_uncond_dev, n_lat, stream);
+
+                /* FD-Q21-W5c-equivalent live FunControlNet injection setup for THIS item. */
+                FditQwen21BlockHookFn hook_fn_arg = nullptr;
+                void* hook_ctx_arg = nullptr;
+                W5cHookArgs w5c_args;
+                memset(&w5c_args, 0, sizeof(w5c_args));
+                float *ctrl_chw_dev = nullptr, *ctrl_tok_dev = nullptr, *ctrl_cstate_dev = nullptr;
+                if (it.ctrl_opt) {   /* fun_ctrl_path_opt presence validated upfront in stage 0 */
+                    FditQwen21FunCtrlConfig fcfg;
+                    fdit_qwen21_fun_ctrl_default_config(&fcfg);
+                    fcfg.stream_blocks_low_vram = 1;              /* ~254-420 MiB streamed VRAM budget */
+                    fcfg.strength = it.cfg->ctrl_strength;
+                    fcfg.start_percent = it.ctrl_opt->start_percent;
+                    fcfg.end_percent = it.ctrl_opt->end_percent;
+                    const bool fc_reuse = (g.fun_ctrl != nullptr &&
+                                           fc_key_strength == fcfg.strength &&
+                                           fc_key_start == fcfg.start_percent &&
+                                           fc_key_end == fcfg.end_percent);
+                    if (!fc_reuse) {
+                        if (g.fun_ctrl) { fdit_qwen21_fun_ctrl_free(g.fun_ctrl); g.fun_ctrl = nullptr; }
+                        int32_t crc = fdit_qwen21_fun_ctrl_load(paths->fun_ctrl_path_opt, &fcfg, &g.fun_ctrl);
+                        if (crc != 0) return eng_rc(crc);
+                        fc_key_strength = fcfg.strength;
+                        fc_key_start = fcfg.start_percent;
+                        fc_key_end = fcfg.end_percent;
+                    }
+
+                    long ref_tokens = 0;
+                    for (int32_t r = 0; r < it.num_refs; ++r) {
+                        ref_tokens += static_cast<long>(s.ref_rh[r]) * static_cast<long>(s.ref_rw[r]);
+                    }
+                    const long hw_l = static_cast<long>(h_lat) * static_cast<long>(w_lat);
+                    const long total_len = static_cast<long>(s.cond_out_len) + ref_tokens + hw_l;
+                    const long prefix_len = total_len - hw_l;   /* == cond_out_len + ref_tokens */
+
+                    if (!upload_floats(g, s.ctrl_129_host, &ctrl_chw_dev)) return FDIT_QWEN21_PIPE_ERR_OOM;
+                    ctrl_tok_dev = g.alloc((size_t)total_len * 129u * sizeof(float));
+                    ctrl_cstate_dev = g.alloc((size_t)total_len * 4096u * sizeof(float));
+                    if (!ctrl_tok_dev || !ctrl_cstate_dev) return FDIT_QWEN21_PIPE_ERR_OOM;
+                    launch_poison(ctrl_tok_dev,
+                                  (unsigned long long)((size_t)total_len * 129u), stream);
+                    launch_poison(ctrl_cstate_dev,
+                                  (unsigned long long)((size_t)total_len * 4096u), stream);
+                    fdit_q21_w5c_scatter_ctrl_kernel<<<static_cast<unsigned>(total_len), 128, 0, stream>>>(
+                        ctrl_chw_dev, ctrl_tok_dev, static_cast<int>(prefix_len), static_cast<int>(hw_l));
+                    if (cudaGetLastError() != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+
+                    w5c_args.fun_ctrl = g.fun_ctrl;
+                    w5c_args.ctrl_129_tok_dev = ctrl_tok_dev;
+                    w5c_args.c_state_dev = ctrl_cstate_dev;
+                    w5c_args.sigma_low = 1.0f - it.ctrl_opt->end_percent;
+                    w5c_args.sigma_high = 1.0f - it.ctrl_opt->start_percent;
+                    hook_fn_arg = fdit_q21_w5c_fun_ctrl_hook;
+                    hook_ctx_arg = &w5c_args;   /* lives until end of this item iteration */
+                }
+
+                /* THE shared denoise loop — bit-identical to standalone by construction. */
+                DenoiseJob job{};
+                job.dit = g.dit;
+                job.cfg = it.cfg;
+                job.h_lat = h_lat;
+                job.w_lat = w_lat;
+                job.n_lat = n_lat;
+                job.cond_dev = cond_dev;
+                job.cond_out_len = s.cond_out_len;
+                job.uncond_dev = uncond_dev;
+                job.uncond_out_len = s.uncond_out_len;
+                job.refs = (it.num_refs > 0) ? ref_arr : nullptr;
+                job.num_refs = it.num_refs;
+                job.x_dev = x_dev;
+                job.v_cond_dev = v_cond_dev;
+                job.v_uncond_dev = v_uncond_dev;
+                job.hook_fn = hook_fn_arg;
+                job.hook_ctx = hook_ctx_arg;
+                job.stream = stream;
+                const int32_t drc = denoise_flowmatch_item(job);
+                if (drc != FDIT_QWEN21_PIPE_OK) return drc;
+
+                /* Settle BEFORE download/release so no in-flight kernel can touch freed memory. */
+                if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+                if (cudaGetLastError() != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+
+                /* Stage the final denoised latent [64, h_lat, w_lat] to host (~1 MiB per image). */
+                if (!download_floats(s.latent_host, x_dev, (size_t)n_lat)) return FDIT_QWEN21_PIPE_ERR_CUDA;
+
+                /* Free item k's device scratch completely before the next item (FunCtrl stays
+                 * cached across equal-parameter items; released after the last group below). */
+                g.release(cond_dev); g.release(uncond_dev);
+                for (int32_t r = 0; r < it.num_refs; ++r) g.release(ref_lat_dev[r]);
+                g.release(x_dev); g.release(v_cond_dev); g.release(v_uncond_dev);
+                g.release(ctrl_chw_dev); g.release(ctrl_tok_dev); g.release(ctrl_cstate_dev);
+
+                std::printf("[fdit-q21-w7] stage3 item %d/%d denoised: %d steps%s\n", k + 1, num_items,
+                            it.cfg->num_steps, s.do_cfg ? ", CFG" : "");
+            }
+
+            /* Settle + release the resident DiT COMPLETELY before Stage 4 reloads the VAE. */
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+            fdit_qwen21_dit_free(g.dit);
+            g.dit = nullptr;
+        }
+
+        /* Release the cached FunCtrl COMPLETELY before Stage 4 reloads the VAE. */
+        if (g.fun_ctrl) { fdit_qwen21_fun_ctrl_free(g.fun_ctrl); g.fun_ctrl = nullptr; }
+
+        std::printf("[fdit-q21-w7] stage3 denoise (%zu LoRA group%s): %.2f ms\n", groups.size(),
+                    groups.size() == 1 ? "" : "s", ms_since(t_stage));
+    }
+
+    /* ------------------------------------- Stage 4: VAE texture-fix decode ONCE -- */
+    {
+        const auto t_stage = Clock::now();
+        int32_t cur_tile = -1;   /* decode-relevant knobs of the currently resident VAE config */
+        int32_t cur_rgba = -1;   /* (-1 sentinels force the first load) */
+
+        for (int32_t k = 0; k < num_items; ++k) {
+            const FditQwen21BatchItem& it = items[k];
+            BatchItemState& s = st[(size_t)k];
+
+            FditQwen21VaeConfig vcfg;
+            fill_vae_cfg(&vcfg, it.cfg);
+            /* Common case: ONE resident VAE serves every item. If a later item requests different
+             * decode-relevant knobs (tile size / RGBA output), free + reload once for that config —
+             * strict per-item parity with standalone runs is preserved either way. */
+            if (!g.vae || vcfg.tile_size_px != cur_tile || vcfg.output_rgba != cur_rgba) {
+                if (g.vae) {
+                    if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+                    fdit_qwen21_vae_free(g.vae);
+                    g.vae = nullptr;
+                }
+                int32_t rc = fdit_qwen21_vae_load(paths->vae_path, &vcfg, &g.vae);
+                if (rc != 0) return eng_rc(rc);
+                cur_tile = vcfg.tile_size_px;
+                cur_rgba = vcfg.output_rgba;
+            }
+
+            const int h_lat = s.h_lat, w_lat = s.w_lat;
+            const unsigned long long n_lat =
+                64ull * (unsigned long long)h_lat * (unsigned long long)w_lat;
+
+            /* Upload the host-staged denoised latent into a fresh poisoned device buffer. */
+            float* lat_dev = g.alloc((size_t)n_lat * sizeof(float));
+            if (!lat_dev) return FDIT_QWEN21_PIPE_ERR_OOM;
+            launch_poison(lat_dev, n_lat, stream); /* hygiene #3 */
+            /* Same-stream ordering: the H2D upload rides `stream` right behind the poison kernel —
+             * a synchronous stream-0 cudaMemcpy here would race the queued poison writes. */
+            if (cudaMemcpyAsync(lat_dev, s.latent_host.data(), (size_t)n_lat * sizeof(float),
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                g.release(lat_dev);
+                return FDIT_QWEN21_PIPE_ERR_CUDA;
+            }
+
+            const int OW = it.cfg->width, OH = it.cfg->height;   /* == w_lat*16, h_lat*16 */
+            const size_t n_out = (size_t)OW * (size_t)OH * (size_t)it.cfg->out_channels;
+
+            int32_t rc;
+            if (it.out_is_device == 1) {
+                /* Caller-owned DEVICE buffer: decode straight into it (identical to standalone). */
+                rc = fdit_qwen21_vae_decode_f32(g.vae, lat_dev, h_lat, w_lat, it.out_img_hwc_ptr,
+                                                it.cfg->out_channels, stream);
+                if (rc != 0) { g.release(lat_dev); return eng_rc(rc); }
+            } else {
+                /* HOST buffer: decode into an internal poisoned device buffer, then D2H with
+                 * sizeof-multiplied byte counts + settle (hygiene #1/#2). */
+                float* out_dev = g.alloc(n_out * sizeof(float));
+                if (!out_dev) { g.release(lat_dev); return FDIT_QWEN21_PIPE_ERR_OOM; }
+                launch_poison(out_dev, n_out, stream); /* hygiene #3 */
+                rc = fdit_qwen21_vae_decode_f32(g.vae, lat_dev, h_lat, w_lat, out_dev,
+                                                it.cfg->out_channels, stream);
+                if (rc != 0) { g.release(lat_dev); g.release(out_dev); return eng_rc(rc); }
+                if (cudaMemcpyAsync(it.out_img_hwc_ptr, out_dev, n_out * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+                    g.release(lat_dev); g.release(out_dev);
+                    return FDIT_QWEN21_PIPE_ERR_CUDA;
+                }
+                if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                    g.release(lat_dev); g.release(out_dev);
+                    return FDIT_QWEN21_PIPE_ERR_CUDA;
+                }
+                g.release(out_dev);
+            }
+
+            if (cudaStreamSynchronize(stream) != cudaSuccess) { g.release(lat_dev); return FDIT_QWEN21_PIPE_ERR_CUDA; }
+            g.release(lat_dev);   /* free item k's decode scratch before the next item */
+
+            std::printf("[fdit-q21-w7] stage4 item %d/%d decoded (%dx%d ch=%d%s)\n", k + 1, num_items, OW, OH,
+                        it.cfg->out_channels, it.out_is_device ? ", dev-out" : ", host-out");
+        }
+
+        fdit_qwen21_vae_free(g.vae); /* release the VAE completely after the last decode */
+        g.vae = nullptr;
+
+        /* Make every output complete + error-free for the caller before handing back control. */
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+        if (cudaGetLastError() != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+
+        std::printf("[fdit-q21-w7] stage4 decode x%d: %.2f ms | BATCH wall: %.2f s\n", num_items,
+                    ms_since(t_stage), ms_since(t_start) / 1000.0);
     }
 
     return FDIT_QWEN21_PIPE_OK; /* guard releases every remaining buffer => strictly 0 B leak */

@@ -178,6 +178,48 @@ FDIT_API int32_t fdit_qwen21_pipeline_run_with_ctrl_f32(
     float* out_img_hwc_dev,
     cudaStream_t stream);
 
+/* ---- FD-Q21-W7 — Zero-Reload 4-Stage Batch Choreography ----
+ * One job inside a zero-reload multi-image batch. Every field is validated upfront by
+ * fdit_qwen21_pipeline_run_batch_f32 BEFORE any model load / CUDA work (pure host checks;
+ * failures return FDIT_QWEN21_PIPE_ERR_ARG with 0 B VRAM allocated). Natural layout on 64-bit:
+ * 8 pointer fields (8 B each) + 5 x int32 scalars packed into the pointer alignment padding =>
+ * sizeof == 80, alignof == 8 (first member is a pointer). */
+typedef struct FditQwen21BatchItem {
+    const FditQwen21PipelineConfig* cfg;               /* required: per-item width/height/steps/seed/cfg/etc. */
+    const int32_t* cond_token_ids;                     /* required: host int32 Qwen3-VL token IDs */
+    int32_t cond_len;                                  /* > 0 */
+    const int32_t* uncond_token_ids_opt;               /* required iff cfg->cfg_scale > 1.001f */
+    int32_t uncond_len;                                /* >= 0 */
+    const FditQwen21PipelineRefImage* ref_images_opt;  /* 0..4 edit reference images */
+    int32_t num_refs;                                  /* [0..4] */
+    const FditQwen21PipelineControlInput* ctrl_opt;    /* optional FunControlNet inpaint/control input */
+    float* out_img_hwc_ptr;                            /* required: [height, width, out_channels] F32 [0,1] */
+    int32_t out_is_device;                             /* 0 = host float* buffer, 1 = CUDA device float* buffer */
+    int32_t reserved0;                                 /* must be 0 */
+} FditQwen21BatchItem;
+
+/* Run num_items (1..64) jobs sharing `paths` with ZERO redundant engine reloads:
+ *   Stage 1: load W4 Qwen3-VL TE ONCE -> encode all items' cond (+uncond) to host staging -> free TE.
+ *   Stage 2: if any item has refs or ctrl, load W1 VAE ONCE -> encode all items' refs + ctrl_129 to
+ *            host -> free VAE (skipped completely for pure T2I batches).
+ *   Stage 3: fold optional W5a LoRA ONCE per distinct lora_strength (all-equal strengths => ONE temp
+ *            checkpoint), load W2 7B DiT ONCE per group (+ optional W3b FunCtrl ONCE per ctrl item),
+ *            denoise all items (clearing prefix cache between items for 100% independence!) -> stage
+ *            latents to host -> free DiT & FunCtrl.
+ *   Stage 4: load W1 Texture-Fix VAE ONCE -> decode all items -> write to out_img_hwc_ptr (D2H if
+ *            !out_is_device) -> free VAE.
+ * Guarantees: each item's output is bit-identical to standalone run_with_ctrl_f32 (same
+ * seed/cfg/refs), peak VRAM <= 8.5 GiB on a 16GB GPU, strictly 0 B VRAM leak on success & error
+ * paths (RAII guard releases every engine handle / device buffer / temp checkpoint on EVERY path).
+ * All argument validation happens before ANY load: NULL paths/items, num_items outside [1..64],
+ * NULL cfg/cond_token_ids/out_img_hwc_ptr, reserved0 != 0, out_is_device not in {0,1}, invalid
+ * cfg/refs/ctrl_opt all return FDIT_QWEN21_PIPE_ERR_ARG with 0 B VRAM allocated. */
+FDIT_API int32_t fdit_qwen21_pipeline_run_batch_f32(
+    const FditQwen21PipelinePaths* paths,
+    const FditQwen21BatchItem* items,
+    int32_t num_items,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 } /* extern "C" */
 
@@ -187,12 +229,28 @@ static_assert(offsetof(FditQwen21PipelineConfig, seed) == 32, "seed must start a
 static_assert(alignof(FditQwen21PipelineConfig) == 8, "FditQwen21PipelineConfig must have uint64_t 8-byte alignment");
 static_assert(sizeof(FditQwen21PipelineControlInput) == 48, "FditQwen21PipelineControlInput must be 48 bytes");
 static_assert(offsetof(FditQwen21PipelineControlInput, reserved) == 36, "reserved must start at offset 36");
+/* FD-Q21-W7 batch item: 8 pointers + 5 int32 scalars folded into pointer padding => 80 B / align 8. */
+static_assert(sizeof(FditQwen21BatchItem) == 80, "FditQwen21BatchItem must be 80 bytes");
+static_assert(alignof(FditQwen21BatchItem) == 8, "FditQwen21BatchItem must have 8-byte natural alignment");
+static_assert(offsetof(FditQwen21BatchItem, cond_len) == 16, "cond_len must start at offset 16");
+static_assert(offsetof(FditQwen21BatchItem, uncond_token_ids_opt) == 24, "uncond_token_ids_opt must start at offset 24");
+static_assert(offsetof(FditQwen21BatchItem, ref_images_opt) == 40, "ref_images_opt must start at offset 40");
+static_assert(offsetof(FditQwen21BatchItem, ctrl_opt) == 56, "ctrl_opt must start at offset 56");
+static_assert(offsetof(FditQwen21BatchItem, out_img_hwc_ptr) == 64, "out_img_hwc_ptr must start at offset 64");
+static_assert(offsetof(FditQwen21BatchItem, reserved0) == 76, "reserved0 must start at offset 76");
 #else /* !__cplusplus — strict C11 checks */
 _Static_assert(sizeof(FditQwen21PipelineConfig) == 64, "FditQwen21PipelineConfig must be 64 bytes");
 _Static_assert(offsetof(FditQwen21PipelineConfig, seed) == 32, "seed must start at offset 32 (8-byte aligned)");
 _Static_assert(sizeof(FditQwen21PipelineControlInput) == 48, "FditQwen21PipelineControlInput must be 48 bytes");
 #if !defined(_MSC_VER)
 _Static_assert(_Alignof(FditQwen21PipelineConfig) == 8, "FditQwen21PipelineConfig must have uint64_t 8-byte alignment");
+#endif
+/* FD-Q21-W7 batch item layout guards (C11). */
+_Static_assert(sizeof(FditQwen21BatchItem) == 80, "FditQwen21BatchItem must be 80 bytes");
+_Static_assert(offsetof(FditQwen21BatchItem, cond_len) == 16, "cond_len must start at offset 16");
+_Static_assert(offsetof(FditQwen21BatchItem, uncond_token_ids_opt) == 24, "uncond_token_ids_opt must start at offset 24");
+#if !defined(_MSC_VER)
+_Static_assert(_Alignof(FditQwen21BatchItem) == 8, "FditQwen21BatchItem must have 8-byte natural alignment");
 #endif
 #endif /* __cplusplus */
 

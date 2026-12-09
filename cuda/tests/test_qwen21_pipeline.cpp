@@ -896,10 +896,388 @@ static bool test_w5c_live_e2e() {
     return true;
 }
 
+/* ------------------------------- 10. FD-Q21-W7 zero-reload batch choreography -- */
+
+/* Host-side analog of verify_output_pixels: every element finite via std::isnan (hygiene #5),
+ * within [0,1], population std > thresh. No device memory touched here at all. */
+static bool verify_host_pixels(const std::vector<float>& v, int w_px, int h_px, int channels,
+                               float std_thresh, const char* tag) {
+    const size_t n = (size_t)w_px * (size_t)h_px * (size_t)channels;
+    if (v.size() != n) {
+        std::printf("  FAIL %s: host buffer size %zu != expected %zu\n", tag, v.size(), n);
+        ++g_fail;
+        return false;
+    }
+    double sum = 0.0, sum2 = 0.0;
+    bool all_ok = true;
+    for (size_t i = 0; i < n; ++i) {
+        const float x = v[i];
+        if (std::isnan(x)) { all_ok = false; break; }          /* hygiene #5: std::isnan only */
+        if (!(x >= 0.0f && x <= 1.0f)) { all_ok = false; break; }
+        sum += (double)x;
+        sum2 += (double)x * (double)x;
+    }
+    if (!all_ok) {
+        std::printf("  FAIL %s: non-finite or out-of-[0,1] pixel found\n", tag);
+        ++g_fail;
+        return false;
+    }
+    const double mean = sum / (double)n;
+    const double var = sum2 / (double)n - mean * mean;
+    const double stddev = (var > 0.0) ? std::sqrt(var) : 0.0;
+    std::printf("  %s: %zu px ch=%d mean=%.4f std=%.4f\n", tag, n, channels, mean, stddev);
+    if (!(stddev > (double)std_thresh)) {
+        std::printf("  FAIL %s: degenerate output (std %.4f <= %.4f)\n", tag, stddev, (double)std_thresh);
+        ++g_fail;
+        return false;
+    }
+    return true;
+}
+
+static bool test_w7_batch() {
+    std::printf("[10] FD-Q21-W7 Zero-Reload 4-Stage Batch Choreography\n");
+
+    /* ABI layout probe (the compile-time static_asserts live in the public header). */
+    EXPECT(sizeof(FditQwen21BatchItem) == 80u, "FditQwen21BatchItem must be exactly 80 bytes");
+
+    /* ---------- Part A: upfront validation errors (pure host — no CUDA touched) ----------
+     * All paths point at NONEXISTENT files: any implementation that touched file I/O before
+     * validating would surface ERR_IO/-2 instead of ERR_ARG/-1, proving strict upfront checks. */
+    FditQwen21PipelinePaths paths{};
+    paths.dit_path = "/nonexistent/fdil_w7_dit.safetensors";
+    paths.te_path = "/nonexistent/fdil_w7_te.safetensors";
+    paths.vae_path = "/nonexistent/fdil_w7_vae.safetensors";
+    paths.lora_path_opt = nullptr;
+    paths.fun_ctrl_path_opt = nullptr;
+
+    FditQwen21PipelineConfig cfg_a = base_cfg();
+    cfg_a.width = 256; cfg_a.height = 256; cfg_a.num_steps = 4; cfg_a.out_channels = 3; cfg_a.is_turbo = 1;
+
+    float dummy_out[64];   /* never dereferenced: every case below is rejected BEFORE any load */
+
+    auto reset_item = [&](FditQwen21BatchItem& it) {
+        std::memset(&it, 0, sizeof(it));
+        it.cfg = &cfg_a;
+        it.cond_token_ids = kFakeTokens;
+        it.cond_len = 4;
+        it.uncond_token_ids_opt = nullptr; it.uncond_len = 0;
+        it.ref_images_opt = nullptr; it.num_refs = 0;
+        it.ctrl_opt = nullptr;
+        it.out_img_hwc_ptr = dummy_out;
+        it.out_is_device = 0;
+        it.reserved0 = 0;
+    };
+
+    {
+        std::vector<FditQwen21BatchItem> items(1);
+        reset_item(items[0]);
+        EXPECT(fdit_qwen21_pipeline_run_batch_f32(nullptr, items.data(), 1, nullptr)
+                   == FDIT_QWEN21_PIPE_ERR_ARG, "NULL paths -> ERR_ARG");
+        EXPECT(fdit_qwen21_pipeline_run_batch_f32(&paths, nullptr, 1, nullptr)
+                   == FDIT_QWEN21_PIPE_ERR_ARG, "NULL items -> ERR_ARG");
+        EXPECT(fdit_qwen21_pipeline_run_batch_f32(&paths, items.data(), 0, nullptr)
+                   == FDIT_QWEN21_PIPE_ERR_ARG, "num_items=0 -> ERR_ARG");
+    }
+
+    {
+        /* num_items=65 with 65 individually valid items => the range gate fires first. */
+        std::vector<FditQwen21BatchItem> many(65);
+        for (auto& it : many) reset_item(it);
+        EXPECT(fdit_qwen21_pipeline_run_batch_f32(&paths, many.data(), 65, nullptr)
+                   == FDIT_QWEN21_PIPE_ERR_ARG, "num_items=65 -> ERR_ARG");
+    }
+
+    {
+        std::vector<FditQwen21BatchItem> items(1);
+        FditQwen21BatchItem& it = items[0];
+
+        reset_item(it); it.reserved0 = 7;
+        EXPECT(fdit_qwen21_pipeline_run_batch_f32(&paths, items.data(), 1, nullptr)
+                   == FDIT_QWEN21_PIPE_ERR_ARG, "reserved0!=0 -> ERR_ARG");
+
+        reset_item(it); it.out_is_device = 2;
+        EXPECT(fdit_qwen21_pipeline_run_batch_f32(&paths, items.data(), 1, nullptr)
+                   == FDIT_QWEN21_PIPE_ERR_ARG, "out_is_device=2 -> ERR_ARG");
+
+        reset_item(it); it.out_img_hwc_ptr = nullptr;
+        EXPECT(fdit_qwen21_pipeline_run_batch_f32(&paths, items.data(), 1, nullptr)
+                   == FDIT_QWEN21_PIPE_ERR_ARG, "NULL out_img_hwc_ptr -> ERR_ARG");
+
+        reset_item(it); it.cfg = nullptr;
+        EXPECT(fdit_qwen21_pipeline_run_batch_f32(&paths, items.data(), 1, nullptr)
+                   == FDIT_QWEN21_PIPE_ERR_ARG, "NULL cfg -> ERR_ARG");
+
+        reset_item(it); it.cond_token_ids = nullptr;
+        EXPECT(fdit_qwen21_pipeline_run_batch_f32(&paths, items.data(), 1, nullptr)
+                   == FDIT_QWEN21_PIPE_ERR_ARG, "NULL cond_token_ids -> ERR_ARG");
+
+        reset_item(it); it.cond_len = 0;
+        EXPECT(fdit_qwen21_pipeline_run_batch_f32(&paths, items.data(), 1, nullptr)
+                   == FDIT_QWEN21_PIPE_ERR_ARG, "cond_len=0 -> ERR_ARG");
+
+        reset_item(it); it.num_refs = 5;
+        EXPECT(fdit_qwen21_pipeline_run_batch_f32(&paths, items.data(), 1, nullptr)
+                   == FDIT_QWEN21_PIPE_ERR_ARG, "num_refs=5 -> ERR_ARG");
+
+        reset_item(it);
+        FditQwen21PipelineConfig badw = cfg_a; badw.width = 17;   /* not a multiple of 16 */
+        it.cfg = &badw;
+        EXPECT(fdit_qwen21_pipeline_run_batch_f32(&paths, items.data(), 1, nullptr)
+                   == FDIT_QWEN21_PIPE_ERR_ARG, "invalid cfg dims -> ERR_ARG");
+
+        reset_item(it);
+        FditQwen21PipelineConfig c2 = cfg_a; c2.cfg_scale = 3.0f; /* CFG needs an uncond list */
+        it.cfg = &c2;
+        EXPECT(fdit_qwen21_pipeline_run_batch_f32(&paths, items.data(), 1, nullptr)
+                   == FDIT_QWEN21_PIPE_ERR_ARG, "cfg_scale>1 without uncond tokens -> ERR_ARG");
+    }
+
+    {
+        /* Second item carries a bad cfg: the WHOLE batch must be rejected before ANY load — with
+         * nonexistent paths that proves strict upfront validation (ERR_ARG/-1, never ERR_IO/-2). */
+        std::vector<FditQwen21BatchItem> two(2);
+        reset_item(two[0]);
+        reset_item(two[1]);
+        FditQwen21PipelineConfig bad = cfg_a; bad.num_steps = 0;
+        two[1].cfg = &bad;
+        EXPECT(fdit_qwen21_pipeline_run_batch_f32(&paths, two.data(), 2, nullptr)
+                   == FDIT_QWEN21_PIPE_ERR_ARG,
+               "second-item bad cfg rejected before any load (ERR_ARG not ERR_IO)");
+    }
+
+    /* ---------- Part B: live RTX 5060 Ti batch parity / speedup / zero-leak ---------- */
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
+        std::printf("  [SKIP] no visible CUDA device\n");
+        return true;
+    }
+    std::string dit_path, te_path, vae_path;
+    if (!gather_checkpoint_paths(dit_path, te_path, vae_path)) {
+        std::printf("  [SKIP] real checkpoints absent (dit=%s)\n", dit_path.c_str());
+        return true;
+    }
+
+    /* Warm up the CUDA context once so MemGetInfo baselines are stable (hygiene rule #4). */
+    {
+        void* warm = nullptr;
+        if (cudaMalloc(&warm, 1024u * 1024u) != cudaSuccess) return true; /* treat as SKIP */
+        cudaFree(warm);
+    }
+
+    const int W = 256, H = 256, CH = 3;
+    const size_t out_n = (size_t)W * H * CH;
+
+    FditQwen21PipelinePaths rpaths{};
+    rpaths.dit_path = dit_path.c_str();
+    rpaths.te_path = te_path.c_str();
+    rpaths.vae_path = vae_path.c_str();
+    rpaths.lora_path_opt = nullptr;      /* folding path is covered by the W5a suite */
+    rpaths.fun_ctrl_path_opt = nullptr;
+
+    FditQwen21PipelineConfig cfg = base_cfg();
+    cfg.width = W; cfg.height = H; cfg.num_steps = 4; cfg.out_channels = CH; cfg.is_turbo = 1;
+
+    /* Same token shapes as section [5]: text-only prompt + 64x64-ref edit prompt (merged grid 2x2
+     * => image span of length 4). The ref image is a HOST buffer with is_device=0 — the pipeline
+     * stages it HtoD itself (this TU never hands host memory to a kernel). */
+    const int32_t cond_ids[7] = {FDIT_QWEN3VL_TE_IM_START_TOKEN_ID, 1000, 1001,
+                                 FDIT_QWEN3VL_TE_IM_START_TOKEN_ID, 1002, 1003, 1004};
+    const int RW = 64, RH = 64;
+    std::vector<float> rgb((size_t)RW * RH * 3u);
+    for (size_t i = 0; i < (size_t)RW * RH; ++i) {
+        rgb[i * 3u + 0] = static_cast<float>((i / 7) % 256) / 255.0f;
+        rgb[i * 3u + 1] = static_cast<float>((i / 13) % 256) / 255.0f;
+        rgb[i * 3u + 2] = static_cast<float>((i / 29) % 256) / 255.0f;
+    }
+    FditQwen21PipelineRefImage ref{};
+    ref.rgb_hwc_ptr = rgb.data();
+    ref.width = RW; ref.height = RH; ref.is_device = 0;
+    const int32_t edit_ids[8] = {FDIT_QWEN3VL_TE_IM_START_TOKEN_ID, 7,
+                                 FDIT_QWEN3VL_TE_IM_START_TOKEN_ID,
+                                 FDIT_QWEN3VL_TE_IMAGE_TOKEN_ID, FDIT_QWEN3VL_TE_IMAGE_TOKEN_ID,
+                                 FDIT_QWEN3VL_TE_IMAGE_TOKEN_ID, FDIT_QWEN3VL_TE_IMAGE_TOKEN_ID,
+                                 9};
+
+    float* out_dev = nullptr;
+    CUDA_OK(cudaMalloc(&out_dev, out_n * sizeof(float)), "alloc standalone output buffer"); /* sizeof-multiplied */
+
+    auto poison_out_dev = [&](float* dev_buf) -> bool {
+        std::vector<float> poison(out_n, poison_float());   /* canonical-NaN bits (hygiene #3) */
+        CUDA_OK(cudaMemcpy(dev_buf, poison.data(), out_n * sizeof(float), cudaMemcpyHostToDevice), "poison output");
+        return true;
+    };
+
+    double single_wall_ms[4] = {0.0, 0.0, 0.0, 0.0};
+    std::vector<float> refA, refB, refC, refD;   /* standalone ground truths: seed 42 / 43+ref / 44 / 45+CFG */
+
+    auto standalone_run = [&](int idx, uint64_t seed, bool with_ref, double& wall_ms) -> bool {
+        FditQwen21PipelineConfig c = cfg;
+        c.seed = seed;
+        poison_out_dev(out_dev);
+        const auto t0 = std::chrono::steady_clock::now();
+        const int32_t rc = fdit_qwen21_pipeline_run_f32(&rpaths, &c,
+                                                        with_ref ? edit_ids : cond_ids,
+                                                        with_ref ? 8 : 7,
+                                                        nullptr, 0,
+                                                        with_ref ? &ref : nullptr, with_ref ? 1 : 0,
+                                                        out_dev, nullptr);
+        wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (rc != FDIT_QWEN21_PIPE_OK) {
+            std::printf("  FAIL standalone run rc=%d (seed=%llu)\n", rc, (unsigned long long)seed);
+            ++g_fail;
+            return false;
+        }
+        std::vector<float>* dst = (idx == 0) ? &refA : ((idx == 1) ? &refB : &refC);
+        dst->resize(out_n);
+        if (cudaMemcpy(dst->data(), out_dev, out_n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::printf("  FAIL(cuda) DtoH copy failed\n"); ++g_fail; return false;
+        }
+        const char* tag = (idx == 0) ? "standalone seed42" : ((idx == 1) ? "standalone seed43+ref" : "standalone seed44");
+        return verify_host_pixels(*dst, W, H, CH, 0.02f, tag);
+    };
+
+    if (!standalone_run(0, 42ull, false, single_wall_ms[0])) { cudaFree(out_dev); return false; }
+    if (!standalone_run(1, 43ull, true, single_wall_ms[1])) { cudaFree(out_dev); return false; }
+    if (!standalone_run(2, 44ull, false, single_wall_ms[2])) { cudaFree(out_dev); return false; }
+
+    /* Standalone CFG ground truth (item D): cfg_scale=2.0 => BOTH cond and uncond forward branches
+     * per step. Used to prove the batch CFG path is BIT-EXACT vs the standalone run. */
+    FditQwen21PipelineConfig cD = cfg;
+    cD.seed = 45ull;
+    cD.cfg_scale = 2.0f;
+    {
+        poison_out_dev(out_dev);
+        const auto t0 = std::chrono::steady_clock::now();
+        const int32_t rc = fdit_qwen21_pipeline_run_f32(&rpaths, &cD,
+                                                        cond_ids, 7,
+                                                        kFakeTokens, 4,
+                                                        nullptr, 0,
+                                                        out_dev, nullptr);
+        single_wall_ms[3] =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        EXPECT(rc == FDIT_QWEN21_PIPE_OK, "standalone CFG (cfg_scale=2.0) run succeeds");
+        if (rc == FDIT_QWEN21_PIPE_OK) {
+            refD.resize(out_n);
+            CUDA_OK(cudaMemcpy(refD.data(), out_dev, out_n * sizeof(float), cudaMemcpyDeviceToHost),
+                    "DtoH standalone CFG");
+            EXPECT(verify_host_pixels(refD, W, H, CH, 0.02f, "standalone seed45 CFG"), "CFG pixels valid");
+        }
+    }
+
+    /* Four distinct items in ONE batch call: seed=42 text-only (device output), seed=43 + ref image
+     * (device output), seed=44 text-only with a HOST output buffer (out_is_device=0), and seed=45
+     * with cfg_scale=2.0 (live CFG: both forward branches per step) into a second host buffer. */
+    FditQwen21PipelineConfig c0 = cfg, c1 = cfg, c2 = cfg;
+    c0.seed = 42ull; c1.seed = 43ull; c2.seed = 44ull;
+
+    float* dev_out0 = nullptr;
+    float* dev_out1 = nullptr;
+    CUDA_OK(cudaMalloc(&dev_out0, out_n * sizeof(float)), "alloc batch dev output 0");
+    CUDA_OK(cudaMalloc(&dev_out1, out_n * sizeof(float)), "alloc batch dev output 1");
+    std::vector<float> host_out2(out_n);   /* item 2 host destination (out_is_device=0) */
+    std::vector<float> host_out3(out_n);   /* item 3 (CFG) host destination (out_is_device=0) */
+
+    FditQwen21BatchItem bits[4];
+    std::memset(bits, 0, sizeof(bits));
+    bits[0].cfg = &c0; bits[0].cond_token_ids = cond_ids; bits[0].cond_len = 7;
+    bits[0].out_img_hwc_ptr = dev_out0; bits[0].out_is_device = 1; bits[0].reserved0 = 0;
+    bits[1].cfg = &c1; bits[1].cond_token_ids = edit_ids; bits[1].cond_len = 8;
+    bits[1].ref_images_opt = &ref; bits[1].num_refs = 1;
+    bits[1].out_img_hwc_ptr = dev_out1; bits[1].out_is_device = 1; bits[1].reserved0 = 0;
+    bits[2].cfg = &c2; bits[2].cond_token_ids = cond_ids; bits[2].cond_len = 7;
+    bits[2].out_img_hwc_ptr = host_out2.data(); bits[2].out_is_device = 0; bits[2].reserved0 = 0;
+    bits[3].cfg = &cD; bits[3].cond_token_ids = cond_ids; bits[3].cond_len = 7;
+    bits[3].uncond_token_ids_opt = kFakeTokens; bits[3].uncond_len = 4;
+    bits[3].out_img_hwc_ptr = host_out3.data(); bits[3].out_is_device = 0; bits[3].reserved0 = 0;
+
+    /* Poison BOTH device outputs before the batch run (hygiene #3): any post-run NaN means the
+     * pipeline left a region unwritten. The host buffer needs no poisoning (full D2H overwrite). */
+    poison_out_dev(dev_out0);
+    poison_out_dev(dev_out1);
+
+    const auto tb0 = std::chrono::steady_clock::now();
+    const int32_t brc = fdit_qwen21_pipeline_run_batch_f32(&rpaths, bits, 4, nullptr);
+    const double batch_wall_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
+    EXPECT(brc == FDIT_QWEN21_PIPE_OK, "4-item zero-reload batch run succeeds");
+    if (brc != FDIT_QWEN21_PIPE_OK) {
+        cudaFree(out_dev); cudaFree(dev_out0); cudaFree(dev_out1);
+        return false;
+    }
+
+    std::vector<float> batchA(out_n), batchB(out_n);
+    CUDA_OK(cudaMemcpy(batchA.data(), dev_out0, out_n * sizeof(float), cudaMemcpyDeviceToHost), "DtoH batch item0");
+    CUDA_OK(cudaMemcpy(batchB.data(), dev_out1, out_n * sizeof(float), cudaMemcpyDeviceToHost), "DtoH batch item1");
+
+    /* Parity: every batch item must match its standalone run (bit-identical or <= 1e-6). */
+    const double dA = max_abs_diff(batchA, refA);
+    const double dB = max_abs_diff(batchB, refB);
+    const double dC = max_abs_diff(host_out2, refC);
+    const double dD = max_abs_diff(host_out3, refD);
+    std::printf("  parity max|diff|: item0=%.9g%s item1=%.9g%s item2=%.9g%s item3(CFG)=%.9g%s\n",
+                dA, dA == 0.0 ? " (bit-identical)" : "", dB, dB == 0.0 ? " (bit-identical)" : "",
+                dC, dC == 0.0 ? " (bit-identical)" : "", dD, dD == 0.0 ? " (BIT-EXACT)" : "");
+    EXPECT(dA <= 1e-6f, "batch item0 == standalone seed=42 (max_diff <= 1e-6)");
+    EXPECT(dB <= 1e-6f, "batch item1 == standalone seed=43+ref (max_diff <= 1e-6)");
+    EXPECT(dC <= 1e-6f, "batch item2 == standalone seed=44 (max_diff <= 1e-6)");
+    EXPECT(dD == 0.0, "batch CFG item3 == standalone seed=45 cfg_scale=2.0 BIT-EXACT (max_diff == 0)");
+
+    /* All three outputs finite in [0,1] and non-degenerate; host-buffer item works cleanly. */
+    EXPECT(verify_host_pixels(batchA, W, H, CH, 0.02f, "batch item0 (dev-out)"), "item0 pixels valid");
+    EXPECT(verify_host_pixels(batchB, W, H, CH, 0.02f, "batch item1 (dev-out +ref)"), "item1 pixels valid");
+    EXPECT(verify_host_pixels(host_out2, W, H, CH, 0.02f, "batch item2 (host-out)"), "item2 pixels valid");
+    EXPECT(verify_host_pixels(host_out3, W, H, CH, 0.02f, "batch item3 (host-out CFG)"), "item3 pixels valid");
+
+    /* Distinct seeds => distinct outputs (guard against a stuck/aliased RNG or output buffer). */
+    EXPECT(!(batchA == host_out2), "item0 (seed42) != item2 (seed44)");
+
+    /* Speedup report: exact total batch wall seconds vs the sum of the four standalone walls. */
+    const double single_total_s =
+        (single_wall_ms[0] + single_wall_ms[1] + single_wall_ms[2] + single_wall_ms[3]) / 1000.0;
+    std::printf("  [10] batch wall %.3f s vs sum-of-singles %.3f s (reload savings x%.2f)\n",
+                batch_wall_s, single_total_s,
+                batch_wall_s > 0.0 ? single_total_s / batch_wall_s : 0.0);
+
+    /* Zero VRAM leak across 3 repeated full-batch cycles AFTER the warm-up run settled
+     * (hygiene rule #4), with bit-identical outputs per cycle doubling as the determinism check. */
+    size_t vram_base = 0, vram_tot = 0;
+    CUDA_OK(cudaMemGetInfo(&vram_base, &vram_tot), "baseline memgetinfo");
+
+    for (int cyc = 0; cyc < 3; ++cyc) {
+        poison_out_dev(dev_out0);
+        poison_out_dev(dev_out1);
+        const int32_t crc = fdit_qwen21_pipeline_run_batch_f32(&rpaths, bits, 4, nullptr);
+        EXPECT(crc == FDIT_QWEN21_PIPE_OK, "repeat batch cycle succeeds");
+        if (crc != FDIT_QWEN21_PIPE_OK) break;
+
+        std::vector<float> curA(out_n), curB(out_n);
+        CUDA_OK(cudaMemcpy(curA.data(), dev_out0, out_n * sizeof(float), cudaMemcpyDeviceToHost), "DtoH cyc A");
+        CUDA_OK(cudaMemcpy(curB.data(), dev_out1, out_n * sizeof(float), cudaMemcpyDeviceToHost), "DtoH cyc B");
+        EXPECT(curA == batchA && curB == batchB && host_out2 == refC && host_out3 == refD,
+               "same seeds => bit-identical pixels across batch cycles (incl. CFG item)");
+
+        size_t f_now = 0, t_now = 0;
+        CUDA_OK(cudaMemGetInfo(&f_now, &t_now), "cycle memgetinfo");
+        EXPECT(static_cast<long long>(f_now) == static_cast<long long>(vram_base),
+               "delta free VRAM == 0 B after full batch cycle (zero leak)");
+    }
+
+    /* Final settled-baseline check after every live run above. */
+    size_t f_end = 0;
+    CUDA_OK(cudaMemGetInfo(&f_end, &vram_tot), "final memgetinfo");
+    EXPECT(static_cast<long long>(f_end) == static_cast<long long>(vram_base),
+           "free VRAM back at settled baseline after all batch runs (0 B total leak)");
+
+    cudaFree(out_dev);
+    cudaFree(dev_out0);
+    cudaFree(dev_out1);
+    return true;
+}
+
 /* ------------------------------------------------------------------ main -- */
 
 int main() {
-    std::printf("== fdit-q21-w5b/w5c pipeline test suite ==\n");
+    std::printf("== fdit-q21-w5b/w5c/w7 pipeline test suite ==\n");
     if (!test_default_config_and_layout()) { /* fallthrough: keep running independent sections */ }
     test_sigma_schedule();
     test_euler_update_parity();
@@ -908,6 +1286,7 @@ int main() {
     test_live_e2e();
     test_w5c_dit_hook();
     test_w5c_live_e2e();
+    test_w7_batch();
     std::printf("== %s (%d failure%s) ==\n", g_fail ? "FAILED" : "PASSED", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
 }
