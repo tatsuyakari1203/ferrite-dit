@@ -38,7 +38,9 @@ cmake --build /tmp/ferrite-dit-build -j"$(nproc)"
 ```
 
 Build outputs are placed under `<build_dir>/bin/`:
-- `libferrite_dit.so` — Shared library exporting exactly **`279`** `FDIT_API` C ABI functions across **`18` public headers** (`cuda/include/*.h`, incl. `fdit_depth.h`, `fdit_ben3.h`, `fdit_helmlab.h`, `fdit_pore_graft.h`, `fdit_halo_3d.h`; parity gate `w2_full_ffi_parity.rs`: `279/279`, `0` missing).
+- `libferrite_dit.so` — Shared library exporting exactly **`377`** `FDIT_API` C ABI functions across **`52` public headers** compiled from **`60` pure-CUDA/C++ sources** (`cuda/include/*.h`, incl. `fdit_qwen21_tokenizer.h`, `fdit_qwen3vl_te.h`, `fdit_qwen21_vae.h`, `fdit_qwen21_dit.h`, `fdit_qwen21_fun_ctrl.h`, `fdit_qwen21_pipeline.h`, `fdit_optical_sculpt.h`, `fdit_dodge_burn_v2.h`; parity gate `w2_full_ffi_parity.rs`: `377/377`, `0` missing, `0` leaked symbols).
+
+> **Zero-Python `Qwen-Image-2.1` E2E stack (`FD-Q21-W1..W5d`, verified 2026-12-09):** the same library ships the complete pure-CUDA/C++ pipeline — `fdit_qwen21_tokenizer.cpp` (zero-dep Qwen3-VL BPE tokenizer + chat template), `fdit_qwen3vl_te.cu` (Qwen3-VL-8B streaming TE), `fdit_qwen21_vae.cu` (WanVAE / Texture-Fix VAE), `fdit_qwen21_dit.cu` (7B INT8-ConvRot DiT + bit-exact Prefix KV Cache), `fdit_qwen21_fun_ctrl.cu` (IMMA FunControlNet), and `fdit_qwen21_pipeline.cu` (sequential orchestrator): **512×512** 8-step Turbo E2E **9.05 s @ 7.23 GiB** peak VRAM (**4.55 s** warm at **256×256**), live FunControlNet E2E **7.57 GiB**, **0 B** leak — zero Python / PyTorch / ComfyUI. The Wave-19..24 Pro Color/Retouch suite (`fdit_auto_balance.cu` … `fdit_white_balance.cu`, incl. Optical Sculpt **8.11 ms @ 26MP** and Dodge & Burn v2 **3.33 ms @ 26MP**) shares the same ABI surface (**377** exports total).
 - `ferrite_dit_cli` — Standalone zero-Python T2I / I2I / VAE-only CLI (`RFC-2083` PNG & `P6` PPM output).
 - `test_fwht256` — Unit parity & HBM bandwidth benchmark for Regular FWHT-256 ConvRot kernels.
 - `test_samplers` — Unified sampler/scheduler/guidance unit suite (8 samplers · 7 schedulers · CFG-Zero\* / APG / FreSca).
@@ -51,7 +53,7 @@ Build outputs are placed under `<build_dir>/bin/`:
 .\scripts\build_windows.ps1 -Archs "86;120" -Config Release
 ```
 
-Produces `ferrite_dit.dll`, `ferrite_dit_cli.exe`, `test_fwht256.exe`, `test_samplers.exe`, and `test_optical_v4.exe` in the same `bin\Release` directory (no `PATH` changes needed) and verifies `dumpbin /exports` contains exact **`279 / 279`** (`ExpectedExports=279`) `fdit_*` entry points. Optional flags: `-BuildDir <path>`, `-Generator Ninja`, `-CudaVersion 12.8`.
+Produces `ferrite_dit.dll`, `ferrite_dit_cli.exe`, `test_fwht256.exe`, `test_samplers.exe`, and `test_optical_v4.exe` in the same `bin\Release` directory (no `PATH` changes needed) and verifies `dumpbin /exports` contains exact **`377 / 377`** (`ExpectedExports=377`) `fdit_*` entry points. Optional flags: `-BuildDir <path>`, `-Generator Ninja`, `-CudaVersion 12.8`.
 
 #### Windows Silicon Tuning Guide (WDDM & ComfyUI)
 

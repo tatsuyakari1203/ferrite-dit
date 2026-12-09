@@ -2,6 +2,22 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Waves FD-Q21-W1–W5d / FD-W19–W24a — Zero-Python Qwen-Image-2.1 E2E Stack & Pro Color/Retouch Suite (verified 2026-12-09)
+
+### Added
+- **FD-Q21-W5d — Qwen-Image-2.1 Tokenizer:** `cuda/src/fdit_qwen21_tokenizer.cpp` / `cuda/include/fdit_qwen21_tokenizer.h` — zero-dependency pure-C++17 Qwen3-VL BPE tokenizer + chat template & vision-span packer (**5** exports; **41.4 ms** load, **0.22 ms** / 320-tok encode, **52/52** bit-exact HF/ComfyUI parity across EN/ZH/VI/emojis/0..4 refs, **15/15** vision-grid match).
+- **FD-Q21-W4 — Qwen3-VL-8B Streaming TE:** `cuda/src/fdit_qwen3vl_te.cu` (**5** exports) — pure-CUDA 27L ViT + DeepStack + 36L LLM streaming encoder: **1.36 s** text / **1.75 s** vis+txt @ **152–156 MiB** VRAM (**16×–35×** faster than ComfyUI **22.2–48.4 s**), cos=**0.999623** text / **0.999519** vis+txt, **0 B** leak.
+- **FD-Q21-W1 — WanVAE / Texture-Fix VAE:** `cuda/src/fdit_qwen21_vae.cu` (**5** exports) — pure-CUDA 64-ch `16×` RGBA WanVAE & Texture-Fix VAE (rFID **2.06**; encode **30.2 ms** cos=**0.999986**, decode **105.4 ms** cos=**0.999869**, **1520 MiB** VRAM, **0 B** leak).
+- **FD-Q21-W2 + W5c — 7B DiT:** `cuda/src/fdit_qwen21_dit.cu` (**6** exports) — pure-CUDA 7B INT8-ConvRot 32-layer DiT (Base cos=**0.998422**, Turbo cos=**0.998737**, Prefix KV Cache bit-exact `HIT==MISS 0.000e+00`, **72.6 ms/step** cached, **7346 MiB** VRAM, decoupled `FditQwen21BlockHookFn` callback).
+- **FD-Q21-W3/W3b — FunControlNet:** `cuda/src/fdit_qwen21_fun_ctrl.cu` (**6** exports) — pure-CUDA 129-ch `QwenImage21FunControl` Union Inpaint + ControlNet with IMMA Tensor-Core **651×** speedup (**12.28 ms** for all 16 blocks vs ComfyUI PyTorch **17.31 ms** = **1.41×** faster), cos=**0.999631**, **254 MiB** streaming VRAM.
+- **FD-Q21-W5b/W5c — E2E Pipeline:** `cuda/src/fdit_qwen21_pipeline.cu` (**3** exports) — full sequential zero-Python orchestrator + optional `fdit_lora_fold_convrot` + live 16-block FunControlNet: **512×512** 8-step Turbo E2E **9.05 s @ 7.23 GiB** peak VRAM, **256×256** 4-step warm **4.55 s**, live FunControlNet E2E **7.57 GiB** peak VRAM, **0 B** VRAM leak.
+- **FD-W24a — Optical Sculpt:** `cuda/src/fdit_optical_sculpt.cu` (**2** exports) — pure-optical zero-silhouette-mask He guided filter + geometric `Cos^4` vignette + physics-derived `2R` `mean_a` edge guard: **8.11 ms @ 26MP** (**220×** faster than PyTorch **1.8 s**), **2.10×** fabric-fold 3D relief, **0.0076–0.0090 EV** both-polarity halo, **0.0008°** BG hue drift, **0%** clip, CUDA Graph replay PASS, **0 B** leak.
+- **FD-W21d-v2 — Dodge & Burn v2:** `cuda/src/fdit_dodge_burn_v2.cu` (**2** exports) — **3.33 ms @ 26MP** zero-halo OKLab D&B with fixed-L gamut bisection.
+- **Wave-19..23 Pro Color/Retouch Suite:** `fdit_auto_balance`, `fdit_color_match`, `fdit_color_wheels`, `fdit_dehaze_clarity` (**12.65 ms @ 26MP**), `fdit_dodge_burn`, `fdit_freq_sep`, `fdit_guided_diff_mask` (**14.89 ms @ 26MP**), `fdit_highlight_recovery`, `fdit_hsl_selective`, `fdit_layer_stack`, `fdit_lens_optics`, `fdit_local_tonemap` (**8.57 ms @ 26MP**), `fdit_normal_masks`, `fdit_output_sharpen`, `fdit_skin_harmonize`, `fdit_skin_retouch` (**8.69 ms @ 26MP**), `fdit_tone_curve`, `fdit_white_balance`.
+
+### Verified
+- Total C ABI surface: **`377` `FDIT_API` exports across `52` public headers** compiled from **`60` pure-CUDA/C++ sources** (`377/377` Rust FFI parity via `w2_full_ffi_parity.rs`, `scripts/build_windows.ps1` ExpectedExports=377), **0** leaked symbols, `STACK:0`/`LOCAL:0` verified on real RTX 5060 Ti 16GB (`sm_120`) + `sm_80` (2026-12-09). Zero Python / zero PyTorch / zero ComfyUI in the Qwen-Image-2.1 runtime path.
+
 ## Wave FD-W11 – FD-W16e — BEN3 Matting, Flow-Matching Edits, OT Tone Mapping, Helmlab Color, Pore Graft/COFb, 3D Angel-Halo (HEAD `de926e4`)
 
 ### Added

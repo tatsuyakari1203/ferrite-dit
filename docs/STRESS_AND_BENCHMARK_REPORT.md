@@ -12,7 +12,7 @@ Reproducible end-to-end telemetry verified on real silicon with **zero Python, z
 
 > **Static Build Gate (historical, `5d22da7`, quad-arch `sm_80;86;89;120`):** `0` compiler warnings · exact **`229 / 229`** dynamic `T` `FDIT_API` exports across `11` public headers (`0` leaked internal symbols) · **`1716 / 1716` `LOCAL:0` (100%)** kernel instances.
 >
-> **Current HEAD build gate:** exact **`279 / 279`** `FDIT_API` exports across **`18` public headers** · Rust FFI parity **`279/279`** (`w2_full_ffi_parity.rs`, `0` missing) · Windows `scripts/build_windows.ps1` `ExpectedExports=279` · **`STACK:0 / LOCAL:0`** on quad-arch `sm_80;86;89;120`.
+> **Current HEAD build gate (verified 2026-12-09):** exact **`377 / 377`** `FDIT_API` exports across **`52` public headers** compiled from **`60` pure-CUDA/C++ sources** (`0` leaked symbols) · Rust FFI parity **`377/377`** (`w2_full_ffi_parity.rs`, `0` missing) · Windows `scripts/build_windows.ps1` `ExpectedExports=377` · **`STACK:0 / LOCAL:0`** on real RTX 5060 Ti 16GB (`sm_120`) + `sm_80`.
 
 ---
 
@@ -60,6 +60,26 @@ Tiered compile-time unroll (`4/8/16/32`) + `sqrtf(t2)` removal:
 Accuracy `cos = 0.9993–1.000000`, **`0 B`** leak, `LOCAL:0` across all **`164`** kernel variants on `sm_80;86;89;120`; `STACK:0` on all dense `sm_120`/`sm_80`/`sm_86` variants.
 
 > **Server hygiene (`ca685ec`, #353):** ferrite-server `--tokenizer` fail-fast validation — **`24/24 PASS`**. Wave FD-W10c2 (`de69ddb`, #347-r2) additionally exposes MoGe-2 Metric Depth + Physical Optical Bokeh across ALL 5 surfaces (`253/253` C ABI parity, Studio Rust tests **`225/225 PASS`**, **`0` clippy warnings**).
+
+---
+
+## Waves FD-Q21-W1–W5d / FD-W19–W24a Verified Milestones — Live RTX 5060 Ti 16GB (`sm_120`) + `sm_80` (verified 2026-12-09)
+
+Complete zero-Python `Qwen-Image-2.1` E2E stack and Pro Color/Retouch suite — **zero Python / zero PyTorch / zero ComfyUI**, `STACK:0`/`LOCAL:0`, all runs with **0 B** VRAM leak:
+
+| Wave | Module (exports) | Verified Result |
+|---|---|---|
+| FD-Q21-W5d | Tokenizer (`fdit_qwen21_tokenizer.cpp`, 5) | **41.4 ms** load, **0.22 ms** / 320-tok encode, **52/52** bit-exact HF/ComfyUI parity (EN/ZH/VI/emojis/0..4 refs), **15/15** vision-grid match |
+| FD-Q21-W4 | Qwen3-VL-8B TE (`fdit_qwen3vl_te.cu`, 5) | **1.36 s** text / **1.75 s** vis+txt @ **152–156 MiB** VRAM (**16×–35×** faster than ComfyUI **22.2–48.4 s**), cos=**0.999623** text / **0.999519** vis+txt, **0 B** leak |
+| FD-Q21-W1 | WanVAE / Texture-Fix VAE (`fdit_qwen21_vae.cu`, 5) | rFID **2.06**; encode **30.2 ms** cos=**0.999986**, decode **105.4 ms** cos=**0.999869**, **1520 MiB** VRAM, **0 B** leak |
+| FD-Q21-W2/W5c | DiT (`fdit_qwen21_dit.cu`, 6) | Base cos=**0.998422**, Turbo cos=**0.998737**, Prefix KV Cache bit-exact (**HIT==MISS 0.000e+00**), **72.6 ms/step** cached, **7346 MiB** VRAM |
+| FD-Q21-W3/W3b | FunControlNet (`fdit_qwen21_fun_ctrl.cu`, 6) | IMMA Tensor-Core **651×**; **12.28 ms** all 16 blocks vs ComfyUI PyTorch **17.31 ms** (**1.41×** faster), cos=**0.999631**, **254 MiB** streaming VRAM |
+| FD-Q21-W5b/W5c | Pipeline (`fdit_qwen21_pipeline.cu`, 3) | **512×512** 8-step Turbo E2E **9.05 s @ 7.23 GiB**; **256×256** 4-step warm **4.55 s**; live FCN E2E **7.57 GiB** peak; **0 B** leak |
+| FD-W24a | Optical Sculpt (`fdit_optical_sculpt.cu`, 2) | **8.11 ms @ 26MP** (**220×** faster than PyTorch **1.8 s**), **2.10×** fabric-fold relief, **0.0076–0.0090 EV** halo, **0.0008°** BG hue drift, **0%** clip, CUDA Graph replay PASS |
+| FD-W21d-v2 | Dodge & Burn v2 (`fdit_dodge_burn_v2.cu`, 2) | **3.33 ms @ 26MP** zero-halo OKLab D&B with fixed-L gamut bisection |
+| Wave-19..23 | Pro Color/Retouch suite (18 modules) | dehaze_clarity **12.65 ms**, guided_diff_mask **14.89 ms**, local_tonemap **8.57 ms**, skin_retouch **8.69 ms** @ 26MP; plus auto_balance · color_match · color_wheels · dodge_burn · freq_sep · highlight_recovery · hsl_selective · layer_stack · lens_optics · normal_masks · output_sharpen · skin_harmonize · tone_curve · white_balance |
+
+Final state: **377** `FDIT_API` C ABI exports across **52** public headers compiled from **60** pure-CUDA/C++ sources, Rust FFI parity **377/377**, Windows `ExpectedExports=377`, **0** leaked symbols, `STACK:0`/`LOCAL:0` on `sm_120` + `sm_80`.
 
 ---
 
@@ -386,7 +406,7 @@ Verified facts from the repo (no fabricated numbers):
 | **Optical V4.2** | `0` fireflies, `13–15×` moire drop, ESF `0.97–1.19 px` |
 | **Wave 6 4-client RTX 5060 Ti E2E soak** | `0 B` VRAM leak across Studio UI / ComfyUI / CLI / MCP clients |
 | **Rust workspace tests** | `191/191` PASS + live 5-viewport Playwright QC (`0` errors, `0` overflow) |
-| **C ABI** | Historical (`5d22da7`): `229/229` exports across `11` public headers; current HEAD: **`279/279`** exports across **`18` public headers**, Rust FFI parity `279/279`, Windows `ExpectedExports=279`; `LOCAL:0` on `sm_80;86;89;120` |
+| **C ABI** | Historical (`5d22da7`): `229/229` exports across `11` public headers; current HEAD (verified 2026-12-09): **`377/377`** exports across **`52` public headers** compiled from **`60` pure-CUDA/C++ sources**, Rust FFI parity `377/377`, Windows `ExpectedExports=377`; `STACK:0`/`LOCAL:0` on RTX 5060 Ti `sm_120` + `sm_80` |
 | **ComfyUI nodes** | `14/14` nodes OK (`19/19` ComfyUI venv tests PASS) |
 
 > **Klein 9B KV note:** `FLUX.2 [klein] 9B KV` runs natively via `--ref-latent` Ref-KV attach (KV prefill `474.9 ms`, hi-res refine `6.29 s` warm at `1152×1664`, see README showcase #5).
