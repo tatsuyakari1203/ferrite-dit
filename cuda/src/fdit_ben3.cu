@@ -517,6 +517,34 @@ __global__ void k_pixel_shuffle_2x2_bias_relu(const float* __restrict__ tmp, con
     }
 }
 
+/* FD-W26s BEN3 resize pixel-shuffle companion: unpack the direct zero-im2col ConvT GEMM temp
+ * src[Hin*Win, Co*S*S] row-major (output of gemm_nobias(..., Trows=Co*S*S, R=Ci, Co=kP,
+ * ldC=Co*S*S, transA=1) which lands element (pixel p, column c) at src[p*(Co*S*S)+c]) straight
+ * into the NCHW destination dst[co, ih*S+kh, iw*S+kw] with fused per-channel bias. Valid because
+ * K == stride && pad == 0 gives ZERO neighbor overlap: output pixel (oh=ih*S+kh, ow=iw*S+kw)
+ * reads exactly one input token p = ih*Win+iw and one weight column col_c=(co*S+kh)*S+kw.
+ * Consecutive idx => consecutive ow => consecutive kw => fully coalesced 128 B writes AND reads.
+ * STACK:0 LOCAL:0 (registers only). */
+__global__ void k_tokens_pixel_shuffle_bias(const float* __restrict__ src, const float* __restrict__ bias,
+                                            float* __restrict__ dst, int Co, int Hin, int Win, int S) {
+    const size_t Hout   = (size_t)Hin * (size_t)S;
+    const size_t Wout   = (size_t)Win * (size_t)S;
+    const size_t total  = (size_t)Co * Hout * Wout;
+    const size_t strideN = (size_t)Co * (size_t)(S * S);          /* row stride of src [Hin*Win, Co*S*S] */
+    for (size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        const size_t ow = idx % Wout;
+        const size_t t  = idx / Wout;
+        const size_t oh = t % Hout;
+        const int co    = (int)(t / Hout);
+        const size_t ih = oh / (size_t)S;      const int kh = (int)(oh - ih * (size_t)S);
+        const size_t iw = ow / (size_t)S;      const int kw = (int)(ow - iw * (size_t)S);
+        const size_t p     = ih * (size_t)Win + iw;
+        const size_t col_c = ((size_t)co * (size_t)S + (size_t)kh) * (size_t)S + (size_t)kw;
+        dst[idx] = src[p * strideN + col_c] + bias[co];
+    }
+}
+
 /* Post-GEMM bias add (+ optional output ReLU) over the NCHW [Co,S] tensor written by the conv GEMM:
  * the channel of linear index idx is idx / S. STACK:0 LOCAL:0 (registers only). */
 __global__ void k_bias_relu(float* __restrict__ dst, const float* __restrict__ bias, size_t n, int S, int relu_out) {
@@ -703,12 +731,16 @@ static int gemm_nobias(FditBen3* h, cudaStream_t st, float* C, const float* Acol
  *     under the prec bit 1 in cplans so they NEVER collide with the FP32/TF32 plans (prec bit 0);
  *     freed in destroy_impl. */
 static int gemm_nobias_bf16(FditBen3* h, cudaStream_t st, float* C, const __nv_bfloat16* Acol,
-                            const __nv_bfloat16* Bw, int Trows, int R, int Co, int ldC) {
-    std::array<int64_t, 6> key{{Trows, R, Co, ldC, (int64_t)0, (int64_t)1}};
+                            const __nv_bfloat16* Bw, int Trows, int R, int Co, int ldC, int transA) {
+    std::array<int64_t, 6> key{{Trows, R, Co, ldC, (int64_t)transA, (int64_t)1}};
     auto it = h->cplans.find(key);
     if (it == h->cplans.end()) {
         GemmPlan pl;
-        cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_16BF, Trows, R, Trows);   /* COL col-major [T,R] ld=T (TRANSA=N) */
+        if (transA) {
+            cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_16BF, R, Trows, R);   /* COL col-major [R,T] ld=R (TRANSA=T -> [T,R]) */
+        } else {
+            cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_16BF, Trows, R, Trows);   /* COL col-major [T,R] ld=T (TRANSA=N) */
+        }
         cublasLtMatrixLayoutCreate(&pl.lb, CUDA_R_16BF, R, Co, R);          /* weights flat [Co,R] as col-major [R,Co] ld=R */
         cublasLtMatrixLayoutCreate(&pl.lc, CUDA_R_32F, Trows, Co, ldC);     /* FP32 result col-major [T,Co] ld=ldC */
         if (!pl.la || !pl.lb || !pl.lc) {
@@ -717,7 +749,7 @@ static int gemm_nobias_bf16(FditBen3* h, cudaStream_t st, float* C, const __nv_b
             if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
             return FDIT_BEN3_ERR_CUDA;
         }
-        if (!lt_try_compute(h, pl, CUBLAS_COMPUTE_32F, /*bias_epilogue=*/false, /*transA=*/false)) {
+        if (!lt_try_compute(h, pl, CUBLAS_COMPUTE_32F, /*bias_epilogue=*/false, transA != 0)) {
             cublasLtMatrixLayoutDestroy(pl.la); cublasLtMatrixLayoutDestroy(pl.lb);
             cublasLtMatrixLayoutDestroy(pl.lc);
             return FDIT_BEN3_ERR_CUDA;
@@ -758,7 +790,7 @@ static int conv_as_gemm(FditBen3* h, cudaStream_t st, const float* src, const fl
             int blocks0 = (int)((nsrc + 255) / 256);
             if (blocks0 > 65535) blocks0 = 65535;                     /* grid-stride loop covers the rest */
             k_f32_to_bf16<<<blocks0, 256, 0, st>>>(src, srcb, nsrc);
-            rc = gemm_nobias_bf16(h, st, dst, srcb, w_bf16_of(h, wflat), (int)Sdst, Ci, Co, (int)Sdst);
+            rc = gemm_nobias_bf16(h, st, dst, srcb, w_bf16_of(h, wflat), (int)Sdst, Ci, Co, (int)Sdst, /*transA=*/0);
         } else {
             rc = gemm_nobias(h, st, dst, src, wflat, (int)Sdst, Ci, Co, (int)Sdst, /*transA=*/0);
         }
@@ -791,7 +823,7 @@ static int conv_as_gemm(FditBen3* h, cudaStream_t st, const float* src, const fl
                 src, (__nv_bfloat16*)colv, Ci, Hh, Ww, Kk, stride, pad, OHh, OWw,
                 (int)s0, (int)T, relu_in, convt_mode);
             rc = gemm_nobias_bf16(h, st, dst + s0, (__nv_bfloat16*)colv, w_bf16_of(h, wflat),
-                                  (int)T, R, Co, (int)Sdst);
+                                  (int)T, R, Co, (int)Sdst, /*transA=*/0);
         } else if (h->use_fast_decoder) {
             /* FD-W26n Opt A: coalesced t-innermost COL [T,R] ld=T + TRANSA=N GEMM. */
             int gy = (R < 65535) ? R : 65535;                   /* y-loop in-kernel covers R > 65535 */
@@ -865,7 +897,7 @@ static int convt4_pixel_shuffle(FditBen3* h, cudaStream_t st, const float* src, 
                 src, (__nv_bfloat16*)colv, Ci, Hh, Ww, /*K=*/3, /*stride=*/1, /*pad=*/1,
                 Hh, Ww, (int)s0, (int)T, /*relu_in=*/0, /*convt_mode=*/0);
             rc = gemm_nobias_bf16(h, st, tmp, (__nv_bfloat16*)colv, w_bf16_of(h, w4p),
-                                  (int)T, R, Cout4, (int)T);
+                                  (int)T, R, Cout4, (int)T, /*transA=*/0);
         } else {
             k_col_build_coal<<<dim3((unsigned)((T + 255) / 256), (unsigned)gy), 256, 0, st>>>(
                 src, (float*)colv, Ci, Hh, Ww, /*K=*/3, /*stride=*/1, /*pad=*/1,
@@ -1241,6 +1273,41 @@ static bool load_checkpoint(FditBen3* h, const char* path) {
         arena.insert(arena.end(), rep4p.begin(), rep4p.end());
     }
 
+    /* FD-W26s BEN3 resize pixel-shuffle: repack the two seg_head.resize_layers ConvTranspose2d
+     * weights (K == stride && pad == 0 => ZERO neighbor overlap between output pixels) into the
+     * direct zero-im2col 1x1 GEMM operand row-major [Co*S*S, Ci] under "<name>#ps" arena entries:
+     *   W_ps[((co*S+kh)*S+kw)*Ci + ci] = W_raw[((ci*Co+co)*S+kh)*S+kw].
+     * The existing "#g" entries stay untouched so FDIT_BEN3_DECODER_LEGACY=1 (and
+     * test_ben3_decoder_opt) keeps working identically. The 8-float pad before EACH #ps tensor
+     * guarantees the arena_bf16 twin offset is 16-byte aligned for cuBLASLt BF16 on sm_120. */
+    struct PSRepack { const char* name; int Ci; int Co; int S; };
+    const PSRepack psr[2] = {
+        {"seg_head.resize_layers.0.weight", 256, 256, 4},
+        {"seg_head.resize_layers.1.weight", 512, 512, 2},
+    };
+    for (const auto& pr : psr) {
+        size_t off = SIZE_MAX;
+        for (const auto& kv : offsets) if (kv.second == pr.name) { off = kv.first; break; }
+        if (off == SIZE_MAX) { mf.close_file(); return false; }   /* source tensor missing -> hard fail */
+        const size_t Rows = (size_t)pr.Co * (size_t)(pr.S * pr.S);
+        std::vector<float> rep(Rows * (size_t)pr.Ci);
+        const float* srcp = arena.data() + off;                   /* no arena mutation until copy done */
+        for (int co = 0; co < pr.Co; ++co) {
+            for (int kh = 0; kh < pr.S; ++kh) {
+                for (int kw = 0; kw < pr.S; ++kw) {
+                    float* row = rep.data() + (((size_t)co * pr.S + kh) * pr.S + kw) * (size_t)pr.Ci;
+                    for (int ci = 0; ci < pr.Ci; ++ci) {
+                        row[ci] = srcp[((size_t)ci * pr.Co + co) * (size_t)(pr.S * pr.S)
+                                       + (size_t)kh * pr.S + kw];
+                    }
+                }
+            }
+        }
+        while ((arena.size() & 7u) != 0u) arena.push_back(0.0f);   /* 16B-aligned arena_bf16 twin offset */
+        offsets.emplace_back(arena.size(), std::string(pr.name) + "#ps");
+        arena.insert(arena.end(), rep.begin(), rep.end());
+    }
+
     /* Exact-erf RoPE tables: two [P][64] tile(2)-materialized cos/sin tables appended to the arena. */
     size_t rope_cos_off = arena.size();
     auto build_rope = [&](bool is_sin) {
@@ -1439,6 +1506,42 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
         if (rc) return rc;
         if (i == 2) {   /* Identity resize */
             k_tokens_to_nchw<<<((size_t)1024 * 64 * 64 + 255) / 256, 256, 0, st>>>(ptok, F[2], 1024, 64, 64);
+            continue;
+        }
+        if (h->use_fast_decoder && i <= 1) {
+            /* FD-W26s: K == stride && pad == 0 => ZERO neighbor overlap: the resize ConvT is exactly
+             * a zero-im2col 1x1 GEMM ptok[kP,Ci] @ W_ps[Co*S*S,Ci]^T followed by the coalesced
+             * pixel-shuffle-with-bias kernel. Skips k_tokens_to_nchw AND the 15/16-zero (i=0) /
+             * 3/4-zero (i=1) im2col passes of launch_convt entirely. GEMM orientation: A = W_ps
+             * row-major [N,Ci] viewed col-major [Ci,N] ld=Ci with TRANSA=T, B = ptok row-major
+             * [kP,Ci] viewed col-major [Ci,kP] ld=Ci, D col-major [N,kP] ld=N so element
+             * (pixel p, column c) lands at col[p*N+c] -- exactly what k_tokens_pixel_shuffle_bias
+             * consumes as src[p*(Co*S*S)+c]. */
+            const int S  = (i == 0) ? 4 : 2;
+            const int Ci = oc[i];
+            const int N  = oc[i] * S * S;                     /* GEMM output columns = Co*S*S */
+            float* col = (float*)h->ensure(S_GCOL, (size_t)kP * (size_t)N * sizeof(float));
+            if (!col) return FDIT_BEN3_ERR_OOM;
+            const char* wname = (i == 0) ? "seg_head.resize_layers.0.weight#ps"
+                                         : "seg_head.resize_layers.1.weight#ps";
+            const char* bname = (i == 0) ? "seg_head.resize_layers.0.bias"
+                                         : "seg_head.resize_layers.1.bias";
+            if (h->use_bf16) {   /* BF16 Tensor-Core: cast ptok into the S_ACT_BF16 scratch first */
+                const size_t npt = (size_t)kP * (size_t)Ci;
+                __nv_bfloat16* ptokb = (__nv_bfloat16*)h->ensure(S_ACT_BF16, npt * sizeof(__nv_bfloat16));
+                if (!ptokb) return FDIT_BEN3_ERR_OOM;
+                int blocksb = (int)((npt + 255) / 256);
+                if (blocksb > 65535) blocksb = 65535;          /* grid-stride loop covers the rest */
+                k_f32_to_bf16<<<blocksb, 256, 0, st>>>(ptok, ptokb, npt);
+                rc = gemm_nobias_bf16(h, st, col, w_bf16_of(h, h->w.at(wname)), ptokb,
+                                      N, Ci, kP, N, /*transA=*/1);
+            } else {
+                rc = gemm_nobias(h, st, col, h->w.at(wname), ptok, N, Ci, kP, N, /*transA=*/1);
+            }
+            if (rc) return rc;
+            const size_t nout = (size_t)oc[i] * featS[i] * featS[i];
+            k_tokens_pixel_shuffle_bias<<<((nout + 255) / 256), 256, 0, st>>>(
+                col, h->w.at(bname), F[i], oc[i], 64, 64, S);
             continue;
         }
         k_tokens_to_nchw<<<((size_t)oc[i] * 64 * 64 + 255) / 256, 256, 0, st>>>(ptok, tmpn, oc[i], 64, 64);
