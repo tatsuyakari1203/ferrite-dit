@@ -2,12 +2,23 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
-## Wave FD-W25 — V8 Skin Blotch, ROI Chain Lock, Lens Match & MoGe-2 SMEM Halo Tiling (HEAD `6eef915`)
+## Waves FD-W25k–FD-W25n — Fused MoGe-2 `k_convt2x2`, Lens-Match Rust API & CLI, atan2 Domain Fold (master `b808acb`)
+
+### Added
+- **FD-W25k (`980b245`) — Fused 4-parity SMEM register-tiled MoGe-2 `k_convt2x2`:** `cuda/src/fdit_depth_moge2.cu` + `cuda/tests/test_moge2_convt2x2.cpp` — live RTX 5060 Ti ABBA benchmark: **2.86×** (`1.034 ms -> 0.362 ms` @ `74×74 Ci=256 Co=128`) and **2.92×** (`1.039 ms -> 0.356 ms` @ `148×148 Ci=128 Co=64`), `48` regs, `10,880 B` SMEM, `0 B` stack/spills, **76/76** checks PASS.
+- **FD-W25i (`3ce1b60`) — Safe RAII zero-Python Rust lens-match wrappers:** `studio/crates/ferrite-studio-core/src/lens_match.rs` + `tests/w25i_lens_match.rs` — `LensMatchPreset`, `lens_match_config_for_preset`, `apply_lens_match_rgb_f32`: **13/13** live GPU + unit tests PASS.
+- **FD-W25m (`8c1104c`) — Split `fd_lm_atan2` domain fold at `tan(pi/8)`:** `cuda/src/fdit_lens_match.cu` + `cuda/tests/test_lens_match.cpp` — eliminates axis hue drift: `max|out-in| = 2.086e-6` zero-op, `1.967e-6` vs true `std::atan2`, **123/123** checks PASS, **12.975 ms @ 26MP**, all 6 kernels `STACK:0 / LOCAL:0`.
+- **FD-W25n (`b808acb`) — Zero-Python Rust CLI subcommand `ferrite lens-match`:** `studio/crates/ferrite-cli/src/{cli,lib,local}.rs` + `tests/w25n_cli_lens_match.rs` — exact flags `-i/--input`, `-o/--out`, `--preset off|wide-13to27|pro|subtle|natural`, `--opacity`, `--linear`, `--dry-run`, `--lib-path`: **12/12** offline tests PASS.
+
+### Verified
+- C ABI surface unchanged by these waves (kernel fusion, Rust wrappers, kernel fix, and CLI only — no new exports): **`385` `FDIT_API` exports across `55` public headers** compiled from **`63` pure-CUDA/C++ sources**, **385/385** Rust FFI parity maintained.
+
+## Wave FD-W25 — V8 Skin Blotch, ROI Chain Lock, Lens Match & MoGe-2 SMEM Halo Tiling (HEAD `6eef915`, historical)
 
 ### Added
 - **FD-W25 — V8 Optical Skin Blotch (`fdit_skin_blotch_v8`, 2 exports: `fdit_skin_blotch_v8_default_config`, `fdit_skin_blotch_v8_apply_rgb_f32`):** pure-CUDA V8 3-band OKLab optical skin-blotch evening with He & Sun `s=4` Fast Guided Filter & exact `0-ULP` chain shield — **15.32 ms @ 26MP** on RTX 5060 Ti, **104/104** PASS, **9/9** kernels `STACK:0/LOCAL:0`, **0 B** leak.
 - **FD-W25 — ROI Chain Lock (`fdit_roi_chain_lock`, 3 exports: `fdit_roi_chain_lock_restore_u8`, `fdit_roi_chain_lock_restore_f32`, `fdit_roi_protect_mask_f32`):** pure-CUDA `0-ULP` post-composite chain & 16-shape (rect + rotated ellipse) ROI restorer + feathered protect mask — **0.85–2.37 ms @ 26MP**, **76/76** PASS, **3/3** kernels `STACK:0/LOCAL:0`, CUDA Graph PASS.
-- **FD-W25 — Optical Lens Match (`fdit_lens_match`, 2 exports: `fdit_lens_match_default_config`, `fdit_lens_match_apply_rgb_f32`):** pure-CUDA 4-stage `13→27mm` optical lens match — **12.98 ms @ 26MP**, **119/119** PASS, **6/6** kernels `STACK:0/LOCAL:0`, `1.6e-6` CPU golden parity.
+- **FD-W25 — Optical Lens Match (`fdit_lens_match`, 2 exports: `fdit_lens_match_default_config`, `fdit_lens_match_apply_rgb_f32`):** pure-CUDA 4-stage `13→27mm` optical lens match — **12.98 ms @ 26MP**, **119/119** PASS, **6/6** kernels `STACK:0/LOCAL:0`, `1.6e-6` CPU golden parity (superseded by FD-W25m: **12.975 ms @ 26MP**, **123/123** PASS).
 - **FD-W25 — MoGe-2 `k_conv3x3` SMEM halo-tiled optimization:** **4.21×** @ `148×148 Ci=128 Co=128` and **4.12×** @ `296×296 Ci=64 Co=64` on RTX 5060 Ti, **300/300** PASS, `STACK:0/LOCAL:0`, MSVC-portable.
 - **FD-W25 — Zero-Python Rust RAII API & CLI subcommands:** `ferrite_studio_core::v8_skin_roi` safe RAII wrappers (**14/14** live GPU PASS) and Rust CLI subcommands `ferrite skin-blotch-v8` / `ferrite roi-chain-lock` (**29/29** tests PASS).
 
