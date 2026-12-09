@@ -319,35 +319,42 @@ __global__ void k_attn(const float* __restrict__ Q, const float* __restrict__ K,
         }
         __syncthreads();
 
-        if (tid < AT_TQ) {                                  /* per-row online softmax update */
-            int i = tid;
+        {                                                    /* per-row online softmax update:
+         * all 128 threads active, 4 threads per query row (i = tid >> 2), each handling
+         * 8 contiguous columns lane*8..lane*8+7; groups of 4 consecutive lanes always
+         * lie inside one warp, so xor-shuffle reductions stay divergence-free. */
+            const int i    = tid >> 2;
+            const int lane = tid & 3;
             float mx = -INFINITY;
-            for (int j = 0; j < AT_TK; ++j) mx = fmaxf(mx, Ps[i][j]);
-            float mn = fmaxf(ms[i], mx);
-            float al = (mn == -INFINITY) ? 0.0f : expf(ms[i] - mn);
+            #pragma unroll
+            for (int jj = 0; jj < 8; ++jj) mx = fmaxf(mx, Ps[i][lane * 8 + jj]);
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+            const float mn = fmaxf(ms[i], mx);
+            const float al = (mn == -INFINITY) ? 0.0f : expf(ms[i] - mn);
             float lsum = 0.0f;
-            for (int j = 0; j < AT_TK; ++j) {
-                float pv = (mn == -INFINITY) ? 0.0f : expf(Ps[i][j] - mn);
-                Ps[i][j] = pv;
+            #pragma unroll
+            for (int jj = 0; jj < 8; ++jj) {
+                float pv = (mn == -INFINITY) ? 0.0f : expf(Ps[i][lane * 8 + jj] - mn);
+                Ps[i][lane * 8 + jj] = pv;
                 lsum += pv;
             }
-            als[i] = al;
-            ms[i] = mn;
-            ls[i] = ls[i] * al + lsum;
+            lsum += __shfl_xor_sync(0xffffffffu, lsum, 1);
+            lsum += __shfl_xor_sync(0xffffffffu, lsum, 2);
+            if (lane == 0) {
+                als[i] = al;
+                ms[i]  = mn;
+                ls[i]  = ls[i] * al + lsum;
+            }
         }
         __syncthreads();
 
-        for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* rescale O rows by alpha */
-            int i = idx / kHd, d = idx % kHd;
-            Os[i][d] *= als[i];
-        }
-        __syncthreads();
-
-        for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* P @ V accumulation */
+        for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* fused rescale-by-alpha + P @ V accumulation */
             int i = idx / kHd, d = idx % kHd;
             float acc = 0.0f;
+            #pragma unroll
             for (int j = 0; j < AT_TK; ++j) acc += Ps[i][j] * Vs[j][d];
-            Os[i][d] += acc;
+            Os[i][d] = Os[i][d] * als[i] + acc;
         }
         __syncthreads();
     }
