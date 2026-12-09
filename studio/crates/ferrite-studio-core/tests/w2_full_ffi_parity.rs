@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (372/372, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (377/377, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_372_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_377_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,8 +87,8 @@ fn all_372_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 372,
-        "expected exactly 372 FDIT_API fdit_* declarations across headers"
+        total, 377,
+        "expected exactly 377 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
 }
@@ -518,9 +518,10 @@ fn wave_w16a_halo_3d_symbols_bound_with_zero_missing_and_zero_stale() {
 
 #[test]
 fn wave_w19_w24_q21_all_new_symbols_bound_exactly_once() {
-    // Waves FD-W19..W24 + FD-Q21: every `FDIT_API fdit_*` declaration in the 25 newly-wired
-    // headers plus the fdit_halo_3d.h cranial-axis extension must appear as a `b"name\0"`
-    // needle in src/ffi.rs exactly once (no missing, no stale/duplicate bindings).
+    // Waves FD-W19..W24 + FD-Q21: every `FDIT_API fdit_*` declaration in the 26 newly-wired
+    // headers (incl. the FD-Q21-W5d fdit_qwen21_tokenizer.h group) plus the fdit_halo_3d.h
+    // cranial-axis extension must appear as a `b"name\0"` needle in src/ffi.rs exactly once
+    // (no missing, no stale/duplicate bindings).
     let src = ffi_source();
     let headers = [
         "fdit_auto_balance.h",
@@ -548,6 +549,7 @@ fn wave_w19_w24_q21_all_new_symbols_bound_exactly_once() {
         "fdit_qwen21_fun_ctrl.h",
         "fdit_qwen3vl_te.h",
         "fdit_qwen21_pipeline.h",
+        "fdit_qwen21_tokenizer.h",
         "fdit_halo_3d.h",
     ];
     let dir = include_dir();
@@ -565,8 +567,8 @@ fn wave_w19_w24_q21_all_new_symbols_bound_exactly_once() {
         }
     }
     assert_eq!(
-        checked, 75,
-        "expected exactly 75 FDIT_API declarations across the Wave-19..24 + FD-Q21 headers"
+        checked, 80,
+        "expected exactly 80 FDIT_API declarations across the Wave-19..24 + FD-Q21 headers"
     );
 }
 

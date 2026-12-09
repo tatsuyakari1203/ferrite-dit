@@ -74,13 +74,14 @@ add_library(ferrite_dit SHARED
   src/fdit_skin_retouch.cu
   src/fdit_tone_curve.cu
   src/fdit_white_balance.cu
-  # --- FD-Q21 Zero-Python Pure-CUDA Qwen-Image-2.1 stack (W1..W5c) ---
+  # --- FD-Q21 Zero-Python Pure-CUDA Qwen-Image-2.1 stack (W1..W5d) ---
   # (src/fdit_lora_fold.cpp is already registered above)
   src/fdit_qwen21_vae.cu
   src/fdit_qwen21_dit.cu
   src/fdit_qwen21_fun_ctrl.cu
   src/fdit_qwen3vl_te.cu
   src/fdit_qwen21_pipeline.cu
+  src/fdit_qwen21_tokenizer.cpp
 )
 target_include_directories(ferrite_dit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(ferrite_dit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -331,12 +332,20 @@ fdit_add_cuda_test(test_skin_harmonize     tests/test_skin_harmonize.cpp)
 fdit_add_cuda_test(test_skin_retouch       tests/test_skin_retouch.cpp)
 fdit_add_cuda_test(test_tone_curve         tests/test_tone_curve.cpp)
 fdit_add_cuda_test(test_white_balance      tests/test_white_balance.cpp)
-# FD-Q21 Zero-Python Pure-CUDA Qwen-Image-2.1 stack tests (W1..W5c).
+# FD-Q21 Zero-Python Pure-CUDA Qwen-Image-2.1 stack tests (W1..W5d).
 fdit_add_cuda_test(test_qwen21_vae         tests/test_qwen21_vae.cpp)
 fdit_add_cuda_test(test_qwen21_dit         tests/test_qwen21_dit.cpp)
 fdit_add_cuda_test(test_qwen21_fun_ctrl    tests/test_qwen21_fun_ctrl.cpp)
 fdit_add_cuda_test(test_qwen3vl_te         tests/test_qwen3vl_te.cpp)
 fdit_add_cuda_test(test_qwen21_pipeline    tests/test_qwen21_pipeline.cpp)
+fdit_add_cuda_test(test_qwen21_tokenizer   tests/test_qwen21_tokenizer.cpp)
+# Mirror the tokenizer unit test at the top level of the build tree so runtime gates can
+# execute <build>/test_qwen21_tokenizer directly; libferrite_dit.so is mirrored there too,
+# so BUILD_RPATH "$ORIGIN" keeps resolving the shared library (FD-Q21-W5d).
+add_custom_command(TARGET test_qwen21_tokenizer POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          $<TARGET_FILE:test_qwen21_tokenizer>
+          ${CMAKE_BINARY_DIR}/$<TARGET_FILE_NAME:test_qwen21_tokenizer>)
 
 if(UNIX)
   set(FDIT_TEST_TARGETS
@@ -351,7 +360,7 @@ if(UNIX)
     test_local_tonemap test_normal_masks test_optical_sculpt test_output_sharpen
     test_skin_harmonize test_skin_retouch test_tone_curve test_white_balance
     test_qwen21_vae test_qwen21_dit test_qwen21_fun_ctrl test_qwen3vl_te
-    test_qwen21_pipeline)
+    test_qwen21_pipeline test_qwen21_tokenizer)
   set_target_properties(${FDIT_TEST_TARGETS} PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()
 

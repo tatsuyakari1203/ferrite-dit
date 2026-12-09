@@ -5016,7 +5016,7 @@ unsafe fn probe_ben3(lib: &Library) -> Option<Ben3Symbols> {
 
 // ============================================================================
 // Wave FD-W19..W24 Photo/Color/Optical-Sculpt + FD-Q21 Pure-CUDA Qwen-Image-2.1
-// Stack bindings (full 372/372 `FDIT_API` Rust FFI parity).
+// Stack bindings (full 377/377 `FDIT_API` Rust FFI parity).
 // ============================================================================
 
 // ---- Constants from fdit_hsl_selective.h ----
@@ -5083,6 +5083,20 @@ pub const FDIT_QWEN21_PIPE_ERR_FORMAT: i32 = -3;
 pub const FDIT_QWEN21_PIPE_ERR_CUDA: i32 = -4;
 pub const FDIT_QWEN21_PIPE_ERR_OOM: i32 = -5;
 pub const FDIT_QWEN21_PIPE_INTERNAL: i32 = -6;
+
+// ---- Constants from fdit_qwen21_tokenizer.h (FD-Q21-W5d) ----
+pub const FDIT_Q21_TOK_OK: i32 = 0;
+pub const FDIT_Q21_TOK_ERR_ARG: i32 = -1;
+pub const FDIT_Q21_TOK_ERR_IO: i32 = -2;
+pub const FDIT_Q21_TOK_ERR_FORMAT: i32 = -3;
+pub const FDIT_Q21_TOK_ERR_OVERFLOW: i32 = -4;
+pub const FDIT_Q21_TOK_ERR_OOM: i32 = -5;
+pub const FDIT_Q21_TOK_ENDOFTEXT: i32 = 151643;
+pub const FDIT_Q21_TOK_IM_START: i32 = 151644;
+pub const FDIT_Q21_TOK_IM_END: i32 = 151645;
+pub const FDIT_Q21_TOK_VISION_START: i32 = 151652;
+pub const FDIT_Q21_TOK_VISION_END: i32 = 151653;
+pub const FDIT_Q21_TOK_IMAGE_PAD: i32 = 151655;
 
 // ---- Wave FD-W19..W24 POD structs (exact C11 layouts, pointer-free) ----
 
@@ -5729,6 +5743,11 @@ pub struct FditQwen3VlTe {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+pub struct FditQwen21Tokenizer {
+    _private: [u8; 0],
+}
+
 /// Wave FD-W19..W24 Photo/Color/Optical-Sculpt symbol group (47 `FDIT_API` exports).
 pub struct PhotoColorOpticsSymbols {
     // fdit_auto_balance.h
@@ -6299,6 +6318,49 @@ unsafe fn probe_qwen21_stack(lib: &Library) -> Option<Qwen21StackSymbols> {
     }
 }
 
+/// fdit_qwen21_tokenizer.h (FD-Q21-W5d): zero-dependency byte-level BPE tokenizer +
+/// Qwen-Image-2.1 chat-template/vision-span packer symbol group (5 `FDIT_API` exports).
+pub struct Qwen21TokenizerSymbols {
+    pub tokenizer_load: unsafe extern "C" fn(*const c_char, *mut *mut FditQwen21Tokenizer) -> i32,
+    pub tokenizer_free: unsafe extern "C" fn(*mut FditQwen21Tokenizer),
+    pub tokenizer_encode_raw: unsafe extern "C" fn(
+        *const FditQwen21Tokenizer,
+        *const c_char,
+        *mut i32,
+        i32,
+        *mut i32,
+    ) -> i32,
+    pub tokenizer_encode_qwen21_prompt: unsafe extern "C" fn(
+        *const FditQwen21Tokenizer,
+        *const c_char,
+        *const i32,
+        *const i32,
+        i32,
+        *mut i32,
+        i32,
+        *mut i32,
+    ) -> i32,
+    pub tokenizer_compute_vision_grid: unsafe extern "C" fn(i32, i32, *mut i32, *mut i32) -> i32,
+}
+
+unsafe fn probe_qwen21_tokenizer(lib: &Library) -> Option<Qwen21TokenizerSymbols> {
+    unsafe {
+        Some(Qwen21TokenizerSymbols {
+            tokenizer_load: load_sym(lib, b"fdit_qwen21_tokenizer_load\0")?,
+            tokenizer_free: load_sym(lib, b"fdit_qwen21_tokenizer_free\0")?,
+            tokenizer_encode_raw: load_sym(lib, b"fdit_qwen21_tokenizer_encode_raw\0")?,
+            tokenizer_encode_qwen21_prompt: load_sym(
+                lib,
+                b"fdit_qwen21_tokenizer_encode_qwen21_prompt\0",
+            )?,
+            tokenizer_compute_vision_grid: load_sym(
+                lib,
+                b"fdit_qwen21_tokenizer_compute_vision_grid\0",
+            )?,
+        })
+    }
+}
+
 /// Dynamically loaded `ferrite_dit` shared library with graceful optional extension probing.
 ///
 /// Field drop order note: all resolved function pointers are raw `Copy` pointers invalidated when
@@ -6326,6 +6388,7 @@ pub struct DynamicEngine {
     photo_color_optics: Option<PhotoColorOpticsSymbols>,
     halo_cranial_axis: Option<HaloCranialAxisSymbols>,
     qwen21_stack: Option<Qwen21StackSymbols>,
+    qwen21_tokenizer: Option<Qwen21TokenizerSymbols>,
     caps: EngineCapabilities,
     _library: Option<Library>,
 }
@@ -6368,6 +6431,7 @@ impl DynamicEngine {
             photo_color_optics: None,
             halo_cranial_axis: None,
             qwen21_stack: None,
+            qwen21_tokenizer: None,
             caps: EngineCapabilities::offline(Vec::new(), Some(reason.into())),
         }
     }
@@ -6418,6 +6482,7 @@ impl DynamicEngine {
                         photo_color_optics,
                         halo_cranial_axis,
                         qwen21_stack,
+                        q21tok,
                         resolved_kernels,
                     ) = unsafe {
                         let ck = probe_core_kernels(&lib);
@@ -6442,6 +6507,7 @@ impl DynamicEngine {
                         let pco = probe_photo_color_optics(&lib);
                         let hca = probe_halo_cranial_axis(&lib);
                         let q21 = probe_qwen21_stack(&lib);
+                        let q21tok = probe_qwen21_tokenizer(&lib);
                         let rk = CORE_KERNEL_EXPORTS
                             .iter()
                             .filter(|sym| {
@@ -6452,7 +6518,7 @@ impl DynamicEngine {
                             .count();
                         (
                             ck, c, te, ve, fx, lf, ov4, smp, eo, am, froi, ca, e1, frnd, sv2, mmh3,
-                            zi, dp, bn3, pco, hca, q21, rk,
+                            zi, dp, bn3, pco, hca, q21, q21tok, rk,
                         )
                     };
                     // Avoid invoking CUDA device queries if core_dit failed to resolve.
@@ -6539,6 +6605,7 @@ impl DynamicEngine {
                         photo_color_optics,
                         halo_cranial_axis,
                         qwen21_stack,
+                        qwen21_tokenizer: q21tok,
                         caps,
                     };
                 }
@@ -6578,6 +6645,7 @@ impl DynamicEngine {
             photo_color_optics: None,
             halo_cranial_axis: None,
             qwen21_stack: None,
+            qwen21_tokenizer: None,
             caps: EngineCapabilities::offline(searched, Some(msg)),
         }
     }
@@ -6761,6 +6829,14 @@ impl DynamicEngine {
         self.qwen21_stack
             .as_ref()
             .ok_or(FfiError::MissingCapability("qwen21_stack"))
+    }
+
+    /// Resolved FD-Q21-W5d byte-level BPE tokenizer symbol group (5 exports).
+    pub fn qwen21_tokenizer(&self) -> Result<&Qwen21TokenizerSymbols, FfiError> {
+        self.require_lib()?;
+        self.qwen21_tokenizer
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("qwen21_tokenizer"))
     }
 
     /// Resolve `FditDepthBokehConfig` via live C ABI when loaded, else exact CPU mirror.
