@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 
 /* ================================================================== */
 /* Host helpers.                                                       */
@@ -587,6 +588,182 @@ FDIT_API int32_t fdit_halo_3d_render_rgb_f32(const float* d_src_rgb_hwc, float* 
     halo3d_roi_kernel<<<halo_grid(n_roi), 256, 0, stream>>>(
         d_src_rgb_hwc, d_dst_rgb_hwc, d_depth_hw_opt, d_occ_feathered_hw_opt, P,
         width, (int)x0l, (int)y0l, rw, rh);
+
+    return 0;
+}
+
+/* ================================================================== */
+/* Wave FD-W19h -- Cranial-axis crown raycast + geometry solver.       */
+/* ================================================================== */
+
+/* One thread per ray lane (blockDim.x == 5): marches from P_origin along unit up-axis u at a fixed
+ * perpendicular offset {-1,-0.5,0,+0.5,+1}*span_px, stepping t in 1 px increments up to t_max_px.
+ * Reports the first t whose alpha drops below alpha_thresh for 3 CONSECUTIVE samples (first sample
+ * of the triplet), so an overhead raised arm separated by a background gap can never hijack the
+ * crown. Out-of-bounds / non-finite samples count as background (alpha 0). Register-only scalar
+ * loop -> STACK:0 LOCAL:0 on sm_80 & sm_120. File-scope static __global__, outside any anon ns. */
+static __global__ void k_halo_cranial_raycast(const float* __restrict__ alpha_hw, int W, int H,
+                                              float ox, float oy, float ux, float uy,
+                                              float vx, float vy, float span_px, float t_max_px,
+                                              float alpha_thresh, float* __restrict__ out5) {
+    const int lane = threadIdx.x;                                  /* 0..4 */
+    const float off = ((float)lane - 2.0f) * 0.5f * span_px;       /* {-1,-0.5,0,+0.5,+1} * span_px */
+    const float sx = ox + vx * off;
+    const float sy = oy + vy * off;
+    int run = 0;
+    float result = t_max_px;                                       /* never found: farthest sample */
+    for (float t = 0.0f; t <= t_max_px; t += 1.0f) {
+        const int ix = __float2int_rn(sx + ux * t);
+        const int iy = __float2int_rn(sy + uy * t);
+        float a = 0.0f;                                            /* OOB == background */
+        if (ix >= 0 && ix < W && iy >= 0 && iy < H) {
+            a = alpha_hw[(int64_t)iy * W + ix];
+            if (!isfinite(a)) a = 0.0f;                            /* sanitize non-finite matte */
+        }
+        if (a < alpha_thresh) {
+            ++run;
+            if (run == 3) { result = t - 2.0f; break; }            /* crown edge = first of drop triplet */
+        } else {
+            run = 0;
+        }
+    }
+    if (!(result >= 0.0f)) result = 0.0f;                          /* NaN/negative guard */
+    if (result > t_max_px) result = t_max_px;
+    out5[lane] = result;
+}
+
+/* Persistent mutex-protected 5-float device scratch (lazy cudaMalloc once; internal linkage so
+ * nm -g exports ONLY the three FDIT_API C symbols -- zero leaked globals). */
+static std::mutex g_cranial_axis_mtx;
+static float* g_cranial_axis_scratch = nullptr;
+
+FDIT_API int32_t fdit_halo_3d_solve_cranial_axis_f32(const float* d_fg_alpha_hw_opt, int32_t width,
+                                                     int32_t height, const FditHaloCranialPose* pose,
+                                                     FditHalo3DConfig* inout_cfg, cudaStream_t stream) {
+    /* ---- NULL required pointers -> -1 ---- */
+    if (!pose || !inout_cfg) return -1;
+
+    /* ---- dims: positive and overflow-safe layout ---- */
+    if (width <= 0 || height <= 0) return -2;
+    const int64_t W64 = width, H64 = height;
+    if (W64 * H64 > ((int64_t)1 << 33)) return -2;
+
+    /* ---- 4-byte alignment of every pointer ---- */
+    if (!halo_ptr_aligned4(pose) || !halo_ptr_aligned4(inout_cfg)) return -2;
+    if (d_fg_alpha_hw_opt && !halo_ptr_aligned4(d_fg_alpha_hw_opt)) return -2;
+
+    /* ---- every documented field must be finite (fail-closed) ---- */
+    const float floats[] = {
+        pose->forehead_x, pose->forehead_y, pose->chin_x, pose->chin_y,
+        pose->rot_col1[0], pose->rot_col1[1], pose->rot_col1[2],
+        pose->rot_col2[0], pose->rot_col2[1], pose->rot_col2[2],
+        pose->gap_ratio, pose->size_ratio, pose->alpha_thresh,
+        pose->ray_span_ratio, pose->max_ray_ratio, pose->pitch_openness_gain
+    };
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(floats[i])) return -2;
+    }
+    if (pose->has_rot_matrix != 0 && pose->has_rot_matrix != 1) return -2;
+    if (pose->reserved0 != 0 || pose->reserved1 != 0 || pose->reserved2 != 0) return -2;
+
+    const double dfx = pose->forehead_x, dfy = pose->forehead_y;
+    const double dcx = pose->chin_x, dcy = pose->chin_y;
+    const double h_face_d = std::hypot(dfx - dcx, dfy - dcy);
+    if (!(h_face_d >= 4.0)) return -2;                              /* NaN-safe: false on NaN too */
+    const float H_face = (float)h_face_d;
+    const bool use_3d = (pose->has_rot_matrix == 1);
+
+    /* ---- yaw-invariant cranial up-axis u_up and skull-core origin P_origin ---- */
+    float u_up_x, u_up_y, org_x, org_y;
+    {
+        const float u2x = (float)((dfx - dcx) / h_face_d);          /* normalize(forehead - chin) */
+        const float u2y = (float)((dfy - dcy) / h_face_d);
+        bool fused = false;
+        float u3x = 0.0f, u3y = 0.0f;
+        if (use_3d) {
+            const float r1x = pose->rot_col1[0];
+            const float r1y = -pose->rot_col1[1];                   /* camera Y-up -> image Y-down */
+            const float n3 = hypotf(r1x, r1y);
+            if (n3 > 1e-4f) {
+                u3x = r1x / n3; u3y = r1y / n3;
+                if (u3x * u2x + u3y * u2y < 0.0f) { u3x = -u3x; u3y = -u3y; }   /* same hemisphere */
+                fused = true;
+            }
+        }
+        if (fused) {
+            const float mx = 0.60f * u3x + 0.40f * u2x;             /* dot >= 0 => norm >= 0.72 */
+            const float my = 0.60f * u3y + 0.40f * u2y;
+            const float mn = hypotf(mx, my);
+            if (mn > 1e-6f) { u_up_x = mx / mn; u_up_y = my / mn; }
+            else            { u_up_x = u2x;     u_up_y = u2y;     }
+            org_x = pose->forehead_x - 0.22f * H_face * pose->rot_col2[0];
+            org_y = pose->forehead_y - 0.22f * H_face * (-pose->rot_col2[1]);
+        } else {
+            u_up_x = u2x; u_up_y = u2y;
+            org_x = pose->forehead_x; org_y = pose->forehead_y;
+        }
+    }
+
+    /* ---- documented tunables: default selection then range clamp ---- */
+    float gap_ratio  = (pose->gap_ratio        <= 0.0f) ? 0.22f : pose->gap_ratio;
+    float size_ratio = (pose->size_ratio       <= 0.0f) ? 1.44f : pose->size_ratio;
+    float alpha_thr  = (pose->alpha_thresh     <= 0.0f) ? 0.35f : pose->alpha_thresh;
+    float ray_span   = (pose->ray_span_ratio   <= 0.0f) ? 0.12f : pose->ray_span_ratio;
+    float max_ray    = (pose->max_ray_ratio    <= 0.0f) ? 1.25f : pose->max_ray_ratio;
+    float openness   = (pose->pitch_openness_gain < 0.0f) ? 0.35f : pose->pitch_openness_gain;
+    gap_ratio   = fminf(fmaxf(gap_ratio,  0.05f), 0.80f);
+    size_ratio  = fminf(fmaxf(size_ratio, 0.40f), 1.80f);
+    alpha_thr   = fminf(fmaxf(alpha_thr,  0.10f), 0.80f);
+    ray_span    = fminf(fmaxf(ray_span,   0.02f), 0.40f);
+    max_ray     = fminf(fmaxf(max_ray,    0.40f), 2.50f);
+    openness    = fminf(fmaxf(openness,   0.0f),  0.60f);
+
+    /* ---- crown distance t_crown: optional 5-ray raycast, else documented default ---- */
+    float t_crown_px = 0.35f * H_face;                              /* NULL matte fallback */
+    if (d_fg_alpha_hw_opt) {
+        float t_max_px = max_ray * H_face;
+        if (!(t_max_px > 0.0f)) t_max_px = 1.0f;
+        if (t_max_px > 65536.0f) t_max_px = 65536.0f;               /* pathological-input guard */
+        const float span_px = ray_span * H_face;
+
+        std::lock_guard<std::mutex> lk(g_cranial_axis_mtx);         /* hold across launch+D2H+sync */
+        if (!g_cranial_axis_scratch) {
+            void* p = nullptr;
+            if (cudaMalloc(&p, 5 * sizeof(float)) != cudaSuccess || !p) return -3;
+            g_cranial_axis_scratch = reinterpret_cast<float*>(p);
+        }
+        float* d_scratch = g_cranial_axis_scratch;
+        if (cudaMemsetAsync(d_scratch, 0xFF, 5 * sizeof(float), stream) != cudaSuccess) return -3;   /* poison: NaN pattern; async on the caller stream so a non-blocking stream never races the default-stream memset */
+        k_halo_cranial_raycast<<<1, 5, 0, stream>>>(
+            d_fg_alpha_hw_opt, width, height,
+            org_x, org_y, u_up_x, u_up_y, -u_up_y, u_up_x,          /* perpendicular unit vector */
+            span_px, t_max_px, alpha_thr, d_scratch);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        float host5[5];                                             /* host stack: never device memory */
+        if (cudaMemcpyAsync(host5, d_scratch, 5 * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess) return -3;
+        if (stream) { if (cudaStreamSynchronize(stream) != cudaSuccess) return -3; }
+        else        { if (cudaDeviceSynchronize() != cudaSuccess) return -3; }
+        for (int i = 0; i < 5; ++i) {
+            if (!std::isfinite(host5[i])) host5[i] = t_max_px;      /* dead-code safety net */
+        }
+        for (int i = 1; i < 5; ++i) {                               /* insertion sort ascending */
+            const float v = host5[i];
+            int j = i - 1;
+            while (j >= 0 && host5[j] > v) { host5[j + 1] = host5[j]; --j; }
+            host5[j + 1] = v;
+        }
+        t_crown_px = host5[3];                                      /* sorted[3] == 80th percentile */
+    }
+
+    /* ---- write solved geometry into inout_cfg (all other fields preserved untouched) ---- */
+    const float along = t_crown_px + gap_ratio * H_face;
+    inout_cfg->cx = org_x + along * u_up_x;
+    inout_cfg->cy = org_y + along * u_up_y;
+    inout_cfg->tilt_deg = atan2f(u_up_x, -u_up_y) * (180.0f / 3.14159265358979323846f);
+    inout_cfg->rx = 0.5f * size_ratio * H_face;
+    const float rz = use_3d ? pose->rot_col1[2] : 0.0f;
+    const float ry_ratio = fminf(fmaxf(0.24f + openness * fabsf(rz), 0.24f), 0.44f);
+    inout_cfg->ry = inout_cfg->rx * ry_ratio;
 
     return 0;
 }

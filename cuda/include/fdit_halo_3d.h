@@ -119,6 +119,43 @@ FDIT_API int32_t fdit_halo_3d_render_rgb_f32(const float* d_src_rgb_hwc, float* 
                                              int32_t width, int32_t height,
                                              const FditHalo3DConfig* cfg, cudaStream_t stream);
 
+/* Wave FD-W19h -- 3D Facial Landmark Cranial-Axis Halo Geometry Solver input pose.
+ * Pure-C11 POD: sizeof == 80 (16 floats + 4 int32s), alignof == 4, pointer-free.
+ * Pixel-coordinate facial landmarks plus an optional 3D head-pose rotation matrix columns and the
+ * documented solver tunables (<= 0 / < 0 selects the documented default). */
+typedef struct FditHaloCranialPose {
+    float   forehead_x, forehead_y;   /* landmark 10 (forehead top) in pixel coords */
+    float   chin_x, chin_y;           /* landmark 152 (chin menton) in pixel coords */
+    float   rot_col1[3];              /* 3D pose up-axis column R[:,1] (x,y,z); camera Y-up -> image Y-down via -rot_col1[1] */
+    float   rot_col2[3];              /* 3D pose forward-axis column R[:,2] (x,y,z) */
+    float   gap_ratio;                /* crown-to-halo gap in H_face units [0.05, 0.80], default 0.22 if <= 0 */
+    float   size_ratio;               /* halo diameter / H_face [0.40, 1.80], default 1.44 (rx = 0.72*H_face) if <= 0 */
+    float   alpha_thresh;             /* foreground BEN3 matte threshold [0.10, 0.80], default 0.35 if <= 0 */
+    float   ray_span_ratio;           /* half-width of the 5 parallel crown rays in H_face units [0.02, 0.40], default 0.12 if <= 0 */
+    float   max_ray_ratio;            /* max raycast distance above origin in H_face units [0.40, 2.50], default 1.25 if <= 0 */
+    float   pitch_openness_gain;      /* ry/rx foreshortening gain on |rot_col1[2]| [0.0, 0.60], default 0.35 if < 0 */
+    int32_t has_rot_matrix;           /* {0 = 2D forehead-chin only, 1 = fuse 60% R[:,1] + 40% 2D + yaw skull-core offset} */
+    int32_t reserved0, reserved1, reserved2;   /* must be 0 */
+} FditHaloCranialPose;
+
+/* Wave FD-W19h -- solve the cranial-axis halo geometry from facial landmarks (+ optional foreground
+ * matte raycast) into inout_cfg: cx/cy/tilt_deg/rx/ry are written, every other config field is
+ * preserved untouched. u_up = normalize(forehead - chin); with has_rot_matrix == 1 and a usable
+ * R[:,1] it fuses 60% normalize(rot_col1[0], -rot_col1[1]) (sign-flipped when opposite to the 2D
+ * axis) + 40% of the 2D axis and shifts P_origin by -0.22*H_face*(rot_col2[0], -rot_col2[1]).
+ * With a non-NULL d_fg_alpha_hw_opt ([H, W] FP32 device matte) one tiny single-block kernel casts
+ * 5 parallel crown rays (perpendicular offsets {-1,-0.5,0,+0.5,+1}*ray_span_ratio*H_face, 1 px steps
+ * up to max_ray_ratio*H_face) and keeps the first alpha drop below alpha_thresh for 3 consecutive
+ * samples per ray (so overhead raised arms never hijack the crown); t_crown = sorted[3] of the five
+ * hits (80th percentile). NULL matte defaults t_crown = 0.35*H_face. tilt_deg = atan2f(u_up.x,
+ * -u_up.y)*(180/pi) so positive tilt tilts clockwise (head leaning right). Error codes: NULL required
+ * pointers (pose/inout_cfg) -> -1; dims <= 0, non-finite or out-of-contract pose fields, H_face < 4,
+ * has_rot_matrix not in {0,1}, nonzero reserved*, or any buffer misaligned to 4 bytes -> -2; CUDA
+ * failure during the optional raycast -> -3. On success returns 0. */
+FDIT_API int32_t fdit_halo_3d_solve_cranial_axis_f32(const float* d_fg_alpha_hw_opt, int32_t width,
+                                                     int32_t height, const FditHaloCranialPose* pose,
+                                                     FditHalo3DConfig* inout_cfg, cudaStream_t stream);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
@@ -126,6 +163,15 @@ FDIT_API int32_t fdit_halo_3d_render_rgb_f32(const float* d_src_rgb_hwc, float* 
 #ifdef __cplusplus
 static_assert(sizeof(FditHalo3DConfig) == 132, "FditHalo3DConfig must be 132 bytes");
 static_assert(alignof(FditHalo3DConfig) == 4, "FditHalo3DConfig must have 4-byte alignment");
+static_assert(sizeof(FditHaloCranialPose) == 80, "FditHaloCranialPose must be 80 bytes");
+static_assert(alignof(FditHaloCranialPose) == 4, "FditHaloCranialPose must have 4-byte alignment");
+#else
+_Static_assert(sizeof(FditHalo3DConfig) == 132, "FditHalo3DConfig must be 132 bytes");
+_Static_assert(sizeof(FditHaloCranialPose) == 80, "FditHaloCranialPose must be 80 bytes");
+#if !defined(_MSC_VER)
+_Static_assert(_Alignof(FditHalo3DConfig) == 4, "FditHalo3DConfig must have 4-byte alignment");
+_Static_assert(_Alignof(FditHaloCranialPose) == 4, "FditHaloCranialPose must have 4-byte alignment");
+#endif
 #endif
 
 #endif /* FERRITE_DIT_HALO_3D_H */

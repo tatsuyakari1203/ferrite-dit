@@ -969,12 +969,325 @@ static void test_bench_26mp(cudaStream_t s) {
 }
 
 /* ================================================================== */
+/* Section g (Wave FD-W19h): cranial-axis solver — ABI + fail-closed codes.
+ * CPU-only: every check below returns before any CUDA call is made.       */
+/* ================================================================== */
+
+static void test_cranial_errors_and_abi() {
+    CHECK(sizeof(FditHaloCranialPose) == 80, "FditHaloCranialPose sizeof == 80");
+    CHECK(alignof(FditHaloCranialPose) == 4, "FditHaloCranialPose alignof == 4");
+
+    FditHalo3DConfig cfg;
+    fdit_halo_3d_default_config(&cfg);
+
+    FditHaloCranialPose good;
+    std::memset(&good, 0, sizeof(good));
+    good.forehead_x = 331.0f; good.forehead_y = 215.0f;
+    good.chin_x = 256.0f;     good.chin_y = 400.0f;
+
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(nullptr, 512, 512, nullptr, &cfg, nullptr) == -1,
+          "NULL pose -> -1");
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(nullptr, 512, 512, &good, nullptr, nullptr) == -1,
+          "NULL inout_cfg -> -1");
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(nullptr, 0, 512, &good, &cfg, nullptr) == -2,
+          "width <= 0 -> -2");
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(nullptr, 512, -3, &good, &cfg, nullptr) == -2,
+          "height <= 0 -> -2");
+
+    FditHaloCranialPose bad;
+    bad = good; bad.has_rot_matrix = 7;
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(nullptr, 512, 512, &bad, &cfg, nullptr) == -2,
+          "has_rot_matrix not in {0,1} -> -2");
+    bad = good; bad.reserved1 = 5;
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(nullptr, 512, 512, &bad, &cfg, nullptr) == -2,
+          "nonzero reserved -> -2");
+    bad = good; bad.forehead_x = std::numeric_limits<float>::quiet_NaN();
+    CHECK(std::isnan(bad.forehead_x), "test NaN construction via quiet_NaN");
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(nullptr, 512, 512, &bad, &cfg, nullptr) == -2,
+          "non-finite landmark -> -2");
+    bad = good; bad.gap_ratio = std::numeric_limits<float>::infinity();
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(nullptr, 512, 512, &bad, &cfg, nullptr) == -2,
+          "non-finite tunable -> -2");
+    bad = good; bad.has_rot_matrix = 1;
+    bad.rot_col1[2] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(nullptr, 512, 512, &bad, &cfg, nullptr) == -2,
+          "non-finite rot column -> -2");
+    bad = good; bad.chin_x = bad.forehead_x + 1.0f; bad.chin_y = bad.forehead_y;
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(nullptr, 512, 512, &bad, &cfg, nullptr) == -2,
+          "H_face < 4 -> -2");
+
+    /* misaligned pose / cfg pointers -> -2 (first non-4-aligned offset of a stack buffer) */
+    static unsigned char mis_buf[sizeof(FditHaloCranialPose) + 8];
+    uintptr_t a_pose = reinterpret_cast<uintptr_t>(mis_buf);
+    size_t off = 0; while (((a_pose + off) & 3u) == 0u) ++off;
+    const FditHaloCranialPose* mis_pose = reinterpret_cast<const FditHaloCranialPose*>(a_pose + off);
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(nullptr, 512, 512, mis_pose, &cfg, nullptr) == -2,
+          "misaligned pose -> -2");
+    static unsigned char mis_cfg[sizeof(FditHalo3DConfig) + 8];
+    uintptr_t a_cfg = reinterpret_cast<uintptr_t>(mis_cfg);
+    size_t coff = 0; while (((a_cfg + coff) & 3u) == 0u) ++coff;
+    FditHalo3DConfig* mis_c = reinterpret_cast<FditHalo3DConfig*>(a_cfg + coff);
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(nullptr, 512, 512, &good, mis_c, nullptr) == -2,
+          "misaligned inout_cfg -> -2");
+
+    /* valid NULL-matte call: pure host math (no CUDA touched), rc==0 and sane geometry */
+    FditHalo3DConfig cfg2;
+    fdit_halo_3d_default_config(&cfg2);
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(nullptr, 512, 512, &good, &cfg2, nullptr) == 0,
+          "valid NULL-matte solve rc==0 without any CUDA call");
+    CHECK_NEAR(cfg2.tilt_deg, std::atan2(75.0, 185.0) * 180.0 / TEST_PI, 0.05,
+               "NULL-matte tilt_deg == atan2(u.x,-u.y) deg convention");
+    CHECK(cfg2.rx > 0.0f && cfg2.ry > 0.0f && cfg2.ry < cfg2.rx,
+          "NULL-matte rx/ry positive with ry < rx");
+}
+
+/* ================================================================== */
+/* Section h (Wave FD-W19h): cranial-axis solver — frontal right-tilted head
+ * (+22.1 deg DSCF2485-style) with synthetic circular head alpha + overhead arm gap. */
+/* ================================================================== */
+
+static void test_cranial_frontal(cudaStream_t s) {
+    const int W = 512, H = 512;
+    const double theta = 22.1 * TEST_PI / 180.0;           /* head tilt right (clockwise) */
+    const double Hf = 200.0;                               /* forehead-chin distance px */
+
+    /* Landmarks: chin -> forehead along the tilted up-axis (image Y-down: up == (sin t, -cos t)). */
+    const double chin_x = 256.0, chin_y = 400.0;
+    const double fx = chin_x + Hf * std::sin(theta);
+    const double fy = chin_y - Hf * std::cos(theta);
+
+    /* Synthetic circular head: center 110 px below the forehead along -u so the axis ray crosses
+     * the silhouette at exactly t_top = R - 110 = 40 px; plus an overhead arm bar separated by a
+     * clean background gap (~145 px out along the axis ray) that must never hijack the crown. */
+    const double R = 150.0;
+    const double cx_c = fx - 110.0 * std::sin(theta);      /* C = F + 110*u_down = F - 110*u_up */
+    const double cy_c = fy + 110.0 * std::cos(theta);
+
+    std::vector<float> h_alpha((size_t)W * H, 0.0f);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const double dx = (double)x + 0.5 - cx_c, dy = (double)y + 0.5 - cy_c;
+            if (dx * dx + dy * dy <= R * R) h_alpha[(size_t)y * W + x] = 1.0f;                  /* head disk */
+            if (y >= 40 && y < 80 && x >= 150 && x < 450) h_alpha[(size_t)y * W + x] = 1.0f;   /* overhead arm */
+        }
+    }
+
+    float* d_alpha = dev_alloc_bytes((size_t)W * H * sizeof(float));
+    if (!d_alpha) { CHECK(false, "cranial frontal cudaMalloc"); return; }
+    upload_f32(d_alpha, h_alpha);                          /* rule: x sizeof(T), never host .data() to kernel */
+
+    FditHaloCranialPose pose;
+    std::memset(&pose, 0, sizeof(pose));
+    pose.forehead_x = (float)fx; pose.forehead_y = (float)fy;
+    pose.chin_x = (float)chin_x; pose.chin_y = (float)chin_y;
+    pose.has_rot_matrix = 0;                               /* pure 2D axis path */
+
+    FditHalo3DConfig cfg;
+    fdit_halo_3d_default_config(&cfg);
+    cfg.cx = -7.0f; cfg.cy = -9.0f; cfg.rx = 3.0f; cfg.ry = 2.0f; cfg.tilt_deg = 77.0f;  /* sentinels */
+
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(d_alpha, W, H, &pose, &cfg, s) == 0,
+          "cranial frontal solve rc==0");
+    CHECK(cudaStreamSynchronize(s) == cudaSuccess, "cranial frontal sync");
+
+    /* Untouched-field preservation: every non-geometry field must equal the defaults bit-exactly. */
+    FditHalo3DConfig ref_cfg;
+    fdit_halo_3d_default_config(&ref_cfg);
+    CHECK(cfg.core_sigma == ref_cfg.core_sigma && cfg.intensity == ref_cfg.intensity &&
+          cfg.hdr_knee == ref_cfg.hdr_knee && cfg.light_wrap == ref_cfg.light_wrap &&
+          cfg.depth_margin == ref_cfg.depth_margin && cfg.halo_depth_tilt == ref_cfg.halo_depth_tilt &&
+          cfg.core_rgb[0] == ref_cfg.core_rgb[0] && cfg.outer_weight == ref_cfg.outer_weight &&
+          cfg.thickness_back_ratio == ref_cfg.thickness_back_ratio &&
+          cfg.bounce_strength == ref_cfg.bounce_strength,
+          "cranial solver preserves all color/intensity/glow fields untouched");
+
+    /* tilt_deg within 0.1 deg of +22.1 (u_up == normalize(forehead-chin) == (sin t, -cos t)). */
+    const double tilt_expected = theta * 180.0 / TEST_PI;
+    CHECK_NEAR(cfg.tilt_deg, tilt_expected, 0.1,
+               "cranial frontal tilt_deg within 0.1 deg (+22.1 deg right lean)");
+
+    /* rx/ry from documented defaults: rx = 0.5*1.44*H_face = 144; ry_ratio -> clamp(0.24+gain*|rz|) with rz=0 -> 0.24. */
+    CHECK_NEAR(cfg.rx, 0.5 * 1.44 * Hf, 1e-3, "cranial frontal rx == 0.72*H_face default size_ratio");
+    CHECK_NEAR(cfg.ry, cfg.rx * 0.24, 1e-3, "cranial frontal ry/rx == 0.24 base openness (no rot matrix)");
+
+    /* Strict coaxiality of P_halo on u_up from P_origin == forehead (2D path). */
+    const double ux = std::sin(theta), uy = -std::cos(theta);
+    const double vx = cfg.cx - fx, vy = cfg.cy - fy;
+    const double cross = vx * uy - vy * ux;
+    const double alongv = vx * ux + vy * uy;
+    CHECK(fabs(cross) <= 0.05, "P_halo strictly coaxial on u_up (cross ~ 0)");
+    CHECK(alongv > 0.0, "P_halo lies on the crown side (+u_up) of P_origin");
+
+    /* Crown ray stops at head top: implied t_crown = along - gap_eff*H_face with gap_eff default
+     * 0.22; analytic silhouette crossing at t_top = R - 110 = 40 px (+/- discretization). The
+     * overhead arm sits ~145 px out along the axis ray: anything >= 100 px means hijack. */
+    const double t_implied = alongv - 0.22 * Hf;
+    CHECK_NEAR(t_implied, R - 110.0, 6.0,
+               "crown ray stops at head top (~40 px), NOT the overhead arm");
+    CHECK(t_implied < 100.0, "overhead raised arm ignored (t_crown far below arm distance ~145 px)");
+
+    cudaFree(d_alpha);
+}
+
+/* ================================================================== */
+/* Section i (Wave FD-W19h): cranial-axis solver — 3/4 profile yaw=+36 pitch=-23
+ * (DSCF2467-style). CPU-only: NULL matte exercises the deterministic host-side
+ * default t_crown path and validates yaw-corrected P_origin + pitch-openness ry/rx. */
+/* ================================================================== */
+
+static void test_cranial_profile() {
+    const double yaw = 36.0 * TEST_PI / 180.0, pitch = -23.0 * TEST_PI / 180.0;
+    const double sy = std::sin(yaw), cyw = std::cos(yaw);
+    const double sp = std::sin(pitch), cp = std::cos(pitch);
+
+    FditHaloCranialPose pose;
+    std::memset(&pose, 0, sizeof(pose));
+    /* R = Ry(yaw)*Rx(pitch): col1 = R[:,1] up-axis, col2 = R[:,2] forward-axis (camera Y-up). */
+    pose.rot_col1[0] = (float)(sy * sp);   pose.rot_col1[1] = (float)cp;   pose.rot_col1[2] = (float)(cyw * sp);
+    pose.rot_col2[0] = (float)(sy * cp);   pose.rot_col2[1] = (float)(-sp); pose.rot_col2[2] = (float)(cyw * cp);
+    pose.has_rot_matrix = 1;
+    pose.pitch_openness_gain = 0.5f;                                /* exercises the foreshortening gain */
+
+    const double Hf_nom = 220.0;
+    const double lean = 7.0 * TEST_PI / 180.0;                      /* slight in-image head lean */
+    pose.chin_x = (float)200.0; pose.chin_y = (float)380.0;
+    pose.forehead_x = (float)(200.0 + Hf_nom * std::sin(lean));
+    pose.forehead_y = (float)(380.0 - Hf_nom * std::cos(lean));
+
+    /* Independent FP64 reference mirroring the documented contract exactly (uses the float-rounded
+     * landmarks/tunables the API actually sees). */
+    const double frx = pose.forehead_x, fry = pose.forehead_y;
+    const double chx = pose.chin_x, chy = pose.chin_y;
+    const double Hf_ref = std::hypot(frx - chx, fry - chy);
+    CHECK(Hf_ref >= 4.0, "profile reference H_face >= 4");
+    const double u2x = (frx - chx) / Hf_ref, u2y = (fry - chy) / Hf_ref;
+    const double r1x = pose.rot_col1[0], r1y = -(double)pose.rot_col1[1];
+    const double n3 = std::hypot(r1x, r1y);
+    CHECK(n3 > 1e-4, "profile rot_col1 usable in image plane");
+    double u3x = r1x / n3, u3y = r1y / n3;
+    if (u3x * u2x + u3y * u2y < 0.0) { u3x = -u3x; u3y = -u3y; }
+    double umx = 0.60 * u3x + 0.40 * u2x, umy = 0.60 * u3y + 0.40 * u2y;
+    const double mn = std::hypot(umx, umy);
+    umx /= mn; umy /= mn;
+    const double orgx = frx - 0.22 * Hf_ref * pose.rot_col2[0];
+    const double oily = fry - 0.22 * Hf_ref * (-(double)pose.rot_col2[1]);
+    const double gap_eff = 0.22;                                    /* <= 0 -> documented default */
+    const double t_crown_ref = 0.35 * Hf_ref;                       /* NULL matte default */
+    const double d_ref = t_crown_ref + gap_eff * Hf_ref;
+    const double phx_ref = orgx + d_ref * umx, phy_ref = oily + d_ref * umy;
+    const double tilt_ref = std::atan2(umx, -umy) * 180.0 / TEST_PI;
+    const double rx_ref = 0.5 * 1.44 * Hf_ref;
+    double rr = 0.24 + 0.5 * std::fabs((double)pose.rot_col1[2]);
+    rr = fmin(fmax(rr, 0.24), 0.44);
+    const double ry_ref = rx_ref * rr;
+
+    FditHalo3DConfig cfg;
+    fdit_halo_3d_default_config(&cfg);
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(nullptr, 512, 512, &pose, &cfg, nullptr) == 0,
+          "cranial profile solve rc==0 (NULL matte, no CUDA)");
+
+    CHECK_NEAR(cfg.cx, phx_ref, 0.25, "profile P_halo.x matches FP64 yaw-fused reference");
+    CHECK_NEAR(cfg.cy, phy_ref, 0.25, "profile P_halo.y matches FP64 yaw-fused reference");
+    CHECK_NEAR(cfg.tilt_deg, tilt_ref, 0.1, "profile tilt_deg matches FP64 fused-axis reference");
+    CHECK_NEAR(cfg.rx, rx_ref, 0.05, "profile rx == 0.72*H_face default size_ratio");
+    CHECK_NEAR(cfg.ry, ry_ref, 0.05, "profile pitch-openness ry/rx == clamp(0.24+gain*|col1.z|)");
+
+    /* Yaw skull-core offset: implied origin P_halo - d*u_up must sit ~32 px off the forehead
+     * landmark along -(rot_col2[0], -rot_col2[1]) — proves the origin was corrected, not forehead. */
+    const double org_ix = cfg.cx - d_ref * umx;
+    const double org_iy = cfg.cy - d_ref * umy;
+    CHECK_NEAR(org_ix, orgx, 0.25, "yaw-corrected P_origin.x matches reference");
+    CHECK_NEAR(org_iy, oily, 0.25, "yaw-corrected P_origin.y matches reference");
+    const double off_mag = std::hypot(org_ix - frx, org_iy - fry);
+    CHECK(off_mag > 25.0 && off_mag < 40.0,
+          "P_origin shifted off forehead by the yaw skull-core offset (~32 px)");
+}
+
+/* ================================================================== */
+/* Section j (Wave FD-W19h): cranial-axis solver — 0 B VRAM leak over warm-up + 3 cycles. */
+/* ================================================================== */
+
+static void test_cranial_vram_leak(cudaStream_t s) {
+    const int W = 256, H = 256;
+    std::vector<float> h_alpha((size_t)W * H, 0.0f);
+    for (int y = 64; y < 200; ++y)
+        for (int x = 64; x < 200; ++x)
+            h_alpha[(size_t)y * W + x] = 1.0f;
+
+    float* d_alpha = dev_alloc_bytes((size_t)W * H * sizeof(float));
+    if (!d_alpha) { CHECK(false, "cranial leak cudaMalloc"); return; }
+    upload_f32(d_alpha, h_alpha);                          /* rule: x sizeof(T) */
+
+    FditHaloCranialPose pose;
+    std::memset(&pose, 0, sizeof(pose));
+    pose.forehead_x = 130.0f; pose.forehead_y = 90.0f;
+    pose.chin_x = 128.0f;     pose.chin_y = 290.0f;        /* H_face ~= 200 */
+
+    FditHalo3DConfig cfg;
+    fdit_halo_3d_default_config(&cfg);
+
+    /* Warm up once before any cudaMemGetInfo delta assertion (rule #4): the first call lazily
+     * allocates the persistent mutex-protected scratch buffer; later calls reuse it (0 B delta). */
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(d_alpha, W, H, &pose, &cfg, s) == 0,
+          "cranial leak warm-up rc==0");
+    CHECK(cudaStreamSynchronize(s) == cudaSuccess, "cranial leak warm-up sync");
+
+    const size_t used0 = gpu_used_bytes();
+    bool ok = true;
+    for (int i = 0; i < 3; ++i) {
+        if (fdit_halo_3d_solve_cranial_axis_f32(d_alpha, W, H, &pose, &cfg, s) != 0) ok = false;
+    }
+    CHECK(ok && cudaStreamSynchronize(s) == cudaSuccess,
+          "3 cranial solves after warm-up succeed");
+    const size_t used1 = gpu_used_bytes();
+    CHECK(used1 == used0,
+          "cranial-axis solver: 0 B VRAM leak across warm-up + 3 repeated cycles (persistent scratch)");
+
+    cudaFree(d_alpha);
+}
+
+/* ================================================================== */
+/* Section k (Wave FD-W19h): cranial-axis solver on a cudaStreamNonBlocking stream. */
+/* ================================================================== */
+
+static void test_cranial_nonblocking_stream(cudaStream_t nb) {
+    const int W = 256, H = 256;
+    std::vector<float> h_alpha((size_t)W * H, 0.0f);
+    for (int y = 64; y < 200; ++y)
+        for (int x = 64; x < 200; ++x)
+            h_alpha[(size_t)y * W + x] = 1.0f;
+
+    float* d_alpha = dev_alloc_bytes((size_t)W * H * sizeof(float));
+    if (!d_alpha) { CHECK(false, "nonblocking-stream cudaMalloc"); return; }
+    upload_f32(d_alpha, h_alpha);                          /* rule: x sizeof(T) */
+
+    FditHaloCranialPose pose;
+    std::memset(&pose, 0, sizeof(pose));
+    pose.forehead_x = 130.0f; pose.forehead_y = 90.0f;
+    pose.chin_x = 128.0f;     pose.chin_y = 290.0f;        /* H_face ~= 200 */
+
+    FditHalo3DConfig cfg;
+    fdit_halo_3d_default_config(&cfg);
+
+    CHECK(fdit_halo_3d_solve_cranial_axis_f32(d_alpha, W, H, &pose, &cfg, nb) == 0,
+          "cranial solve on cudaStreamNonBlocking rc==0");
+    CHECK(cudaStreamSynchronize(nb) == cudaSuccess,
+          "cranial solve non-blocking stream sync succeeds (no default-stream race)");
+    CHECK(std::isfinite(cfg.cx) && std::isfinite(cfg.cy) && std::isfinite(cfg.tilt_deg),
+          "non-blocking-stream solved geometry is finite");
+
+    cudaFree(d_alpha);
+}
+
+/* ================================================================== */
 
 int main() {
     std::printf("== fdit-w16a fused physical 3D-occluded angel-halo test suite ==\n");
 
     ref_build_table();
     test_default_config();                      /* CPU-only: runs even without a GPU */
+    test_cranial_errors_and_abi();              /* Wave FD-W19h: CPU-only ABI/fail-closed checks */
+    test_cranial_profile();                     /* Wave FD-W19h: CPU-only yaw/pitch parity check */
 
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess) dev_count = 0;
@@ -987,6 +1300,15 @@ int main() {
         test_fail_closed(stream);
         test_graph_vram(stream);
         test_bench_26mp(stream);
+        test_cranial_frontal(stream);           /* Wave FD-W19h: frontal raycast geometry */
+        test_cranial_vram_leak(stream);         /* Wave FD-W19h: 0 B VRAM leak over 3 cycles */
+        cudaStream_t nb_stream = nullptr;
+        CHECK(cudaStreamCreateWithFlags(&nb_stream, cudaStreamNonBlocking) == cudaSuccess,
+              "non-blocking stream create");
+        if (nb_stream) {
+            test_cranial_nonblocking_stream(nb_stream);
+            cudaStreamDestroy(nb_stream);
+        }
         if (stream) cudaStreamDestroy(stream);
     } else {
         std::printf("SKIP GPU sections no CUDA device visible\n");
