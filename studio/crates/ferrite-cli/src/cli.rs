@@ -101,6 +101,10 @@ pub enum Command {
         #[command(subcommand)]
         cmd: LoraCmd,
     },
+    /// V7 zero-silhouette-mask optical 3D sculpt over an input image (Wave FD-W24c).
+    OpticalSculpt(OpticalSculptArgs),
+    /// Zero-Python Qwen-Image-2.1 text-to-image run via the native FD-Q21 pipeline (Wave FD-W24c).
+    Qwen21Run(Qwen21RunArgs),
     /// Run the ferrite-server HTTP API in-process.
     Serve(ServeArgs),
 }
@@ -772,6 +776,107 @@ pub struct DepthBokehArgs {
     /// Linear-light luma threshold for the specular boost; server default 0.8 when unset.
     #[arg(long = "highlight-thresh")]
     pub highlight_thresh: Option<f32>,
+}
+
+/// Wave FD-W24c optical sculpt preset selector (maps onto
+/// [`ferrite_studio_core::OpticalSculptPreset`]).
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OpticalSculptPresetArg {
+    /// Exact passthrough (zero opacity; kernel never touches pixels).
+    #[value(name = "off")]
+    Off,
+    /// Gentle D2 editorial grade (default).
+    #[value(name = "d2")]
+    #[default]
+    D2,
+    /// Dramatic D3 grade.
+    #[value(name = "d3")]
+    D3,
+}
+
+/// Wave FD-W24c: native zero-Python optical sculpt over a stored image.
+#[derive(clap::Args, Debug)]
+pub struct OpticalSculptArgs {
+    /// Input image path (PNG/JPEG/WebP).
+    #[arg(long)]
+    pub input: PathBuf,
+    /// Output image path (PNG/JPG by extension; atomic write).
+    #[arg(short = 'o', long)]
+    pub output: PathBuf,
+    /// Sculpt grade preset.
+    #[arg(long, value_enum, default_value_t = OpticalSculptPresetArg::D2)]
+    pub preset: OpticalSculptPresetArg,
+    /// Sculpt blend opacity in `[0.0, 1.0]`.
+    #[arg(long, default_value_t = 1.0)]
+    pub opacity: f32,
+    /// Override path to `libferrite_dit.so` / `ferrite_dit.dll`.
+    #[arg(long = "lib-path", value_name = "PATH")]
+    pub lib_path: Option<PathBuf>,
+}
+
+/// Wave FD-W24c: native zero-Python Qwen-Image-2.1 E2E pipeline run.
+#[derive(clap::Args, Debug)]
+pub struct Qwen21RunArgs {
+    /// UTF-8 prompt text (EN/ZH/VI supported).
+    #[arg(long)]
+    pub prompt: String,
+    /// Negative/unconditional prompt (required when `--cfg-scale > 1.001`).
+    #[arg(long)]
+    pub uncond: Option<String>,
+    /// Output image path (PNG/JPG by extension; atomic write).
+    #[arg(short = 'o', long)]
+    pub output: PathBuf,
+    /// DiT safetensors checkpoint path.
+    #[arg(long)]
+    pub dit: PathBuf,
+    /// Text-encoder safetensors checkpoint path.
+    #[arg(long)]
+    pub te: PathBuf,
+    /// VAE safetensors checkpoint path.
+    #[arg(long)]
+    pub vae: PathBuf,
+    /// HuggingFace tokenizer directory path.
+    #[arg(long = "tokenizer-dir", value_name = "PATH")]
+    pub tokenizer_dir: PathBuf,
+    /// Optional LoRA checkpoint path.
+    #[arg(long)]
+    pub lora: Option<PathBuf>,
+    /// Optional FunControlNet checkpoint path.
+    #[arg(long = "fun-ctrl", value_name = "PATH")]
+    pub fun_ctrl: Option<PathBuf>,
+    /// Edit reference image (repeatable; maximum 4).
+    #[arg(long = "ref", value_name = "PATH")]
+    pub refs: Vec<PathBuf>,
+    /// Output width in pixels (multiple of 16).
+    #[arg(long, default_value_t = 1024)]
+    pub width: u32,
+    /// Output height in pixels (multiple of 16).
+    #[arg(long, default_value_t = 1024)]
+    pub height: u32,
+    /// Denoising steps in `[1, 100]`.
+    #[arg(long, default_value_t = 8)]
+    pub steps: i32,
+    /// Classifier-free guidance scale in `[1.0, 10.0]`.
+    #[arg(long = "cfg-scale", default_value_t = 1.0)]
+    pub cfg_scale: f32,
+    /// FlowMatch shift (> 0).
+    #[arg(long, default_value_t = 3.0)]
+    pub shift: f32,
+    /// LoRA strength scale in `[-2.0, 2.0]`.
+    #[arg(long = "lora-strength", default_value_t = 0.80)]
+    pub lora_strength: f32,
+    /// FunControlNet residual strength in `[0.0, 2.0]`.
+    #[arg(long = "ctrl-strength", default_value_t = 1.0)]
+    pub ctrl_strength: f32,
+    /// Deterministic seed.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Disable Turbo mode (`is_turbo = false`; default is Turbo).
+    #[arg(long)]
+    pub base: bool,
+    /// Override path to `libferrite_dit.so` / `ferrite_dit.dll`.
+    #[arg(long = "lib-path", value_name = "PATH")]
+    pub lib_path: Option<PathBuf>,
 }
 
 /// Wave FD-W11d matting modes: PramaLLC/BEN3 foreground matting.

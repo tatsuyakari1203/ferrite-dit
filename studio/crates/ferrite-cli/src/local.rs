@@ -4,6 +4,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -12,10 +13,12 @@ use ferrite_server::{ServerConfig, ServerState, build_router};
 use ferrite_studio_core::pipeline::SeedVr2UpscaleOptRequest;
 use ferrite_studio_core::recipe::FerriteRecipe;
 use ferrite_studio_core::{
-    DarkroomPreviewRequest, ExportFormat, ExportImageRequest, StudioService,
+    DarkroomPreviewRequest, ExportFormat, ExportImageRequest, OpticalSculptPreset,
+    Qwen21ModelPaths, Qwen21RefImage, Qwen21RunParams, StudioService, apply_optical_sculpt_rgb_f32,
+    optical_sculpt_config_for_preset, run_qwen21_pipeline_rgb_f32,
 };
 
-use crate::cli::{DarkroomFormat, ServeArgs};
+use crate::cli::{DarkroomFormat, OpticalSculptArgs, Qwen21RunArgs, ServeArgs};
 use crate::{CliError, atomic_write};
 
 /// Build a [`StudioService`] wired from the global hardware flags (same wiring as
@@ -373,6 +376,226 @@ pub fn lora_fold(
         seed: 0,
     };
     serde_json::to_value(service.lora_fold(&req)).unwrap_or_else(|_| json!({}))
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-W24c: native zero-Python optical sculpt + Qwen-Image-2.1 pipeline runs.
+// Both commands execute directly against the probed C ABI engine (no HTTP server).
+// ---------------------------------------------------------------------------
+
+/// Probe the `ferrite_dit` engine from the ordered candidate list (the explicit
+/// `--lib-path` override first), mirroring every other hardware-flag wiring path.
+fn probe_engine(lib_path: Option<&Path>) -> ferrite_studio_core::ffi::DynamicEngine {
+    ferrite_studio_core::ffi::DynamicEngine::probe_from_paths(
+        &ferrite_studio_core::ffi::candidate_library_paths(lib_path),
+    )
+}
+
+/// Decode a PNG/JPEG/WebP file into `[0, 1]` f32 HWC RGB. 8-bit sources are normalized
+/// exactly; higher-bit-depth sources are converted through the 8-bit path first.
+fn load_rgb_f32(path: &Path) -> Result<(u32, u32, Vec<f32>), CliError> {
+    let img =
+        image::open(path).map_err(|e| CliError::Io(format!("open {}: {e}", path.display())))?;
+    let rgb = img.to_rgb8();
+    let mut out = Vec::with_capacity(rgb.pixels().count() * 3);
+    for p in rgb.pixels() {
+        out.extend([p[0], p[1], p[2]].map(|c| c as f32 / 255.0));
+    }
+    Ok((rgb.width(), rgb.height(), out))
+}
+
+/// Clamp/quantize `[0, 1]` f32 HWC RGB back to 8-bit and atomically write it to `path`
+/// (JPEG when the extension is `.jpg`/`.jpeg`, PNG otherwise).
+fn save_rgb_f32(path: &Path, width: u32, height: u32, rgb: &[f32]) -> Result<(), CliError> {
+    if rgb.len() != width as usize * height as usize * 3 {
+        return Err(CliError::Config(format!(
+            "output slice len {} but expected width*height*3 = {}",
+            rgb.len(),
+            width as usize * height as usize * 3
+        )));
+    }
+    let mut bytes = vec![0u8; rgb.len()];
+    for (o, v) in bytes.iter_mut().zip(rgb.iter()) {
+        *o = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    }
+    use image::{ColorType, ImageEncoder};
+    let color = ColorType::Rgb8.into();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut out = Vec::new();
+    match ext.as_str() {
+        "jpg" | "jpeg" => {
+            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+            enc.write_image(&bytes, width, height, color)
+                .map_err(|e| CliError::Io(format!("encode jpg {}: {e}", path.display())))?;
+        }
+        _ => {
+            let enc = image::codecs::png::PngEncoder::new(&mut out);
+            enc.write_image(&bytes, width, height, color)
+                .map_err(|e| CliError::Io(format!("encode png {}: {e}", path.display())))?;
+        }
+    }
+    atomic_write(path, &out)
+}
+
+/// Map the CLI preset selector onto the core [`OpticalSculptPreset`].
+fn sculpt_preset_of(arg: crate::cli::OpticalSculptPresetArg) -> OpticalSculptPreset {
+    match arg {
+        crate::cli::OpticalSculptPresetArg::Off => OpticalSculptPreset::Off,
+        crate::cli::OpticalSculptPresetArg::D2 => OpticalSculptPreset::D2Editorial,
+        crate::cli::OpticalSculptPresetArg::D3 => OpticalSculptPreset::D3Dramatic,
+    }
+}
+
+fn sculpt_preset_name(arg: crate::cli::OpticalSculptPresetArg) -> &'static str {
+    match arg {
+        crate::cli::OpticalSculptPresetArg::Off => "off",
+        crate::cli::OpticalSculptPresetArg::D2 => "d2",
+        crate::cli::OpticalSculptPresetArg::D3 => "d3",
+    }
+}
+
+/// Pure argument validation for `qwen21-run` (no engine / CUDA acquisition): the pipeline
+/// ref cap is 4 and output dims must be non-zero multiples of 16.
+pub fn validate_qwen21_run_args(args: &Qwen21RunArgs) -> Result<(), CliError> {
+    if args.refs.len() > 4 {
+        return Err(CliError::Config(format!(
+            "--ref accepts at most 4 edit reference images (got {})",
+            args.refs.len()
+        )));
+    }
+    for (name, v) in [("width", args.width), ("height", args.height)] {
+        if v == 0 || !v.is_multiple_of(16) {
+            return Err(CliError::Config(format!(
+                "{name}={v} must be a non-zero multiple of 16"
+            )));
+        }
+    }
+    if !(1..=100).contains(&args.steps) {
+        return Err(CliError::Config(format!(
+            "--steps={} must be within [1, 100]",
+            args.steps
+        )));
+    }
+    Ok(())
+}
+
+/// Wave FD-W24c: native zero-Python V7 optical sculpt over an input image.
+pub fn optical_sculpt(args: &OpticalSculptArgs) -> Result<Value, CliError> {
+    let engine = probe_engine(args.lib_path.as_deref());
+    engine.photo_color_optics().map_err(|e| {
+        CliError::Config(format!(
+            "optical sculpt requires the ferrite_dit photo/color/optics engine \
+             (libferrite_dit.so / ferrite_dit.dll; pass --lib-path to override): {e}"
+        ))
+    })?;
+    let (width, height, src) = load_rgb_f32(&args.input)?;
+    let cfg = optical_sculpt_config_for_preset(
+        &engine,
+        sculpt_preset_of(args.preset),
+        args.opacity,
+        false,
+    )
+    .map_err(|e| CliError::Config(format!("optical sculpt: {e}")))?;
+    let start = Instant::now();
+    let dst =
+        apply_optical_sculpt_rgb_f32(&engine, &src, width, height, &cfg, None).map_err(|e| {
+            CliError::Http {
+                status: 503,
+                message: format!("optical sculpt: {e}"),
+            }
+        })?;
+    save_rgb_f32(&args.output, width, height, &dst)?;
+    Ok(json!({
+        "width": width,
+        "height": height,
+        "preset": sculpt_preset_name(args.preset),
+        "opacity": args.opacity,
+        "elapsed_ms": start.elapsed().as_millis(),
+        "output": args.output.display().to_string(),
+    }))
+}
+
+/// Wave FD-W24c: native zero-Python Qwen-Image-2.1 E2E pipeline run.
+pub fn qwen21_run(args: &Qwen21RunArgs) -> Result<Value, CliError> {
+    validate_qwen21_run_args(args)?;
+    let engine = probe_engine(args.lib_path.as_deref());
+    engine.qwen21_stack().map_err(|e| {
+        CliError::Config(format!(
+            "qwen21-run requires the FD-Q21 stack (libferrite_dit.so / ferrite_dit.dll; \
+             pass --lib-path to override): {e}"
+        ))
+    })?;
+    engine.qwen21_tokenizer().map_err(|e| {
+        CliError::Config(format!(
+            "qwen21-run requires the FD-Q21 tokenizer symbols (libferrite_dit.so / \
+             ferrite_dit.dll; pass --lib-path to override): {e}"
+        ))
+    })?;
+    // Load every --ref image up front so the borrow lists below stay valid.
+    let loaded: Vec<(u32, u32, Vec<f32>)> = args
+        .refs
+        .iter()
+        .map(|p| load_rgb_f32(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let refs: Vec<Qwen21RefImage<'_>> = loaded
+        .iter()
+        .map(|(w, h, d)| Qwen21RefImage {
+            rgb_hwc_f32: d,
+            width: *w,
+            height: *h,
+        })
+        .collect();
+    let paths = Qwen21ModelPaths {
+        dit: args.dit.clone(),
+        te: args.te.clone(),
+        vae: args.vae.clone(),
+        lora: args.lora.clone(),
+        fun_ctrl: args.fun_ctrl.clone(),
+        tokenizer_dir: args.tokenizer_dir.clone(),
+    };
+    let params = Qwen21RunParams {
+        width: args.width,
+        height: args.height,
+        num_steps: args.steps,
+        out_channels: 3,
+        cfg_scale: args.cfg_scale,
+        shift: args.shift,
+        lora_strength: args.lora_strength,
+        ctrl_strength: args.ctrl_strength,
+        seed: args.seed,
+        use_prefix_cache: false,
+        vae_tile_size_px: 0,
+        is_turbo: !args.base,
+    };
+    let start = Instant::now();
+    let dst = run_qwen21_pipeline_rgb_f32(
+        &engine,
+        &paths,
+        &params,
+        &args.prompt,
+        args.uncond.as_deref(),
+        &refs,
+        None,
+    )
+    .map_err(|e| CliError::Http {
+        status: 503,
+        message: format!("qwen21 pipeline: {e}"),
+    })?;
+    save_rgb_f32(&args.output, args.width, args.height, &dst)?;
+    Ok(json!({
+        "width": args.width,
+        "height": args.height,
+        "steps": args.steps,
+        "seed": args.seed,
+        "is_turbo": !args.base,
+        "num_refs": refs.len(),
+        "elapsed_ms": start.elapsed().as_millis(),
+        "output": args.output.display().to_string(),
+    }))
 }
 
 /// Run the ferrite-server HTTP API in-process.

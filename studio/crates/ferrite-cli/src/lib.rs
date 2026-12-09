@@ -124,6 +124,10 @@ pub async fn run(cli: Cli) -> Result<Value, CliError> {
                 out.as_deref(),
             ),
         },
+        // Wave FD-W24c: both commands are pure-local GPU runs against the probed C ABI
+        // engine (no HTTP server involvement, even when `--server` is set).
+        Command::OpticalSculpt(args) => local::optical_sculpt(args)?,
+        Command::Qwen21Run(args) => local::qwen21_run(args)?,
         Command::Serve(args) => return local::serve(&cli, args).await,
     };
     emit(&value, cli.json);
@@ -1033,4 +1037,172 @@ fn emit(value: &Value, json_mode: bool) {
         .map(str::to_string)
         .unwrap_or_else(|| value.to_string());
     println!("{summary}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use clap::Parser;
+
+    fn parse(argv: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(argv)
+    }
+
+    #[test]
+    fn optical_sculpt_defaults_to_preset_d2() {
+        let cli = parse(&[
+            "ferrite",
+            "optical-sculpt",
+            "--input",
+            "in.png",
+            "--output",
+            "out.png",
+        ])
+        .expect("optical-sculpt parses with defaults");
+        match cli.command {
+            Command::OpticalSculpt(args) => {
+                assert_eq!(args.input, PathBuf::from("in.png"));
+                assert_eq!(args.output, PathBuf::from("out.png"));
+                assert_eq!(args.preset, cli::OpticalSculptPresetArg::D2);
+                assert_eq!(args.opacity, 1.0);
+                assert_eq!(args.lib_path, None);
+            }
+            other => panic!("expected OpticalSculpt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn optical_sculpt_parses_preset_and_opacity() {
+        let cli = parse(&[
+            "ferrite",
+            "optical-sculpt",
+            "--input",
+            "in.jpg",
+            "--output",
+            "out.jpg",
+            "--preset",
+            "d3",
+            "--opacity",
+            "0.85",
+            "--lib-path",
+            "/tmp/libferrite_dit.so",
+        ])
+        .expect("optical-sculpt parses with explicit preset/opacity");
+        match cli.command {
+            Command::OpticalSculpt(args) => {
+                assert_eq!(args.preset, cli::OpticalSculptPresetArg::D3);
+                assert!((args.opacity - 0.85).abs() < f32::EPSILON);
+                assert_eq!(args.lib_path, Some(PathBuf::from("/tmp/libferrite_dit.so")));
+            }
+            other => panic!("expected OpticalSculpt, got {other:?}"),
+        }
+    }
+
+    fn qwen21_run_args(extra: &[&str]) -> Qwen21RunArgsBase {
+        let mut argv = vec![
+            "ferrite",
+            "qwen21-run",
+            "--prompt",
+            "a red fox",
+            "--output",
+            "out.png",
+            "--dit",
+            "dit.safetensors",
+            "--te",
+            "te.safetensors",
+            "--vae",
+            "vae.safetensors",
+            "--tokenizer-dir",
+            "tokdir",
+        ];
+        argv.extend_from_slice(extra);
+        let cli = parse(&argv).expect("qwen21-run parses");
+        match cli.command {
+            Command::Qwen21Run(args) => args,
+            other => panic!("expected Qwen21Run, got {other:?}"),
+        }
+    }
+
+    /// Alias so the test above can name the parsed payload without importing twice.
+    type Qwen21RunArgsBase = cli::Qwen21RunArgs;
+
+    #[test]
+    fn qwen21_run_parses_full_flag_set() {
+        let args = qwen21_run_args(&[
+            "--ref",
+            "r1.png",
+            "--ref",
+            "r2.png",
+            "--base",
+            "--seed",
+            "777",
+            "--cfg-scale",
+            "2.0",
+            "--uncond",
+            "blurry background",
+        ]);
+        assert_eq!(args.prompt, "a red fox");
+        assert_eq!(args.uncond.as_deref(), Some("blurry background"));
+        assert_eq!(args.refs.len(), 2);
+        assert_eq!(args.refs[0], PathBuf::from("r1.png"));
+        assert_eq!(args.refs[1], PathBuf::from("r2.png"));
+        assert!(args.base);
+        assert_eq!(args.seed, 777);
+        assert!((args.cfg_scale - 2.0).abs() < f32::EPSILON);
+        // Defaults untouched by the explicit flags.
+        assert_eq!(args.width, 1024);
+        assert_eq!(args.height, 1024);
+        assert_eq!(args.steps, 8);
+        assert!((args.shift - 3.0).abs() < f32::EPSILON);
+        assert!((args.lora_strength - 0.80).abs() < f32::EPSILON);
+        assert!((args.ctrl_strength - 1.0).abs() < f32::EPSILON);
+        assert_eq!(args.lora, None);
+        assert_eq!(args.fun_ctrl, None);
+        assert_eq!(args.lib_path, None);
+    }
+
+    #[test]
+    fn qwen21_run_defaults_to_turbo_without_base_flag() {
+        let args = qwen21_run_args(&[]);
+        assert!(!args.base);
+    }
+
+    #[test]
+    fn qwen21_run_rejects_more_than_four_refs() {
+        let err = local::validate_qwen21_run_args(&qwen21_run_args(&[
+            "--ref", "a.png", "--ref", "b.png", "--ref", "c.png", "--ref", "d.png", "--ref",
+            "e.png",
+        ]))
+        .expect_err("5 refs must be rejected");
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn qwen21_run_rejects_non_multiple_of_16_dims() {
+        let err = local::validate_qwen21_run_args(&cli::Qwen21RunArgs {
+            prompt: String::new(),
+            uncond: None,
+            output: PathBuf::from("out.png"),
+            dit: PathBuf::from("dit.safetensors"),
+            te: PathBuf::from("te.safetensors"),
+            vae: PathBuf::from("vae.safetensors"),
+            tokenizer_dir: PathBuf::from("tokdir"),
+            lora: None,
+            fun_ctrl: None,
+            refs: Vec::new(),
+            width: 1000,
+            height: 1024,
+            steps: 8,
+            cfg_scale: 1.0,
+            shift: 3.0,
+            lora_strength: 0.8,
+            ctrl_strength: 1.0,
+            seed: 42,
+            base: false,
+            lib_path: None,
+        })
+        .expect_err("width 1000 is not a multiple of 16");
+        assert!(!err.to_string().is_empty());
+    }
 }
