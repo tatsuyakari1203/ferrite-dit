@@ -2,6 +2,18 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Waves FD-W24b–FD-W24d / FD-Q21-W7–W7b — Safe Rust API, Zero-Reload Batch Pipeline & Zero-Python Rust CLI (master `acf6df9`)
+
+### Added
+- **FD-W24b (`d08ba80`) — Safe RAII Zero-Python Rust API:** `studio/crates/ferrite-studio-core/src/qwen21_sculpt.rs` — safe Rust wrappers over the Qwen3-VL tokenizer (`Qwen21Tokenizer`), the full Qwen-Image-2.1 E2E pipeline (`run_qwen21_pipeline_rgb_f32`), and V7 optical sculpt (`apply_optical_sculpt_rgb_f32`): **45/45** unit + **12/12** FFI tests PASS.
+- **FD-Q21-W7 (`093eb40`) — Zero-Reload 4-Stage Batch Choreography:** `fdit_qwen21_pipeline_run_batch_f32` (`cuda/include/fdit_qwen21_pipeline.h`, 4th pipeline export) loads each stage once across a batch (Stage 1 VLM encode → Stage 2 VAE encode → Stage 3 DiT denoise → Stage 4 VAE decode), delivering **2.04×–2.74×** throughput speedup, **4/4** bit-exact parity vs the single-item path (including `CFG=2.0`), **7.57 GiB** peak VRAM on RTX 5060 Ti 16GB, **0 B** VRAM leak.
+- **FD-W24c (`26e9395`) — Zero-Python Rust CLI Commands:** `ferrite optical-sculpt` (~**147 ms** live) and `ferrite qwen21-run` in `studio/crates/ferrite-cli`: **27/27** tests PASS, **0 B** leak.
+- **FD-Q21-W7b (`3e457ab`) — Rust FFI & Safe Wrapper:** `FditQwen21BatchItem` + `run_qwen21_batch_rgb_f32` bound to `fdit_qwen21_pipeline_run_batch_f32` with **378/378** live `dlsym` parity.
+- **FD-W24d (`acf6df9`) — Zero-Python Rust CLI Manifest Runner:** `ferrite qwen21-batch` (JSON manifest, 1..=64 jobs in one zero-reload batch call): **32/32** tests PASS, live 2-item RTX 5060 Ti batch **0 B** leak.
+
+### Changed
+- Total C ABI surface: **`378` `FDIT_API` exports across `52` public headers** compiled from **`60` pure-CUDA/C++ sources** (up from `377`; added `fdit_qwen21_pipeline_run_batch_f32` in FD-Q21-W7), **378/378** Rust FFI parity via `w2_full_ffi_parity.rs` (live `dlsym`), Windows `scripts/build_windows.ps1` ExpectedExports=378, **0** leaked symbols.
+
 ## Waves FD-Q21-W1–W5d / FD-W19–W24a — Zero-Python Qwen-Image-2.1 E2E Stack & Pro Color/Retouch Suite (verified 2026-12-09)
 
 ### Added

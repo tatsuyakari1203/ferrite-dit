@@ -12,7 +12,7 @@ Reproducible end-to-end telemetry verified on real silicon with **zero Python, z
 
 > **Static Build Gate (historical, `5d22da7`, quad-arch `sm_80;86;89;120`):** `0` compiler warnings · exact **`229 / 229`** dynamic `T` `FDIT_API` exports across `11` public headers (`0` leaked internal symbols) · **`1716 / 1716` `LOCAL:0` (100%)** kernel instances.
 >
-> **Current HEAD build gate (verified 2026-12-09):** exact **`377 / 377`** `FDIT_API` exports across **`52` public headers** compiled from **`60` pure-CUDA/C++ sources** (`0` leaked symbols) · Rust FFI parity **`377/377`** (`w2_full_ffi_parity.rs`, `0` missing) · Windows `scripts/build_windows.ps1` `ExpectedExports=377` · **`STACK:0 / LOCAL:0`** on real RTX 5060 Ti 16GB (`sm_120`) + `sm_80`.
+> **Current HEAD build gate (master `acf6df9`):** exact **`378 / 378`** `FDIT_API` exports across **`52` public headers** compiled from **`60` pure-CUDA/C++ sources** (`0` leaked symbols) · Rust FFI parity **`378/378`** (`w2_full_ffi_parity.rs`, `0` missing, live `dlsym`) · Windows `scripts/build_windows.ps1` `ExpectedExports=378` · **`STACK:0 / LOCAL:0`** on real RTX 5060 Ti 16GB (`sm_120`) + `sm_80`.
 
 ---
 
@@ -80,6 +80,22 @@ Complete zero-Python `Qwen-Image-2.1` E2E stack and Pro Color/Retouch suite — 
 | Wave-19..23 | Pro Color/Retouch suite (18 modules) | dehaze_clarity **12.65 ms**, guided_diff_mask **14.89 ms**, local_tonemap **8.57 ms**, skin_retouch **8.69 ms** @ 26MP; plus auto_balance · color_match · color_wheels · dodge_burn · freq_sep · highlight_recovery · hsl_selective · layer_stack · lens_optics · normal_masks · output_sharpen · skin_harmonize · tone_curve · white_balance |
 
 Final state: **377** `FDIT_API` C ABI exports across **52** public headers compiled from **60** pure-CUDA/C++ sources, Rust FFI parity **377/377**, Windows `ExpectedExports=377`, **0** leaked symbols, `STACK:0`/`LOCAL:0` on `sm_120` + `sm_80`.
+
+---
+
+## Waves FD-W24b–FD-W24d / FD-Q21-W7–W7b Verified Milestones — Live RTX 5060 Ti 16GB (`sm_120`) (master `acf6df9`)
+
+Safe Rust API, zero-reload batch choreography & zero-Python Rust CLI on top of the verified Qwen-Image-2.1 stack — all runs with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W24b (`d08ba80`) | Safe RAII Rust API (`qwen21_sculpt.rs`) | Qwen3-VL tokenizer + Qwen-Image-2.1 E2E + V7 optical sculpt wrappers; **45/45** unit + **12/12** FFI tests PASS |
+| FD-Q21-W7 (`093eb40`) | Zero-reload batch (`fdit_qwen21_pipeline_run_batch_f32`) | 4-stage batch (VLM encode → VAE encode → DiT denoise → VAE decode) loads each stage once per batch: **2.04×–2.74×** throughput speedup, **4/4** bit-exact parity vs single-item path (incl. `CFG=2.0`), **7.57 GiB** peak VRAM, **0 B** leak |
+| FD-W24c (`26e9395`) | Rust CLI (`ferrite optical-sculpt` / `qwen21-run`) | ~**147 ms** live optical sculpt, **27/27** tests PASS, **0 B** leak |
+| FD-Q21-W7b (`3e457ab`) | Rust FFI (`FditQwen21BatchItem` / `run_qwen21_batch_rgb_f32`) | **378/378** live `dlsym` parity |
+| FD-W24d (`acf6df9`) | Rust CLI manifest runner (`ferrite qwen21-batch`) | **32/32** tests PASS, live 2-item RTX 5060 Ti batch **0 B** leak |
+
+Final state: **378** `FDIT_API` C ABI exports across **52** public headers compiled from **60** pure-CUDA/C++ sources, Rust FFI parity **378/378**, Windows `ExpectedExports=378`, **0** leaked symbols.
 
 ---
 
@@ -406,7 +422,7 @@ Verified facts from the repo (no fabricated numbers):
 | **Optical V4.2** | `0` fireflies, `13–15×` moire drop, ESF `0.97–1.19 px` |
 | **Wave 6 4-client RTX 5060 Ti E2E soak** | `0 B` VRAM leak across Studio UI / ComfyUI / CLI / MCP clients |
 | **Rust workspace tests** | `191/191` PASS + live 5-viewport Playwright QC (`0` errors, `0` overflow) |
-| **C ABI** | Historical (`5d22da7`): `229/229` exports across `11` public headers; current HEAD (verified 2026-12-09): **`377/377`** exports across **`52` public headers** compiled from **`60` pure-CUDA/C++ sources**, Rust FFI parity `377/377`, Windows `ExpectedExports=377`; `STACK:0`/`LOCAL:0` on RTX 5060 Ti `sm_120` + `sm_80` |
+| **C ABI** | Historical (`5d22da7`): `229/229` exports across `11` public headers; current HEAD (master `acf6df9`): **`378/378`** exports across **`52` public headers** compiled from **`60` pure-CUDA/C++ sources**, Rust FFI parity `378/378`, Windows `ExpectedExports=378`; `STACK:0`/`LOCAL:0` on RTX 5060 Ti `sm_120` + `sm_80` |
 | **ComfyUI nodes** | `14/14` nodes OK (`19/19` ComfyUI venv tests PASS) |
 
 > **Klein 9B KV note:** `FLUX.2 [klein] 9B KV` runs natively via `--ref-latent` Ref-KV attach (KV prefill `474.9 ms`, hi-res refine `6.29 s` warm at `1152×1664`, see README showcase #5).

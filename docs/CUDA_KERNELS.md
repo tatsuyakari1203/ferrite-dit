@@ -9,7 +9,7 @@ All CUDA kernels in `cuda/src/` compile cleanly with zero warnings across `sm_80
 | `sm_80;86;89;120` (quad-arch, `5d22da7`) | A100 · RTX 30 / 40 / 50 series | **`1716`** | **`1716 / 1716` (100%)** | Zero local-memory spills across all kernel instances |
 | Historical triple-arch audit (`c0edc7a`, `sm_80;86;120`) | A100 · RTX 30 · RTX 50 | `128` | `128 / 128` (100%) | `STACK:0`: `128/128` on `sm_80` & `sm_86`; `122/128` on `sm_120` (`12/12` GEMM + `3/4` Sol/SpargeAttn `STACK:0`) |
 
-Dynamic symbol table (`nm -D --defined-only libferrite_dit.so`): **exact `377 / 377` `FDIT_API` `T` symbols** across `52` public headers compiled from `60` pure-CUDA/C++ sources (incl. the Qwen-Image-2.1 stack headers `fdit_qwen21_tokenizer.h`, `fdit_qwen3vl_te.h`, `fdit_qwen21_vae.h`, `fdit_qwen21_dit.h`, `fdit_qwen21_fun_ctrl.h`, `fdit_qwen21_pipeline.h`, plus `fdit_optical_sculpt.h`, `fdit_dodge_burn_v2.h`; `0` leaked internal symbols; Rust parity gate `w2_full_ffi_parity.rs`: `377/377`, `0` missing, `0` local/stack spills), `1716 / 1716 LOCAL:0` kernel instances on `sm_80;86;89;120`.
+Dynamic symbol table (`nm -D --defined-only libferrite_dit.so`): **exact `378 / 378` `FDIT_API` `T` symbols** across `52` public headers compiled from `60` pure-CUDA/C++ sources (incl. the Qwen-Image-2.1 stack headers `fdit_qwen21_tokenizer.h`, `fdit_qwen3vl_te.h`, `fdit_qwen21_vae.h`, `fdit_qwen21_dit.h`, `fdit_qwen21_fun_ctrl.h`, `fdit_qwen21_pipeline.h`, plus `fdit_optical_sculpt.h`, `fdit_dodge_burn_v2.h`; `0` leaked internal symbols; Rust parity gate `w2_full_ffi_parity.rs`: `378/378`, `0` missing, `0` local/stack spills), `1716 / 1716 LOCAL:0` kernel instances on `sm_80;86;89;120`.
 
 ---
 
@@ -96,7 +96,7 @@ Zero-dependency, deterministic FlashAttention-2 with quantized inner loops (`hea
 
 ## New Kernel Modules (Waves 1–9, `5d22da7` .. `988d181`)
 
-Quad-arch build (`sm_80;86;89;120`), exact `377/377` `FDIT_API` exports across `52` public headers compiled from `60` pure-CUDA/C++ sources (parity gate `w2_full_ffi_parity.rs`, `0` missing), `1716/1716 LOCAL:0` (quad-arch audit at `5d22da7`; Waves FD-W7–W9 kernels keep `STACK:0`/`LOCAL:0`):
+Quad-arch build (`sm_80;86;89;120`), exact `378/378` `FDIT_API` exports across `52` public headers compiled from `60` pure-CUDA/C++ sources (parity gate `w2_full_ffi_parity.rs`, `0` missing), `1716/1716 LOCAL:0` (quad-arch audit at `5d22da7`; Waves FD-W7–W9 kernels keep `STACK:0`/`LOCAL:0`):
 
 | Module | File(s) | Role |
 |---|---|---|
@@ -127,7 +127,7 @@ Quad-arch build (`sm_80;86;89;120`), exact `377/377` `FDIT_API` exports across `
 | `fdit_qwen21_vae` | `fdit_qwen21_vae.cu` | Pure-CUDA 64-ch 16× RGBA WanVAE & Texture-Fix VAE (FD-Q21-W1; 5 exports; rFID 2.06, encode 30.2 ms cos=0.999986, decode 105.4 ms cos=0.999869, 1520 MiB, 0 B leak) |
 | `fdit_qwen21_dit` | `fdit_qwen21_dit.cu` | Pure-CUDA 7B INT8-ConvRot 32-layer DiT (FD-Q21-W2/W5c; 6 exports; Base cos=0.998422, Turbo cos=0.998737, Prefix KV Cache bit-exact HIT==MISS 0.000e+00, 72.6 ms/step cached, 7346 MiB, FditQwen21BlockHookFn) |
 | `fdit_qwen21_fun_ctrl` | `fdit_qwen21_fun_ctrl.cu` | Pure-CUDA 129-ch FunControlNet Union Inpaint + ControlNet (FD-Q21-W3/W3b; 6 exports; IMMA TC 651×, 12.28 ms all 16 blocks vs PyTorch 17.31 ms = 1.41×, cos=0.999631, 254 MiB streaming) |
-| `fdit_qwen21_pipeline` | `fdit_qwen21_pipeline.cu` | Zero-Python E2E orchestrator + LoRA fold + live FunControlNet (FD-Q21-W5b/W5c; 3 exports; 512×512 8-step Turbo 9.05 s @ 7.23 GiB, 256×256 warm 4.55 s, FCN E2E 7.57 GiB peak, 0 B leak) |
+| `fdit_qwen21_pipeline` | `fdit_qwen21_pipeline.cu` | Zero-Python E2E orchestrator + LoRA fold + live FunControlNet + zero-reload batch (FD-Q21-W5b/W5c/W7; 4 exports; 512×512 8-step Turbo 9.05 s @ 7.23 GiB, 256×256 warm 4.55 s, FCN E2E 7.57 GiB peak, 0 B leak; `fdit_qwen21_pipeline_run_batch_f32`: 2.04×–2.74× throughput, 4/4 bit-exact parity incl. CFG=2.0) |
 | `fdit_optical_sculpt` | `fdit_optical_sculpt.cu`, `.h` | Zero-silhouette-mask optical 3D sculpt (FD-W24a; 2 exports; 8.11 ms @ 26MP = 220× faster than PyTorch, 2.10× fabric-fold relief, CUDA Graph replay PASS, 0 B leak) |
 | `fdit_dodge_burn_v2` | `fdit_dodge_burn_v2.cu`, `.h` | Zero-halo OKLab Dodge & Burn v2 with fixed-L gamut bisection (FD-W21d-v2; 2 exports; 3.33 ms @ 26MP) |
 | (Wave-19..23 pro suite) | `fdit_auto_balance.cu` … `fdit_white_balance.cu` | Pro Color/Retouch suite incl. dehaze_clarity **12.65 ms**, guided_diff_mask **14.89 ms**, local_tonemap **8.57 ms**, skin_retouch **8.69 ms** @ 26MP |
