@@ -217,29 +217,37 @@ __global__ void k_init_x(float* __restrict__ x, const float* __restrict__ cls, c
     x[idx] = (row == 0) ? cls[d] : reg[(size_t)(row - 1) * kD + d];
 }
 
-/* LayerNorm over one token row of 768 (one warp per row; eps=1e-5, biased variance). */
+/* LayerNorm over one token row of 768 (one block of 128 per row; eps=1e-5,
+ * biased variance). Row staged once in shared memory -> single global read of src. */
 __global__ void k_ln(const float* __restrict__ src, const float* __restrict__ w,
                      const float* __restrict__ b, float* __restrict__ dst, int T) {
     int row = blockIdx.x;
-    if (row >= T) return;
-    int lane = threadIdx.x;                       /* blockDim.x == 32 */
+    if (row >= T) return;                          /* uniform across block */
+    int tid = threadIdx.x;                         /* blockDim.x == 128 */
+    int wid = tid >> 5, lane = tid & 31;
     const float* s = src + (size_t)row * kD;
+    __shared__ float sRow[kD];
+    __shared__ float sWarp[4];
+
     float sum = 0.0f;
-    for (int d = lane; d < kD; d += 32) sum += s[d];
+    for (int d = tid; d < kD; d += 128) { float x = s[d]; sRow[d] = x; sum += x; }
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
-    __shared__ float red_m[1];
-    if (lane == 0) red_m[0] = sum;
+    if (lane == 0) sWarp[wid] = sum;
     __syncthreads();
-    float mean = red_m[0] / (float)kD;
-    __syncthreads();
+    float total = sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3];
+    float mean = total / (float)kD;
+    __syncthreads();                               /* all reads of sWarp done */
+
     float v = 0.0f;
-    for (int d = lane; d < kD; d += 32) { float t = s[d] - mean; v += t * t; }
+    for (int d = tid; d < kD; d += 128) { float t = sRow[d] - mean; v += t * t; }
     for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
-    __shared__ float red_v[1];
-    if (lane == 0) red_v[0] = v;
+    if (lane == 0) sWarp[wid] = v;
     __syncthreads();
-    float rstd = rsqrtf(red_v[0] / (float)kD + kLnEps);
-    for (int d = lane; d < kD; d += 32) dst[(size_t)row * kD + d] = (s[d] - mean) * rstd * w[d] + b[d];
+    float tv = sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3];
+    float rstd = rsqrtf(tv / (float)kD + kLnEps);
+
+    for (int d = tid; d < kD; d += 128)
+        dst[(size_t)row * kD + d] = (sRow[d] - mean) * rstd * w[d] + b[d];
 }
 
 /* Exact 2D RoPE on patch tokens only: tokens [5..T), per-head 64-dim slices.
@@ -1039,7 +1047,7 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
         const float* dnb = h->w.at((p + "mlp.down_proj.bias").c_str());
         const float* lam2 = h->w.at((p + "layer_scale2.lambda1").c_str());
 
-        k_ln<<<kT, 32, 0, st>>>(x_cur, n1w, n1b, ln, kT);
+        k_ln<<<kT, 128, 0, st>>>(x_cur, n1w, n1b, ln, kT);
         rc = gemm_bias(h, st, qb, ln, qw, qb_b, kT, kD, kD);            if (rc) return rc;
         rc = gemm_bias(h, st, kb, ln, kw_, zeros, kT, kD, kD);          if (rc) return rc;   /* NO k bias */
         rc = gemm_bias(h, st, vb, ln, vw, vb_b, kT, kD, kD);            if (rc) return rc;
@@ -1057,7 +1065,7 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
             k_resid_scale<<<blocks, 256, 0, st>>>(x_cur, ln, lam1, x_alt, n);   /* x_alt = x + attn*lam1 */
         }
         /* MLP half (residual base is the attention output in x_alt). */
-        k_ln<<<kT, 32, 0, st>>>(x_alt, n2w, n2b, ln, kT);
+        k_ln<<<kT, 128, 0, st>>>(x_alt, n2w, n2b, ln, kT);
         rc = gemm_bias(h, st, upb, ln, upw, upb_b, kT, kD, kMlp);       if (rc) return rc;
         {
             size_t n = (size_t)kT * kMlp;
