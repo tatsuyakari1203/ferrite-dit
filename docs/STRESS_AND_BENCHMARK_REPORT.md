@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W27c Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `54306a6`)
+
+MoGe-2 Pure-PTX BF16 Tensor-Core Halo-Tiled Conv3x3 Implicit-GEMM — verified with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W27c (`54306a6`) | MoGe-2 Pure-PTX BF16 Tensor-Core Halo-Tiled Conv3x3 Implicit-GEMM (`cuda/src/fdit_depth_moge2.cu`, `cuda/tests/test_moge2_bf16_conv3x3.cpp`) | Replaces the TF32 MoGe-2 Conv3x3 path with pure-PTX `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` kernel `k_conv3x3_bf16`: same `dim3(ceildiv(Co,32), ceildiv(Ww,8), ceildiv(Hh,8))` x `dim3(128)` (4 warps) geometry, `acc[4][4]` FP32 accumulators, and identical **31,040 B** SMEM (`sIn[10][10][20]` + `sW[32][9][20]`, pad-4 = 0-way bank conflicts) as TF32 `k_conv3x3`, but `BK = 32` BF16 elements packed into 16 `uint32_t` `bf16x2` words per row (`moge2_pack_bf16x2` promoted to single file-scope definition beside `cvt_tf32`), halving `__syncthreads()` barriers and doubling Tensor-Core throughput across all neck & head Conv3x3 layers; all 8 `(relu, add_res, pre_relu)` combos, `sm<80` scalar fallback, runtime opt-out `FDIT_MOGE2_CONV3X3_TF32=1`, `fdit_w25b_*` and `fdit_w26f_*` TF32 bridges untouched, **62** registers (down from 64 TF32), **0 B** stack frame / **0 B** spills (`STACK:0/LOCAL:0`), `NM_GLOBAL_CLEAN`. Live RTX 5060 Ti (`sm_120`, CUDA 13.2) interleaved ABBA microkernel vs TF32 `k_conv3x3`: `148x148 Ci=128 Co=128` **0.5185 → 0.3906 ms** (**1.327×** vs TF32; **~11.6×** vs original naive kernel), `296x296 Ci=64 Co=64` **0.5714 → 0.4579 ms** (**1.248×** vs TF32; **~10.0×** vs original naive kernel), `592x592 Ci=32 Co=32` **0.6941 → 0.5996 ms** (**1.158×** vs TF32); live E2E MoGe-2 (`moge2_vits_fp16.safetensors`, 518×518) warm median **37.50 → 31.26 ms** (`FDIT_MOGE2_CONV3X3_TF32=1` vs default BF16; cumulative `41.98 → 38.85 (FD-W27a) → 37.34 (FD-W27b) → 31.26 ms (FD-W27c)`), `depth_cosine = 1.000000`, `normal_cosine = 1.000000`, `0` NaN/Inf, **0 B** VRAM leak across 3 cycles; **450/450** PASS (`test_moge2_bf16_conv3x3`) + **215/215** PASS (`test_moge2_conv3x3_tf32`) = **665/665** total. |
+
+Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `FDIT_API` exports in rebuilt `libferrite_dit.so`, **0** leaked symbols; `FDIT_MOGE2_CONV3X3_TF32=1` opt-out preserved, `fdit_w25b_*` and `fdit_w26f_*` TF32 bridges untouched.
+
+---
+
 ## 1. Multi-Resolution T2I Matrix — `RTX 5060 Ti 16GB` (`sm_120`)
 
 All cases run **2 independent cold-process executions** (`--seed 42`, `4` Euler steps, `FDIT_NVFP4_1PASS=1`, real Qwen3 prompt embeddings, zero-dep RFC-2083 PNG output). Times report `min(run1, run2)`; SHA-256 compares the full output PNG file byte-for-byte.
