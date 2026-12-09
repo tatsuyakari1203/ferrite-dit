@@ -281,6 +281,17 @@ static inline bool ben3_w28h_off() {
     return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
 }
 
+/* FD-W28i runtime opt-out: FDIT_BEN3_MASKHEAD_BF16_OFF set to any non-empty value other
+ * than "0" keeps the EXACT FD-W28h FP32 mask_head scratch path (S_OC1 / S_UPS / S_MH2 /
+ * S_MH3 all sizeof(float)) for honest same-binary ABBA benchmarking against the BF16-IO
+ * mask_head pipeline on ONE binary. The pack is ALSO disabled automatically whenever the
+ * W28h gate itself is off or any of the four mask_head #c3 / #4p3 BF16 weight repacks is
+ * missing from h->w3x3_bf16. */
+static inline bool ben3_w28i_off() {
+    const char* env = std::getenv("FDIT_BEN3_MASKHEAD_BF16_OFF");
+    return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
+}
+
 /* FD-W28a forward declaration: k_ben3_conv3x3_bf16 is a file-scope static __global__
  * defined OUTSIDE this anonymous namespace (right after it closes, beside k_attn /
  * k_attn_bf16) and is launched exclusively via cudaLaunchKernel inside conv_as_gemm
@@ -357,6 +368,34 @@ static __global__ void __launch_bounds__(256, 2)
 k_ben3_conv3x3_bf16_co32_fast(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w3x3_bf16,
                               const float* __restrict__ bias, float* __restrict__ dst,
                               int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out);
+
+/* FD-W28i forward declarations: the five BF16-IO mask_head kernels are file-scope static
+ * __global__ defined OUTSIDE this anonymous namespace (right beside their FP32-IO twins)
+ * and are launched exclusively via cudaLaunchKernel inside infer_core and through the five
+ * extern "C" hidden+weak bridge launchers ben3_w28i_*_launch (NM_GLOBAL_T_CLEAN: nm -g
+ * never shows k_ben3_conv3x3_bf16_co64_f32_to_bf16, k_ben3_conv3x3_bf16_co64_bf16_io,
+ * k_ben3_convt4_ps_bf16_co64_bf16io, k_ben3_conv3x3_bf16_co32_fast_bf16io,
+ * k_conv1x1_c32_to_1_sigmoid_bf16 or ben3_w28i_*). */
+static __global__ void __launch_bounds__(256, 2)
+k_ben3_conv3x3_bf16_co64_f32_to_bf16(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w3x3_bf16,
+                                     const float* __restrict__ bias, __nv_bfloat16* __restrict__ dst_bf16,
+                                     int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out);
+static __global__ void __launch_bounds__(256, 2)
+k_ben3_conv3x3_bf16_co64_bf16_io(const __nv_bfloat16* __restrict__ src_bf16, const __nv_bfloat16* __restrict__ w3x3_bf16,
+                                 const float* __restrict__ bias, __nv_bfloat16* __restrict__ dst_bf16,
+                                 int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out);
+static __global__ void __launch_bounds__(256, 2)
+k_ben3_convt4_ps_bf16_co64_bf16io(const __nv_bfloat16* __restrict__ src_bf16, const __nv_bfloat16* __restrict__ w4p3_bf16,
+                                  const float* __restrict__ bias, __nv_bfloat16* __restrict__ dst_bf16,
+                                  int Ci, int Hh, int Ww, int Co, int relu_out);
+static __global__ void __launch_bounds__(256, 2)
+k_ben3_conv3x3_bf16_co32_fast_bf16io(const __nv_bfloat16* __restrict__ src_bf16, const __nv_bfloat16* __restrict__ w3x3_bf16,
+                                     const float* __restrict__ bias, __nv_bfloat16* __restrict__ dst_bf16,
+                                     int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out);
+static __global__ void k_conv1x1_c32_to_1_sigmoid_bf16(const __nv_bfloat16* __restrict__ src_bf16,
+                                                       const float* __restrict__ w,
+                                                       const float* __restrict__ bias,
+                                                       float* __restrict__ dst, int Sdst);
 
 /* FD-W28h forward declarations: the four zero-bubble sub-80ms kernels are file-scope
  * static __global__ defined OUTSIDE this anonymous namespace (right after it closes,
@@ -1937,6 +1976,19 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
      * against the {kP,kD,kD} BF16 cuBLASLt plan after the fused-ViT probe. */
     bool w28h = h->use_fast_decoder && h->use_bf16 && !ben3_w28g_off() && !ben3_w28h_off();
 
+    /* FD-W28i gate: raw-BF16 mask_head scratch (S_OC1 / S_UPS / S_MH2 / S_MH3 all halve to
+     * sizeof(__nv_bfloat16), -402,653,184 B = -384.00 MiB peak scratch VRAM, -805.3 MB DRAM
+     * per frame). Requires the full W28h pack AND all four mask_head #c3 / #4p3 BF16 weight
+     * repacks present in h->w3x3_bf16 (output_conv1, upsample_2x.0#4p, upsample_2x.2 and
+     * mask_heads.{0,1,2}.0 are ALL repacked at load time). */
+    const bool w28i = w28h && !ben3_w28i_off() &&
+        h->w3x3_bf16.count(h->w.at("seg_head.mask_head.output_conv1.weight")) != 0 &&
+        h->w3x3_bf16.count(h->w.at("seg_head.mask_head.upsample_2x.0.weight#4p")) != 0 &&
+        h->w3x3_bf16.count(h->w.at("seg_head.mask_head.upsample_2x.2.weight")) != 0 &&
+        h->w3x3_bf16.count(h->w.at("seg_head.mask_head.mask_heads.0.0.weight")) != 0 &&
+        h->w3x3_bf16.count(h->w.at("seg_head.mask_head.mask_heads.1.0.weight")) != 0 &&
+        h->w3x3_bf16.count(h->w.at("seg_head.mask_head.mask_heads.2.0.weight")) != 0;
+
     float* img     = w28h ? nullptr : (float*)h->ensure(S_IMG, (size_t)3 * kImg * kImg * sizeof(float));
     float* patches = w28h ? nullptr : (float*)h->ensure(S_PATCHES, (size_t)kP * kD * sizeof(float));
     float* xa      = (float*)h->ensure(S_XA, (size_t)kT * kD * sizeof(float));
@@ -2371,17 +2423,55 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
 
         /* The three heavy mask-head trunk layers do NOT depend on `best`: enqueue them
          * IMMEDIATELY so ~14.7 ms of GPU work covers the host-side logits wait. */
-        float* oc1b_t = (float*)h->ensure(S_OC1, (size_t)128 * 512 * 512 * sizeof(float));
-        float* upsb_t = (float*)h->ensure(S_UPS, (size_t)64 * 1024 * 1024 * sizeof(float));
-        float* mh2b_t = (float*)h->ensure(S_MH2, (size_t)64 * 1024 * 1024 * sizeof(float));
-        if (!oc1b_t || !upsb_t || !mh2b_t) return FDIT_BEN3_ERR_OOM;
-        rc = launch_conv(h, st, P1, h->w.at("seg_head.mask_head.output_conv1.weight"), h->w.at("seg_head.mask_head.output_conv1.bias"),
-                         oc1b_t, 256, 512, 512, 128, 512, 512, 3, 1, 1, 0, 0);            if (rc) return rc;
-        rc = convt4_pixel_shuffle(h, st, oc1b_t, h->w.at("seg_head.mask_head.upsample_2x.0.weight#4p"),
-                                  h->w.at("seg_head.mask_head.upsample_2x.0.bias"), upsb_t,
-                                  /*Ci=*/128, /*Hh=*/512, /*Ww=*/512, /*Co=*/64);          if (rc) return rc;
-        rc = launch_conv(h, st, upsb_t, h->w.at("seg_head.mask_head.upsample_2x.2.weight"), h->w.at("seg_head.mask_head.upsample_2x.2.bias"),
-                         mh2b_t, 64, 1024, 1024, 64, 1024, 1024, 3, 1, 1, 0, /*relu_out=*/1); if (rc) return rc;
+        if (w28i) {
+            /* FD-W28i: raw BF16 scratch for the three best-independent trunk layers --
+             * S_OC1 / S_UPS / S_MH2 each halve to sizeof(__nv_bfloat16) and every
+             * intermediate truncates to BF16 exactly where the FP32 ladder truncated it
+             * inside the next kernel's staging load (-805.3 MB DRAM per frame). */
+            __nv_bfloat16* oc1b_t = (__nv_bfloat16*)h->ensure(S_OC1, (size_t)128 * 512 * 512 * sizeof(__nv_bfloat16));
+            __nv_bfloat16* upsb_t = (__nv_bfloat16*)h->ensure(S_UPS, (size_t)64 * 1024 * 1024 * sizeof(__nv_bfloat16));
+            __nv_bfloat16* mh2b_t = (__nv_bfloat16*)h->ensure(S_MH2, (size_t)64 * 1024 * 1024 * sizeof(__nv_bfloat16));
+            if (!oc1b_t || !upsb_t || !mh2b_t) return FDIT_BEN3_ERR_OOM;
+            const __nv_bfloat16* w_oc1 = h->w3x3_bf16.at(h->w.at("seg_head.mask_head.output_conv1.weight"));
+            const __nv_bfloat16* w_up0 = h->w3x3_bf16.at(h->w.at("seg_head.mask_head.upsample_2x.0.weight#4p"));
+            const __nv_bfloat16* w_up2 = h->w3x3_bf16.at(h->w.at("seg_head.mask_head.upsample_2x.2.weight"));
+            const float* b_oc1 = h->w.at("seg_head.mask_head.output_conv1.bias");
+            const float* b_up0 = h->w.at("seg_head.mask_head.upsample_2x.0.bias");
+            const float* b_up2 = h->w.at("seg_head.mask_head.upsample_2x.2.bias");
+            {   /* output_conv1: P1 FP32 -> S_OC1 BF16 */
+                int Ci_a = 256, Hh_a = 512, Ww_a = 512, Co_a = 128, ri_a = 0, ro_a = 0;
+                dim3 grid_a((unsigned)((Co_a + 63) / 64), (unsigned)((Ww_a + 15) / 16), (unsigned)((Hh_a + 7) / 8));
+                void* args_a[] = {(void*)&P1, (void*)&w_oc1, (void*)&b_oc1, (void*)&oc1b_t,
+                                  (void*)&Ci_a, (void*)&Hh_a, (void*)&Ww_a, (void*)&Co_a, (void*)&ri_a, (void*)&ro_a};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co64_f32_to_bf16), grid_a, dim3(256), args_a, 0, st);
+            }
+            {   /* upsample_2x.0: S_OC1 BF16 -> S_UPS BF16 pixel-shuffle ConvT4 */
+                int Ci_a = 128, Hh_a = 512, Ww_a = 512, Co_a = 64, ro_a = 1;
+                dim3 grid_a((unsigned)((Co_a + 15) / 16), (unsigned)((Ww_a + 15) / 16), (unsigned)((Hh_a + 7) / 8));
+                void* args_a[] = {(void*)&oc1b_t, (void*)&w_up0, (void*)&b_up0, (void*)&upsb_t,
+                                  (void*)&Ci_a, (void*)&Hh_a, (void*)&Ww_a, (void*)&Co_a, (void*)&ro_a};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_convt4_ps_bf16_co64_bf16io), grid_a, dim3(256), args_a, 0, st);
+            }
+            {   /* upsample_2x.2: S_UPS BF16 -> S_MH2 BF16 */
+                int Ci_a = 64, Hh_a = 1024, Ww_a = 1024, Co_a = 64, ri_a = 0, ro_a = 1;
+                dim3 grid_a((unsigned)((Co_a + 63) / 64), (unsigned)((Ww_a + 15) / 16), (unsigned)((Hh_a + 7) / 8));
+                void* args_a[] = {(void*)&upsb_t, (void*)&w_up2, (void*)&b_up2, (void*)&mh2b_t,
+                                  (void*)&Ci_a, (void*)&Hh_a, (void*)&Ww_a, (void*)&Co_a, (void*)&ri_a, (void*)&ro_a};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co64_bf16_io), grid_a, dim3(256), args_a, 0, st);
+            }
+        } else {
+            float* oc1b_t = (float*)h->ensure(S_OC1, (size_t)128 * 512 * 512 * sizeof(float));
+            float* upsb_t = (float*)h->ensure(S_UPS, (size_t)64 * 1024 * 1024 * sizeof(float));
+            float* mh2b_t = (float*)h->ensure(S_MH2, (size_t)64 * 1024 * 1024 * sizeof(float));
+            if (!oc1b_t || !upsb_t || !mh2b_t) return FDIT_BEN3_ERR_OOM;
+            rc = launch_conv(h, st, P1, h->w.at("seg_head.mask_head.output_conv1.weight"), h->w.at("seg_head.mask_head.output_conv1.bias"),
+                             oc1b_t, 256, 512, 512, 128, 512, 512, 3, 1, 1, 0, 0);            if (rc) return rc;
+            rc = convt4_pixel_shuffle(h, st, oc1b_t, h->w.at("seg_head.mask_head.upsample_2x.0.weight#4p"),
+                                      h->w.at("seg_head.mask_head.upsample_2x.0.bias"), upsb_t,
+                                      /*Ci=*/128, /*Hh=*/512, /*Ww=*/512, /*Co=*/64);          if (rc) return rc;
+            rc = launch_conv(h, st, upsb_t, h->w.at("seg_head.mask_head.upsample_2x.2.weight"), h->w.at("seg_head.mask_head.upsample_2x.2.bias"),
+                             mh2b_t, 64, 1024, 1024, 64, 1024, 1024, 3, 1, 1, 0, /*relu_out=*/1); if (rc) return rc;
+        }
 
         /* By now the pinned logits have ALREADY landed on host behind ~14.7 ms of GPU
          * work -- ZERO GPU bubble. torch argmax: first max wins. */
@@ -2409,10 +2499,14 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
 
     /* ---- mask_head(path_1): best hypothesis only (identical to full-head select) ---- */
     const std::string mh = "seg_head.mask_head.mask_heads." + std::to_string(best) + ".";
-    float* oc1b = (float*)h->ensure(S_OC1, (size_t)128 * 512 * 512 * sizeof(float));
-    float* upsb = (float*)h->ensure(S_UPS, (size_t)64 * 1024 * 1024 * sizeof(float));
-    float* mh2b = (float*)h->ensure(S_MH2, (size_t)64 * 1024 * 1024 * sizeof(float));
-    float* mh3b = (float*)h->ensure(S_MH3, (size_t)32 * 1024 * 1024 * sizeof(float));
+    /* FD-W28i: the element size MUST match the trunk-layer ensure above (both places use
+     * w28i ? sizeof(__nv_bfloat16) : sizeof(float)) so this second ensure NEVER reallocates
+     * S_OC1 / S_UPS / S_MH2 back up to FP32 on a warm handle. */
+    const size_t mh_elem = w28i ? sizeof(__nv_bfloat16) : sizeof(float);
+    float* oc1b = (float*)h->ensure(S_OC1, (size_t)128 * 512 * 512 * mh_elem);
+    float* upsb = (float*)h->ensure(S_UPS, (size_t)64 * 1024 * 1024 * mh_elem);
+    float* mh2b = (float*)h->ensure(S_MH2, (size_t)64 * 1024 * 1024 * mh_elem);
+    float* mh3b = (float*)h->ensure(S_MH3, (size_t)32 * 1024 * 1024 * mh_elem);
     float* alphb = (float*)h->ensure(S_ALPHA, (size_t)kImg * kImg * sizeof(float));
     if (!oc1b || !upsb || !mh2b || !mh3b || !alphb) return FDIT_BEN3_ERR_OOM;
 
@@ -2436,23 +2530,49 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
         rc = launch_conv(h, st, upsb, h->w.at("seg_head.mask_head.upsample_2x.2.weight"), h->w.at("seg_head.mask_head.upsample_2x.2.bias"),
                          mh2b, 64, 1024, 1024, 64, 1024, 1024, 3, 1, 1, 0, /*relu_out=*/1); if (rc) return rc;   /* FD-W26n Opt D: fused ReLU */
     }
-    rc = launch_conv(h, st, mh2b, h->w.at((mh + "0.weight").c_str()), h->w.at((mh + "0.bias").c_str()),
-                     mh3b, 64, 1024, 1024, 32, 1024, 1024, 3, 1, 1, 0, /*relu_out=*/1); if (rc) return rc;   /* FD-W26n Opt D: fused ReLU */
-    if (h->use_fast_decoder && h->use_bf16 && !ben3_w28g_off()) {
-        /* FD-W28g pillar 3: fused Conv1x1(32 -> 1) + sigmoid for mask_heads.{best}.2 in
-         * ONE kernel -- the launch_conv ladder (k_f32_to_bf16 + BF16 GEMM + k_bias_relu)
-         * AND the separate k_sigmoid pass are both gone (-3 launches, -200 MB DRAM). */
-        const float* w2 = h->w.at((mh + "2.weight").c_str());
-        const float* b2 = h->w.at((mh + "2.bias").c_str());
-        int Sdst_arg = kImg * kImg;
-        int blocks_sig = (int)((static_cast<size_t>(kImg) * kImg + 255) / 256);
-        if (blocks_sig > 65535) blocks_sig = 65535;                    /* grid-stride loop covers the rest */
-        void* args[] = {(void*)&mh3b, (void*)&w2, (void*)&b2, (void*)&alphb, (void*)&Sdst_arg};
-        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv1x1_c32_to_1_sigmoid), dim3((unsigned)blocks_sig), dim3(256), args, 0, st);
+    if (w28i) {
+        /* FD-W28i: BF16-IO mask-head tail -- mask_heads.{best}.0 reads raw BF16 S_MH2 and
+         * writes raw BF16 S_MH3; mask_heads.{best}.2 reads raw BF16 S_MH3 straight into the
+         * FP32 alpha map (-402.6 MB more DRAM per frame). */
+        const __nv_bfloat16* mh2b_b = (const __nv_bfloat16*)mh2b;
+        __nv_bfloat16* mh3b_b = (__nv_bfloat16*)mh3b;
+        const __nv_bfloat16* w_mh0 = h->w3x3_bf16.at(h->w.at((mh + "0.weight").c_str()));
+        const float* b_mh0 = h->w.at((mh + "0.bias").c_str());
+        {   /* mask_heads.{best}.0: S_MH2 BF16 -> S_MH3 BF16 */
+            int Ci_a = 64, Hh_a = 1024, Ww_a = 1024, Co_a = 32, ri_a = 0, ro_a = 1;
+            dim3 grid_a((unsigned)((Co_a + 31) / 32), (unsigned)((Ww_a + 15) / 16), (unsigned)((Hh_a + 15) / 16));
+            void* args_a[] = {(void*)&mh2b_b, (void*)&w_mh0, (void*)&b_mh0, (void*)&mh3b_b,
+                              (void*)&Ci_a, (void*)&Hh_a, (void*)&Ww_a, (void*)&Co_a, (void*)&ri_a, (void*)&ro_a};
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co32_fast_bf16io), grid_a, dim3(256), args_a, 0, st);
+        }
+        {   /* mask_heads.{best}.2: S_MH3 BF16 -> alphb FP32 sigmoid */
+            const float* w_mh2 = h->w.at((mh + "2.weight").c_str());
+            const float* b_mh2 = h->w.at((mh + "2.bias").c_str());
+            int Sdst_arg = kImg * kImg;
+            int blocks_sig = (int)((static_cast<size_t>(kImg) * kImg + 255) / 256);
+            if (blocks_sig > 65535) blocks_sig = 65535;                /* grid-stride loop covers the rest */
+            void* args_b[] = {(void*)&mh3b_b, (void*)&w_mh2, (void*)&b_mh2, (void*)&alphb, (void*)&Sdst_arg};
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv1x1_c32_to_1_sigmoid_bf16), dim3((unsigned)blocks_sig), dim3(256), args_b, 0, st);
+        }
     } else {
-        rc = launch_conv(h, st, mh3b, h->w.at((mh + "2.weight").c_str()), h->w.at((mh + "2.bias").c_str()),
-                         alphb, 32, 1024, 1024, 1, 1024, 1024, 1, 1, 0, 0, 0);            if (rc) return rc;
-        k_sigmoid<<<((size_t)kImg * kImg + 255) / 256, 256, 0, st>>>(alphb, (size_t)kImg * kImg);
+        rc = launch_conv(h, st, mh2b, h->w.at((mh + "0.weight").c_str()), h->w.at((mh + "0.bias").c_str()),
+                         mh3b, 64, 1024, 1024, 32, 1024, 1024, 3, 1, 1, 0, /*relu_out=*/1); if (rc) return rc;   /* FD-W26n Opt D: fused ReLU */
+        if (h->use_fast_decoder && h->use_bf16 && !ben3_w28g_off()) {
+            /* FD-W28g pillar 3: fused Conv1x1(32 -> 1) + sigmoid for mask_heads.{best}.2 in
+             * ONE kernel -- the launch_conv ladder (k_f32_to_bf16 + BF16 GEMM + k_bias_relu)
+             * AND the separate k_sigmoid pass are both gone (-3 launches, -200 MB DRAM). */
+            const float* w2 = h->w.at((mh + "2.weight").c_str());
+            const float* b2 = h->w.at((mh + "2.bias").c_str());
+            int Sdst_arg = kImg * kImg;
+            int blocks_sig = (int)((static_cast<size_t>(kImg) * kImg + 255) / 256);
+            if (blocks_sig > 65535) blocks_sig = 65535;                    /* grid-stride loop covers the rest */
+            void* args[] = {(void*)&mh3b, (void*)&w2, (void*)&b2, (void*)&alphb, (void*)&Sdst_arg};
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv1x1_c32_to_1_sigmoid), dim3((unsigned)blocks_sig), dim3(256), args, 0, st);
+        } else {
+            rc = launch_conv(h, st, mh3b, h->w.at((mh + "2.weight").c_str()), h->w.at((mh + "2.bias").c_str()),
+                             alphb, 32, 1024, 1024, 1, 1024, 1024, 1, 1, 0, 0, 0);            if (rc) return rc;
+            k_sigmoid<<<((size_t)kImg * kImg + 255) / 256, 256, 0, st>>>(alphb, (size_t)kImg * kImg);
+        }
     }
     /* interpolate to (patch_h*16, patch_w*16) == (1024,1024): identity at fixed size. */
 
@@ -2838,10 +2958,12 @@ static __global__ void k_ben3_conv3x3_bf16(const float* __restrict__ src, const 
  * Ci > 0 && (Ci & 15) == 0. SMEM total 5,760 + 18,432 = 24,192 B -> 3 blocks/SM
  * on SM_80 & SM_120. Each K=16 chunk runs 9 taps x 8 ni tiles = 72 MMAs per warp
  * row with ONLY 32 FP32 accumulator registers per thread (zero spills). */
-static __global__ void __launch_bounds__(256, 2)
-k_ben3_conv3x3_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w3x3_bf16,
-                         const float* __restrict__ bias, float* __restrict__ dst,
-                         int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out) {
+template <bool SrcBf16, bool DstBf16>
+static __device__ __forceinline__ void ben3_conv3x3_bf16_co64_impl(
+        const float* __restrict__ src, const __nv_bfloat16* __restrict__ src_bf16,
+        const __nv_bfloat16* __restrict__ w3x3_bf16,
+        const float* __restrict__ bias, float* __restrict__ dst, __nv_bfloat16* __restrict__ dst_bf16,
+        int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int tid = threadIdx.x;               /* 0..255 (dim3(256), 8 warps) */
     const int warp_id = tid >> 5;              /* 0..7 */
@@ -2906,17 +3028,32 @@ k_ben3_conv3x3_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* __r
                 if (hxo != 0 && lx >= 2) continue;
                 const int hx = lx + hxo * 16;
                 const int ix = x0 + hx - 1;
-                float v0 = 0.0f, v1 = 0.0f;
-                if (yok && ix >= 0 && ix < Ww) {
-                    const size_t base = (size_t)iy * (size_t)Ww + (size_t)ix;
-                    if (c0 < Ci) v0 = src[(size_t)c0 * HW + base];
-                    if (c1 < Ci) v1 = src[(size_t)c1 * HW + base];
+                uint32_t word;
+                if (SrcBf16 && relu_in == 0) {
+                    /* FD-W28i RAW BF16 halo read: the two channel halfwords are packed
+                     * directly into the BF16x2 word -- ZERO float conversion. */
+                    const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src_bf16);
+                    uint32_t lo = 0u, hi = 0u;
+                    if (yok && ix >= 0 && ix < Ww) {
+                        const size_t base = (size_t)iy * (size_t)Ww + (size_t)ix;
+                        if (c0 < Ci) lo = static_cast<uint32_t>(s16[(size_t)c0 * HW + base]);
+                        if (c1 < Ci) hi = static_cast<uint32_t>(s16[(size_t)c1 * HW + base]);
+                    }
+                    word = lo | (hi << 16);
+                } else {
+                    float v0 = 0.0f, v1 = 0.0f;
+                    if (yok && ix >= 0 && ix < Ww) {
+                        const size_t base = (size_t)iy * (size_t)Ww + (size_t)ix;
+                        if (c0 < Ci) v0 = SrcBf16 ? __bfloat162float(src_bf16[(size_t)c0 * HW + base]) : src[(size_t)c0 * HW + base];
+                        if (c1 < Ci) v1 = SrcBf16 ? __bfloat162float(src_bf16[(size_t)c1 * HW + base]) : src[(size_t)c1 * HW + base];
+                    }
+                    if (relu_in) {
+                        if (v0 < 0.0f) v0 = 0.0f;
+                        if (v1 < 0.0f) v1 = 0.0f;
+                    }
+                    word = ben3_pack_bf16x2(v0, v1);
                 }
-                if (relu_in) {
-                    if (v0 < 0.0f) v0 = 0.0f;
-                    if (v1 < 0.0f) v1 = 0.0f;
-                }
-                sIn[hy][hx][cp ^ (hx & 4)] = ben3_pack_bf16x2(v0, v1);
+                sIn[hy][hx][cp ^ (hx & 4)] = word;
             }
         }
 
@@ -3023,7 +3160,9 @@ k_ben3_conv3x3_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* __r
             const int y = y0 + py_o;
             const int x = x0 + lx2;
             if (co < Co && y < Hh && x < Ww) {
-                dst[(size_t)co * HW + (size_t)y * (size_t)Ww + (size_t)x] = u.sOut[c_l][py_o][lx2];
+                const float sv = u.sOut[c_l][py_o][lx2];
+                if (DstBf16) dst_bf16[(size_t)co * HW + (size_t)y * (size_t)Ww + (size_t)x] = __float2bfloat16(sv);
+                else         dst[(size_t)co * HW + (size_t)y * (size_t)Ww + (size_t)x] = sv;
             }
         }
     }
@@ -3056,7 +3195,9 @@ k_ben3_conv3x3_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* __r
             const int ky = tap / 3, kx = tap - ky * 3;
             const int iy = Y + ky - 1, ix = X + kx - 1;
             float av = 0.0f;
-            if (iy >= 0 && iy < Hh && ix >= 0 && ix < Ww) av = src[(size_t)ci * HW + (size_t)iy * Ww + ix];
+            if (iy >= 0 && iy < Hh && ix >= 0 && ix < Ww)
+                av = SrcBf16 ? __bfloat162float(src_bf16[(size_t)ci * HW + (size_t)iy * Ww + ix])
+                             : src[(size_t)ci * HW + (size_t)iy * Ww + ix];
             if (relu_in && av < 0.0f) av = 0.0f;   /* NaN < 0 is false: NaN survives */
             #pragma unroll
             for (int j = 0; j < 32; ++j) {
@@ -3075,11 +3216,39 @@ k_ben3_conv3x3_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* __r
             if (cog < Co) {
                 float v = acc[j];
                 if (relu_out && v < 0.0f) v = 0.0f;
-                dst[(size_t)cog * HW + (size_t)Y * Ww + X] = v;
+                if (DstBf16) dst_bf16[(size_t)cog * HW + (size_t)Y * Ww + X] = __float2bfloat16(v);
+                else         dst[(size_t)cog * HW + (size_t)Y * Ww + X] = v;
             }
         }
     }
 #endif
+}
+
+/* FD-W28i wrappers: the three file-scope static __global__ entry points over the
+ * templated ben3_conv3x3_bf16_co64_impl body above (ZERO duplication; the legacy
+ * <false,false> instantiation is bit-for-bit identical to the pre-W28i kernel). */
+static __global__ void __launch_bounds__(256, 2)
+k_ben3_conv3x3_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w3x3_bf16,
+                         const float* __restrict__ bias, float* __restrict__ dst,
+                         int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out) {
+    ben3_conv3x3_bf16_co64_impl<false, false>(src, nullptr, w3x3_bf16, bias, dst, nullptr,
+                                              Ci, Hh, Ww, Co, relu_in, relu_out);
+}
+
+static __global__ void __launch_bounds__(256, 2)
+k_ben3_conv3x3_bf16_co64_f32_to_bf16(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w3x3_bf16,
+                                     const float* __restrict__ bias, __nv_bfloat16* __restrict__ dst_bf16,
+                                     int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out) {
+    ben3_conv3x3_bf16_co64_impl<false, true>(src, nullptr, w3x3_bf16, bias, nullptr, dst_bf16,
+                                             Ci, Hh, Ww, Co, relu_in, relu_out);
+}
+
+static __global__ void __launch_bounds__(256, 2)
+k_ben3_conv3x3_bf16_co64_bf16_io(const __nv_bfloat16* __restrict__ src_bf16, const __nv_bfloat16* __restrict__ w3x3_bf16,
+                                 const float* __restrict__ bias, __nv_bfloat16* __restrict__ dst_bf16,
+                                 int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out) {
+    ben3_conv3x3_bf16_co64_impl<true, true>(nullptr, src_bf16, w3x3_bf16, bias, nullptr, dst_bf16,
+                                            Ci, Hh, Ww, Co, relu_in, relu_out);
 }
 
 /* FD-W28g pillar 4: high-throughput 2-blocks/SM pure-PTX BF16 m16n8k16 halo-tiled
@@ -3092,10 +3261,12 @@ k_ben3_conv3x3_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* __r
  * (17,408 B) = 27,776 B total -> 2 blocks/SM guaranteed on SM_80 & SM_120 via
  * __launch_bounds__(256, 2). The ky/kx loops stay rolled (#pragma unroll 1) so ptxas
  * keeps <= 128 registers and ZERO spills on BOTH sm_80 AND sm_120. */
-static __global__ void __launch_bounds__(256, 2)
-k_ben3_conv3x3_bf16_co32_fast(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w3x3_bf16,
-                              const float* __restrict__ bias, float* __restrict__ dst,
-                              int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out) {
+template <bool Bf16IO>
+static __device__ __forceinline__ void ben3_conv3x3_bf16_co32_fast_impl(
+        const float* __restrict__ src, const __nv_bfloat16* __restrict__ src_bf16,
+        const __nv_bfloat16* __restrict__ w3x3_bf16,
+        const float* __restrict__ bias, float* __restrict__ dst, __nv_bfloat16* __restrict__ dst_bf16,
+        int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int tid = threadIdx.x;               /* 0..255 (dim3(256), 8 warps) */
     const int warp_id = tid >> 5;              /* 0..7 */
@@ -3165,17 +3336,32 @@ k_ben3_conv3x3_bf16_co32_fast(const float* __restrict__ src, const __nv_bfloat16
                 if (hxo != 0 && lx >= 2) continue;
                 const int hx = lx + hxo * 16;
                 const int ix = x0 + hx - 1;
-                float v0 = 0.0f, v1 = 0.0f;
-                if (yok && ix >= 0 && ix < Ww) {
-                    const size_t base = (size_t)iy * (size_t)Ww + (size_t)ix;
-                    if (c0 < Ci) v0 = src[(size_t)c0 * HW + base];
-                    if (c1 < Ci) v1 = src[(size_t)c1 * HW + base];
+                uint32_t word;
+                if (Bf16IO && relu_in == 0) {
+                    /* FD-W28i RAW BF16 halo read: the two channel halfwords are packed
+                     * directly into the BF16x2 word -- ZERO float conversion. */
+                    const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src_bf16);
+                    uint32_t lo = 0u, hi = 0u;
+                    if (yok && ix >= 0 && ix < Ww) {
+                        const size_t base = (size_t)iy * (size_t)Ww + (size_t)ix;
+                        if (c0 < Ci) lo = static_cast<uint32_t>(s16[(size_t)c0 * HW + base]);
+                        if (c1 < Ci) hi = static_cast<uint32_t>(s16[(size_t)c1 * HW + base]);
+                    }
+                    word = lo | (hi << 16);
+                } else {
+                    float v0 = 0.0f, v1 = 0.0f;
+                    if (yok && ix >= 0 && ix < Ww) {
+                        const size_t base = (size_t)iy * (size_t)Ww + (size_t)ix;
+                        if (c0 < Ci) v0 = Bf16IO ? __bfloat162float(src_bf16[(size_t)c0 * HW + base]) : src[(size_t)c0 * HW + base];
+                        if (c1 < Ci) v1 = Bf16IO ? __bfloat162float(src_bf16[(size_t)c1 * HW + base]) : src[(size_t)c1 * HW + base];
+                    }
+                    if (relu_in) {
+                        if (v0 < 0.0f) v0 = 0.0f;
+                        if (v1 < 0.0f) v1 = 0.0f;
+                    }
+                    word = ben3_pack_bf16x2(v0, v1);
                 }
-                if (relu_in) {
-                    if (v0 < 0.0f) v0 = 0.0f;
-                    if (v1 < 0.0f) v1 = 0.0f;
-                }
-                sIn[hy][hx][cp ^ (hx & 4)] = ben3_pack_bf16x2(v0, v1);
+                sIn[hy][hx][cp ^ (hx & 4)] = word;
             }
         }
 
@@ -3297,7 +3483,9 @@ k_ben3_conv3x3_bf16_co32_fast(const float* __restrict__ src, const __nv_bfloat16
             const int y = y0 + py_o;
             const int x = x0 + lx2;
             if (co < Co && y < Hh && x < Ww) {
-                dst[(size_t)co * HW + (size_t)y * (size_t)Ww + (size_t)x] = u.sOut[c_l][py_o][lx2];
+                const float sv = u.sOut[c_l][py_o][lx2];
+                if (Bf16IO) dst_bf16[(size_t)co * HW + (size_t)y * (size_t)Ww + (size_t)x] = __float2bfloat16(sv);
+                else        dst[(size_t)co * HW + (size_t)y * (size_t)Ww + (size_t)x] = sv;
             }
         }
     }
@@ -3328,7 +3516,9 @@ k_ben3_conv3x3_bf16_co32_fast(const float* __restrict__ src, const __nv_bfloat16
             const int ky = tap / 3, kx = tap - ky * 3;
             const int iy = Y + ky - 1, ix = X + kx - 1;
             float av = 0.0f;
-            if (iy >= 0 && iy < Hh && ix >= 0 && ix < Ww) av = src[(size_t)ci * HW + (size_t)iy * Ww + ix];
+            if (iy >= 0 && iy < Hh && ix >= 0 && ix < Ww)
+                av = Bf16IO ? __bfloat162float(src_bf16[(size_t)ci * HW + (size_t)iy * Ww + ix])
+                            : src[(size_t)ci * HW + (size_t)iy * Ww + ix];
             if (relu_in && av < 0.0f) av = 0.0f;   /* NaN < 0 is false: NaN survives */
             #pragma unroll
             for (int j = 0; j < 32; ++j) {
@@ -3347,11 +3537,31 @@ k_ben3_conv3x3_bf16_co32_fast(const float* __restrict__ src, const __nv_bfloat16
             if (cog < Co) {
                 float v = acc[j];
                 if (relu_out && v < 0.0f) v = 0.0f;
-                dst[(size_t)cog * HW + (size_t)Y * Ww + X] = v;
+                if (Bf16IO) dst_bf16[(size_t)cog * HW + (size_t)Y * Ww + X] = __float2bfloat16(v);
+                else        dst[(size_t)cog * HW + (size_t)Y * Ww + X] = v;
             }
         }
     }
 #endif
+}
+
+/* FD-W28i wrappers: the two file-scope static __global__ entry points over the
+ * templated ben3_conv3x3_bf16_co32_fast_impl body above (ZERO duplication; the legacy
+ * <false> instantiation is bit-for-bit identical to the pre-W28i kernel). */
+static __global__ void __launch_bounds__(256, 2)
+k_ben3_conv3x3_bf16_co32_fast(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w3x3_bf16,
+                              const float* __restrict__ bias, float* __restrict__ dst,
+                              int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out) {
+    ben3_conv3x3_bf16_co32_fast_impl<false>(src, nullptr, w3x3_bf16, bias, dst, nullptr,
+                                            Ci, Hh, Ww, Co, relu_in, relu_out);
+}
+
+static __global__ void __launch_bounds__(256, 2)
+k_ben3_conv3x3_bf16_co32_fast_bf16io(const __nv_bfloat16* __restrict__ src_bf16, const __nv_bfloat16* __restrict__ w3x3_bf16,
+                                     const float* __restrict__ bias, __nv_bfloat16* __restrict__ dst_bf16,
+                                     int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out) {
+    ben3_conv3x3_bf16_co32_fast_impl<true>(nullptr, src_bf16, w3x3_bf16, bias, nullptr, dst_bf16,
+                                           Ci, Hh, Ww, Co, relu_in, relu_out);
 }
 
 /* FD-W28e: high-throughput 64-Co4 pure-PTX BF16 m16n8k16 halo-tiled zero-im2col
@@ -3365,10 +3575,12 @@ k_ben3_conv3x3_bf16_co32_fast(const float* __restrict__ src, const __nv_bfloat16
  * thread (zero spills). The epilogue reuses the union's sOut[8][16][33] half
  * for a full-warp coalesced two-half pixel-shuffle flush: ONE 128-byte warp
  * transaction per output row. */
-static __global__ void __launch_bounds__(256, 2)
-k_ben3_convt4_ps_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w4p3_bf16,
-                           const float* __restrict__ bias, float* __restrict__ dst,
-                           int Ci, int Hh, int Ww, int Co, int relu_out) {
+template <bool Bf16IO>
+static __device__ __forceinline__ void ben3_convt4_ps_bf16_co64_impl(
+        const float* __restrict__ src, const __nv_bfloat16* __restrict__ src_bf16,
+        const __nv_bfloat16* __restrict__ w4p3_bf16,
+        const float* __restrict__ bias, float* __restrict__ dst, __nv_bfloat16* __restrict__ dst_bf16,
+        int Ci, int Hh, int Ww, int Co, int relu_out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int tid = threadIdx.x;               /* 0..255 (dim3(256), 8 warps) */
     const int warp_id = tid >> 5;              /* 0..7 */
@@ -3436,13 +3648,28 @@ k_ben3_convt4_ps_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* _
                 if (hxo != 0 && lx >= 2) continue;
                 const int hx = lx + hxo * 16;
                 const int ix = x0 + hx - 1;
-                float v0 = 0.0f, v1 = 0.0f;
-                if (yok && ix >= 0 && ix < Ww) {
-                    const size_t base = (size_t)iy * (size_t)Ww + (size_t)ix;
-                    if (c0 < Ci) v0 = src[(size_t)c0 * HW + base];
-                    if (c1 < Ci) v1 = src[(size_t)c1 * HW + base];
+                uint32_t word;
+                if (Bf16IO) {
+                    /* FD-W28i RAW BF16 halo read: the two channel halfwords are packed
+                     * directly into the BF16x2 word -- ZERO float conversion. */
+                    const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src_bf16);
+                    uint32_t lo = 0u, hi = 0u;
+                    if (yok && ix >= 0 && ix < Ww) {
+                        const size_t base = (size_t)iy * (size_t)Ww + (size_t)ix;
+                        if (c0 < Ci) lo = static_cast<uint32_t>(s16[(size_t)c0 * HW + base]);
+                        if (c1 < Ci) hi = static_cast<uint32_t>(s16[(size_t)c1 * HW + base]);
+                    }
+                    word = lo | (hi << 16);
+                } else {
+                    float v0 = 0.0f, v1 = 0.0f;
+                    if (yok && ix >= 0 && ix < Ww) {
+                        const size_t base = (size_t)iy * (size_t)Ww + (size_t)ix;
+                        if (c0 < Ci) v0 = src[(size_t)c0 * HW + base];
+                        if (c1 < Ci) v1 = src[(size_t)c1 * HW + base];
+                    }
+                    word = ben3_pack_bf16x2(v0, v1);
                 }
-                sIn[hy][hx][cp ^ (hx & 4)] = ben3_pack_bf16x2(v0, v1);
+                sIn[hy][hx][cp ^ (hx & 4)] = word;
             }
         }
 
@@ -3550,7 +3777,11 @@ k_ben3_convt4_ps_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* _
             #pragma unroll
             for (int oy_l = 0; oy_l < 16; ++oy_l) {
                 const int oy = y0 * 2 + oy_l;
-                if (oy < OH) dst[(size_t)co * OHW + (size_t)oy * (size_t)OW + (size_t)ox] = u.sOut[warp_id][oy_l][lane];
+                if (oy < OH) {
+                    const float sv = u.sOut[warp_id][oy_l][lane];
+                    if (Bf16IO) dst_bf16[(size_t)co * OHW + (size_t)oy * (size_t)OW + (size_t)ox] = __float2bfloat16(sv);
+                    else        dst[(size_t)co * OHW + (size_t)oy * (size_t)OW + (size_t)ox] = sv;
+                }
             }
         }
     }
@@ -3586,7 +3817,9 @@ k_ben3_convt4_ps_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* _
             const int dy = tap / 3 - 1, dx = tap % 3 - 1;
             const int iy = Y + dy, ix = X + dx;
             float av = 0.0f;
-            if (iy >= 0 && iy < Hh && ix >= 0 && ix < Ww) av = src[(size_t)ci * HW + (size_t)iy * Ww + ix];
+            if (iy >= 0 && iy < Hh && ix >= 0 && ix < Ww)
+                av = Bf16IO ? __bfloat162float(src_bf16[(size_t)ci * HW + (size_t)iy * Ww + ix])
+                            : src[(size_t)ci * HW + (size_t)iy * Ww + ix];
             #pragma unroll
             for (int j = 0; j < 32; ++j) {
                 const int cog4 = co4_0 + cob + j;
@@ -3610,11 +3843,31 @@ k_ben3_convt4_ps_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* _
                 const int oy = Y * 2 + py_sub, ox = X * 2 + px_sub;
                 float v = acc[j];
                 if (relu_out && v < 0.0f) v = 0.0f;   /* NaN<0 is false: NaN survives */
-                dst[(size_t)co * OHW + (size_t)oy * (size_t)OW + (size_t)ox] = v;
+                if (Bf16IO) dst_bf16[(size_t)co * OHW + (size_t)oy * (size_t)OW + (size_t)ox] = __float2bfloat16(v);
+                else        dst[(size_t)co * OHW + (size_t)oy * (size_t)OW + (size_t)ox] = v;
             }
         }
     }
 #endif
+}
+
+/* FD-W28i wrappers: the two file-scope static __global__ entry points over the
+ * templated ben3_convt4_ps_bf16_co64_impl body above (ZERO duplication; the legacy
+ * <false> instantiation is bit-for-bit identical to the pre-W28i kernel). */
+static __global__ void __launch_bounds__(256, 2)
+k_ben3_convt4_ps_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w4p3_bf16,
+                           const float* __restrict__ bias, float* __restrict__ dst,
+                           int Ci, int Hh, int Ww, int Co, int relu_out) {
+    ben3_convt4_ps_bf16_co64_impl<false>(src, nullptr, w4p3_bf16, bias, dst, nullptr,
+                                         Ci, Hh, Ww, Co, relu_out);
+}
+
+static __global__ void __launch_bounds__(256, 2)
+k_ben3_convt4_ps_bf16_co64_bf16io(const __nv_bfloat16* __restrict__ src_bf16, const __nv_bfloat16* __restrict__ w4p3_bf16,
+                                  const float* __restrict__ bias, __nv_bfloat16* __restrict__ dst_bf16,
+                                  int Ci, int Hh, int Ww, int Co, int relu_out) {
+    ben3_convt4_ps_bf16_co64_impl<true>(nullptr, src_bf16, w4p3_bf16, bias, nullptr, dst_bf16,
+                                        Ci, Hh, Ww, Co, relu_out);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3854,6 +4107,29 @@ static __global__ void k_conv1x1_c32_to_1_sigmoid(const float* __restrict__ src,
         float acc = sb;
         #pragma unroll 8
         for (int c = 0; c < 32; ++c) acc = fmaf(src[(size_t)c * Sdst + idx], sw[c], acc);
+        dst[idx] = 1.0f / (1.0f + expf(-acc));
+    }
+}
+
+/* FD-W28i pillar 5: BF16-IO twin of k_conv1x1_c32_to_1_sigmoid for mask_heads.{best}.2
+ * reading the raw BF16 S_MH3 scratch [32, Sdst] and writing the FP32 alpha map. Same
+ * SMEM weight staging + grid-stride coalesced loop (grid capped at 65535 blocks x
+ * dim3(256), 0 B stack / 0 B spills on BOTH sm_80 AND sm_120). */
+static __global__ void k_conv1x1_c32_to_1_sigmoid_bf16(const __nv_bfloat16* __restrict__ src_bf16,
+                                                       const float* __restrict__ w,
+                                                       const float* __restrict__ bias,
+                                                       float* __restrict__ dst, int Sdst) {
+    __shared__ float sw[32];
+    __shared__ float sb;
+    if (threadIdx.x < 32) sw[threadIdx.x] = w[threadIdx.x];
+    if (threadIdx.x == 0) sb = bias[0];
+    __syncthreads();
+    const size_t total = (size_t)Sdst;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        float acc = sb;
+        #pragma unroll 8
+        for (int c = 0; c < 32; ++c) acc = fmaf(__bfloat162float(src_bf16[(size_t)c * Sdst + idx]), sw[c], acc);
         dst[idx] = 1.0f / (1.0f + expf(-acc));
     }
 }
@@ -5225,6 +5501,59 @@ void ben3_w28h_bias_relu_vec4_launch(float* dst, const float* bias, int Co, int 
     if (blocks > 65535) blocks = 65535;               /* grid-stride loop covers the rest */
     void* args[] = {(void*)&dst, (void*)&bias, (void*)&Co, (void*)&Sdst, (void*)&relu_out};
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_bias_relu_vec4), dim3((unsigned)blocks), dim3(256), args, 0, st);
+}
+
+/* FD-W28i test bridges for cuda/tests/test_ben3_maskhead_bf16_io.cpp: FIVE hidden +
+ * weak extern "C" launchers so the production object's nm -g T-symbol list stays clean
+ * AND libferrite_dit.so keeps its exact dynamic export count (zero public C ABI changes).
+ * Named WITHOUT an "fdit_" prefix on purpose; each launches its kernel exclusively through
+ * cudaLaunchKernel. */
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28i_conv3x3_co64_f32_bf16_launch(const float* src, const __nv_bfloat16* w3x3_bf16, const float* bias,
+                                            __nv_bfloat16* dst_bf16, int Ci, int Hh, int Ww, int Co,
+                                            int relu_in, int relu_out, cudaStream_t st) {
+    dim3 grid((unsigned)((Co + 63) / 64), (unsigned)((Ww + 15) / 16), (unsigned)((Hh + 7) / 8));
+    void* args[] = {(void*)&src, (void*)&w3x3_bf16, (void*)&bias, (void*)&dst_bf16,
+                    (void*)&Ci, (void*)&Hh, (void*)&Ww, (void*)&Co, (void*)&relu_in, (void*)&relu_out};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co64_f32_to_bf16), grid, dim3(256), args, 0, st);
+}
+
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28i_conv3x3_co64_bf16_io_launch(const __nv_bfloat16* src_bf16, const __nv_bfloat16* w3x3_bf16, const float* bias,
+                                           __nv_bfloat16* dst_bf16, int Ci, int Hh, int Ww, int Co,
+                                           int relu_in, int relu_out, cudaStream_t st) {
+    dim3 grid((unsigned)((Co + 63) / 64), (unsigned)((Ww + 15) / 16), (unsigned)((Hh + 7) / 8));
+    void* args[] = {(void*)&src_bf16, (void*)&w3x3_bf16, (void*)&bias, (void*)&dst_bf16,
+                    (void*)&Ci, (void*)&Hh, (void*)&Ww, (void*)&Co, (void*)&relu_in, (void*)&relu_out};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co64_bf16_io), grid, dim3(256), args, 0, st);
+}
+
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28i_convt4_ps_bf16io_launch(const __nv_bfloat16* src_bf16, const __nv_bfloat16* w4p3_bf16, const float* bias,
+                                       __nv_bfloat16* dst_bf16, int Ci, int Hh, int Ww, int Co, int relu_out, cudaStream_t st) {
+    dim3 grid((unsigned)((Co + 15) / 16), (unsigned)((Ww + 15) / 16), (unsigned)((Hh + 7) / 8));
+    void* args[] = {(void*)&src_bf16, (void*)&w4p3_bf16, (void*)&bias, (void*)&dst_bf16,
+                    (void*)&Ci, (void*)&Hh, (void*)&Ww, (void*)&Co, (void*)&relu_out};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_convt4_ps_bf16_co64_bf16io), grid, dim3(256), args, 0, st);
+}
+
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28i_conv3x3_co32_bf16io_launch(const __nv_bfloat16* src_bf16, const __nv_bfloat16* w3x3_bf16, const float* bias,
+                                          __nv_bfloat16* dst_bf16, int Ci, int Hh, int Ww, int Co,
+                                          int relu_in, int relu_out, cudaStream_t st) {
+    dim3 grid((unsigned)((Co + 31) / 32), (unsigned)((Ww + 15) / 16), (unsigned)((Hh + 15) / 16));
+    void* args[] = {(void*)&src_bf16, (void*)&w3x3_bf16, (void*)&bias, (void*)&dst_bf16,
+                    (void*)&Ci, (void*)&Hh, (void*)&Ww, (void*)&Co, (void*)&relu_in, (void*)&relu_out};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co32_fast_bf16io), grid, dim3(256), args, 0, st);
+}
+
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28i_conv1x1_sig_bf16_launch(const __nv_bfloat16* src_bf16, const float* w, const float* bias,
+                                       float* dst, int Sdst, cudaStream_t st) {
+    int blocks = (int)(((size_t)Sdst + 255) / 256);
+    if (blocks > 65535) blocks = 65535;               /* grid-stride loop covers the rest */
+    void* args[] = {(void*)&src_bf16, (void*)&w, (void*)&bias, (void*)&dst, (void*)&Sdst};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv1x1_c32_to_1_sigmoid_bf16), dim3((unsigned)blocks), dim3(256), args, 0, st);
 }
 
 /* ------------------------------------------------------------------ */
