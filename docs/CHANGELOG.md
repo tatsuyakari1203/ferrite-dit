@@ -2,6 +2,15 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W26p — BEN3 BF16 Tensor-Core GEMM Ladder (HEAD `935938e`)
+
+### Added
+- **FD-W26p (`935938e`) — BEN3 BF16 Tensor-Core GEMM ladder:** `cuda/src/fdit_ben3.cu` + `cuda/tests/test_ben3_bf16_gemm.cpp` — adds a BF16 Tensor-Core GEMM ladder (`CUDA_R_16BF x CUDA_R_16BF -> CUDA_R_32F`, `CUBLAS_COMPUTE_32F` FP32 accumulate + FP32 `CUBLASLT_EPILOGUE_BIAS` via `CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE = CUDA_R_32F`) across the ViT encoder, projections, DPT convolutions, direct `Conv1x1`, and the `3x3` pixel-shuffle `ConvT4x4`, backed by a 16B-aligned `arena_bf16` mirror (`k_f32_to_bf16`, `12` regs, `0 B` stack frame / spills) and BF16-coalesced `k_col_build_coal_bf16` (`32` regs, `0 B` stack frame / spills, `2×` smaller COL DRAM + `2×` `Tcap`). Exposes runtime precision switch `FDIT_BEN3_PRECISION=bf16|tf32|fp32` (default `bf16` on SM>=80) while preserving `FDIT_BEN3_FP32_EXACT=1`, `FDIT_BEN3_DECODER_LEGACY=1`, per-plan TF32/FP32 fallback, and `0 B` OOM cleanup. Live RTX 5060 Ti (`sm_120`, CUDA `13.2`) interleaved ABBA (`test_ben3_bf16_gemm`, **67/67** checks PASS): warm E2E `1024x1024` **`201.70 ms -> 157.14 ms`** (**1.284×** on top of FD-W26n; **3.29×** total speedup vs pre-FD-W26i `516.9 ms`). Cold first-infer E2E `test_ben3` (**32/32** checks PASS): **`516.9 ms -> 405.0 ms (FD-W26i) -> 324.2 ms (FD-W26k) -> 244.5 ms (FD-W26n) -> 219.6 ms (FD-W26p)`**. Resource footprint: all kernels `STACK:0/LOCAL:0`, `0 B` stack frame / spills, `0 B` VRAM leak across 3 create/infer/destroy cycles. Verification: accuracy vs PyTorch GT: `alpha cosine = 0.999998`, `mae = 0.000057`; `bf16_vs_tf32 cosine = 0.999998`, `mae = 0.000060`; dual `0x5A`/`0xA5` cutout poison passes bit-identical (`0` poison), `cutout alpha cosine = 0.998022`.
+
+### Verified
+- All 4 BEN3 suites live-verified on RTX 5060 Ti (`sm_120`, CUDA `13.2`): **185/185** PASS (`0` fail) — `test_ben3_bf16_gemm` **67/67**, `test_ben3` **32/32**, `test_ben3_tf32_gemm` **53/53** (**1.645×** vs FP32 exact), `test_ben3_decoder_opt` **33/33** (**1.679×** vs legacy decoder, `fast_vs_legacy cosine = 0.99999999`, `mae = 6.91e-6`).
+- Public C ABI unchanged by this wave: **385/385** exact dynamic exports in rebuilt `libferrite_dit.so`, **0** leaked symbols.
+
 ## Wave FD-W26n — BEN3 Decoder DPT & Mask-Head Memory-Bottleneck Elimination (HEAD `1a504eb`)
 
 ### Added

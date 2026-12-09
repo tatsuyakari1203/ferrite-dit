@@ -185,6 +185,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W26p Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `935938e`)
+
+BEN3 BF16 Tensor-Core GEMM ladder — all runs with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W26p (`935938e`) | BEN3 BF16 Tensor-Core GEMM ladder (`cuda/src/fdit_ben3.cu`, `cuda/tests/test_ben3_bf16_gemm.cpp`) | Adds a BF16 Tensor-Core GEMM ladder (`CUDA_R_16BF x CUDA_R_16BF -> CUDA_R_32F`, `CUBLAS_COMPUTE_32F` FP32 accumulate + FP32 `CUBLASLT_EPILOGUE_BIAS` via `CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE = CUDA_R_32F`) across the ViT encoder, projections, DPT convolutions, direct `Conv1x1`, and the `3x3` pixel-shuffle `ConvT4x4`, backed by a 16B-aligned `arena_bf16` mirror (`k_f32_to_bf16`, `12` regs, `0 B` stack/spills) and BF16-coalesced `k_col_build_coal_bf16` (`32` regs, `0 B` stack/spills, `2×` smaller COL DRAM + `2×` `Tcap`); exposes runtime precision switch `FDIT_BEN3_PRECISION=bf16\|tf32\|fp32` (default `bf16` on SM>=80) while preserving `FDIT_BEN3_FP32_EXACT=1`, `FDIT_BEN3_DECODER_LEGACY=1`, per-plan TF32/FP32 fallback, and `0 B` OOM cleanup. Live RTX 5060 Ti (`sm_120`, CUDA `13.2`) interleaved ABBA warm E2E `1024x1024` **201.70 → 157.14 ms** (**1.284×** on top of FD-W26n; **3.29×** total vs pre-FD-W26i `516.9 ms`), cold first-infer E2E **516.9 → 405.0 → 324.2 → 244.5 → 219.6 ms**, all 4 BEN3 suites **185/185** PASS (`0` fail): `test_ben3_bf16_gemm` **67/67**, `test_ben3` **32/32**, `test_ben3_tf32_gemm` **53/53** at **1.645×** vs FP32 exact, `test_ben3_decoder_opt` **33/33** at **1.679×** vs legacy decoder; accuracy vs PyTorch GT `alpha cosine = 0.999998` / `mae = 0.000057`, `bf16_vs_tf32 cosine = 0.999998` / `mae = 0.000060`, `fast_vs_legacy cosine = 0.99999999` / `mae = 6.91e-6`, dual `0x5A`/`0xA5` cutout poison audit `0/0`, `cutout alpha cosine = 0.998022`, all kernels `STACK:0/LOCAL:0`, **0 B** VRAM leak across 3 create/infer/destroy cycles |
+
+Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `FDIT_API` exports in rebuilt `libferrite_dit.so`, **0** leaked symbols.
+
+---
+
 ## 1. Multi-Resolution T2I Matrix — `RTX 5060 Ti 16GB` (`sm_120`)
 
 All cases run **2 independent cold-process executions** (`--seed 42`, `4` Euler steps, `FDIT_NVFP4_1PASS=1`, real Qwen3 prompt embeddings, zero-dep RFC-2083 PNG output). Times report `min(run1, run2)`; SHA-256 compares the full output PNG file byte-for-byte.
