@@ -1,0 +1,154 @@
+/*
+ * Ferrite-DiT FD-Q21-W5b — End-to-End Zero-Python / Zero-PyTorch / Zero-ComfyUI Pure-CUDA
+ * Qwen-Image-2.1 Pipeline Orchestrator.
+ *
+ * Wires the five already-landed pure-CUDA engines into ONE sequential 16 GB-VRAM choreography
+ * (zero OOM on RTX 5060 Ti 16 GB, zero VRAM leak on every path incl. error paths):
+ *   Stage 1  fdit_qwen3vl_te_*   (W4)  text (+vision) encode -> [out_len, 4096] F32 device ctx
+ *   Stage 2  fdit_qwen21_vae_*   (W1)  optional ref-image -> [64, h/16, w/16] standardized latents
+ *   Stage 3  fdit_qwen21_dit_*   (W2)  FlowMatch denoise loop (optional W5a LoRA fold via
+ *                                      fdit_lora_fold_convrot into an atomic temp checkpoint)
+ *   Stage 4  fdit_qwen21_vae_*   (W1)  texture-fix decode -> [H, W, out_channels] F32 in [0,1]
+ *
+ * FunControlNet (W3/W3b, fdit_qwen21_fun_ctrl_*): when fun_ctrl_path_opt != NULL the checkpoint is
+ * loaded + fully validated and then released BEFORE the DiT loads (explicit, never a silent skip).
+ * Residual injection itself requires per-block mod_rows / pe_rope hooks that are NOT part of the
+ * frozen W2 C ABI (fdit_qwen21_dit.h exposes only load/free/forward_step/clear_prefix_cache), so
+ * no injection is fabricated; ctrl_strength is handed to the validator config verbatim.
+ *
+ * CUDA TEST HYGIENE: every device buffer handed to a kernel is cudaMalloc'd (host vectors are
+ * copied HtoD with sizeof-multiplied byte counts, never passed directly); device output buffers are
+ * poisoned with canonical-NaN bit patterns (0x7FC00000) before use; all static __global__ kernels
+ * live OUTSIDE any anonymous namespace with internal linkage so nm -g exports ONLY the exact two
+ * FDIT_API T symbols below; deterministic Philox4x32-10 + Box-Muller initial noise from cfg->seed.
+ */
+
+#ifndef FDIT_QWEN21_PIPELINE_H
+#define FDIT_QWEN21_PIPELINE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <cuda_runtime.h>
+
+#ifndef FDIT_API
+  #ifdef _WIN32
+    #ifdef FERRITE_DIT_BUILD_DLL
+      #define FDIT_API __declspec(dllexport)
+    #else
+      #define FDIT_API __declspec(dllimport)
+    #endif
+  #else
+    #define FDIT_API __attribute__((visibility("default")))
+  #endif
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- Return codes (0 = success, negative = error; mirrors the W2 DiT code set) ---- */
+#define FDIT_QWEN21_PIPE_OK           0
+#define FDIT_QWEN21_PIPE_ERR_ARG     -1  /* NULL pointer / out-of-range config field        */
+#define FDIT_QWEN21_PIPE_ERR_IO      -2  /* safetensors file missing / unreadable            */
+#define FDIT_QWEN21_PIPE_ERR_FORMAT  -3  /* header parse failure / malformed tensor keys     */
+#define FDIT_QWEN21_PIPE_ERR_CUDA    -4  /* CUDA driver / kernel / copy failure               */
+#define FDIT_QWEN21_PIPE_ERR_OOM     -5  /* device allocation failure                         */
+#define FDIT_QWEN21_PIPE_INTERNAL    -6  /* inconsistent internal state                       */
+
+/* ---- Checkpoint paths (all UTF-8; *_opt may be NULL) ---- */
+typedef struct FditQwen21PipelinePaths {
+    const char* dit_path;          /* required: qwen_image_2.1[_turbo]_int8_convrot.safetensors   */
+    const char* te_path;           /* required: qwen3vl_8b_int8_convrot.safetensors                */
+    const char* vae_path;          /* required: texture_fix_vae_for_qwen_image_2.1_bf16.safetensors*/
+    const char* lora_path_opt;     /* optional: qwen-image-2.1-consistency.safetensors (NULL=none) */
+    const char* fun_ctrl_path_opt; /* optional: fun_controlnet_union int8 convrot (NULL=none)      */
+} FditQwen21PipelinePaths;
+
+/* ---- Pipeline configuration.
+ * Natural layout: 8 x 4B scalars (32 B) + uint64_t seed at offset 32 (8-byte aligned by contract)
+ * + 5 x int32 flags/reserved (20 B) + 4 B tail padding => sizeof == 64, alignof == 8 (uint64_t). */
+typedef struct FditQwen21PipelineConfig {
+    int32_t width;                 /* output width  (multiple of 16, default 1024)   */
+    int32_t height;                /* output height (multiple of 16, default 1024)   */
+    int32_t num_steps;             /* [1..100] default 8 (Turbo) / 25 (Base)         */
+    int32_t out_channels;          /* {3=RGB, 4=RGBA} default 3                      */
+    float   cfg_scale;             /* [1.0..10.0] default 1.0f (1.0 skips uncond fwd!)*/
+    float   shift;                 /* FlowMatch shift (>0 finite, default 3.0f):      */
+                                   /*   sigma_i = shift*t/(1+(shift-1)*t), t=1-i/N    */
+    float   lora_strength;         /* [-2.0..2.0] default 0.80f (used iff lora_path_opt!=NULL) */
+    float   ctrl_strength;         /* [0.0..2.0] default 1.0f (used iff fun_ctrl_path_opt!=NULL)*/
+    uint64_t seed;                 /* RNG seed for the initial Gaussian latent noise (default 42) */
+    int32_t use_prefix_cache;      /* {0,1} default 1 (prefix KV cache across steps)  */
+    int32_t vae_tile_size_px;      /* default 0 (untiled); >0 tiled multiple of 16    */
+    int32_t is_turbo;              /* {0=Base, 1=Turbo} default 1                     */
+    int32_t reserved0;             /* must be 0                                        */
+    int32_t reserved1;             /* must be 0                                        */
+} FditQwen21PipelineConfig;
+
+/* ---- One edit reference image ([H, W, 3] FP32 RGB in [0,1]).
+ * is_device == 0 -> rgb_hwc_ptr is a HOST pointer (the pipeline stages it HtoD itself with
+ * sizeof-multiplied byte counts); is_device != 0 -> it must already be a cudaMalloc'd device
+ * buffer of at least width*height*3 floats. Host std::vector::data() is NEVER handed to a kernel. */
+typedef struct FditQwen21PipelineRefImage {
+    const float* rgb_hwc_ptr;      /* [H, W, 3] FP32 in [0,1] (host or device per is_device) */
+    int32_t width;                 /* > 0 and % 16 == 0                                      */
+    int32_t height;                /* > 0 and % 16 == 0                                      */
+    int32_t is_device;             /* 0 = host ptr, 1 = CUDA device ptr                      */
+} FditQwen21PipelineRefImage;
+
+/* Fill cfg with defaults: width=height=1024, num_steps=8, out_channels=3, cfg_scale=1.0f,
+ * shift=3.0f, lora_strength=0.80f, ctrl_strength=1.0f, seed=42, use_prefix_cache=1,
+ * vae_tile_size_px=0, is_turbo=1, reserved0=reserved1=0. NULL-safe no-op. */
+FDIT_API void fdit_qwen21_pipeline_default_config(FditQwen21PipelineConfig* out_cfg);
+
+/* Shifted-FlowMatch sigma schedule shared by the implementation AND the test suite:
+ *   t_i = 1 - i/num_steps ;  sigma_i = (shift * t_i) / (1 + (shift - 1) * t_i)
+ * for i = 0..num_steps (sigma_0 == 1 for any finite shift > 0; sigma[num_steps] == 0 exactly).
+ * `shift` must be > 0 and finite (validated by fdit_qwen21_pipeline_run_f32). */
+static inline float fdit_qwen21_pipeline_sigma_at(int i, int num_steps, float shift) {
+    const float t = 1.0f - (float)i / (float)num_steps;
+    return (shift * t) / (1.0f + (shift - 1.0f) * t);
+}
+
+/* Run the full end-to-end pipeline. All engine loads/frees happen sequentially inside so peak VRAM
+ * stays far below 16 GB (TE <450 MiB streamed -> VAE encode -> DiT 7.3 GiB -> VAE decode), and an
+ * RAII guard releases EVERY device allocation on every path (success AND error) => strictly 0 B leak.
+ *
+ *   cond_token_ids / cond_len            host int32 Qwen3-VL token IDs (required, len > 0). When
+ *                                        ref images are supplied they must appear in token order as
+ *                                        runs of FDIT_QWEN3VL_TE_IMAGE_TOKEN_ID whose length equals
+ *                                        merged_grid_h*merged_grid_w (same contract as W4).
+ *   uncond_token_ids_opt / uncond_len    required when cfg->cfg_scale > 1.001f (CFG guidance).
+ *   ref_images_opt / num_refs            0..4 edit reference images (each dims % 16 == 0).
+ *   out_img_hwc_dev                      CUDA DEVICE buffer [height, width, out_channels] F32 [0,1].
+ *   stream                               caller CUDA stream (may be NULL = default stream). The call
+ *                                        synchronizes it before returning so the output is complete.
+ *
+ * Returns FDIT_QWEN21_PIPE_OK on success or a negative FDIT_QWEN21_PIPE_* code (engine-native codes
+ * are propagated verbatim; they share the same numeric meaning). */
+FDIT_API int32_t fdit_qwen21_pipeline_run_f32(
+    const FditQwen21PipelinePaths* paths,
+    const FditQwen21PipelineConfig* cfg,
+    const int32_t* cond_token_ids, int32_t cond_len,
+    const int32_t* uncond_token_ids_opt, int32_t uncond_len,
+    const FditQwen21PipelineRefImage* ref_images_opt, int32_t num_refs,
+    float* out_img_hwc_dev,
+    cudaStream_t stream);
+
+#ifdef __cplusplus
+} /* extern "C" */
+
+/* ---- ABI layout guards (C++17) ---- */
+static_assert(sizeof(FditQwen21PipelineConfig) == 64, "FditQwen21PipelineConfig must be 64 bytes");
+static_assert(offsetof(FditQwen21PipelineConfig, seed) == 32, "seed must start at offset 32 (8-byte aligned)");
+static_assert(alignof(FditQwen21PipelineConfig) == 8, "FditQwen21PipelineConfig must have uint64_t 8-byte alignment");
+#else /* !__cplusplus — strict C11 checks */
+_Static_assert(sizeof(FditQwen21PipelineConfig) == 64, "FditQwen21PipelineConfig must be 64 bytes");
+_Static_assert(offsetof(FditQwen21PipelineConfig, seed) == 32, "seed must start at offset 32 (8-byte aligned)");
+#if !defined(_MSC_VER)
+_Static_assert(_Alignof(FditQwen21PipelineConfig) == 8, "FditQwen21PipelineConfig must have uint64_t 8-byte alignment");
+#endif
+#endif /* __cplusplus */
+
+#endif /* FDIT_QWEN21_PIPELINE_H */
