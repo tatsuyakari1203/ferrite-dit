@@ -1671,16 +1671,266 @@ static __global__ void k_convt2x2(const float* __restrict__ in, const float* __r
 #endif
 }
 
+/* ------------------------------------------------------------------ */
+/* FD-W27d — Pure-PTX BF16 m16n8k16 Tensor-Core k_convt2x2_bf16 at FILE */
+/* scope OUTSIDE the anonymous namespace (right after k_convt2x2).     */
+/* EXACT same grid dim3(ceildiv(Co,32), ceildiv(Hi*Wi,32)) x dim3(128) */
+/* (4 warps, ONE WARP PER PARITY s = tid>>5), acc[2][4][4] FP32        */
+/* accumulators and the SAME 12,800 B static SMEM (sA[32][20] +        */
+/* sW[4][32][20], pad-4 = 0-way bank conflicts) as the TF32 kernel --  */
+/* but the outer K-loop steps TK_BF16 = 32 BF16 elements packed into   */
+/* 16 bf16x2 uint32 words per row, HALVING the __syncthreads()         */
+/* barriers and DOUBLING Tensor-Core throughput via                   */
+/* mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32. sm < 80 falls  */
+/* back to the identical scalar FP32 pipeline used by k_convt2x2.      */
+/* static __global__ at file scope: zero extra T symbols leak in nm -g.*/
+/* ------------------------------------------------------------------ */
+#define FDIT_CONVT2X2_TK_BF16 32
+
+static __global__ void k_convt2x2_bf16(const float* __restrict__ in, const float* __restrict__ wt,
+                                       const float* __restrict__ b, float* __restrict__ out,
+                                       int Hi, int Wi, int Ci, int Co) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int tid = threadIdx.x;               /* 0..127 (dim3(128)) */
+    const int s = tid >> 5;                    /* parity slice owned by this warp */
+    const int a = s >> 1, b_par = s & 1;
+    const int lane = tid & 31;
+    const int group = lane >> 2;               /* 0..7 */
+    const int t4 = lane & 3;                   /* 0..3 */
+    const int c0 = blockIdx.x * FDIT_CONVT2X2_TN;   /* column block over Co */
+    const int m0 = blockIdx.y * FDIT_CONVT2X2_TM;   /* row block over input pixels */
+    const int M = Hi * Wi;
+
+    /* Pre-packed BF16x2 words, stride-20 uint32 -> 0-way bank conflicts.
+     * Total static SMEM = 2,560 B + 10,240 B = 12,800 B (identical to the
+     * TF32 kernel). */
+    __shared__ uint32_t sA[FDIT_CONVT2X2_TM][20];      /* [m][k-word], shared by ALL 4 warps */
+    __shared__ uint32_t sW[4][FDIT_CONVT2X2_TN][20];   /* [parity][co][k-word] */
+
+    /* 32 FP32 accumulator registers: mi covers two 16-row MMA-M tiles over
+     * the 32-pixel block, ni covers four 8-col MMA-N tiles over the
+     * 32-channel block. All indices constant after unrolling -> STACK:0 /
+     * LOCAL:0. Fragment rows are group and group+8 (same channels). */
+    float acc[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int cB = c0 + ni * 8 + t4 * 2;
+            const float v0 = (b != nullptr && cB < Co) ? b[cB] : 0.0f;
+            const float v1 = (b != nullptr && cB + 1 < Co) ? b[cB + 1] : 0.0f;
+            acc[mi][ni][0] = v0; acc[mi][ni][1] = v1;   /* fragment row group   */
+            acc[mi][ni][2] = v0; acc[mi][ni][3] = v1;   /* fragment row group +8 */
+        }
+
+    /* Cooperative load geometry: lr = tid>>2 in 0..31 (tile row), lword =
+     * (tid&3)*4 in {0,4,8,12} uint32 words -> gk = k0 + lword*2 =
+     * k0 + (tid&3)*8: 8 floats per thread -> 2 float4 loads -> 4 bf16x2
+     * uint32 words per thread per tile. */
+    const int lr = tid >> 2;
+    const int lword = (tid & 3) * 4;
+
+    for (int k0 = 0; k0 < Ci; k0 += FDIT_CONVT2X2_TK_BF16) {
+        const int gk = k0 + lword * 2;
+        const int m = m0 + lr;
+        const bool row_ok = (m < M);
+        const float* in_row = in + static_cast<size_t>(m) * Ci;
+        if ((Ci & 3) == 0 && row_ok && gk + 7 < Ci &&
+            (reinterpret_cast<uintptr_t>(in_row + gk) & 15u) == 0u) {
+            const float4 v0 = *reinterpret_cast<const float4*>(in_row + gk);
+            const float4 v1 = *reinterpret_cast<const float4*>(in_row + gk + 4);
+            sA[lr][lword + 0] = moge2_pack_bf16x2(v0.x, v0.y);
+            sA[lr][lword + 1] = moge2_pack_bf16x2(v0.z, v0.w);
+            sA[lr][lword + 2] = moge2_pack_bf16x2(v1.x, v1.y);
+            sA[lr][lword + 3] = moge2_pack_bf16x2(v1.z, v1.w);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int k_lo = gk + 2 * j, k_hi = k_lo + 1;
+                const float vlo = (row_ok && k_lo < Ci) ? in_row[k_lo] : 0.0f;
+                const float vhi = (row_ok && k_hi < Ci) ? in_row[k_hi] : 0.0f;
+                sA[lr][lword + j] = moge2_pack_bf16x2(vlo, vhi);
+            }
+        }
+        #pragma unroll
+        for (int ws = 0; ws < 4; ++ws) {
+            const float* wt_s = wt + static_cast<size_t>(ws) * Co * Ci;
+            const int cw = c0 + lr;                    /* weight-tile ROW index */
+            const float* w_row = wt_s + static_cast<size_t>(cw) * Ci;
+            if ((Ci & 3) == 0 && cw < Co && gk + 7 < Ci &&
+                (reinterpret_cast<uintptr_t>(w_row + gk) & 15u) == 0u) {
+                const float4 v0 = *reinterpret_cast<const float4*>(w_row + gk);
+                const float4 v1 = *reinterpret_cast<const float4*>(w_row + gk + 4);
+                sW[ws][lr][lword + 0] = moge2_pack_bf16x2(v0.x, v0.y);
+                sW[ws][lr][lword + 1] = moge2_pack_bf16x2(v0.z, v0.w);
+                sW[ws][lr][lword + 2] = moge2_pack_bf16x2(v1.x, v1.y);
+                sW[ws][lr][lword + 3] = moge2_pack_bf16x2(v1.z, v1.w);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int k_lo = gk + 2 * j, k_hi = k_lo + 1;
+                    const float vlo = (cw < Co && k_lo < Ci) ? w_row[k_lo] : 0.0f;
+                    const float vhi = (cw < Co && k_hi < Ci) ? w_row[k_hi] : 0.0f;
+                    sW[ws][lr][lword + j] = moge2_pack_bf16x2(vlo, vhi);
+                }
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < FDIT_CONVT2X2_TK_BF16 / 2; kk += 8) {
+            /* Two m16n8k16 k-steps of 8 uint32 words (= 16 BF16 elements)
+             * each. A bf16x2 word replaces one TF32 word, so the SMEM
+             * indices are IDENTICAL to k_convt2x2: af[mi][0..3] = (row,k),
+             * (row+8,k), (row,k+4), (row+8,k+4) in WORD units and
+             * bf[ni][0..1] = (col,k), (col,k+4) -- hoisted out of the
+             * mi/ni loop so each of the 8 mma ops reuses them. */
+            uint32_t af[2][4], bf[4][2];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int row0 = mi * 16;
+                af[mi][0] = sA[row0 + group    ][kk + t4    ];
+                af[mi][1] = sA[row0 + group + 8][kk + t4    ];
+                af[mi][2] = sA[row0 + group    ][kk + t4 + 4];
+                af[mi][3] = sA[row0 + group + 8][kk + t4 + 4];
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                bf[ni][0] = sW[s][ni * 8 + group][kk + t4    ];
+                bf[ni][1] = sW[s][ni * 8 + group][kk + t4 + 4];
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    float d0 = acc[mi][ni][0], d1 = acc[mi][ni][1];
+                    float d2 = acc[mi][ni][2], d3 = acc[mi][ni][3];
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                        : "r"(af[mi][0]), "r"(af[mi][1]), "r"(af[mi][2]), "r"(af[mi][3]),
+                          "r"(bf[ni][0]), "r"(bf[ni][1]));
+                    acc[mi][ni][0] = d0; acc[mi][ni][1] = d1;
+                    acc[mi][ni][2] = d2; acc[mi][ni][3] = d3;
+                }
+            }
+        }
+        __syncthreads();   /* before the next K-chunk overwrites sA/sW */
+    }
+
+    /* Epilogue: warp s owns parity (a, b_par); fragment rows are group and
+     * group+8 within each 16-row MMA-M tile. EXACT same scatter loop as
+     * k_convt2x2 to the disjoint output positions
+     * out[(2y+a)*(2Wi) + (2x+b)][co]. */
+    const int Wo = Wi << 1;
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            const int r = m0 + mi * 16 + group + rr * 8;
+            if (r >= M) continue;
+            const int iy = r / Wi, ix = r % Wi;
+            const int oy = (iy << 1) + a, ox = (ix << 1) + b_par;
+            const size_t out_base = (static_cast<size_t>(oy) * Wo + ox) * Co;
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int cB = c0 + ni * 8 + t4 * 2;
+                if (cB < Co)     out[out_base + cB]     = acc[mi][ni][rr * 2    ];
+                if (cB + 1 < Co) out[out_base + cB + 1] = acc[mi][ni][rr * 2 + 1];
+            }
+        }
+    }
+#else /* sm < 80: identical scalar FP32 fallback to k_convt2x2 */
+    const int tid = threadIdx.x;               /* 0..127 (dim3(128)) */
+    const int s = tid >> 5;                    /* parity owned by this warp */
+    const int lane = tid & 31;
+    const int ty = lane >> 3;                  /* 0..3 */
+    const int tx = lane & 7;                   /* 0..7 */
+    const int c0 = blockIdx.x * FDIT_CONVT2X2_TN;
+    const int m0 = blockIdx.y * FDIT_CONVT2X2_TM;
+    const int M = Hi * Wi;
+
+    __shared__ float sAf[FDIT_CONVT2X2_TM][FDIT_CONVT2X2_TK + 1];
+    __shared__ float sWf[4][FDIT_CONVT2X2_TN][FDIT_CONVT2X2_TK + 1];
+
+    /* 32 register accumulators: rows ty + ri*4 (ri 0..7), cols tx + ci*8
+     * (ci 0..3) -> full 32x32 tile per warp with constant indices. */
+    float acc[8][4];
+    #pragma unroll
+    for (int ri = 0; ri < 8; ++ri)
+        #pragma unroll
+        for (int ci = 0; ci < 4; ++ci) {
+            const int co = c0 + tx + ci * 8;
+            acc[ri][ci] = (co < Co && b != nullptr) ? b[co] : 0.0f;
+        }
+
+    const int lr = tid >> 2;
+    const int lc = (tid & 3) * 4;
+    for (int k0 = 0; k0 < Ci; k0 += FDIT_CONVT2X2_TK) {
+        const int m = m0 + lr;
+        const bool row_ok = (m < M);
+        const float* in_row = in + static_cast<size_t>(m) * Ci;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int gk = k0 + lc + j;
+            sAf[lr][lc + j] = (row_ok && gk < Ci) ? in_row[gk] : 0.0f;
+        }
+        #pragma unroll
+        for (int ws = 0; ws < 4; ++ws) {
+            const float* wt_s = wt + static_cast<size_t>(ws) * Co * Ci;
+            const int cw = c0 + lr;
+            const float* w_row = wt_s + static_cast<size_t>(cw) * Ci;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int gk = k0 + lc + j;
+                sWf[ws][lr][lc + j] = (cw < Co && gk < Ci) ? w_row[gk] : 0.0f;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < FDIT_CONVT2X2_TK; ++kk) {
+            #pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+                const float av = sAf[ty + ri * 4][kk];
+                #pragma unroll
+                for (int ci = 0; ci < 4; ++ci)
+                    acc[ri][ci] += av * sWf[s][tx + ci * 8][kk];
+            }
+        }
+        __syncthreads();
+    }
+
+    const int a = s >> 1, b_par = s & 1;
+    const int Wo = Wi << 1;
+    #pragma unroll
+    for (int ri = 0; ri < 8; ++ri) {
+        const int m = m0 + ty + ri * 4;
+        if (m >= M) continue;
+        const int iy = m / Wi, ix = m % Wi;
+        const int oy = (iy << 1) + a, ox = (ix << 1) + b_par;
+        #pragma unroll
+        for (int ci = 0; ci < 4; ++ci) {
+            const int co = c0 + tx + ci * 8;
+            if (co < Co)
+                out[(static_cast<size_t>(oy) * Wo + ox) * Co + co] = acc[ri][ci];
+        }
+    }
+#endif
+}
+
 /* FD-W26g: launch k_convt2x2 through cudaLaunchKernel so nvcc emits NO device
  * stub T symbol carrying the kernel name -- the <<<>>> syntax would leak
  * __device_stub__...k_convt2x2... into nm -g --defined-only. */
+/* FD-W27d: use_tf32 == true selects the TF32 m16n8k8 kernel k_convt2x2;
+ * otherwise the BF16 m16n8k16 kernel k_convt2x2_bf16 is launched. */
 static inline void launch_k_convt2x2(const float* in, const float* wt, const float* b,
                                      float* out, int Hi, int Wi, int Ci, int Co,
-                                     dim3 grid, cudaStream_t st) {
+                                     dim3 grid, cudaStream_t st, bool use_tf32 = false) {
     void* args[] = {(void*)&in, (void*)&wt, (void*)&b, (void*)&out,
                     (void*)&Hi, (void*)&Wi, (void*)&Ci, (void*)&Co};
-    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_convt2x2), grid, dim3(128),
-                           args, 0, st);
+    const void* kern = use_tf32 ? reinterpret_cast<const void*>(k_convt2x2)
+                                : reinterpret_cast<const void*>(k_convt2x2_bf16);
+    (void)cudaLaunchKernel(kern, grid, dim3(128), args, 0, st);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2480,6 +2730,245 @@ static __global__ void k_enc_proj(const float* __restrict__ tap5, const float* _
 #endif
 }
 
+/* ------------------------------------------------------------------ */
+/* FD-W27d — Pure-PTX BF16 m16n8k16 Tensor-Core fused dual-GEMM        */
+/* k_enc_proj_bf16 at FILE scope OUTSIDE the anonymous namespace       */
+/* (right after k_enc_proj). EXACT same grid dim3(ceildiv(kDim,64)) x  */
+/* dim3(ceildiv(P,64)) x dim3(128), acc[2][4][4] FP32 accumulators kept*/
+/* ALIVE across BOTH K-loops (tap5 @ w0 then tap11 @ w1) and the SAME  */
+/* 10,240 B static SMEM (As/Ws[64][20], pad-4 = 0-way bank conflicts)  */
+/* as the TF32 kernel -- but each K-loop steps k0 += 32 BF16 elements  */
+/* packed into 16 bf16x2 uint32 words per row via                     */
+/* mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32. sm < 80 falls  */
+/* back to the identical scalar FP32 pipeline used by k_enc_proj.      */
+/* ------------------------------------------------------------------ */
+
+/* FD-W27d: BF16 tile load for k_enc_proj_bf16 -- SAME 128 threads and SAME
+ * 10,240 B SMEM layout (As/Ws[64][20], pad-4 = 0-way bank conflicts) as
+ * encproj_load_tile / gemm_load_tile_bf16, but each SMEM row now holds
+ * BK = 32 BF16 elements packed as 16 bf16x2 uint32 words: lrow = tid>>1
+ * (0..63), lword = (tid&1)*8 (0 or 8 uint32 words), gk = k0 + lword*2.
+ * Tap rows use GLOBAL row gm+1 to skip the CLS row 0 exactly like
+ * encproj_load_tile. Fast path: four float4 loads (16 floats) packed via
+ * moge2_pack_bf16x2 when K is a multiple of 4, the row base is 16-byte
+ * aligned and the whole 16-float strip is in bounds; scalar fallback packs
+ * element PAIRS (zero-padding out-of-bounds) for odd K / tails / unaligned
+ * bases / gm >= P. Same for the W tile (gn < kDim). */
+__device__ __forceinline__ void encproj_load_tile_bf16(const float* __restrict__ tap,
+                                                       const float* __restrict__ w,
+                                                       int t0, int n0, int k0, int P, int tid,
+                                                       uint32_t (&As)[64][20], uint32_t (&Ws)[64][20]) {
+    const int lrow = tid >> 1;            /* 0..63  */
+    const int lword = (tid & 1) * 8;      /* 0 or 8 uint32 words */
+    const int gm = t0 + lrow;             /* local patch row (global tap row gm+1) */
+    const int gn = n0 + lrow;             /* global weight row */
+    const int gk = k0 + lword * 2;        /* global col of BOTH tiles */
+    const float* a_ptr = tap + static_cast<size_t>(gm + 1) * kDim + gk;
+    if ((kDim & 3) == 0 && gm < P && gk + 15 < kDim &&
+        (reinterpret_cast<uintptr_t>(a_ptr) & 15u) == 0u) {
+        const float4 v0 = *reinterpret_cast<const float4*>(a_ptr);
+        const float4 v1 = *reinterpret_cast<const float4*>(a_ptr + 4);
+        const float4 v2 = *reinterpret_cast<const float4*>(a_ptr + 8);
+        const float4 v3 = *reinterpret_cast<const float4*>(a_ptr + 12);
+        As[lrow][lword + 0] = moge2_pack_bf16x2(v0.x, v0.y);
+        As[lrow][lword + 1] = moge2_pack_bf16x2(v0.z, v0.w);
+        As[lrow][lword + 2] = moge2_pack_bf16x2(v1.x, v1.y);
+        As[lrow][lword + 3] = moge2_pack_bf16x2(v1.z, v1.w);
+        As[lrow][lword + 4] = moge2_pack_bf16x2(v2.x, v2.y);
+        As[lrow][lword + 5] = moge2_pack_bf16x2(v2.z, v2.w);
+        As[lrow][lword + 6] = moge2_pack_bf16x2(v3.x, v3.y);
+        As[lrow][lword + 7] = moge2_pack_bf16x2(v3.z, v3.w);
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int k_lo = gk + 2 * j, k_hi = k_lo + 1;
+            const float vlo = (gm < P && k_lo < kDim)
+                ? tap[static_cast<size_t>(gm + 1) * kDim + k_lo] : 0.0f;
+            const float vhi = (gm < P && k_hi < kDim)
+                ? tap[static_cast<size_t>(gm + 1) * kDim + k_hi] : 0.0f;
+            As[lrow][lword + j] = moge2_pack_bf16x2(vlo, vhi);
+        }
+    }
+    const float* w_ptr = w + static_cast<size_t>(gn) * kDim + gk;
+    if ((kDim & 3) == 0 && gn < kDim && gk + 15 < kDim &&
+        (reinterpret_cast<uintptr_t>(w_ptr) & 15u) == 0u) {
+        const float4 v0 = *reinterpret_cast<const float4*>(w_ptr);
+        const float4 v1 = *reinterpret_cast<const float4*>(w_ptr + 4);
+        const float4 v2 = *reinterpret_cast<const float4*>(w_ptr + 8);
+        const float4 v3 = *reinterpret_cast<const float4*>(w_ptr + 12);
+        Ws[lrow][lword + 0] = moge2_pack_bf16x2(v0.x, v0.y);
+        Ws[lrow][lword + 1] = moge2_pack_bf16x2(v0.z, v0.w);
+        Ws[lrow][lword + 2] = moge2_pack_bf16x2(v1.x, v1.y);
+        Ws[lrow][lword + 3] = moge2_pack_bf16x2(v1.z, v1.w);
+        Ws[lrow][lword + 4] = moge2_pack_bf16x2(v2.x, v2.y);
+        Ws[lrow][lword + 5] = moge2_pack_bf16x2(v2.z, v2.w);
+        Ws[lrow][lword + 6] = moge2_pack_bf16x2(v3.x, v3.y);
+        Ws[lrow][lword + 7] = moge2_pack_bf16x2(v3.z, v3.w);
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int k_lo = gk + 2 * j, k_hi = k_lo + 1;
+            const float vlo = (gn < kDim && k_lo < kDim)
+                ? w[static_cast<size_t>(gn) * kDim + k_lo] : 0.0f;
+            const float vhi = (gn < kDim && k_hi < kDim)
+                ? w[static_cast<size_t>(gn) * kDim + k_hi] : 0.0f;
+            Ws[lrow][lword + j] = moge2_pack_bf16x2(vlo, vhi);
+        }
+    }
+}
+
+static __global__ void k_enc_proj_bf16(const float* __restrict__ tap5, const float* __restrict__ tap11,
+                                       const float* __restrict__ w0, const float* __restrict__ b0,
+                                       const float* __restrict__ w1, const float* __restrict__ b1,
+                                       float* __restrict__ enc, int P) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    /* SMEM stride 20 uint32 (80 B): pad-4 keeps As[r][k] bank-conflict-free.
+     * Elements are stored PRE-PACKED as BF16x2 words by encproj_load_tile_bf16
+     * so the mma loop never re-runs cvt.rn.bf16x2.f32. Total 10,240 B. */
+    __shared__ uint32_t As[64][20];
+    __shared__ uint32_t Ws[64][20];
+    const int tid = threadIdx.x;                 /* dim3(128): 4 warps linear */
+    const int m0 = blockIdx.y * 64;              /* row block over P          */
+    const int n0 = blockIdx.x * 64;              /* col block over kDim       */
+    const int warp_id = tid >> 5;                /* 0..3  */
+    const int lane = tid & 31;                   /* 0..31 */
+    const int group = lane >> 2;                 /* 0..7  */
+    const int t4 = lane & 3;                     /* 0..3  */
+    const int warp_m = (warp_id >> 1) * 32;      /* 0 or 32 */
+    const int warp_n = (warp_id & 1) * 32;       /* 0 or 32 */
+
+    /* Each warp: 2 MMA-M tiles (16 rows) x 4 MMA-N tiles (8 cols) ->
+     * 2*4*4 = 32 FP32 accumulators, kept ALIVE across BOTH K-loops. */
+    float acc[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
+        }
+
+    /* TWO sequential K-loops in ONE fused kernel: tap5 @ w0 first, then
+     * tap11 @ w1 directly into the SAME acc registers. Each loop steps
+     * k0 += 32 BF16 elements (16 packed bf16x2 words per SMEM row). */
+    for (int pass = 0; pass < 2; ++pass) {
+        const float* tap = (pass == 0) ? tap5 : tap11;
+        const float* w   = (pass == 0) ? w0   : w1;
+        for (int k0 = 0; k0 < kDim; k0 += 32) {
+            encproj_load_tile_bf16(tap, w, m0, n0, k0, P, tid, As, Ws);
+            __syncthreads();
+            #pragma unroll
+            for (int kk = 0; kk < 16; kk += 8) {
+                /* Two m16n8k16 k-steps of 8 uint32 words (= 16 BF16 elements)
+                 * each. A bf16x2 word replaces one TF32 word, so the SMEM
+                 * indices are IDENTICAL to k_enc_proj: af[mi][0..3] =
+                 * (row,k), (row+8,k), (row,k+4), (row+8,k+4) in WORD units
+                 * and bf[ni][0..1] = (col,k), (col,k+4) -- hoisted out of
+                 * the mi/ni loop so each of the 8 mma ops reuses them. */
+                uint32_t af[2][4], bf[4][2];
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const int row0 = warp_m + mi * 16;
+                    af[mi][0] = As[row0 + group    ][kk + t4    ];
+                    af[mi][1] = As[row0 + group + 8][kk + t4    ];
+                    af[mi][2] = As[row0 + group    ][kk + t4 + 4];
+                    af[mi][3] = As[row0 + group + 8][kk + t4 + 4];
+                }
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int col0 = warp_n + ni * 8;
+                    bf[ni][0] = Ws[col0 + group    ][kk + t4    ];
+                    bf[ni][1] = Ws[col0 + group    ][kk + t4 + 4];
+                }
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        float d0 = acc[mi][ni][0], d1 = acc[mi][ni][1];
+                        float d2 = acc[mi][ni][2], d3 = acc[mi][ni][3];
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                            : "r"(af[mi][0]), "r"(af[mi][1]), "r"(af[mi][2]), "r"(af[mi][3]),
+                              "r"(bf[ni][0]), "r"(bf[ni][1]));
+                        acc[mi][ni][0] = d0; acc[mi][ni][1] = d1;
+                        acc[mi][ni][2] = d2; acc[mi][ni][3] = d3;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    /* Epilogue: EXACT same bounds-checked scatter as k_enc_proj -- lane owns
+     * (row0+group, col0+t4*2..+1) and the +8-row twin; GLOBAL row =
+     * m0 + warp_m + mi*16 + group (+8); GLOBAL col = n0 + warp_n + ni*8 +
+     * t4*2 (+1); bounds-checked r < P && col < kDim; adds b0[c] + b1[c]. */
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int row0 = m0 + warp_m + mi * 16;          /* GLOBAL row base */
+            const int col0 = n0 + warp_n + ni * 8 + t4 * 2;  /* GLOBAL col base */
+            const int rA = row0 + group, rB = row0 + group + 8;
+            if (rA < P && col0 < kDim) {
+                const size_t baseA = static_cast<size_t>(rA) * kDim;
+                enc[baseA + col0]     = acc[mi][ni][0] + b0[col0]     + b1[col0];
+                if (col0 + 1 < kDim)
+                    enc[baseA + col0 + 1] = acc[mi][ni][1] + b0[col0 + 1] + b1[col0 + 1];
+            }
+            if (rB < P && col0 < kDim) {
+                const size_t baseB = static_cast<size_t>(rB) * kDim;
+                enc[baseB + col0]     = acc[mi][ni][2] + b0[col0]     + b1[col0];
+                if (col0 + 1 < kDim)
+                    enc[baseB + col0 + 1] = acc[mi][ni][3] + b0[col0 + 1] + b1[col0 + 1];
+            }
+        }
+    }
+#else
+    /* FP32 CUDA-core fallback for sm < 80: identical to k_enc_proj -- same
+     * 64x64 output tile and the same 128-thread block; each thread reduces
+     * one SMEM row strip of 32 columns over the BK=16 tiles, for BOTH tap
+     * passes into the same accumulators. */
+    __shared__ uint32_t As[64][20];
+    __shared__ uint32_t Ws[64][20];
+    const int tid = threadIdx.x;
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 64;
+    float acc[32];
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) acc[j] = 0.0f;
+    for (int pass = 0; pass < 2; ++pass) {
+        const float* tap = (pass == 0) ? tap5 : tap11;
+        const float* w   = (pass == 0) ? w0   : w1;
+        for (int k0 = 0; k0 < kDim; k0 += 16) {
+            encproj_load_tile(tap, w, m0, n0, k0, P, tid, As, Ws);
+            __syncthreads();
+            const int r = tid >> 1;             /* 0..63: SMEM row this thread reduces */
+            const int c0 = (tid & 1) * 32;      /* 0 or 32: column strip start        */
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                const float a = __uint_as_float(As[r][kk]);   /* TF32 bits -> rounded FP32 */
+                #pragma unroll
+                for (int j = 0; j < 32; ++j) acc[j] += a * __uint_as_float(Ws[c0 + j][kk]);
+            }
+            __syncthreads();
+        }
+    }
+    const int m = m0 + (tid >> 1);
+    if (m < P) {
+        const int c0 = n0 + (tid & 1) * 32;               /* GLOBAL col strip start */
+        const size_t base = static_cast<size_t>(m) * kDim;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int col = c0 + j;
+            if (col < kDim)
+                enc[base + col] = acc[j] + b0[col] + b1[col];
+        }
+    }
+#endif
+}
+
 /* VERBATIM copy of the pre-FD-W26c 16x16 scalar SMEM-tiled k_enc_proj —
  * the honest AB benchmark baseline. */
 static __global__ void k_enc_proj_ref(const float* __restrict__ tap5, const float* __restrict__ tap11,
@@ -2515,7 +3004,7 @@ static __global__ void k_enc_proj_ref(const float* __restrict__ tap5, const floa
         enc[t * kDim + c] = acc + b0[c] + b1[c];
 }
 
-extern "C" FDIT_W25B_HIDDEN
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
 void fdit_w26c_encproj_opt_launch(const float* tap5, const float* tap11,
                                   const float* w0, const float* b0,
                                   const float* w1, const float* b1,
@@ -2526,7 +3015,7 @@ void fdit_w26c_encproj_opt_launch(const float* tap5, const float* tap11,
                            dim3(128), const_cast<void**>(args), 0, st);
 }
 
-extern "C" FDIT_W25B_HIDDEN
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
 void fdit_w26c_encproj_ref_launch(const float* tap5, const float* tap11,
                                   const float* w0, const float* b0,
                                   const float* w1, const float* b1,
@@ -3737,6 +4226,19 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
      * works because the flag is re-read per fdit_moge2_infer call). */
     const char* conv3x3_tf32_env = std::getenv("FDIT_MOGE2_CONV3X3_TF32");
     const bool conv3x3_tf32 = (conv3x3_tf32_env && conv3x3_tf32_env[0] == '1');
+    /* FD-W27d: default is the Pure-PTX BF16 m16n8k16 kernel k_convt2x2_bf16;
+     * FDIT_MOGE2_CONVT_TF32=1 opts back into the TF32 m16n8k8 kernel
+     * k_convt2x2. Read ONCE on the host before the neck/head loops so CUDA
+     * Graph capture/replay stays safe (dynamic setenv/unsetenv in-process
+     * works because the flag is re-read per fdit_moge2_infer call). */
+    const char* convt_tf32_env = std::getenv("FDIT_MOGE2_CONVT_TF32");
+    const bool convt_tf32 = (convt_tf32_env && convt_tf32_env[0] == '1');
+    /* FD-W27d: default is the Pure-PTX BF16 m16n8k16 fused dual-GEMM
+     * k_enc_proj_bf16; FDIT_MOGE2_ENCPROJ_TF32=1 opts back into the TF32
+     * m16n8k8 kernel k_enc_proj. Read ONCE on the host before the encoder
+     * output-projection launch so CUDA Graph capture/replay stays safe. */
+    const char* encproj_tf32_env = std::getenv("FDIT_MOGE2_ENCPROJ_TF32");
+    const bool encproj_tf32 = (encproj_tf32_env && encproj_tf32_env[0] == '1');
     for (int b = 0; b < kBlocks; ++b) {
         std::string p = "encoder.backbone.blocks." + std::to_string(b) + ".";
         const float* n1w = handle->wp((p + "norm1.weight").c_str());
@@ -3789,12 +4291,16 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
     const float* op0b = handle->wp("encoder.output_projections.0.bias");
     const float* op1w = handle->wp("encoder.output_projections.1.weight");
     const float* op1b = handle->wp("encoder.output_projections.1.bias");
-    /* FD-W26c: fused TF32 Tensor-Core dual-GEMM via cudaLaunchKernel so nvcc
-     * emits NO device-side stub for k_enc_proj (grid covers the full 384-wide
-     * output; tap rows skip the CLS row inside the kernel). */
+    /* FD-W26c/FD-W27d: fused Tensor-Core dual-GEMM via cudaLaunchKernel so
+     * nvcc emits NO device-side stub for k_enc_proj / k_enc_proj_bf16 (grid
+     * covers the full 384-wide output; tap rows skip the CLS row inside the
+     * kernel). Default is the BF16 m16n8k16 kernel; FDIT_MOGE2_ENCPROJ_TF32=1
+     * opts back into the TF32 m16n8k8 kernel. */
     {
         const void* ep_args[] = {&tap5, &tap11, &op0w, &op0b, &op1w, &op1b, &enc, &P0};
-        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_enc_proj),
+        const void* ep_kern = encproj_tf32 ? reinterpret_cast<const void*>(k_enc_proj)
+                                           : reinterpret_cast<const void*>(k_enc_proj_bf16);
+        (void)cudaLaunchKernel(ep_kern,
                                dim3(ceildiv(kDim, 64), ceildiv(P0, 64)),
                                dim3(128), const_cast<void**>(ep_args), 0, st);
     }
@@ -3834,7 +4340,8 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
             launch_k_convt2x2(
                 nout[i - 1], handle->wp((rs + "0.weight").c_str()),
                 handle->wp((rs + "0.bias").c_str()), rta, hi, wi, kCH[i - 1], kCH[i],
-                dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)), st);
+                dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)), st,
+                convt_tf32);
         } else {
             k_up2<<<ceildiv(pi * kCH[i - 1], 256), 256, 0, st>>>(
                 nout[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
@@ -3886,7 +4393,8 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                 launch_k_convt2x2(
                     hx[i - 1], handle->wp((rs + "0.weight").c_str()),
                     handle->wp((rs + "0.bias").c_str()), rta, hi, wi, kCH[i - 1], kCH[i],
-                    dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)), st);
+                    dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)), st,
+                    convt_tf32);
             } else {
                 k_up2<<<ceildiv(pi * kCH[i - 1], 256), 256, 0, st>>>(
                     hx[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
@@ -4307,7 +4815,7 @@ static __global__ void k_convt2x2_ref(const float* __restrict__ in, const float*
     }
 }
 
-extern "C" FDIT_W25B_HIDDEN
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
 void fdit_w25k_convt2x2_opt_launch(const float* in, const float* wt, const float* b,
                                    float* out, int Hi, int Wi, int Ci, int Co,
                                    cudaStream_t st) {
@@ -4317,7 +4825,7 @@ void fdit_w25k_convt2x2_opt_launch(const float* in, const float* wt, const float
                            dim3(128), const_cast<void**>(args), 0, st);
 }
 
-extern "C" FDIT_W25B_HIDDEN
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
 void fdit_w25k_convt2x2_ref_launch(const float* in, const float* wt, const float* b,
                                    float* out, int Hi, int Wi, int Ci, int Co,
                                    cudaStream_t st) {
@@ -4429,7 +4937,7 @@ static __global__ void k_convt2x2_w25k_ref(const float* __restrict__ in, const f
     }
 }
 
-extern "C" FDIT_W25B_HIDDEN
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
 void fdit_w26g_convt2x2_opt_launch(const float* in, const float* wt, const float* b,
                                    float* out, int Hi, int Wi, int Ci, int Co,
                                    cudaStream_t st) {
@@ -4439,7 +4947,7 @@ void fdit_w26g_convt2x2_opt_launch(const float* in, const float* wt, const float
                            dim3(128), const_cast<void**>(args), 0, st);
 }
 
-extern "C" FDIT_W25B_HIDDEN
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
 void fdit_w26g_convt2x2_w25k_ref_launch(const float* in, const float* wt, const float* b,
                                         float* out, int Hi, int Wi, int Ci, int Co,
                                         cudaStream_t st) {
@@ -4447,4 +4955,52 @@ void fdit_w26g_convt2x2_w25k_ref_launch(const float* in, const float* wt, const 
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_convt2x2_w25k_ref),
                            dim3(ceildiv(Co, FDIT_CONVT2X2_TN), ceildiv(Hi * Wi, FDIT_CONVT2X2_TM)),
                            dim3(16, 16), const_cast<void**>(args), 0, st);
+}
+
+/* ------------------------------------------------------------------ */
+/* FD-W27d test bridges: hidden-visibility extern "C" launchers for the */
+/* new BF16 kernels and their TF32 counterparts (zero public C ABI     */
+/* changes; nm -g never shows k_convt2x2_bf16 / k_enc_proj_bf16).      */
+/* ------------------------------------------------------------------ */
+
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void fdit_w27d_convt2x2_bf16_launch(const float* in, const float* wt, const float* b,
+                                    float* out, int Hi, int Wi, int Ci, int Co,
+                                    cudaStream_t st) {
+    const void* args[] = {&in, &wt, &b, &out, &Hi, &Wi, &Ci, &Co};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_convt2x2_bf16),
+                           dim3(ceildiv(Co, FDIT_CONVT2X2_TN), ceildiv(Hi * Wi, FDIT_CONVT2X2_TM)),
+                           dim3(128), const_cast<void**>(args), 0, st);
+}
+
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void fdit_w27d_convt2x2_tf32_launch(const float* in, const float* wt, const float* b,
+                                    float* out, int Hi, int Wi, int Ci, int Co,
+                                    cudaStream_t st) {
+    const void* args[] = {&in, &wt, &b, &out, &Hi, &Wi, &Ci, &Co};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_convt2x2),
+                           dim3(ceildiv(Co, FDIT_CONVT2X2_TN), ceildiv(Hi * Wi, FDIT_CONVT2X2_TM)),
+                           dim3(128), const_cast<void**>(args), 0, st);
+}
+
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void fdit_w27d_encproj_bf16_launch(const float* tap5, const float* tap11,
+                                   const float* w0, const float* b0,
+                                   const float* w1, const float* b1,
+                                   float* enc, int P, cudaStream_t st) {
+    const void* args[] = {&tap5, &tap11, &w0, &b0, &w1, &b1, &enc, &P};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_enc_proj_bf16),
+                           dim3(ceildiv(kDim, 64), ceildiv(P, 64)),
+                           dim3(128), const_cast<void**>(args), 0, st);
+}
+
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void fdit_w27d_encproj_tf32_launch(const float* tap5, const float* tap11,
+                                   const float* w0, const float* b0,
+                                   const float* w1, const float* b1,
+                                   float* enc, int P, cudaStream_t st) {
+    const void* args[] = {&tap5, &tap11, &w0, &b0, &w1, &b1, &enc, &P};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_enc_proj),
+                           dim3(ceildiv(kDim, 64), ceildiv(P, 64)),
+                           dim3(128), const_cast<void**>(args), 0, st);
 }
