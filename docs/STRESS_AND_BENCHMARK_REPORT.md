@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W29b Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `900b082`)
+
+MoGe-2 High-Occupancy 64-Co XOR-Swizzled Pre-Packed BF16 Conv3x3 (`k_conv3x3_bf16_co64_w16`: `__launch_bounds__(256, 2)`, `4x2` warp grid, **`21,632 B`** SMEM down from `31,040 B`, 0-way bank-conflicted XOR swizzle, `uint4` raw-BF16 weight loads straight from `arena_bf16`) — verified with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W29b (`900b082`) | MoGe-2 high-occupancy 64-Co BF16 Conv3x3 (`cuda/src/fdit_depth_moge2.cu`, `cuda/tests/test_moge2_conv3x3_co64.cpp`) | New `k_conv3x3_bf16_co64_w16` (`__launch_bounds__(256, 2)`, `4x2` warp grid, `BK=16` BF16 = `8` bf16x2 words per row, **`21,632 B`** SMEM down from `31,040 B`, mathematically 0-way bank-conflicted XOR swizzle `w ^ (hx & 4)` and `w ^ (cl & 4)`, `uint4` raw-BF16 weight loads straight from the FD-W29a `arena_bf16`, halved CTAs & halo DRAM traffic for `Co >= 64`) — **`0 B`** stack/local spills on BOTH `sm_80` (`86` regs) and `sm_120` (`90` regs); runtime opt-out `FDIT_MOGE2_CONV3X3_CO64_OFF=1` for honest same-binary ABBA |
+
+Final state: Public C ABI unchanged by this wave — rebuilt `libferrite_dit.so` **385/385** exact dynamic C ABI exports (`0` compiler warnings); live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification **75/75** PASS (`42/42` exact-integer `0.0` bit-parity across all 8 `(relu, add_res, pre_relu)` combos + tail shapes, `16/16` random-float sweep `mae <= 1e-6` / `max_abs <= 1e-5`, CUDA Graph capture/replay bit-exact, **`0 B`** VRAM leak across 3 create/infer/destroy cycles); standalone microbench vs `k_conv3x3_bf16_w16` **`1.206×`** (`74x74 256->256` `0.3599 -> 0.2985 ms`), **`1.226×`** (`148x148 128->128` `0.3271 -> 0.2669 ms`), **`1.296×`** (`296x296 64->64` `0.3679 -> 0.2839 ms`); MoGe-2 E2E ABBA warm median **29.8401 → 26.8888 ms** (**-2.95 ms**, **1.110×** over FD-W29a, **1.56×** cumulative vs pre-W27 `41.98 ms`) with `depth_cosine=1.0000000`, `normal_cosine=1.0000000`, `mask_mae=1.056e-04`.
+
+---
+
 ## Wave FD-W28h Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `099a2cb`)
 
 BEN3 Zero-Bubble Sub-80ms Completion Pack (zero-bubble async classifier head, 128-bit `float4` `k_bias_relu_vec4`, fused `k_pre_im2col_bf16`) — verified with **0 B** host/event/VRAM leak:
