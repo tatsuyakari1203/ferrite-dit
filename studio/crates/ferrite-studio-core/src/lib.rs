@@ -8,6 +8,7 @@
 
 pub mod cuda_rt;
 pub mod ffi;
+pub mod lens_match;
 pub mod pipeline;
 pub mod prompt_cache;
 pub mod qwen21_sculpt;
@@ -52,6 +53,12 @@ pub use crate::v8_skin_roi::{
     FDIT_ROI_MAX_SHAPES, ProtectedShape, SkinBlotchV8Preset, apply_skin_blotch_v8_rgb_f32,
     generate_roi_protect_mask_f32, restore_roi_chain_lock_f32, restore_roi_chain_lock_u8,
     skin_blotch_v8_config_for_preset,
+};
+
+/// Wave FD-W25i safe RAII wrappers over the FD-W25g pure-CUDA optical lens-match engines
+/// (defined in [`crate::lens_match`]).
+pub use crate::lens_match::{
+    LensMatchPreset, apply_lens_match_rgb_f32, lens_match_config_for_preset,
 };
 
 pub const STUDIO_VERSION: &str = env!("CARGO_PKG_VERSION");
