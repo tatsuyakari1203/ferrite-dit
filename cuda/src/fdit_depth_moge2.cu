@@ -481,28 +481,47 @@ __global__ void k_conv3x3(const float* __restrict__ in, const float* __restrict_
 
 /* ConvTranspose2d(k=2, s=2): out[2y+a, 2x+b] = WT_{a,b} x[y,x] where the
  * four 2x2 weight slices are DISTINCT. Weight layout [s][co][ci],
- * s = a*2 + b (row-major over output parity). */
+ * s = a*2 + b (row-major over output parity). Tiled GEMM: grid.z picks the
+ * parity slice s, grid.x tiles Co, grid.y tiles the Hi*Wi input pixels.
+ * K chunked by 16; every load walks contiguous global memory (fully
+ * coalesced). smem padded [16][17] to kill bank conflicts on sW[tx][kk].
+ * All __syncthreads() are uniform (no early returns before/inside the K
+ * loop). */
 __global__ void k_convt2x2(const float* __restrict__ in, const float* __restrict__ wt,
                            const float* __restrict__ b, float* __restrict__ out,
-                           int Po, int Hi, int Wi, int Ci, int Co) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= Po * Co) return;
-    int co = idx % Co;
-    int p = idx / Co;
-    int Wo = Wi << 1;
-    int oy = p / Wo, ox = p % Wo;
-    int iy = oy >> 1, ix = ox >> 1;
-    const float* ip = in + (iy * Wi + ix) * Ci;
-    const float* wr = wt + (static_cast<size_t>((oy & 1) * 2 + (ox & 1)) * Co + co) * Ci;
-    float acc = b ? b[co] : 0.0f;
-    const int Ci4 = Ci >> 2;
-    const float4* ip4 = reinterpret_cast<const float4*>(ip);
-    const float4* wr4 = reinterpret_cast<const float4*>(wr);
-    for (int i = 0; i < Ci4; ++i) {
-        float4 a = ip4[i], wv = wr4[i];
-        acc += a.x * wv.x + a.y * wv.y + a.z * wv.z + a.w * wv.w;
+                           int Hi, int Wi, int Ci, int Co) {
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int c0 = blockIdx.x * 16;   /* column block over Co */
+    const int m0 = blockIdx.y * 16;   /* row block over input pixels */
+    const int s = blockIdx.z;         /* output parity slice: s = a*2 + b */
+    const int a = s >> 1, b_par = s & 1;
+    const int M = Hi * Wi;
+    const int m = m0 + ty, co = c0 + tx;
+    const int cw = c0 + ty;           /* weight-tile ROW index (warp loads one row) */
+
+    __shared__ float sA[16][17], sW[16][17];   /* [m][k] and [co][k] tiles (+pad) */
+    const float* wt_s = wt + static_cast<size_t>(s) * Co * Ci;
+
+    float acc = (m < M && co < Co && b != nullptr) ? b[co] : 0.0f;
+    for (int k0 = 0; k0 < Ci; k0 += 16) {
+        /* Coalesced loads along contiguous k: input tile rows use ty, weight
+         * tile rows use ty too (each warp loads ONE weight row across tx),
+         * so every access walks a contiguous 64B segment of global memory. */
+        const int k = k0 + tx;
+        sA[ty][tx] = (m < M && k < Ci) ? in[static_cast<size_t>(m) * Ci + k] : 0.0f;
+        sW[ty][tx] = (cw < Co && k < Ci) ? wt_s[static_cast<size_t>(cw) * Ci + k] : 0.0f;
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk)
+            acc += sA[ty][kk] * sW[tx][kk];
+        __syncthreads();
     }
-    out[idx] = acc;
+    if (m < M && co < Co) {
+        const int iy = m / Wi, ix = m % Wi;
+        const int oy = (iy << 1) + a, ox = (ix << 1) + b_par;
+        const int Wo = Wi << 1;
+        out[(static_cast<size_t>(oy) * Wo + ox) * Co + co] = acc;
+    }
 }
 
 /* 2x bilinear upsample align_corners=False (NHWC). */
@@ -1227,10 +1246,10 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         int rs_ci = (i < 4) ? kCH[i] : kCH[3];   /* resampler-3 conv: 64 -> 32 */
         std::string rs = nk + "resamplers." + std::to_string(i - 1) + ".";
         if (i < 4) {
-            k_convt2x2<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+            const int hi = bh << (i - 1), wi = bw << (i - 1);
+            k_convt2x2<<<dim3(ceildiv(kCH[i], 16), ceildiv(hi * wi, 16), 4), dim3(16, 16), 0, st>>>(
                 nout[i - 1], handle->wp((rs + "0.weight").c_str()),
-                handle->wp((rs + "0.bias").c_str()), rta, pi,
-                bh << (i - 1), bw << (i - 1), kCH[i - 1], kCH[i]);
+                handle->wp((rs + "0.bias").c_str()), rta, hi, wi, kCH[i - 1], kCH[i]);
         } else {
             k_up2<<<ceildiv(pi * kCH[i - 1], 256), 256, 0, st>>>(
                 nout[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
@@ -1272,10 +1291,10 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
             int rs_ci = (i < 4) ? kCH[i] : kCH[3];   /* resampler-3 conv: 64 -> 32 */
             std::string rs = hk + ".resamplers." + std::to_string(i - 1) + ".";
             if (i < 4) {
-                k_convt2x2<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(
+                const int hi = bh << (i - 1), wi = bw << (i - 1);
+                k_convt2x2<<<dim3(ceildiv(kCH[i], 16), ceildiv(hi * wi, 16), 4), dim3(16, 16), 0, st>>>(
                     hx[i - 1], handle->wp((rs + "0.weight").c_str()),
-                    handle->wp((rs + "0.bias").c_str()), rta, pi,
-                    bh << (i - 1), bw << (i - 1), kCH[i - 1], kCH[i]);
+                    handle->wp((rs + "0.bias").c_str()), rta, hi, wi, kCH[i - 1], kCH[i]);
             } else {
                 k_up2<<<ceildiv(pi * kCH[i - 1], 256), 256, 0, st>>>(
                     hx[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
