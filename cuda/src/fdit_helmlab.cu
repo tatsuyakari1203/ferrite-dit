@@ -28,7 +28,6 @@ namespace {
 
 /* ---- helmgen GenSpace scalars (gen_params.json) ---- */
 constexpr double kGenAlpha = 0.021;
-constexpr double kGenStep = 0.05;
 constexpr double kGenAmp = 0.058;
 constexpr double kGenSigma = 0.7;
 constexpr double kGenLlo = 0.37;
@@ -690,7 +689,7 @@ __device__ __forceinline__ void hl_mul3_f(const float M[9], float r0, float r1, 
 }
 
 /* GF2 depressed-cubic transfer (closed form + one Halley step). */
-__device__ float hl_gen_transfer_f(float x, const FditHelmlabGpuConst& c) {
+static __device__ float hl_gen_transfer_f(float x, const FditHelmlabGpuConst& c) {
     const float t = x / c.genK;
     float y = 2.0f * c.genS * sinhf(asinhf(t) / 3.0f);
     const float f   = y*y*y + c.genAlpha*y - x;
@@ -701,7 +700,7 @@ __device__ float hl_gen_transfer_f(float x, const FditHelmlabGpuConst& c) {
     return y;
 }
 
-__device__ void hl_neutral_blend_f(float& c0, float& c1, float& c2) {
+static __device__ void hl_neutral_blend_f(float& c0, float& c1, float& c2) {
     const float m = (c0 + c1 + c2) / 3.0f;
     const float mx = c0 > c1 ? (c0 > c2 ? c0 : c2) : (c1 > c2 ? c1 : c2);
     const float mn = c0 < c1 ? (c0 < c2 ? c0 : c2) : (c1 < c2 ? c1 : c2);
@@ -711,7 +710,7 @@ __device__ void hl_neutral_blend_f(float& c0, float& c1, float& c2) {
     c0 += w * (m - c0); c1 += w * (m - c1); c2 += w * (m - c2);
 }
 
-__device__ float hl_gen_Lcorr_fwd_f(float L, const FditHelmlabGpuConst& c) {
+static __device__ float hl_gen_Lcorr_fwd_f(float L, const FditHelmlabGpuConst& c) {
     if (!(L >= 0.0f && L <= 1.0f)) return L;
     int j = 0;
     for (int i = 19; i >= 0; --i) { if (c.pin[i] <= L) { j = i; break; } }
@@ -720,7 +719,7 @@ __device__ float hl_gen_Lcorr_fwd_f(float L, const FditHelmlabGpuConst& c) {
     const float t = hl_clipf((L - c.pin[j]) / d, 0.0f, 1.0f);
     return c.pout[j] + t * (c.pout[j+1] - c.pout[j]);
 }
-__device__ float hl_gen_Lcorr_inv_f(float L, const FditHelmlabGpuConst& c) {
+static __device__ float hl_gen_Lcorr_inv_f(float L, const FditHelmlabGpuConst& c) {
     if (!(L >= 0.0f && L <= 1.0f)) return L;
     int j = 0;
     for (int i = 19; i >= 0; --i) { if (c.pout[i] <= L) { j = i; break; } }
@@ -731,7 +730,7 @@ __device__ float hl_gen_Lcorr_inv_f(float L, const FditHelmlabGpuConst& c) {
 }
 
 /* helmgen forward GF1-GF7 in FP32. */
-__device__ void hl_gen_fwd_f(float x, float y_in, float z, const FditHelmlabGpuConst& c,
+static __device__ void hl_gen_fwd_f(float x, float y_in, float z, const FditHelmlabGpuConst& c,
                              float& L, float& a, float& b) {
     float o0, o1, o2;
     hl_mul3_f(c.genM1, x, y_in, z, o0, o1, o2);
@@ -762,7 +761,7 @@ __device__ void hl_gen_fwd_f(float x, float y_in, float z, const FditHelmlabGpuC
 }
 
 /* helmgen inverse GI1-GI7 in FP32. */
-__device__ void hl_gen_inv_f(float L, float a, float b, const FditHelmlabGpuConst& c,
+static __device__ void hl_gen_inv_f(float L, float a, float b, const FditHelmlabGpuConst& c,
                              float& x_out, float& y_out, float& z_out) {
     float C = sqrtf(a*a + b*b + 1e-30f);
     const float Cr = powf(C, 1.0f / c.genCpw);
@@ -807,7 +806,7 @@ __device__ void hl_gen_inv_f(float L, float a, float b, const FditHelmlabGpuCons
  * scalar multiply), so exactly two sincosf evaluations seed all harmonics and
  * the remaining harmonics come from angle-add recurrences — no per-step
  * transcendentals (was ~33 trig calls/pixel; deltaE 26MP budget). */
-__device__ void hl_met_fwd_f(float x, float y_in, float z, const FditHelmlabGpuConst& c,
+static __device__ void hl_met_fwd_f(float x, float y_in, float z, const FditHelmlabGpuConst& c,
                              float& L, float& a, float& b) {
     float o0, o1, o2;
     hl_mul3_f(c.metM1, x, y_in, z, o0, o1, o2);
@@ -880,7 +879,7 @@ __device__ void hl_met_fwd_f(float x, float y_in, float z, const FditHelmlabGpuC
 }
 
 /* ΔE helmlab D1-D7 in FP32 with SL guard so out-of-domain pixels stay finite. */
-__device__ float hl_delta_e_f(float L1, float a1, float b1,
+static __device__ float hl_delta_e_f(float L1, float a1, float b1,
                               float L2, float a2, float b2,
                               const FditHelmlabGpuConst& c) {
     const float dL2 = (L1 - L2) * (L1 - L2);
