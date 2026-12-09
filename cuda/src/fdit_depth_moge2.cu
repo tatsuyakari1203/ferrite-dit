@@ -18,6 +18,7 @@
 #include "fdit_safetensors.hpp"
 
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
 
 #include <cmath>
 #include <cstdint>
@@ -1408,6 +1409,322 @@ static __global__ void k_conv3x3_bf16(const float* __restrict__ in, const float*
 #endif
 }
 
+/* ------------------------------------------------------------------ */
+/* FD-W29a — Pre-Packed BF16 Weight Conv3x3 k_conv3x3_bf16_w16: IDENTICAL */
+/* MMA math, tiling, SMEM layout and #else sm < 80 scalar fallback as   */
+/* k_conv3x3_bf16 above, EXCEPT the weight staging reads RAW BF16 from  */
+/* the load-time arena (uint2 fast path / scalar uint16 pair tail ->    */
+/* ZERO moge2_pack_bf16x2 conversions and HALF the weight DRAM traffic).*/
+/* Static __global__ at FILE scope: nm -g never shows the kernel name.  */
+/* ------------------------------------------------------------------ */
+static __global__ void k_conv3x3_bf16_w16(const float* __restrict__ in, const __nv_bfloat16* __restrict__ w_bf16,
+                                          const float* __restrict__ b, const float* __restrict__ res,
+                                          float* __restrict__ out, int P, int Hh, int Ww, int Ci, int Co,
+                                          int relu, int add_res, int pre_relu) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int tid = threadIdx.x;              /* 0..127 (dim3(128)) */
+    const int warp_id = tid >> 5;             /* 0..3 */
+    const int lane = tid & 31;
+    const int group = lane >> 2;              /* 0..7 */
+    const int t4 = lane & 3;                  /* 0..3 */
+    const int co0 = blockIdx.x * 32;          /* output-channel tile base   */
+    const int x0  = blockIdx.y * 8;           /* tile origin (x)             */
+    const int y0  = blockIdx.z * 8;           /* tile origin (y)             */
+
+    /* BF16x2-bit halo tile (+pad): [hy][hx][word], hy/hx in [0,10), word in
+     * [0,16) covering 32 BF16 elements per row. Weights: [cl][ky*3+kx][word].
+     * Both stride-20 uint32 layouts are conflict-free for the fragment reads
+     * below. Total static SMEM = 8,000 B + 23,040 B = 31,040 B (IDENTICAL to
+     * k_conv3x3_bf16). */
+    __shared__ uint32_t sIn[10][10][20];
+    __shared__ uint32_t sW[32][9][20];
+
+    /* Warp ownership: thread owns two pixels p0 = p_base+group and
+     * p1 = p0+8 across ALL 32 output channels (ni = 0..3 MMA-N tiles). */
+    const int p_base = warp_id * 16;
+    const int p0 = p_base + group;
+    const int py0 = p0 >> 3, px0 = p0 & 7;
+    const int p1 = p0 + 8;
+    const int py1 = p1 >> 3, px1 = p1 & 7;
+    const int Y0 = y0 + py0, X0 = x0 + px0;
+    const int Y1 = y0 + py1, X1 = x0 + px1;
+
+    /* ONLY 16 FP32 accumulator registers per thread. */
+    float acc[4][4];
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        const int cB = co0 + ni * 8 + t4 * 2;
+        const float v0 = (b != nullptr && cB < Co) ? b[cB] : 0.0f;
+        const float v1 = (b != nullptr && cB + 1 < Co) ? b[cB + 1] : 0.0f;
+        acc[ni][0] = v0; acc[ni][1] = v1;   /* pixel p0 fragment rows */
+        acc[ni][2] = v0; acc[ni][3] = v1;   /* pixel p1 fragment rows (same channels) */
+    }
+
+    for (int k0 = 0; k0 < Ci; k0 += 32) {
+        /* Stage the replicate-padded halo ONCE per K-chunk: 10*10*32 BF16
+         * elements = 1600 bf16x2 words over 128 threads with pre_relu fused
+         * and moge2_pack_bf16x2 applied exactly once per element pair on
+         * load (the INPUT is still FP32 -- only the weights are pre-packed). */
+        if ((Ci & 3) == 0 && k0 + 31 < Ci) {
+            for (int i = tid; i < 800; i += 128) {   /* 800 float4 quads */
+                const int hy = i / 80;
+                const int rem = i - hy * 80;
+                const int hx = rem >> 3;
+                const int kq = rem & 7;
+                int gy = y0 + hy - 1; gy = (gy < 0) ? 0 : ((gy >= Hh) ? Hh - 1 : gy);
+                int gx = x0 + hx - 1; gx = (gx < 0) ? 0 : ((gx >= Ww) ? Ww - 1 : gx);
+                const float* rowp = in + static_cast<size_t>(gy) * Ww * Ci
+                                      + static_cast<size_t>(gx) * Ci + k0 + kq * 4;
+                float4 v;
+                if ((reinterpret_cast<uintptr_t>(rowp) & 15u) == 0) {
+                    v = *reinterpret_cast<const float4*>(rowp);
+                } else {
+                    v.x = rowp[0]; v.y = rowp[1]; v.z = rowp[2]; v.w = rowp[3];
+                }
+                if (pre_relu) {
+                    if (v.x < 0.0f) v.x = 0.0f;
+                    if (v.y < 0.0f) v.y = 0.0f;
+                    if (v.z < 0.0f) v.z = 0.0f;
+                    if (v.w < 0.0f) v.w = 0.0f;
+                }
+                sIn[hy][hx][kq * 2 + 0] = moge2_pack_bf16x2(v.x, v.y);
+                sIn[hy][hx][kq * 2 + 1] = moge2_pack_bf16x2(v.z, v.w);
+            }
+        } else {
+            for (int i = tid; i < 1600; i += 128) {
+                const int hy = i / 160;
+                const int rem = i - hy * 160;
+                const int hx = rem >> 4;
+                const int kw = rem & 15;
+                int gy = y0 + hy - 1; gy = (gy < 0) ? 0 : ((gy >= Hh) ? Hh - 1 : gy);
+                int gx = x0 + hx - 1; gx = (gx < 0) ? 0 : ((gx >= Ww) ? Ww - 1 : gx);
+                const int k_lo = k0 + kw * 2, k_hi = k_lo + 1;
+                float vlo = (k_lo < Ci) ? in[static_cast<size_t>(gy) * Ww * Ci
+                                             + static_cast<size_t>(gx) * Ci + k_lo] : 0.0f;
+                float vhi = (k_hi < Ci) ? in[static_cast<size_t>(gy) * Ww * Ci
+                                             + static_cast<size_t>(gx) * Ci + k_hi] : 0.0f;
+                if (pre_relu) {
+                    if (vlo < 0.0f) vlo = 0.0f;
+                    if (vhi < 0.0f) vhi = 0.0f;
+                }
+                sIn[hy][hx][kw] = moge2_pack_bf16x2(vlo, vhi);
+            }
+        }
+        /* FD-W29a: stage PRE-PACKED weights once per K-chunk: RAW BF16 read
+         * straight from the arena -- uint2 fast path (4 BF16 = 2 bf16x2
+         * words, ZERO moge2_pack_bf16x2) when Ci is a multiple of 4 and the
+         * row base is 8-byte aligned, scalar uint16 pair tail otherwise.
+         * Weight layout OHWI: w[(co*9 + ky*3+kx)*Ci + ci]. */
+        if ((Ci & 3) == 0 && k0 + 31 < Ci) {
+            for (int i = tid; i < 2304; i += 128) {   /* 2304 uint2 quads */
+                const int cl = i / 72;
+                const int rem = i - cl * 72;
+                const int slice = rem >> 3;
+                const int kq = rem & 7;
+                const int cog = co0 + cl;
+                uint32_t q0 = 0u, q1 = 0u;
+                if (cog < Co) {
+                    const __nv_bfloat16* rowp = w_bf16 + static_cast<size_t>(cog) * 9 * Ci
+                                                + static_cast<size_t>(slice) * Ci + k0 + kq * 4;
+                    if ((reinterpret_cast<uintptr_t>(rowp) & 7u) == 0) {
+                        const uint2 v = *reinterpret_cast<const uint2*>(rowp);
+                        q0 = v.x;   /* elements (e0,e1) already packed bf16x2 */
+                        q1 = v.y;   /* elements (e2,e3) already packed bf16x2 */
+                    } else {
+                        q0 = static_cast<uint32_t>(__bfloat16_as_ushort(rowp[0]))
+                           | (static_cast<uint32_t>(__bfloat16_as_ushort(rowp[1])) << 16);
+                        q1 = static_cast<uint32_t>(__bfloat16_as_ushort(rowp[2]))
+                           | (static_cast<uint32_t>(__bfloat16_as_ushort(rowp[3])) << 16);
+                    }
+                }
+                sW[cl][slice][kq * 2 + 0] = q0;
+                sW[cl][slice][kq * 2 + 1] = q1;
+            }
+        } else {
+            for (int i = tid; i < 4608; i += 128) {
+                const int cl = i / 144;
+                const int rem = i - cl * 144;
+                const int slice = rem >> 4;
+                const int kw = rem & 15;
+                const int cog = co0 + cl;
+                const int k_lo = k0 + kw * 2, k_hi = k_lo + 1;
+                uint32_t pw = 0u;
+                if (cog < Co) {
+                    const __nv_bfloat16* wrow = w_bf16 + static_cast<size_t>(cog) * 9 * Ci
+                                              + static_cast<size_t>(slice) * Ci;
+                    const uint32_t wlo = (k_lo < Ci)
+                        ? static_cast<uint32_t>(__bfloat16_as_ushort(wrow[k_lo])) : 0u;
+                    const uint32_t whi = (k_hi < Ci)
+                        ? static_cast<uint32_t>(__bfloat16_as_ushort(wrow[k_hi])) : 0u;
+                    pw = wlo | (whi << 16);
+                }
+                sW[cl][slice][kw] = pw;
+            }
+        }
+        __syncthreads();
+
+        /* Implicit GEMM: each staged halo pixel feeds up to 9 stencil taps x
+         * four MMA-N tiles of 8 output channels. A fragments are hoisted ONCE
+         * across ni=0..3. kk steps by 8 WORDS (= 16 BF16 elements per
+         * m16n8k16 MMA) over the 16 staged words per row. */
+        #pragma unroll
+        for (int ky = 0; ky < 3; ++ky) {
+            #pragma unroll
+            for (int kx = 0; kx < 3; ++kx) {
+                const int slice = ky * 3 + kx;
+                #pragma unroll
+                for (int kk = 0; kk < 16; kk += 8) {
+                    const uint32_t a0 = sIn[py0 + ky][px0 + kx][kk + t4];
+                    const uint32_t a1 = sIn[py1 + ky][px1 + kx][kk + t4];
+                    const uint32_t a2 = sIn[py0 + ky][px0 + kx][kk + t4 + 4];
+                    const uint32_t a3 = sIn[py1 + ky][px1 + kx][kk + t4 + 4];
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        const uint32_t b0 = sW[ni * 8 + group][slice][kk + t4];
+                        const uint32_t b1 = sW[ni * 8 + group][slice][kk + t4 + 4];
+                        float d0 = acc[ni][0], d1 = acc[ni][1];
+                        float d2 = acc[ni][2], d3 = acc[ni][3];
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                        acc[ni][0] = d0; acc[ni][1] = d1;
+                        acc[ni][2] = d2; acc[ni][3] = d3;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    /* Epilogue: lane owns (pixel p0, col t4*2..+1) and the +8-pixel twin --
+     * EXACT same bounds-checked loop as k_conv3x3_bf16. */
+    const bool valid0 = (Y0 < Hh && X0 < Ww && Y0 * Ww + X0 < P);
+    const bool valid1 = (Y1 < Hh && X1 < Ww && Y1 * Ww + X1 < P);
+    const size_t base0 = static_cast<size_t>(Y0) * Ww * Co + static_cast<size_t>(X0) * Co;
+    const size_t base1 = static_cast<size_t>(Y1) * Ww * Co + static_cast<size_t>(X1) * Co;
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        const int c0e = co0 + ni * 8 + t4 * 2;
+        const int c1e = c0e + 1;
+        if (valid0) {
+            if (c0e < Co) {
+                float v = acc[ni][0];
+                if (relu && v < 0.0f) v = 0.0f;
+                if (add_res && res) v += res[base0 + c0e];
+                out[base0 + c0e] = v;
+            }
+            if (c1e < Co) {
+                float v = acc[ni][1];
+                if (relu && v < 0.0f) v = 0.0f;
+                if (add_res && res) v += res[base0 + c1e];
+                out[base0 + c1e] = v;
+            }
+        }
+        if (valid1) {
+            if (c0e < Co) {
+                float v = acc[ni][2];
+                if (relu && v < 0.0f) v = 0.0f;
+                if (add_res && res) v += res[base1 + c0e];
+                out[base1 + c0e] = v;
+            }
+            if (c1e < Co) {
+                float v = acc[ni][3];
+                if (relu && v < 0.0f) v = 0.0f;
+                if (add_res && res) v += res[base1 + c1e];
+                out[base1 + c1e] = v;
+            }
+        }
+    }
+#else
+    /* FP32 CUDA-core fallback for sm < 80: IDENTICAL to the k_conv3x3_bf16
+     * fallback -- same halo-tiled geometry over the dim3(128) block; each
+     * thread owns one pixel of the 8x8 patch x 16 output channels with
+     * 16 register accumulators; weights are read RAW BF16 and widened with
+     * __bfloat162float (fully unrolled constant indices -> STACK:0 /
+     * LOCAL:0). */
+    const int tid = threadIdx.x;              /* 0..127 */
+    const int co0 = blockIdx.x * 32;          /* output-channel tile base   */
+    const int x0  = blockIdx.y * 8;           /* tile origin (x)             */
+    const int y0  = blockIdx.z * 8;           /* tile origin (y)             */
+
+    __shared__ float sIn[10][10][17];
+    __shared__ float sW[32][9][17];
+
+    const int p_local = tid & 63;             /* 0..63: pixel in the 8x8 patch */
+    const int py = p_local >> 3, px = p_local & 7;
+    const int cob = (tid >> 6) * 16;          /* 0 or 16: output-channel strip */
+    const int Y = y0 + py, X = x0 + px;
+    const bool valid = (Y < Hh && X < Ww && (Y * Ww + X) < P);
+
+    float acc[16];
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int cog = co0 + cob + j;
+        acc[j] = (valid && cog < Co && b != nullptr) ? b[cog] : 0.0f;
+    }
+
+    for (int k0 = 0; k0 < Ci; k0 += 16) {
+        for (int i = tid; i < 1600; i += 128) {
+            const int hy = i / 160;
+            const int rem = i - hy * 160;
+            const int hx = rem >> 4;
+            const int k = rem & 15;
+            int gy = y0 + hy - 1; gy = (gy < 0) ? 0 : ((gy >= Hh) ? Hh - 1 : gy);
+            int gx = x0 + hx - 1; gx = (gx < 0) ? 0 : ((gx >= Ww) ? Ww - 1 : gx);
+            const int kk = k0 + k;
+            float av = (kk < Ci) ? in[static_cast<size_t>(gy) * Ww * Ci
+                                      + static_cast<size_t>(gx) * Ci + kk] : 0.0f;
+            if (pre_relu && av < 0.0f) av = 0.0f;
+            sIn[hy][hx][k] = av;
+        }
+        for (int i = tid; i < 4608; i += 128) {
+            const int cl = i / 144;
+            const int rem = i - cl * 144;
+            const int slice = rem >> 4;
+            const int k = rem & 15;
+            const int cog = co0 + cl;
+            const int kk = k0 + k;
+            sW[cl][slice][k] = (cog < Co && kk < Ci)
+                ? __bfloat162float(w_bf16[static_cast<size_t>(cog) * 9 * Ci
+                                          + static_cast<size_t>(slice) * Ci + kk])
+                : 0.0f;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int ky = 0; ky < 3; ++ky) {
+            #pragma unroll
+            for (int kx = 0; kx < 3; ++kx) {
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    const float av = sIn[py + ky][px + kx][k];
+                    #pragma unroll
+                    for (int j = 0; j < 16; ++j)
+                        acc[j] = fmaf(av, sW[cob + j][ky * 3 + kx][k], acc[j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid) {
+        const size_t base_idx = static_cast<size_t>(Y) * Ww * Co + static_cast<size_t>(X) * Co;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int cog = co0 + cob + j;
+            if (cog < Co) {
+                float v = acc[j];
+                if (relu && v < 0.0f) v = 0.0f;
+                if (add_res && res) v += res[base_idx + cog];
+                out[base_idx + cog] = v;
+            }
+        }
+    }
+#endif
+}
+
 /* FD-W25b/FD-W27c: launch the selected Conv3x3 kernel through cudaLaunchKernel
  * so nvcc emits NO device stub T symbol carrying the kernel name -- the
  * <<<>>> syntax would leak __device_stub__... into nm -g --defined-only.
@@ -1416,7 +1733,17 @@ static __global__ void k_conv3x3_bf16(const float* __restrict__ in, const float*
 static inline void launch_k_conv3x3(const float* in, const float* w, const float* b,
                                     const float* res, float* out, int P, int Hh, int Ww,
                                     int Ci, int Co, int relu, int add_res, int pre_relu,
-                                    dim3 grid, cudaStream_t st, bool use_tf32 = false) {
+                                    dim3 grid, cudaStream_t st, bool use_tf32 = false,
+                                    const __nv_bfloat16* w_bf16 = nullptr) {
+    /* FD-W29a: pre-packed BF16 weight fast path -- raw-BF16 kernel when the
+     * caller supplies an arena pointer and TF32 is not selected. */
+    if (!use_tf32 && w_bf16 != nullptr) {
+        void* args[] = {(void*)&in, (void*)&w_bf16, (void*)&b, (void*)&res, (void*)&out,
+                        (void*)&P, (void*)&Hh, (void*)&Ww, (void*)&Ci, (void*)&Co,
+                        (void*)&relu, (void*)&add_res, (void*)&pre_relu};
+        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_w16), grid, dim3(128), args, 0, st);
+        return;
+    }
     void* args[] = {(void*)&in, (void*)&w, (void*)&b, (void*)&res, (void*)&out,
                     (void*)&P, (void*)&Hh, (void*)&Ww, (void*)&Ci, (void*)&Co,
                     (void*)&relu, (void*)&add_res, (void*)&pre_relu};
@@ -1918,6 +2245,253 @@ static __global__ void k_convt2x2_bf16(const float* __restrict__ in, const float
 #endif
 }
 
+/* ------------------------------------------------------------------ */
+/* FD-W29a — Pre-Packed BF16 Weight ConvTranspose2x2 k_convt2x2_bf16_w16: */
+/* IDENTICAL MMA math, tiling, SMEM layout and #else sm < 80 scalar      */
+/* fallback as k_convt2x2_bf16 above, EXCEPT the weight staging reads    */
+/* RAW BF16 from the load-time arena (ONE uint4 load = 4 pre-packed      */
+/* bf16x2 words per thread per parity slice -> ZERO moge2_pack_bf16x2    */
+/* conversions and HALF the weight DRAM traffic). Static __global__ at   */
+/* FILE scope: nm -g never shows the kernel name.                        */
+/* ------------------------------------------------------------------ */
+static __global__ void k_convt2x2_bf16_w16(const float* __restrict__ in, const __nv_bfloat16* __restrict__ wt_bf16,
+                                           const float* __restrict__ b, float* __restrict__ out,
+                                           int Hi, int Wi, int Ci, int Co) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int tid = threadIdx.x;               /* 0..127 (dim3(128)) */
+    const int s = tid >> 5;                    /* parity slice owned by this warp */
+    const int a = s >> 1, b_par = s & 1;
+    const int lane = tid & 31;
+    const int group = lane >> 2;               /* 0..7 */
+    const int t4 = lane & 3;                   /* 0..3 */
+    const int c0 = blockIdx.x * FDIT_CONVT2X2_TN;   /* column block over Co */
+    const int m0 = blockIdx.y * FDIT_CONVT2X2_TM;   /* row block over input pixels */
+    const int M = Hi * Wi;
+
+    /* Pre-packed BF16x2 words, stride-20 uint32 -> 0-way bank conflicts.
+     * Total static SMEM = 2,560 B + 10,240 B = 12,800 B (identical to
+     * k_convt2x2_bf16). */
+    __shared__ uint32_t sA[FDIT_CONVT2X2_TM][20];      /* [m][k-word], shared by ALL 4 warps */
+    __shared__ uint32_t sW[4][FDIT_CONVT2X2_TN][20];   /* [parity][co][k-word] */
+
+    /* 32 FP32 accumulator registers: mi covers two 16-row MMA-M tiles over
+     * the 32-pixel block, ni covers four 8-col MMA-N tiles over the
+     * 32-channel block. All indices constant after unrolling -> STACK:0 /
+     * LOCAL:0. Fragment rows are group and group+8 (same channels). */
+    float acc[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int cB = c0 + ni * 8 + t4 * 2;
+            const float v0 = (b != nullptr && cB < Co) ? b[cB] : 0.0f;
+            const float v1 = (b != nullptr && cB + 1 < Co) ? b[cB + 1] : 0.0f;
+            acc[mi][ni][0] = v0; acc[mi][ni][1] = v1;   /* fragment row group   */
+            acc[mi][ni][2] = v0; acc[mi][ni][3] = v1;   /* fragment row group +8 */
+        }
+
+    /* Cooperative load geometry: lr = tid>>2 in 0..31 (tile row), lword =
+     * (tid&3)*4 in {0,4,8,12} uint32 words -> gk = k0 + lword*2 =
+     * k0 + (tid&3)*8: 8 elements per thread. The INPUT is still FP32 (two
+     * float4 loads -> 4 packed words); the WEIGHTS are raw BF16 (ONE uint4
+     * load = exactly the 4 pre-packed words). */
+    const int lr = tid >> 2;
+    const int lword = (tid & 3) * 4;
+
+    for (int k0 = 0; k0 < Ci; k0 += FDIT_CONVT2X2_TK_BF16) {
+        const int gk = k0 + lword * 2;
+        const int m = m0 + lr;
+        const bool row_ok = (m < M);
+        const float* in_row = in + static_cast<size_t>(m) * Ci;
+        if ((Ci & 3) == 0 && row_ok && gk + 7 < Ci &&
+            (reinterpret_cast<uintptr_t>(in_row + gk) & 15u) == 0u) {
+            const float4 v0 = *reinterpret_cast<const float4*>(in_row + gk);
+            const float4 v1 = *reinterpret_cast<const float4*>(in_row + gk + 4);
+            sA[lr][lword + 0] = moge2_pack_bf16x2(v0.x, v0.y);
+            sA[lr][lword + 1] = moge2_pack_bf16x2(v0.z, v0.w);
+            sA[lr][lword + 2] = moge2_pack_bf16x2(v1.x, v1.y);
+            sA[lr][lword + 3] = moge2_pack_bf16x2(v1.z, v1.w);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int k_lo = gk + 2 * j, k_hi = k_lo + 1;
+                const float vlo = (row_ok && k_lo < Ci) ? in_row[k_lo] : 0.0f;
+                const float vhi = (row_ok && k_hi < Ci) ? in_row[k_hi] : 0.0f;
+                sA[lr][lword + j] = moge2_pack_bf16x2(vlo, vhi);
+            }
+        }
+        /* FD-W29a: RAW BF16 weight staging -- ONE uint4 load per parity slice
+         * delivers exactly the 4 pre-packed bf16x2 words (elements gk..gk+7,
+         * little-endian pair layout identical to moge2_pack_bf16x2), ZERO
+         * conversions; scalar uint16 pair tail otherwise. Weight layout
+         * [s][co][ci]. */
+        #pragma unroll
+        for (int ws = 0; ws < 4; ++ws) {
+            const __nv_bfloat16* wt_s = wt_bf16 + static_cast<size_t>(ws) * Co * Ci;
+            const int cw = c0 + lr;                    /* weight-tile ROW index */
+            const __nv_bfloat16* w_row = wt_s + static_cast<size_t>(cw) * Ci;
+            if ((Ci & 7) == 0 && cw < Co && gk + 7 < Ci &&
+                (reinterpret_cast<uintptr_t>(w_row + gk) & 15u) == 0u) {
+                const uint4 v = *reinterpret_cast<const uint4*>(w_row + gk);
+                sW[ws][lr][lword + 0] = v.x;
+                sW[ws][lr][lword + 1] = v.y;
+                sW[ws][lr][lword + 2] = v.z;
+                sW[ws][lr][lword + 3] = v.w;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int k_lo = gk + 2 * j, k_hi = k_lo + 1;
+                    const uint32_t vlo = (cw < Co && k_lo < Ci)
+                        ? static_cast<uint32_t>(__bfloat16_as_ushort(w_row[k_lo])) : 0u;
+                    const uint32_t vhi = (cw < Co && k_hi < Ci)
+                        ? static_cast<uint32_t>(__bfloat16_as_ushort(w_row[k_hi])) : 0u;
+                    sW[ws][lr][lword + j] = vlo | (vhi << 16);
+                }
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < FDIT_CONVT2X2_TK_BF16 / 2; kk += 8) {
+            /* Two m16n8k16 k-steps of 8 uint32 words (= 16 BF16 elements)
+             * each. A bf16x2 word replaces one TF32 word, so the SMEM
+             * indices are IDENTICAL to k_convt2x2_bf16: af[mi][0..3] =
+             * (row,k), (row+8,k), (row,k+4), (row+8,k+4) in WORD units and
+             * bf[ni][0..1] = (col,k), (col,k+4) -- hoisted out of the
+             * mi/ni loop so each of the 8 mma ops reuses them. */
+            uint32_t af[2][4], bf[4][2];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int row0 = mi * 16;
+                af[mi][0] = sA[row0 + group    ][kk + t4    ];
+                af[mi][1] = sA[row0 + group + 8][kk + t4    ];
+                af[mi][2] = sA[row0 + group    ][kk + t4 + 4];
+                af[mi][3] = sA[row0 + group + 8][kk + t4 + 4];
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                bf[ni][0] = sW[s][ni * 8 + group][kk + t4    ];
+                bf[ni][1] = sW[s][ni * 8 + group][kk + t4 + 4];
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    float d0 = acc[mi][ni][0], d1 = acc[mi][ni][1];
+                    float d2 = acc[mi][ni][2], d3 = acc[mi][ni][3];
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                        : "r"(af[mi][0]), "r"(af[mi][1]), "r"(af[mi][2]), "r"(af[mi][3]),
+                          "r"(bf[ni][0]), "r"(bf[ni][1]));
+                    acc[mi][ni][0] = d0; acc[mi][ni][1] = d1;
+                    acc[mi][ni][2] = d2; acc[mi][ni][3] = d3;
+                }
+            }
+        }
+        __syncthreads();   /* before the next K-chunk overwrites sA/sW */
+    }
+
+    /* Epilogue: warp s owns parity (a, b_par); fragment rows are group and
+     * group+8 within each 16-row MMA-M tile. EXACT same scatter loop as
+     * k_convt2x2_bf16 to the disjoint output positions
+     * out[(2y+a)*(2Wi) + (2x+b)][co]. */
+    const int Wo = Wi << 1;
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            const int r = m0 + mi * 16 + group + rr * 8;
+            if (r >= M) continue;
+            const int iy = r / Wi, ix = r % Wi;
+            const int oy = (iy << 1) + a, ox = (ix << 1) + b_par;
+            const size_t out_base = (static_cast<size_t>(oy) * Wo + ox) * Co;
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int cB = c0 + ni * 8 + t4 * 2;
+                if (cB < Co)     out[out_base + cB]     = acc[mi][ni][rr * 2    ];
+                if (cB + 1 < Co) out[out_base + cB + 1] = acc[mi][ni][rr * 2 + 1];
+            }
+        }
+    }
+#else /* sm < 80: identical scalar FP32 fallback to k_convt2x2_bf16 */
+    const int tid = threadIdx.x;               /* 0..127 (dim3(128)) */
+    const int s = tid >> 5;                    /* parity owned by this warp */
+    const int lane = tid & 31;
+    const int ty = lane >> 3;                  /* 0..3 */
+    const int tx = lane & 7;                   /* 0..7 */
+    const int c0 = blockIdx.x * FDIT_CONVT2X2_TN;
+    const int m0 = blockIdx.y * FDIT_CONVT2X2_TM;
+    const int M = Hi * Wi;
+
+    __shared__ float sAf[FDIT_CONVT2X2_TM][FDIT_CONVT2X2_TK + 1];
+    __shared__ float sWf[4][FDIT_CONVT2X2_TN][FDIT_CONVT2X2_TK + 1];
+
+    /* 32 register accumulators: rows ty + ri*4 (ri 0..7), cols tx + ci*8
+     * (ci 0..3) -> full 32x32 tile per warp with constant indices. */
+    float acc[8][4];
+    #pragma unroll
+    for (int ri = 0; ri < 8; ++ri)
+        #pragma unroll
+        for (int ci = 0; ci < 4; ++ci) {
+            const int co = c0 + tx + ci * 8;
+            acc[ri][ci] = (co < Co && b != nullptr) ? b[co] : 0.0f;
+        }
+
+    const int lr = tid >> 2;
+    const int lc = (tid & 3) * 4;
+    for (int k0 = 0; k0 < Ci; k0 += FDIT_CONVT2X2_TK) {
+        const int m = m0 + lr;
+        const bool row_ok = (m < M);
+        const float* in_row = in + static_cast<size_t>(m) * Ci;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int gk = k0 + lc + j;
+            sAf[lr][lc + j] = (row_ok && gk < Ci) ? in_row[gk] : 0.0f;
+        }
+        #pragma unroll
+        for (int ws = 0; ws < 4; ++ws) {
+            const __nv_bfloat16* wt_s = wt_bf16 + static_cast<size_t>(ws) * Co * Ci;
+            const int cw = c0 + lr;
+            const __nv_bfloat16* w_row = wt_s + static_cast<size_t>(cw) * Ci;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int gk = k0 + lc + j;
+                sWf[ws][lr][lc + j] = (cw < Co && gk < Ci) ? __bfloat162float(w_row[gk]) : 0.0f;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < FDIT_CONVT2X2_TK; ++kk) {
+            #pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+                const float av = sAf[ty + ri * 4][kk];
+                #pragma unroll
+                for (int ci = 0; ci < 4; ++ci)
+                    acc[ri][ci] += av * sWf[s][tx + ci * 8][kk];
+            }
+        }
+        __syncthreads();
+    }
+
+    const int a = s >> 1, b_par = s & 1;
+    const int Wo = Wi << 1;
+    #pragma unroll
+    for (int ri = 0; ri < 8; ++ri) {
+        const int m = m0 + ty + ri * 4;
+        if (m >= M) continue;
+        const int iy = m / Wi, ix = m % Wi;
+        const int oy = (iy << 1) + a, ox = (ix << 1) + b_par;
+        #pragma unroll
+        for (int ci = 0; ci < 4; ++ci) {
+            const int co = c0 + tx + ci * 8;
+            if (co < Co)
+                out[(static_cast<size_t>(oy) * Wo + ox) * Co + co] = acc[ri][ci];
+        }
+    }
+#endif
+}
+
 /* FD-W26g: launch k_convt2x2 through cudaLaunchKernel so nvcc emits NO device
  * stub T symbol carrying the kernel name -- the <<<>>> syntax would leak
  * __device_stub__...k_convt2x2... into nm -g --defined-only. */
@@ -1925,7 +2499,16 @@ static __global__ void k_convt2x2_bf16(const float* __restrict__ in, const float
  * otherwise the BF16 m16n8k16 kernel k_convt2x2_bf16 is launched. */
 static inline void launch_k_convt2x2(const float* in, const float* wt, const float* b,
                                      float* out, int Hi, int Wi, int Ci, int Co,
-                                     dim3 grid, cudaStream_t st, bool use_tf32 = false) {
+                                     dim3 grid, cudaStream_t st, bool use_tf32 = false,
+                                     const __nv_bfloat16* wt_bf16 = nullptr) {
+    /* FD-W29a: pre-packed BF16 weight fast path -- raw-BF16 kernel when the
+     * caller supplies an arena pointer and TF32 is not selected. */
+    if (!use_tf32 && wt_bf16 != nullptr) {
+        void* args[] = {(void*)&in, (void*)&wt_bf16, (void*)&b, (void*)&out,
+                        (void*)&Hi, (void*)&Wi, (void*)&Ci, (void*)&Co};
+        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_convt2x2_bf16_w16), grid, dim3(128), args, 0, st);
+        return;
+    }
     void* args[] = {(void*)&in, (void*)&wt, (void*)&b, (void*)&out,
                     (void*)&Hi, (void*)&Wi, (void*)&Ci, (void*)&Co};
     const void* kern = use_tf32 ? reinterpret_cast<const void*>(k_convt2x2)
@@ -1969,6 +2552,11 @@ struct GemmSpec {
     int M, N, K;
     int ldc;              /* output row stride            */
     int mode;             /* 0 bias | 1 gelu | 2 ls_res | 3 res | 4 relu */
+    /* FD-W29a: LAST field -- pre-packed BF16 weight pointer (load-time arena).
+     * Default nullptr keeps EVERY existing aggregate initializer
+     * GemmSpec{A, W, bias, res, gamma, M, N, K, ldc, mode} compiling
+     * unchanged; k_gemm_bf16 reads raw uint4 BF16 words from it when set. */
+    const __nv_bfloat16* W_bf16 = nullptr;
 };
 
 /* Shared epilogue: ALL five modes, nullable bias/gamma/res, size_t row
@@ -2081,30 +2669,64 @@ __device__ __forceinline__ void gemm_load_tile_bf16(const GemmSpec& s, int m0, i
             As[lrow][lword + j] = moge2_pack_bf16x2(vlo, vhi);
         }
     }
-    const float* w_ptr = s.W + static_cast<size_t>(gn) * s.K + gk;
-    if ((s.K & 3) == 0 && gn < s.N && gk + 15 < s.K &&
-        (reinterpret_cast<uintptr_t>(w_ptr) & 15u) == 0u) {
-        const float4 v0 = *reinterpret_cast<const float4*>(w_ptr);
-        const float4 v1 = *reinterpret_cast<const float4*>(w_ptr + 4);
-        const float4 v2 = *reinterpret_cast<const float4*>(w_ptr + 8);
-        const float4 v3 = *reinterpret_cast<const float4*>(w_ptr + 12);
-        Ws[lrow][lword + 0] = moge2_pack_bf16x2(v0.x, v0.y);
-        Ws[lrow][lword + 1] = moge2_pack_bf16x2(v0.z, v0.w);
-        Ws[lrow][lword + 2] = moge2_pack_bf16x2(v1.x, v1.y);
-        Ws[lrow][lword + 3] = moge2_pack_bf16x2(v1.z, v1.w);
-        Ws[lrow][lword + 4] = moge2_pack_bf16x2(v2.x, v2.y);
-        Ws[lrow][lword + 5] = moge2_pack_bf16x2(v2.z, v2.w);
-        Ws[lrow][lword + 6] = moge2_pack_bf16x2(v3.x, v3.y);
-        Ws[lrow][lword + 7] = moge2_pack_bf16x2(v3.z, v3.w);
+    /* FD-W29a: pre-packed BF16 weight fast path -- TWO uint4 loads (8 uint32
+     * words = 16 BF16 elements, ZERO moge2_pack_bf16x2) straight from the
+     * load-time arena when K is a multiple of 8, the row is in bounds and the
+     * base is 16-byte aligned; scalar uint16 pair fallback otherwise. With
+     * s.W_bf16 == nullptr the untouched FP32 s.W path below runs verbatim. */
+    if (s.W_bf16 != nullptr) {
+        const __nv_bfloat16* w16_ptr = s.W_bf16 + static_cast<size_t>(gn) * s.K + gk;
+        if ((s.K & 7) == 0 && gn < s.N && gk + 15 < s.K &&
+            (reinterpret_cast<uintptr_t>(w16_ptr) & 15u) == 0u) {
+            const uint4 v0 = *reinterpret_cast<const uint4*>(w16_ptr);
+            const uint4 v1 = *reinterpret_cast<const uint4*>(w16_ptr + 8);
+            Ws[lrow][lword + 0] = v0.x;
+            Ws[lrow][lword + 1] = v0.y;
+            Ws[lrow][lword + 2] = v0.z;
+            Ws[lrow][lword + 3] = v0.w;
+            Ws[lrow][lword + 4] = v1.x;
+            Ws[lrow][lword + 5] = v1.y;
+            Ws[lrow][lword + 6] = v1.z;
+            Ws[lrow][lword + 7] = v1.w;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int k_lo = gk + 2 * j, k_hi = k_lo + 1;
+                const uint32_t vlo = (gn < s.N && k_lo < s.K)
+                    ? static_cast<uint32_t>(__bfloat16_as_ushort(
+                          s.W_bf16[static_cast<size_t>(gn) * s.K + k_lo])) : 0u;
+                const uint32_t vhi = (gn < s.N && k_hi < s.K)
+                    ? static_cast<uint32_t>(__bfloat16_as_ushort(
+                          s.W_bf16[static_cast<size_t>(gn) * s.K + k_hi])) : 0u;
+                Ws[lrow][lword + j] = vlo | (vhi << 16);
+            }
+        }
     } else {
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int k_lo = gk + 2 * j, k_hi = k_lo + 1;
-            const float vlo = (gn < s.N && k_lo < s.K)
-                ? s.W[static_cast<size_t>(gn) * s.K + k_lo] : 0.0f;
-            const float vhi = (gn < s.N && k_hi < s.K)
-                ? s.W[static_cast<size_t>(gn) * s.K + k_hi] : 0.0f;
-            Ws[lrow][lword + j] = moge2_pack_bf16x2(vlo, vhi);
+        const float* w_ptr = s.W + static_cast<size_t>(gn) * s.K + gk;
+        if ((s.K & 3) == 0 && gn < s.N && gk + 15 < s.K &&
+            (reinterpret_cast<uintptr_t>(w_ptr) & 15u) == 0u) {
+            const float4 v0 = *reinterpret_cast<const float4*>(w_ptr);
+            const float4 v1 = *reinterpret_cast<const float4*>(w_ptr + 4);
+            const float4 v2 = *reinterpret_cast<const float4*>(w_ptr + 8);
+            const float4 v3 = *reinterpret_cast<const float4*>(w_ptr + 12);
+            Ws[lrow][lword + 0] = moge2_pack_bf16x2(v0.x, v0.y);
+            Ws[lrow][lword + 1] = moge2_pack_bf16x2(v0.z, v0.w);
+            Ws[lrow][lword + 2] = moge2_pack_bf16x2(v1.x, v1.y);
+            Ws[lrow][lword + 3] = moge2_pack_bf16x2(v1.z, v1.w);
+            Ws[lrow][lword + 4] = moge2_pack_bf16x2(v2.x, v2.y);
+            Ws[lrow][lword + 5] = moge2_pack_bf16x2(v2.z, v2.w);
+            Ws[lrow][lword + 6] = moge2_pack_bf16x2(v3.x, v3.y);
+            Ws[lrow][lword + 7] = moge2_pack_bf16x2(v3.z, v3.w);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int k_lo = gk + 2 * j, k_hi = k_lo + 1;
+                const float vlo = (gn < s.N && k_lo < s.K)
+                    ? s.W[static_cast<size_t>(gn) * s.K + k_lo] : 0.0f;
+                const float vhi = (gn < s.N && k_hi < s.K)
+                    ? s.W[static_cast<size_t>(gn) * s.K + k_hi] : 0.0f;
+                Ws[lrow][lword + j] = moge2_pack_bf16x2(vlo, vhi);
+            }
         }
     }
 }
@@ -2484,7 +3106,11 @@ static inline void launch_gemm(const GemmSpec& s, float* C, cudaStream_t st, boo
 extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
 void fdit_w25q_gemm_opt_launch(const GemmSpec& s, float* C, cudaStream_t st) {
     dim3 grid((s.N + 63) / 64, (s.M + 63) / 64);
-    const void* args[] = {&s, &C};
+    /* FD-W29a: rebuild a FULL-size local spec (W_bf16 = nullptr) so the
+     * kernel-parameter copy never reads past a caller's pre-FD-W29a mirror
+     * struct that lacks the trailing W_bf16 field. */
+    const GemmSpec s0{s.A, s.W, s.bias, s.res, s.gamma, s.M, s.N, s.K, s.ldc, s.mode, nullptr};
+    const void* args[] = {&s0, &C};
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_gemm), grid, dim3(128),
                            const_cast<void**>(args), 0, st);
 }
@@ -2492,7 +3118,8 @@ void fdit_w25q_gemm_opt_launch(const GemmSpec& s, float* C, cudaStream_t st) {
 extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
 void fdit_w25q_gemm_ref_launch(const GemmSpec& s, float* C, cudaStream_t st) {
     dim3 grid((s.N + 63) / 64, (s.M + 63) / 64);
-    const void* args[] = {&s, &C};
+    const GemmSpec s0{s.A, s.W, s.bias, s.res, s.gamma, s.M, s.N, s.K, s.ldc, s.mode, nullptr};
+    const void* args[] = {&s0, &C};
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_gemm_ref), grid, dim3(16, 16),
                            const_cast<void**>(args), 0, st);
 }
@@ -2502,7 +3129,11 @@ void fdit_w25q_gemm_ref_launch(const GemmSpec& s, float* C, cudaStream_t st) {
 extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
 void fdit_w27b_gemm_bf16_launch(const GemmSpec& s, float* C, cudaStream_t st) {
     dim3 grid((s.N + 63) / 64, (s.M + 63) / 64);
-    const void* args[] = {&s, &C};
+    /* FD-W29a: rebuild a FULL-size local spec with W_bf16 = nullptr so the
+     * kernel-parameter copy never reads past a caller's pre-FD-W29a mirror
+     * struct AND the BF16 weight fast path stays OFF for legacy callers. */
+    const GemmSpec s0{s.A, s.W, s.bias, s.res, s.gamma, s.M, s.N, s.K, s.ldc, s.mode, nullptr};
+    const void* args[] = {&s0, &C};
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_gemm_bf16), grid, dim3(128),
                            const_cast<void**>(args), 0, st);
 }
@@ -2510,7 +3141,8 @@ void fdit_w27b_gemm_bf16_launch(const GemmSpec& s, float* C, cudaStream_t st) {
 extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
 void fdit_w27b_gemm_tf32_launch(const GemmSpec& s, float* C, cudaStream_t st) {
     dim3 grid((s.N + 63) / 64, (s.M + 63) / 64);
-    const void* args[] = {&s, &C};
+    const GemmSpec s0{s.A, s.W, s.bias, s.res, s.gamma, s.M, s.N, s.K, s.ldc, s.mode, nullptr};
+    const void* args[] = {&s0, &C};
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_gemm), grid, dim3(128),
                            const_cast<void**>(args), 0, st);
 }
@@ -3514,7 +4146,13 @@ void fdit_w26d_attn_ref_launch(const float* qkv, float* qh, float* kh, float* vh
  * gemm_load_tile (~L1400) so k_gemm_bf16 and k_moge2_flash_attn_bf16 share
  * the single definition (no duplicate here). */
 
-static __global__ void k_moge2_flash_attn_bf16(const float* __restrict__ qkv,
+/* FD-W29a: base-2 softmax scale -- Q is preloaded multiplied by this factor
+ * ONCE before the KV loop so S = Q@K^T is ALREADY in base-2 units and every
+ * expf(...) inside the KV loop becomes a single-instruction exp2f(...).
+ * 0.125 = 1/sqrt(64) head scale; 1.4426950408889634074 = log2(e). */
+constexpr float kAttnScaleLog2E = 0.125f * 1.4426950408889634074f;
+
+static __global__ void __launch_bounds__(128, 5) k_moge2_flash_attn_bf16(const float* __restrict__ qkv,
                                                float* __restrict__ att, int T) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     /* ---- Pure-PTX BF16 Tensor-Core path (sm >= 80) ---- */
@@ -3536,9 +4174,11 @@ static __global__ void k_moge2_flash_attn_bf16(const float* __restrict__ qkv,
     const int r0      = q_base + group;          /* MMA row r   of this warp */
     const int r1      = r0 + 8;                  /* MMA row r+8 of this warp */
 
-    /* Preload Q*0.125 ONCE into BF16 A fragments: per k-step ks = 0..3
+    /* Preload Q*kAttnScaleLog2E ONCE into BF16 A fragments: per k-step ks = 0..3
      * (head dim 64 = 4 x k16) a0=(r0, kk+2*t4..+1), a1=(r1, same cols),
-     * a2=(r0, kk+2*t4+8..+9), a3=(r1, kk+2*t4+8..+9) with kk = ks*16. */
+     * a2=(r0, kk+2*t4+8..+9), a3=(r1, kk+2*t4+8..+9) with kk = ks*16.
+     * FD-W29a: the 0.125 head scale is fused with log2(e) so S lands
+     * ALREADY in base-2 units and the KV loop runs on exp2f only. */
     uint32_t q_frag[4][4];
     #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
@@ -3546,10 +4186,10 @@ static __global__ void k_moge2_flash_attn_bf16(const float* __restrict__ qkv,
         const float* qp0 = qkv + static_cast<size_t>(r0) * 1152 + h * 64 + kk;
         const float* qp1 = qkv + static_cast<size_t>(r1) * 1152 + h * 64 + kk;
         const bool ok0 = (r0 < T), ok1 = (r1 < T);
-        q_frag[ks][0] = ok0 ? moge2_pack_bf16x2(qp0[2 * t4]     * 0.125f, qp0[2 * t4 + 1] * 0.125f) : 0u;
-        q_frag[ks][1] = ok1 ? moge2_pack_bf16x2(qp1[2 * t4]     * 0.125f, qp1[2 * t4 + 1] * 0.125f) : 0u;
-        q_frag[ks][2] = ok0 ? moge2_pack_bf16x2(qp0[2 * t4 + 8] * 0.125f, qp0[2 * t4 + 9] * 0.125f) : 0u;
-        q_frag[ks][3] = ok1 ? moge2_pack_bf16x2(qp1[2 * t4 + 8] * 0.125f, qp1[2 * t4 + 9] * 0.125f) : 0u;
+        q_frag[ks][0] = ok0 ? moge2_pack_bf16x2(qp0[2 * t4]     * kAttnScaleLog2E, qp0[2 * t4 + 1] * kAttnScaleLog2E) : 0u;
+        q_frag[ks][1] = ok1 ? moge2_pack_bf16x2(qp1[2 * t4]     * kAttnScaleLog2E, qp1[2 * t4 + 1] * kAttnScaleLog2E) : 0u;
+        q_frag[ks][2] = ok0 ? moge2_pack_bf16x2(qp0[2 * t4 + 8] * kAttnScaleLog2E, qp0[2 * t4 + 9] * kAttnScaleLog2E) : 0u;
+        q_frag[ks][3] = ok1 ? moge2_pack_bf16x2(qp1[2 * t4 + 8] * kAttnScaleLog2E, qp1[2 * t4 + 9] * kAttnScaleLog2E) : 0u;
     }
 
     /* O accumulators: o[dt][e], dt = output-dim tile (8 x 8 dims), e =
@@ -3589,27 +4229,35 @@ static __global__ void k_moge2_flash_attn_bf16(const float* __restrict__ qkv,
         }
         {
             const float* vp = qkv + static_cast<size_t>(j0 + c) * 1152 + 768 + h * 64 + dc;
-            float vloc[16];
             const bool self_ok = (j0 + c < T);
-            if (self_ok && (reinterpret_cast<uintptr_t>(vp) & 15u) == 0u) {
-                #pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    const float4 g = *reinterpret_cast<const float4*>(vp + u * 4);
-                    vloc[u * 4 + 0] = g.x; vloc[u * 4 + 1] = g.y;
-                    vloc[u * 4 + 2] = g.z; vloc[u * 4 + 3] = g.w;
-                }
-            } else {
-                #pragma unroll
-                for (int u = 0; u < 16; ++u) vloc[u] = self_ok ? vp[u] : 0.0f;
-            }
-            float vpar[16];
+            const bool fast_v = self_ok && (reinterpret_cast<uintptr_t>(vp) & 15u) == 0u;
+            const bool part_ok = (j0 + c + 1 < T);
+            /* FD-W29a: stream BOTH the local value and its lane^4 partner as
+             * scalars -- NO vloc[16]/vpar[16] arrays -> <= 96 regs and 0 B
+             * spills on sm_80 AND sm_120. */
             #pragma unroll
-            for (int u = 0; u < 16; ++u) vpar[u] = __shfl_sync(0xffffffffu, vloc[u], lane ^ 4);
-            if ((c & 1) == 0) {   /* even-key thread stores the packed key pair */
-                const bool part_ok = (j0 + c + 1 < T);
-                #pragma unroll
-                for (int u = 0; u < 16; ++u)
-                    Vs_T_u32[dc + u][c >> 1] = moge2_pack_bf16x2(vloc[u], part_ok ? vpar[u] : 0.0f);
+            for (int u = 0; u < 4; ++u) {
+                const int b4 = u * 4;
+                float cx, cy, cz, cw;
+                if (fast_v) {
+                    const float4 g = *reinterpret_cast<const float4*>(vp + b4);
+                    cx = g.x; cy = g.y; cz = g.z; cw = g.w;
+                } else {
+                    cx = self_ok ? vp[b4 + 0] : 0.0f;
+                    cy = self_ok ? vp[b4 + 1] : 0.0f;
+                    cz = self_ok ? vp[b4 + 2] : 0.0f;
+                    cw = self_ok ? vp[b4 + 3] : 0.0f;
+                }
+                const float px = __shfl_sync(0xffffffffu, cx, lane ^ 4);
+                const float py = __shfl_sync(0xffffffffu, cy, lane ^ 4);
+                const float pz = __shfl_sync(0xffffffffu, cz, lane ^ 4);
+                const float pw = __shfl_sync(0xffffffffu, cw, lane ^ 4);
+                if ((c & 1) == 0) {   /* even-key thread stores the packed key pair */
+                    Vs_T_u32[dc + b4 + 0][c >> 1] = moge2_pack_bf16x2(cx, part_ok ? px : 0.0f);
+                    Vs_T_u32[dc + b4 + 1][c >> 1] = moge2_pack_bf16x2(cy, part_ok ? py : 0.0f);
+                    Vs_T_u32[dc + b4 + 2][c >> 1] = moge2_pack_bf16x2(cz, part_ok ? pz : 0.0f);
+                    Vs_T_u32[dc + b4 + 3][c >> 1] = moge2_pack_bf16x2(cw, part_ok ? pw : 0.0f);
+                }
             }
         }
         __syncthreads();
@@ -3644,7 +4292,9 @@ static __global__ void k_moge2_flash_attn_bf16(const float* __restrict__ qkv,
          * lane reaches __shfl_xor_sync uniformly and padded keys produce
          * exact 0.0 probability. ONE 4-lane butterfly max -> ONE alpha pair
          * -> p written IN-PLACE over s -> ONE butterfly sum -> ONE o rescale
-         * per row pair over ALL FOUR nt blocks of this 32-key tile. */
+         * per row pair over ALL FOUR nt blocks of this 32-key tile.
+         * FD-W29a: S is base-2 already (Q preloaded x log2(e)) so all 18
+         * exponentiations are single-instruction exp2f. */
         #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             const int k_even = j0 + nt * 8 + t4 * 2;
@@ -3667,18 +4317,18 @@ static __global__ void k_moge2_flash_attn_bf16(const float* __restrict__ qkv,
         const float m_blk0 = fmaxf(m0, me0);
         const float m_blk1 = fmaxf(m1, me1);
         /* Guard the very first tile: alpha starts at exactly 0 when m is
-         * still -1e30f -- never expf(-1e30 - (-1e30)) or NaN on inf-inf. */
-        const float alpha0 = (m0 <= -1e29f) ? 0.0f : expf(m0 - m_blk0);
-        const float alpha1 = (m1 <= -1e29f) ? 0.0f : expf(m1 - m_blk1);
+         * still -1e30f -- never exp2f(-1e30 - (-1e30)) or NaN on inf-inf. */
+        const float alpha0 = (m0 <= -1e29f) ? 0.0f : exp2f(m0 - m_blk0);
+        const float alpha1 = (m1 <= -1e29f) ? 0.0f : exp2f(m1 - m_blk1);
         float le0 = 0.0f, le1 = 0.0f;
         #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             const int k_even = j0 + nt * 8 + t4 * 2;
             const int k_odd  = k_even + 1;
-            const float p0 = (k_even < T) ? expf(s[nt][0] - m_blk0) : 0.0f;
-            const float p1 = (k_odd  < T) ? expf(s[nt][1] - m_blk0) : 0.0f;
-            const float p2 = (k_even < T) ? expf(s[nt][2] - m_blk1) : 0.0f;
-            const float p3 = (k_odd  < T) ? expf(s[nt][3] - m_blk1) : 0.0f;
+            const float p0 = (k_even < T) ? exp2f(s[nt][0] - m_blk0) : 0.0f;
+            const float p1 = (k_odd  < T) ? exp2f(s[nt][1] - m_blk0) : 0.0f;
+            const float p2 = (k_even < T) ? exp2f(s[nt][2] - m_blk1) : 0.0f;
+            const float p3 = (k_odd  < T) ? exp2f(s[nt][3] - m_blk1) : 0.0f;
             s[nt][0] = p0; s[nt][1] = p1; s[nt][2] = p2; s[nt][3] = p3;  /* in-place P */
             le0 += p0 + p1;
             le1 += p2 + p3;
@@ -3836,7 +4486,7 @@ static __global__ void k_moge2_flash_attn_bf16(const float* __restrict__ qkv,
                 dot += __shfl_xor_sync(0xffffffffu, dot, 1);
                 dot += __shfl_xor_sync(0xffffffffu, dot, 2);
                 dot += __shfl_xor_sync(0xffffffffu, dot, 4);
-                s0 = (j0 + c + 0 < T) ? (dot * 0.125f) : -1e30f;
+                s0 = (j0 + c + 0 < T) ? (dot * kAttnScaleLog2E) : -1e30f;
             }
             {
                 const float4 k0 = *reinterpret_cast<const float4*>(&Ks[c + 1][d_base]);
@@ -3846,7 +4496,7 @@ static __global__ void k_moge2_flash_attn_bf16(const float* __restrict__ qkv,
                 dot += __shfl_xor_sync(0xffffffffu, dot, 1);
                 dot += __shfl_xor_sync(0xffffffffu, dot, 2);
                 dot += __shfl_xor_sync(0xffffffffu, dot, 4);
-                s1 = (j0 + c + 1 < T) ? (dot * 0.125f) : -1e30f;
+                s1 = (j0 + c + 1 < T) ? (dot * kAttnScaleLog2E) : -1e30f;
             }
             {
                 const float4 k0 = *reinterpret_cast<const float4*>(&Ks[c + 2][d_base]);
@@ -3856,7 +4506,7 @@ static __global__ void k_moge2_flash_attn_bf16(const float* __restrict__ qkv,
                 dot += __shfl_xor_sync(0xffffffffu, dot, 1);
                 dot += __shfl_xor_sync(0xffffffffu, dot, 2);
                 dot += __shfl_xor_sync(0xffffffffu, dot, 4);
-                s2 = (j0 + c + 2 < T) ? (dot * 0.125f) : -1e30f;
+                s2 = (j0 + c + 2 < T) ? (dot * kAttnScaleLog2E) : -1e30f;
             }
             {
                 const float4 k0 = *reinterpret_cast<const float4*>(&Ks[c + 3][d_base]);
@@ -3866,19 +4516,20 @@ static __global__ void k_moge2_flash_attn_bf16(const float* __restrict__ qkv,
                 dot += __shfl_xor_sync(0xffffffffu, dot, 1);
                 dot += __shfl_xor_sync(0xffffffffu, dot, 2);
                 dot += __shfl_xor_sync(0xffffffffu, dot, 4);
-                s3 = (j0 + c + 3 < T) ? (dot * 0.125f) : -1e30f;
+                s3 = (j0 + c + 3 < T) ? (dot * kAttnScaleLog2E) : -1e30f;
             }
 
             const float m_blk = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
             const float m_new = fmaxf(m, m_blk);
 
-            /* Guard the very first tile: never expf(-1e30 - (-1e30)) = 1 or
-             * NaN on -inf - (-inf); alpha starts at exactly 0. */
-            const float alpha = (m <= -1e29f) ? 0.0f : expf(m - m_new);
-            const float p0 = (j0 + c + 0 < T) ? expf(s0 - m_new) : 0.0f;
-            const float p1 = (j0 + c + 1 < T) ? expf(s1 - m_new) : 0.0f;
-            const float p2 = (j0 + c + 2 < T) ? expf(s2 - m_new) : 0.0f;
-            const float p3 = (j0 + c + 3 < T) ? expf(s3 - m_new) : 0.0f;
+            /* Guard the very first tile: never exp2f(-1e30 - (-1e30)) = 1 or
+             * NaN on -inf - (-inf); alpha starts at exactly 0. FD-W29a:
+             * base-2 scores -> single-instruction exp2f everywhere. */
+            const float alpha = (m <= -1e29f) ? 0.0f : exp2f(m - m_new);
+            const float p0 = (j0 + c + 0 < T) ? exp2f(s0 - m_new) : 0.0f;
+            const float p1 = (j0 + c + 1 < T) ? exp2f(s1 - m_new) : 0.0f;
+            const float p2 = (j0 + c + 2 < T) ? exp2f(s2 - m_new) : 0.0f;
+            const float p3 = (j0 + c + 3 < T) ? exp2f(s3 - m_new) : 0.0f;
 
             l = l * alpha + (p0 + p1 + p2 + p3);
 
@@ -3939,6 +4590,8 @@ void fdit_w27a_moge2_attn_bf16_launch(const float* qkv, float* att, int T, cudaS
 
 struct FditDepthMoge2 {
     float* arena = nullptr;                       /* all weights (fp32) */
+    __nv_bfloat16* arena_bf16 = nullptr;          /* FD-W29a: pre-packed BF16 mirror arena */
+    size_t arena_elems = 0;                       /* element count of BOTH arenas */
     std::unordered_map<std::string, const float*> w;
     struct Scratch { float* ptr = nullptr; size_t cap = 0; };
     Scratch scr[S_COUNT];
@@ -3948,6 +4601,7 @@ struct FditDepthMoge2 {
 
     void destroy_impl() {
         if (arena) { (void)cudaFree(arena); arena = nullptr; }
+        if (arena_bf16) { (void)cudaFree(arena_bf16); arena_bf16 = nullptr; arena_elems = 0; }
         for (auto& sc : scr) {
             if (sc.ptr) { (void)cudaFree(sc.ptr); sc.ptr = nullptr; sc.cap = 0; }
         }
@@ -3967,6 +4621,16 @@ struct FditDepthMoge2 {
     const float* wp(const char* name) const {
         auto it = w.find(name);
         return (it == w.end()) ? nullptr : it->second;
+    }
+
+    /* FD-W29a: O(1) pointer arithmetic from an FP32 arena pointer to the
+     * pre-packed BF16 mirror -- ZERO map lookup. Both arenas share identical
+     * element offsets (every tensor padded to 8 elements at load time). */
+    const __nv_bfloat16* w_bf16_of(const float* fp32_ptr) const {
+        if (!fp32_ptr || !arena || !arena_bf16) return nullptr;
+        const size_t off = static_cast<size_t>(fp32_ptr - arena);
+        if (off >= arena_elems) return nullptr;
+        return arena_bf16 + off;
     }
 };
 
@@ -4081,11 +4745,13 @@ FDIT_API int fdit_depth_moge2_create(const char* safetensors_path,
         } else {
             stored.swap(tmp);
         }
-        /* Pad to 4-float (16B) alignment so every tensor offset is
-         * float4-safe (kernels reinterpret weights as float4; the leading
-         * image_mean/std tensors are n=3 and would otherwise shift all
-         * later offsets -> MisalignedAddress). */
-        while ((arena.size() & 3u) != 0u) arena.push_back(0.0f);
+        /* Pad to 8-float (32B FP32 / 16B BF16) alignment so every tensor
+         * offset is float4-safe AND uint4-BF16-safe: kernels reinterpret
+         * weights as float4 (FP32 path) and as uint4 (FD-W29a raw-BF16 path);
+         * arena.size() & 7u guarantees 16-byte alignment for BOTH layouts.
+         * The leading image_mean/std tensors are n=3 and would otherwise
+         * shift all later offsets -> MisalignedAddress. */
+        while ((arena.size() & 7u) != 0u) arena.push_back(0.0f);
         offsets.emplace_back(arena.size(), name);
         arena.insert(arena.end(), stored.begin(), stored.end());
     }
@@ -4098,6 +4764,30 @@ FDIT_API int fdit_depth_moge2_create(const char* safetensors_path,
         delete h; mf.close_file(); return FDIT_DEPTH_ERR_CUDA;
     }
     for (const auto& kv : offsets) h->w[kv.second] = h->arena + kv.first;
+
+    /* FD-W29a: host-side IEEE round-to-nearest-even FP32 -> BF16 conversion
+     * of the WHOLE arena (exact RNE bit helper -- zero GPU sync at create
+     * time) + cudaMalloc/cudaMemcpy into the pre-packed BF16 mirror arena.
+     * Element offsets are IDENTICAL to the FP32 arena (w_bf16_of does pure
+     * pointer arithmetic). */
+    {
+        std::vector<uint16_t> arena_bf(arena.size());
+        for (size_t i = 0; i < arena.size(); ++i) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &arena[i], sizeof(bits));
+            const uint32_t r = (bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16;
+            arena_bf[i] = static_cast<uint16_t>(r);
+        }
+        h->arena_elems = arena.size();
+        if (cudaMalloc(reinterpret_cast<void**>(&h->arena_bf16),
+                       h->arena_elems * sizeof(__nv_bfloat16)) != cudaSuccess) {
+            delete h; mf.close_file(); return FDIT_DEPTH_ERR_CUDA;
+        }
+        if (cudaMemcpy(h->arena_bf16, arena_bf.data(),
+                       h->arena_elems * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            delete h; mf.close_file(); return FDIT_DEPTH_ERR_CUDA;
+        }
+    }
     mf.close_file();
 
     /* Pre-allocate host D2H scratch (64x64). */
@@ -4233,6 +4923,15 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
      * works because the flag is re-read per fdit_moge2_infer call). */
     const char* convt_tf32_env = std::getenv("FDIT_MOGE2_CONVT_TF32");
     const bool convt_tf32 = (convt_tf32_env && convt_tf32_env[0] == '1');
+    /* FD-W29a: load-time pre-packed BF16 weight arena fast path. Read ONCE
+     * per infer call so CUDA Graph capture/replay stays safe: when the BF16
+     * arena exists and FDIT_MOGE2_BF16_WEIGHTS_OFF != 1 every k_gemm_bf16 /
+     * k_conv3x3 / k_convt2x2 launch uses raw-BF16 arena weight pointers;
+     * FDIT_MOGE2_BF16_WEIGHTS_OFF=1 reverts to the untouched FP32-weight
+     * BF16 kernels for honest same-binary ABBA benchmarking. */
+    const char* bf16_w_off_env = std::getenv("FDIT_MOGE2_BF16_WEIGHTS_OFF");
+    const bool use_bf16_w = (handle->arena_bf16 != nullptr) &&
+                            !(bf16_w_off_env && bf16_w_off_env[0] == '1');
     /* FD-W27d: default is the Pure-PTX BF16 m16n8k16 fused dual-GEMM
      * k_enc_proj_bf16; FDIT_MOGE2_ENCPROJ_TF32=1 opts back into the TF32
      * m16n8k8 kernel k_enc_proj. Read ONCE on the host before the encoder
@@ -4257,7 +4956,8 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         const float* ls2 = handle->wp((p + "ls2.gamma").c_str());
 
         k_ln<<<T, 128, 0, st>>>(xb, n1w, n1b, ln, T, kLnEps);
-        GemmSpec g{ln, qkvw, qkvb, nullptr, nullptr, T, 3 * kDim, kDim, 3 * kDim, 0};
+        GemmSpec g{ln, qkvw, qkvb, nullptr, nullptr, T, 3 * kDim, kDim, 3 * kDim, 0,
+                   use_bf16_w ? handle->w_bf16_of(qkvw) : nullptr};
         launch_gemm(g, qkv, st, gemm_tf32);
         /* FD-W26d: fused Multi-Head FlashAttention-2 replaces the pre-wave
          * 19-kernel sequence (k_split_qkv + 6x [Q@K^T GEMM + k_softmax +
@@ -4269,14 +4969,17 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         (void)cudaLaunchKernel(attn_kernel,
                                dim3(ceildiv(T, 64), kHeads), dim3(128),
                                const_cast<void**>(args_attn), 0, st);
-        GemmSpec gj{att, pw, pb, xb, ls1, T, kDim, kDim, kDim, 2};
+        GemmSpec gj{att, pw, pb, xb, ls1, T, kDim, kDim, kDim, 2,
+                    use_bf16_w ? handle->w_bf16_of(pw) : nullptr};
         launch_gemm(gj, xa, st, gemm_tf32);
         std::swap(xa, xb);
 
         k_ln<<<T, 128, 0, st>>>(xb, n2w, n2b, ln, T, kLnEps);
-        GemmSpec g1{ln, f1w, f1b, nullptr, nullptr, T, kMlpDim, kDim, kMlpDim, 1};
+        GemmSpec g1{ln, f1w, f1b, nullptr, nullptr, T, kMlpDim, kDim, kMlpDim, 1,
+                    use_bf16_w ? handle->w_bf16_of(f1w) : nullptr};
         launch_gemm(g1, mid, st, gemm_tf32);
-        GemmSpec g2{mid, f2w, f2b, xb, ls2, T, kDim, kMlpDim, kDim, 2};
+        GemmSpec g2{mid, f2w, f2b, xb, ls2, T, kDim, kMlpDim, kDim, 2,
+                    use_bf16_w ? handle->w_bf16_of(f2w) : nullptr};
         launch_gemm(g2, xa, st, gemm_tf32);
         std::swap(xa, xb);
 
@@ -4306,14 +5009,20 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
     }
 
     /* 7) scale_head MLP on cls_tok -> ms_raw (metric_scale = exp(ms_raw)). */
-    GemmSpec m0{tap11, handle->wp("scale_head.0.weight"), handle->wp("scale_head.0.bias"),
-                nullptr, nullptr, 1, kDim, kDim, kDim, 4};
+    const float* m0w = handle->wp("scale_head.0.weight");
+    const float* m1w = handle->wp("scale_head.2.weight");
+    const float* m2w = handle->wp("scale_head.4.weight");
+    GemmSpec m0{tap11, m0w, handle->wp("scale_head.0.bias"),
+                nullptr, nullptr, 1, kDim, kDim, kDim, 4,
+                use_bf16_w ? handle->w_bf16_of(m0w) : nullptr};
     launch_gemm(m0, h1, st, gemm_tf32);
-    GemmSpec m1{h1, handle->wp("scale_head.2.weight"), handle->wp("scale_head.2.bias"),
-                nullptr, nullptr, 1, kDim, kDim, kDim, 4};
+    GemmSpec m1{h1, m1w, handle->wp("scale_head.2.bias"),
+                nullptr, nullptr, 1, kDim, kDim, kDim, 4,
+                use_bf16_w ? handle->w_bf16_of(m1w) : nullptr};
     launch_gemm(m1, h2, st, gemm_tf32);
-    GemmSpec m2{h2, handle->wp("scale_head.4.weight"), handle->wp("scale_head.4.bias"),
-                nullptr, nullptr, 1, 1, kDim, 1, 0};
+    GemmSpec m2{h2, m2w, handle->wp("scale_head.4.bias"),
+                nullptr, nullptr, 1, 1, kDim, 1, 0,
+                use_bf16_w ? handle->w_bf16_of(m2w) : nullptr};
     launch_gemm(m2, ms, st, gemm_tf32);
 
     /* 8) UV levels + level-0 concat. */
@@ -4327,9 +5036,11 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
 
     /* 9) neck ConvStack. */
     std::string nk = "neck.";
-    GemmSpec nb{feat0, handle->wp((nk + "input_blocks.0.weight").c_str()),
+    const float* nbw = handle->wp((nk + "input_blocks.0.weight").c_str());
+    GemmSpec nb{feat0, nbw,
                 handle->wp((nk + "input_blocks.0.bias").c_str()), nullptr, nullptr,
-                P0, kCH[0], kInCH[0], kCH[0], 0};
+                P0, kCH[0], kInCH[0], kCH[0], 0,
+                use_bf16_w ? handle->w_bf16_of(nbw) : nullptr};
     launch_gemm(nb, nout[0], st, gemm_tf32);
     for (int i = 1; i < kLevels; ++i) {
         int pi = (bh << i) * (bw << i);
@@ -4337,39 +5048,49 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         std::string rs = nk + "resamplers." + std::to_string(i - 1) + ".";
         if (i < 4) {
             const int hi = bh << (i - 1), wi = bw << (i - 1);
+            const float* rsw = handle->wp((rs + "0.weight").c_str());
             launch_k_convt2x2(
-                nout[i - 1], handle->wp((rs + "0.weight").c_str()),
+                nout[i - 1], rsw,
                 handle->wp((rs + "0.bias").c_str()), rta, hi, wi, kCH[i - 1], kCH[i],
                 dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)), st,
-                convt_tf32);
+                convt_tf32,
+                (!convt_tf32 && use_bf16_w) ? handle->w_bf16_of(rsw) : nullptr);
         } else {
             k_up2<<<ceildiv(pi * kCH[i - 1], 256), 256, 0, st>>>(
                 nout[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
         }
         std::string rc = nk + "resamplers." + std::to_string(i - 1) + ".1.";
+        const float* rcw = handle->wp((rc + "weight").c_str());
         launch_k_conv3x3(
-            rta, handle->wp((rc + "weight").c_str()), handle->wp((rc + "bias").c_str()),
+            rta, rcw, handle->wp((rc + "bias").c_str()),
             nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0,
                dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
-               conv3x3_tf32);
-        GemmSpec ib{uv[i], handle->wp((nk + "input_blocks." + std::to_string(i) + ".weight").c_str()),
+               conv3x3_tf32,
+            (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(rcw) : nullptr);
+        const float* ibw = handle->wp((nk + "input_blocks." + std::to_string(i) + ".weight").c_str());
+        GemmSpec ib{uv[i], ibw,
                     handle->wp((nk + "input_blocks." + std::to_string(i) + ".bias").c_str()),
-                    rtb, nullptr, pi, kCH[i], kInCH[i], kCH[i], 3};
+                    rtb, nullptr, pi, kCH[i], kInCH[i], kCH[i], 3,
+                    use_bf16_w ? handle->w_bf16_of(ibw) : nullptr};
         launch_gemm(ib, rtb, st, gemm_tf32);
         if (i < 4) {
             std::string rb = nk + "res_blocks." + std::to_string(i) + ".0.layers.";
             /* Pre-activation block: nhid = ReLU(Conv2(ReLU(rtb))); ... */
+            const float* r2w = handle->wp((rb + "2.weight").c_str());
             launch_k_conv3x3(
-                rtb, handle->wp((rb + "2.weight").c_str()), handle->wp((rb + "2.bias").c_str()),
+                rtb, r2w, handle->wp((rb + "2.bias").c_str()),
                 nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1,
                dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
-               conv3x3_tf32);
+               conv3x3_tf32,
+            (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r2w) : nullptr);
             /* ... out = rtb + Conv5(nhid) -- NO output ReLU (pre-activation). */
+            const float* r5w = handle->wp((rb + "5.weight").c_str());
             launch_k_conv3x3(
-                nhid, handle->wp((rb + "5.weight").c_str()), handle->wp((rb + "5.bias").c_str()),
+                nhid, r5w, handle->wp((rb + "5.bias").c_str()),
                 rtb, nout[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0,
                dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
-               conv3x3_tf32);
+               conv3x3_tf32,
+            (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r5w) : nullptr);
         } else {
             k_copy<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(rtb, nout[i], pi * kCH[i]);
         }
@@ -4380,9 +5101,11 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
     for (int hs = 0; hs < 3; ++hs) {
         if (hs == 1 && !d_out_normal_f32_opt) continue;   /* skip unused normal head */
         std::string hk = head_stems[hs];
-        GemmSpec hb{nout[0], handle->wp((hk + ".input_blocks.0.weight").c_str()),
+        const float* hbw = handle->wp((hk + ".input_blocks.0.weight").c_str());
+        GemmSpec hb{nout[0], hbw,
                     handle->wp((hk + ".input_blocks.0.bias").c_str()), nullptr, nullptr,
-                    P0, kCH[0], kCH[0], kCH[0], 0};
+                    P0, kCH[0], kCH[0], kCH[0], 0,
+                    use_bf16_w ? handle->w_bf16_of(hbw) : nullptr};
         launch_gemm(hb, hx[0], st, gemm_tf32);
         for (int i = 1; i < kLevels; ++i) {
             int pi = (bh << i) * (bw << i);
@@ -4390,46 +5113,58 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
             std::string rs = hk + ".resamplers." + std::to_string(i - 1) + ".";
             if (i < 4) {
                 const int hi = bh << (i - 1), wi = bw << (i - 1);
+                const float* rsw = handle->wp((rs + "0.weight").c_str());
                 launch_k_convt2x2(
-                    hx[i - 1], handle->wp((rs + "0.weight").c_str()),
+                    hx[i - 1], rsw,
                     handle->wp((rs + "0.bias").c_str()), rta, hi, wi, kCH[i - 1], kCH[i],
                     dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)), st,
-                    convt_tf32);
+                    convt_tf32,
+                    (!convt_tf32 && use_bf16_w) ? handle->w_bf16_of(rsw) : nullptr);
             } else {
                 k_up2<<<ceildiv(pi * kCH[i - 1], 256), 256, 0, st>>>(
                     hx[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
             }
             std::string rc = hk + ".resamplers." + std::to_string(i - 1) + ".1.";
+            const float* rcw = handle->wp((rc + "weight").c_str());
             launch_k_conv3x3(
-                rta, handle->wp((rc + "weight").c_str()), handle->wp((rc + "bias").c_str()),
+                rta, rcw, handle->wp((rc + "bias").c_str()),
                 nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0,
                dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
-               conv3x3_tf32);
-            GemmSpec ib{nout[i], handle->wp((hk + ".input_blocks." + std::to_string(i) + ".weight").c_str()),
+               conv3x3_tf32,
+            (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(rcw) : nullptr);
+            const float* ibw = handle->wp((hk + ".input_blocks." + std::to_string(i) + ".weight").c_str());
+            GemmSpec ib{nout[i], ibw,
                         handle->wp((hk + ".input_blocks." + std::to_string(i) + ".bias").c_str()),
-                        rtb, nullptr, pi, kCH[i], kCH[i], kCH[i], 3};
+                        rtb, nullptr, pi, kCH[i], kCH[i], kCH[i], 3,
+                        use_bf16_w ? handle->w_bf16_of(ibw) : nullptr};
             launch_gemm(ib, rtb, st, gemm_tf32);
             if (i < 4) {
                 std::string rb = hk + ".res_blocks." + std::to_string(i) + ".0.layers.";
                 /* Pre-activation: hx[i] = rtb + Conv5(ReLU(Conv2(ReLU(rtb)))). */
+                const float* r2w = handle->wp((rb + "2.weight").c_str());
                 launch_k_conv3x3(
-                    rtb, handle->wp((rb + "2.weight").c_str()), handle->wp((rb + "2.bias").c_str()),
+                    rtb, r2w, handle->wp((rb + "2.bias").c_str()),
                     nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1,
                dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
-               conv3x3_tf32);
+               conv3x3_tf32,
+                (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r2w) : nullptr);
+                const float* r5w = handle->wp((rb + "5.weight").c_str());
                 launch_k_conv3x3(
-                    nhid, handle->wp((rb + "5.weight").c_str()), handle->wp((rb + "5.bias").c_str()),
+                    nhid, r5w, handle->wp((rb + "5.bias").c_str()),
                     rtb, hx[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0,
                dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
-               conv3x3_tf32);
+               conv3x3_tf32,
+                (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r5w) : nullptr);
             } else {
                 k_copy<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(rtb, hx[i], pi * kCH[i]);
             }
         }
         int cout = (hs == 2) ? 1 : 3;   /* mask -> 1ch, points/normal -> 3ch */
-        GemmSpec ob{hx[4], handle->wp((hk + ".output_blocks.4.weight").c_str()),
+        const float* obw = handle->wp((hk + ".output_blocks.4.weight").c_str());
+        GemmSpec ob{hx[4], obw,
                     handle->wp((hk + ".output_blocks.4.bias").c_str()), nullptr, nullptr,
-                    p4, cout, kCH[4], cout, 0};
+                    p4, cout, kCH[4], cout, 0,
+                    use_bf16_w ? handle->w_bf16_of(obw) : nullptr};
         launch_gemm(ob, raw, st, gemm_tf32);
 
         const int sh4 = bh << 4, sw4 = bw << 4;
@@ -5003,4 +5738,46 @@ void fdit_w27d_encproj_tf32_launch(const float* tap5, const float* tap11,
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_enc_proj),
                            dim3(ceildiv(kDim, 64), ceildiv(P, 64)),
                            dim3(128), const_cast<void**>(args), 0, st);
+}
+
+/* ------------------------------------------------------------------ */
+/* FD-W29a test bridges: hidden-visibility weak extern "C" launchers for */
+/* the new raw-BF16 weight kernels (nm -g never shows k_conv3x3_bf16_w16 */
+/* / k_convt2x2_bf16_w16 / k_gemm_bf16; zero public C ABI changes).      */
+/* ------------------------------------------------------------------ */
+
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void moge2_w29a_conv3x3_bf16_w16_launch(const float* in, const __nv_bfloat16* w_bf16,
+                                        const float* b, const float* res,
+                                        float* out, int P, int Hh, int Ww,
+                                        int Ci, int Co, int relu, int add_res,
+                                        int pre_relu, cudaStream_t st) {
+    const void* args[] = {&in, &w_bf16, &b, &res, &out, &P, &Hh, &Ww, &Ci, &Co,
+                          &relu, &add_res, &pre_relu};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_w16),
+                           dim3(ceildiv(Co, 32), ceildiv(Ww, 8), ceildiv(Hh, 8)),
+                           dim3(128), const_cast<void**>(args), 0, st);
+}
+
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void moge2_w29a_convt2x2_bf16_w16_launch(const float* in, const __nv_bfloat16* wt_bf16,
+                                         const float* b, float* out,
+                                         int Hi, int Wi, int Ci, int Co,
+                                         cudaStream_t st) {
+    const void* args[] = {&in, &wt_bf16, &b, &out, &Hi, &Wi, &Ci, &Co};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_convt2x2_bf16_w16),
+                           dim3(ceildiv(Co, FDIT_CONVT2X2_TN), ceildiv(Hi * Wi, FDIT_CONVT2X2_TM)),
+                           dim3(128), const_cast<void**>(args), 0, st);
+}
+
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void moge2_w29a_gemm_bf16_w16_launch(const GemmSpec& s, float* C, cudaStream_t st) {
+    dim3 grid((s.N + 63) / 64, (s.M + 63) / 64);
+    /* Rebuild a FULL-size local spec so the kernel-parameter copy is exact
+     * regardless of the caller's mirror-struct size. */
+    const GemmSpec s0{s.A, s.W, s.bias, s.res, s.gamma, s.M, s.N, s.K, s.ldc, s.mode,
+                      s.W_bf16};
+    const void* args[] = {&s0, &C};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_gemm_bf16), grid, dim3(128),
+                           const_cast<void**>(args), 0, st);
 }
