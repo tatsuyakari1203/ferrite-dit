@@ -103,6 +103,7 @@ struct FditBen3 {
     float* arena = nullptr;                              /* fp32 weights + rope tables + zero bias */
     __nv_bfloat16* arena_bf16 = nullptr;                 /* FD-W26p BF16 mirror of arena (only when use_bf16) */
     std::unordered_map<std::string, const float*> w;    /* tensor name -> device pointer           */
+    std::unordered_map<const float*, const __nv_bfloat16*> w3x3_bf16; /* FD-W28c: FP32 [Co,Ci,9] weight pointer -> BF16 [Co,9,Ci] (#c3) twin; ZERO extra cudaMalloc/cudaFree (points into arena/arena_bf16), cleared in destroy_impl */
     std::map<std::array<int, 3>, GemmPlan> plans;       /* keyed by {M,K,N}                        */
     std::map<std::array<int64_t, 6>, GemmPlan> cplans;  /* conv-GEMM plans keyed by {Trows,R,Co,ldC,transA,prec} */
 
@@ -136,7 +137,7 @@ struct FditBen3 {
             if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
             if (pl.op) cublasLtMatmulDescDestroy(pl.op);
         }
-        cplans.clear(); plans.clear(); w.clear();
+        cplans.clear(); plans.clear(); w.clear(); w3x3_bf16.clear();
         if (pref) { cublasLtMatmulPreferenceDestroy(pref); pref = nullptr; }
         if (lt_ws) { cudaFree(lt_ws); lt_ws = nullptr; lt_ws_bytes = 0; }
         if (lt)    { cublasLtDestroy(lt); lt = nullptr; }
@@ -208,6 +209,17 @@ static inline bool ben3_conv3x3_legacy() {
     return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
 }
 
+/* FD-W28c runtime opt-out: FDIT_BEN3_CONV3X3_CO64_OFF set to any non-empty value
+ * other than "0" keeps the FD-W28a k_ben3_conv3x3_bf16 (32-Co tile) path for the
+ * high-Co Conv3x3 layers so the co64 vs co32 ABBA benchmark runs on one binary.
+ * FDIT_BEN3_CONV3X3_LEGACY=1 / FDIT_BEN3_DECODER_LEGACY=1 / FDIT_BEN3_FP32_EXACT=1 /
+ * FDIT_BEN3_PRECISION=fp32|tf32 bypass this kernel automatically because they
+ * disable use_fast_decoder / use_bf16 upstream in conv_as_gemm. */
+static inline bool ben3_conv3x3_co64_off() {
+    const char* env = std::getenv("FDIT_BEN3_CONV3X3_CO64_OFF");
+    return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
+}
+
 /* FD-W28a forward declaration: k_ben3_conv3x3_bf16 is a file-scope static __global__
  * defined OUTSIDE this anonymous namespace (right after it closes, beside k_attn /
  * k_attn_bf16) and is launched exclusively via cudaLaunchKernel inside conv_as_gemm
@@ -216,6 +228,16 @@ static inline bool ben3_conv3x3_legacy() {
 static __global__ void k_ben3_conv3x3_bf16(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w_bf16,
                                            const float* __restrict__ bias, float* __restrict__ dst,
                                            int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out);
+
+/* FD-W28c forward declaration: k_ben3_conv3x3_bf16_co64 is a file-scope static
+ * __global__ defined OUTSIDE this anonymous namespace (right after
+ * k_ben3_conv3x3_bf16) and is launched exclusively via cudaLaunchKernel inside
+ * conv_as_gemm and through the extern "C" hidden+weak bridge launcher
+ * ben3_w28c_conv3x3_bf16_co64_launch (NM_GLOBAL_CLEAN: nm -g never shows
+ * k_ben3_conv3x3_bf16_co64 or ben3_w28c_*). */
+static __global__ void k_ben3_conv3x3_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w3x3_bf16,
+                                                const float* __restrict__ bias, float* __restrict__ dst,
+                                                int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out);
 
 namespace {
 
@@ -850,6 +872,20 @@ static int conv_as_gemm(FditBen3* h, cudaStream_t st, const float* src, const fl
      * conv_as_gemm so CUDA Graph capture stays clean. */
     if (h->use_fast_decoder && h->use_bf16 && convt_mode == 0 && Kk == 3 && stride == 1 && pad == 1 &&
         OHh == Hh && OWw == Ww && !ben3_conv3x3_legacy()) {
+        /* FD-W28c: high-throughput 64-Co pure-PTX BF16 kernel for Co > 32 with
+         * Ci % 16 == 0 and a loaded #c3 [Co,9,Ci] repack; FDIT_BEN3_CONV3X3_CO64_OFF
+         * opts out to the FD-W28a 32-Co kernel below. */
+        if (Co > 32 && (Ci & 15) == 0 && !ben3_conv3x3_co64_off()) {
+            auto it3 = h->w3x3_bf16.find(wflat);
+            if (it3 != h->w3x3_bf16.end()) {
+                dim3 grid((unsigned)((Co + 63) / 64), (unsigned)((Ww + 15) / 16), (unsigned)((Hh + 7) / 8));
+                const __nv_bfloat16* w3 = it3->second;
+                void* args[] = {(void*)&src, (void*)&w3, (void*)&bias, (void*)&dst,
+                                (void*)&Ci, (void*)&Hh, (void*)&Ww, (void*)&Co, (void*)&relu_in, (void*)&relu_out};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co64), grid, dim3(256), args, 0, st);
+                return FDIT_BEN3_OK;
+            }
+        }
         dim3 grid((unsigned)((Co + 31) / 32), (unsigned)((Ww + 15) / 16), (unsigned)((Hh + 7) / 8));
         const __nv_bfloat16* wb = w_bf16_of(h, wflat);
         void* args[] = {(void*)&src, (void*)&wb, (void*)&bias, (void*)&dst,
@@ -1098,6 +1134,39 @@ static int ffb(FditBen3* h, cudaStream_t st, const float* in_buf, const float* s
                           out_buf, 256, T, T, 256, T, T, 1, 1, 0, 0, 0);   /* Conv1x1 */
     return rco;
 }
+
+/* ------------------------------------------------------------------ */
+/* FD-W28c: the 22 BEN3 Conv3x3(s=1,p=1) weight tensors with Co > 32 && */
+/* Ci % 16 == 0 that receive a load-time zero-division [Co,9,Ci] (#c3) */
+/* repack for k_ben3_conv3x3_bf16_co64. Source layout is the stored /  */
+/* BN-folded OIHW [Co,Ci,9] flat row (tap = ky*3+kx) already living in */
+/* the arena under the plain tensor name.                              */
+/* ------------------------------------------------------------------ */
+struct Ben3W28cC3 { const char* name; int Ci; int Co; };
+static const Ben3W28cC3 kBen3W28cC3List[22] = {
+    {"seg_head.scratch.layer1_rn.weight", 256, 256},
+    {"seg_head.scratch.layer2_rn.weight", 512, 256},
+    {"seg_head.scratch.layer3_rn.weight", 1024, 256},
+    {"seg_head.scratch.layer4_rn.weight", 1024, 256},
+    {"seg_head.scratch.refinenet1.resConfUnit1.conv1.weight", 256, 256},
+    {"seg_head.scratch.refinenet1.resConfUnit1.conv2.weight", 256, 256},
+    {"seg_head.scratch.refinenet1.resConfUnit2.conv1.weight", 256, 256},
+    {"seg_head.scratch.refinenet1.resConfUnit2.conv2.weight", 256, 256},
+    {"seg_head.scratch.refinenet2.resConfUnit1.conv1.weight", 256, 256},
+    {"seg_head.scratch.refinenet2.resConfUnit1.conv2.weight", 256, 256},
+    {"seg_head.scratch.refinenet2.resConfUnit2.conv1.weight", 256, 256},
+    {"seg_head.scratch.refinenet2.resConfUnit2.conv2.weight", 256, 256},
+    {"seg_head.scratch.refinenet3.resConfUnit1.conv1.weight", 256, 256},
+    {"seg_head.scratch.refinenet3.resConfUnit1.conv2.weight", 256, 256},
+    {"seg_head.scratch.refinenet3.resConfUnit2.conv1.weight", 256, 256},
+    {"seg_head.scratch.refinenet3.resConfUnit2.conv2.weight", 256, 256},
+    {"seg_head.scratch.refinenet4.resConfUnit1.conv1.weight", 256, 256},
+    {"seg_head.scratch.refinenet4.resConfUnit1.conv2.weight", 256, 256},
+    {"seg_head.scratch.refinenet4.resConfUnit2.conv1.weight", 256, 256},
+    {"seg_head.scratch.refinenet4.resConfUnit2.conv2.weight", 256, 256},
+    {"seg_head.mask_head.output_conv1.weight", 256, 128},
+    {"seg_head.mask_head.upsample_2x.2.weight", 64, 64},
+};
 
 /* ------------------------------------------------------------------ */
 /* Checkpoint loading                                                  */
@@ -1364,6 +1433,34 @@ static bool load_checkpoint(FditBen3* h, const char* path) {
         arena.insert(arena.end(), rep.begin(), rep.end());
     }
 
+    /* FD-W28c: load-time zero-division [Co,9,Ci] (#c3) repack of ALL 22 BEN3
+     * Conv3x3(s=1,p=1) tensors with Co > 32 && Ci % 16 == 0 from the stored OIHW
+     * [Co,Ci,9] arena entries:
+     *   rep[((co*9+tap)*Ci)+ci] = srcp[((co*Ci+ci)*9)+tap].
+     * The source pointer is copied BEFORE any arena mutation (arena.insert may
+     * reallocate arena.data()); the 8-float pad before EACH #c3 tensor keeps the
+     * arena_bf16 twin offset 16-byte aligned. Zero extra cudaMalloc/cudaFree: the
+     * repacked floats live inside the single arena buffer (and its BF16 twin). */
+    for (int i = 0; i < 22; ++i) {
+        const Ben3W28cC3& t = kBen3W28cC3List[i];
+        size_t off = SIZE_MAX;
+        for (const auto& kv : offsets) if (kv.second == t.name) { off = kv.first; break; }
+        if (off == SIZE_MAX) { mf.close_file(); return false; }   /* source tensor missing -> hard fail */
+        std::vector<float> rep((size_t)t.Co * (size_t)t.Ci * 9u);
+        const float* srcp = arena.data() + off;                   /* no arena mutation until copy done */
+        for (int co = 0; co < t.Co; ++co) {
+            for (int tap = 0; tap < 9; ++tap) {
+                float* row = rep.data() + ((size_t)co * 9u + (size_t)tap) * (size_t)t.Ci;
+                for (int ci = 0; ci < t.Ci; ++ci) {
+                    row[ci] = srcp[((size_t)co * (size_t)t.Ci + (size_t)ci) * 9u + (size_t)tap];
+                }
+            }
+        }
+        while ((arena.size() & 7u) != 0u) arena.push_back(0.0f);   /* 16B-aligned arena_bf16 twin offset */
+        offsets.emplace_back(arena.size(), std::string(t.name) + "#c3");
+        arena.insert(arena.end(), rep.begin(), rep.end());
+    }
+
     /* Exact-erf RoPE tables: two [P][64] tile(2)-materialized cos/sin tables appended to the arena. */
     size_t rope_cos_off = arena.size();
     auto build_rope = [&](bool is_sin) {
@@ -1419,6 +1516,14 @@ static bool load_checkpoint(FditBen3* h, const char* path) {
             if (h->arena)    { cudaFree(h->arena);      h->arena = nullptr; }
             if (h->arena_bf16) { cudaFree(h->arena_bf16); h->arena_bf16 = nullptr; }
             mf.close_file(); return false;
+        }
+        /* FD-W28c pointer map: FP32 [Co,Ci,9] weight pointer -> BF16 [Co,9,Ci] (#c3)
+         * twin for the 22 high-throughput Conv3x3 tensors. Pure pointer arithmetic via
+         * w_bf16_of -- ZERO extra cudaMalloc/cudaFree, cleared in destroy_impl. */
+        for (int i = 0; i < 22; ++i) {
+            const float* wf = h->w.at(kBen3W28cC3List[i].name);
+            const std::string c3n = std::string(kBen3W28cC3List[i].name) + "#c3";
+            h->w3x3_bf16[wf] = w_bf16_of(h, h->w.at(c3n.c_str()));
         }
     }
 
@@ -1926,6 +2031,256 @@ static __global__ void k_ben3_conv3x3_bf16(const float* __restrict__ src, const 
 #endif
 }
 
+/* FD-W28c: high-throughput 64-Co pure-PTX BF16 m16n8k16 halo-tiled implicit-GEMM
+ * Conv3x3 over the load-time [Co,9,Ci] (#c3) zero-division weight repack. Grid
+ * ((Co+63)/64, (Ww+15)/16, (Hh+7)/8), block dim3(256) = 8 warps. Precondition:
+ * Ci > 0 && (Ci & 15) == 0. SMEM total 5,760 + 18,432 = 24,192 B -> 3 blocks/SM
+ * on SM_80 & SM_120. Each K=16 chunk runs 9 taps x 8 ni tiles = 72 MMAs per warp
+ * row with ONLY 32 FP32 accumulator registers per thread (zero spills). */
+static __global__ void __launch_bounds__(256, 2)
+k_ben3_conv3x3_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w3x3_bf16,
+                         const float* __restrict__ bias, float* __restrict__ dst,
+                         int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int tid = threadIdx.x;               /* 0..255 (dim3(256), 8 warps) */
+    const int warp_id = tid >> 5;              /* 0..7 */
+    const int lane = tid & 31;
+    const int group = lane >> 2;               /* 0..7 */
+    const int t4 = lane & 3;                   /* 0..3 */
+    const int co0 = blockIdx.x * 64;           /* output-channel tile base   */
+    const int x0 = blockIdx.y * 16;            /* tile origin (x): 16-pixel row */
+    const int y0 = blockIdx.z * 8;             /* tile origin (y): 8 rows       */
+    const size_t HW = (size_t)Hh * (size_t)Ww;
+
+    /* Halo tile: [hy][hx][word] with hy in [0,10) covering iy = y0-1..y0+8,
+     * hx in [0,18) covering ix = x0-1..x0+16 and word stride 8 (one K chunk of
+     * 16 channels = 8 BF16x2 words). 1-bit XOR swizzle cp ^ (hx & 4) kills the
+     * bank conflicts on the fragment reads below. Weights: [tap][co_l][word]
+     * over the SAME K chunk of the [Co,9,Ci] repack with 1-bit XOR swizzle
+     * col ^ (co_l & 4), unioned with the FP32 epilogue staging sOut[32][8][17]
+     * (17,408 B <= 18,432 B). */
+    __shared__ uint32_t sIn[10][18][8];
+    __shared__ union { uint32_t sW[9][64][8]; float sOut[32][8][17]; } u;
+
+    /* Warp ownership: ONE full tile row py = warp_id across ALL 16 horizontal
+     * pixels (M rows px0 = group in 0..7 and px1 = group+8 in 8..15) and ALL 64
+     * output channels (ni = 0..7 MMA-N tiles of 8). */
+    const int py = warp_id;
+    const int px0 = group;                     /* M fragment rows 0..7   */
+    const int px1 = group + 8;                 /* M fragment rows 8..15  */
+
+    /* ONLY 32 FP32 accumulator registers per thread covering co0..co0+63,
+     * initialized with the FP32 bias exactly like the legacy GEMM bias
+     * epilogue + k_bias_relu add. */
+    float acc[8][4];
+    #pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+        const int cB = co0 + ni * 8 + t4 * 2;
+        const float v0 = (bias != nullptr && cB < Co) ? bias[cB] : 0.0f;
+        const float v1 = (bias != nullptr && cB + 1 < Co) ? bias[cB + 1] : 0.0f;
+        acc[ni][0] = v0; acc[ni][1] = v1;      /* C rows group / cols t4*2,+1   */
+        acc[ni][2] = v0; acc[ni][3] = v1;      /* C rows group+8 / same cols    */
+    }
+
+    for (int k0 = 0; k0 < Ci; k0 += 16) {
+        /* Coalesced cooperative load of sIn: grp = tid>>4 -> channel pair cp
+         * (c0 = k0+2*cp low, c1 = c0+1 high) with hy parity hy_p = grp>>3, lx =
+         * tid&15 -> horizontal offset. Consecutive lanes read consecutive NCHW
+         * addresses (stride-1 floats). ZERO padding: out-of-bounds (iy,ix)
+         * contributes 0.0f; relu_in clamps BEFORE the BF16 conversion
+         * ((v < 0.0f) ? ... keeps NaNs). */
+        const int grp = tid >> 4;              /* 0..15 */
+        const int lx = tid & 15;               /* 0..15 */
+        const int cp = grp & 7;                /* channel pair within the K chunk */
+        const int hy_p = grp >> 3;             /* 0 or 1: even/odd halo row parity */
+        const int c0 = k0 + 2 * cp;
+        const int c1 = c0 + 1;
+        #pragma unroll
+        for (int hy2 = 0; hy2 < 5; ++hy2) {
+            const int hy = hy2 * 2 + hy_p;
+            const int iy = y0 + hy - 1;
+            const bool yok = (iy >= 0 && iy < Hh);
+            #pragma unroll
+            for (int hxo = 0; hxo < 2; ++hxo) {          /* hx = lx, then 16+lx when lx < 2 */
+                if (hxo != 0 && lx >= 2) continue;
+                const int hx = lx + hxo * 16;
+                const int ix = x0 + hx - 1;
+                float v0 = 0.0f, v1 = 0.0f;
+                if (yok && ix >= 0 && ix < Ww) {
+                    const size_t base = (size_t)iy * (size_t)Ww + (size_t)ix;
+                    if (c0 < Ci) v0 = src[(size_t)c0 * HW + base];
+                    if (c1 < Ci) v1 = src[(size_t)c1 * HW + base];
+                }
+                if (relu_in) {
+                    if (v0 < 0.0f) v0 = 0.0f;
+                    if (v1 < 0.0f) v1 = 0.0f;
+                }
+                sIn[hy][hx][cp ^ (hx & 4)] = ben3_pack_bf16x2(v0, v1);
+            }
+        }
+
+        /* ZERO-DIVISION 100%-coalesced load of u.sW from the [Co,9,Ci] BF16
+         * weights: one uint32_t word covers TWO adjacent ci of one (co,tap) row.
+         * lane8 enumerates the 8 words of the K chunk, row32 the output channel
+         * within each 32-row half; NO idx / 9 divisions anywhere. Out-of-range
+         * co stages zero. */
+        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(w3x3_bf16);
+        const int lane8 = tid & 7;
+        const int row32 = tid >> 3;                     /* 0..31 */
+        const size_t ci_half = (size_t)(Ci >> 1);       /* uint32 words per (co,tap) row */
+        const size_t k_word = (size_t)(k0 >> 1) + (size_t)lane8;
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int co_l = half * 32 + row32;
+            const int co = co0 + co_l;
+            const int sw = co_l & 4;                    /* 1-bit XOR bank swizzle */
+            #pragma unroll
+            for (int tap = 0; tap < 9; ++tap) {
+                u.sW[tap][co_l][lane8 ^ sw] = (co < Co)
+                    ? w32[((size_t)co * 9u + (size_t)tap) * ci_half + k_word] : 0u;
+            }
+        }
+        __syncthreads();
+
+        /* Double-intensity implicit GEMM: 9 taps x 8 ni tiles of m16n8k16 per
+         * K=16 chunk (72 MMAs). A fragments: rows group / group+8 at words t4 and
+         * t4+4 of sIn[py+ky][px+kx]; B fragments: words t4 / t4+4 of
+         * u.sW[tap][ni*8+group]. The ky loop stays rolled (#pragma unroll 1) so
+         * only ONE tap's A/B fragment registers are live at a time -- combined
+         * with __launch_bounds__(256, 2) this keeps the register count under the
+         * 2-blocks/SM cap with zero spills. */
+        #pragma unroll 1
+        for (int ky = 0; ky < 3; ++ky) {
+            #pragma unroll 1
+            for (int kx = 0; kx < 3; ++kx) {
+                const int tap = ky * 3 + kx;
+                const int hx0 = px0 + kx;
+                const int hx1 = px1 + kx;
+                const int sw0 = hx0 & 4;
+                const int sw1 = hx1 & 4;
+                const uint32_t a0 = sIn[py + ky][hx0][t4 ^ sw0];
+                const uint32_t a1 = sIn[py + ky][hx1][t4 ^ sw1];
+                const uint32_t a2 = sIn[py + ky][hx0][(t4 + 4) ^ sw0];
+                const uint32_t a3 = sIn[py + ky][hx1][(t4 + 4) ^ sw1];
+                #pragma unroll
+                for (int ni = 0; ni < 8; ++ni) {
+                    const int cB = ni * 8 + group;
+                    const int swB = cB & 4;
+                    const uint32_t b0 = u.sW[tap][cB][t4 ^ swB];
+                    const uint32_t b1 = u.sW[tap][cB][(t4 + 4) ^ swB];
+                    float d0 = acc[ni][0], d1 = acc[ni][1];
+                    float d2 = acc[ni][2], d3 = acc[ni][3];
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                    acc[ni][0] = d0; acc[ni][1] = d1;
+                    acc[ni][2] = d2; acc[ni][3] = d3;
+                }
+            }
+        }
+        __syncthreads();   /* before the next staging round overwrites sIn / u.sW */
+    }
+
+    /* Two-half coalesced epilogue: stage each 32-channel half of the accumulators
+     * (bias already folded in, relu_out applied verbatim like k_bias_relu) through
+     * the union's sOut half, then flush with fully coalesced NCHW writes. The
+     * __syncthreads() at the TOP of EACH half guards both the sW -> sOut union
+     * switch (half=0) and the sOut reuse between halves (half=1). */
+    const int grp2 = tid >> 4;
+    const int lx2 = tid & 15;
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        __syncthreads();   /* every warp done reading u.sW / sOut before the next writes */
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int cA = ni * 8 + t4 * 2;
+            float v0 = acc[half * 4 + ni][0], v1 = acc[half * 4 + ni][1];
+            float v2 = acc[half * 4 + ni][2], v3 = acc[half * 4 + ni][3];
+            if (relu_out) {
+                if (v0 < 0.0f) v0 = 0.0f;
+                if (v1 < 0.0f) v1 = 0.0f;
+                if (v2 < 0.0f) v2 = 0.0f;
+                if (v3 < 0.0f) v3 = 0.0f;
+            }
+            u.sOut[cA][py][group]         = v0;
+            u.sOut[cA + 1][py][group]     = v1;
+            u.sOut[cA][py][group + 8]     = v2;
+            u.sOut[cA + 1][py][group + 8] = v3;
+        }
+        __syncthreads();   /* every sOut write visible before the flush reads */
+
+        /* Flush: grp2 = tid>>4 -> channel offset within the 32-Co half, lx2 = tid&15 -> x.
+         * step enumerates the 8 tile rows x 2 channel halves: c_l = (step&1)*16+grp2,
+         * py_o = step>>1 -- consecutive lanes write consecutive NCHW addresses. */
+        #pragma unroll
+        for (int step = 0; step < 16; ++step) {
+            const int c_l = (step & 1) * 16 + grp2;
+            const int py_o = step >> 1;
+            const int co = co0 + half * 32 + c_l;
+            const int y = y0 + py_o;
+            const int x = x0 + lx2;
+            if (co < Co && y < Hh && x < Ww) {
+                dst[(size_t)co * HW + (size_t)y * (size_t)Ww + (size_t)x] = u.sOut[c_l][py_o][lx2];
+            }
+        }
+    }
+#else
+    /* FP32 CUDA-core fallback for sm < 80: IDENTICAL semantics (zero padding,
+     * relu_in before the multiply, FP32 bias init, relu_out) over the same
+     * (Co+63)/64 grid using the [Co,9,Ci] weights; each thread owns one pixel of
+     * the 8x16 tile x a 32-output-channel strip with 32 register accumulators
+     * (fully unrolled constant indices -> STACK:0 / LOCAL:0). */
+    const int tid = threadIdx.x;               /* 0..255 */
+    const int co0 = blockIdx.x * 64;
+    const int x0 = blockIdx.y * 16;
+    const int y0 = blockIdx.z * 8;
+    const size_t HW = (size_t)Hh * (size_t)Ww;
+
+    const int p_local = tid & 127;             /* 0..127: pixel in the 8x16 tile */
+    const int py = p_local >> 4, px = p_local & 15;
+    const int cob = (tid >> 7) * 32;           /* 0 or 32: output-channel strip */
+    const int Y = y0 + py, X = x0 + px;
+
+    float acc[32];
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int cog = co0 + cob + j;
+        acc[j] = (bias != nullptr && cog < Co) ? bias[cog] : 0.0f;
+    }
+
+    for (int ci = 0; ci < Ci; ++ci) {
+        for (int tap = 0; tap < 9; ++tap) {
+            const int ky = tap / 3, kx = tap - ky * 3;
+            const int iy = Y + ky - 1, ix = X + kx - 1;
+            float av = 0.0f;
+            if (iy >= 0 && iy < Hh && ix >= 0 && ix < Ww) av = src[(size_t)ci * HW + (size_t)iy * Ww + ix];
+            if (relu_in && av < 0.0f) av = 0.0f;   /* NaN < 0 is false: NaN survives */
+            #pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const int cog = co0 + cob + j;
+                if (cog < Co) {
+                    acc[j] += av * __bfloat162float(w3x3_bf16[((size_t)cog * 9u + (size_t)tap) * (size_t)Ci + ci]);
+                }
+            }
+        }
+    }
+
+    if (Y < Hh && X < Ww) {
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int cog = co0 + cob + j;
+            if (cog < Co) {
+                float v = acc[j];
+                if (relu_out && v < 0.0f) v = 0.0f;
+                dst[(size_t)cog * HW + (size_t)Y * Ww + X] = v;
+            }
+        }
+    }
+#endif
+}
+
 /* FD-W28a test bridge for cuda/tests/test_ben3_bf16_conv3x3.cpp: ONE hidden +
  * weak extern "C" launcher so the production object's nm -g T-symbol list stays
  * clean AND libferrite_dit.so keeps its exact dynamic export count (zero public
@@ -1938,6 +2293,21 @@ void ben3_w28a_conv3x3_bf16_launch(const float* src, const __nv_bfloat16* w_bf16
     void* args[] = {(void*)&src, (void*)&w_bf16, (void*)&bias, (void*)&dst,
                     (void*)&Ci, (void*)&Hh, (void*)&Ww, (void*)&Co, (void*)&relu_in, (void*)&relu_out};
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16), grid, dim3(256), args, 0, st);
+}
+
+/* FD-W28c test bridge for cuda/tests/test_ben3_bf16_conv3x3_co64.cpp: ONE hidden +
+ * weak extern "C" launcher so the production object's nm -g T-symbol list stays
+ * clean AND libferrite_dit.so keeps its exact dynamic export count (zero public
+ * C ABI changes). Named WITHOUT an "fdit_" prefix on purpose; sits right beside
+ * ben3_w28a_conv3x3_bf16_launch. Weights are the [Co,9,Ci] (#c3) BF16 repack. */
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28c_conv3x3_bf16_co64_launch(const float* src, const __nv_bfloat16* w3x3_bf16, const float* bias,
+                                        float* dst, int Ci, int Hh, int Ww, int Co,
+                                        int relu_in, int relu_out, cudaStream_t st) {
+    dim3 grid((unsigned)((Co + 63) / 64), (unsigned)((Ww + 15) / 16), (unsigned)((Hh + 7) / 8));
+    void* args[] = {(void*)&src, (void*)&w3x3_bf16, (void*)&bias, (void*)&dst,
+                    (void*)&Ci, (void*)&Hh, (void*)&Ww, (void*)&Co, (void*)&relu_in, (void*)&relu_out};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co64), grid, dim3(256), args, 0, st);
 }
 
 /* ------------------------------------------------------------------ */
