@@ -234,6 +234,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W27b Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `7c86947`)
+
+MoGe-2 Pure-PTX BF16 Tensor-Core GEMM — verified with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W27b (`7c86947`) | MoGe-2 Pure-PTX BF16 Tensor-Core GEMM (`cuda/src/fdit_depth_moge2.cu`, `cuda/tests/test_moge2_bf16_gemm.cpp`) | Replaces the TF32 MoGe-2 GEMM path with pure-PTX `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` kernel `k_gemm_bf16`: same `64x64` output tile, `dim3(128)` `2x2` warp grid, `acc[2][4][4]` FP32 accumulators, and identical **10,240 B** SMEM (`As/Ws[64][20]`, pad-4 = 0-way bank conflicts) as TF32 `k_gemm`, but `BK = 32` BF16 elements packed into 16 `uint32_t` `bf16x2` words per row (`moge2_pack_bf16x2` single file-scope definition via `cvt.rn.bf16x2.f32`), halving `__syncthreads()` barriers and doubling Tensor-Core throughput across all 48 ViT GEMMs + `scale_head` + neck/head projections; all 5 epilogue modes (`0..4`), nullable bias/gamma/res, `ldc > N` guard preservation, `sm<80` scalar fallback, runtime opt-out `FDIT_MOGE2_GEMM_TF32=1`, `fdit_w25q_*` and `fdit_w26d_*` TF32 bridges untouched, **72** registers, **0 B** stack frame / **0 B** spills (`STACK:0/LOCAL:0`), `NM_GLOBAL_CLEAN`. Live RTX 5060 Ti (`sm_120`, CUDA 13.2) interleaved ABBA microkernel vs TF32 `k_gemm`: `mlp-fc1` (`1370x1536x384 mode=1` GELU) **0.1038 → 0.0748 ms** (**1.387×** vs TF32; **2.74×** vs pre-FD-W25q FP32 `0.205 ms`), `mlp-fc2` (`1370x384x1536 mode=2` LayerScale+Res) **0.1132 → 0.0748 ms** (**1.512×** vs TF32; **2.95×** vs pre-FD-W25q FP32 `0.221 ms`), `qkv` (`1370x1152x384 mode=0`) **0.0770 → 0.0540 ms** (**1.426×** vs TF32); live E2E MoGe-2 (`moge2_vits_fp16.safetensors`, 518×518) warm median **38.64 → 37.34 ms** (`FDIT_MOGE2_GEMM_TF32=1` vs default BF16; cumulative `41.98 → 38.85 (FD-W27a) → 37.34 ms (FD-W27b)`), `depth_cosine = 1.000000`, `normal_cosine = 1.000000`, `0` NaN/Inf, **0 B** VRAM leak across 3 cycles; **998/998** PASS (`test_moge2_bf16_gemm`) + **479/479** PASS (`test_moge2_gemm`) = **1,477/1,477** total. |
+
+Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `FDIT_API` exports in rebuilt `libferrite_dit.so`, **0** leaked symbols; `FDIT_MOGE2_GEMM_TF32=1` opt-out preserved, `fdit_w25q_*` and `fdit_w26d_*` TF32 bridges untouched.
+
+---
+
 ## 1. Multi-Resolution T2I Matrix — `RTX 5060 Ti 16GB` (`sm_120`)
 
 All cases run **2 independent cold-process executions** (`--seed 42`, `4` Euler steps, `FDIT_NVFP4_1PASS=1`, real Qwen3 prompt embeddings, zero-dep RFC-2083 PNG output). Times report `min(run1, run2)`; SHA-256 compares the full output PNG file byte-for-byte.
