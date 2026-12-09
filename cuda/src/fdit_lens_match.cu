@@ -127,18 +127,22 @@ static __device__ __forceinline__ float fd_lm_w_cobalt(float h_deg, float C) {
          * fd_lm_sstep(0.008f, 0.025f, C);
 }
 
-/* Table-free FP32 atan2(y,x) in [-pi,pi]: the ratio is folded into [0, tan(pi/8)] via the
- * pi/4 - atan((1-r)/(1+r)) identity and evaluated with a truncated odd Taylor series (truncation
- * error < 1e-6 rad). Deliberately NOT libdevice atan2f: inlining libdevice atan2f together with
+/* Table-free FP32 atan2(y,x) in [-pi,pi]: the min/max ratio r in [0,1] is split at tan(pi/8):
+ * r <= tan(pi/8) evaluates the truncated odd Taylor series P(r) directly, while r > tan(pi/8)
+ * folds via the pi/4 - atan((1-r)/(1+r)) identity so the polynomial argument is ALWAYS in
+ * [0, tan(pi/8)] and the truncation error stays < 8e-7 rad everywhere (the unconditional fold
+ * used to evaluate P near q -> 1 where the 6-term series drifts up to 0.0414 rad). Deliberately
+ * NOT libdevice atan2f: inlining libdevice atan2f together with
  * cosf/sinf makes ptxas keep its internal staging buffer in LOCAL memory (32-byte stack frame);
- * this scalar-register form keeps every kernel at STACK:0 / LOCAL:0 and is mirrored line-for-line
- * by the CPU golden reference t_atan2. */
+ * this scalar-register form keeps every kernel at STACK:0 / LOCAL:0; the CPU golden reference
+ * t_atan2 uses the true libm atan2 and validates this polynomial to < 8e-7 rad. */
 static __device__ __forceinline__ float fd_lm_atan2(float y, float x) {
     if (y == 0.0f) return x < 0.0f ? FD_LM_PI : 0.0f;   /* axis/degenerate case (also atan2(0,0)==0) */
     const float ax = fabsf(x), ay = fabsf(y);
     const bool swap = ay > ax;                          /* |y| > |x| -> cofactor identity */
     const float r  = swap ? ax / ay : ay / ax;          /* min/max ratio in [0,1] (denominator > 0) */
-    const float q  = (1.0f - r) / (1.0f + r);           /* folded argument in [0, tan(pi/8)] */
+    const bool fold = r > 0.41421356237309505f;         /* tan(pi/8): domain split of the fold */
+    const float q  = fold ? (1.0f - r) / (1.0f + r) : r; /* polynomial argument strictly in [0, tan(pi/8)] */
     const float q2 = q * q;
     /* P(q) = q - q^3/3 + q^5/5 - q^7/7 + q^9/9 - q^11/11  (Horner in q^2) */
     const float P = q * (1.0f + q2 * (-0.333333333333333315f
@@ -146,7 +150,7 @@ static __device__ __forceinline__ float fd_lm_atan2(float y, float x) {
                        + q2 * (-0.142857142857142849f
                        + q2 * (0.111111111111111095f
                        + q2 * (-0.090909090909090936f))))));
-    float a = 0.25f * FD_LM_PI - P;                     /* atan(r) magnitude base in [pi/4 - P] */
+    float a = fold ? (0.25f * FD_LM_PI - P) : P;        /* atan(r) magnitude base: pi/4 - P when folded, else P */
     if (swap) a = 0.5f * FD_LM_PI - a;                  /* |y| > |x| cofactor fold */
     if (x < 0.0f) a = FD_LM_PI - a;                     /* left half-plane */
     if (y < 0.0f) a = -a;                               /* lower half-plane */

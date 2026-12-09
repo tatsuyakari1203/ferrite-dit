@@ -126,9 +126,11 @@ static void dev_download_bits(const float* d, std::vector<uint32_t>& bits, size_
 /* ------------------------------------------------------------------ */
 /* CPU golden reference — mirrors the device math line-for-line (same constants, same operation   */
 /* order, same ascending tap order, same 18-iteration bisection). Host-only: runs on plain vectors,*/
-/* never touches CUDA. The only deliberate divergence: the device hue rotation uses the MUFU       */
+/* never touches CUDA. Two deliberate divergences: the device hue rotation uses the MUFU          */
 /* __sinf/__cosf intrinsics (STACK:0/LOCAL:0 policy) while the golden uses libm sinf/cosf — both   */
-/* agree to ~4e-7 absolute over [-pi,pi], far inside the 5e-5 parity budget.                       */
+/* agree to ~4e-7 absolute over [-pi,pi]; and the golden hue angle is the true libm atan2 while    */
+/* the device uses the folded Taylor polynomial — they agree to < 8e-7 rad, far inside the 5e-5    */
+/* parity budget.                                                                                  */
 /* ------------------------------------------------------------------ */
 
 #define FD_T_PI    3.14159265358979f
@@ -213,24 +215,12 @@ static inline float t_pearl(float x, float knee, float ceil_v) { /* mirror fd_lm
     return knee + span * (1.0f - exp2f(-(x - knee) / span * FD_T_LOG2E));
 }
 
-/* Mirror of the table-free device atan2 (fd_lm_atan2) — identical branches and polynomial. */
+/* True IEEE atan2 golden reference: validates fd_lm_atan2 against libm instead of duplicating its
+ * polynomial (the old mirrored formula shared the device domain-fold bug near the OKLab A/B axes,
+ * masking up to ~4.7 deg of phantom hue rotation). The y == 0 guard matches the device axis case. */
 static inline float t_atan2(float y, float x) {
-    if (y == 0.0f) return x < 0.0f ? FD_T_PI : 0.0f;
-    const float ax = std::fabs(x), ay = std::fabs(y);
-    const bool swap = ay > ax;
-    const float r  = swap ? ax / ay : ay / ax;
-    const float q  = (1.0f - r) / (1.0f + r);
-    const float q2 = q * q;
-    const float P = q * (1.0f + q2 * (-0.333333333333333315f
-                       + q2 * (0.200000000000000011f
-                       + q2 * (-0.142857142857142849f
-                       + q2 * (0.111111111111111095f
-                       + q2 * (-0.090909090909090936f))))));
-    float a = 0.25f * FD_T_PI - P;
-    if (swap) a = 0.5f * FD_T_PI - a;
-    if (x < 0.0f) a = FD_T_PI - a;
-    if (y < 0.0f) a = -a;
-    return a;
+    if (y == 0.0f) return x < 0.0f ? FD_T_PI : 0.0f;   /* axis/degenerate case (also atan2(0,0)==0) */
+    return std::atan2(y, x);
 }
 
 /* Mirror of fd_lm_k_box: separable replicate-padded box, ascending tap order, same inv_n product. */
@@ -859,6 +849,89 @@ int main() {
         }
     }
     sec("cpu golden parity");
+
+    /* ---- zero-op phantom-hue regression (fd_lm_atan2 domain-fold fix) ---- */
+    sec_begin();
+    {
+        /* All-zero optical config: every strength/shift/vignette/coating/subtractive/MTF term is 0,
+         * pearl knee/ceiling at 0.98/1.0, opacity 1.0, linear in/out. With the atan2 domain fold
+         * fixed, saturated cobalt near the OKLab A/B axes and a full 360-deg hue wheel must pass
+         * through unchanged — zero phantom hue rotation (the old unconditional fold evaluated the
+         * 6-term series near q -> 1 where it drifts up to 0.0414 rad ~ 4.7 deg of hue). */
+        FditLensMatchConfig z = dflt;
+        z.deveil_strength = 0.0f; z.deveil_max_frac = 0.0f;
+        z.veiling_base_r = 0.0f; z.veiling_base_g = 0.0f; z.veiling_base_b = 0.0f;
+        z.vignette_lift = 0.0f; z.vignette_warm = 0.0f; z.tstop_ev = 0.0f;
+        z.coating_warmth = 0.0f; z.coating_tint = 0.0f; z.spectral_sep = 0.0f;
+        z.skin_hue_restore_deg = 0.0f; z.cobalt_hue_shift_deg = 0.0f;
+        z.pearl_knee = 0.98f; z.pearl_ceil = 1.0f;
+        z.subtractive_chroma = 0.0f; z.subtractive_density = 0.0f; z.skin_protect = 0.0f;
+        z.mtf_micro_contrast = 0.0f; z.mtf_fine_px = 1.0f; z.mtf_coarse_px = 2.0f;
+        z.opacity = 1.0f; z.input_is_linear = 1;
+
+        /* Rows 0-1: 360-deg hue wheel at HSV s=0.98, v=0.97 — the small saturation floor keeps every
+         * channel in [0.0194, 0.97]: strictly inside the [0, pearl_ceil] gamut box with a wide margin,
+         * so the fixed-L chroma bisection never fires on either side and the max channel stays below
+         * the pearl knee (shoulder is a strict no-op). An exact s=1 wheel would put two channels at
+         * exactly 0, where host/device ULP rounding of the OKLab round-trip can flip the knife-edge
+         * gamut predicate and desaturate one side only. Rows 2-3: saturated cobalt [0.15,0.09,0.84]. */
+        const int WW = 360, WH = 4; const size_t WN = (size_t)WW * WH, WN3 = WN * 3u;
+        std::vector<float> wimg(WN3, 0.0f);
+        for (int y = 0; y < WH; ++y) {
+            for (int x = 0; x < WW; ++x) {
+                const size_t p = (size_t)y * (size_t)WW + (size_t)x;
+                if (y < 2) {
+                    const float hdeg = (float)x;                     /* one degree per column */
+                    const float Vv = 0.97f, Ss = 0.98f;              /* value / saturation */
+                    const float Cc = Vv * Ss;                        /* chroma == 0.9506 */
+                    const float Mn = Vv - Cc;                        /* min channel == 0.0194 > 0 */
+                    const float hp = std::fmod(hdeg / 60.0f, 6.0f);
+                    const float Xc = Mn + Cc * (1.0f - std::fabs(std::fmod(hp, 2.0f) - 1.0f));
+                    float r1 = Mn, g1 = Mn, b1 = Mn;
+                    if      (hp < 1.0f) { r1 = Vv; g1 = Xc; }
+                    else if (hp < 2.0f) { r1 = Xc; g1 = Vv; }
+                    else if (hp < 3.0f) { g1 = Vv; b1 = Xc; }
+                    else if (hp < 4.0f) { g1 = Xc; b1 = Vv; }
+                    else if (hp < 5.0f) { r1 = Xc; b1 = Vv; }
+                    else                { r1 = Vv; b1 = Xc; }
+                    wimg[p * 3u + 0] = r1; wimg[p * 3u + 1] = g1; wimg[p * 3u + 2] = b1;
+                } else {
+                    wimg[p * 3u + 0] = 0.15f; wimg[p * 3u + 1] = 0.09f; wimg[p * 3u + 2] = 0.84f;
+                }
+            }
+        }
+
+        float* d_src = dev_upload(wimg);
+        float* d_dst = dev_upload(std::vector<float>(WN3, 0.0f));
+        dev_poison_nan(d_dst, WN3);                                  /* poison before apply */
+        CHECK(fdit_lens_match_apply_rgb_f32(d_src, d_dst, WW, WH, &z, NULL) == 0, "zero-op rc==0");
+        std::vector<float> gout; dev_download(d_dst, gout, WN3);
+
+        double maxdiff_in = 0.0; long nan_cnt = 0;
+        for (size_t i = 0; i < WN3; ++i) {
+            if (std::isnan(gout[i])) { ++nan_cnt; continue; }
+            const double d = std::fabs((double)gout[i] - (double)wimg[i]);
+            if (d > maxdiff_in) maxdiff_in = d;
+        }
+        CHECK(nan_cnt == 0, "zero-op: poisoned dst fully overwritten (no NaN survives)");
+        CHECK(maxdiff_in < 5e-4,
+              "zero-op: cobalt + 360-deg hue wheel pass through with zero phantom hue shift (< 5e-4)");
+        std::printf("     zero-op phantom-hue regression max|out-in| = %.3e\n", maxdiff_in);
+
+        /* Same frame against the true-atan2 CPU golden: full-pipeline parity stays < 5e-5. */
+        LmGold goldZ = cpu_golden(wimg, WW, WH, z);
+        double maxdiff_gold = 0.0;
+        for (size_t i = 0; i < WN3; ++i) {
+            if (std::isnan(gout[i])) continue;
+            const double d = std::fabs((double)gout[i] - (double)goldZ.rgb[i]);
+            if (d > maxdiff_gold) maxdiff_gold = d;
+        }
+        CHECK(maxdiff_gold <= 5e-5, "zero-op: GPU vs true-atan2 CPU golden parity <= 5e-5");
+        std::printf("     zero-op golden parity max diff = %.3e\n", maxdiff_gold);
+
+        CUDA_OK(cudaFree(d_src)); CUDA_OK(cudaFree(d_dst));
+    }
+    sec("zero-op phantom hue regression");
 
     /* ---- physical invariants ---- */
     sec_begin();
