@@ -5,7 +5,8 @@
  *   - Supports multiple LoRAs merged in one pass (paths[], strengths[], count).
  *   - Supports Kohya (lora_down/lora_up + optional alpha) and Diffusers / ai-toolkit
  *     (lora_A/lora_B + optional alpha), underscore lora_unet_/lora_transformer_ keys,
- *     split q_proj/k_proj/v_proj -> qkv, to_q/to_k/to_v, FLUX.2 & FLUX.3 double/single blocks.
+ *     split q_proj/k_proj/v_proj -> qkv, to_q/to_k/to_v, FLUX.2 & FLUX.3 double/single blocks,
+ *     and Qwen-Image-2.1 (FD-Q21-W5a) diffusion_model.transformer_blocks.{i}.* stems.
  *   - Supports BF16 / FP16 / FP32 LoRA weights and I8 / BF16 / FP16 / FP32 base weights.
  *   - Row-tiled streaming: ~40-64 MiB cudaMalloc peak (< 512 MiB total process VRAM).
  *   - Double-buffered cuBLASLt FP32 SGEMM + fdit_fwht256_f32 + pinned D2H overlapped with
@@ -1011,6 +1012,23 @@ static bool parse_block_index_suffix(
     return !out_rest.empty();
 }
 
+/* Qwen-Image-2.1 (FD-Q21-W5a) native linear targets inside transformer_blocks.{i}. */
+static bool is_qwen_linear_suffix(const std::string& rest, bool under) {
+    static const char* const kDotted[] = {
+        "attn.to_q", "attn.to_k", "attn.to_v",
+        "attn.to_out.0", "img_mlp.gate_up", "img_mlp.out",
+    };
+    static const char* const kUnderscored[] = {
+        "attn_to_q", "attn_to_k", "attn_to_v",
+        "attn_to_out_0", "img_mlp_gate_up", "img_mlp_out",
+    };
+    const char* const* tab = under ? kUnderscored : kDotted;
+    for (int i = 0; i < 6; ++i) {
+        if (rest == tab[i]) return true;
+    }
+    return false;
+}
+
 struct ResolvedTarget {
     std::string base_key;
     int64_t row_offset = 0;
@@ -1152,6 +1170,37 @@ struct BaseKeyIndex {
         return false;
     }
 
+    /* Qwen-Image-2.1 stem mapping: diffusion_model.transformer_blocks.{i}.{suffix} and bare
+     * transformer_blocks.{i}.{suffix} fold onto the canonical FD-Q21-W5a base tensor
+     * transformer_blocks.{i}.{suffix}.weight; Kohya lora_unet_/lora_transformer_ underscore
+     * forms (transformer_blocks_{i}_{suffix}, incl. an optional diffusion_model_ infix) map
+     * via the underscore index. Fail-closed: every path requires a real base tensor match. */
+    bool resolve_qwen(const std::string& stem, ResolvedTarget& out) const {
+        std::string bidx, rest;
+        /* Dotted form (diffusers / ai-toolkit): identity onto the canonical base name. */
+        if (parse_block_index_suffix(stem, "transformer_blocks.", '.', bidx, rest) &&
+            is_qwen_linear_suffix(rest, false)) {
+            return lookup_full("transformer_blocks." + bidx + "." + rest, out);
+        }
+        /* Underscore form (Kohya), optional diffusion_model_ infix after lora_unet_/lora_transformer_. */
+        std::string u = stem;
+        if (starts_with(u, "diffusion_model_")) u.erase(0, 16u);
+        if (parse_block_index_suffix(u, "transformer_blocks_", '_', bidx, rest) &&
+            is_qwen_linear_suffix(rest, true)) {
+            auto uit = underscore_to_base.find("transformer_blocks_" + bidx + "_" + rest);
+            if (uit != underscore_to_base.end()) {
+                const auto& info = base_tensors.at(uit->second);
+                if (info.shape.size() == 2 && info.shape[0] > 0 && info.shape[1] > 0) {
+                    out.base_key = uit->second;
+                    out.row_offset = 0;
+                    out.row_len = info.shape[0];
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     bool resolve(const std::string& lora_prefix, ResolvedTarget& out) const {
         std::string stem = strip_known_prefixes(lora_prefix);
 
@@ -1172,6 +1221,9 @@ struct BaseKeyIndex {
                 }
             }
         }
+
+        /* 2b. Qwen-Image-2.1 native transformer_blocks.{i}.* stems (FD-Q21-W5a). */
+        if (resolve_qwen(stem, out)) return true;
 
         /* 3. Diffusers / ai-toolkit dotted block keys. */
         std::string bidx, rest;
@@ -1246,6 +1298,8 @@ struct BaseKeyIndex {
             for (const auto& kv : kTopAliases) {
                 if (ustem == dots_to_underscores(kv.first) && lookup_full(kv.second, out)) return true;
             }
+            /* 5b. Qwen-Image-2.1 Kohya underscore fallback (incl. diffusion_model_ infix). */
+            if (resolve_qwen(ustem, out)) return true;
         }
         return false;
     }
