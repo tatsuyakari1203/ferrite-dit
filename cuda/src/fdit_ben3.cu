@@ -253,6 +253,18 @@ static inline bool ben3_attn_bf16_io_off() {
     return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
 }
 
+/* FD-W28g runtime opt-out: FDIT_BEN3_W28G_OFF set to any non-empty value other than
+ * "0" keeps the EXACT FD-W28f pipeline (unfused ViT step 1 / plain k_resid_scale step
+ * 10, FP32 rsz + launch_conv out_conv, launch_conv + k_sigmoid mask-head tail,
+ * FD-W28a 32-Co Conv3x3 for mask_heads.{best}.0) for honest same-binary ABBA
+ * benchmarking against FD-W28f on ONE binary. The whole fusion pack is ALSO disabled
+ * automatically whenever !h->use_fast_decoder || !h->use_bf16 because every pillar
+ * gates on both flags at its dispatch site. */
+static inline bool ben3_w28g_off() {
+    const char* env = std::getenv("FDIT_BEN3_W28G_OFF");
+    return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
+}
+
 /* FD-W28a forward declaration: k_ben3_conv3x3_bf16 is a file-scope static __global__
  * defined OUTSIDE this anonymous namespace (right after it closes, beside k_attn /
  * k_attn_bf16) and is launched exclusively via cudaLaunchKernel inside conv_as_gemm
@@ -311,6 +323,24 @@ static __global__ void k_qkv_split_rope_bf16(const float* __restrict__ qkv, __nv
 static __global__ void __launch_bounds__(128, 5)
 k_attn_bf16_io(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K,
                const __nv_bfloat16* __restrict__ V, __nv_bfloat16* __restrict__ O, int T);
+
+/* FD-W28g forward declarations: the three fusion-pack kernels are file-scope static
+ * __global__ defined OUTSIDE this anonymous namespace (k_add_resize_to_bf16 /
+ * k_conv1x1_c32_to_1_sigmoid right beside k_gelu_to_bf16; k_ben3_conv3x3_bf16_co32_fast
+ * right after k_ben3_conv3x3_bf16_co64) and are launched exclusively via cudaLaunchKernel
+ * inside ffb / infer_core / conv_as_gemm and through the three extern "C" hidden+weak
+ * bridge launchers ben3_w28g_*_launch (NM_GLOBAL_CLEAN: nm -g never shows
+ * k_add_resize_to_bf16, k_conv1x1_c32_to_1_sigmoid, k_ben3_conv3x3_bf16_co32_fast or
+ * ben3_w28g_*). */
+static __global__ void k_add_resize_to_bf16(const float* __restrict__ a, const float* __restrict__ b,
+                                            __nv_bfloat16* __restrict__ dst_bf16,
+                                            int C, int Hh, int Ww, int OHh, int OWw);
+static __global__ void k_conv1x1_c32_to_1_sigmoid(const float* __restrict__ src, const float* __restrict__ w,
+                                                  const float* __restrict__ bias, float* __restrict__ dst, int Sdst);
+static __global__ void __launch_bounds__(256, 2)
+k_ben3_conv3x3_bf16_co32_fast(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w3x3_bf16,
+                              const float* __restrict__ bias, float* __restrict__ dst,
+                              int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out);
 
 namespace {
 
@@ -948,6 +978,21 @@ static int conv_as_gemm(FditBen3* h, cudaStream_t st, const float* src, const fl
      * conv_as_gemm so CUDA Graph capture stays clean. */
     if (h->use_fast_decoder && h->use_bf16 && convt_mode == 0 && Kk == 3 && stride == 1 && pad == 1 &&
         OHh == Hh && OWw == Ww && !ben3_conv3x3_legacy()) {
+        /* FD-W28g pillar 4: high-throughput 2-blocks/SM pure-PTX BF16 kernel for Co <= 32
+         * with Ci % 16 == 0 and a loaded #c3 [Co,9,Ci] repack (the three mask_head
+         * hypothesis Conv3x3 tensors, Ci=64, Co=32). FDIT_BEN3_W28G_OFF=1 opts out to the
+         * FD-W28a 32-Co kernel below. */
+        if (Co <= 32 && (Ci & 15) == 0 && !ben3_w28g_off()) {
+            auto it3g = h->w3x3_bf16.find(wflat);
+            if (it3g != h->w3x3_bf16.end()) {
+                dim3 grid((unsigned)((Co + 31) / 32), (unsigned)((Ww + 15) / 16), (unsigned)((Hh + 15) / 16));
+                const __nv_bfloat16* w3 = it3g->second;
+                void* args[] = {(void*)&src, (void*)&w3, (void*)&bias, (void*)&dst,
+                                (void*)&Ci, (void*)&Hh, (void*)&Ww, (void*)&Co, (void*)&relu_in, (void*)&relu_out};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co32_fast), grid, dim3(256), args, 0, st);
+                return FDIT_BEN3_OK;
+            }
+        }
         /* FD-W28c: high-throughput 64-Co pure-PTX BF16 kernel for Co > 32 with
          * Ci % 16 == 0 and a loaded #c3 [Co,9,Ci] repack; FDIT_BEN3_CONV3X3_CO64_OFF
          * opts out to the FD-W28a 32-Co kernel below. */
@@ -1233,12 +1278,20 @@ static int ffb(FditBen3* h, cudaStream_t st, const float* in_buf, const float* s
                int u, int S, int target, float* out_buf) {
     const std::string base = "seg_head.scratch.refinenet" + std::to_string(u) + ".resConfUnit";
     int T = target ? target : S * 2;
-    size_t rsz_need = (size_t)256 * (size_t)(T > S ? T : S) * (size_t)(T > S ? T : S) * sizeof(float);
+    /* FD-W28g pillar 2: when the fusion pack is live the S_RSZ slot only ever needs the
+     * RCU c1 temp (256*S^2 floats -- 67.1 MB max at S=256) because the resize destination
+     * becomes the BF16 S_ACT_BF16 buffer directly; the old 256*max(T,S)^2 FP32 rsz buffer
+     * (268.4 MB at T=512) is gone (-201.3 MB peak scratch VRAM). */
+    const bool w28g = h->use_fast_decoder && h->use_bf16 && !ben3_w28g_off();
+    size_t rsz_need = w28g ? (size_t)256 * (size_t)S * (size_t)S * sizeof(float)
+                           : (size_t)256 * (size_t)(T > S ? T : S) * (size_t)(T > S ? T : S) * sizeof(float);
     float* tmpA = (float*)h->ensure(S_TMPA, (size_t)256 * S * S * sizeof(float));
     float* tmpB = (float*)h->ensure(S_TMPB, (size_t)256 * S * S * sizeof(float));
     float* tmpC = (float*)h->ensure(S_TMPC, (size_t)256 * S * S * sizeof(float));
     float* rsz  = (float*)h->ensure(S_RSZ, rsz_need);
-    if (!tmpA || !tmpB || !tmpC || !rsz) return FDIT_BEN3_ERR_OOM;
+    __nv_bfloat16* actb = nullptr;
+    if (w28g) actb = (__nv_bfloat16*)h->ensure(S_ACT_BF16, (size_t)256 * (size_t)T * (size_t)T * sizeof(__nv_bfloat16));
+    if (!tmpA || !tmpB || !tmpC || !rsz || (w28g && !actb)) return FDIT_BEN3_ERR_OOM;
 
     const float* cur = in_buf;
     if (skip_buf_opt) {
@@ -1252,6 +1305,31 @@ static int ffb(FditBen3* h, cudaStream_t st, const float* in_buf, const float* s
     size_t n = (size_t)256 * S * S;
     int blocks = (int)((n + 255) / 256);
     k_add_kernel<<<blocks, 256, 0, st>>>(cur, tmpC, tmpA, n);         /* cur + delta == RCU_repo(cur) */
+
+    if (w28g) {
+        /* FD-W28g pillar 2: ONE fused add+resize+BF16-cast kernel writes the BF16 activation
+         * buffer straight from the FP32 sum (coordinate math verbatim k_resize_nchw), then the
+         * precast BF16 Conv1x1 GEMM + bias epilogue -- k_add_kernel's resize leg,
+         * launch_resize and the internal k_f32_to_bf16 of launch_conv are ALL gone. */
+        const int Cc = 256; int Hh = S, Ww = S, OHh = T, OWw = T;
+        int blocks_ar = (int)((n + 255) / 256);
+        if (blocks_ar > 65535) blocks_ar = 65535;                    /* grid-stride loop covers the rest */
+        void* args[] = {(void*)&cur, (void*)&tmpC, (void*)&actb, (void*)&Cc,
+                        (void*)&Hh, (void*)&Ww, (void*)&OHh, (void*)&OWw};
+        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_add_resize_to_bf16), dim3((unsigned)blocks_ar), dim3(256), args, 0, st);
+
+        const std::string rp = "seg_head.scratch.refinenet" + std::to_string(u) + ".out_conv.";
+        const float* w_out = h->w.at((rp + "weight").c_str());
+        const float* b_out = h->w.at((rp + "bias").c_str());
+        int rcg = gemm_nobias_bf16(h, st, out_buf, actb, w_bf16_of(h, w_out),
+                                   (int)((size_t)T * T), 256, 256, (int)((size_t)T * T), /*transA=*/0);
+        if (rcg != FDIT_BEN3_OK) return rcg;
+        size_t nout1 = (size_t)256 * (size_t)T * T;
+        int blocks1 = (int)((nout1 + 255) / 256);
+        if (blocks1 > 65535) blocks1 = 65535;                        /* grid-stride loop covers the rest */
+        k_bias_relu<<<blocks1, 256, 0, st>>>(out_buf, b_out, nout1, T * T, /*relu_out=*/0);
+        return FDIT_BEN3_OK;
+    }
 
     if (T != S) launch_resize(st, tmpA, rsz, 256, S, S, T, T);
     else cudaMemcpyAsync(rsz, tmpA, n * sizeof(float), cudaMemcpyDeviceToDevice, st);
@@ -1293,6 +1371,20 @@ static const Ben3W28cC3 kBen3W28cC3List[22] = {
     {"seg_head.scratch.refinenet4.resConfUnit2.conv2.weight", 256, 256},
     {"seg_head.mask_head.output_conv1.weight", 256, 128},
     {"seg_head.mask_head.upsample_2x.2.weight", 64, 64},
+};
+
+/* ------------------------------------------------------------------ */
+/* FD-W28g pillar 4: the THREE BEN3 mask_head hypothesis Conv3x3(s=1,p=1) */
+/* weight tensors with Ci=64, Co=32 that receive the SAME load-time      */
+/* zero-division [Co,9,Ci] (#c3) repack for k_ben3_conv3x3_bf16_co32_fast. */
+/* Source layout is the stored / BN-folded OIHW [Co,Ci,9] flat row       */
+/* (tap = ky*3+kx) already living in the arena under the plain name.     */
+/* ------------------------------------------------------------------ */
+struct Ben3W28gC3 { const char* name; int Ci; int Co; };
+static const Ben3W28gC3 kBen3W28gC3List[3] = {
+    {"seg_head.mask_head.mask_heads.0.0.weight", 64, 32},
+    {"seg_head.mask_head.mask_heads.1.0.weight", 64, 32},
+    {"seg_head.mask_head.mask_heads.2.0.weight", 64, 32},
 };
 
 /* ------------------------------------------------------------------ */
@@ -1606,6 +1698,29 @@ static bool load_checkpoint(FditBen3* h, const char* path) {
         arena.insert(arena.end(), rep.begin(), rep.end());
     }
 
+    /* FD-W28g pillar 4: load-time zero-division [Co,9,Ci] (#c3) repack of the THREE
+     * mask_head hypothesis Conv3x3 tensors (Ci=64, Co=32) -- IDENTICAL math to the
+     * FD-W28c loop above over kBen3W28gC3List. */
+    for (int i = 0; i < 3; ++i) {
+        const Ben3W28gC3& t = kBen3W28gC3List[i];
+        size_t off = SIZE_MAX;
+        for (const auto& kv : offsets) if (kv.second == t.name) { off = kv.first; break; }
+        if (off == SIZE_MAX) { mf.close_file(); return false; }   /* source tensor missing -> hard fail */
+        std::vector<float> rep((size_t)t.Co * (size_t)t.Ci * 9u);
+        const float* srcp = arena.data() + off;                   /* no arena mutation until copy done */
+        for (int co = 0; co < t.Co; ++co) {
+            for (int tap = 0; tap < 9; ++tap) {
+                float* row = rep.data() + ((size_t)co * 9u + (size_t)tap) * (size_t)t.Ci;
+                for (int ci = 0; ci < t.Ci; ++ci) {
+                    row[ci] = srcp[((size_t)co * (size_t)t.Ci + (size_t)ci) * 9u + (size_t)tap];
+                }
+            }
+        }
+        while ((arena.size() & 7u) != 0u) arena.push_back(0.0f);   /* 16B-aligned arena_bf16 twin offset */
+        offsets.emplace_back(arena.size(), std::string(t.name) + "#c3");
+        arena.insert(arena.end(), rep.begin(), rep.end());
+    }
+
     /* FD-W28d: load-time fused QKV weight & bias repack for the fused ViT path.
      * For each encoder layer l = 0..kLayersRun-1 the three [kD,kD] projection
      * weights are concatenated row-block-wise into ONE [3*kD,kD] tensor under
@@ -1723,6 +1838,15 @@ static bool load_checkpoint(FditBen3* h, const char* path) {
             const std::string c3n = std::string(kBen3W28cC3List[i].name) + "#c3";
             h->w3x3_bf16[wf] = w_bf16_of(h, h->w.at(c3n.c_str()));
         }
+        /* FD-W28g pointer map entries: the three mask_head hypothesis Conv3x3 FP32
+         * weight pointers -> BF16 [Co,9,Ci] (#c3) twins for k_ben3_conv3x3_bf16_co32_fast.
+         * Reuses the existing w3x3_bf16 map: ZERO extra cudaMalloc/cudaFree, cleared in
+         * destroy_impl (0 B leak). */
+        for (int i = 0; i < 3; ++i) {
+            const float* wf = h->w.at(kBen3W28gC3List[i].name);
+            const std::string c3n = std::string(kBen3W28gC3List[i].name) + "#c3";
+            h->w3x3_bf16[wf] = w_bf16_of(h, h->w.at(c3n.c_str()));
+        }
         /* FD-W28e pointer map entry: the #4p FP32 weight pointer -> BF16 [Co4,9,Ci]
          * (#4p3) twin for the fused convt4+pixel-shuffle kernel. Reuses the existing
          * w3x3_bf16 map: ZERO extra cudaMalloc/cudaFree (points into arena/arena_bf16),
@@ -1824,6 +1948,20 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
          * per layer replace the legacy k_ln / 3x QKV GEMM / 2x k_rope /
          * k_resid_scale+k_ln / k_gelu ladder (187 -> ~90 launches over the 11
          * layers and ~2.0 GB of redundant FP32<->BF16 DRAM round-trips gone). */
+        /* FD-W28g pillar 1: inter-layer fusion gate. When live, layer 0's norm1 BF16
+         * activations are pre-computed ONCE before the loop and EVERY step-10 residual
+         * add fuses the NEXT layer's norm1 LayerNorm into the SAME k_resid_scale_ln_bf16
+         * pass that writes the FP32 x_cur -- -10 k_ln_to_bf16 launches and -252 MB of
+         * redundant FP32->BF16 DRAM traffic over the 11 layers. */
+        const bool w28g = h->use_fast_decoder && h->use_bf16 && !ben3_w28g_off();
+        if (w28g) {
+            const std::string p0 = "encoder.layer.0.";
+            const float* n1w0 = h->w.at((p0 + "norm1.weight").c_str());
+            const float* n1b0 = h->w.at((p0 + "norm1.bias").c_str());
+            int t_arg0 = kT;
+            void* args0[] = {(void*)&x_cur, (void*)&n1w0, (void*)&n1b0, (void*)&actb, (void*)&t_arg0};
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ln_to_bf16), dim3(kT), dim3(128), args0, 0, st);
+        }
         for (int l = 0; l < kLayersRun; ++l) {
             const std::string p = "encoder.layer." + std::to_string(l) + ".";
             const float* n1w  = h->w.at((p + "norm1.weight").c_str());
@@ -1842,8 +1980,11 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
             const float* lam2 = h->w.at((p + "layer_scale2.lambda1").c_str());
             int t_arg = kT;
 
-            /* 1. fused LayerNorm -> BF16 activations straight into actb. */
-            {
+            /* 1. fused LayerNorm -> BF16 activations straight into actb.
+             * FD-W28g pillar 1: SKIPPED when the fusion pack is live because actb is
+             * ALREADY populated -- layer 0 by the pre-loop launch above, every layer
+             * l >= 1 by the fused step-10 k_resid_scale_ln_bf16 of layer l-1. */
+            if (!w28g) {
                 void* args[] = {(void*)&x_cur, (void*)&n1w, (void*)&n1b, (void*)&actb, (void*)&t_arg};
                 (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ln_to_bf16), dim3(kT), dim3(128), args, 0, st);
             }
@@ -1904,8 +2045,21 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
             }
             /* 9. down_proj precast BF16 GEMM [4101,3072]x[3072,768] into ln. */
             rc = gemm_bias_precast_bf16(h, st, ln, actb, dnw, dnb, kT, kMlp, kD);          if (rc) return rc;
-            /* 10. residual add: x_cur = x_alt + mlp_out * lam2. */
-            {
+            /* 10. residual add: x_cur = x_alt + mlp_out * lam2.
+             * FD-W28g pillar 1: when the fusion pack is live AND another layer follows,
+             * the EXISTING k_resid_scale_ln_bf16 runs here INSTEAD of plain k_resid_scale:
+             * ONE single pass writes BOTH the FP32 x_cur (for the step-11 tap_copy!) AND
+             * the BF16 actb carrying layer l+1's norm1 LayerNorm (consumed by layer l+1's
+             * fused QKV GEMM). The last layer (l+1 == kLayersRun) keeps the plain
+             * k_resid_scale exactly as before. */
+            if (w28g && l + 1 < kLayersRun) {
+                const std::string pn = "encoder.layer." + std::to_string(l + 1) + ".";
+                const float* nn1w = h->w.at((pn + "norm1.weight").c_str());
+                const float* nn1b = h->w.at((pn + "norm1.bias").c_str());
+                void* args[] = {(void*)&x_alt, (void*)&ln, (void*)&lam2,
+                                (void*)&nn1w, (void*)&nn1b, (void*)&x_cur, (void*)&actb, (void*)&t_arg};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resid_scale_ln_bf16), dim3(kT), dim3(128), args, 0, st);
+            } else {
                 size_t n_res = (size_t)kT * kD;
                 int blocks_res = (int)((n_res + 255) / 256);
                 k_resid_scale<<<blocks_res, 256, 0, st>>>(x_alt, ln, lam2, x_cur, n_res);
@@ -2123,9 +2277,22 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
                      mh2b, 64, 1024, 1024, 64, 1024, 1024, 3, 1, 1, 0, /*relu_out=*/1); if (rc) return rc;   /* FD-W26n Opt D: fused ReLU */
     rc = launch_conv(h, st, mh2b, h->w.at((mh + "0.weight").c_str()), h->w.at((mh + "0.bias").c_str()),
                      mh3b, 64, 1024, 1024, 32, 1024, 1024, 3, 1, 1, 0, /*relu_out=*/1); if (rc) return rc;   /* FD-W26n Opt D: fused ReLU */
-    rc = launch_conv(h, st, mh3b, h->w.at((mh + "2.weight").c_str()), h->w.at((mh + "2.bias").c_str()),
-                     alphb, 32, 1024, 1024, 1, 1024, 1024, 1, 1, 0, 0, 0);            if (rc) return rc;
-    k_sigmoid<<<((size_t)kImg * kImg + 255) / 256, 256, 0, st>>>(alphb, (size_t)kImg * kImg);
+    if (h->use_fast_decoder && h->use_bf16 && !ben3_w28g_off()) {
+        /* FD-W28g pillar 3: fused Conv1x1(32 -> 1) + sigmoid for mask_heads.{best}.2 in
+         * ONE kernel -- the launch_conv ladder (k_f32_to_bf16 + BF16 GEMM + k_bias_relu)
+         * AND the separate k_sigmoid pass are both gone (-3 launches, -200 MB DRAM). */
+        const float* w2 = h->w.at((mh + "2.weight").c_str());
+        const float* b2 = h->w.at((mh + "2.bias").c_str());
+        int Sdst_arg = kImg * kImg;
+        int blocks_sig = (int)((static_cast<size_t>(kImg) * kImg + 255) / 256);
+        if (blocks_sig > 65535) blocks_sig = 65535;                    /* grid-stride loop covers the rest */
+        void* args[] = {(void*)&mh3b, (void*)&w2, (void*)&b2, (void*)&alphb, (void*)&Sdst_arg};
+        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv1x1_c32_to_1_sigmoid), dim3((unsigned)blocks_sig), dim3(256), args, 0, st);
+    } else {
+        rc = launch_conv(h, st, mh3b, h->w.at((mh + "2.weight").c_str()), h->w.at((mh + "2.bias").c_str()),
+                         alphb, 32, 1024, 1024, 1, 1024, 1024, 1, 1, 0, 0, 0);            if (rc) return rc;
+        k_sigmoid<<<((size_t)kImg * kImg + 255) / 256, 256, 0, st>>>(alphb, (size_t)kImg * kImg);
+    }
     /* interpolate to (patch_h*16, patch_w*16) == (1024,1024): identity at fixed size. */
 
     if (w == kImg && hgt == kImg) {
@@ -2623,6 +2790,278 @@ k_ben3_conv3x3_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* __r
 #endif
 }
 
+/* FD-W28g pillar 4: high-throughput 2-blocks/SM pure-PTX BF16 m16n8k16 halo-tiled
+ * zero-im2col implicit-GEMM NCHW Conv3x3 for Co <= 32 with Ci % 16 == 0 over the
+ * load-time [Co,9,Ci] (#c3) BF16 weight repack (the three BEN3 mask_head hypothesis
+ * Conv3x3 tensors, Ci=64, Co=32). Grid ((Co+31)/32, (Ww+15)/16, (Hh+15)/16), block
+ * dim3(256) = 8 warps; each warp owns TWO tile rows x 16 W = 32 pixels (TWO M-tiles
+ * of 16) x FOUR N-tiles of 8 (32 Co) = acc[2][4][4] = 32 FP32 accumulators. SMEM:
+ * sIn[18][18][8] = 10,368 B plus the union sW[9][32][8] (9,216 B) / sOut[16][16][17]
+ * (17,408 B) = 27,776 B total -> 2 blocks/SM guaranteed on SM_80 & SM_120 via
+ * __launch_bounds__(256, 2). The ky/kx loops stay rolled (#pragma unroll 1) so ptxas
+ * keeps <= 128 registers and ZERO spills on BOTH sm_80 AND sm_120. */
+static __global__ void __launch_bounds__(256, 2)
+k_ben3_conv3x3_bf16_co32_fast(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w3x3_bf16,
+                              const float* __restrict__ bias, float* __restrict__ dst,
+                              int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int tid = threadIdx.x;               /* 0..255 (dim3(256), 8 warps) */
+    const int warp_id = tid >> 5;              /* 0..7 */
+    const int lane = tid & 31;
+    const int group = lane >> 2;               /* 0..7 */
+    const int t4 = lane & 3;                   /* 0..3 */
+    const int co0 = blockIdx.x * 32;           /* output-channel tile base   */
+    const int x0 = blockIdx.y * 16;            /* tile origin (x): 16-pixel row */
+    const int y0 = blockIdx.z * 16;            /* tile origin (y): 16 rows       */
+    const size_t HW = (size_t)Hh * (size_t)Ww;
+
+    /* Halo tile: [hy][hx][word] with hy in [0,18) covering iy = y0-1..y0+16 and
+     * hx in [0,18) covering ix = x0-1..x0+16 and word stride 8 (one K chunk of
+     * 16 channels = 8 BF16x2 words). 1-bit XOR swizzle cp ^ (hx & 4) kills the
+     * bank conflicts on the fragment reads below. Weights: [tap][co_l][word]
+     * over the SAME K chunk of the [Co,9,Ci] repack with 1-bit XOR swizzle
+     * col ^ (co_l & 4), unioned with the FP32 epilogue staging sOut[16][16][17]
+     * (17,408 B >= 9,216 B). */
+    __shared__ uint32_t sIn[18][18][8];
+    __shared__ union { uint32_t sW[9][32][8]; float sOut[16][16][17]; } u;
+
+    /* Warp ownership: TWO full tile rows py_a = warp_id*2 and py_b = warp_id*2+1,
+     * each across ALL 16 horizontal pixels (M rows px0 = group in 0..7 and
+     * px1 = group+8 in 8..15), over ALL 32 output channels (ni = 0..3 MMA-N
+     * tiles of 8). */
+    const int py_a = warp_id * 2;
+    const int py_b = warp_id * 2 + 1;
+    const int px0 = group;                     /* M fragment rows 0..7   */
+    const int px1 = group + 8;                 /* M fragment rows 8..15  */
+
+    /* ONLY 32 FP32 accumulator registers per thread covering co0..co0+31 over the
+     * TWO M-tiles x FOUR N-tiles, initialized with the FP32 bias exactly like the
+     * legacy GEMM bias epilogue + k_bias_relu add. */
+    float acc[2][4][4];
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int cB = co0 + ni * 8 + t4 * 2;
+            const float v0 = (bias != nullptr && cB < Co) ? bias[cB] : 0.0f;
+            const float v1 = (bias != nullptr && cB + 1 < Co) ? bias[cB + 1] : 0.0f;
+            acc[mt][ni][0] = v0; acc[mt][ni][1] = v1;   /* C rows group / cols t4*2,+1   */
+            acc[mt][ni][2] = v0; acc[mt][ni][3] = v1;   /* C rows group+8 / same cols    */
+        }
+    }
+
+    for (int k0 = 0; k0 < Ci; k0 += 16) {
+        /* Coalesced cooperative load of sIn: grp = tid>>4 -> channel pair cp
+         * (c0 = k0+2*cp low, c1 = c0+1 high) with hy parity hy_p = grp>>3, lx =
+         * tid&15 -> horizontal offset. Consecutive lanes read consecutive NCHW
+         * addresses (stride-1 floats). ZERO padding: out-of-bounds (iy,ix)
+         * contributes 0.0f; relu_in clamps BEFORE the BF16 conversion
+         * ((v < 0.0f) ? ... keeps NaNs). */
+        const int grp = tid >> 4;              /* 0..15 */
+        const int lx = tid & 15;               /* 0..15 */
+        const int cp = grp & 7;                /* channel pair within the K chunk */
+        const int hy_p = grp >> 3;             /* 0 or 1: even/odd halo row parity */
+        const int c0 = k0 + 2 * cp;
+        const int c1 = c0 + 1;
+        #pragma unroll
+        for (int hy2 = 0; hy2 < 9; ++hy2) {
+            const int hy = hy2 * 2 + hy_p;
+            const int iy = y0 + hy - 1;
+            const bool yok = (iy >= 0 && iy < Hh);
+            #pragma unroll
+            for (int hxo = 0; hxo < 2; ++hxo) {          /* hx = lx, then 16+lx when lx < 2 */
+                if (hxo != 0 && lx >= 2) continue;
+                const int hx = lx + hxo * 16;
+                const int ix = x0 + hx - 1;
+                float v0 = 0.0f, v1 = 0.0f;
+                if (yok && ix >= 0 && ix < Ww) {
+                    const size_t base = (size_t)iy * (size_t)Ww + (size_t)ix;
+                    if (c0 < Ci) v0 = src[(size_t)c0 * HW + base];
+                    if (c1 < Ci) v1 = src[(size_t)c1 * HW + base];
+                }
+                if (relu_in) {
+                    if (v0 < 0.0f) v0 = 0.0f;
+                    if (v1 < 0.0f) v1 = 0.0f;
+                }
+                sIn[hy][hx][cp ^ (hx & 4)] = ben3_pack_bf16x2(v0, v1);
+            }
+        }
+
+        /* ZERO-DIVISION 100%-coalesced load of u.sW from the [Co,9,Ci] BF16
+         * weights: one uint32_t word covers TWO adjacent ci of one (co,tap) row.
+         * lane8 enumerates the 8 words of the K chunk, row32 the output channel
+         * within the single 32-row tile; NO idx / 9 divisions anywhere. Out-of-range
+         * co stages zero. */
+        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(w3x3_bf16);
+        const int lane8 = tid & 7;
+        const int row32 = tid >> 3;                     /* 0..31 */
+        const size_t ci_half = (size_t)(Ci >> 1);       /* uint32 words per (co,tap) row */
+        const size_t k_word = (size_t)(k0 >> 1) + (size_t)lane8;
+        const int sw_r = row32 & 4;                     /* 1-bit XOR bank swizzle */
+        #pragma unroll
+        for (int tap = 0; tap < 9; ++tap) {
+            const int co = co0 + row32;
+            u.sW[tap][row32][lane8 ^ sw_r] = (co < Co)
+                ? w32[((size_t)co * 9u + (size_t)tap) * ci_half + k_word] : 0u;
+        }
+        __syncthreads();
+
+        /* Double-intensity implicit GEMM: 9 taps x TWO M-tiles x FOUR ni tiles of
+         * m16n8k16 per K=16 chunk (72 MMAs). A fragments: rows group / group+8 at
+         * words t4 and t4+4 of sIn[py+ky][px+kx]; B fragments: words t4 / t4+4 of
+         * u.sW[tap][ni*8+group]. The ky loop stays rolled (#pragma unroll 1) so
+         * only ONE tap's A/B fragment registers are live at a time -- combined
+         * with __launch_bounds__(256, 2) this keeps the register count under the
+         * 2-blocks/SM cap with zero spills. */
+        #pragma unroll 1
+        for (int ky = 0; ky < 3; ++ky) {
+            #pragma unroll 1
+            for (int kx = 0; kx < 3; ++kx) {
+                const int tap = ky * 3 + kx;
+                const int hx0 = px0 + kx;
+                const int hx1 = px1 + kx;
+                const int sw0 = hx0 & 4;
+                const int sw1 = hx1 & 4;
+                const uint32_t a0a = sIn[py_a + ky][hx0][t4 ^ sw0];
+                const uint32_t a1a = sIn[py_a + ky][hx1][t4 ^ sw1];
+                const uint32_t a2a = sIn[py_a + ky][hx0][(t4 + 4) ^ sw0];
+                const uint32_t a3a = sIn[py_a + ky][hx1][(t4 + 4) ^ sw1];
+                const uint32_t a0b = sIn[py_b + ky][hx0][t4 ^ sw0];
+                const uint32_t a1b = sIn[py_b + ky][hx1][t4 ^ sw1];
+                const uint32_t a2b = sIn[py_b + ky][hx0][(t4 + 4) ^ sw0];
+                const uint32_t a3b = sIn[py_b + ky][hx1][(t4 + 4) ^ sw1];
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int cB = ni * 8 + group;
+                    const int swB = cB & 4;
+                    const uint32_t b0 = u.sW[tap][cB][t4 ^ swB];
+                    const uint32_t b1 = u.sW[tap][cB][(t4 + 4) ^ swB];
+                    float d0 = acc[0][ni][0], d1 = acc[0][ni][1];
+                    float d2 = acc[0][ni][2], d3 = acc[0][ni][3];
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                        : "r"(a0a), "r"(a1a), "r"(a2a), "r"(a3a), "r"(b0), "r"(b1));
+                    acc[0][ni][0] = d0; acc[0][ni][1] = d1;
+                    acc[0][ni][2] = d2; acc[0][ni][3] = d3;
+                    d0 = acc[1][ni][0]; d1 = acc[1][ni][1];
+                    d2 = acc[1][ni][2]; d3 = acc[1][ni][3];
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                        : "r"(a0b), "r"(a1b), "r"(a2b), "r"(a3b), "r"(b0), "r"(b1));
+                    acc[1][ni][0] = d0; acc[1][ni][1] = d1;
+                    acc[1][ni][2] = d2; acc[1][ni][3] = d3;
+                }
+            }
+        }
+        __syncthreads();   /* before the next staging round overwrites sIn / u.sW */
+    }
+
+    /* Two-half coalesced epilogue: stage each 16-channel half of the accumulators
+     * (bias already folded in, relu_out applied verbatim like k_bias_relu) through
+     * the union's sOut half -- the 32 Co are flushed in TWO 16-channel waves -- then
+     * flush with fully coalesced NCHW writes. The __syncthreads() at the TOP of EACH
+     * half guards both the sW -> sOut union switch (half=0) and the sOut reuse
+     * between halves (half=1). */
+    const int grp2 = tid >> 4;
+    const int lx2 = tid & 15;
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        __syncthreads();   /* every warp done reading u.sW / sOut before the next writes */
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int py_o = warp_id * 2 + mt;
+            #pragma unroll
+            for (int ni2 = 0; ni2 < 2; ++ni2) {
+                const int ni = half * 2 + ni2;
+                const int cA = ni2 * 8 + t4 * 2;
+                float v0 = acc[mt][ni][0], v1 = acc[mt][ni][1];
+                float v2 = acc[mt][ni][2], v3 = acc[mt][ni][3];
+                if (relu_out) {
+                    if (v0 < 0.0f) v0 = 0.0f;
+                    if (v1 < 0.0f) v1 = 0.0f;
+                    if (v2 < 0.0f) v2 = 0.0f;
+                    if (v3 < 0.0f) v3 = 0.0f;
+                }
+                u.sOut[cA][py_o][group]         = v0;
+                u.sOut[cA + 1][py_o][group]     = v1;
+                u.sOut[cA][py_o][group + 8]     = v2;
+                u.sOut[cA + 1][py_o][group + 8] = v3;
+            }
+        }
+        __syncthreads();   /* every sOut write visible before the flush reads */
+
+        /* Flush: grp2 = tid>>4 -> channel within the 16-Co half, lx2 = tid&15 -> x,
+         * step enumerates the 16 tile rows: consecutive lanes write consecutive
+         * NCHW addresses along x. */
+        #pragma unroll
+        for (int step = 0; step < 16; ++step) {
+            const int c_l = grp2;
+            const int py_o = step;
+            const int co = co0 + half * 16 + c_l;
+            const int y = y0 + py_o;
+            const int x = x0 + lx2;
+            if (co < Co && y < Hh && x < Ww) {
+                dst[(size_t)co * HW + (size_t)y * (size_t)Ww + (size_t)x] = u.sOut[c_l][py_o][lx2];
+            }
+        }
+    }
+#else
+    /* FP32 CUDA-core fallback for sm < 80: IDENTICAL semantics (zero padding,
+     * relu_in before the multiply, FP32 bias init, relu_out) over the same
+     * (Co+31)/32 grid using the [Co,9,Ci] weights; each thread owns ONE pixel of
+     * the 16x16 tile with all Co output channels in register accumulators
+     * (fully unrolled constant indices -> STACK:0 / LOCAL:0). */
+    const int tid = threadIdx.x;               /* 0..255 */
+    const int co0 = blockIdx.x * 32;
+    const int x0 = blockIdx.y * 16;
+    const int y0 = blockIdx.z * 16;
+    const size_t HW = (size_t)Hh * (size_t)Ww;
+
+    const int py = tid >> 4, px = tid & 15;    /* one pixel per thread of the 16x16 tile */
+    const int Y = y0 + py, X = x0 + px;
+
+    float acc[32];
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int cog = co0 + j;
+        acc[j] = (bias != nullptr && cog < Co) ? bias[cog] : 0.0f;
+    }
+
+    for (int ci = 0; ci < Ci; ++ci) {
+        for (int tap = 0; tap < 9; ++tap) {
+            const int ky = tap / 3, kx = tap - ky * 3;
+            const int iy = Y + ky - 1, ix = X + kx - 1;
+            float av = 0.0f;
+            if (iy >= 0 && iy < Hh && ix >= 0 && ix < Ww) av = src[(size_t)ci * HW + (size_t)iy * Ww + ix];
+            if (relu_in && av < 0.0f) av = 0.0f;   /* NaN < 0 is false: NaN survives */
+            #pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const int cog = co0 + j;
+                if (cog < Co) {
+                    acc[j] += av * __bfloat162float(w3x3_bf16[((size_t)cog * 9u + (size_t)tap) * (size_t)Ci + ci]);
+                }
+            }
+        }
+    }
+
+    if (Y < Hh && X < Ww) {
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int cog = co0 + j;
+            if (cog < Co) {
+                float v = acc[j];
+                if (relu_out && v < 0.0f) v = 0.0f;
+                dst[(size_t)cog * HW + (size_t)Y * Ww + X] = v;
+            }
+        }
+    }
+#endif
+}
+
 /* FD-W28e: high-throughput 64-Co4 pure-PTX BF16 m16n8k16 halo-tiled zero-im2col
  * implicit-GEMM fused ConvTranspose2d(k=4,s=2,p=1) + 2x2 pixel-shuffle + bias +
  * ReLU for BEN3 mask_head.upsample_2x.0 over the load-time [Co4,9,Ci] (#4p3)
@@ -3059,6 +3498,71 @@ static __global__ void k_gelu_to_bf16(const float* __restrict__ src, __nv_bfloat
         const float v = src[idx];
         const float g = 0.5f * v * (1.0f + erff(v * 0.7071067811865475244f));
         dst_bf16[idx] = __float2bfloat16(g);
+    }
+}
+
+/* FD-W28g pillar 2: fused elementwise add + bilinear resize + BF16 cast in ONE kernel.
+ * Coordinate math is VERBATIM k_resize_nchw (align_corners=False torch clamped mapping)
+ * so the resize output matches launch_resize() bit-for-bit; the only difference is that
+ * the FP32 sum a+b is rounded straight into BF16 instead of being stored as FP32 first.
+ * The interpolation chain uses EXPLICIT fmaf() calls on BOTH this device side and the
+ * host reference so compiler FMA contraction can never diverge the two results. When
+ * Hh == OHh && Ww == OWw the kernel degenerates to a direct elementwise add+cast.
+ * Grid-stride loop over C*OHh*OWw outputs (grid capped at 65535 blocks x dim3(256)). */
+static __global__ void k_add_resize_to_bf16(const float* __restrict__ a, const float* __restrict__ b,
+                                            __nv_bfloat16* __restrict__ dst_bf16,
+                                            int C, int Hh, int Ww, int OHh, int OWw) {
+    const size_t total = (size_t)C * OHh * OWw;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        if (Hh == OHh && Ww == OWw) {
+            dst_bf16[idx] = __float2bfloat16(a[idx] + b[idx]);
+            continue;
+        }
+        int c = (int)(idx / ((size_t)OHh * OWw));
+        size_t yx = idx % ((size_t)OHh * OWw);
+        int oy = (int)(yx / OWw), ox = (int)(yx % OWw);
+        float sy = (float)Hh / (float)OHh, sx = (float)Ww / (float)OWw;
+        float fy = fmaxf(((float)oy + 0.5f) * sy - 0.5f, 0.0f);
+        float fx = fmaxf(((float)ox + 0.5f) * sx - 0.5f, 0.0f);
+        int y0 = (int)floorf(fy), x0 = (int)floorf(fx);
+        int y1 = (y0 < Hh - 1) ? y0 + 1 : y0;
+        int x1 = (x0 < Ww - 1) ? x0 + 1 : x0;
+        float ty = fy - (float)y0, tx = fx - (float)x0;
+        const float* sa = a + (size_t)c * Hh * Ww;
+        const float* sb = b + (size_t)c * Hh * Ww;
+        /* Four bilinear corner values computed as FP32 sums a+b, then interpolated with
+         * explicit fmaf() chains identical to the host reference in the test suite. */
+        const float p00 = sa[(size_t)y0 * Ww + x0] + sb[(size_t)y0 * Ww + x0];
+        const float p10 = sa[(size_t)y0 * Ww + x1] + sb[(size_t)y0 * Ww + x1];
+        const float p01 = sa[(size_t)y1 * Ww + x0] + sb[(size_t)y1 * Ww + x0];
+        const float p11 = sa[(size_t)y1 * Ww + x1] + sb[(size_t)y1 * Ww + x1];
+        const float one_m_tx = 1.0f - tx, one_m_ty = 1.0f - ty;
+        const float ix0 = fmaf(p00, one_m_tx, p10 * tx);
+        const float ix1 = fmaf(p01, one_m_tx, p11 * tx);
+        const float val = fmaf(ix0, one_m_ty, ix1 * ty);
+        dst_bf16[idx] = __float2bfloat16(val);
+    }
+}
+
+/* FD-W28g pillar 3: fused Conv1x1(32 -> 1) + sigmoid for mask_heads.{best}.2 in ONE
+ * kernel. All 32 weights + the single bias live in shared memory (ONE sync); the
+ * grid-stride loop over Sdst outputs is 100% coalesced across threads along idx
+ * (grid capped at 65535 blocks x dim3(256), 0 B spills). */
+static __global__ void k_conv1x1_c32_to_1_sigmoid(const float* __restrict__ src, const float* __restrict__ w,
+                                                  const float* __restrict__ bias, float* __restrict__ dst, int Sdst) {
+    __shared__ float sw[32];
+    __shared__ float sb;
+    if (threadIdx.x < 32) sw[threadIdx.x] = w[threadIdx.x];
+    if (threadIdx.x == 0) sb = bias[0];
+    __syncthreads();
+    const size_t total = (size_t)Sdst;
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        float acc = sb;
+        #pragma unroll 8
+        for (int c = 0; c < 32; ++c) acc = fmaf(src[(size_t)c * Sdst + idx], sw[c], acc);
+        dst[idx] = 1.0f / (1.0f + expf(-acc));
     }
 }
 
@@ -4355,6 +4859,42 @@ void ben3_w28f_attn_bf16_io_launch(const __nv_bfloat16* Q, const __nv_bfloat16* 
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn_bf16_io),
                            dim3((unsigned)((T + 63) / 64), (unsigned)kHeads), dim3(128),
                            const_cast<void**>(args), 0, st);
+}
+
+/* FD-W28g test bridges for cuda/tests/test_ben3_sub80ms_fusion.cpp: THREE hidden +
+ * weak extern "C" launchers so the production object's nm -g T-symbol list stays
+ * clean AND libferrite_dit.so keeps its exact dynamic export count (zero public
+ * C ABI changes). Named WITHOUT an "fdit_" prefix on purpose; each launches its
+ * kernel exclusively through cudaLaunchKernel. */
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28g_add_resize_to_bf16_launch(const float* a, const float* b, __nv_bfloat16* dst_bf16,
+                                         int C, int Hh, int Ww, int OHh, int OWw, cudaStream_t st) {
+    size_t tot = (size_t)C * (size_t)OHh * (size_t)OWw;
+    int blocks = (int)((tot + 255) / 256);
+    if (blocks > 65535) blocks = 65535;               /* grid-stride loop covers the rest */
+    void* args[] = {(void*)&a, (void*)&b, (void*)&dst_bf16, (void*)&C,
+                    (void*)&Hh, (void*)&Ww, (void*)&OHh, (void*)&OWw};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_add_resize_to_bf16), dim3((unsigned)blocks), dim3(256), args, 0, st);
+}
+
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28g_conv1x1_c32_to_1_sigmoid_launch(const float* src, const float* w, const float* bias,
+                                               float* dst, int Sdst, cudaStream_t st) {
+    int blocks = (int)(((size_t)Sdst + 255) / 256);
+    if (blocks > 65535) blocks = 65535;               /* grid-stride loop covers the rest */
+    void* args[] = {(void*)&src, (void*)&w, (void*)&bias, (void*)&dst, (void*)&Sdst};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv1x1_c32_to_1_sigmoid), dim3((unsigned)blocks), dim3(256), args, 0, st);
+}
+
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28g_conv3x3_bf16_co32_fast_launch(const float* src, const __nv_bfloat16* w3x3_bf16,
+                                             const float* bias, float* dst,
+                                             int Ci, int Hh, int Ww, int Co,
+                                             int relu_in, int relu_out, cudaStream_t st) {
+    dim3 grid((unsigned)((Co + 31) / 32), (unsigned)((Ww + 15) / 16), (unsigned)((Hh + 15) / 16));
+    void* args[] = {(void*)&src, (void*)&w3x3_bf16, (void*)&bias, (void*)&dst,
+                    (void*)&Ci, (void*)&Hh, (void*)&Ww, (void*)&Co, (void*)&relu_in, (void*)&relu_out};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co32_fast), grid, dim3(256), args, 0, st);
 }
 
 /* ------------------------------------------------------------------ */
