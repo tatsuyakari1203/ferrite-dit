@@ -2,6 +2,14 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W26n — BEN3 Decoder DPT & Mask-Head Memory-Bottleneck Elimination (HEAD `1a504eb`)
+
+### Added
+- **FD-W26n (`1a504eb`) — BEN3 decoder DPT & mask-head memory-bottleneck elimination:** `cuda/src/fdit_ben3.cu` + `cuda/tests/test_ben3_decoder_opt.cpp` — eliminates the BEN3 DPT & mask-head memory bottlenecks while keeping 100% cuBLASLt TF32 Tensor Cores and exact zero-padding: (1) coalesced `t`-innermost `k_col_build_coal` (`32` regs, `0 B` stack frame / spills) writing col-major `[T, R]` `ld=T` paired with `TRANSA=N` cuBLASLt TF32 GEMMs (`cplans` keyed by `{Trows, R, Co, ldC, transA}`); (2) zero-`im2col` direct `Conv1x1` fast path (`TRANSA=N` directly on NCHW `src`, zero `S_GCOL` scratch) covering all 4 FFB `out_conv` layers (`64^2..512^2`) and `mask_heads.2` (`1024^2`); (3) exact load-time `#4p` weight repacking + single-`3x3` coalesced gather + cuBLASLt GEMM + fused `k_pixel_shuffle_2x2_bias_relu` (`28` regs, `0 B` stack frame / spills) replacing the `8.59 GB` 75%-zero `ConvT4x4 s2 p1` im2col in `seg_head.mask_head.upsample_2x.0` (`7.1x` less COL DRAM traffic); (4) fused trailing `mask_head` ReLUs (`upsample_2x.2` and `mask_heads.0` via `relu_out=1`) plus runtime A/B opt-out `FDIT_BEN3_DECODER_LEGACY=1`. Live RTX 5060 Ti interleaved ABBA (`test_ben3_decoder_opt`, 8 timed runs/mode on a non-blocking stream, **33/33** checks PASS): warm E2E `1024x1024` **`277.01 ms -> 202.05 ms`** (**1.371×** on top of FD-W26k; **2.56×** total speedup vs pre-FD-W26i `516.9 ms`). Cold first-infer E2E `test_ben3` (**32/32** checks PASS): **`516.9 ms -> 405.0 ms (FD-W26i) -> 324.2 ms (FD-W26k) -> 244.5 ms (FD-W26n)`**. Resource footprint: all kernels `STACK:0/LOCAL:0`, `0 B` stack frame / spills, `0 B` VRAM leak. Verification: accuracy `fast_vs_legacy cosine = 1.00000000`, `mae = 0.00000049`; vs PyTorch GT: `alpha cosine = 1.000000`, `mae = 0.000012`; dual `0x5A`/`0xA5` cutout poison passes bit-identical (`0` poison), `cutout alpha cosine = 0.998021`.
+
+### Verified
+- Public C ABI unchanged by this wave: **385/385** exact dynamic exports in rebuilt `libferrite_dit.so`, **0** leaked symbols.
+
 ## Waves FD-W26i / FD-W26k — BEN3 Pure-PTX TF32 Tensor-Core FlashAttention-2 & cuBLASLt TF32 GEMMs (HEAD `e60c1b7`)
 
 ### Added

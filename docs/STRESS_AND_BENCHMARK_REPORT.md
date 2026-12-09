@@ -173,6 +173,18 @@ Final state: Public C ABI unchanged by both waves — **385** exact dynamic `FDI
 
 ---
 
+## Wave FD-W26n Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `1a504eb`)
+
+BEN3 decoder DPT & mask-head memory-bottleneck elimination — all runs with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W26n (`1a504eb`) | BEN3 decoder DPT & mask-head memory-bottleneck elimination (`cuda/src/fdit_ben3.cu`, `cuda/tests/test_ben3_decoder_opt.cpp`) | Eliminates the BEN3 DPT & mask-head memory bottlenecks while keeping 100% cuBLASLt TF32 Tensor Cores and exact zero-padding: coalesced `t`-innermost `k_col_build_coal` (`32` regs, `0 B` stack/spills) writing col-major `[T, R]` `ld=T` paired with `TRANSA=N` cuBLASLt TF32 GEMMs (`cplans` keyed by `{Trows, R, Co, ldC, transA}`); zero-`im2col` direct `Conv1x1` fast path (`TRANSA=N` directly on NCHW `src`, zero `S_GCOL` scratch) covering all 4 FFB `out_conv` layers (`64^2..512^2`) and `mask_heads.2` (`1024^2`); exact load-time `#4p` weight repacking + single-`3x3` coalesced gather + cuBLASLt GEMM + fused `k_pixel_shuffle_2x2_bias_relu` (`28` regs, `0 B` stack/spills) replacing the `8.59 GB` 75%-zero `ConvT4x4 s2 p1` im2col in `seg_head.mask_head.upsample_2x.0` (`7.1×` less COL DRAM traffic); fused trailing `mask_head` ReLUs (`upsample_2x.2` and `mask_heads.0` via `relu_out=1`) + runtime A/B opt-out `FDIT_BEN3_DECODER_LEGACY=1`. Interleaved ABBA (`test_ben3_decoder_opt`, 8 timed runs/mode on non-blocking stream): warm E2E `1024x1024` **277.01 → 202.05 ms** (**1.371×** on top of FD-W26k; **2.56×** total speedup vs pre-FD-W26i `516.9 ms`). Cold first-infer E2E `test_ben3`: **516.9 → 405.0 ms (FD-W26i) → 324.2 ms (FD-W26k) → 244.5 ms (FD-W26n)**. **33/33** + **32/32** checks PASS; accuracy: `fast_vs_legacy cosine = 1.00000000`, `mae = 0.00000049`; vs PyTorch GT: `alpha cosine = 1.000000`, `mae = 0.000012`; dual `0x5A`/`0xA5` cutout poison passes bit-identical (`0` poison), `cutout alpha cosine = 0.998021`. All kernels `STACK:0/LOCAL:0`; **0 B** VRAM leak. |
+
+Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `FDIT_API` exports in rebuilt `libferrite_dit.so`, **0** leaked symbols.
+
+---
+
 ## 1. Multi-Resolution T2I Matrix — `RTX 5060 Ti 16GB` (`sm_120`)
 
 All cases run **2 independent cold-process executions** (`--seed 42`, `4` Euler steps, `FDIT_NVFP4_1PASS=1`, real Qwen3 prompt embeddings, zero-dep RFC-2083 PNG output). Times report `min(run1, run2)`; SHA-256 compares the full output PNG file byte-for-byte.
