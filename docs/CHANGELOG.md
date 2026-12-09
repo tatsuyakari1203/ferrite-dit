@@ -2,6 +2,14 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W28f — BEN3 Head-Major BF16-IO FlashAttention-2 (`k_qkv_split_rope_bf16` + `k_attn_bf16_io`) & Precast BF16 `o_proj` (HEAD `c9490d3`)
+
+### Added
+- **FD-W28f (`c9490d3`) — BEN3 Head-Major BF16-IO FlashAttention-2 & Precast BF16 `o_proj`:** `cuda/src/fdit_ben3.cu` + `cuda/tests/test_ben3_attn_bf16_io.cpp` — eliminates the LAST 11 FP32→BF16 activation casts (`o_proj`) across all 11 DINOv3 ViT layers; `k_qkv_split_rope_bf16` (`dim3(T) x dim3(384)`, `18` regs on `sm_120` / `20` regs on `sm_80`, `0` barriers, `0 B` spills) writes **head-major `[kHeads, T, kHd]` BF16** (`128 B` cache-line contiguous per row, `1.05 MB` K+V per head 100% L2-resident instead of `3 KB` strided thrashing); `k_attn_bf16_io` (`__launch_bounds__(128, 5)`, `96` regs / `5 blocks/SM`, **9,728 B** SMEM, `0 B` stack/local spills on BOTH `sm_80` and `sm_120`, `NM_GLOBAL_CLEAN`) loads K via raw `uint4` with zero FP32 conversion, transposes V with half the shuffles (`8` `lane^4` shuffles streamed through 1 scalar temp register + `__byte_perm`), runs single-instruction `exp2f` online softmax via `kAttnScaleLog2E` Q preload, and writes token-major `[T, kD]` BF16 directly into `actb` (`S_ACT_BF16`) feeding `gemm_bias_precast_bf16(o_proj)` (`S_O` never allocated at all; `S_Q/S_K/S_V` halved to BF16); opt-out `FDIT_BEN3_ATTN_BF16_IO_OFF=1` (also respects `FDIT_BEN3_VIT_FUSED_OFF=1`).
+
+### Verified
+- FD-W28f live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): standalone attention microbenchmark (`T=4101`) `k_attn_bf16` **1.869 → 1.412 ms** (**1.324×**, 11-layer equiv **20.56 → 15.53 ms**, **-5.03 ms**); BEN3 `1024x1024` E2E ABBA warm median **89.21 → 82.90 ms** (**-6.31 ms**, **1.076×** over FD-W28e, cumulative **6.24×** vs original `516.9 ms`!); rebuilt `libferrite_dit.so` (`0` warnings, **385/385** exact dynamic C ABI exports) `test_ben3_resize_ps` (`45/45` PASS) warm median **83.13 ms** (**2.9228×** vs legacy `242.97 ms`, `fast vs GT cosine=0.999999`, `mae=0.000041`); peak scratch VRAM saved **33,554,432 B (~32.00 MiB)** (`3,420,061,696 → 3,386,507,264 B`), **0 B** VRAM leak across 3 create/infer/destroy cycles; **131/131** PASS (unit parity across `T in {1,5,17,31,32,33,63,64,65,129,4101}`, CUDA Graph capture/replay bit-exact, `alpha cosine=1.000000`, `mae=0.000005`).
+
 ## Wave FD-W28e — BEN3 64-Co4 XOR-Swizzled Fused BF16 ConvT4x4 + 2x2 PixelShuffle (`k_ben3_convt4_ps_bf16_co64`) (HEAD `3883b53`)
 
 ### Added
