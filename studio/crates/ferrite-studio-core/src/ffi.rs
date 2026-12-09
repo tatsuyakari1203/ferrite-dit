@@ -19,7 +19,10 @@
 //! - `cuda/include/fdit_crystal_grade.h` (Wave FD-W17a: crystal-clear full-range luxury grade, +2 exports)
 //! - `cuda/include/fdit_vision_metrics.h` (Wave FD-W17c: vision-to-math telemetry inspector, +2 exports)
 //! - `cuda/include/fdit_mask_bank.h` (Wave FD-W18a: luminosity masks / color qualifier / mask algebra / masked grade, +5 exports)
-//! - `cuda/include/fdit_spatial_lut.h` (Wave FD-W18c: mask-blended spatial tetrahedral 3D LUT, +2 exports; 292 total)
+//! - `cuda/include/fdit_spatial_lut.h` (Wave FD-W18c: mask-blended spatial tetrahedral 3D LUT, +2 exports)
+//! - `cuda/include/fdit_optical_fingerprint.h` (Wave FD-W16b: signed CoC / disparity optical fingerprint estimator, +2 exports)
+//! - `cuda/include/fdit_mask_feather.h` (Wave FD-W18d: edge-aware guided mask feathering / refinement, +3 exports)
+//! - `cuda/include/fdit_editorial_grade.h` (Wave FD-W18f: multi-mask editorial grade over HWC FP32 RGB, +2 exports; 299 total)
 //!
 //! Optional extension groups are resolved individually via capability flags (`EngineCapabilities`),
 //! so partial DLL builds degrade gracefully without crashing.
@@ -2157,6 +2160,151 @@ impl Default for FditSpatialLutConfig {
     }
 }
 
+// ---- Exact #[repr(C)] structs mirroring fdit_optical_fingerprint.h (Wave FD-W16b Optical Fingerprint) ----
+
+/// Pure-C11 optical-fingerprint configuration mirroring `FditOpticalFingerprintConfig`
+/// in `cuda/include/fdit_optical_fingerprint.h` byte-for-byte (sizeof = 40, alignof = 4).
+/// Defaults via `fdit_optical_fingerprint_default_config`: sigma_small=1.25,
+/// sigma_large=3.0, grad_thresh=0.02, min_depth_m=0.05, max_depth_m=200.0,
+/// max_coc_px=24.0, sigma_to_coc_scale=1.0, huber_delta=0.75, min_inliers=16,
+/// input_is_linear=0.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditOpticalFingerprintConfig {
+    pub sigma_small: f32,
+    pub sigma_large: f32,
+    pub grad_thresh: f32,
+    pub min_depth_m: f32,
+    pub max_depth_m: f32,
+    pub max_coc_px: f32,
+    pub sigma_to_coc_scale: f32,
+    pub huber_delta: f32,
+    pub min_inliers: i32,
+    pub input_is_linear: i32,
+}
+
+impl Default for FditOpticalFingerprintConfig {
+    fn default() -> Self {
+        Self {
+            sigma_small: 1.25,
+            sigma_large: 3.0,
+            grad_thresh: 0.02,
+            min_depth_m: 0.05,
+            max_depth_m: 200.0,
+            max_coc_px: 24.0,
+            sigma_to_coc_scale: 1.0,
+            huber_delta: 0.75,
+            min_inliers: 16,
+            input_is_linear: 0,
+        }
+    }
+}
+
+/// Pure-C11 optical-fingerprint result mirroring `FditOpticalFingerprintResult`
+/// in `cuda/include/fdit_optical_fingerprint.h` byte-for-byte (sizeof = 40, alignof = 4).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditOpticalFingerprintResult {
+    pub focus_disparity: f32,
+    pub focus_depth_m: f32,
+    pub blur_slope_k: f32,
+    pub field_curvature_c: f32,
+    pub cat_eye_vignette: f32,
+    pub aperture_aspect: f32,
+    pub chromatic_aberration_px: f32,
+    pub residual_rmse_px: f32,
+    pub inlier_count: i32,
+    pub confidence: f32,
+}
+
+// ---- Exact #[repr(C)] structs mirroring fdit_mask_feather.h (Wave FD-W18d Mask Feather) ----
+
+/// Pure-C11 mask-feather configuration mirroring `FditMaskFeatherConfig` in
+/// `cuda/include/fdit_mask_feather.h` byte-for-byte (sizeof = 32, alignof = 4).
+/// Defaults via `fdit_mask_feather_default_config`: choke_px=0, guided_radius=12,
+/// guided_eps=1e-3, feather_gamma=1.0, noise_floor=0.002, ceil_snap=0.002,
+/// protect_thresh=0.999, input_is_linear=0.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditMaskFeatherConfig {
+    pub choke_px: i32,
+    pub guided_radius: i32,
+    pub guided_eps: f32,
+    pub feather_gamma: f32,
+    pub noise_floor: f32,
+    pub ceil_snap: f32,
+    pub protect_thresh: f32,
+    pub input_is_linear: i32,
+}
+
+impl Default for FditMaskFeatherConfig {
+    fn default() -> Self {
+        Self {
+            choke_px: 0,
+            guided_radius: 12,
+            guided_eps: 1e-3,
+            feather_gamma: 1.0,
+            noise_floor: 0.002,
+            ceil_snap: 0.002,
+            protect_thresh: 0.999,
+            input_is_linear: 0,
+        }
+    }
+}
+
+// ---- Exact #[repr(C)] structs mirroring fdit_editorial_grade.h (Wave FD-W18f Editorial Grade) ----
+
+/// Pure-C11 editorial-grade configuration mirroring `FditEditorialGradeConfig` in
+/// `cuda/include/fdit_editorial_grade.h` byte-for-byte (sizeof = 64, alignof = 4).
+/// Defaults via `fdit_editorial_grade_default_config`: toe_black_lift=-0.024, toe_knee_l=0.35,
+/// skin_l_ceil=0.84, skin_l_knee=0.68, bg_l_gain=1.0, bg_l_gamma=1.08, chroma_scale=1.12,
+/// hk_density_k=0.28, hl_chroma_taper=0.50, contour_burn=0.08, crest_dodge=0.04,
+/// skin_hue_shift_deg=0.0, bg_hue_shift_deg=0.0, protect_thresh=0.999, input_is_linear=0,
+/// reserved=0.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditEditorialGradeConfig {
+    pub toe_black_lift: f32,
+    pub toe_knee_l: f32,
+    pub skin_l_ceil: f32,
+    pub skin_l_knee: f32,
+    pub bg_l_gain: f32,
+    pub bg_l_gamma: f32,
+    pub chroma_scale: f32,
+    pub hk_density_k: f32,
+    pub hl_chroma_taper: f32,
+    pub contour_burn: f32,
+    pub crest_dodge: f32,
+    pub skin_hue_shift_deg: f32,
+    pub bg_hue_shift_deg: f32,
+    pub protect_thresh: f32,
+    pub input_is_linear: i32,
+    pub reserved: i32,
+}
+
+impl Default for FditEditorialGradeConfig {
+    fn default() -> Self {
+        Self {
+            toe_black_lift: -0.024,
+            toe_knee_l: 0.35,
+            skin_l_ceil: 0.84,
+            skin_l_knee: 0.68,
+            bg_l_gain: 1.0,
+            bg_l_gamma: 1.08,
+            chroma_scale: 1.12,
+            hk_density_k: 0.28,
+            hl_chroma_taper: 0.50,
+            contour_burn: 0.08,
+            crest_dodge: 0.04,
+            skin_hue_shift_deg: 0.0,
+            bg_hue_shift_deg: 0.0,
+            protect_thresh: 0.999,
+            input_is_linear: 0,
+            reserved: 0,
+        }
+    }
+}
+
 // ---- Exact #[repr(C)] structs mirroring fdit_edit_ops.h ----
 
 #[repr(C)]
@@ -3197,6 +3345,47 @@ pub struct OpticalV4Symbols {
         i32,
         i32,
         *const FditSpatialLutConfig,
+        CudaStream,
+    ) -> i32,
+    // ---- Wave FD-W16b Optical Fingerprint (fdit_optical_fingerprint.h) ----
+    pub optical_fingerprint_default_config: unsafe extern "C" fn(*mut FditOpticalFingerprintConfig),
+    pub optical_fingerprint_estimate_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditOpticalFingerprintConfig,
+        *mut FditOpticalFingerprintResult,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    // ---- Wave FD-W18d Mask Feather (fdit_mask_feather.h) ----
+    pub mask_feather_default_config: unsafe extern "C" fn(*mut FditMaskFeatherConfig),
+    pub mask_feather_workspace_bytes: unsafe extern "C" fn(i32, i32) -> usize,
+    pub mask_feather_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        usize,
+        i32,
+        i32,
+        *const FditMaskFeatherConfig,
+        CudaStream,
+    ) -> i32,
+    // ---- Wave FD-W18f Editorial Grade (fdit_editorial_grade.h) ----
+    pub editorial_grade_default_config: unsafe extern "C" fn(*mut FditEditorialGradeConfig),
+    pub editorial_grade_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditEditorialGradeConfig,
         CudaStream,
     ) -> i32,
 }
@@ -4408,6 +4597,22 @@ unsafe fn probe_optical_v4(lib: &Library) -> Option<OpticalV4Symbols> {
             masked_grade_rgb_f32: load_sym(lib, b"fdit_masked_grade_rgb_f32\0")?,
             spatial_lut_default_config: load_sym(lib, b"fdit_spatial_lut_default_config\0")?,
             spatial_lut_apply_rgb_f32: load_sym(lib, b"fdit_spatial_lut_apply_rgb_f32\0")?,
+            optical_fingerprint_default_config: load_sym(
+                lib,
+                b"fdit_optical_fingerprint_default_config\0",
+            )?,
+            optical_fingerprint_estimate_f32: load_sym(
+                lib,
+                b"fdit_optical_fingerprint_estimate_f32\0",
+            )?,
+            mask_feather_default_config: load_sym(lib, b"fdit_mask_feather_default_config\0")?,
+            mask_feather_workspace_bytes: load_sym(lib, b"fdit_mask_feather_workspace_bytes\0")?,
+            mask_feather_f32: load_sym(lib, b"fdit_mask_feather_f32\0")?,
+            editorial_grade_default_config: load_sym(
+                lib,
+                b"fdit_editorial_grade_default_config\0",
+            )?,
+            editorial_grade_rgb_f32: load_sym(lib, b"fdit_editorial_grade_rgb_f32\0")?,
         })
     }
 }
@@ -5995,5 +6200,22 @@ mod tests {
         // fdit_spatial_lut.h
         assert_eq!(size_of::<FditSpatialLutConfig>(), 40);
         assert_eq!(align_of::<FditSpatialLutConfig>(), 4);
+    }
+
+    /// Wave FD-W16b/W18d/W18f FFI struct layouts must match the C header static_asserts byte-for-byte.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn w16b_w18d_w18f_ffi_struct_layouts_match_c_headers() {
+        // fdit_optical_fingerprint.h
+        assert_eq!(size_of::<FditOpticalFingerprintConfig>(), 40);
+        assert_eq!(align_of::<FditOpticalFingerprintConfig>(), 4);
+        assert_eq!(size_of::<FditOpticalFingerprintResult>(), 40);
+        assert_eq!(align_of::<FditOpticalFingerprintResult>(), 4);
+        // fdit_mask_feather.h
+        assert_eq!(size_of::<FditMaskFeatherConfig>(), 32);
+        assert_eq!(align_of::<FditMaskFeatherConfig>(), 4);
+        // fdit_editorial_grade.h
+        assert_eq!(size_of::<FditEditorialGradeConfig>(), 64);
+        assert_eq!(align_of::<FditEditorialGradeConfig>(), 4);
     }
 }
