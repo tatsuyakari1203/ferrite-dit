@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (279/279, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (372/372, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_279_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_372_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,8 +87,8 @@ fn all_279_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 279,
-        "expected exactly 279 FDIT_API fdit_* declarations across headers"
+        total, 372,
+        "expected exactly 372 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
 }
@@ -416,9 +416,14 @@ fn wave_w11b_ben3_symbols_bound_with_zero_missing_and_zero_stale() {
 
 #[test]
 fn wave_w16a_halo_3d_symbols_bound_with_zero_missing_and_zero_stale() {
-    // Wave FD-W16a: both `fdit_halo_3d_*` exports from fdit_halo_3d.h must be bound exactly once.
+    // Wave FD-W16a (+ W19h extension): all three `fdit_halo_3d_*` exports from fdit_halo_3d.h
+    // must be bound exactly once.
     let src = ffi_source();
-    let expected = ["fdit_halo_3d_default_config", "fdit_halo_3d_render_rgb_f32"];
+    let expected = [
+        "fdit_halo_3d_default_config",
+        "fdit_halo_3d_render_rgb_f32",
+        "fdit_halo_3d_solve_cranial_axis_f32",
+    ];
     let mut missing: Vec<String> = Vec::new();
     let mut duplicated: Vec<String> = Vec::new();
     for name in expected {
@@ -442,8 +447,8 @@ fn wave_w16a_halo_3d_symbols_bound_with_zero_missing_and_zero_stale() {
     let declared: Vec<String> = fdit_api_names(&header);
     assert_eq!(
         declared.len(),
-        2,
-        "fdit_halo_3d.h must declare exactly 2 FDIT_API exports"
+        3,
+        "fdit_halo_3d.h must declare exactly 3 FDIT_API exports"
     );
     for name in expected {
         assert!(
@@ -509,6 +514,60 @@ fn wave_w16a_halo_3d_symbols_bound_with_zero_missing_and_zero_stale() {
     assert_eq!(cfg.head_depth, 0.0);
     assert_eq!(cfg.has_head_depth, 0);
     assert_eq!(cfg.input_is_linear, 0);
+}
+
+#[test]
+fn wave_w19_w24_q21_all_new_symbols_bound_exactly_once() {
+    // Waves FD-W19..W24 + FD-Q21: every `FDIT_API fdit_*` declaration in the 25 newly-wired
+    // headers plus the fdit_halo_3d.h cranial-axis extension must appear as a `b"name\0"`
+    // needle in src/ffi.rs exactly once (no missing, no stale/duplicate bindings).
+    let src = ffi_source();
+    let headers = [
+        "fdit_auto_balance.h",
+        "fdit_color_match.h",
+        "fdit_color_wheels.h",
+        "fdit_dehaze_clarity.h",
+        "fdit_dodge_burn.h",
+        "fdit_dodge_burn_v2.h",
+        "fdit_freq_sep.h",
+        "fdit_guided_diff_mask.h",
+        "fdit_highlight_recovery.h",
+        "fdit_hsl_selective.h",
+        "fdit_layer_stack.h",
+        "fdit_lens_optics.h",
+        "fdit_local_tonemap.h",
+        "fdit_normal_masks.h",
+        "fdit_optical_sculpt.h",
+        "fdit_output_sharpen.h",
+        "fdit_skin_harmonize.h",
+        "fdit_skin_retouch.h",
+        "fdit_tone_curve.h",
+        "fdit_white_balance.h",
+        "fdit_qwen21_vae.h",
+        "fdit_qwen21_dit.h",
+        "fdit_qwen21_fun_ctrl.h",
+        "fdit_qwen3vl_te.h",
+        "fdit_qwen21_pipeline.h",
+        "fdit_halo_3d.h",
+    ];
+    let dir = include_dir();
+    let mut checked = 0usize;
+    for h in headers {
+        let text = fs::read_to_string(dir.join(h)).expect("read wave header");
+        for name in fdit_api_names(&text) {
+            let needle = format!("b\"{name}\\0\"");
+            let hits = src.matches(&needle).count();
+            assert_eq!(
+                hits, 1,
+                "{h}: '{name}' must be bound exactly once in src/ffi.rs (found {hits})"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(
+        checked, 75,
+        "expected exactly 75 FDIT_API declarations across the Wave-19..24 + FD-Q21 headers"
+    );
 }
 
 // ---- (b) repr(C) layout verification for every newly added C ABI struct ----

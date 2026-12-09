@@ -4580,16 +4580,15 @@ unsafe fn probe_optical_v4(lib: &Library) -> Option<OpticalV4Symbols> {
             cofb_oklch_mix_rgb_f32: load_sym(lib, b"fdit_cofb_oklch_mix_rgb_f32\0")?,
             halo_3d_default_config: load_sym(lib, b"fdit_halo_3d_default_config\0")?,
             halo_3d_render_rgb_f32: load_sym(lib, b"fdit_halo_3d_render_rgb_f32\0")?,
-            vision3_grain_default_config:
-                load_sym(lib, b"fdit_vision3_grain_default_config\0")?,
+            vision3_grain_default_config: load_sym(lib, b"fdit_vision3_grain_default_config\0")?,
             vision3_grain_rgb_f32: load_sym(lib, b"fdit_vision3_grain_rgb_f32\0")?,
-            crystal_grade_default_config:
-                load_sym(lib, b"fdit_crystal_grade_default_config\0")?,
+            crystal_grade_default_config: load_sym(lib, b"fdit_crystal_grade_default_config\0")?,
             crystal_grade_rgb_f32: load_sym(lib, b"fdit_crystal_grade_rgb_f32\0")?,
-            vision_metrics_default_config:
-                load_sym(lib, b"fdit_vision_metrics_default_config\0")?,
-            vision_metrics_analyze_rgb_f32:
-                load_sym(lib, b"fdit_vision_metrics_analyze_rgb_f32\0")?,
+            vision_metrics_default_config: load_sym(lib, b"fdit_vision_metrics_default_config\0")?,
+            vision_metrics_analyze_rgb_f32: load_sym(
+                lib,
+                b"fdit_vision_metrics_analyze_rgb_f32\0",
+            )?,
             mask_bank_default_configs: load_sym(lib, b"fdit_mask_bank_default_configs\0")?,
             luma_mask_f32: load_sym(lib, b"fdit_luma_mask_f32\0")?,
             color_qualifier_mask_f32: load_sym(lib, b"fdit_color_qualifier_mask_f32\0")?,
@@ -5015,6 +5014,1291 @@ unsafe fn probe_ben3(lib: &Library) -> Option<Ben3Symbols> {
     }
 }
 
+// ============================================================================
+// Wave FD-W19..W24 Photo/Color/Optical-Sculpt + FD-Q21 Pure-CUDA Qwen-Image-2.1
+// Stack bindings (full 372/372 `FDIT_API` Rust FFI parity).
+// ============================================================================
+
+// ---- Constants from fdit_hsl_selective.h ----
+/// Number of HSL selective bands (`FDIT_HSL_BANDS`).
+pub const FDIT_HSL_BANDS: usize = 8;
+
+// ---- Constants from fdit_tone_curve.h ----
+/// Maximum knots per tone-curve channel (`FDIT_TONE_CURVE_MAX_KNOTS`).
+pub const FDIT_TONE_CURVE_MAX_KNOTS: usize = 16;
+
+// ---- Constants from fdit_layer_stack.h (blend modes) ----
+pub const FDIT_BLEND_NORMAL: i32 = 0;
+pub const FDIT_BLEND_MULTIPLY: i32 = 1;
+pub const FDIT_BLEND_SCREEN: i32 = 2;
+pub const FDIT_BLEND_OVERLAY: i32 = 3;
+pub const FDIT_BLEND_SOFT_LIGHT: i32 = 4;
+pub const FDIT_BLEND_HARD_LIGHT: i32 = 5;
+pub const FDIT_BLEND_LINEAR_LIGHT: i32 = 6;
+pub const FDIT_BLEND_COLOR_DODGE: i32 = 7;
+pub const FDIT_BLEND_LUMINOSITY: i32 = 8;
+pub const FDIT_BLEND_COLOR: i32 = 9;
+
+// ---- Constants from fdit_qwen21_vae.h ----
+pub const FDIT_QV_OK: i32 = 0;
+pub const FDIT_QV_ERR_ARG: i32 = -1;
+pub const FDIT_QV_ERR_IO: i32 = -2;
+pub const FDIT_QV_ERR_FORMAT: i32 = -3;
+pub const FDIT_QV_ERR_CUDA: i32 = -4;
+pub const FDIT_QV_ERR_OOM: i32 = -5;
+
+// ---- Constants from fdit_qwen21_dit.h ----
+pub const FDIT_QWEN21_OK: i32 = 0;
+pub const FDIT_QWEN21_ERR_ARG: i32 = -1;
+pub const FDIT_QWEN21_ERR_IO: i32 = -2;
+pub const FDIT_QWEN21_ERR_FORMAT: i32 = -3;
+pub const FDIT_QWEN21_ERR_CUDA: i32 = -4;
+pub const FDIT_QWEN21_ERR_OOM: i32 = -5;
+pub const FDIT_QWEN21_ERR_INTERNAL: i32 = -6;
+
+// ---- Constants from fdit_qwen21_fun_ctrl.h ----
+pub const FDIT_QWEN21_FUN_CTRL_OK: i32 = 0;
+pub const FDIT_QWEN21_FUN_CTRL_ERR_ARG: i32 = -1;
+pub const FDIT_QWEN21_FUN_CTRL_ERR_IO: i32 = -2;
+pub const FDIT_QWEN21_FUN_CTRL_ERR_FORMAT: i32 = -3;
+pub const FDIT_QWEN21_FUN_CTRL_ERR_CUDA: i32 = -4;
+pub const FDIT_QWEN21_FUN_CTRL_ERR_OOM: i32 = -5;
+pub const FDIT_QWEN21_FUN_CTRL_INTERNAL: i32 = -6;
+
+// ---- Constants from fdit_qwen3vl_te.h ----
+pub const FDIT_QWEN3VL_TE_HIDDEN_DIM: i32 = 4096;
+/// Maximum image slots per TE encode output (`FDIT_QWEN3VL_TE_MAX_IMAGE_SLOTS`).
+pub const FDIT_QWEN3VL_TE_MAX_IMAGE_SLOTS: usize = 16;
+pub const FDIT_QWEN3VL_TE_IM_START_TOKEN_ID: i32 = 151644;
+pub const FDIT_QWEN3VL_TE_IMAGE_TOKEN_ID: i32 = 151655;
+pub const FDIT_QWEN3VL_TE_VIT_DEPTH: i32 = 27;
+pub const FDIT_QWEN3VL_TE_LLM_NUM_LAYERS: i32 = 36;
+pub const FDIT_QWEN3VL_TE_MROPE_PAIRS_TOTAL: i32 = 64;
+
+// ---- Constants from fdit_qwen21_pipeline.h ----
+pub const FDIT_QWEN21_PIPE_OK: i32 = 0;
+pub const FDIT_QWEN21_PIPE_ERR_ARG: i32 = -1;
+pub const FDIT_QWEN21_PIPE_ERR_IO: i32 = -2;
+pub const FDIT_QWEN21_PIPE_ERR_FORMAT: i32 = -3;
+pub const FDIT_QWEN21_PIPE_ERR_CUDA: i32 = -4;
+pub const FDIT_QWEN21_PIPE_ERR_OOM: i32 = -5;
+pub const FDIT_QWEN21_PIPE_INTERNAL: i32 = -6;
+
+// ---- Wave FD-W19..W24 POD structs (exact C11 layouts, pointer-free) ----
+
+/// Exact `FditAutoBalanceTargets` (fdit_auto_balance.h): sizeof == 48, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditAutoBalanceTargets {
+    pub target_p05_luma: f32,
+    pub target_p50_luma: f32,
+    pub target_p95_skin: f32,
+    pub wb_strength: f32,
+    pub wb_p_norm: f32,
+    pub max_ev_shift: f32,
+    pub max_wb_gain: f32,
+    pub protect_thresh: f32,
+    pub opacity: f32,
+    pub input_is_linear: i32,
+    pub reserved0: i32,
+    pub reserved1: i32,
+}
+
+/// Exact `FditAutoBalanceSolution` (fdit_auto_balance.h): sizeof == 48, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditAutoBalanceSolution {
+    pub wb_gain: [f32; 3],
+    pub exposure_scale: f32,
+    pub toe_offset: f32,
+    pub skin_knee: f32,
+    pub skin_ceil: f32,
+    pub measured_p05: f32,
+    pub measured_p50: f32,
+    pub measured_p95_skin: f32,
+    pub valid_pixels: i32,
+    pub skin_pixels: i32,
+}
+
+/// Exact `FditColorMatchStats` (fdit_color_match.h): sizeof == 48, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditColorMatchStats {
+    pub mean_l: f32,
+    pub std_l: f32,
+    pub mean_a: f32,
+    pub std_a: f32,
+    pub mean_b: f32,
+    pub std_b: f32,
+    pub p05_l: f32,
+    pub p50_l: f32,
+    pub p95_l: f32,
+    pub valid_pixels: i32,
+    pub reserved: [i32; 2],
+}
+
+/// Exact `FditColorMatchConfig` (fdit_color_match.h): sizeof == 40, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditColorMatchConfig {
+    pub luma_strength: f32,
+    pub chroma_strength: f32,
+    pub contrast_strength: f32,
+    pub max_std_ratio: f32,
+    pub preserve_blacks: f32,
+    pub opacity: f32,
+    pub is_linear: i32,
+    pub invert_mask: i32,
+    pub reserved: [i32; 2],
+}
+
+/// Exact `FditColorWheelsConfig` (fdit_color_wheels.h): sizeof == 96, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditColorWheelsConfig {
+    pub slope: [f32; 3],
+    pub offset: [f32; 3],
+    pub power: [f32; 3],
+    pub saturation: f32,
+    pub contrast: f32,
+    pub pivot: f32,
+    pub shadow_tint_a: f32,
+    pub shadow_tint_b: f32,
+    pub mid_tint_a: f32,
+    pub mid_tint_b: f32,
+    pub high_tint_a: f32,
+    pub high_tint_b: f32,
+    pub split_balance: f32,
+    pub opacity: f32,
+    pub protect_thresh: f32,
+    pub invert_mask: i32,
+    pub input_is_linear: i32,
+    pub reserved: i32,
+}
+
+/// Exact `FditDehazeClarityConfig` (fdit_dehaze_clarity.h): sizeof == 48, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditDehazeClarityConfig {
+    pub dehaze_strength: f32,
+    pub local_contrast: f32,
+    pub radius_px: i32,
+    pub guided_eps: f32,
+    pub airlight_override: f32,
+    pub min_transmission: f32,
+    pub highlight_protect: f32,
+    pub shadow_protect: f32,
+    pub opacity: f32,
+    pub is_linear: i32,
+    pub invert_mask: i32,
+    pub reserved: [i32; 1],
+}
+
+/// Exact `FditDodgeBurnConfig` (fdit_dodge_burn.h): sizeof == 48, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditDodgeBurnConfig {
+    pub dodge_strength: f32,
+    pub burn_strength: f32,
+    pub dodge_l_ceil: f32,
+    pub burn_l_floor: f32,
+    pub burn_chroma_boost: f32,
+    pub dodge_chroma_taper: f32,
+    pub opacity: f32,
+    pub protect_thresh: f32,
+    pub input_is_linear: i32,
+    pub reserved0: i32,
+    pub reserved1: i32,
+    pub reserved2: i32,
+}
+
+/// Exact `FditZeroHaloDbConfig` (fdit_dodge_burn_v2.h): sizeof == 64, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditZeroHaloDbConfig {
+    pub dodge_ev_scale: f32,
+    pub burn_ev_scale: f32,
+    pub skin_burn_cap_ev: f32,
+    pub skin_shadow_lo: f32,
+    pub skin_shadow_hi: f32,
+    pub k_toe: f32,
+    pub l_knee: f32,
+    pub l_max_skin: f32,
+    pub l_max_bg: f32,
+    pub skin_subsurf_a: f32,
+    pub skin_chroma_guard: f32,
+    pub trans_solid_lo: f32,
+    pub trans_solid_hi: f32,
+    pub opacity: f32,
+    pub input_is_linear: i32,
+    pub reserved0: i32,
+}
+
+/// Exact `FditFreqSepConfig` (fdit_freq_sep.h): sizeof == 48, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditFreqSepConfig {
+    pub pore_radius: i32,
+    pub volume_radius: i32,
+    pub low_smooth: f32,
+    pub mid_clarity: f32,
+    pub high_gain: f32,
+    pub halo_clamp: f32,
+    pub skin_mid_scale: f32,
+    pub opacity: f32,
+    pub protect_thresh: f32,
+    pub input_is_linear: i32,
+    pub reserved0: i32,
+    pub reserved1: i32,
+}
+
+/// Exact `FditGuidedDiffMaskConfig` (fdit_guided_diff_mask.h): sizeof == 32, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditGuidedDiffMaskConfig {
+    pub de_low: f32,
+    pub de_high: f32,
+    pub guided_eps: f32,
+    pub noise_floor: f32,
+    pub protect_thresh: f32,
+    pub guided_radius: i32,
+    pub dilate_radius: i32,
+    pub input_is_linear: i32,
+}
+
+/// Exact `FditHighlightRecoveryConfig` (fdit_highlight_recovery.h): sizeof == 64, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditHighlightRecoveryConfig {
+    pub highlight_compress: f32,
+    pub highlight_pivot: f32,
+    pub rolloff_knee: f32,
+    pub shadow_lift: f32,
+    pub shadow_pivot: f32,
+    pub shadow_hue_deg: f32,
+    pub shadow_sat: f32,
+    pub highlight_hue_deg: f32,
+    pub highlight_sat: f32,
+    pub split_balance: f32,
+    pub opacity: f32,
+    pub is_linear: i32,
+    pub invert_mask: i32,
+    pub reserved: [i32; 3],
+}
+
+/// Exact `FditHslSelectiveConfig` (fdit_hsl_selective.h): sizeof == 128, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditHslSelectiveConfig {
+    pub hue_shift_deg: [f32; FDIT_HSL_BANDS],
+    pub chroma_scale: [f32; FDIT_HSL_BANDS],
+    pub luma_shift: [f32; FDIT_HSL_BANDS],
+    pub chroma_gate_lo: f32,
+    pub chroma_gate_hi: f32,
+    pub hk_density_k: f32,
+    pub opacity: f32,
+    pub protect_thresh: f32,
+    pub invert_mask: i32,
+    pub input_is_linear: i32,
+    pub reserved: i32,
+}
+
+/// Exact `FditLayerCompositeConfig` (fdit_layer_stack.h): sizeof == 64, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditLayerCompositeConfig {
+    pub blend_mode: i32,
+    pub opacity: f32,
+    pub invert_mask: i32,
+    pub mask_feather_gamma: f32,
+    pub under_blk_lo: f32,
+    pub under_blk_hi: f32,
+    pub under_wht_lo: f32,
+    pub under_wht_hi: f32,
+    pub this_blk_lo: f32,
+    pub this_blk_hi: f32,
+    pub this_wht_lo: f32,
+    pub this_wht_hi: f32,
+    pub protect_thresh: f32,
+    pub input_is_linear: i32,
+    pub reserved0: i32,
+    pub reserved1: i32,
+}
+
+/// Exact `FditLensOpticsConfig` (fdit_lens_optics.h): sizeof == 64, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditLensOpticsConfig {
+    pub vignette_amount: f32,
+    pub vignette_midpoint: f32,
+    pub vignette_roundness: f32,
+    pub vignette_feather: f32,
+    pub vignette_highlight_protect: f32,
+    pub center_x: f32,
+    pub center_y: f32,
+    pub ca_red_cyan: f32,
+    pub ca_blue_yellow: f32,
+    pub halation_strength: f32,
+    pub halation_threshold: f32,
+    pub halation_radius_px: i32,
+    pub opacity: f32,
+    pub is_linear: i32,
+    pub invert_mask: i32,
+    pub reserved: [f32; 1],
+}
+
+/// Exact `FditLocalTonemapConfig` (fdit_local_tonemap.h): sizeof == 48, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditLocalTonemapConfig {
+    pub shadow_recover: f32,
+    pub highlight_recover: f32,
+    pub detail_boost: f32,
+    pub radius_px: i32,
+    pub guided_eps: f32,
+    pub black_anchor: f32,
+    pub chroma_preserve: f32,
+    pub opacity: f32,
+    pub is_linear: i32,
+    pub invert_mask: i32,
+    pub reserved: [i32; 2],
+}
+
+/// Exact `FditNormalMasksConfig` (fdit_normal_masks.h): sizeof == 48, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditNormalMasksConfig {
+    pub light_dir: [f32; 3],
+    pub key_power: f32,
+    pub core_lo: f32,
+    pub core_hi: f32,
+    pub rim_power: f32,
+    pub depth_center_m: f32,
+    pub depth_half_width_m: f32,
+    pub depth_softness_m: f32,
+    pub mask_gamma: f32,
+    pub input_is_linear: i32,
+}
+
+/// Exact `FditKeyLightResult` (fdit_normal_masks.h): sizeof == 24, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditKeyLightResult {
+    pub light_dir: [f32; 3],
+    pub confidence: f32,
+    pub valid_pixels: i32,
+    pub mean_luma: f32,
+}
+
+/// Exact `FditOpticalSculptConfig` (fdit_optical_sculpt.h): sizeof == 64, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditOpticalSculptConfig {
+    pub vignette_ev: f32,
+    pub vignette_cx: f32,
+    pub vignette_cy: f32,
+    pub vignette_sigma: f32,
+    pub global_mid_ev: f32,
+    pub k_toe: f32,
+    pub relief_strength: f32,
+    pub guided_eps: f32,
+    pub var_edge_lo: f32,
+    pub var_edge_hi: f32,
+    pub l_knee: f32,
+    pub l_max: f32,
+    pub opacity: f32,
+    pub guided_radius: i32,
+    pub input_is_linear: i32,
+    pub reserved0: i32,
+}
+
+/// Exact `FditOutputSharpenConfig` (fdit_output_sharpen.h): sizeof == 56, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditOutputSharpenConfig {
+    pub micro_amount: f32,
+    pub micro_radius_px: i32,
+    pub macro_amount: f32,
+    pub macro_radius_px: i32,
+    pub noise_threshold: f32,
+    pub halo_clamp_pos: f32,
+    pub halo_clamp_neg: f32,
+    pub highlight_rolloff: f32,
+    pub shadow_rolloff: f32,
+    pub opacity: f32,
+    pub is_linear: i32,
+    pub invert_mask: i32,
+    pub reserved: [i32; 2],
+}
+
+/// Exact `FditSkinToneStats` (fdit_skin_harmonize.h): sizeof == 32, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditSkinToneStats {
+    pub face_l: f32,
+    pub face_a: f32,
+    pub face_b: f32,
+    pub body_l: f32,
+    pub body_a: f32,
+    pub body_b: f32,
+    pub face_pixels: i32,
+    pub body_pixels: i32,
+}
+
+/// Exact `FditSkinHarmonizeConfig` (fdit_skin_harmonize.h): sizeof == 48, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditSkinHarmonizeConfig {
+    pub chroma_match: f32,
+    pub luma_match: f32,
+    pub max_delta_ab: f32,
+    pub max_delta_l: f32,
+    pub redness_tame: f32,
+    pub shadow_guard_l: f32,
+    pub highlight_guard_l: f32,
+    pub mask_threshold: f32,
+    pub protect_thresh: f32,
+    pub input_is_linear: i32,
+    pub reserved0: i32,
+    pub reserved1: i32,
+}
+
+/// Exact `FditSkinRetouchConfig` (fdit_skin_retouch.h): sizeof == 48, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditSkinRetouchConfig {
+    pub smooth_strength: f32,
+    pub spatial_radius_px: i32,
+    pub range_sigma: f32,
+    pub pore_preserve: f32,
+    pub pore_radius_px: i32,
+    pub shine_suppress: f32,
+    pub shine_threshold: f32,
+    pub opacity: f32,
+    pub is_linear: i32,
+    pub invert_mask: i32,
+    pub reserved: [i32; 2],
+}
+
+/// Exact `FditCurveChannel` (fdit_tone_curve.h): sizeof == 136, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditCurveChannel {
+    pub num_knots: i32,
+    pub x: [f32; FDIT_TONE_CURVE_MAX_KNOTS],
+    pub y: [f32; FDIT_TONE_CURVE_MAX_KNOTS],
+    pub enabled: i32,
+}
+
+/// Exact `FditToneCurveConfig` (fdit_tone_curve.h): sizeof == 568, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditToneCurveConfig {
+    pub master: FditCurveChannel,
+    pub red: FditCurveChannel,
+    pub green: FditCurveChannel,
+    pub blue: FditCurveChannel,
+    pub opacity: f32,
+    pub protect_thresh: f32,
+    pub preserve_chroma: i32,
+    pub invert_mask: i32,
+    pub input_is_linear: i32,
+    pub reserved: i32,
+}
+
+/// Exact `FditWhiteBalanceConfig` (fdit_white_balance.h): sizeof == 40, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditWhiteBalanceConfig {
+    pub src_kelvin: f32,
+    pub dst_kelvin: f32,
+    pub tint_duv: f32,
+    pub preserve_luma: f32,
+    pub highlight_desat: f32,
+    pub opacity: f32,
+    pub is_linear: i32,
+    pub invert_mask: i32,
+    pub reserved: [i32; 2],
+}
+
+/// Exact `FditHaloCranialPose` (fdit_halo_3d.h): sizeof == 80, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditHaloCranialPose {
+    pub forehead_x: f32,
+    pub forehead_y: f32,
+    pub chin_x: f32,
+    pub chin_y: f32,
+    pub rot_col1: [f32; 3],
+    pub rot_col2: [f32; 3],
+    pub gap_ratio: f32,
+    pub size_ratio: f32,
+    pub alpha_thresh: f32,
+    pub ray_span_ratio: f32,
+    pub max_ray_ratio: f32,
+    pub pitch_openness_gain: f32,
+    pub has_rot_matrix: i32,
+    pub reserved0: i32,
+    pub reserved1: i32,
+    pub reserved2: i32,
+}
+
+// ---- FD-Q21 POD structs + opaque handles ----
+
+/// Exact `FditQwen21VaeConfig` (fdit_qwen21_vae.h): sizeof == 32, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditQwen21VaeConfig {
+    pub tile_size_px: i32,
+    pub tile_overlap_px: i32,
+    pub normalize_latents: i32,
+    pub output_rgba: i32,
+    pub reserved: [i32; 4],
+}
+
+/// Exact `FditQwen21DitConfig` (fdit_qwen21_dit.h): sizeof == 32, alignof == 4;
+/// `reserved` starts at offset 16.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditQwen21DitConfig {
+    pub use_prefix_kv_cache: i32,
+    pub prefix_cache_int8: i32,
+    pub use_sage_attn_blks_1_31: i32,
+    pub stream_blocks_low_vram: i32,
+    pub reserved: [i32; 4],
+}
+
+/// Exact `FditQwen21RefLatent` (fdit_qwen21_dit.h): device latent pointer + slot accounting.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditQwen21RefLatent {
+    pub latent_64chw_dev: *const f32,
+    pub h_lat: i32,
+    pub w_lat: i32,
+    pub slot_idx: i32,
+}
+
+/// Exact `FditQwen21StepInput` (fdit_qwen21_dit.h): one velocity-step input bundle.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditQwen21StepInput {
+    pub x_64chw_dev: *const f32,
+    pub h_lat: i32,
+    pub w_lat: i32,
+    pub sigma: f32,
+    pub txt_bf16_or_f32_dev: *const f32,
+    pub txt_len: i32,
+    pub txt_is_bf16: i32,
+    pub refs: *const FditQwen21RefLatent,
+    pub num_refs: i32,
+    pub reset_prefix_cache: i32,
+    pub use_prefix_cache: i32,
+}
+
+/// Exact `FditQwen21BlockHookFn` (fdit_qwen21_dit.h): per-block hook, NULL == absent.
+pub type FditQwen21BlockHookFn = Option<
+    unsafe extern "C" fn(
+        user_ctx: *mut c_void,
+        base_block_idx: i32,
+        sigma: f32,
+        x_pristine_dev: *const f32,
+        mod_rows_dev: *const f32,
+        pe_rope_dev: *const f32,
+        total_len: i32,
+        prefix_len: i32,
+        x_inout_dev: *mut f32,
+        stream: CudaStream,
+    ) -> i32,
+>;
+
+/// Exact `FditQwen21FunCtrlConfig` (fdit_qwen21_fun_ctrl.h): sizeof == 32, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditQwen21FunCtrlConfig {
+    pub stream_blocks_low_vram: i32,
+    pub strength: f32,
+    pub start_percent: f32,
+    pub end_percent: f32,
+    pub reserved: [f32; 4],
+}
+
+/// Exact `FditQwen3VlTeConfig` (fdit_qwen3vl_te.h): 8 ints == 32 bytes on LP64/ILP32.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditQwen3VlTeConfig {
+    pub stream_llm_layers: i32,
+    pub offload_vit_after_encode: i32,
+    pub keep_vision_tokens: i32,
+    pub reserved: [i32; 5],
+}
+
+/// Exact `FditQwen3VlRefImage` (fdit_qwen3vl_te.h): host-or-device RGB reference image.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditQwen3VlRefImage {
+    pub rgb_hwc_host_or_dev: *const f32,
+    pub width: i32,
+    pub height: i32,
+    pub is_device: i32,
+}
+
+/// Exact `FditQwen3VlEncodeOutput` (fdit_qwen3vl_te.h): 19 ints == 76 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditQwen3VlEncodeOutput {
+    pub out_seq_len: i32,
+    pub hidden_dim: i32,
+    pub num_image_slots: i32,
+    pub image_slots: [i32; FDIT_QWEN3VL_TE_MAX_IMAGE_SLOTS],
+}
+
+/// Exact `FditQwen21PipelinePaths` (fdit_qwen21_pipeline.h): NUL-terminated weight paths.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditQwen21PipelinePaths {
+    pub dit_path: *const c_char,
+    pub te_path: *const c_char,
+    pub vae_path: *const c_char,
+    pub lora_path_opt: *const c_char,
+    pub fun_ctrl_path_opt: *const c_char,
+}
+
+/// Exact `FditQwen21PipelineConfig` (fdit_qwen21_pipeline.h): sizeof == 64, alignof == 8;
+/// `seed` starts at offset 32 (8-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditQwen21PipelineConfig {
+    pub width: i32,
+    pub height: i32,
+    pub num_steps: i32,
+    pub out_channels: i32,
+    pub cfg_scale: f32,
+    pub shift: f32,
+    pub lora_strength: f32,
+    pub ctrl_strength: f32,
+    pub seed: u64,
+    pub use_prefix_cache: i32,
+    pub vae_tile_size_px: i32,
+    pub is_turbo: i32,
+    pub reserved0: i32,
+    pub reserved1: i32,
+}
+
+/// Exact `FditQwen21PipelineRefImage` (fdit_qwen21_pipeline.h): pipeline reference image.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditQwen21PipelineRefImage {
+    pub rgb_hwc_ptr: *const f32,
+    pub width: i32,
+    pub height: i32,
+    pub is_device: i32,
+}
+
+/// Exact `FditQwen21PipelineControlInput` (fdit_qwen21_pipeline.h): sizeof == 48, alignof == 8;
+/// `reserved` starts at offset 36.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditQwen21PipelineControlInput {
+    pub inpaint_src_rgb_opt: *const f32,
+    pub inpaint_mask_hw_opt: *const f32,
+    pub control_rgb_opt: *const f32,
+    pub is_device: i32,
+    pub start_percent: f32,
+    pub end_percent: f32,
+    pub reserved: [i32; 2],
+}
+
+// ---- FD-Q21 opaque C handles ----
+#[repr(C)]
+pub struct FditQwen21Vae {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct FditQwen21Dit {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct FditQwen21FunCtrl {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct FditQwen3VlTe {
+    _private: [u8; 0],
+}
+
+/// Wave FD-W19..W24 Photo/Color/Optical-Sculpt symbol group (47 `FDIT_API` exports).
+pub struct PhotoColorOpticsSymbols {
+    // fdit_auto_balance.h
+    pub auto_balance_default_targets: unsafe extern "C" fn(*mut FditAutoBalanceTargets),
+    pub auto_balance_solve_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditAutoBalanceTargets,
+        *mut FditAutoBalanceSolution,
+        CudaStream,
+    ) -> i32,
+    pub auto_balance_apply_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditAutoBalanceSolution,
+        *const FditAutoBalanceTargets,
+        CudaStream,
+    ) -> i32,
+    // fdit_color_match.h
+    pub color_match_default_config: unsafe extern "C" fn(*mut FditColorMatchConfig),
+    pub color_match_measure_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *mut FditColorMatchStats,
+        CudaStream,
+    ) -> i32,
+    pub color_match_apply_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditColorMatchStats,
+        *const FditColorMatchStats,
+        *const FditColorMatchConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_color_wheels.h
+    pub color_wheels_default_config: unsafe extern "C" fn(*mut FditColorWheelsConfig),
+    pub color_wheels_apply_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditColorWheelsConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_dehaze_clarity.h
+    pub dehaze_clarity_default_config: unsafe extern "C" fn(*mut FditDehazeClarityConfig),
+    pub dehaze_clarity_apply_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditDehazeClarityConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_dodge_burn.h
+    pub dodge_burn_default_config: unsafe extern "C" fn(*mut FditDodgeBurnConfig),
+    pub dodge_burn_apply_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditDodgeBurnConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_dodge_burn_v2.h
+    pub zero_halo_db_default_config: unsafe extern "C" fn(*mut FditZeroHaloDbConfig),
+    pub zero_halo_db_apply_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditZeroHaloDbConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_freq_sep.h
+    pub freq_sep_default_config: unsafe extern "C" fn(*mut FditFreqSepConfig),
+    pub freq_sep_workspace_bytes: unsafe extern "C" fn(i32, i32) -> usize,
+    pub freq_sep_apply_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        usize,
+        i32,
+        i32,
+        *const FditFreqSepConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_guided_diff_mask.h
+    pub guided_diff_mask_default_config: unsafe extern "C" fn(*mut FditGuidedDiffMaskConfig),
+    pub guided_diff_mask_workspace_bytes: unsafe extern "C" fn(i32, i32) -> usize,
+    pub guided_diff_mask_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        usize,
+        i32,
+        i32,
+        *const FditGuidedDiffMaskConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_highlight_recovery.h
+    pub highlight_recovery_default_config: unsafe extern "C" fn(*mut FditHighlightRecoveryConfig),
+    pub highlight_recovery_apply_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditHighlightRecoveryConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_hsl_selective.h
+    pub hsl_selective_default_config: unsafe extern "C" fn(*mut FditHslSelectiveConfig),
+    pub hsl_selective_apply_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditHslSelectiveConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_layer_stack.h
+    pub layer_composite_default_config: unsafe extern "C" fn(*mut FditLayerCompositeConfig),
+    pub layer_composite_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditLayerCompositeConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_lens_optics.h
+    pub lens_optics_default_config: unsafe extern "C" fn(*mut FditLensOpticsConfig),
+    pub lens_optics_apply_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditLensOpticsConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_local_tonemap.h
+    pub local_tonemap_default_config: unsafe extern "C" fn(*mut FditLocalTonemapConfig),
+    pub local_tonemap_apply_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditLocalTonemapConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_normal_masks.h
+    pub normal_masks_default_config: unsafe extern "C" fn(*mut FditNormalMasksConfig),
+    pub normal_fit_key_light_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        *mut FditKeyLightResult,
+        CudaStream,
+    ) -> i32,
+    pub normal_light_masks_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditNormalMasksConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_optical_sculpt.h
+    pub optical_sculpt_default_config: unsafe extern "C" fn(*mut FditOpticalSculptConfig),
+    pub optical_sculpt_apply_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditOpticalSculptConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_output_sharpen.h
+    pub output_sharpen_default_config: unsafe extern "C" fn(*mut FditOutputSharpenConfig),
+    pub output_sharpen_apply_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditOutputSharpenConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_skin_harmonize.h
+    pub skin_harmonize_default_config: unsafe extern "C" fn(*mut FditSkinHarmonizeConfig),
+    pub skin_measure_stats_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditSkinHarmonizeConfig,
+        *mut FditSkinToneStats,
+        CudaStream,
+    ) -> i32,
+    pub skin_harmonize_apply_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditSkinToneStats,
+        *const FditSkinHarmonizeConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_skin_retouch.h (apply returns void)
+    pub skin_retouch_default_config: unsafe extern "C" fn(*mut FditSkinRetouchConfig),
+    pub skin_retouch_apply_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditSkinRetouchConfig,
+        CudaStream,
+    ),
+    // fdit_tone_curve.h
+    pub tone_curve_default_config: unsafe extern "C" fn(*mut FditToneCurveConfig),
+    pub tone_curve_apply_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditToneCurveConfig,
+        CudaStream,
+    ) -> i32,
+    // fdit_white_balance.h
+    pub white_balance_default_config: unsafe extern "C" fn(*mut FditWhiteBalanceConfig),
+    pub white_balance_compute_matrix:
+        unsafe extern "C" fn(*const FditWhiteBalanceConfig, *mut f32) -> i32,
+    pub white_balance_apply_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditWhiteBalanceConfig,
+        CudaStream,
+    ) -> i32,
+}
+
+unsafe fn probe_photo_color_optics(lib: &Library) -> Option<PhotoColorOpticsSymbols> {
+    unsafe {
+        Some(PhotoColorOpticsSymbols {
+            auto_balance_default_targets: load_sym(lib, b"fdit_auto_balance_default_targets\0")?,
+            auto_balance_solve_f32: load_sym(lib, b"fdit_auto_balance_solve_f32\0")?,
+            auto_balance_apply_rgb_f32: load_sym(lib, b"fdit_auto_balance_apply_rgb_f32\0")?,
+            color_match_default_config: load_sym(lib, b"fdit_color_match_default_config\0")?,
+            color_match_measure_f32: load_sym(lib, b"fdit_color_match_measure_f32\0")?,
+            color_match_apply_f32: load_sym(lib, b"fdit_color_match_apply_f32\0")?,
+            color_wheels_default_config: load_sym(lib, b"fdit_color_wheels_default_config\0")?,
+            color_wheels_apply_rgb_f32: load_sym(lib, b"fdit_color_wheels_apply_rgb_f32\0")?,
+            dehaze_clarity_default_config: load_sym(lib, b"fdit_dehaze_clarity_default_config\0")?,
+            dehaze_clarity_apply_f32: load_sym(lib, b"fdit_dehaze_clarity_apply_f32\0")?,
+            dodge_burn_default_config: load_sym(lib, b"fdit_dodge_burn_default_config\0")?,
+            dodge_burn_apply_rgb_f32: load_sym(lib, b"fdit_dodge_burn_apply_rgb_f32\0")?,
+            zero_halo_db_default_config: load_sym(lib, b"fdit_zero_halo_db_default_config\0")?,
+            zero_halo_db_apply_rgb_f32: load_sym(lib, b"fdit_zero_halo_db_apply_rgb_f32\0")?,
+            freq_sep_default_config: load_sym(lib, b"fdit_freq_sep_default_config\0")?,
+            freq_sep_workspace_bytes: load_sym(lib, b"fdit_freq_sep_workspace_bytes\0")?,
+            freq_sep_apply_rgb_f32: load_sym(lib, b"fdit_freq_sep_apply_rgb_f32\0")?,
+            guided_diff_mask_default_config: load_sym(
+                lib,
+                b"fdit_guided_diff_mask_default_config\0",
+            )?,
+            guided_diff_mask_workspace_bytes: load_sym(
+                lib,
+                b"fdit_guided_diff_mask_workspace_bytes\0",
+            )?,
+            guided_diff_mask_f32: load_sym(lib, b"fdit_guided_diff_mask_f32\0")?,
+            highlight_recovery_default_config: load_sym(
+                lib,
+                b"fdit_highlight_recovery_default_config\0",
+            )?,
+            highlight_recovery_apply_f32: load_sym(lib, b"fdit_highlight_recovery_apply_f32\0")?,
+            hsl_selective_default_config: load_sym(lib, b"fdit_hsl_selective_default_config\0")?,
+            hsl_selective_apply_rgb_f32: load_sym(lib, b"fdit_hsl_selective_apply_rgb_f32\0")?,
+            layer_composite_default_config: load_sym(
+                lib,
+                b"fdit_layer_composite_default_config\0",
+            )?,
+            layer_composite_rgb_f32: load_sym(lib, b"fdit_layer_composite_rgb_f32\0")?,
+            lens_optics_default_config: load_sym(lib, b"fdit_lens_optics_default_config\0")?,
+            lens_optics_apply_f32: load_sym(lib, b"fdit_lens_optics_apply_f32\0")?,
+            local_tonemap_default_config: load_sym(lib, b"fdit_local_tonemap_default_config\0")?,
+            local_tonemap_apply_f32: load_sym(lib, b"fdit_local_tonemap_apply_f32\0")?,
+            normal_masks_default_config: load_sym(lib, b"fdit_normal_masks_default_config\0")?,
+            normal_fit_key_light_f32: load_sym(lib, b"fdit_normal_fit_key_light_f32\0")?,
+            normal_light_masks_f32: load_sym(lib, b"fdit_normal_light_masks_f32\0")?,
+            optical_sculpt_default_config: load_sym(lib, b"fdit_optical_sculpt_default_config\0")?,
+            optical_sculpt_apply_rgb_f32: load_sym(lib, b"fdit_optical_sculpt_apply_rgb_f32\0")?,
+            output_sharpen_default_config: load_sym(lib, b"fdit_output_sharpen_default_config\0")?,
+            output_sharpen_apply_f32: load_sym(lib, b"fdit_output_sharpen_apply_f32\0")?,
+            skin_harmonize_default_config: load_sym(lib, b"fdit_skin_harmonize_default_config\0")?,
+            skin_measure_stats_f32: load_sym(lib, b"fdit_skin_measure_stats_f32\0")?,
+            skin_harmonize_apply_f32: load_sym(lib, b"fdit_skin_harmonize_apply_f32\0")?,
+            skin_retouch_default_config: load_sym(lib, b"fdit_skin_retouch_default_config\0")?,
+            skin_retouch_apply_f32: load_sym(lib, b"fdit_skin_retouch_apply_f32\0")?,
+            tone_curve_default_config: load_sym(lib, b"fdit_tone_curve_default_config\0")?,
+            tone_curve_apply_rgb_f32: load_sym(lib, b"fdit_tone_curve_apply_rgb_f32\0")?,
+            white_balance_default_config: load_sym(lib, b"fdit_white_balance_default_config\0")?,
+            white_balance_compute_matrix: load_sym(lib, b"fdit_white_balance_compute_matrix\0")?,
+            white_balance_apply_f32: load_sym(lib, b"fdit_white_balance_apply_f32\0")?,
+        })
+    }
+}
+
+/// Wave FD-W19h cranial-axis halo solver symbol group (fdit_halo_3d.h extension).
+pub struct HaloCranialAxisSymbols {
+    pub solve_cranial_axis_f32: unsafe extern "C" fn(
+        *const f32,
+        i32,
+        i32,
+        *const FditHaloCranialPose,
+        *mut FditHalo3DConfig,
+        CudaStream,
+    ) -> i32,
+}
+
+unsafe fn probe_halo_cranial_axis(lib: &Library) -> Option<HaloCranialAxisSymbols> {
+    unsafe {
+        Some(HaloCranialAxisSymbols {
+            solve_cranial_axis_f32: load_sym(lib, b"fdit_halo_3d_solve_cranial_axis_f32\0")?,
+        })
+    }
+}
+
+/// FD-Q21 Pure-CUDA Qwen-Image-2.1 stack symbol group (25 `FDIT_API` exports across
+/// fdit_qwen21_vae.h / fdit_qwen21_dit.h / fdit_qwen21_fun_ctrl.h / fdit_qwen3vl_te.h /
+/// fdit_qwen21_pipeline.h).
+pub struct Qwen21StackSymbols {
+    // fdit_qwen21_vae.h
+    pub vae_default_config: unsafe extern "C" fn(*mut FditQwen21VaeConfig),
+    pub vae_load: unsafe extern "C" fn(
+        *const c_char,
+        *const FditQwen21VaeConfig,
+        *mut *mut FditQwen21Vae,
+    ) -> i32,
+    pub vae_free: unsafe extern "C" fn(*mut FditQwen21Vae),
+    pub vae_encode_f32: unsafe extern "C" fn(
+        *mut FditQwen21Vae,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    pub vae_decode_f32: unsafe extern "C" fn(
+        *mut FditQwen21Vae,
+        *const f32,
+        i32,
+        i32,
+        *mut f32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    // fdit_qwen21_dit.h
+    pub dit_default_config: unsafe extern "C" fn(*mut FditQwen21DitConfig),
+    pub dit_load: unsafe extern "C" fn(
+        *const c_char,
+        *const FditQwen21DitConfig,
+        *mut *mut FditQwen21Dit,
+    ) -> i32,
+    pub dit_free: unsafe extern "C" fn(*mut FditQwen21Dit),
+    pub dit_forward_step_f32: unsafe extern "C" fn(
+        *mut FditQwen21Dit,
+        *const FditQwen21StepInput,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    pub dit_clear_prefix_cache: unsafe extern "C" fn(*mut FditQwen21Dit),
+    pub dit_forward_step_with_hook_f32: unsafe extern "C" fn(
+        *mut FditQwen21Dit,
+        *const FditQwen21StepInput,
+        FditQwen21BlockHookFn,
+        *mut c_void,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    // fdit_qwen21_fun_ctrl.h
+    pub fun_ctrl_default_config: unsafe extern "C" fn(*mut FditQwen21FunCtrlConfig),
+    pub fun_ctrl_load: unsafe extern "C" fn(
+        *const c_char,
+        *const FditQwen21FunCtrlConfig,
+        *mut *mut FditQwen21FunCtrl,
+    ) -> i32,
+    pub fun_ctrl_free: unsafe extern "C" fn(*mut FditQwen21FunCtrl),
+    pub fun_ctrl_prepare_inpaint_image_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *mut f32,
+        *mut f32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub fun_ctrl_pack_129_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    pub fun_ctrl_step_block_f32: unsafe extern "C" fn(
+        *mut FditQwen21FunCtrl,
+        i32,
+        f32,
+        f32,
+        f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *mut f32,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    // fdit_qwen3vl_te.h
+    pub te_default_config: unsafe extern "C" fn(*mut FditQwen3VlTeConfig),
+    pub te_load: unsafe extern "C" fn(
+        *const c_char,
+        *const FditQwen3VlTeConfig,
+        *mut *mut FditQwen3VlTe,
+    ) -> i32,
+    pub te_free: unsafe extern "C" fn(*mut FditQwen3VlTe),
+    pub te_encode_tokens_f32: unsafe extern "C" fn(
+        *mut FditQwen3VlTe,
+        *const i32,
+        i32,
+        *const FditQwen3VlRefImage,
+        i32,
+        *mut f32,
+        i32,
+        *mut FditQwen3VlEncodeOutput,
+        CudaStream,
+    ) -> i32,
+    pub te_build_mrope_positions:
+        unsafe extern "C" fn(*const i32, i32, *const i32, *const i32, i32, *mut i32) -> i32,
+    // fdit_qwen21_pipeline.h
+    pub pipeline_default_config: unsafe extern "C" fn(*mut FditQwen21PipelineConfig),
+    pub pipeline_run_f32: unsafe extern "C" fn(
+        *const FditQwen21PipelinePaths,
+        *const FditQwen21PipelineConfig,
+        *const i32,
+        i32,
+        *const i32,
+        i32,
+        *const FditQwen21PipelineRefImage,
+        i32,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    pub pipeline_run_with_ctrl_f32: unsafe extern "C" fn(
+        *const FditQwen21PipelinePaths,
+        *const FditQwen21PipelineConfig,
+        *const i32,
+        i32,
+        *const i32,
+        i32,
+        *const FditQwen21PipelineRefImage,
+        i32,
+        *const FditQwen21PipelineControlInput,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+}
+
+unsafe fn probe_qwen21_stack(lib: &Library) -> Option<Qwen21StackSymbols> {
+    unsafe {
+        Some(Qwen21StackSymbols {
+            vae_default_config: load_sym(lib, b"fdit_qwen21_vae_default_config\0")?,
+            vae_load: load_sym(lib, b"fdit_qwen21_vae_load\0")?,
+            vae_free: load_sym(lib, b"fdit_qwen21_vae_free\0")?,
+            vae_encode_f32: load_sym(lib, b"fdit_qwen21_vae_encode_f32\0")?,
+            vae_decode_f32: load_sym(lib, b"fdit_qwen21_vae_decode_f32\0")?,
+            dit_default_config: load_sym(lib, b"fdit_qwen21_dit_default_config\0")?,
+            dit_load: load_sym(lib, b"fdit_qwen21_dit_load\0")?,
+            dit_free: load_sym(lib, b"fdit_qwen21_dit_free\0")?,
+            dit_forward_step_f32: load_sym(lib, b"fdit_qwen21_dit_forward_step_f32\0")?,
+            dit_clear_prefix_cache: load_sym(lib, b"fdit_qwen21_dit_clear_prefix_cache\0")?,
+            dit_forward_step_with_hook_f32: load_sym(
+                lib,
+                b"fdit_qwen21_dit_forward_step_with_hook_f32\0",
+            )?,
+            fun_ctrl_default_config: load_sym(lib, b"fdit_qwen21_fun_ctrl_default_config\0")?,
+            fun_ctrl_load: load_sym(lib, b"fdit_qwen21_fun_ctrl_load\0")?,
+            fun_ctrl_free: load_sym(lib, b"fdit_qwen21_fun_ctrl_free\0")?,
+            fun_ctrl_prepare_inpaint_image_f32: load_sym(
+                lib,
+                b"fdit_qwen21_fun_ctrl_prepare_inpaint_image_f32\0",
+            )?,
+            fun_ctrl_pack_129_f32: load_sym(lib, b"fdit_qwen21_fun_ctrl_pack_129_f32\0")?,
+            fun_ctrl_step_block_f32: load_sym(lib, b"fdit_qwen21_fun_ctrl_step_block_f32\0")?,
+            te_default_config: load_sym(lib, b"fdit_qwen3vl_te_default_config\0")?,
+            te_load: load_sym(lib, b"fdit_qwen3vl_te_load\0")?,
+            te_free: load_sym(lib, b"fdit_qwen3vl_te_free\0")?,
+            te_encode_tokens_f32: load_sym(lib, b"fdit_qwen3vl_te_encode_tokens_f32\0")?,
+            te_build_mrope_positions: load_sym(lib, b"fdit_qwen3vl_te_build_mrope_positions\0")?,
+            pipeline_default_config: load_sym(lib, b"fdit_qwen21_pipeline_default_config\0")?,
+            pipeline_run_f32: load_sym(lib, b"fdit_qwen21_pipeline_run_f32\0")?,
+            pipeline_run_with_ctrl_f32: load_sym(lib, b"fdit_qwen21_pipeline_run_with_ctrl_f32\0")?,
+        })
+    }
+}
+
 /// Dynamically loaded `ferrite_dit` shared library with graceful optional extension probing.
 ///
 /// Field drop order note: all resolved function pointers are raw `Copy` pointers invalidated when
@@ -5039,6 +6323,9 @@ pub struct DynamicEngine {
     z_image: Option<ZImageSymbols>,
     depth: Option<DepthSymbols>,
     ben3: Option<Ben3Symbols>,
+    photo_color_optics: Option<PhotoColorOpticsSymbols>,
+    halo_cranial_axis: Option<HaloCranialAxisSymbols>,
+    qwen21_stack: Option<Qwen21StackSymbols>,
     caps: EngineCapabilities,
     _library: Option<Library>,
 }
@@ -5078,6 +6365,9 @@ impl DynamicEngine {
             z_image: None,
             depth: None,
             ben3: None,
+            photo_color_optics: None,
+            halo_cranial_axis: None,
+            qwen21_stack: None,
             caps: EngineCapabilities::offline(Vec::new(), Some(reason.into())),
         }
     }
@@ -5125,6 +6415,9 @@ impl DynamicEngine {
                         zimage,
                         depth,
                         ben3,
+                        photo_color_optics,
+                        halo_cranial_axis,
+                        qwen21_stack,
                         resolved_kernels,
                     ) = unsafe {
                         let ck = probe_core_kernels(&lib);
@@ -5146,6 +6439,9 @@ impl DynamicEngine {
                         let zi = probe_zimage(&lib);
                         let dp = probe_depth(&lib);
                         let bn3 = probe_ben3(&lib);
+                        let pco = probe_photo_color_optics(&lib);
+                        let hca = probe_halo_cranial_axis(&lib);
+                        let q21 = probe_qwen21_stack(&lib);
                         let rk = CORE_KERNEL_EXPORTS
                             .iter()
                             .filter(|sym| {
@@ -5156,7 +6452,7 @@ impl DynamicEngine {
                             .count();
                         (
                             ck, c, te, ve, fx, lf, ov4, smp, eo, am, froi, ca, e1, frnd, sv2, mmh3,
-                            zi, dp, bn3, rk,
+                            zi, dp, bn3, pco, hca, q21, rk,
                         )
                     };
                     // Avoid invoking CUDA device queries if core_dit failed to resolve.
@@ -5181,7 +6477,10 @@ impl DynamicEngine {
                         || minimax_h3.is_some()
                         || zimage.is_some()
                         || depth.is_some()
-                        || ben3.is_some();
+                        || ben3.is_some()
+                        || photo_color_optics.is_some()
+                        || halo_cranial_axis.is_some()
+                        || qwen21_stack.is_some();
                     let caps = EngineCapabilities {
                         engine_mode: if any_group {
                             EngineMode::Cuda
@@ -5237,6 +6536,9 @@ impl DynamicEngine {
                         z_image: zimage,
                         depth,
                         ben3,
+                        photo_color_optics,
+                        halo_cranial_axis,
+                        qwen21_stack,
                         caps,
                     };
                 }
@@ -5273,6 +6575,9 @@ impl DynamicEngine {
             z_image: None,
             depth: None,
             ben3: None,
+            photo_color_optics: None,
+            halo_cranial_axis: None,
+            qwen21_stack: None,
             caps: EngineCapabilities::offline(searched, Some(msg)),
         }
     }
@@ -5432,6 +6737,30 @@ impl DynamicEngine {
         self.ben3
             .as_ref()
             .ok_or(FfiError::MissingCapability("ben3"))
+    }
+
+    /// Resolved Wave FD-W19..W24 Photo/Color/Optical-Sculpt symbol group (47 exports).
+    pub fn photo_color_optics(&self) -> Result<&PhotoColorOpticsSymbols, FfiError> {
+        self.require_lib()?;
+        self.photo_color_optics
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("photo_color_optics"))
+    }
+
+    /// Resolved Wave FD-W19h cranial-axis halo solver symbol group (fdit_halo_3d.h extension).
+    pub fn halo_cranial_axis(&self) -> Result<&HaloCranialAxisSymbols, FfiError> {
+        self.require_lib()?;
+        self.halo_cranial_axis
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("halo_cranial_axis"))
+    }
+
+    /// Resolved FD-Q21 Pure-CUDA Qwen-Image-2.1 stack symbol group (25 exports).
+    pub fn qwen21_stack(&self) -> Result<&Qwen21StackSymbols, FfiError> {
+        self.require_lib()?;
+        self.qwen21_stack
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("qwen21_stack"))
     }
 
     /// Resolve `FditDepthBokehConfig` via live C ABI when loaded, else exact CPU mirror.
@@ -6217,5 +7546,137 @@ mod tests {
         // fdit_editorial_grade.h
         assert_eq!(size_of::<FditEditorialGradeConfig>(), 64);
         assert_eq!(align_of::<FditEditorialGradeConfig>(), 4);
+    }
+
+    /// Wave FD-W19..W24 + FD-Q21 FFI struct layouts must match the C header
+    /// `_Static_assert` / `sizeof` / `alignof` / `offsetof` contracts byte-for-byte.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn w19_w24_q21_ffi_struct_layouts_match_c_headers() {
+        // fdit_auto_balance.h
+        assert_eq!(size_of::<FditAutoBalanceTargets>(), 48);
+        assert_eq!(align_of::<FditAutoBalanceTargets>(), 4);
+        assert_eq!(size_of::<FditAutoBalanceSolution>(), 48);
+        assert_eq!(align_of::<FditAutoBalanceSolution>(), 4);
+        assert_eq!(offset_of!(FditAutoBalanceSolution, wb_gain), 0);
+        assert_eq!(offset_of!(FditAutoBalanceSolution, valid_pixels), 40);
+        // fdit_color_match.h
+        assert_eq!(size_of::<FditColorMatchStats>(), 48);
+        assert_eq!(align_of::<FditColorMatchStats>(), 4);
+        assert_eq!(size_of::<FditColorMatchConfig>(), 40);
+        assert_eq!(align_of::<FditColorMatchConfig>(), 4);
+        // fdit_color_wheels.h
+        assert_eq!(size_of::<FditColorWheelsConfig>(), 96);
+        assert_eq!(align_of::<FditColorWheelsConfig>(), 4);
+        assert_eq!(offset_of!(FditColorWheelsConfig, slope), 0);
+        assert_eq!(offset_of!(FditColorWheelsConfig, reserved), 92);
+        // fdit_dehaze_clarity.h
+        assert_eq!(size_of::<FditDehazeClarityConfig>(), 48);
+        assert_eq!(align_of::<FditDehazeClarityConfig>(), 4);
+        // fdit_dodge_burn.h
+        assert_eq!(size_of::<FditDodgeBurnConfig>(), 48);
+        assert_eq!(align_of::<FditDodgeBurnConfig>(), 4);
+        // fdit_dodge_burn_v2.h
+        assert_eq!(size_of::<FditZeroHaloDbConfig>(), 64);
+        assert_eq!(align_of::<FditZeroHaloDbConfig>(), 4);
+        // fdit_freq_sep.h
+        assert_eq!(size_of::<FditFreqSepConfig>(), 48);
+        assert_eq!(align_of::<FditFreqSepConfig>(), 4);
+        // fdit_guided_diff_mask.h
+        assert_eq!(size_of::<FditGuidedDiffMaskConfig>(), 32);
+        assert_eq!(align_of::<FditGuidedDiffMaskConfig>(), 4);
+        // fdit_highlight_recovery.h
+        assert_eq!(size_of::<FditHighlightRecoveryConfig>(), 64);
+        assert_eq!(align_of::<FditHighlightRecoveryConfig>(), 4);
+        // fdit_hsl_selective.h
+        assert_eq!(size_of::<FditHslSelectiveConfig>(), 128);
+        assert_eq!(align_of::<FditHslSelectiveConfig>(), 4);
+        // fdit_layer_stack.h
+        assert_eq!(size_of::<FditLayerCompositeConfig>(), 64);
+        assert_eq!(align_of::<FditLayerCompositeConfig>(), 4);
+        // fdit_lens_optics.h
+        assert_eq!(size_of::<FditLensOpticsConfig>(), 64);
+        assert_eq!(align_of::<FditLensOpticsConfig>(), 4);
+        // fdit_local_tonemap.h
+        assert_eq!(size_of::<FditLocalTonemapConfig>(), 48);
+        assert_eq!(align_of::<FditLocalTonemapConfig>(), 4);
+        // fdit_normal_masks.h
+        assert_eq!(size_of::<FditNormalMasksConfig>(), 48);
+        assert_eq!(align_of::<FditNormalMasksConfig>(), 4);
+        assert_eq!(size_of::<FditKeyLightResult>(), 24);
+        assert_eq!(align_of::<FditKeyLightResult>(), 4);
+        // fdit_optical_sculpt.h
+        assert_eq!(size_of::<FditOpticalSculptConfig>(), 64);
+        assert_eq!(align_of::<FditOpticalSculptConfig>(), 4);
+        assert_eq!(offset_of!(FditOpticalSculptConfig, vignette_ev), 0);
+        assert_eq!(offset_of!(FditOpticalSculptConfig, opacity), 48);
+        assert_eq!(offset_of!(FditOpticalSculptConfig, guided_radius), 52);
+        assert_eq!(offset_of!(FditOpticalSculptConfig, input_is_linear), 56);
+        assert_eq!(offset_of!(FditOpticalSculptConfig, reserved0), 60);
+        // fdit_output_sharpen.h
+        assert_eq!(size_of::<FditOutputSharpenConfig>(), 56);
+        assert_eq!(align_of::<FditOutputSharpenConfig>(), 4);
+        // fdit_skin_harmonize.h
+        assert_eq!(size_of::<FditSkinToneStats>(), 32);
+        assert_eq!(align_of::<FditSkinToneStats>(), 4);
+        assert_eq!(size_of::<FditSkinHarmonizeConfig>(), 48);
+        assert_eq!(align_of::<FditSkinHarmonizeConfig>(), 4);
+        // fdit_skin_retouch.h
+        assert_eq!(size_of::<FditSkinRetouchConfig>(), 48);
+        assert_eq!(align_of::<FditSkinRetouchConfig>(), 4);
+        // fdit_tone_curve.h
+        assert_eq!(size_of::<FditCurveChannel>(), 136);
+        assert_eq!(align_of::<FditCurveChannel>(), 4);
+        assert_eq!(size_of::<FditToneCurveConfig>(), 568);
+        assert_eq!(align_of::<FditToneCurveConfig>(), 4);
+        // fdit_white_balance.h
+        assert_eq!(size_of::<FditWhiteBalanceConfig>(), 40);
+        assert_eq!(align_of::<FditWhiteBalanceConfig>(), 4);
+        // fdit_halo_3d.h (cranial-axis extension)
+        assert_eq!(size_of::<FditHaloCranialPose>(), 80);
+        assert_eq!(align_of::<FditHaloCranialPose>(), 4);
+        // fdit_qwen21_vae.h
+        assert_eq!(size_of::<FditQwen21VaeConfig>(), 32);
+        assert_eq!(align_of::<FditQwen21VaeConfig>(), 4);
+        // fdit_qwen21_dit.h
+        assert_eq!(size_of::<FditQwen21DitConfig>(), 32);
+        assert_eq!(align_of::<FditQwen21DitConfig>(), 4);
+        assert_eq!(offset_of!(FditQwen21DitConfig, reserved), 16);
+        assert_eq!(size_of::<FditQwen21RefLatent>(), 24);
+        assert_eq!(align_of::<FditQwen21RefLatent>(), 8);
+        assert_eq!(offset_of!(FditQwen21StepInput, x_64chw_dev), 0);
+        assert_eq!(offset_of!(FditQwen21StepInput, sigma), 16);
+        assert_eq!(offset_of!(FditQwen21StepInput, txt_bf16_or_f32_dev), 24);
+        assert_eq!(offset_of!(FditQwen21StepInput, refs), 40);
+        assert_eq!(size_of::<FditQwen21StepInput>(), 64);
+        // fdit_qwen21_fun_ctrl.h
+        assert_eq!(size_of::<FditQwen21FunCtrlConfig>(), 32);
+        assert_eq!(align_of::<FditQwen21FunCtrlConfig>(), 4);
+        // fdit_qwen3vl_te.h
+        assert_eq!(
+            size_of::<FditQwen3VlTeConfig>(),
+            8 * std::mem::size_of::<i32>()
+        );
+        assert_eq!(align_of::<FditQwen3VlTeConfig>(), 4);
+        assert_eq!(
+            size_of::<FditQwen3VlEncodeOutput>(),
+            19 * std::mem::size_of::<i32>()
+        );
+        assert_eq!(align_of::<FditQwen3VlEncodeOutput>(), 4);
+        assert_eq!(size_of::<FditQwen3VlRefImage>(), 24);
+        assert_eq!(align_of::<FditQwen3VlRefImage>(), 8);
+        // fdit_qwen21_pipeline.h
+        assert_eq!(
+            size_of::<FditQwen21PipelinePaths>(),
+            5 * std::mem::size_of::<*const c_char>()
+        );
+        assert_eq!(size_of::<FditQwen21PipelineConfig>(), 64);
+        assert_eq!(align_of::<FditQwen21PipelineConfig>(), 8);
+        assert_eq!(offset_of!(FditQwen21PipelineConfig, seed), 32);
+        assert_eq!(size_of::<FditQwen21PipelineRefImage>(), 24);
+        assert_eq!(align_of::<FditQwen21PipelineRefImage>(), 8);
+        assert_eq!(size_of::<FditQwen21PipelineControlInput>(), 48);
+        assert_eq!(align_of::<FditQwen21PipelineControlInput>(), 8);
+        assert_eq!(offset_of!(FditQwen21PipelineControlInput, reserved), 36);
     }
 }
