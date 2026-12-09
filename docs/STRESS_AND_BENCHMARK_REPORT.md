@@ -99,7 +99,7 @@ Final state at landing: full `FDIT_API` C ABI parity across **52** public header
 
 ---
 
-## Wave FD-W25 Verified Milestones — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `6eef915`, extended to master `b808acb` by FD-W25k/i/m/n)
+## Wave FD-W25 Verified Milestones — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `6eef915`, extended to master `b808acb` by FD-W25k/i/m/n and to master `2cc6b36` by FD-W25l-v2/p)
 
 Pure-CUDA optical finishing & ROI suite on top of the verified stack — all runs with **0 B** VRAM leak:
 
@@ -114,6 +114,8 @@ Pure-CUDA optical finishing & ROI suite on top of the verified stack — all run
 | Safe RAII lens-match Rust API (`ferrite_studio_core::lens_match`, FD-W25i, `3ce1b60`) | — | `LensMatchPreset` / `lens_match_config_for_preset` / `apply_lens_match_rgb_f32`: **13/13** live GPU + unit tests PASS |
 | Rust CLI subcommands (`ferrite skin-blotch-v8` / `roi-chain-lock`) | — | **29/29** tests PASS |
 | Rust CLI subcommand `ferrite lens-match` (FD-W25n, `b808acb`) | — | Flags `-i/--input`, `-o/--out`, `--preset off\|wide-13to27\|pro\|subtle\|natural`, `--opacity`, `--linear`, `--dry-run`, `--lib-path`: **12/12** offline tests PASS |
+| ferrite-server V8 HTTP + MCP endpoints (FD-W25l-v2, `dcd6e6e`) | — | 3 HTTP POST routes (`/v1/v8/skin-blotch`, `/v1/v8/lens-match`, `/v1/v8/roi-chain-lock`) + 3 MCP tools (`ferrite_skin_blotch_v8`, `ferrite_lens_match`, `ferrite_roi_chain_lock`) — MCP tool catalog **17 tools** (up from 14); server suite **32/32** tests PASS, `cargo clippy -- -D warnings` 0 warnings |
+| ferrite-cli remote `--server` V8 mode (FD-W25p, `2cc6b36`) | — | Remote HTTP execution for `ferrite skin-blotch-v8` / `lens-match` / `roi-chain-lock` with upfront client-side validation before any upload traffic; combined CLI suite **67/67** tests PASS (`11` unit + `21` `cli_e2e` + `18` `w25h_cli_v8` + `12` `w25n_cli_lens_match` + `5` `w25p_cli_v8_remote`), `cargo clippy -p ferrite-cli --all-targets -- -D warnings` 0 warnings |
 
 Final state: **385** `FDIT_API` C ABI exports across **55** public headers compiled from **63** pure-CUDA/C++ sources, Rust FFI parity **385/385**, Windows `ExpectedExports=385`, **0** leaked symbols.
 

@@ -2,6 +2,15 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Waves FD-W25l-v2 / FD-W25p — V8 Server HTTP + MCP Endpoints & Remote `--server` CLI Execution (master `2cc6b36`)
+
+### Added
+- **FD-W25l-v2 (`dcd6e6e`) — ferrite-server V8 HTTP + MCP endpoints:** 3 new HTTP POST routes — `POST /v1/v8/skin-blotch` (`image_sha256`, `preset`: `off|natural|standard|editorial|angel-tan`, `opacity`, `linear`, `dry_run`), `POST /v1/v8/lens-match` (`image_sha256`, `preset`: `off|wide-13to27|pro|subtle|natural`, `opacity`, `linear`, `dry_run`), and `POST /v1/v8/roi-chain-lock` (`source_sha256`, `edited_sha256`, `shapes` tagged by `kind`: `rect` / `rotated_ellipse`, `dry_run`) — plus 3 matching MCP tools in `studio/crates/ferrite-server/src/mcp.rs` (`ferrite_skin_blotch_v8`, `ferrite_lens_match`, `ferrite_roi_chain_lock`), bringing the total MCP tool catalog to **17 tools** (up from 14). Server test suite: **32/32** tests PASS; `cargo clippy -- -D warnings`: 0 warnings.
+- **FD-W25p (`2cc6b36`) — ferrite-cli remote `--server` V8 mode:** wired `--server` remote HTTP execution for all three V8 CLI commands — `ferrite skin-blotch-v8`, `ferrite lens-match` (both live execution and `--dry-run`), and `ferrite roi-chain-lock`. Upfront client-side validation (`--opacity` finite `[0, 1]`, preset name, shape syntax; `--protect-mask` / `--chain-mask` rejected upfront in remote mode because mask planes are local-only) runs BEFORE any HTTP upload traffic. Uploads inputs to `POST /v1/assets`, posts JSON to `/v1/v8/{skin-blotch,lens-match,roi-chain-lock}`, downloads `asset_sha256` from `GET /v1/assets/{sha}` (skipped on `--dry-run`), and writes `--out` atomically. Combined CLI suite: **67/67** tests PASS (`11` unit + `21` `cli_e2e` + `18` `w25h_cli_v8` + `12` `w25n_cli_lens_match` + `5` `w25p_cli_v8_remote`); `cargo clippy -p ferrite-cli --all-targets -- -D warnings`: 0 warnings.
+
+### Changed
+- All three V8 CLI commands (`ferrite skin-blotch-v8`, `ferrite lens-match`, `ferrite roi-chain-lock`) now run locally against the probed C ABI engine OR remotely via `--server`; the earlier "pure-local GPU command — rejects `--server`" restriction is lifted (mask planes `--protect-mask` / `--chain-mask` remain supported in local mode only).
+
 ## Waves FD-W25k–FD-W25n — Fused MoGe-2 `k_convt2x2`, Lens-Match Rust API & CLI, atan2 Domain Fold (master `b808acb`)
 
 ### Added
