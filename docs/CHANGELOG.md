@@ -2,6 +2,14 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W27a — MoGe-2 Pure-PTX BF16 Tensor-Core FlashAttention-2 (HEAD `5b0c976`)
+
+### Added
+- **FD-W27a (`5b0c976`) — MoGe-2 Pure-PTX BF16 `m16n8k16` FlashAttention-2 (`k_moge2_flash_attn_bf16`):** `cuda/src/fdit_depth_moge2.cu` + `cuda/tests/test_moge2_bf16_flash_attn.cpp` — pure-PTX `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` attention kernel replacing the TF32 MoGe-2 attention path: same `Br=64, Bc=32`, `dim3(ceildiv(T, 64), 6) x dim3(128)` geometry on fused `qkv [T, 1152]` → `att [T, 384]` (`6` heads × `64`d), pre-packed `bf16x2` SMEM `Ks_u32[32][36]` + transposed `Vs_T_u32[64][20]` = **9,728 B** SMEM (down from 17,920 B TF32), zero-shuffle `P` repack, `lane^4` V-pair shuffle, `4+2` k-steps (half of TF32), `sm<80` scalar fallback, runtime opt-out `FDIT_MOGE2_ATTN_TF32=1`, `fdit_w26d_*` TF32 bridge untouched, **96** registers (down from 125 TF32), **0 B** stack frame / **0 B** spills (`STACK:0/LOCAL:0`), `NM_GLOBAL_CLEAN`, public C ABI unchanged at **385/385** exact dynamic exports (`0` leaked symbols).
+
+### Verified
+- FD-W27a live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): interleaved ABBA microkernel vs TF32 `k_moge2_flash_attn` — **T=1370** (real MoGe-2 `37×37+1`) **0.191 → 0.124 ms** (**1.545×** vs TF32; **5.64×** vs pre-FD-W26d 19-kernel TF32 ref `0.699 ms`) and **T=4097** (high-res MoGe-2) **1.484 → 0.933 ms** (**1.591×** vs TF32); live E2E MoGe-2 (`moge2_vits_fp16.safetensors`, 518×518) warm median **41.98 → 38.85 ms** (`FDIT_MOGE2_ATTN_TF32=1` vs default BF16), `depth_cosine = 1.000000`, `normal_cosine = 0.999999`, `0` NaN/Inf, **0 B** VRAM leak across 3 cycles; **177/177** PASS (`test_moge2_bf16_flash_attn` **55/55** + `test_moge2_flash_attn` **122/122**).
+
 ## Wave FD-W26s — BEN3 DPT `resize_layers.{0,1}` Direct Zero-`im2col` 1×1 GEMMs + Coalesced Pixel Shuffle (HEAD `f28282b`)
 
 ### Added
