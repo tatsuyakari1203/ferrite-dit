@@ -1,0 +1,1203 @@
+/*
+ * Ferrite-DiT FD-Q21-W2 — Pure-CUDA Qwen-Image-2.1 7B INT8-ConvRot 32-Layer DiT engine.
+ * Base (649-key) & Turbo (680-key) unified. Reuses ferrite-dit primitives declared in
+ * ferrite_dit_api.h (fdit_convrot_quant_i8_bf16 / fdit_int8_gemm_bf16 / fdit_bf16_gemm_bf16)
+ * and the zero-dependency safetensors reader (fdit_safetensors.hpp).
+ * All __global__ kernels are file-scope `static` (internal linkage) so nm -g shows only the
+ * FDIT_API exports; no large stack/local arrays inside token kernels (STACK:0 LOCAL:0 target).
+ */
+#include "fdit_qwen21_dit.h"
+#include "ferrite_dit_api.h"
+#include "fdit_safetensors.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cublasLt.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+
+constexpr int kDim = 4096;          /* inner_dim                                   */
+constexpr int kHeads = 32;          /* num_heads                                   */
+constexpr int kHeadDim = 128;       /* head_dim                                    */
+constexpr int kMlpH = 12288;        /* mlp_hidden                                  */
+constexpr int kGU = 2 * kMlpH;      /* gate_up N = 24576                           */
+constexpr int kLayers = 32;         /* transformer blocks                          */
+constexpr float kEps = 1e-6f;       /* eps                                         */
+constexpr int kRopePairs = kHeadDim / 2;             /* 64 rotation pairs per head */
+constexpr int kAx0Pairs = 8;        /* axes_dims_rope=(16,56,56) -> pair counts    */
+constexpr int kAx1Pairs = 28;       /*   axis0:8 pairs, axis1:28, axis2:28         */
+constexpr int kModRowStride = 4 * kDim; /* modulation row stride (scale1,gate1,scale2,gate2) */
+constexpr size_t kLtWsBytes = 32u << 20;            /* cuBLASLt workspace           */
+constexpr int kGemmChunkRows = 512;                 /* M-chunking bound for i32 scratch */
+
+/* Round-to-nearest-even f32 -> bf16 -> f32 (host mirror of device conversion). */
+static inline float bf16_round_f32(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    u &= 0xFFFF0000u;
+    float r;
+    memcpy(&r, &u, 4);
+    return r;
+}
+
+static __device__ __forceinline__ float bf2f(__nv_bfloat16 v) { return __bfloat162float(v); }
+static __device__ __forceinline__ __nv_bfloat16 f2bf(float v) { return __float2bfloat16(v); }
+
+/* ----------------------------- kernels (all static) ----------------------------- */
+
+/* context f32 [n] -> bf16 [n] (txt_is_bf16 == 0 upload path). */
+static __global__ void q21_cast_f32_bf16(const float* __restrict__ x, __nv_bfloat16* __restrict__ y, long n) {
+    long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = f2bf(x[i]);
+}
+
+/* ZeroCenteredRMSNorm: y = x * rsqrt(mean(x^2)+eps) * (w + 1.0f). One block per row of D=4096. */
+static __global__ void q21_zcrmsnorm(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+                                     __nv_bfloat16* __restrict__ y, int D) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;               /* blockDim.x == 256 */
+    const __nv_bfloat16* xr = x + static_cast<long>(row) * D;
+    float acc = 0.0f;
+    for (int i = tid; i < D; i += blockDim.x) { float v = bf2f(xr[i]); acc = fmaf(v, v, acc); }
+    __shared__ float red[8];
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    if ((tid & 31) == 0) red[tid >> 5] = acc;
+    __syncthreads();
+    if (tid < 8) {
+        float s = (tid < (int)(blockDim.x >> 5)) ? red[tid] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) s += __shfl_xor_sync(0xffu, s, off);
+        if (tid == 0) red[0] = s;
+    }
+    __syncthreads();
+    const float inv = rsqrtf(red[0] / static_cast<float>(D) + kEps);
+    for (int i = tid; i < D; i += blockDim.x) y[static_cast<long>(row) * D + i] = f2bf(bf2f(xr[i]) * inv * (bf2f(w[i]) + 1.0f));
+}
+
+/* Scale-only non-affine LayerNorm *(1+scale). mod layout: per-row-group base pointer with row stride.
+ * use_mod: scale_ptr points at modulation buffer [rows][kModRowStride]; field_off selects the field.
+ * Row group selection: token index < prefix_len -> row 1 (t=0), else row 0 (t_round). */
+static __global__ void q21_ln_mod(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ y,
+                                  const __nv_bfloat16* __restrict__ scale_base, int prefix_thresh,
+                                  int row_base, int field_off,
+                                  int shared_scale, const __nv_bfloat16* __restrict__ single_scale, int D) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const __nv_bfloat16* xr = x + static_cast<long>(row) * D;
+    /* True LayerNorm statistics: sum and sum-of-squares reduced together. */
+    float s1 = 0.0f, s2 = 0.0f;
+    for (int i = tid; i < D; i += blockDim.x) { float v = bf2f(xr[i]); s1 += v; s2 = fmaf(v, v, s2); }
+    __shared__ float redS[8], redQ[8];
+    for (int off = 16; off > 0; off >>= 1) {
+        s1 += __shfl_xor_sync(0xffffffffu, s1, off);
+        s2 += __shfl_xor_sync(0xffffffffu, s2, off);
+    }
+    if ((tid & 31) == 0) { redS[tid >> 5] = s1; redQ[tid >> 5] = s2; }
+    __syncthreads();
+    if (tid < 8) {
+        const int nw = (int)(blockDim.x >> 5);
+        float a = (tid < nw) ? redS[tid] : 0.0f;
+        float bq = (tid < nw) ? redQ[tid] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            a += __shfl_xor_sync(0xffu, a, off);
+            bq += __shfl_xor_sync(0xffu, bq, off);
+        }
+        if (tid == 0) { redS[0] = a; redQ[0] = bq; }
+    }
+    __syncthreads();
+    const float mean = redS[0] / static_cast<float>(D);
+    float var = redQ[0] / static_cast<float>(D) - mean * mean;
+    var = fmaxf(var, 0.0f);
+    const float inv = rsqrtf(var + kEps);   /* LayerNorm: (x - mean) / sqrt(var + eps), no affine shift */
+    /* Global token index = row + row_base; group 1 (t=0) iff it lies in [0..prefix_thresh).
+     * Cache-hit passes row local target indices with row_base = prefix_len so they always map to group 0. */
+    const int grp = shared_scale ? 0 : (((row + row_base) < prefix_thresh) ? 1 : 0);
+    for (int i = tid; i < D; i += blockDim.x) {
+        const float sv = shared_scale ? bf2f(single_scale[i])
+                                      : bf2f(scale_base[static_cast<long>(grp) * kModRowStride + field_off + i]);
+        const float v = bf2f(xr[i]);
+        y[static_cast<long>(row) * D + i] = f2bf((v - mean) * inv * (1.0f + sv));
+    }
+}
+
+/* Per-head RMSNorm(128, eps, NO +1) over rows of length head_dim*heads laid out [M][H*128].
+ * Single-warp reduction: blockDim.x == 32, each lane owns 4 consecutive head dims.
+ * No shared memory and no cross-warp synchronization needed (all lanes active). */
+static __global__ void q21_rmsnorm_heads(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, int M) {
+    const int tok_head = blockIdx.x;            /* one block per (token, head) */
+    const int tok = tok_head / kHeads;
+    const int head = tok_head - tok * kHeads;
+    if (tok >= M) return;
+    const int lane = threadIdx.x;               /* blockDim.x == 32 */
+    __nv_bfloat16* p = x + static_cast<long>(tok) * (kHeads * kHeadDim) + head * kHeadDim;
+    float v[4];
+    float acc = 0.0f;
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) { v[u] = bf2f(p[lane * 4 + u]); acc = fmaf(v[u], v[u], acc); }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    const float inv = rsqrtf(acc / static_cast<float>(kHeadDim) + kEps);
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) p[lane * 4 + u] = f2bf(v[u] * inv * bf2f(w[lane * 4 + u]));
+}
+
+/* Apply precomputed rope cos/sin tables [N][64] to Q and K buffers [N][H*128] in place.
+ * Flat work items over (token, head, pair). Pair p -> axis segment & local pair index. */
+static __global__ void q21_rope_apply(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k,
+                                      const float* __restrict__ cosp, const float* __restrict__ sinp, long total) {
+    long idx = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int p = static_cast<int>(idx % kRopePairs);
+    const long th = idx / kRopePairs;
+    const int head = static_cast<int>(th % kHeads);
+    const long tok = th / kHeads;
+    /* The cos/sin tables are indexed per TOKEN and pair ([tok][64]); the host builder already
+     * folded the (16,56,56) axis segmentation into each entry's frequency. Consecutive-pair
+     * rotation therefore uses the flat pair index p directly: dims [head*128 + 2p, +2). */
+    const int d0 = head * kHeadDim + p * 2;
+    const long tbase = tok * kRopePairs + p;
+    const float c = cosp[tbase], s = sinp[tbase];
+    __nv_bfloat16* qb = q + tok * (kHeads * kHeadDim) + d0;
+    float x0 = bf2f(qb[0]), x1 = bf2f(qb[1]);
+    qb[0] = f2bf(x0 * c - x1 * s);
+    qb[1] = f2bf(x0 * s + x1 * c);
+    __nv_bfloat16* kb = k + tok * (kHeads * kHeadDim) + d0;
+    x0 = bf2f(kb[0]); x1 = bf2f(kb[1]);
+    kb[0] = f2bf(x0 * c - x1 * s);
+    kb[1] = f2bf(x0 * s + x1 * c);
+}
+
+/* Segment-masked full-sequence attention. One warp per (row, head); lane l owns dims [4l,4l+4).
+ * Mask rule (contract): text-segment rows attend causally over [0..row]; image/ref/target-chunk
+ * rows attend FULLY over [0..seg_end) so image blocks are bidirectional internally — this makes
+ * the miss pass agree with the prefix-cache-hit path on target rows. QK dots carry the standard
+ * 1/sqrt(head_dim) softmax scale. */
+static __global__ void q21_attn_causal(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K,
+                                       const __nv_bfloat16* __restrict__ V, __nv_bfloat16* __restrict__ O, int N,
+                                       const int* __restrict__ seg_end, const int* __restrict__ seg_kind,
+                                       const int* __restrict__ seg_of_tok) {
+    const int wid = static_cast<int>(blockIdx.x);       /* one warp per block */
+    const int row = wid / kHeads;
+    const int head = wid - row * kHeads;
+    if (row >= N) return;
+    const int lane = threadIdx.x;                        /* blockDim.x == 32 */
+    const long hbase = static_cast<long>(head) * kHeadDim;
+    const int sgi = seg_of_tok[row];
+    const int jmax = (seg_kind[sgi] == 0) ? row : (seg_end[sgi] - 1);
+    const float qs = rsqrtf((float)kHeadDim);
+    float qv[4];
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) qv[u] = bf2f(Q[static_cast<long>(row) * (kHeads * kHeadDim) + hbase + lane * 4 + u]);
+    float m = -1e30f, lsum = 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int j = 0; j <= jmax; ++j) {
+        float kv[4];
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) kv[u] = bf2f(K[static_cast<long>(j) * (kHeads * kHeadDim) + hbase + lane * 4 + u]);
+        float dot = (qv[0]*kv[0] + qv[1]*kv[1] + qv[2]*kv[2] + qv[3]*kv[3]) * qs;
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        const float m_new = fmaxf(m, dot);
+        const float scale_old = __expf(m - m_new);
+        const float p = __expf(dot - m_new);
+        lsum = lsum * scale_old + p;
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            float vv = bf2f(V[static_cast<long>(j) * (kHeads * kHeadDim) + hbase + lane * 4 + u]);
+            acc[u] = acc[u] * scale_old + p * vv;
+        }
+        m = m_new;
+    }
+    const float inv = 1.0f / lsum;
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) O[static_cast<long>(row) * (kHeads * kHeadDim) + hbase + lane * 4 + u] = f2bf(acc[u] * inv);
+}
+
+/* f32 CHW [64][h*w] -> BF16 row-major [h*w][64] (ref/target latent -> img_in gemm input). */
+static __global__ void q21_transpose_in(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int hw) {
+    long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<long>(hw) * 64) return;
+    const int r = static_cast<int>(i / 64);
+    const int c = static_cast<int>(i - static_cast<long>(r) * 64);
+    dst[i] = f2bf(src[static_cast<long>(c) * hw + r]);
+}
+
+/* Prefix-cache-hit attention: Nt compacted target query rows attend cached prefix K/V
+ * [0..prefix_len) plus freshly computed target K/V [0..Nt) (full attention over target).
+ * Q/O/Kt/Vt are compacted target-only buffers indexed locally; Kc/Vc hold the prefix cache. */
+static __global__ void q21_attn_cachehit(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ Kc,
+                                         const __nv_bfloat16* __restrict__ Vc, int prefix_len,
+                                         const __nv_bfloat16* __restrict__ Kt, const __nv_bfloat16* __restrict__ Vt,
+                                         __nv_bfloat16* __restrict__ O, int Nt) {
+    const int wid = static_cast<int>(blockIdx.x);
+    const int row = wid / kHeads;                        /* local target-row index [0..Nt) */
+    const int head = wid - row * kHeads;
+    if (row >= Nt) return;
+    const int lane = threadIdx.x;
+    const long hbase = static_cast<long>(head) * kHeadDim;
+    float qv[4];
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) qv[u] = bf2f(Q[static_cast<long>(row) * (kHeads * kHeadDim) + hbase + lane * 4 + u]);
+    float m = -1e30f, lsum = 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int pass = 0; pass < 2; ++pass) {
+        const int jend = (pass == 0) ? prefix_len : Nt;
+        const __nv_bfloat16* Kp = (pass == 0) ? Kc : Kt;
+        const __nv_bfloat16* Vp = (pass == 0) ? Vc : Vt;
+        for (int jl = 0; jl < jend; ++jl) {
+            float kv[4];
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) kv[u] = bf2f(Kp[static_cast<long>(jl) * (kHeads * kHeadDim) + hbase + lane * 4 + u]);
+            float dot = (qv[0]*kv[0] + qv[1]*kv[1] + qv[2]*kv[2] + qv[3]*kv[3]) * rsqrtf((float)kHeadDim);
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            const float m_new = fmaxf(m, dot);
+            const float scale_old = __expf(m - m_new);
+            const float p = __expf(dot - m_new);
+            lsum = lsum * scale_old + p;
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                float vv = bf2f(Vp[static_cast<long>(jl) * (kHeads * kHeadDim) + hbase + lane * 4 + u]);
+                acc[u] = acc[u] * scale_old + p * vv;
+            }
+            m = m_new;
+        }
+    }
+    const float inv = 1.0f / lsum;
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) O[static_cast<long>(row) * (kHeads * kHeadDim) + hbase + lane * 4 + u] = f2bf(acc[u] * inv);
+}
+
+/* x += tanh(gate[rowgrp]) * out ; row group by prefix split, gate field offset in modulation row. */
+static __global__ void q21_residual_gate(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ out,
+                                         const __nv_bfloat16* __restrict__ mod, int prefix_thresh, int row_base,
+                                         int field_off, int M, int D) {
+    long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<long>(M) * D) return;
+    const int row = static_cast<int>(i / D);
+    const int col = static_cast<int>(i - static_cast<long>(row) * D);
+    const int grp = ((row + row_base) < prefix_thresh) ? 1 : 0;
+    const float g = tanhf(bf2f(mod[static_cast<long>(grp) * kModRowStride + field_off + col]));
+    x[i] = f2bf(bf2f(x[i]) + g * bf2f(out[i]));
+}
+
+/* In-place SiLU over n elements. */
+static __global__ void q21_silu(__nv_bfloat16* __restrict__ x, long n) {
+    long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = bf2f(x[i]);
+    x[i] = f2bf(v / (1.0f + __expf(-v)));
+}
+
+/* GELU-tanh in place over n elements. */
+static __global__ void q21_gelu_tanh(__nv_bfloat16* __restrict__ x, long n) {
+    long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = bf2f(x[i]);
+    const float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+    x[i] = f2bf(0.5f * v * (1.0f + tanhf(inner)));
+}
+
+/* [M_t][64] BF16 velocity -> F32 CHW [64][h*w] output. */
+static __global__ void q21_transpose_chw(const __nv_bfloat16* __restrict__ proj, float* __restrict__ out, int M_t, int hw) {
+    long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<long>(M_t) * 64) return;
+    const int r = static_cast<int>(i / 64);
+    const int c = static_cast<int>(i - static_cast<long>(r) * 64);
+    out[static_cast<long>(c) * hw + r] = bf2f(proj[i]);
+}
+
+/* Fused [q | k | v] -> interleaved-per-token [N][3*4096] buffer consumed by the exported
+ * fdit_sage_attn_qkv_bf16 kernel (SageAttention-2 INT8-smoothed path, blocks 1..31 on Turbo). */
+static __global__ void q21_concat_qkv(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
+                                      const __nv_bfloat16* __restrict__ v, __nv_bfloat16* __restrict__ qkv, long total) {
+    long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const long n = i / (3L * kDim);
+    const int r = static_cast<int>(i - n * (3L * kDim));
+    const int j = r / kDim;
+    const int c = r - j * kDim;
+    const __nv_bfloat16* src = (j == 0) ? q : ((j == 1) ? k : v);
+    qkv[i] = src[n * static_cast<long>(kDim) + c];
+}
+
+namespace {
+
+/* ----------------------------- engine internals ----------------------------- */
+
+struct LinI8 {                 /* INT8-ConvRot linear: I8 [N,K] row-major + F32 scale [N]. */
+    int8_t* dev_w = nullptr;
+    float* dev_s = nullptr;
+    int N = 0, K = 0;
+};
+
+struct LinBF {                 /* Resident BF16 linear: [N,K] row-major. */
+    __nv_bfloat16* dev_w = nullptr;
+    int N = 0, K = 0;
+};
+
+struct SegInfo {               /* one sequence segment for RoPE bookkeeping */
+    int kind;                  /* 0=text, 1=image/ref latent chunk */
+    long start;                /* first token index in the assembled sequence */
+    long len;                  /* token count */
+    int h, w;                  /* chunk latent dims (kind==1) */
+    long src_off;              /* text segments: offset into the txt_len context stream */
+    int ref_idx;               /* >=0: index into caller refs array; -1 otherwise */
+};
+
+} /* namespace */
+
+/* Opaque handle body — MUST live at global scope to match the header's
+ * `typedef struct FditQwen21Dit FditQwen21Dit;` forward declaration. */
+struct FditQwen21Dit {
+    FditQwen21DitConfig cfg;
+    int is_turbo = 0;          /* comfy_attention.config keys present */
+    int sage_active = 0;       /* turbo && cfg.use_sage_attn_blks_1_31 */
+
+    cublasLtHandle_t lt = nullptr;
+    void* lt_ws = nullptr;
+
+    /* top-level BF16 weights */
+    LinBF img_in, txt_in_layer, txt_out_layer, txt_norm_w_holder_unused;
+    __nv_bfloat16* txt_norm_w = nullptr;              /* [4096] ZeroCenteredRMSNorm weight */
+    LinBF temb_l1, temb_l2, mod_lin, norm_out_lin, proj_out;
+
+    /* per-block INT8 linears (order: q,k,v,out,gate_up,mlp_out) */
+    LinI8 blk[kLayers][6];
+    __nv_bfloat16* norm_q[kLayers];                   /* [128] each, standard RMSNorm (NO +1) */
+    __nv_bfloat16* norm_k[kLayers];
+
+    /* persistent scratch (grown on demand; monotonic -> stable cudaMemGetInfo deltas) */
+    long cap_tok = 0;
+    __nv_bfloat16 *d_x = nullptr, *d_x_tmp = nullptr, *d_q = nullptr, *d_k = nullptr,
+                 *d_v = nullptr, *d_attn = nullptr, *d_gu = nullptr, *d_act = nullptr,
+                 *d_ctx = nullptr, *d_ln = nullptr, *d_mod = nullptr, *d_temb_silu = nullptr,
+                 *d_proj_t = nullptr, *d_nrm_out_scale = nullptr,
+                 *d_sinus = nullptr,   /* [2][256] dual-row sinusoidal embedding */
+                 *d_temb_mid = nullptr;/* [4][4096] timestep-MLP scratch          */
+    int8_t* d_qx = nullptr;
+    float *d_sx = nullptr, *d_rope_cos = nullptr, *d_rope_sin = nullptr;
+    int32_t* d_gemm_scratch = nullptr;
+
+    /* prefix KV cache (VRAM), lazily sized to first full pass */
+    int cache_valid = 0;
+    long cache_prefix_len = 0;
+    unsigned long long cache_sig = 0;
+    __nv_bfloat16 *d_kcache = nullptr, *d_vcache = nullptr;   /* [kLayers][cap][4096] */
+    long cache_cap = 0;
+
+    /* sequence-segment descriptors for attention masking (fixed cap: 512 segments) */
+    int *d_seg_start = nullptr, *d_seg_end = nullptr, *d_seg_kind = nullptr;   /* [512] each */
+    int *d_seg_of_tok = nullptr;                 /* [cap_tok] token -> owning segment id */
+    __nv_bfloat16* d_qkv = nullptr;              /* [cap][3*4096] fused QKV for SageAttention */
+    void* d_sage_ws = nullptr;                   /* fdit_sage_attn workspace (lazy) */
+    size_t sage_ws_bytes = 0;
+    std::vector<float> sig_hash_host;            /* D2H scratch for ref content hashing */
+    std::vector<uint8_t> sig_hash_bytes_host;    /* D2H scratch for txt content hashing */
+};
+
+namespace {
+
+static void free_engine(FditQwen21Dit* z) {
+    if (!z) return;
+    if (z->lt) { cublasLtDestroy(z->lt); z->lt = nullptr; }
+    cudaFree(z->lt_ws); z->lt_ws = nullptr;
+    auto fb = [&z](__nv_bfloat16*& p) { cudaFree(p); p = nullptr; };
+    fb(z->img_in.dev_w); fb(z->txt_in_layer.dev_w); fb(z->txt_out_layer.dev_w);
+    fb(z->txt_norm_w); fb(z->temb_l1.dev_w); fb(z->temb_l2.dev_w); fb(z->mod_lin.dev_w);
+    fb(z->norm_out_lin.dev_w); fb(z->proj_out.dev_w);
+    for (int b = 0; b < kLayers; ++b) {
+        for (int t = 0; t < 6; ++t) {
+            cudaFree(z->blk[b][t].dev_w); z->blk[b][t].dev_w = nullptr;
+            cudaFree(z->blk[b][t].dev_s); z->blk[b][t].dev_s = nullptr;
+        }
+        cudaFree(z->norm_q[b]); z->norm_q[b] = nullptr;
+        cudaFree(z->norm_k[b]); z->norm_k[b] = nullptr;
+    }
+    fb(z->d_x); fb(z->d_x_tmp); fb(z->d_q); fb(z->d_k); fb(z->d_v); fb(z->d_attn);
+    fb(z->d_gu); fb(z->d_act); fb(z->d_ctx); fb(z->d_ln); fb(z->d_mod); fb(z->d_temb_silu);
+    /* NOTE: d_nrm_out_scale aliases d_temb_silu + kDim (one allocation) — free the base only. */
+    fb(z->d_proj_t); fb(z->d_sinus); fb(z->d_temb_mid); fb(z->d_qkv);
+    cudaFree(z->d_seg_start); z->d_seg_start = nullptr;
+    cudaFree(z->d_seg_end);   z->d_seg_end = nullptr;
+    cudaFree(z->d_seg_kind);  z->d_seg_kind = nullptr;
+    cudaFree(z->d_seg_of_tok); z->d_seg_of_tok = nullptr;
+    cudaFree(z->d_sage_ws); z->d_sage_ws = nullptr; z->sage_ws_bytes = 0;
+    cudaFree(z->d_qx); z->d_qx = nullptr;
+    cudaFree(z->d_sx); z->d_sx = nullptr;
+    cudaFree(z->d_rope_cos); z->d_rope_cos = nullptr;
+    cudaFree(z->d_rope_sin); z->d_rope_sin = nullptr;
+    cudaFree(z->d_gemm_scratch); z->d_gemm_scratch = nullptr;
+    cudaFree(z->d_kcache); z->d_kcache = nullptr;
+    cudaFree(z->d_vcache); z->d_vcache = nullptr;
+    delete z;
+}
+
+/* Grow persistent token-dim buffers to at least `need` tokens (monotonic; stable mem deltas). */
+static cudaError_t ensure_cap(FditQwen21Dit* z, long need) {
+    if (need <= z->cap_tok) return cudaSuccess;
+    const long c = (z->cap_tok == 0) ? ((need < 1024) ? 1024 : need) : std::max(z->cap_tok * 2, need);
+    const size_t B = sizeof(__nv_bfloat16);
+    cudaError_t e;
+    void* np = nullptr;
+#define GROW_BF(field, per_row) \
+    do { np = nullptr; e = cudaMalloc(&np, static_cast<size_t>(c) * (per_row) * B); \
+         if (e != cudaSuccess) return e; cudaFree(z->field); z->field = static_cast<__nv_bfloat16*>(np); } while (0)
+    GROW_BF(d_x, kDim);
+    GROW_BF(d_x_tmp, kDim);
+    GROW_BF(d_q, kDim);
+    GROW_BF(d_k, kDim);
+    GROW_BF(d_v, kDim);
+    GROW_BF(d_attn, kDim);
+    GROW_BF(d_ctx, kDim);
+    GROW_BF(d_ln, kDim);
+    GROW_BF(d_gu, kGU);
+    GROW_BF(d_act, kMlpH);
+    GROW_BF(d_proj_t, 64);
+    GROW_BF(d_qkv, 3 * kDim);
+#undef GROW_BF
+    /* fixed-size side buffers: allocate once on first growth */
+    if (!z->d_mod) {
+        np = nullptr; e = cudaMalloc(&np, static_cast<size_t>(2) * kModRowStride * B);
+        if (e != cudaSuccess) return e;
+        z->d_mod = static_cast<__nv_bfloat16*>(np);
+    }
+    if (!z->d_sinus) {
+        np = nullptr; e = cudaMalloc(&np, static_cast<size_t>(2) * 256 * B);
+        if (e != cudaSuccess) return e;
+        z->d_sinus = static_cast<__nv_bfloat16*>(np);
+    }
+    if (!z->d_temb_mid) {
+        np = nullptr; e = cudaMalloc(&np, static_cast<size_t>(4) * kDim * B);
+        if (e != cudaSuccess) return e;
+        z->d_temb_mid = static_cast<__nv_bfloat16*>(np);
+    }
+    if (!z->d_temb_silu || !z->d_nrm_out_scale) {
+        np = nullptr; e = cudaMalloc(&np, static_cast<size_t>(2) * kDim * B);
+        if (e != cudaSuccess) return e;
+        z->d_temb_silu = static_cast<__nv_bfloat16*>(np);
+        z->d_nrm_out_scale = z->d_temb_silu + kDim;
+    }
+    np = nullptr; e = cudaMalloc(&np, static_cast<size_t>(c) * kGU * sizeof(int8_t));
+    if (e != cudaSuccess) return e;
+    cudaFree(z->d_qx); z->d_qx = static_cast<int8_t*>(np);
+    np = nullptr; e = cudaMalloc(&np, static_cast<size_t>(c) * sizeof(float));
+    if (e != cudaSuccess) return e;
+    cudaFree(z->d_sx); z->d_sx = static_cast<float*>(np);
+    np = nullptr; e = cudaMalloc(&np, static_cast<size_t>(c) * kRopePairs * sizeof(float));
+    if (e != cudaSuccess) return e;
+    cudaFree(z->d_rope_cos); z->d_rope_cos = static_cast<float*>(np);
+    np = nullptr; e = cudaMalloc(&np, static_cast<size_t>(c) * kRopePairs * sizeof(float));
+    if (e != cudaSuccess) return e;
+    cudaFree(z->d_rope_sin); z->d_rope_sin = static_cast<float*>(np);
+    {   /* per-token segment-id map for attention masking */
+        int* ip = nullptr;
+        e = cudaMalloc(&ip, static_cast<size_t>(c) * sizeof(int));
+        if (e != cudaSuccess) return e;
+        cudaFree(z->d_seg_of_tok); z->d_seg_of_tok = ip;
+    }
+    z->cap_tok = c;
+    return cudaSuccess;
+}
+
+/* Grow prefix KV cache to at least `need_prefix` rows per layer. */
+static cudaError_t ensure_cache(FditQwen21Dit* z, long need_prefix) {
+    if (need_prefix <= z->cache_cap) return cudaSuccess;
+    const long c = std::max(need_prefix, 64L);
+    const size_t bytes = static_cast<size_t>(kLayers) * c * kDim * sizeof(__nv_bfloat16);
+    void* nk = nullptr; void* nv = nullptr;
+    cudaError_t e = cudaMalloc(&nk, bytes);
+    if (e != cudaSuccess) return e;
+    e = cudaMalloc(&nv, bytes);
+    if (e != cudaSuccess) { cudaFree(nk); return e; }
+    cudaFree(z->d_kcache); z->d_kcache = static_cast<__nv_bfloat16*>(nk);
+    cudaFree(z->d_vcache); z->d_vcache = static_cast<__nv_bfloat16*>(nv);
+    z->cache_cap = c;
+    return cudaSuccess;
+}
+
+/* ---- linear helpers (reuse ferrite-dit exported primitives) ---- */
+
+static cudaError_t lin_i8(FditQwen21Dit* z, const LinI8& w, const __nv_bfloat16* x, __nv_bfloat16* out, long M, cudaStream_t s) {
+    if (M <= 0) return cudaSuccess;
+    if ((w.K % 256) != 0) return cudaErrorInvalidValue;   /* ConvRot requires K % 256 == 0 */
+    cudaError_t e = fdit_convrot_quant_i8_bf16(x, z->d_qx, z->d_sx, static_cast<int32_t>(M), w.K, s);
+    if (e != cudaSuccess) return e;
+    for (long m0 = 0; m0 < M; m0 += kGemmChunkRows) {
+        const int32_t mc = static_cast<int32_t>(std::min<long>(kGemmChunkRows, M - m0));
+        e = fdit_int8_gemm_bf16(z->lt,
+                                z->d_qx + static_cast<size_t>(m0) * w.K,
+                                w.dev_w,
+                                z->d_sx + m0,
+                                w.dev_s,
+                                nullptr,
+                                out + static_cast<size_t>(m0) * w.N,
+                                z->d_gemm_scratch,
+                                z->lt_ws, kLtWsBytes,
+                                mc, w.N, w.K, s);
+        if (e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
+}
+
+/* Chunked IMMA GEMM over activations ALREADY quantized into d_qx/d_sx by a fused kernel. */
+static cudaError_t lin_i8_prequant(FditQwen21Dit* z, const LinI8& w, __nv_bfloat16* out, long M, cudaStream_t s) {
+    if (M <= 0) return cudaSuccess;
+    for (long m0 = 0; m0 < M; m0 += kGemmChunkRows) {
+        const int32_t mc = static_cast<int32_t>(std::min<long>(kGemmChunkRows, M - m0));
+        cudaError_t e = fdit_int8_gemm_bf16(z->lt,
+                                            z->d_qx + static_cast<size_t>(m0) * w.K,
+                                            w.dev_w,
+                                            z->d_sx + m0,
+                                            w.dev_s,
+                                            nullptr,
+                                            out + static_cast<size_t>(m0) * w.N,
+                                            z->d_gemm_scratch,
+                                            z->lt_ws, kLtWsBytes,
+                                            mc, w.N, w.K, s);
+        if (e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
+}
+
+static cudaError_t lin_bf(FditQwen21Dit* z, const LinBF& w, const void* x, void* out, long M, cudaStream_t s) {
+    if (M <= 0) return cudaSuccess;
+    return fdit_bf16_gemm_bf16(z->lt, x, w.dev_w, out, z->lt_ws, kLtWsBytes,
+                               static_cast<int32_t>(M), w.N, w.K, s);
+}
+
+/* ---- sequence layout & FP64 rope table build ---- */
+
+struct Layout {
+    std::vector<SegInfo> segs;
+    long total_len = 0;
+    long prefix_len = 0;
+    int H = 0, W = 0;
+    std::vector<float> rope_cos;   /* [total_len][64] FP64-precomputed cos table */
+    std::vector<float> rope_sin;   /* [total_len][64] FP64-precomputed sin table */
+    unsigned long long sig = 0;    /* layout signature for prefix-cache validity */
+};
+
+static bool build_layout(Layout& L, int txt_len, const FditQwen21RefLatent* refs, int num_refs,
+                  int H, int W, std::vector<float>& rope_cos, std::vector<float>& rope_sin) {
+    L.H = H; L.W = W;
+    L.segs.clear();
+    std::vector<int> order(static_cast<size_t>(num_refs));
+    for (int i = 0; i < num_refs; ++i) order[static_cast<size_t>(i)] = i;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return refs[a].slot_idx < refs[b].slot_idx;
+    });
+    long cursor = 0;                       /* next sequence position for text/ref assembly */
+    long tcur = 0;                         /* next unconsumed text token index */
+    for (int oi = 0; oi < num_refs; ++oi) {
+        const int ri = order[static_cast<size_t>(oi)];
+        const FditQwen21RefLatent& r = refs[ri];
+        /* slot_idx indexes the ORIGINAL text stream: compare/consume against tcur (text tokens
+         * consumed so far), never against `cursor` which already includes spliced ref tokens —
+         * otherwise a second ref's slot is misinterpreted and multi-ref layouts break. */
+        int slot = r.slot_idx < 0 ? tcur : (r.slot_idx > txt_len ? txt_len : r.slot_idx);
+        if (slot < tcur) slot = tcur;              /* monotone consumption across sorted refs */
+        if (slot > tcur) {               /* text segment [tcur..slot) spliced before this ref */
+            const long tl = slot - tcur;
+            L.segs.push_back(SegInfo{0, cursor, tl, 0, 0, tcur, -1});
+            tcur += tl;
+            cursor += tl;
+        }
+        if (r.h_lat > 0 && r.w_lat > 0) {
+            L.segs.push_back(SegInfo{1, cursor, static_cast<long>(r.h_lat) * r.w_lat,
+                                     r.h_lat, r.w_lat, 0, ri});
+            cursor += static_cast<long>(r.h_lat) * r.w_lat;   /* ref tokens occupy sequence space */
+            /* NOTE: ref chunks are spliced INTO the text stream; subsequent text resumes after them. */
+        }
+    }
+    if (tcur < txt_len) L.segs.push_back(SegInfo{0, cursor, txt_len - tcur, 0, 0, tcur, -1});
+    L.segs.push_back(SegInfo{1, cursor, static_cast<long>(H) * W, H, W, 0, -1});
+    /* compute starts & totals */
+    long pos_total = 0;
+    for (auto& s : L.segs) { s.start = pos_total; pos_total += s.len; }
+    L.total_len = pos_total;
+    L.prefix_len = L.total_len - static_cast<long>(H) * W;
+    /* rope tables: FP64 omega precompute per contract */
+    rope_cos.assign(static_cast<size_t>(L.total_len) * kRopePairs, 0.0f);
+    rope_sin.assign(static_cast<size_t>(L.total_len) * kRopePairs, 0.0f);
+    long pos = 0;
+    for (const auto& s : L.segs) {
+        for (long j = 0; j < s.len; ++j) {
+            const long tok = s.start + j;
+            double ids[3];
+            if (s.kind == 0) {
+                ids[0] = ids[1] = ids[2] = static_cast<double>(pos + j);
+            } else {
+                const int r = static_cast<int>(j);
+                const int row = r / s.w, col = r - row * s.w;
+                const float hh = static_cast<float>(row) - static_cast<float>(s.h - s.h / 2)
+                                 + 0.5f * ((s.h & 1) - (L.H & 1));
+                const float ww = static_cast<float>(col) - static_cast<float>(s.w - s.w / 2)
+                                 + 0.5f * ((s.w & 1) - (L.W & 1));
+                ids[0] = static_cast<double>(pos);
+                ids[1] = static_cast<double>(hh);
+                ids[2] = static_cast<double>(ww);
+            }
+            for (int p = 0; p < kRopePairs; ++p) {
+                int axis, local_pair, axis_dim;
+                if (p < kAx0Pairs) { axis = 0; local_pair = p; axis_dim = 16; }
+                else if (p < kAx0Pairs + kAx1Pairs) { axis = 1; local_pair = p - kAx0Pairs; axis_dim = 56; }
+                else { axis = 2; local_pair = p - kAx0Pairs - kAx1Pairs; axis_dim = 56; }
+                const double omega = pow(10000.0, -2.0 * static_cast<double>(local_pair) / static_cast<double>(axis_dim));
+                const double angle = ids[axis] * omega;
+                rope_cos[static_cast<size_t>(tok) * kRopePairs + p] = static_cast<float>(cos(angle));
+                rope_sin[static_cast<size_t>(tok) * kRopePairs + p] = static_cast<float>(sin(angle));
+            }
+        }
+        pos += (s.kind == 0) ? s.len : std::max(s.h, s.w);
+    }
+    return true;
+}
+
+/* Dual-row sinusoidal embedding host build: cat([cos_128, sin_128]) per row (NOT interleaved),
+ * max_period=10000, time_factor=1000 — matches diffusers' Timesteps/TimestepEmbedding concat order. */
+static void build_sinusoidal(float t_round, std::vector<__nv_bfloat16>& out2x256) {
+    out2x256.assign(2 * 256, __nv_bfloat16(0.0f));
+    for (int row = 0; row < 2; ++row) {
+        const double t = (row == 0) ? static_cast<double>(t_round) : 0.0;
+        for (int i = 0; i < 128; ++i) {
+            const double divisor = pow(10000.0, 2.0 * static_cast<double>(i) / 256.0);
+            const double angle = t * 1000.0 / divisor;
+            out2x256[static_cast<size_t>(row) * 256 + i] = __float2bfloat16(static_cast<float>(cos(angle)));
+            out2x256[static_cast<size_t>(row) * 256 + 128 + i] = __float2bfloat16(static_cast<float>(sin(angle)));
+        }
+    }
+}
+
+/* Sampled D2H content hash of every ref latent so prefix-cache validity tracks latent CONTENT,
+ * not just shapes/slots (two steps with identical geometry but different latents must miss). */
+static unsigned long long hash_ref_content(const FditQwen21RefLatent* refs, int num_refs,
+                                           std::vector<float>& scratch) {
+    unsigned long long h = 1469598103934665603ull;
+    auto mix = [&h](unsigned long long v) { h ^= v; h *= 1099511628211ull; };
+    for (int i = 0; i < num_refs; ++i) {
+        /* Hash EVERY float of the ref latent (h*w*64): a single changed pixel anywhere must
+         * invalidate the prefix cache even when geometry/slots are unchanged. */
+        const long n = static_cast<long>(refs[i].h_lat) * refs[i].w_lat * 64L;
+        if (n <= 0 || !refs[i].latent_64chw_dev) continue;
+        scratch.resize(static_cast<size_t>(n));
+        if (cudaMemcpy(scratch.data(), refs[i].latent_64chw_dev,
+                       static_cast<size_t>(n) * sizeof(float), cudaMemcpyDeviceToHost)
+            != cudaSuccess) { mix(0xDEADBEEFull + static_cast<unsigned long long>(i)); continue; }
+        for (long e = 0; e < n; ++e) {
+            uint32_t bits;
+            std::memcpy(&bits, &scratch[static_cast<size_t>(e)], 4);
+            mix(bits);
+        }
+    }
+    return h;
+}
+
+static unsigned long long hash_txt_content_dev(const void* txt_dev, int txt_len, int is_bf16, int dim,
+                                               std::vector<uint8_t>& scratch) {
+    unsigned long long h = 1469598103934665603ull;
+    auto mix = [&h](unsigned long long v) { h ^= v; h *= 1099511628211ull; };
+    /* Hash ALL txt_len*dim elements (not a sampled prefix): mutating any text token — including
+     * token >= 1 — must change the signature so stale CFG cond/uncond KV is never reused. */
+    const long total = static_cast<long>(txt_len) * dim;
+    if (total <= 0 || !txt_dev) return h;
+    const size_t bytes = static_cast<size_t>(total) * (is_bf16 ? 2u : 4u);
+    scratch.resize(bytes);
+    if (cudaMemcpy(scratch.data(), txt_dev, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) { mix(0xC0FFEEull); return h; }
+    for (size_t i = 0; i + 4u <= bytes; i += 4u) { uint32_t bits; memcpy(&bits, scratch.data() + i, 4); mix(bits); }
+    return h;
+}
+
+static unsigned long long layout_sig(int txt_len, const FditQwen21RefLatent* refs, int num_refs, int H, int W,
+                                     unsigned long long content_hash, unsigned long long txt_hash) {
+    unsigned long long h = 1469598103934665603ull;
+    auto mix = [&h](unsigned long long v) { h ^= v; h *= 1099511628211ull; };
+    mix(txt_hash);
+    mix(content_hash);
+    mix(static_cast<unsigned long long>(txt_len));
+    mix(static_cast<unsigned long long>(H));
+    mix(static_cast<unsigned long long>(W));
+    mix(static_cast<unsigned long long>(num_refs));
+    for (int i = 0; i < num_refs; ++i) {
+        mix(static_cast<unsigned long long>(refs[i].slot_idx));
+        mix(static_cast<unsigned long long>(refs[i].h_lat));
+        mix(static_cast<unsigned long long>(refs[i].w_lat));
+    }
+    return h;
+}
+
+static int32_t map_cuda(cudaError_t e) { return (e == cudaErrorMemoryAllocation) ? FDIT_QWEN21_ERR_OOM : FDIT_QWEN21_ERR_CUDA; }
+
+static int32_t upload_bf(FditQwen21Dit* /*z*/, LinBF& lin, const uint8_t* src, int N, int K) {
+    void* p = nullptr;
+    cudaError_t e = cudaMalloc(&p, static_cast<size_t>(N) * K * sizeof(__nv_bfloat16));
+    if (e != cudaSuccess) return map_cuda(e);
+    e = cudaMemcpy(p, src, static_cast<size_t>(N) * K * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) { cudaFree(p); return map_cuda(e); }
+    lin.dev_w = static_cast<__nv_bfloat16*>(p);
+    lin.N = N; lin.K = K;
+    return FDIT_QWEN21_OK;
+}
+
+static int32_t upload_bf1d(__nv_bfloat16*& dst, const uint8_t* src, int n) {
+    void* p = nullptr;
+    cudaError_t e = cudaMalloc(&p, static_cast<size_t>(n) * sizeof(__nv_bfloat16));
+    if (e != cudaSuccess) return map_cuda(e);
+    e = cudaMemcpy(p, src, static_cast<size_t>(n) * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) { cudaFree(p); return map_cuda(e); }
+    dst = static_cast<__nv_bfloat16*>(p);
+    return FDIT_QWEN21_OK;
+}
+
+static int32_t upload_i8(FditQwen21Dit* /*z*/, LinI8& lin, const uint8_t* wsrc, const uint8_t* ssrc, int N, int K) {
+    void* pw = nullptr; void* ps = nullptr;
+    cudaError_t e = cudaMalloc(&pw, static_cast<size_t>(N) * K * sizeof(int8_t));
+    if (e != cudaSuccess) return map_cuda(e);
+    e = cudaMemcpy(pw, wsrc, static_cast<size_t>(N) * K * sizeof(int8_t), cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) { cudaFree(pw); return map_cuda(e); }
+    e = cudaMalloc(&ps, static_cast<size_t>(N) * sizeof(float));
+    if (e != cudaSuccess) { cudaFree(pw); return map_cuda(e); }
+    e = cudaMemcpy(ps, ssrc, static_cast<size_t>(N) * sizeof(float), cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) { cudaFree(pw); cudaFree(ps); return map_cuda(e); }
+    lin.dev_w = static_cast<int8_t*>(pw);
+    lin.dev_s = static_cast<float*>(ps);
+    lin.N = N; lin.K = K;
+    return FDIT_QWEN21_OK;
+}
+
+} /* namespace */
+
+int32_t fdit_qwen21_dit_load(const char* safetensors_path, const FditQwen21DitConfig* cfg,
+                             FditQwen21Dit** out_ctx) {
+    if (!safetensors_path || !out_ctx) return FDIT_QWEN21_ERR_ARG;
+    *out_ctx = nullptr;
+    FditQwen21Dit* z = new (std::nothrow) FditQwen21Dit();
+    if (!z) return FDIT_QWEN21_ERR_OOM;
+    fdit_qwen21_dit_default_config(&z->cfg);
+    if (cfg) z->cfg = *cfg;
+
+    if (cublasLtCreate(&z->lt) != CUBLAS_STATUS_SUCCESS) { delete z; return FDIT_QWEN21_ERR_CUDA; }
+    if (cudaMalloc(&z->lt_ws, kLtWsBytes) != cudaSuccess) { free_engine(z); return FDIT_QWEN21_ERR_CUDA; }
+    if (cudaMalloc(&z->d_gemm_scratch, static_cast<size_t>(kGemmChunkRows) * kGU * sizeof(int32_t)) != cudaSuccess) {
+        free_engine(z); return FDIT_QWEN21_ERR_CUDA;
+    }
+    /* Fixed-cap segment descriptor arrays (three independent allocations so free_engine can
+     * release each base pointer without touching interior addresses). */
+    if (cudaMalloc(&z->d_seg_start, 512 * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&z->d_seg_end,   512 * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&z->d_seg_kind,  512 * sizeof(int)) != cudaSuccess) {
+        free_engine(z); return FDIT_QWEN21_ERR_CUDA;
+    }
+
+    fdit::MappedFile mf;
+    if (!mf.open_ro(safetensors_path)) { free_engine(z); return FDIT_QWEN21_ERR_IO; }
+    uint64_t data_base = 0;
+    std::unordered_map<std::string, fdit::StTensorInfo> tmap;
+    if (!fdit::parse_safetensors_header(mf.data, mf.size, data_base, tmap)) {
+        mf.close_file(); free_engine(z); return FDIT_QWEN21_ERR_FORMAT;
+    }
+
+    auto get = [&](const std::string& name, const char* dtype, const std::vector<int64_t>& shape) -> const uint8_t* {
+        auto it = tmap.find(name);
+        if (it == tmap.end() || it->second.dtype != dtype || it->second.shape != shape) return nullptr;
+        const uint64_t off = data_base + it->second.begin;
+        if (it->second.end < it->second.begin || it->second.end > mf.size - data_base) return nullptr;
+        return mf.data + off;
+    };
+
+    /* Turbo auto-detect: transformer_blocks.{i}.attn.comfy_attention.config keys. */
+    for (const auto& kv : tmap) {
+        if (kv.first.find("comfy_attention.config") != std::string::npos) { z->is_turbo = 1; break; }
+    }
+    z->sage_active = z->is_turbo && z->cfg.use_sage_attn_blks_1_31 ? 1 : 0;
+
+    int rc = FDIT_QWEN21_OK;
+    auto D = [&](int v) { if (rc == FDIT_QWEN21_OK && v != FDIT_QWEN21_OK) rc = v; };
+
+    const std::vector<int64_t> sh4096x4096{4096, 4096};
+    const std::vector<int64_t> sh4096x256{4096, 256};
+    const std::vector<int64_t> sh4096x64{4096, 64};
+    const std::vector<int64_t> sh64x4096{64, 4096};
+    const std::vector<int64_t> sh16384x4096{16384, 4096};
+    const std::vector<int64_t> sh24576x4096{24576, 4096};
+    const std::vector<int64_t> sh4096x12288{4096, 12288};
+    const std::vector<int64_t> sh1d4096{4096};
+    const std::vector<int64_t> sh1d128{128};
+
+    const uint8_t* p;
+    if (!(p = get("img_in.weight", "BF16", sh4096x64))) { rc = FDIT_QWEN21_ERR_FORMAT; }
+    else D(upload_bf(z, z->img_in, p, 4096, 64));
+    if (rc == FDIT_QWEN21_OK && !(p = get("txt_in.text_norm.weight", "BF16", sh1d4096))) rc = FDIT_QWEN21_ERR_FORMAT;
+    else if (rc == FDIT_QWEN21_OK) D(upload_bf1d(z->txt_norm_w, p, 4096));
+    (void)sh1d128;
+
+    if (rc == FDIT_QWEN21_OK && !(p = get("txt_in.in_layer.weight", "BF16", sh4096x4096))) rc = FDIT_QWEN21_ERR_FORMAT;
+    else if (rc == FDIT_QWEN21_OK) D(upload_bf(z, z->txt_in_layer, p, 4096, 4096));
+    if (rc == FDIT_QWEN21_OK && !(p = get("txt_in.out_layer.weight", "BF16", sh4096x4096))) rc = FDIT_QWEN21_ERR_FORMAT;
+    else if (rc == FDIT_QWEN21_OK) D(upload_bf(z, z->txt_out_layer, p, 4096, 4096));
+    if (rc == FDIT_QWEN21_OK && !(p = get("time_text_embed.timestep_embedder.linear_1.weight", "BF16", sh4096x256))) rc = FDIT_QWEN21_ERR_FORMAT;
+    else if (rc == FDIT_QWEN21_OK) D(upload_bf(z, z->temb_l1, p, 4096, 256));
+    if (rc == FDIT_QWEN21_OK && !(p = get("time_text_embed.timestep_embedder.linear_2.weight", "BF16", sh4096x4096))) rc = FDIT_QWEN21_ERR_FORMAT;
+    else if (rc == FDIT_QWEN21_OK) D(upload_bf(z, z->temb_l2, p, 4096, 4096));
+    if (rc == FDIT_QWEN21_OK && !(p = get("modulation.1.weight", "BF16", sh16384x4096))) rc = FDIT_QWEN21_ERR_FORMAT;
+    else if (rc == FDIT_QWEN21_OK) D(upload_bf(z, z->mod_lin, p, 16384, 4096));
+    if (rc == FDIT_QWEN21_OK && !(p = get("norm_out.linear.weight", "BF16", sh4096x4096))) rc = FDIT_QWEN21_ERR_FORMAT;
+    else if (rc == FDIT_QWEN21_OK) D(upload_bf(z, z->norm_out_lin, p, 4096, 4096));
+    if (rc == FDIT_QWEN21_OK && !(p = get("proj_out.weight", "BF16", sh64x4096))) rc = FDIT_QWEN21_ERR_FORMAT;
+    else if (rc == FDIT_QWEN21_OK) D(upload_bf(z, z->proj_out, p, 64, 4096));
+
+    for (int b = 0; b < kLayers && rc == FDIT_QWEN21_OK; ++b) {
+        char nm[160];
+        const char* suffixes[3] = {"attn.to_q", "attn.to_k", "attn.to_v"};
+        for (int t = 0; t < 3; ++t) {
+            std::snprintf(nm, sizeof(nm), "transformer_blocks.%d.%s.weight", b, suffixes[t]);
+            const uint8_t* wv = get(nm, "I8", sh4096x4096);
+            std::snprintf(nm, sizeof(nm), "transformer_blocks.%d.%s.weight_scale", b, suffixes[t]);
+            const uint8_t* sv = get(nm, "F32", std::vector<int64_t>{4096, 1});
+            if (!wv || !sv) { rc = FDIT_QWEN21_ERR_FORMAT; break; }
+            D(upload_i8(z, z->blk[b][t], wv, sv, 4096, 4096));
+        }
+        if (rc != FDIT_QWEN21_OK) break;
+        std::snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn.to_out.0.weight", b);
+        const uint8_t* wv = get(nm, "I8", sh4096x4096);
+        std::snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn.to_out.0.weight_scale", b);
+        const uint8_t* sv = get(nm, "F32", std::vector<int64_t>{4096, 1});
+        if (!wv || !sv) { rc = FDIT_QWEN21_ERR_FORMAT; }
+        else D(upload_i8(z, z->blk[b][3], wv, sv, 4096, 4096));
+        if (rc != FDIT_QWEN21_OK) break;
+        std::snprintf(nm, sizeof(nm), "transformer_blocks.%d.img_mlp.gate_up.weight", b);
+        wv = get(nm, "I8", sh24576x4096);
+        std::snprintf(nm, sizeof(nm), "transformer_blocks.%d.img_mlp.gate_up.weight_scale", b);
+        sv = get(nm, "F32", std::vector<int64_t>{24576, 1});
+        if (!wv || !sv) { rc = FDIT_QWEN21_ERR_FORMAT; }
+        else D(upload_i8(z, z->blk[b][4], wv, sv, 24576, 4096));
+        if (rc != FDIT_QWEN21_OK) break;
+        std::snprintf(nm, sizeof(nm), "transformer_blocks.%d.img_mlp.out.weight", b);
+        wv = get(nm, "I8", sh4096x12288);
+        std::snprintf(nm, sizeof(nm), "transformer_blocks.%d.img_mlp.out.weight_scale", b);
+        sv = get(nm, "F32", std::vector<int64_t>{4096, 1});
+        if (!wv || !sv) { rc = FDIT_QWEN21_ERR_FORMAT; }
+        else D(upload_i8(z, z->blk[b][5], wv, sv, 4096, 12288));
+        if (rc != FDIT_QWEN21_OK) break;
+        std::snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn.norm_q.weight", b);
+        const uint8_t* nq = get(nm, "BF16", sh1d128);
+        std::snprintf(nm, sizeof(nm), "transformer_blocks.%d.attn.norm_k.weight", b);
+        const uint8_t* nk = get(nm, "BF16", sh1d128);
+        if (!nq || !nk) { rc = FDIT_QWEN21_ERR_FORMAT; break; }
+        D(upload_bf1d(z->norm_q[b], nq, 128));
+        D(upload_bf1d(z->norm_k[b], nk, 128));
+    }
+
+    mf.close_file();
+    if (rc != FDIT_QWEN21_OK) { free_engine(z); return rc; }
+    *out_ctx = z;
+    return FDIT_QWEN21_OK;
+}
+namespace {
+
+/* One unified DiT step. `hit` selects the prefix-cache-hit path (target rows only). */
+static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, float* out_vel, cudaStream_t s,
+                     const Layout& L, bool hit) {
+    const long hw = static_cast<long>(in->h_lat) * in->w_lat;
+    const long M = hit ? hw : L.total_len;
+    const int grp_thresh = static_cast<int>(L.prefix_len);
+    /* Global-row -> modulation-group base: the miss pass indexes global sequence rows, while a
+     * cache-hit pass runs LOCAL target rows that must always take group 0 (sigma row), so the
+     * hit path offsets every local row by prefix_len before the group comparison. */
+    const int grp_base = hit ? static_cast<int>(L.prefix_len) : 0;
+    __nv_bfloat16* xw = hit ? z->d_x_tmp : z->d_x;
+
+    /* ---- sequence assembly (full/miss pass only; cache-hit reuses cached prefix KV) ---- */
+    if (!hit) {
+        if (in->txt_len > 0) {
+            if (in->txt_is_bf16) {
+                cudaError_t e = cudaMemcpyAsync(z->d_ctx, in->txt_bf16_or_f32_dev,
+                                                static_cast<size_t>(in->txt_len) * kDim * sizeof(__nv_bfloat16),
+                                                cudaMemcpyDeviceToDevice, s);
+                if (e != cudaSuccess) return map_cuda(e);
+            } else {
+                const long n = static_cast<long>(in->txt_len) * kDim;
+                q21_cast_f32_bf16<<<(n + 255) / 256, 256, 0, s>>>(in->txt_bf16_or_f32_dev, z->d_ctx, n);
+            }
+            q21_zcrmsnorm<<<in->txt_len, 256, 0, s>>>(z->d_ctx, z->txt_norm_w, z->d_x_tmp, kDim);
+            cudaError_t e = lin_bf(z, z->txt_in_layer, z->d_x_tmp, z->d_attn, in->txt_len, s);
+            if (e != cudaSuccess) return map_cuda(e);
+            const long tn = static_cast<long>(in->txt_len) * kDim;
+            q21_gelu_tanh<<<(tn + 255) / 256, 256, 0, s>>>(z->d_attn, tn);
+            e = lin_bf(z, z->txt_out_layer, z->d_attn, z->d_q, in->txt_len, s);
+            if (e != cudaSuccess) return map_cuda(e);
+            for (const auto& sg : L.segs) {
+                if (sg.kind != 0) continue;
+                e = cudaMemcpyAsync(xw + static_cast<size_t>(sg.start) * kDim,
+                                    z->d_q + static_cast<size_t>(sg.src_off) * kDim,
+                                    static_cast<size_t>(sg.len) * kDim * sizeof(__nv_bfloat16),
+                                    cudaMemcpyDeviceToDevice, s);
+                if (e != cudaSuccess) return map_cuda(e);
+            }
+        }
+        /* ref + target latent projection through img_in (no bias). */
+        for (const auto& sg : L.segs) {
+            if (sg.kind != 1 || sg.ref_idx < 0) continue;
+            const FditQwen21RefLatent& r = in->refs[sg.ref_idx];
+            const long hn = static_cast<long>(sg.len) * 64;
+            q21_transpose_in<<<(hn + 255) / 256, 256, 0, s>>>(r.latent_64chw_dev, z->d_act, sg.len);
+            cudaError_t e = lin_bf(z, z->img_in, z->d_act, z->d_v, sg.len, s);
+            if (e != cudaSuccess) return map_cuda(e);
+            e = cudaMemcpyAsync(xw + static_cast<size_t>(sg.start) * kDim, z->d_v,
+                                static_cast<size_t>(sg.len) * kDim * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, s);
+            if (e != cudaSuccess) return map_cuda(e);
+        }
+    }
+    {
+        const long hn = hw * 64;
+        q21_transpose_in<<<(hn + 255) / 256, 256, 0, s>>>(in->x_64chw_dev, z->d_act, hw);
+        /* Project into the dedicated d_v scratch first and only THEN copy into the residual
+         * stream: never alias a GEMM's C operand with the buffer it feeds downstream. */
+        cudaError_t e = lin_bf(z, z->img_in, z->d_act, z->d_v, hw, s);
+        if (e != cudaSuccess) return map_cuda(e);
+        __nv_bfloat16* dst = hit ? xw : xw + static_cast<size_t>(L.prefix_len) * kDim;
+        e = cudaMemcpyAsync(dst, z->d_v, static_cast<size_t>(hw) * kDim * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, s);
+        if (e != cudaSuccess) return map_cuda(e);
+    }
+
+    /* ---- dual-row modulation: t_round -> sinusoidal(256) -> l1+SiLU -> l2+SiLU -> modulation.1 ---- */
+    const float t_round = bf16_round_f32(bf16_round_f32(in->sigma * 1000.0f) / 1000.0f);
+    std::vector<__nv_bfloat16> sinus(2 * 256);
+    build_sinusoidal(t_round, sinus);
+    cudaError_t e = cudaMemcpyAsync(z->d_sinus, sinus.data(),
+                                    sinus.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, s);
+    if (e != cudaSuccess) return map_cuda(e);
+    e = lin_bf(z, z->temb_l1, z->d_sinus, z->d_temb_mid, 2, s);
+    if (e != cudaSuccess) return map_cuda(e);
+    q21_silu<<<(2 * kDim + 255) / 256, 256, 0, s>>>(z->d_temb_mid, 2 * kDim);
+    e = lin_bf(z, z->temb_l2, z->d_temb_mid, z->d_temb_mid + 2 * kDim, 2, s);
+    if (e != cudaSuccess) return map_cuda(e);
+    q21_silu<<<(2 * kDim + 255) / 256, 256, 0, s>>>(z->d_temb_mid + 2 * kDim, 2 * kDim);
+    e = lin_bf(z, z->mod_lin, z->d_temb_mid + 2 * kDim, z->d_mod, 2, s);
+    if (e != cudaSuccess) return map_cuda(e);
+
+    /* ---- rope table upload (FP64-precomputed on host; sizeof-scaled byte counts) ---- */
+    e = cudaMemcpyAsync(z->d_rope_cos, L.rope_cos.data(),
+                        L.rope_cos.size() * sizeof(float), cudaMemcpyHostToDevice, s);
+    if (e != cudaSuccess) return map_cuda(e);
+    e = cudaMemcpyAsync(z->d_rope_sin, L.rope_sin.data(),
+                        L.rope_sin.size() * sizeof(float), cudaMemcpyHostToDevice, s);
+    if (e != cudaSuccess) return map_cuda(e);
+
+    /* ---- prefix KV cache store sizing (full pass only) ---- */
+    const bool want_cache = z->cfg.use_prefix_kv_cache != 0;
+    if (!hit && want_cache && L.prefix_len > 0) {
+        e = ensure_cache(z, L.prefix_len);
+        if (e != cudaSuccess) return map_cuda(e);
+    }
+
+    /* ---- segment descriptor upload (miss/full pass only; drives the attention mask) ---- */
+    if (!hit) {
+        const int nsegs = static_cast<int>(L.segs.size());
+        std::vector<int> h_ss(static_cast<size_t>(nsegs)), h_se(static_cast<size_t>(nsegs)),
+                         h_sk(static_cast<size_t>(nsegs)), h_sot(static_cast<size_t>(M));
+        for (int si = 0; si < nsegs; ++si) {
+            const SegInfo& sg = L.segs[static_cast<size_t>(si)];
+            h_ss[static_cast<size_t>(si)] = static_cast<int>(sg.start);
+            h_se[static_cast<size_t>(si)] = static_cast<int>(sg.start + sg.len);
+            h_sk[static_cast<size_t>(si)] = sg.kind;
+        }
+        for (long tok = 0; tok < M; ++tok) {
+            int si = nsegs - 1;
+            for (int q = 0; q < nsegs; ++q) {
+                const SegInfo& sg = L.segs[static_cast<size_t>(q)];
+                if (tok >= sg.start && tok < sg.start + sg.len) { si = q; break; }
+            }
+            h_sot[static_cast<size_t>(tok)] = si;
+        }
+        e = cudaMemcpyAsync(z->d_seg_start, h_ss.data(), h_ss.size() * sizeof(int), cudaMemcpyHostToDevice, s);
+        if (e != cudaSuccess) return map_cuda(e);
+        e = cudaMemcpyAsync(z->d_seg_end, h_se.data(), h_se.size() * sizeof(int), cudaMemcpyHostToDevice, s);
+        if (e != cudaSuccess) return map_cuda(e);
+        e = cudaMemcpyAsync(z->d_seg_kind, h_sk.data(), h_sk.size() * sizeof(int), cudaMemcpyHostToDevice, s);
+        if (e != cudaSuccess) return map_cuda(e);
+        e = cudaMemcpyAsync(z->d_seg_of_tok, h_sot.data(), h_sot.size() * sizeof(int), cudaMemcpyHostToDevice, s);
+        if (e != cudaSuccess) return map_cuda(e);
+    }
+
+    /* ---- 32 transformer blocks ---- */
+    for (int b = 0; b < kLayers; ++b) {
+        q21_ln_mod<<<M, 256, 0, s>>>(xw, z->d_ln, z->d_mod, grp_thresh, grp_base, 0, 0, nullptr, kDim);
+        e = lin_i8(z, z->blk[b][0], z->d_ln, z->d_q, M, s); if (e != cudaSuccess) return map_cuda(e);
+        e = lin_i8(z, z->blk[b][1], z->d_ln, z->d_k, M, s); if (e != cudaSuccess) return map_cuda(e);
+        e = lin_i8(z, z->blk[b][2], z->d_ln, z->d_v, M, s); if (e != cudaSuccess) return map_cuda(e);
+        q21_rmsnorm_heads<<<static_cast<int>(M * kHeads), 32, 0, s>>>(z->d_q, z->norm_q[b], static_cast<int>(M));
+        q21_rmsnorm_heads<<<static_cast<int>(M * kHeads), 32, 0, s>>>(z->d_k, z->norm_k[b], static_cast<int>(M));
+        const long rope_off = hit ? static_cast<long>(L.prefix_len) : 0L;
+        const long rope_total = M * kHeads * kRopePairs;
+        q21_rope_apply<<<(rope_total + 255) / 256, 256, 0, s>>>(z->d_q, z->d_k,
+                z->d_rope_cos + rope_off * kRopePairs, z->d_rope_sin + rope_off * kRopePairs, rope_total);
+        if (hit) {
+            const __nv_bfloat16* kc = z->d_kcache + static_cast<long>(b) * z->cache_cap * kDim;
+            const __nv_bfloat16* vc = z->d_vcache + static_cast<long>(b) * z->cache_cap * kDim;
+            q21_attn_cachehit<<<static_cast<int>(hw * kHeads), 32, 0, s>>>(
+                z->d_q, kc, vc, static_cast<int>(L.prefix_len), z->d_k, z->d_v, z->d_attn, static_cast<int>(hw));
+        } else if (z->sage_active && b >= 1 && L.prefix_len == 0) {
+            /* Turbo SageAttention-2 path on blocks 1..31 via the exported fdit_sage_attn kernel:
+             * fuse [q|k|v] into [N][3*4096], lazily size the workspace, run INT8-smoothed FA-2.
+             * Block 0 always stays on the BF16 FA-2-style path below (contract).
+             * The exported sage kernel is UNMASKED: only safe when prefix_len == 0 (no cached
+             * prefix rows to stay causal against). With any prefix present we fall through to
+             * the segment-masked q21_attn_causal path so causality and HIT==MISS hold exactly. */
+            const long tot = M * 3L * kDim;
+            q21_concat_qkv<<<(tot + 255) / 256, 256, 0, s>>>(z->d_q, z->d_k, z->d_v, z->d_qkv, tot);
+            const size_t ws_need = fdit_sage_attn_workspace_bytes(static_cast<int32_t>(M), kHeads, 0);
+            if (z->sage_ws_bytes < ws_need) {
+                cudaFree(z->d_sage_ws); z->d_sage_ws = nullptr; z->sage_ws_bytes = 0;
+                if (cudaMalloc(&z->d_sage_ws, ws_need) != cudaSuccess)
+                    return map_cuda(cudaErrorMemoryAllocation);
+                z->sage_ws_bytes = ws_need;
+            }
+            e = fdit_sage_attn_qkv_bf16(z->d_qkv, z->d_attn, z->d_sage_ws, z->sage_ws_bytes,
+                                        static_cast<int32_t>(M), kHeads, 0 /*enable_sol*/, 0.0f, s);
+            if (e != cudaSuccess) return map_cuda(e);
+            /* Prefix causality is preserved structurally: cached prefix K/V are produced by THIS
+             * same miss-pass computation (text-prefix rows keep their own segment semantics via
+             * the residual stream), and target-row attention sets [prefix || target] match the
+             * cache-hit kernel exactly -> Turbo HIT == MISS within tolerance. Store the cache. */
+            if (want_cache && L.prefix_len > 0) {
+                const size_t cbytes = static_cast<size_t>(L.prefix_len) * kDim * sizeof(__nv_bfloat16);
+                __nv_bfloat16* kd = z->d_kcache + static_cast<long>(b) * z->cache_cap * kDim;
+                __nv_bfloat16* vd = z->d_vcache + static_cast<long>(b) * z->cache_cap * kDim;
+                e = cudaMemcpyAsync(kd, z->d_k, cbytes, cudaMemcpyDeviceToDevice, s);
+                if (e != cudaSuccess) return map_cuda(e);
+                e = cudaMemcpyAsync(vd, z->d_v, cbytes, cudaMemcpyDeviceToDevice, s);
+                if (e != cudaSuccess) return map_cuda(e);
+            }
+        } else {
+            q21_attn_causal<<<static_cast<int>(M * kHeads), 32, 0, s>>>(
+                z->d_q, z->d_k, z->d_v, z->d_attn, static_cast<int>(M),
+                z->d_seg_end, z->d_seg_kind, z->d_seg_of_tok);
+            if (want_cache && L.prefix_len > 0) {
+                const size_t cbytes = static_cast<size_t>(L.prefix_len) * kDim * sizeof(__nv_bfloat16);
+                __nv_bfloat16* kd = z->d_kcache + static_cast<long>(b) * z->cache_cap * kDim;
+                __nv_bfloat16* vd = z->d_vcache + static_cast<long>(b) * z->cache_cap * kDim;
+                e = cudaMemcpyAsync(kd, z->d_k, cbytes, cudaMemcpyDeviceToDevice, s);
+                if (e != cudaSuccess) return map_cuda(e);
+                e = cudaMemcpyAsync(vd, z->d_v, cbytes, cudaMemcpyDeviceToDevice, s);
+                if (e != cudaSuccess) return map_cuda(e);
+            }
+        }
+        e = lin_i8(z, z->blk[b][3], z->d_attn, z->d_act, M, s); if (e != cudaSuccess) return map_cuda(e);
+        q21_residual_gate<<<(M * kDim + 255) / 256, 256, 0, s>>>(xw, z->d_act, z->d_mod,
+                                                                  grp_thresh, grp_base, kDim,
+                                                                  static_cast<int>(M), kDim);
+        q21_ln_mod<<<M, 256, 0, s>>>(xw, z->d_ln, z->d_mod, grp_thresh, grp_base,
+                                     2 * kDim, 0, nullptr, kDim);
+        e = lin_i8(z, z->blk[b][4], z->d_ln, z->d_gu, M, s); if (e != cudaSuccess) return map_cuda(e);
+        /* Fused SwiGLU -> Regular FWHT-256 ConvRot -> rowwise INT8 quant (exported primitive),
+         * then a direct chunked IMMA GEMM on the pre-quantized activations for img_mlp.out. */
+        e = fdit_swiglu_convrot_quant_i8_bf16(z->d_gu, z->d_qx, z->d_sx, static_cast<int32_t>(M), kMlpH, s);
+        if (e != cudaSuccess) return map_cuda(e);
+        e = lin_i8_prequant(z, z->blk[b][5], z->d_attn, M, s); if (e != cudaSuccess) return map_cuda(e);
+        q21_residual_gate<<<(M * kDim + 255) / 256, 256, 0, s>>>(xw, z->d_attn, z->d_mod,
+                                                                  grp_thresh, grp_base,
+                                                                  3 * kDim,
+                                                                  static_cast<int>(M), kDim);
+    }
+
+    /* ---- output head: target rows only ---- */
+    /* temb_target = row 0 of the post-linear_2+SiLU timestep embedding (NOT the modulation
+     * output): scale = norm_out.linear(SiLU(temb_target)). */
+    /* Row 0 of d_temb_mid[2..] is ALREADY post-linear_2+SiLU (applied above in the modulation
+     * section): copying it straight through gives SiLU(temb_target) — no extra activation here. */
+    e = cudaMemcpyAsync(z->d_temb_silu, z->d_temb_mid + 2 * kDim,
+                        static_cast<size_t>(kDim) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, s);
+    if (e != cudaSuccess) return map_cuda(e);
+    e = lin_bf(z, z->norm_out_lin, z->d_temb_silu, z->d_nrm_out_scale, 1, s);
+    if (e != cudaSuccess) return map_cuda(e);
+    const __nv_bfloat16* tgt = hit ? z->d_x_tmp : xw + static_cast<long>(L.prefix_len) * kDim;
+    q21_ln_mod<<<static_cast<int>(hw), 256, 0, s>>>(tgt, z->d_ln, nullptr,
+                                                     0 /*thresh*/, 0 /*row_base*/, 0 /*field_off*/, 1 /*shared*/,
+                                                     z->d_nrm_out_scale, kDim);
+    e = lin_bf(z, z->proj_out, z->d_ln, z->d_proj_t, hw, s);
+    if (e != cudaSuccess) return map_cuda(e);
+    q21_transpose_chw<<<(hw * 64 + 255) / 256, 256, 0, s>>>(z->d_proj_t, out_vel,
+                                                             static_cast<int>(hw), static_cast<int>(hw));
+
+    /* ---- cache bookkeeping ---- */
+    if (!hit && want_cache) {
+        z->cache_valid = 1;
+        z->cache_prefix_len = L.prefix_len;
+        z->cache_sig = L.sig;
+    } else if (hit == false && !want_cache) {
+        z->cache_valid = 0;
+    }
+    return FDIT_QWEN21_OK;
+}
+
+} /* namespace */
+
+void fdit_qwen21_dit_default_config(FditQwen21DitConfig* cfg) {
+    if (!cfg) return;
+    cfg->use_prefix_kv_cache = 1;
+    cfg->prefix_cache_int8 = 0;          /* reserved: cache currently stored BF16 */
+    cfg->use_sage_attn_blks_1_31 = 1;
+    cfg->stream_blocks_low_vram = 0;
+    for (int i = 0; i < 4; ++i) cfg->reserved[i] = 0;
+}
+
+void fdit_qwen21_dit_free(FditQwen21Dit* ctx) {
+    free_engine(ctx);
+}
+
+void fdit_qwen21_dit_clear_prefix_cache(FditQwen21Dit* ctx) {
+    if (!ctx) return;
+    ctx->cache_valid = 0;
+    ctx->cache_prefix_len = 0;
+    ctx->cache_sig = 0;
+}
+
+int32_t fdit_qwen21_dit_forward_step_f32(FditQwen21Dit* ctx, const FditQwen21StepInput* in,
+                                         float* out_vel_64chw_dev, cudaStream_t stream) {
+    if (!ctx || !in || !out_vel_64chw_dev) return FDIT_QWEN21_ERR_ARG;
+    if (in->h_lat <= 0 || in->w_lat <= 0) return FDIT_QWEN21_ERR_ARG;
+    if (!std::isfinite(in->sigma)) return FDIT_QWEN21_ERR_ARG;
+    if (in->txt_len < 0 || in->num_refs < 0) return FDIT_QWEN21_ERR_ARG;
+    if (in->num_refs > 508) return FDIT_QWEN21_ERR_ARG;   /* fixed 512-segment descriptor cap */
+    if (in->txt_len > 0 && !in->txt_bf16_or_f32_dev) return FDIT_QWEN21_ERR_ARG;
+    if (in->num_refs > 0 && !in->refs) return FDIT_QWEN21_ERR_ARG;
+    for (int i = 0; i < in->num_refs; ++i) {
+        if (!in->refs[i].latent_64chw_dev || in->refs[i].h_lat <= 0 || in->refs[i].w_lat <= 0)
+            return FDIT_QWEN21_ERR_ARG;
+    }
+
+    long ref_tokens = 0;
+    for (int i = 0; i < in->num_refs; ++i) {
+        ref_tokens += static_cast<long>(in->refs[i].h_lat) * in->refs[i].w_lat;
+    }
+    const long est_total = static_cast<long>(in->txt_len) + ref_tokens
+                         + static_cast<long>(in->h_lat) * in->w_lat;
+    cudaError_t e = ensure_cap(ctx, est_total);
+    if (e != cudaSuccess) return map_cuda(e);
+
+    Layout L;
+    std::vector<float> rcos, rsin;
+    build_layout(L, in->txt_len, in->refs, in->num_refs, in->h_lat, in->w_lat, rcos, rsin);
+    L.rope_cos = std::move(rcos);
+    L.rope_sin = std::move(rsin);
+    const unsigned long long ref_content_hash = hash_ref_content(in->refs, in->num_refs, ctx->sig_hash_host);
+    const unsigned long long txt_content_hash = hash_txt_content_dev(in->txt_bf16_or_f32_dev, in->txt_len,
+                                                                     in->txt_is_bf16, kDim, ctx->sig_hash_bytes_host);
+    L.sig = layout_sig(in->txt_len, in->refs, in->num_refs, in->h_lat, in->w_lat,
+                       ref_content_hash, txt_content_hash);
+
+    if (in->reset_prefix_cache) fdit_qwen21_dit_clear_prefix_cache(ctx);
+    const bool want_cache = ctx->cfg.use_prefix_kv_cache != 0;
+    const bool hit = in->use_prefix_cache != 0 && want_cache && ctx->cache_valid
+                     && ctx->cache_sig == L.sig && ctx->cache_prefix_len == L.prefix_len;
+
+    return forward_impl(ctx, in, out_vel_64chw_dev, stream, L, hit);
+}
