@@ -53,8 +53,37 @@ add_library(ferrite_dit SHARED
   src/fdit_optical_fingerprint.cu
   src/fdit_mask_feather.cu
   src/fdit_editorial_grade.cu
+  # --- Wave-19..24 Photo/Color/Sculpt engines (FD-W19..W24) ---
+  src/fdit_auto_balance.cu
+  src/fdit_color_match.cu
+  src/fdit_color_wheels.cu
+  src/fdit_dehaze_clarity.cu
+  src/fdit_dodge_burn.cu
+  src/fdit_dodge_burn_v2.cu
+  src/fdit_freq_sep.cu
+  src/fdit_guided_diff_mask.cu
+  src/fdit_highlight_recovery.cu
+  src/fdit_hsl_selective.cu
+  src/fdit_layer_stack.cu
+  src/fdit_lens_optics.cu
+  src/fdit_local_tonemap.cu
+  src/fdit_normal_masks.cu
+  src/fdit_optical_sculpt.cu
+  src/fdit_output_sharpen.cu
+  src/fdit_skin_harmonize.cu
+  src/fdit_skin_retouch.cu
+  src/fdit_tone_curve.cu
+  src/fdit_white_balance.cu
+  # --- FD-Q21 Zero-Python Pure-CUDA Qwen-Image-2.1 stack (W1..W5c) ---
+  # (src/fdit_lora_fold.cpp is already registered above)
+  src/fdit_qwen21_vae.cu
+  src/fdit_qwen21_dit.cu
+  src/fdit_qwen21_fun_ctrl.cu
+  src/fdit_qwen3vl_te.cu
+  src/fdit_qwen21_pipeline.cu
 )
 target_include_directories(ferrite_dit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(ferrite_dit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(ferrite_dit PRIVATE FERRITE_DIT_BUILD_DLL)
 target_link_libraries(ferrite_dit PRIVATE CUDA::cudart CUDA::cublasLt)
 
@@ -266,7 +295,63 @@ if(MSVC)
 else()
   target_compile_options(test_editorial_grade PRIVATE -Wall -Wextra)
 endif()
+# ---------------------------------------------------------------------------
+# Helper: register a standalone unit-test executable against ferrite_dit.
+# Usage: fdit_add_cuda_test(<target_name> <test_source_file>)
+# ---------------------------------------------------------------------------
+function(fdit_add_cuda_test target_name src_file)
+  add_executable(${target_name} ${src_file})
+  target_link_libraries(${target_name} PRIVATE ferrite_dit CUDA::cudart)
+  if(MSVC)
+    target_compile_definitions(${target_name} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(${target_name} PRIVATE /W4 /EHsc /utf-8)
+  else()
+    target_compile_options(${target_name} PRIVATE -Wall -Wextra)
+  endif()
+endfunction()
+
+# Wave-19..24 Photo/Color/Sculpt tests (Wave FD-W20b..W24).
+fdit_add_cuda_test(test_auto_balance       tests/test_auto_balance.cpp)
+fdit_add_cuda_test(test_color_match        tests/test_color_match.cpp)
+fdit_add_cuda_test(test_color_wheels       tests/test_color_wheels.cpp)
+fdit_add_cuda_test(test_dehaze_clarity     tests/test_dehaze_clarity.cpp)
+fdit_add_cuda_test(test_dodge_burn         tests/test_dodge_burn.cpp)
+fdit_add_cuda_test(test_dodge_burn_v2      tests/test_dodge_burn_v2.cpp)
+fdit_add_cuda_test(test_freq_sep           tests/test_freq_sep.cpp)
+fdit_add_cuda_test(test_guided_diff_mask   tests/test_guided_diff_mask.cpp)
+fdit_add_cuda_test(test_highlight_recovery tests/test_highlight_recovery.cpp)
+fdit_add_cuda_test(test_hsl_selective      tests/test_hsl_selective.cpp)
+fdit_add_cuda_test(test_layer_stack        tests/test_layer_stack.cpp)
+fdit_add_cuda_test(test_lens_optics        tests/test_lens_optics.cpp)
+fdit_add_cuda_test(test_local_tonemap      tests/test_local_tonemap.cpp)
+fdit_add_cuda_test(test_normal_masks       tests/test_normal_masks.cpp)
+fdit_add_cuda_test(test_optical_sculpt     tests/test_optical_sculpt.cpp)
+fdit_add_cuda_test(test_output_sharpen     tests/test_output_sharpen.cpp)
+fdit_add_cuda_test(test_skin_harmonize     tests/test_skin_harmonize.cpp)
+fdit_add_cuda_test(test_skin_retouch       tests/test_skin_retouch.cpp)
+fdit_add_cuda_test(test_tone_curve         tests/test_tone_curve.cpp)
+fdit_add_cuda_test(test_white_balance      tests/test_white_balance.cpp)
+# FD-Q21 Zero-Python Pure-CUDA Qwen-Image-2.1 stack tests (W1..W5c).
+fdit_add_cuda_test(test_qwen21_vae         tests/test_qwen21_vae.cpp)
+fdit_add_cuda_test(test_qwen21_dit         tests/test_qwen21_dit.cpp)
+fdit_add_cuda_test(test_qwen21_fun_ctrl    tests/test_qwen21_fun_ctrl.cpp)
+fdit_add_cuda_test(test_qwen3vl_te         tests/test_qwen3vl_te.cpp)
+fdit_add_cuda_test(test_qwen21_pipeline    tests/test_qwen21_pipeline.cpp)
+
 if(UNIX)
-  set_target_properties(test_fwht256 ferrite_dit_cli test_samplers test_flux3_comfy_loader test_optical_v4 test_face_roi test_zimage test_depth_bokeh test_ben3 test_fcedit test_decflow test_ot_tone test_helmlab test_pore_graft test_halo_3d test_vision3_grain test_crystal_grade test_vision_metrics test_mask_bank test_spatial_lut test_optical_fingerprint test_mask_feather test_editorial_grade PROPERTIES BUILD_RPATH "$ORIGIN")
+  set(FDIT_TEST_TARGETS
+    test_fwht256 ferrite_dit_cli test_samplers test_flux3_comfy_loader test_optical_v4 test_face_roi
+    test_zimage test_depth_bokeh test_ben3 test_fcedit test_decflow test_ot_tone test_helmlab
+    test_pore_graft test_halo_3d test_vision3_grain test_crystal_grade test_vision_metrics
+    test_mask_bank test_spatial_lut test_optical_fingerprint test_mask_feather test_editorial_grade
+    # Wave-19..24 + FD-Q21 unit tests
+    test_auto_balance test_color_match test_color_wheels test_dehaze_clarity
+    test_dodge_burn test_dodge_burn_v2 test_freq_sep test_guided_diff_mask
+    test_highlight_recovery test_hsl_selective test_layer_stack test_lens_optics
+    test_local_tonemap test_normal_masks test_optical_sculpt test_output_sharpen
+    test_skin_harmonize test_skin_retouch test_tone_curve test_white_balance
+    test_qwen21_vae test_qwen21_dit test_qwen21_fun_ctrl test_qwen3vl_te
+    test_qwen21_pipeline)
+  set_target_properties(${FDIT_TEST_TARGETS} PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()
 

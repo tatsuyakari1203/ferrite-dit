@@ -11,7 +11,9 @@ param(
     [string]$Config = "Release",
     [string]$Generator = "",
     [string]$CudaVersion = "",
-    [int]$ExpectedExports = 299
+    # Verified exact FDIT_API export count from libferrite_dit.so (nm -g --defined-only,
+    # TOTAL_T == FDIT_T == 372 after wiring Wave-19..24 + FD-Q21 W1..W5c engines; 0 leaked globals).
+    [int]$ExpectedExports = 372
 )
 
 $ErrorActionPreference = "Stop"
