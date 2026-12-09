@@ -2,6 +2,14 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W29a — MoGe-2 Load-Time Pre-Packed BF16 Weight Arena + `exp2f` FlashAttention-2 (HEAD `71ba7bb`)
+
+### Added
+- **FD-W29a (`71ba7bb`) — MoGe-2 Load-Time Pre-Packed BF16 Weight Arena + `exp2f` FlashAttention-2:** `cuda/src/fdit_depth_moge2.cu` + `cuda/tests/test_moge2_bf16_weights_exp2.cpp` — pre-packs the full MoGe-2 weight set into a BF16 mirror arena (`arena_bf16`) once at load time (`8`-element `16 B`-aligned offsets, `O(1)` pointer arithmetic via `w_bf16_of`, **`0 B`** VRAM leak), eliminating all runtime FP32→BF16 weight conversion and halving weight DRAM traffic; raw-BF16 weight tensor-core kernels — `k_gemm_bf16` (raw `W_bf16` `uint4` loads; **`qkv` `1.176×`**, **`fc1` `1.054×`**, **`fc2` `1.014×`**), `k_conv3x3_bf16_w16` (`56` regs on `sm_120`, `uint2` loads; **`1.023–1.042×`**), `k_convt2x2_bf16_w16` (`79` regs, `uint4` loads; **`1.231×`** @ `74×74 256→128`, **`1.101×`** @ `148×148 128→64`) — plus `k_moge2_flash_attn_bf16` with preloaded `Q * (0.125 * log2(e))`, single-instruction `exp2f` online softmax, and scalar V shuffle (`__launch_bounds__(128, 5)`, **`0 B`** spills on BOTH `sm_80` and `sm_120`); runtime opt-out `FDIT_MOGE2_BF16_WEIGHTS_OFF=1` for honest same-binary ABBA.
+
+### Verified
+- FD-W29a live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): `cuda/tests/test_moge2_bf16_weights_exp2.cpp` **30/30** PASS (`depth_cosine=1.0000000`, `normal_cosine=1.0000000`, `mask_mae=0.000e+00`, **`0 B`** VRAM leak); MoGe-2 E2E ABBA warm median (`FDIT_MOGE2_BF16_WEIGHTS_OFF=1` vs default `0`) **31.558 → 30.505 ms** (**-1.053 ms**, **1.035×**); **`0 B`** stack/local spills on BOTH `sm_80` and `sm_120`; public C ABI unchanged at **385/385** exact dynamic exports.
+
 ## Wave FD-W28g — BEN3 4-Pillar Fusion Pack (Inter-Layer ViT `resid+LN`, FFB `k_add_resize_to_bf16`, `k_conv1x1_c32_to_1_sigmoid`, 2-Blocks/SM `k_ben3_conv3x3_bf16_co32_fast`) (HEAD `7aab9db`)
 
 ### Added

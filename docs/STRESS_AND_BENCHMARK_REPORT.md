@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W29a Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `71ba7bb`)
+
+MoGe-2 Load-Time Pre-Packed BF16 Weight Arena + `exp2f` FlashAttention-2 (load-time `arena_bf16` mirror with O(1) `w_bf16_of` offsets + raw-BF16 weight tensor-core kernels + single-instruction `exp2f` online softmax) — verified with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W29a (`71ba7bb`) | MoGe-2 BF16 weight arena + exp2f FlashAttention-2 (`cuda/src/fdit_depth_moge2.cu`, `cuda/tests/test_moge2_bf16_weights_exp2.cpp`) | Full MoGe-2 weight set pre-packed once at load time into a BF16 mirror arena (`arena_bf16`, `8`-element `16 B`-aligned offsets, `O(1)` pointer arithmetic via `w_bf16_of`, **`0 B`** VRAM leak) — zero runtime FP32→BF16 weight conversion & halved weight DRAM traffic; raw-BF16 weight tensor-core kernels: `k_gemm_bf16` (raw `W_bf16` `uint4` loads; **`qkv` `1.176×`**, **`fc1` `1.054×`**, **`fc2` `1.014×`**), `k_conv3x3_bf16_w16` (`56` regs on `sm_120`, `uint2` loads; **`1.023–1.042×`**), `k_convt2x2_bf16_w16` (`79` regs, `uint4` loads; **`1.231×`** @ `74×74 256→128`, **`1.101×`** @ `148×148 128→64`); plus `k_moge2_flash_attn_bf16` with preloaded `Q * (0.125 * log2(e))`, single-instruction `exp2f` online softmax, and scalar V shuffle (`__launch_bounds__(128, 5)`, **`0 B`** spills on BOTH `sm_80` and `sm_120`) |
+
+Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `FDIT_API` exports in rebuilt `libferrite_dit.so`, **0** leaked symbols; live RTX 5060 Ti (`sm_120`) verification **30/30** PASS (`depth_cosine=1.0000000`, `normal_cosine=1.0000000`, `mask_mae=0.000e+00`, **`0 B`** VRAM leak); MoGe-2 E2E ABBA warm median (`FDIT_MOGE2_BF16_WEIGHTS_OFF=1` vs default `0`) **31.558 → 30.505 ms** (**-1.053 ms**, **1.035×**) with runtime opt-out `FDIT_MOGE2_BF16_WEIGHTS_OFF=1` for honest same-binary ABBA
+
+---
+
 ## Wave FD-W28g Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `7aab9db`)
 
 BEN3 4-Pillar Fusion Pack (Inter-Layer ViT `resid+LN`, FFB `k_add_resize_to_bf16`, `k_conv1x1_c32_to_1_sigmoid`, 2-Blocks/SM `k_ben3_conv3x3_bf16_co32_fast`) — verified with **0 B** VRAM leak:
