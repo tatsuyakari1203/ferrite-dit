@@ -10,7 +10,9 @@ Reproducible end-to-end telemetry verified on real silicon with **zero Python, z
 | **Consumer Workstation (Windows 11 WDDM)** | Native Win32 I/O + W-1..W-6 + T2I/I2I/4K + 20× Soak + PyTorch Oracle Parity | NVIDIA GeForce RTX 3060 | `sm_86` | 12 GB GDDR6 | 360 GB/s | CUDA `12.8`, MSVC `19.38` | `feat/windows-native-perf` |
 | **Datacenter Reference (Bonus)** | Certified `sm_80` BF16 VAE, SageAttn-2, FWHT-256, `memcheck` | NVIDIA A100-SXM4-40GB (`1410 MHz` locked) | `sm_80` | 40 GB HBM2 | 1,555 GB/s | CUDA `13.0.88`, GCC `13.3.0` | `4ebc911` (`K-21`) |
 
-> **Static Build Gate (`5d22da7`, quad-arch `sm_80;86;89;120`):** `0` compiler warnings · exact **`229 / 229`** dynamic `T` `FDIT_API` exports across `11` public headers (`0` leaked internal symbols) · **`1716 / 1716` `LOCAL:0` (100%)** kernel instances.
+> **Static Build Gate (historical, `5d22da7`, quad-arch `sm_80;86;89;120`):** `0` compiler warnings · exact **`229 / 229`** dynamic `T` `FDIT_API` exports across `11` public headers (`0` leaked internal symbols) · **`1716 / 1716` `LOCAL:0` (100%)** kernel instances.
+>
+> **Current HEAD build gate:** exact **`279 / 279`** `FDIT_API` exports across **`18` public headers** · Rust FFI parity **`279/279`** (`w2_full_ffi_parity.rs`, `0` missing) · Windows `scripts/build_windows.ps1` `ExpectedExports=279` · **`STACK:0 / LOCAL:0`** on quad-arch `sm_80;86;89;120`.
 
 ---
 
@@ -352,6 +354,25 @@ $env:FDIT_STREAM_BLOCKS = "2"
 
 ---
 
+## Wave FD-W11–W17b Verified Milestones — Live RTX 5060 Ti 16GB (`0 B` VRAM leak)
+
+Verified export-count progression and benchmark milestones for Waves FD-W11 through FD-W17b:
+
+| Wave | Scope | Exports | Verified Result |
+|---|---|---|---|
+| FD-W11 | BEN3 Matting (`fdit_ben3.cu` / `fdit_ben3.h`, 4 exports) | `253 → 257` | live-verified |
+| FD-W12 | FCEdit & DecFlowEdit | `257 → 263` | live-verified |
+| FD-W13 | OT Tone Mapping | `263 → 267` | live-verified |
+| FD-W14 | Helmlab 15-Stage Color Space (`fdit_helmlab.cu` / `fdit_helmlab.h`) | `267 → 271` | live-verified |
+| FD-W15a/b | Pore Graft + COFb (`fdit_pore_graft.cu` / `fdit_pore_graft.h`) | `271 → 277` | Pore Graft **`41.86 ms`** @ `26 MP`; COFb **`2.41 ms`** @ `26 MP` |
+| FD-W16a | Pure-CUDA 3D Angel-Halo (`fdit_halo_3d.cu` / `fdit_halo_3d.h`) | `277 → 279` | **`0.381 ms`** @ `26 MP`, **0-ULP** outside ROI, **`11/11`** FFI parity |
+| FD-W16d/W17b | MoGe-2 k_convt2x2 #402 & k_conv3x3 #405 (16×16 `[16][17]`-padded smem GEMMs) | — | **0 spills** sm_80/sm_120; **96/96** live RTX 5060 Ti `test_depth_bokeh PASS` (`depth_cos=1.000000`, `normal_cos=1.000000`, `mask_mae=8.727e-07`, **0 B** leak) |
+| FD-W16e | Z-Image CFG persistent d_zero_cap #399 | — | `test_zimage PASS`, **0** per-step cudaMalloc/cudaFree |
+
+Final state: **279** C ABI exports across **18** public headers, Rust FFI parity **279/279**, Windows `ExpectedExports=279`, all runs with **0 B** VRAM leak on the live RTX 5060 Ti 16GB.
+
+---
+
 ## 8. Verified Ecosystem Summary (Waves 1–6, `5d22da7`)
 
 Verified facts from the repo (no fabricated numbers):
@@ -365,7 +386,7 @@ Verified facts from the repo (no fabricated numbers):
 | **Optical V4.2** | `0` fireflies, `13–15×` moire drop, ESF `0.97–1.19 px` |
 | **Wave 6 4-client RTX 5060 Ti E2E soak** | `0 B` VRAM leak across Studio UI / ComfyUI / CLI / MCP clients |
 | **Rust workspace tests** | `191/191` PASS + live 5-viewport Playwright QC (`0` errors, `0` overflow) |
-| **C ABI** | `229/229` exports across `11` public headers; `1716/1716 LOCAL:0` on `sm_80;86;89;120` |
+| **C ABI** | Historical (`5d22da7`): `229/229` exports across `11` public headers; current HEAD: **`279/279`** exports across **`18` public headers**, Rust FFI parity `279/279`, Windows `ExpectedExports=279`; `LOCAL:0` on `sm_80;86;89;120` |
 | **ComfyUI nodes** | `14/14` nodes OK (`19/19` ComfyUI venv tests PASS) |
 
 > **Klein 9B KV note:** `FLUX.2 [klein] 9B KV` runs natively via `--ref-latent` Ref-KV attach (KV prefill `474.9 ms`, hi-res refine `6.29 s` warm at `1152×1664`, see README showcase #5).
