@@ -12,6 +12,7 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -412,6 +413,133 @@ void test_live_gating(PoisonPool& poison) {
     }
 }
 
+/* ------------------------------ Test 6 (FD-Q21-W3b): real-checkpoint 16-block latency + step-path VRAM leak ------------------------------ */
+void test_latency_and_leak(PoisonPool& poison, DevAlloc& dev) {
+    std::printf("[test] 16-block latency (<500 ms @ T=20 prefix_len=4 resident) + step-path 0B VRAM leak cycles\n");
+    if (!file_exists(kStPath)) { std::printf("  SKIP: %s not present\n", kStPath); return; }
+
+    const float lo = 0.0f, hi = 1.0f;         /* wide sigma window: EVERY even block is active */
+
+    /* ---- Part A: RESIDENT-mode single sweep over all 16 control blocks (even base idx 0..30). ----
+     * Resident arenas mean the timed path performs ZERO PCIe weight staging -> pure Tensor-Core latency. */
+    FditQwen21FunCtrlConfig cfg;
+    fdit_qwen21_fun_ctrl_default_config(&cfg);
+    cfg.stream_blocks_low_vram = 0;
+    FditQwen21FunCtrl* ctx = nullptr;
+    int rc = fdit_qwen21_fun_ctrl_load(kStPath, &cfg, &ctx);
+    CHECK(rc == FDIT_QWEN21_FUN_CTRL_OK, "resident load rc=%d want OK", rc);
+    if (rc != FDIT_QWEN21_FUN_CTRL_OK || !ctx) { fdit_qwen21_fun_ctrl_free(ctx); return; }
+
+    const int T = 20, PL = 4;                 /* contract point: T=20 tokens, prefix_len=4 */
+    float* tok      = dev.f32((size_t)T * 129);
+    float* pristine = dev.f32((size_t)T * 4096);
+    float* mod      = dev.f32((size_t)T * 6 * 4096);
+    float* rope     = dev.f32((size_t)T * 128);
+    float* c_state  = dev.f32((size_t)T * 4096);
+    float* x_inout  = dev.f32((size_t)T * 4096);
+    if (!tok || !pristine || !mod || !rope || !c_state || !x_inout) { fdit_qwen21_fun_ctrl_free(ctx); return; }
+
+    Rng rng;                                  /* hygiene (1)+(2): host vectors -> device ONLY via cudaMemcpy*sizeof(T) */
+    std::vector<float> h_tok((size_t)T * 129), h_pri((size_t)T * 4096), h_mod((size_t)T * 6 * 4096), h_rope((size_t)T * 128);
+    for (float& f : h_tok) f = rng.next() * 0.1f;
+    for (float& f : h_pri) f = rng.next() * 0.1f;
+    for (float& f : h_mod) f = rng.next() * 0.05f;
+    for (int t = 0; t < T; ++t) {
+        for (int j = 0; j < 64; ++j) {
+            const float th = rng.next() * 3.14159f;
+            h_rope[(size_t)t * 128 + j]      = std::cos(th);
+            h_rope[(size_t)t * 128 + 64 + j] = std::sin(th);
+        }
+    }
+    FC_CUDA_OK(cudaMemcpy(tok, h_tok.data(), h_tok.size() * sizeof(float), cudaMemcpyHostToDevice));
+    FC_CUDA_OK(cudaMemcpy(pristine, h_pri.data(), h_pri.size() * sizeof(float), cudaMemcpyHostToDevice));
+    FC_CUDA_OK(cudaMemcpy(mod, h_mod.data(), h_mod.size() * sizeof(float), cudaMemcpyHostToDevice));
+    FC_CUDA_OK(cudaMemcpy(rope, h_rope.data(), h_rope.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    auto run_pass = [&]() {
+        for (int idx = 0; idx <= 30; idx += 2) {
+            const int r = fdit_qwen21_fun_ctrl_step_block_f32(ctx, idx, 0.5f, lo, hi,
+                                                              pristine, tok, mod, rope, T, PL, c_state, x_inout, nullptr);
+            CHECK(r == FDIT_QWEN21_FUN_CTRL_OK, "resident pass step idx=%d rc=%d want OK", idx, r);
+        }
+        FC_CUDA_OK(cudaDeviceSynchronize());
+    };
+
+    poison.poison(c_state, (size_t)T * 4096 * sizeof(float));   /* hygiene (3): NaN-poison outputs before every pass */
+    FC_CUDA_OK(cudaMemset(x_inout, 0, (size_t)T * 4096 * sizeof(float)));   /* x_inout is += acc: zero-init, not NaN-poison */
+    run_pass();                                    /* warm-up #1: cuBLASLt heuristics/JIT + workspace growth */
+    run_pass();                                    /* warm-up #2: never time a cold pipeline (hygiene rule 4 spirit) */
+
+    const auto t_start = std::chrono::steady_clock::now();
+    run_pass();                                    /* TIMED pass */
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+    std::printf("  16-block resident pass @T=%d prefix_len=%d: %.2f ms\n", T, PL, elapsed_ms);
+    CHECK(elapsed_ms < 500.0, "16-block latency %.2f ms must be < 500 ms (T=20, prefix_len=4)", elapsed_ms);
+
+    /* Finiteness + seeding sanity on the timed outputs (hygiene (5): std::isnan first; uint32_t bit-safe zero check). */
+    std::vector<float> xin((size_t)T * 4096), cs((size_t)T * 4096);
+    FC_CUDA_OK(cudaMemcpy(xin.data(), x_inout, xin.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    FC_CUDA_OK(cudaMemcpy(cs.data(), c_state, cs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    bool all_fin = true, seeded_nonzero = false;
+    for (size_t i = 0; i < xin.size(); ++i) if (std::isnan(xin[i]) || std::isinf(xin[i])) all_fin = false;
+    for (size_t i = 0; i < cs.size(); ++i) {
+        if (std::isnan(cs[i]) || std::isinf(cs[i])) all_fin = false;
+        if (fc_bits(cs[i]) != 0u) seeded_nonzero = true;
+    }
+    CHECK(all_fin, "16-block pass outputs must be finite (no NaN/Inf from quant/dequant or attention)");
+    CHECK(seeded_nonzero, "block-0 seeding must produce nonzero c_state after a full resident sweep");
+
+    fdit_qwen21_fun_ctrl_free(ctx);
+
+    /* ---- Part B: 0B VRAM leak across STREAMING-mode cycles that actually RUN steps: covers the lazy cuBLASLt
+     * handle + 32 MiB workspace + plan cache + grown workspace + async weight staging. Warm cycle FIRST (hygiene (4)). ---- */
+    const int T2 = 4;                             /* tiny token count keeps per-cycle compute negligible */
+    float* tok2      = dev.f32((size_t)T2 * 129);
+    float* pristine2 = dev.f32((size_t)T2 * 4096);
+    float* mod2      = dev.f32((size_t)T2 * 6 * 4096);
+    float* rope2     = dev.f32((size_t)T2 * 128);
+    float* c_state2  = dev.f32((size_t)T2 * 4096);
+    float* x_inout2  = dev.f32((size_t)T2 * 4096);
+    if (!tok2 || !pristine2 || !mod2 || !rope2 || !c_state2 || !x_inout2) return;
+    std::vector<float> z1((size_t)T2 * 129, 0.01f), z2((size_t)T2 * 4096, 0.01f),
+                        z3((size_t)T2 * 6 * 4096, 0.01f), z4((size_t)T2 * 128, 0.5f);
+    FC_CUDA_OK(cudaMemcpy(tok2, z1.data(), z1.size() * sizeof(float), cudaMemcpyHostToDevice));
+    FC_CUDA_OK(cudaMemcpy(pristine2, z2.data(), z2.size() * sizeof(float), cudaMemcpyHostToDevice));
+    FC_CUDA_OK(cudaMemcpy(mod2, z3.data(), z3.size() * sizeof(float), cudaMemcpyHostToDevice));
+    FC_CUDA_OK(cudaMemcpy(rope2, z4.data(), z4.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    struct Cycle { size_t before = 0, after = 0; };
+    auto run_step_cycle = [&](Cycle& c) {
+        cudaMemGetInfo(&c.before, nullptr);
+        FditQwen21FunCtrl* cx = nullptr;
+        const int r = fdit_qwen21_fun_ctrl_load(kStPath, nullptr, &cx);   /* default streaming cfg (~420 MiB budget) */
+        if (r == FDIT_QWEN21_FUN_CTRL_OK && cx) {
+            FC_CUDA_OK(cudaMemset(c_state2, 0, (size_t)T2 * 4096 * sizeof(float)));
+            FC_CUDA_OK(cudaMemset(x_inout2, 0, (size_t)T2 * 4096 * sizeof(float)));
+            for (int idx : {0, 16}) {              /* two active blocks: b=0 (seeding+before_proj) and b=8 */
+                const int r2 = fdit_qwen21_fun_ctrl_step_block_f32(cx, idx, 0.5f, lo, hi,
+                                                                   pristine2, tok2, mod2, rope2, T2, 0, c_state2, x_inout2, nullptr);
+                CHECK(r2 == FDIT_QWEN21_FUN_CTRL_OK, "step leak cycle idx=%d rc=%d want OK", idx, r2);
+            }
+            FC_CUDA_OK(cudaDeviceSynchronize());
+        }
+        fdit_qwen21_fun_ctrl_free(cx);
+        cudaDeviceSynchronize();
+        cudaMemGetInfo(&c.after, nullptr);
+        return r;
+    };
+
+    Cycle warm{};
+    CHECK(run_step_cycle(warm) == FDIT_QWEN21_FUN_CTRL_OK, "warm-up step cycle rc");   /* hygiene (4): warm BEFORE drift asserts */
+    for (int cyc = 0; cyc < 3; ++cyc) {
+        Cycle c{};
+        CHECK(run_step_cycle(c) == FDIT_QWEN21_FUN_CTRL_OK, "step leak cycle %d rc", cyc);
+        const long long drift = (long long)c.before - (long long)c.after;   /* >0 means memory lost */
+        std::printf("  step cycle %d: free_before=%zu free_after=%zu drift=%lld B\n", cyc, c.before, c.after, drift);
+        CHECK(drift <= (8ll << 20), "step cycle %d lost %lld B (>8 MiB slack) — VRAM leak", cyc, drift);
+    }
+}
+
 } /* anonymous namespace */
 
 int main() {
@@ -431,6 +559,7 @@ int main() {
     test_prepare_inpaint_exact(dev);
     test_pack_129_exact(dev);
     test_live_gating(poison);
+    test_latency_and_leak(poison, dev);
 
     std::printf("=== %d checks, %d failures -> %s ===\n", g_checks, g_failures, g_failures == 0 ? "PASS" : "FAIL");
     return g_failures == 0 ? 0 : 1;

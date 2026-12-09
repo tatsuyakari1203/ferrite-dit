@@ -13,6 +13,11 @@
  *   control_blocks.0.before_proj      I8[4096,4096]+scale+bias BF16[4096]   (ONLY block 0!)
  * INT8-ConvRot semantics: rotate input by Regular Hadamard H_256/16 per 256-channel group
  * (K multiple of 256), then row-scaled INT8 GEMM y[m,n] = scale[n]*sum_k q[n,k]*xrot[m,k] + bias[n].
+ * FD-Q21-W3b: that GEMM now runs on cuBLASLt IMMA INT8 Tensor Cores — rotated activations are
+ * dynamically quantized per row to INT8 (repo FWHT-256 convention), accumulated EXACTLY in int32,
+ * then dequantized as y[m,n] = acc*sx[m]*sw[n] + bias[n] (same Regular H_4^4/16 basis & per-row math).
+ * The original scalar k_convrot_linear_i8_f32 kernel is retained as the exact fallback whenever
+ * cuBLASLt is unavailable for a shape, so correctness never depends on the fast path.
  */
 
 #include "fdit_qwen21_fun_ctrl.h"
@@ -20,6 +25,7 @@
 #include "fdit_safetensors.hpp"
 
 #include <cuda_runtime.h>
+#include <cublasLt.h>
 
 #include <cmath>
 #include <stdint.h>
@@ -59,6 +65,10 @@ constexpr size_t kScaleFloats = 53248;
 
 /* Resident f32 bias floats per block: [after_bias(4096) | before_bias(4096)] */
 constexpr size_t kBiasPerBlock = 8192;
+
+/* FD-Q21-W3b: persistent cuBLASLt IMMA INT8 Tensor-Core fast path (mirrors fdit_qwen21_dit.cu / fdit_flux3_ops.cu). */
+constexpr size_t kLtWsBytes = 32ull << 20;      /* persistent cuBLASLt workspace inside the ctx (freed in free_internal!) */
+constexpr int    kLtPlanCap = 96;               /* host-side (M,N,K)->algo plan cache capacity */
 
 enum Slot { S_Q = 0, S_K, S_V, S_O, S_GU, S_OUT, S_AFTER, S_BEFORE, S_COUNT };
 
@@ -260,7 +270,8 @@ static __global__ void k_fwht_groups_f32(float* __restrict__ x, int K) {
     for (int r = 0; r < 8; ++r) xr[lane * 8 + r] = v[r];
 }
 
-/* INT8-ConvRot linear on pre-rotated input: y[M,N] = scale[n]*sum_k q[n,k]*xrot[m,k] + bias[n]. Shared-tiled x reuse. */
+/* INT8-ConvRot linear on pre-rotated input: y[M,N] = scale[n]*sum_k q[n,k]*xrot[m,k] + bias[n]. Shared-tiled x reuse.
+ * FD-Q21-W3b: scalar FALLBACK path — primary route is the cuBLASLt IMMA Tensor-Core GEMM in launch_convrot below. */
 static __global__ void k_convrot_linear_i8_f32(const float* __restrict__ xrot, const int8_t* __restrict__ qw,
                                                const float* __restrict__ scale, const float* __restrict__ bias,
                                                float* __restrict__ y, int M, int N, int K) {
@@ -377,36 +388,48 @@ static __global__ void k_rope_apply_f32(float* __restrict__ q, float* __restrict
     }
 }
 
-/* Full self-attention over all total_len control tokens per head. Grid=T blocks, blockDim=128. scores_row: [T*T] scratch. */
+/* Full self-attention over all total_len control tokens per head. Grid=T blocks, blockDim=128. scores_row: [T*T] scratch.
+ * FD-Q21-W3b warp-parallel score phase: warp w owns s == w (mod 4); each lane holds dims {l,l+32,l+64,l+96} of q & k so one
+ * score costs ONE warp shuffle-tree instead of a full block reduction (no per-score __syncthreads storms; zero-sync hot loop).
+ * Softmax & V-accumulation keep the ORIGINAL block-reduction formulae/order for numerical parity. */
 static __global__ void k_attention_f32(const float* __restrict__ q, const float* __restrict__ kb,
                                        const float* __restrict__ vb, float* __restrict__ attn_out,
                                        float* __restrict__ scores_row, int T, int prefix_len) {
     __shared__ float red[4];
     const int t = blockIdx.x;
-    const int d = threadIdx.x;                   /* head_dim lane (blockDim == kDH == 128) */
+    const int d = threadIdx.x;                   /* head_dim lane for softmax/output phases (blockDim == kDH == 128) */
+    const int lane = d & 31, warp = d >> 5;      /* score-phase mapping */
     const long long rowbase = (long long)t * kD;
+    const long long srow = (long long)t * T;
     const int slim = (t < prefix_len) ? t + 1 : T;   /* prefix tokens attend causally over themselves only */
+    const float qscale = rsqrtf((float)kDH);   /* 1/sqrt(head_dim) attention scaling */
     for (int h = 0; h < kHeads; ++h) {
         const int hb = h * kDH;
-        const float qd = q[rowbase + hb + d];
-        const float qscale = rsqrtf((float)kDH);   /* 1/sqrt(head_dim) attention scaling */
-        for (int s = 0; s < slim; ++s) {
-            const float kd = kb[(long long)s * kD + hb + d];
-            const float sc = block_sum_nw(qd * kd * qscale, red, 4);
-            if (d == 0) scores_row[(long long)t * T + s] = sc;
+        /* Phase A — scores: 4 warps interleave s values; ZERO barriers inside the loop. */
+        const float qd0 = q[rowbase + hb + lane] * qscale,       qd1 = q[rowbase + hb + lane + 32] * qscale,
+                    qd2 = q[rowbase + hb + lane + 64] * qscale,       qd3 = q[rowbase + hb + lane + 96] * qscale;
+        for (int s = warp; s < slim; s += 4) {
+            const long long sb = (long long)s * kD + hb;
+            float part = qd0 * kb[sb + lane] + qd1 * kb[sb + lane + 32]
+                       + qd2 * kb[sb + lane + 64] + qd3 * kb[sb + lane + 96];
+            part = warp_sum(part);          /* full-warp shuffle tree; trip count uniform per warp -> converged */
+            if (lane == 0) scores_row[srow + s] = part;
         }
-        __syncthreads();   /* every thread must see thread-0-written scores before reductions */
+        __syncthreads();   /* every thread must see all written scores before reductions and next-head stores */
+        /* Phase B — softmax: identical formulae & reduction order to the original scalar-score version. */
         float lm = -INFINITY;
-        for (int s = d; s < slim; s += 128) lm = fmaxf(lm, scores_row[(long long)t * T + s]);
+        for (int s = d; s < slim; s += 128) lm = fmaxf(lm, scores_row[srow + s]);
         const float mx = block_max_nw(lm, red, 4);
         float ls = 0.0f;
-        for (int s = d; s < slim; s += 128) ls += expf(scores_row[(long long)t * T + s] - mx);
+        for (int s = d; s < slim; s += 128) ls += expf(scores_row[srow + s] - mx);
         const float inv = 1.0f / block_sum_nw(ls, red, 4);
-        for (int s = d; s < slim; s += 128) scores_row[(long long)t * T + s] = expf(scores_row[(long long)t * T + s] - mx) * inv;
+        for (int s = d; s < slim; s += 128) scores_row[srow + s] = expf(scores_row[srow + s] - mx) * inv;
         __syncthreads();
+        /* Phase C — weighted V accumulation (thread-per-dim, sequential s: identical order to original). */
         float od = 0.0f;
-        for (int s = 0; s < slim; ++s) od += scores_row[(long long)t * T + s] * vb[(long long)s * kD + hb + d];
+        for (int s = 0; s < slim; ++s) od += scores_row[srow + s] * vb[(long long)s * kD + hb + d];
         attn_out[rowbase + hb + d] = od;
+        __syncthreads();   /* close head iteration: no phase-A store may overtake a phase-C straggler */
     }
 }
 
@@ -444,6 +467,16 @@ static __global__ void k_scaled_add_f32(float* __restrict__ dst, const float* __
 
 /* ============================== Opaque context ============================== */
 
+/* Cached cuBLASLt IMMA plan for one (M,N,K) shape: descriptors + heuristic-selected algo (host-side only, no VRAM). */
+struct FunCtrlLtPlan {
+    int M = 0, N = 0, K = 0;
+    bool ready  = false;   /* heuristic found an algo; descriptors valid */
+    bool failed = false;   /* permanently unusable shape (cached so we never re-query / retry-storm) */
+    cublasLtMatmulDesc_t   op = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    cublasLtMatmulAlgo_t   algo{};
+};
+
 struct FditQwen21FunCtrl {
     FditQwen21FunCtrlConfig cfg{};
     fdit::MappedFile st;                                        /* read-only mapping of the safetensors file */
@@ -471,6 +504,15 @@ struct FditQwen21FunCtrl {
     float *ws_scores = nullptr, *ws_cmod = nullptr, *ws_q = nullptr, *ws_k = nullptr, *ws_v = nullptr,
           *ws_attn = nullptr, *ws_ca = nullptr, *ws_cb = nullptr, *ws_gu = nullptr, *ws_swiglu = nullptr,
           *ws_rot = nullptr, *ws_out = nullptr;
+    int32_t* ws_gi32 = nullptr;                   /* W8A8 IMMA int32 accumulator scratch [T*kGUN] (256B-aligned base) */
+    float*   ws_sx   = nullptr;                   /* dynamic per-row activation scales [T]                          */
+    int8_t*  ws_qx   = nullptr;                   /* dynamically quantized rotated activations [T*kMLP] I8          */
+
+    /* Persistent cuBLASLt IMMA state: lazily created on first step_block, destroyed in free_internal (0 B VRAM leak). */
+    cublasLtHandle_t lt = nullptr;
+    void* lt_ws = nullptr;                        /* kLtWsBytes persistent workspace */
+    int   lt_state = 0;                           /* 0=untried 1=ready 2=unavailable -> scalar fallback forever */
+    std::vector<FunCtrlLtPlan> lt_plans;          /* host-side (M,N,K) plan/algo cache */
 };
 
 /* ============================== Host helpers ============================== */
@@ -486,6 +528,16 @@ static void free_internal(FditQwen21FunCtrl* ctx) {
     for (int8_t* p : ctx->d_block_arenas) if (p) cudaFree(p);
     for (float* p : ctx->d_block_scales) if (p) cudaFree(p);
     if (ctx->d_ws) cudaFree(ctx->d_ws);
+    /* FD-Q21-W3b: release persistent cuBLASLt handle/workspace/plan cache on EVERY path (0 B VRAM leak). */
+    for (FunCtrlLtPlan& pl : ctx->lt_plans) {
+        if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
+        if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
+        if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
+        if (pl.op) cublasLtMatmulDescDestroy(pl.op);
+    }
+    ctx->lt_plans.clear();
+    if (ctx->lt)    { cublasLtDestroy(ctx->lt); ctx->lt = nullptr; }
+    if (ctx->lt_ws) { cudaFree(ctx->lt_ws);     ctx->lt_ws = nullptr; }
     ctx->st.close_file();
     delete ctx;
 }
@@ -523,7 +575,10 @@ static int32_t stage_block_weights(FditQwen21FunCtrl* ctx, int b, int8_t* dst_w,
 
 static int32_t ensure_workspace(FditQwen21FunCtrl* ctx, int T) {
     const long long tf = (long long)T;
-    const long long need = tf * tf + tf * (9ll * kD + kGUN + kMLP);   /* scores + 9x4096 + gate_up + swiglu + rot/out sections */
+    const long long need_base = tf * tf + tf * (9ll * kD + kGUN + kMLP);   /* scores + 9x4096 + gate_up + swiglu + rot/out sections */
+    /* FD-Q21-W3b W8A8 IMMA tail: int32 accumulator [T*kGUN] + row scales [T] + quantized activations [T*kMLP] I8 (+align slack). */
+    const long long need_tail = tf * kGUN + tf + ((tf * (long long)kMLP + 3) / 4) + 256;
+    const long long need = need_base + need_tail;
     if (need <= 0 || need > (1ll << 40)) return FDIT_QWEN21_FUN_CTRL_ERR_ARG;
     /* Grow-only workspace; layout is T-dependent so pointers are re-based on every call. */
     if ((size_t)ctx->ws_floats_cap < (size_t)need || !ctx->d_ws) {
@@ -546,16 +601,152 @@ static int32_t ensure_workspace(FditQwen21FunCtrl* ctx, int T) {
     ctx->ws_gu     = ctx->d_ws + off; off += tf * kGUN;
     ctx->ws_swiglu = ctx->d_ws + off; off += tf * kMLP;
     ctx->ws_rot    = ctx->d_ws + off; off += tf * kD;   /* rotated copy of final c: after_proj input scratch */
-    ctx->ws_out    = ctx->d_ws + off;                   /* after_proj output scratch */
+    ctx->ws_out    = ctx->d_ws + off; off += tf * kD;   /* after_proj output scratch */
+    /* FD-Q21-W3b W8A8 IMMA tail sections; each start rounded to a 256-byte boundary so cuBLASLt sees fully aligned operands. */
+    off = (off + 63) & ~63LL;                            /* 64 floats == 256 bytes */
+    ctx->ws_gi32 = reinterpret_cast<int32_t*>(ctx->d_ws + off); off += tf * kGUN;                /* [T][kGUN] int32 accumulators (float slots == 4 B each!) */
+    off = (off + 63) & ~63LL;
+    ctx->ws_sx   = ctx->d_ws + off; off += tf;           /* [T] dynamic activation row scales */
+    off = (off + 63) & ~63LL;
+    ctx->ws_qx   = reinterpret_cast<int8_t*>(ctx->d_ws + off); off += (tf * (long long)kMLP + 3) / 4;   /* [T][<=kMLP] I8 activations */
     return FDIT_QWEN21_FUN_CTRL_OK;
 }
 
+/* ============================== FD-Q21-W3b: cuBLASLt IMMA INT8 Tensor-Core fast path ==============================
+ * All kernels below are static __global__ OUTSIDE any namespace and launched via cudaLaunchKernel only
+ * (no angle-bracket device stubs; nm -g export table stays at exactly the six FDIT_API symbols).
+ * STACK:0 LOCAL:0 oriented: shared-memory reductions / scalar registers only, no per-thread arrays. */
+
+/* Dynamic per-row symmetric INT8 quantization of the rotated FP32 activations.
+ * Repo FWHT-256 convention (fdit_convrot_fwht256.cu quant_i8_round): scale = max(|row|)/127 floored at 1e-30;
+ * q = clamp(rintf(v/scale), +-127); non-finite intermediates map to 0 so NaN/Inf rows can never poison sx. */
+static __global__ void k_quant_rows_i8_f32(const float* __restrict__ x, int8_t* __restrict__ qx,
+                                           float* __restrict__ sx, int K) {
+    __shared__ float red[8];                        /* blockDim.x == 256 -> 8 warps */
+    const int m = blockIdx.x;                       /* grid.x == M rows */
+    const float* xr = x + (long long)m * K;
+    float mx = 0.0f;
+    for (int k = threadIdx.x; k < K; k += blockDim.x) mx = fmaxf(mx, fabsf(xr[k]));
+    mx = block_max_nw(mx, red, (int)(blockDim.x >> 5));
+    float scale = fmaxf(mx * (1.0f / 127.0f), 1e-30f);
+    if (!isfinite(scale)) scale = 1e-30f;           /* graceful degradation: never store Inf/NaN scales */
+    if (threadIdx.x == 0) sx[m] = scale;
+    const float inv = 1.0f / scale;
+    int8_t* qr = qx + (long long)m * K;
+    for (int k = threadIdx.x; k < K; k += blockDim.x) {
+        float s = xr[k] * inv;
+        if (!isfinite(s)) s = 0.0f;                 /* mirrors quant_i8_round: never map NaN/Inf silently to -127 */
+        s = rintf(s);
+        s = fminf(fmaxf(s, -127.0f), 127.0f);
+        qr[k] = static_cast<int8_t>(static_cast<int>(s));
+    }
+}
+
+/* Fused dequant epilogue: y[m,n] = (float)acc_i32[m,n] * sx[m] * sw[n] (+ bias[n]). Exact ConvRot linear semantics in FP32. */
+static __global__ void k_dequant_i32_sb_f32(const int32_t* __restrict__ acc, float* __restrict__ y,
+                                            const float* __restrict__ sx, const float* __restrict__ sw,
+                                            const float* __restrict__ bias, int M, int N) {
+    const long long total = (long long)M * (long long)N;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long)gridDim.x * blockDim.x) {
+        const int m = (int)(i / N), n = (int)(i % N);
+        const float r = static_cast<float>(acc[i]) * (sx[m] * sw[n]);
+        y[i] = bias ? r + bias[n] : r;
+    }
+}
+
+/* Lazily create the persistent cublasLtHandle_t + workspace inside the ctx. Failure is permanent -> scalar fallback. */
+static bool fc_ensure_lt(FditQwen21FunCtrl* ctx) {
+    if (ctx->lt_state == 1) return true;
+    if (ctx->lt_state == 2) return false;
+    if (cublasLtCreate(&ctx->lt) != CUBLAS_STATUS_SUCCESS || !ctx->lt) { ctx->lt = nullptr; ctx->lt_state = 2; return false; }
+    void* p = nullptr;
+    if (cudaMalloc(&p, kLtWsBytes) != cudaSuccess) {
+        cublasLtDestroy(ctx->lt); ctx->lt = nullptr; ctx->lt_state = 2; return false;
+    }
+    ctx->lt_ws = p;
+    ctx->lt_state = 1;
+    return true;
+}
+
+/* Find-or-create the cached IMMA plan for one (M,N,K). Row-major Y[M,N] = X[M,K] @ W[N,K]^T realized exactly as in
+ * fdit_flux3_ops.cu: col-major Y[N,M] = W^T[N,K](OP_T over I8 K x N ld K) @ X[K,M](OP_N over I8 K x M ld K), C/D I32 N x M ld N,
+ * CUBLAS_COMPUTE_32I with R_32I scalars (int32 alpha/beta). Host-side only; destroyed in free_internal. */
+static FunCtrlLtPlan* fc_lt_find_or_create_plan(FditQwen21FunCtrl* ctx, int M, int N, int K) {
+    for (FunCtrlLtPlan& pl : ctx->lt_plans) {
+        if (pl.M == M && pl.N == N && pl.K == K) return pl.ready ? &pl : nullptr;
+    }
+    if ((int)ctx->lt_plans.size() >= kLtPlanCap) return nullptr;   /* cache full: unseen shapes take the scalar path */
+    FunCtrlLtPlan pl; pl.M = M; pl.N = N; pl.K = K;
+    cublasOperation_t op_t = CUBLAS_OP_T, op_n = CUBLAS_OP_N;
+    cublasStatus_t st = cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32I, CUDA_R_32I);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t));
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n));
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_8I, K, N, K);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&pl.lb, CUDA_R_8I, K, M, K);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&pl.lc, CUDA_R_32I, N, M, N);
+    if (st == CUBLAS_STATUS_SUCCESS) {
+        cublasLtMatmulPreference_t pref = nullptr;
+        st = cublasLtMatmulPreferenceCreate(&pref);
+        if (st == CUBLAS_STATUS_SUCCESS) {
+            size_t wsb = kLtWsBytes;
+            st = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsb, sizeof(wsb));
+        }
+        cublasLtMatmulHeuristicResult_t res{};
+        int n_ret = 0;
+        if (st == CUBLAS_STATUS_SUCCESS)
+            st = cublasLtMatmulAlgoGetHeuristic(ctx->lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 1, &res, &n_ret);
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (st == CUBLAS_STATUS_SUCCESS && n_ret > 0) { pl.algo = res.algo; pl.ready = true; }
+    }
+    if (!pl.ready) {   /* release partial descriptors; cache the failure so we never re-query a dead shape */
+        if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
+        if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
+        if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
+        if (pl.op) cublasLtMatmulDescDestroy(pl.op);
+        pl.op = nullptr; pl.la = nullptr; pl.lb = nullptr; pl.lc = nullptr;
+        pl.failed = true;
+    }
+    ctx->lt_plans.push_back(pl);   /* ownership of descriptors transfers to the cache on success */
+    FunCtrlLtPlan* out = &ctx->lt_plans.back();
+    return out->ready ? out : nullptr;
+}
+
 /* Launch helpers: stream-aware and cudaLaunchKernel-based (no angle-bracket device stubs; export table stays at six FDIT_API symbols). */
-static void launch_convrot(const float* xrot, const int8_t* qw, const float* scale, const float* bias,
-                           float* y, int M, int N, int K, cudaStream_t stream) {
+static void launch_convrot_scalar(const float* xrot, const int8_t* qw, const float* scale, const float* bias,
+                                  float* y, int M, int N, int K, cudaStream_t stream) {
     dim3 grid((unsigned)((N + 127) / 128), (unsigned)((M + 3) / 4));
     void* ar[] = { (void*)&xrot, (void*)&qw, (void*)&scale, (void*)&bias, (void*)&y, (void*)&M, (void*)&N, (void*)&K };
     cudaLaunchKernel((const void*)k_convrot_linear_i8_f32, grid, dim3(128, 4), ar, 0u, stream);
+}
+
+/* INT8-ConvRot linear y[M,N] = sw[n]*sum_k qw[n,k]*xrot[m,k] + bias[n] on the Regular H_4^4/16-rotated activations.
+ * Fast path: dynamic per-row INT8 activation quant -> cuBLASLt IMMA Tensor-Core GEMM (exact int32 accumulation)
+ * -> fused FP32 dequant y = acc*sx[m]*sw[n] (+bias). Any cuBLASLt hiccup falls back to the exact scalar kernel. */
+static void launch_convrot(FditQwen21FunCtrl* ctx, const float* xrot, const int8_t* qw, const float* scale,
+                           const float* bias, float* y, int M, int N, int K, cudaStream_t stream) {
+    if (ctx && fc_ensure_lt(ctx)) {
+        if (FunCtrlLtPlan* pl = fc_lt_find_or_create_plan(ctx, M, N, K)) {
+            {
+                const float* q0 = xrot; int8_t* q1 = ctx->ws_qx; float* q2 = ctx->ws_sx; int q3 = K;
+                void* ar[] = { &q0, &q1, &q2, &q3 };
+                cudaLaunchKernel((const void*)k_quant_rows_i8_f32, dim3((unsigned)M), dim3(256), ar, 0u, stream);
+            }
+            int32_t alpha = 1, beta = 0;   /* R_32I scalars per CUBLAS_COMPUTE_32I desc (fdit_flux3_ops.cu pattern) */
+            cublasStatus_t st = cublasLtMatmul(ctx->lt, pl->op, &alpha, qw, pl->la, ctx->ws_qx, pl->lb, &beta,
+                                               ctx->ws_gi32, pl->lc, ctx->ws_gi32, pl->lc, &pl->algo,
+                                               ctx->lt_ws, kLtWsBytes, stream);
+            if (st == CUBLAS_STATUS_SUCCESS) {
+                const int32_t* a0 = ctx->ws_gi32; float* a1 = y; const float* a2 = ctx->ws_sx;
+                const float* a3 = scale; const float* a4 = bias; int a5 = M; int a6 = N;
+                void* ar[] = { &a0, &a1, &a2, &a3, &a4, &a5, &a6 };
+                cudaLaunchKernel((const void*)k_dequant_i32_sb_f32, grid_for((long long)M * (long long)N), dim3(256), ar, 0u, stream);
+                return;
+            }
+            pl->ready = false; pl->failed = true;   /* stop retrying this shape; the scalar fallback below is the exact legacy path */
+        }
+    }
+    launch_convrot_scalar(xrot, qw, scale, bias, y, M, N, K, stream);
 }
 static void launch_fwht(float* x, int M, int K, cudaStream_t stream) {  /* K multiple of 256 */
     void* ar[] = { (void*)&x, (void*)&K };      /* kernel signature is (x, K): M is carried by gridDim.x */
@@ -800,7 +991,7 @@ FDIT_API int32_t fdit_qwen21_fun_ctrl_step_block_f32(
             }
         }
         launch_fwht(c_state_dev, T, kD, stream);                            /* rotate for before_proj ConvRot */
-        launch_convrot(c_state_dev, aw + kSlotOff[S_BEFORE], asc + kScaleOff[S_BEFORE], bef_b, ctx->ws_ca, T, kD, kD, stream);
+        launch_convrot(ctx, c_state_dev, aw + kSlotOff[S_BEFORE], asc + kScaleOff[S_BEFORE], bef_b, ctx->ws_ca, T, kD, kD, stream);
         if (cudaMemcpyAsync(c_state_dev, ctx->ws_ca, TD * sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
             return FDIT_QWEN21_FUN_CTRL_ERR_CUDA;
         {
@@ -817,9 +1008,9 @@ FDIT_API int32_t fdit_qwen21_fun_ctrl_step_block_f32(
         cudaLaunchKernel((const void*)k_ln_modulate_f32, dim3((unsigned)T), dim3(256), ar, 0u, stream);
     }
     launch_fwht(ctx->ws_cmod, T, kD, stream);
-    launch_convrot(ctx->ws_cmod, aw + kSlotOff[S_Q], asc + kScaleOff[S_Q], nullptr, ctx->ws_q, T, kD, kD, stream);
-    launch_convrot(ctx->ws_cmod, aw + kSlotOff[S_K], asc + kScaleOff[S_K], nullptr, ctx->ws_k, T, kD, kD, stream);
-    launch_convrot(ctx->ws_cmod, aw + kSlotOff[S_V], asc + kScaleOff[S_V], nullptr, ctx->ws_v, T, kD, kD, stream);
+    launch_convrot(ctx, ctx->ws_cmod, aw + kSlotOff[S_Q], asc + kScaleOff[S_Q], nullptr, ctx->ws_q, T, kD, kD, stream);
+    launch_convrot(ctx, ctx->ws_cmod, aw + kSlotOff[S_K], asc + kScaleOff[S_K], nullptr, ctx->ws_k, T, kD, kD, stream);
+    launch_convrot(ctx, ctx->ws_cmod, aw + kSlotOff[S_V], asc + kScaleOff[S_V], nullptr, ctx->ws_v, T, kD, kD, stream);
     /* QK-RMSNorm (per-head norm_q/norm_k [128]) then consecutive-pair RoPE (shared across 32 heads). */
     {
         float* xq = ctx->ws_q; const float* wq = nq;
@@ -840,7 +1031,7 @@ FDIT_API int32_t fdit_qwen21_fun_ctrl_step_block_f32(
         cudaLaunchKernel((const void*)k_attention_f32, dim3((unsigned)T), dim3(kDH), ar, 0u, stream);
     }
     launch_fwht(ctx->ws_attn, T, kD, stream);
-    launch_convrot(ctx->ws_attn, aw + kSlotOff[S_O], asc + kScaleOff[S_O], nullptr, ctx->ws_swiglu /* attn_proj scratch */, T, kD, kD, stream);
+    launch_convrot(ctx, ctx->ws_attn, aw + kSlotOff[S_O], asc + kScaleOff[S_O], nullptr, ctx->ws_swiglu /* attn_proj scratch */, T, kD, kD, stream);
     if (cudaMemcpyAsync(ctx->ws_ca /* c base copy */, c_state_dev, TD * sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
         return FDIT_QWEN21_FUN_CTRL_ERR_CUDA;
     {   /* residual direction fixed: c_new = c + tanh(gate_msa)*attn_proj (gated addend is the BRANCH) */
@@ -855,14 +1046,14 @@ FDIT_API int32_t fdit_qwen21_fun_ctrl_step_block_f32(
         cudaLaunchKernel((const void*)k_ln_modulate_f32, dim3((unsigned)T), dim3(256), ar, 0u, stream);
     }
     launch_fwht(ctx->ws_cmod, T, kD, stream);
-    launch_convrot(ctx->ws_cmod, aw + kSlotOff[S_GU], asc + kScaleOff[S_GU], nullptr, ctx->ws_gu, T, kGUN, kD, stream);
+    launch_convrot(ctx, ctx->ws_cmod, aw + kSlotOff[S_GU], asc + kScaleOff[S_GU], nullptr, ctx->ws_gu, T, kGUN, kD, stream);
     {
         const float* gu = ctx->ws_gu; float* sw = ctx->ws_swiglu /* reuse: attn proj consumed */; int TT = T;
         void* ar[] = { &gu, &sw, &TT };
         cudaLaunchKernel((const void*)k_swiglu_f32, grid_for((long long)T * kMLP), dim3(256), ar, 0u, stream);
     }
     launch_fwht(ctx->ws_swiglu, T, kMLP, stream);
-    launch_convrot(ctx->ws_swiglu, aw + kSlotOff[S_OUT], asc + kScaleOff[S_OUT], nullptr, ctx->ws_cb /* mlp proj */, T, kD, kMLP, stream);
+    launch_convrot(ctx, ctx->ws_swiglu, aw + kSlotOff[S_OUT], asc + kScaleOff[S_OUT], nullptr, ctx->ws_cb /* mlp proj */, T, kD, kMLP, stream);
     {   /* final c_new accumulated in ws_ca; committed BEFORE any rotation (never mutate committed state) */
         float* dst = ctx->ws_ca; const float* br = ctx->ws_cb; const float* mb = mod_rows_dev + 5 * kD; int rs = 6 * kD; int TT = T;
         void* ar[] = { &dst, &br, &mb, &rs, &TT };
@@ -874,7 +1065,7 @@ FDIT_API int32_t fdit_qwen21_fun_ctrl_step_block_f32(
     if (cudaMemcpyAsync(ctx->ws_rot, ctx->ws_ca, TD * sizeof(float), cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
         return FDIT_QWEN21_FUN_CTRL_ERR_CUDA;
     launch_fwht(ctx->ws_rot, T, kD, stream);
-    launch_convrot(ctx->ws_rot, aw + kSlotOff[S_AFTER], asc + kScaleOff[S_AFTER], aft_b, ctx->ws_out, T, kD, kD, stream);
+    launch_convrot(ctx, ctx->ws_rot, aw + kSlotOff[S_AFTER], asc + kScaleOff[S_AFTER], aft_b, ctx->ws_out, T, kD, kD, stream);
     {
         float* dst = x_inout_dev; const float* srcp = ctx->ws_out; float st = ctx->cfg.strength; long long tot = TD;
         void* ar[] = { &dst, &srcp, &st, &tot };
