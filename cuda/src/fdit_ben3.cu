@@ -14,7 +14,7 @@
  * classifier_head argmax best-hypothesis selection -> mask_head sigmoid).
  *
  * Semantics verified bit-faithfully against the CPU fp32 reference of
- * /home/kari/.cache/ferrite-dit/ben3_ref/repo/src/ben3/model.py (FeatureFusionBlock /
+ * $HOME/.cache/ferrite-dit/ben3_ref/repo/src/ben3/model.py (FeatureFusionBlock /
  * ResidualConvUnit residual order exactly as the repo implements it), reproducing the
  * recorded reference aux logits [1.7875359, 1.5068380, 1.6736002] and gt_alpha exactly.
  * Taps: hidden_states [2,5,8,11] = outputs AFTER encoder.layer.{1,4,7,10} (un-normed);
@@ -220,6 +220,17 @@ static inline bool ben3_conv3x3_co64_off() {
     return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
 }
 
+/* FD-W28d runtime opt-out: FDIT_BEN3_VIT_FUSED_OFF set to any non-empty value
+ * other than "0" keeps the untouched legacy per-op ViT loop (k_ln + 3 separate
+ * Q/K/V GEMMs + k_rope x2 + k_resid_scale + k_ln + k_gelu) for honest ABBA
+ * benchmarking on one binary. FDIT_BEN3_FP32_EXACT=1 / FDIT_BEN3_PRECISION=
+ * fp32|tf32 bypass the fused path automatically because they disable use_bf16
+ * upstream in fdit_ben3_create. */
+static inline bool ben3_vit_fused_off() {
+    const char* env = std::getenv("FDIT_BEN3_VIT_FUSED_OFF");
+    return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
+}
+
 /* FD-W28a forward declaration: k_ben3_conv3x3_bf16 is a file-scope static __global__
  * defined OUTSIDE this anonymous namespace (right after it closes, beside k_attn /
  * k_attn_bf16) and is launched exclusively via cudaLaunchKernel inside conv_as_gemm
@@ -238,6 +249,23 @@ static __global__ void k_ben3_conv3x3_bf16(const float* __restrict__ src, const 
 static __global__ void k_ben3_conv3x3_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w3x3_bf16,
                                                 const float* __restrict__ bias, float* __restrict__ dst,
                                                 int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out);
+
+/* FD-W28d forward declarations: the four fused-ViT kernels are file-scope static
+ * __global__ defined OUTSIDE this anonymous namespace (right beside
+ * k_ben3_conv3x3_bf16_co64) and are launched exclusively via cudaLaunchKernel
+ * inside infer_core and through the four extern "C" hidden+weak bridge launchers
+ * ben3_w28d_*_launch (NM_GLOBAL_CLEAN: nm -g never shows k_ln_to_bf16,
+ * k_resid_scale_ln_bf16, k_qkv_split_rope, k_gelu_to_bf16 or ben3_w28d_*). */
+static __global__ void k_ln_to_bf16(const float* __restrict__ src, const float* __restrict__ w,
+                                    const float* __restrict__ b, __nv_bfloat16* __restrict__ dst_bf16, int T);
+static __global__ void k_resid_scale_ln_bf16(const float* __restrict__ res, const float* __restrict__ act,
+                                             const float* __restrict__ lam, const float* __restrict__ nw,
+                                             const float* __restrict__ nb, float* __restrict__ x_out,
+                                             __nv_bfloat16* __restrict__ ln_bf16, int T);
+static __global__ void k_qkv_split_rope(const float* __restrict__ qkv, float* __restrict__ qb,
+                                        float* __restrict__ kb, float* __restrict__ vb,
+                                        const float* __restrict__ cost, const float* __restrict__ sint, int T);
+static __global__ void k_gelu_to_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst_bf16, size_t n);
 
 namespace {
 
@@ -1018,8 +1046,11 @@ static void launch_resize(cudaStream_t st, const float* src, float* dst, int C, 
 /* Col-major view: C_cm[N,M] = W_cm[K,N]^T * A_cm[K,M].                */
 /* ------------------------------------------------------------------ */
 
-static int gemm_bias(FditBen3* h, cudaStream_t st, float* C, const float* Aact,
-                     const float* Wt, const float* bias, int M, int K, int N) {
+/* FD-W28d: shared {M,K,N} plan acquisition used by BOTH gemm_bias and the new
+ * gemm_bias_precast_bf16 helper (identical plan-builder logic verbatim: BF16
+ * CUDA_R_16BF layouts + FP32 bias epilogue when h->use_bf16, clean FP32/TF32
+ * fallback otherwise). Returns nullptr on layout/plan failure. */
+static const GemmPlan* get_gemm_plan(FditBen3* h, int M, int K, int N) {
     std::array<int, 3> key{{M, K, N}};
     auto it = h->plans.find(key);
     if (it == h->plans.end()) {
@@ -1033,7 +1064,7 @@ static int gemm_bias(FditBen3* h, cudaStream_t st, float* C, const float* Aact,
             if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
             if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
             if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
-            return FDIT_BEN3_ERR_CUDA;
+            return nullptr;
         }
         bool ok = false;
         if (want_bf16) {   /* FD-W26p: BF16 Tensor-Core plan (FP32 accumulate + FP32 bias epilogue) */
@@ -1051,18 +1082,46 @@ static int gemm_bias(FditBen3* h, cudaStream_t st, float* C, const float* Aact,
                 if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
                 if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
                 if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
-                return FDIT_BEN3_ERR_CUDA;
+                return nullptr;
             }
             if (!lt_make_plan(h, pl, /*bias_epilogue=*/true, /*transA=*/true)) {
                 cublasLtMatrixLayoutDestroy(pl.la); cublasLtMatrixLayoutDestroy(pl.lb);
                 cublasLtMatrixLayoutDestroy(pl.lc);
-                return FDIT_BEN3_ERR_CUDA;
+                return nullptr;
             }
         }
         pl.is_bf16 = want_bf16 && ok;
         it = h->plans.emplace(key, pl).first;
     }
-    const GemmPlan& pl = it->second;
+    return &it->second;
+}
+
+/* FD-W28d: precast BF16 GEMM -- the caller hands in an ALREADY-BF16 activation
+ * buffer (k_ln_to_bf16 / k_resid_scale_ln_bf16 / k_gelu_to_bf16 output), so ZERO
+ * k_f32_to_bf16 launch happens here. Shares the exact cached h->plans[{M,K,N}]
+ * BF16 cublasLtMatmul plan with gemm_bias (same CUDA_R_16BF layouts, same FP32
+ * bias epilogue via CUBLASLT_MATMUL_DESC_BIAS_POINTER) and passes the weights
+ * through w_bf16_of() O(1) arena arithmetic. Returns FDIT_BEN3_ERR_CUDA when the
+ * cached plan fell back to non-BF16 so infer_core can run the untouched legacy
+ * loop instead (on SM>=80 cuBLASLt BF16 always succeeds for the BEN3 shapes). */
+static int gemm_bias_precast_bf16(FditBen3* h, cudaStream_t st, float* C, const __nv_bfloat16* A_bf16,
+                                  const float* Wt, const float* bias, int M, int K, int N) {
+    const GemmPlan* plp = get_gemm_plan(h, M, K, N);
+    if (!plp || !plp->is_bf16) return FDIT_BEN3_ERR_CUDA;
+    const GemmPlan& pl = *plp;
+    cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
+    float alpha = 1.0f, beta = 0.0f;
+    const void* Wop = w_bf16_of(h, Wt);
+    cublasStatus_t s = cublasLtMatmul(h->lt, pl.op, &alpha, Wop, pl.la, A_bf16, pl.lb, &beta,
+                                      C, pl.lc, C, pl.lc, &pl.algo, h->lt_ws, h->lt_ws_bytes, st);
+    return (s == CUBLAS_STATUS_SUCCESS) ? FDIT_BEN3_OK : FDIT_BEN3_ERR_CUDA;
+}
+
+static int gemm_bias(FditBen3* h, cudaStream_t st, float* C, const float* Aact,
+                     const float* Wt, const float* bias, int M, int K, int N) {
+    const GemmPlan* plp = get_gemm_plan(h, M, K, N);
+    if (!plp) return FDIT_BEN3_ERR_CUDA;
+    const GemmPlan& pl = *plp;
     cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
     const void* Aop = Aact;
     const void* Wop = Wt;
@@ -1461,6 +1520,59 @@ static bool load_checkpoint(FditBen3* h, const char* path) {
         arena.insert(arena.end(), rep.begin(), rep.end());
     }
 
+    /* FD-W28d: load-time fused QKV weight & bias repack for the fused ViT path.
+     * For each encoder layer l = 0..kLayersRun-1 the three [kD,kD] projection
+     * weights are concatenated row-block-wise into ONE [3*kD,kD] tensor under
+     * "...attention.qkv#w" and the three biases (q_proj.bias, kD ZEROS because
+     * k_proj has NO bias, v_proj.bias) into ONE [3*kD] tensor under
+     * "...attention.qkv#b", so the fused QKV is a SINGLE [4101,768]x[768,2304]
+     * BF16 GEMM instead of three separate ones. The source pointers are copied
+     * BEFORE any arena mutation (arena.insert may reallocate arena.data(); the
+     * bias sources are re-derived after the weight insert for the same reason);
+     * the 8-float pad before EACH appended tensor keeps the arena_bf16 twin
+     * offset 16-byte aligned. Zero extra cudaMalloc/cudaFree: the repacked
+     * floats live inside the single arena buffer (and its BF16 twin). The
+     * existing q_proj/k_proj/v_proj entries stay untouched so
+     * FDIT_BEN3_VIT_FUSED_OFF=1 and the FP32/TF32 paths work identically. */
+    for (int l = 0; l < kLayersRun; ++l) {
+        const std::string lp = "encoder.layer." + std::to_string(l) + ".attention.";
+        size_t off_q = SIZE_MAX, off_k = SIZE_MAX, off_v = SIZE_MAX;
+        size_t off_qb = SIZE_MAX, off_vb = SIZE_MAX;
+        for (const auto& kv : offsets) {
+            if (kv.second == lp + "q_proj.weight") off_q = kv.first;
+            else if (kv.second == lp + "k_proj.weight") off_k = kv.first;
+            else if (kv.second == lp + "v_proj.weight") off_v = kv.first;
+            else if (kv.second == lp + "q_proj.bias") off_qb = kv.first;
+            else if (kv.second == lp + "v_proj.bias") off_vb = kv.first;
+        }
+        if (off_q == SIZE_MAX || off_k == SIZE_MAX || off_v == SIZE_MAX ||
+            off_qb == SIZE_MAX || off_vb == SIZE_MAX) { mf.close_file(); return false; }   /* source tensor missing -> hard fail */
+        std::vector<float> rep_w((size_t)3 * kD * kD);
+        const float* srcq = arena.data() + off_q;                   /* no arena mutation until copy done */
+        const float* srck = arena.data() + off_k;
+        const float* srcv = arena.data() + off_v;
+        for (int i = 0; i < kD * kD; ++i) {
+            rep_w[i]                            = srcq[i];
+            rep_w[(size_t)kD * kD + i]           = srck[i];
+            rep_w[(size_t)2 * kD * kD + i]       = srcv[i];
+        }
+        while ((arena.size() & 7u) != 0u) arena.push_back(0.0f);   /* 16B-aligned arena_bf16 twin offset */
+        offsets.emplace_back(arena.size(), lp + "qkv#w");
+        arena.insert(arena.end(), rep_w.begin(), rep_w.end());
+
+        std::vector<float> rep_b((size_t)3 * kD);
+        const float* srcqb = arena.data() + off_qb;                 /* re-derived AFTER the weight insert */
+        const float* srcvb = arena.data() + off_vb;
+        for (int i = 0; i < kD; ++i) {
+            rep_b[i]              = srcqb[i];
+            rep_b[kD + i]         = 0.0f;                           /* k_proj has NO bias */
+            rep_b[2 * kD + i]     = srcvb[i];
+        }
+        while ((arena.size() & 7u) != 0u) arena.push_back(0.0f);   /* 16B-aligned arena_bf16 twin offset */
+        offsets.emplace_back(arena.size(), lp + "qkv#b");
+        arena.insert(arena.end(), rep_b.begin(), rep_b.end());
+    }
+
     /* Exact-erf RoPE tables: two [P][64] tile(2)-materialized cos/sin tables appended to the arena. */
     size_t rope_cos_off = arena.size();
     auto build_rope = [&](bool is_sin) {
@@ -1566,6 +1678,25 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
     const float* rsin = h->w.at("__rope_sin");
     const float* zeros = h->w.at("__zeros");
 
+    /* FD-W28d fused ViT path: S_ACT_BF16 holds the BF16 LayerNorm activations
+     * for the WHOLE encoder (the slot is already used by gemm_bias / dn_proj,
+     * so ensuring it once here costs ZERO extra VRAM), and S_UP (upb, size
+     * kT * kMlp >= kT * 3*kD) doubles as the fused [T,3*kD] QKV output buffer
+     * during the attention half. The three fused-GEMM plan keys are probed up
+     * front: if cuBLASLt ever falls back to a non-BF16 plan, the untouched
+     * legacy ViT loop runs instead. */
+    __nv_bfloat16* actb = nullptr;
+    bool fused_vit = h->use_bf16 && !ben3_vit_fused_off();
+    if (fused_vit) {
+        actb = (__nv_bfloat16*)h->ensure(S_ACT_BF16, (size_t)kT * kMlp * sizeof(__nv_bfloat16));
+        if (!actb) return FDIT_BEN3_ERR_OOM;
+        static const int fkeys[3][3] = {{kT, kD, 3 * kD}, {kT, kD, kMlp}, {kT, kMlp, kD}};
+        for (int i = 0; i < 3 && fused_vit; ++i) {
+            const GemmPlan* plp = get_gemm_plan(h, fkeys[i][0], fkeys[i][1], fkeys[i][2]);
+            if (!plp || !plp->is_bf16) fused_vit = false;
+        }
+    }
+
     /* ---- Preprocessing + patch embed + prefix tokens ---- */
     k_pre<<<((size_t)3 * kImg * kImg + 255) / 256, 256, 0, st>>>(d_rgb_hwc, w, hgt, img, srgb);
     k_im2col<<<((size_t)kP * kD + 255) / 256, 256, 0, st>>>(img, patches);
@@ -1577,6 +1708,84 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
     static const int tap_at[4] = {1, 4, 7, 10};   /* hidden_states [2,5,8,11] taps */
     float* x_cur = xa;
     float* x_alt = xb;
+    if (fused_vit) {
+        /* ---- FD-W28d fused ViT loop: 4 fused kernels + 3 precast BF16 GEMMs
+         * per layer replace the legacy k_ln / 3x QKV GEMM / 2x k_rope /
+         * k_resid_scale+k_ln / k_gelu ladder (187 -> ~90 launches over the 11
+         * layers and ~2.0 GB of redundant FP32<->BF16 DRAM round-trips gone). */
+        for (int l = 0; l < kLayersRun; ++l) {
+            const std::string p = "encoder.layer." + std::to_string(l) + ".";
+            const float* n1w  = h->w.at((p + "norm1.weight").c_str());
+            const float* n1b  = h->w.at((p + "norm1.bias").c_str());
+            const float* qkvw = h->w.at((p + "attention.qkv#w").c_str());
+            const float* qkvb = h->w.at((p + "attention.qkv#b").c_str());
+            const float* ow_  = h->w.at((p + "attention.o_proj.weight").c_str());
+            const float* ob_b = h->w.at((p + "attention.o_proj.bias").c_str());
+            const float* lam1 = h->w.at((p + "layer_scale1.lambda1").c_str());
+            const float* n2w  = h->w.at((p + "norm2.weight").c_str());
+            const float* n2b  = h->w.at((p + "norm2.bias").c_str());
+            const float* upw  = h->w.at((p + "mlp.up_proj.weight").c_str());
+            const float* upb_b = h->w.at((p + "mlp.up_proj.bias").c_str());
+            const float* dnw  = h->w.at((p + "mlp.down_proj.weight").c_str());
+            const float* dnb  = h->w.at((p + "mlp.down_proj.bias").c_str());
+            const float* lam2 = h->w.at((p + "layer_scale2.lambda1").c_str());
+            int t_arg = kT;
+
+            /* 1. fused LayerNorm -> BF16 activations straight into actb. */
+            {
+                void* args[] = {(void*)&x_cur, (void*)&n1w, (void*)&n1b, (void*)&actb, (void*)&t_arg};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ln_to_bf16), dim3(kT), dim3(128), args, 0, st);
+            }
+            /* 2. fused QKV GEMM [4101,768]x[768,2304] into upb (S_UP reuse). */
+            rc = gemm_bias_precast_bf16(h, st, upb, actb, qkvw, qkvb, kT, kD, 3 * kD);   if (rc) return rc;
+            /* 3. split Q/K/V + exact 2D RoPE on patch tokens in ONE pass. */
+            {
+                void* args[] = {(void*)&upb, (void*)&qb, (void*)&kb, (void*)&vb,
+                                (void*)&rcos, (void*)&rsin, (void*)&t_arg};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_qkv_split_rope), dim3(kT), dim3(384), args, 0, st);
+            }
+            /* 4. BF16 FlashAttention-2 -> ob (unchanged kernel). */
+            {
+                int t_arg2 = kT;
+                const void* args[] = {&qb, &kb, &vb, &ob, &t_arg2};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn_bf16), dim3((kT + 63) / 64, kHeads), dim3(128),
+                                       const_cast<void**>(args), 0, st);
+            }
+            /* 5. o_proj (gemm_bias casts ob into S_ACT_BF16 internally; actb is
+             * dead here -- its qkv input was consumed by step 3). */
+            rc = gemm_bias(h, st, ln, ob, ow_, ob_b, kT, kD, kD);                          if (rc) return rc;
+            /* 6. fused residual-add + layer-scale + LayerNorm -> x_alt AND actb. */
+            {
+                void* args[] = {(void*)&x_cur, (void*)&ln, (void*)&lam1,
+                                (void*)&n2w, (void*)&n2b, (void*)&x_alt, (void*)&actb, (void*)&t_arg};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resid_scale_ln_bf16), dim3(kT), dim3(128), args, 0, st);
+            }
+            /* 7. up_proj precast BF16 GEMM [4101,768]x[768,3072] into upb. */
+            rc = gemm_bias_precast_bf16(h, st, upb, actb, upw, upb_b, kT, kD, kMlp);       if (rc) return rc;
+            /* 8. exact erf GELU with direct BF16 rounding upb -> actb. */
+            {
+                size_t n_gelu = (size_t)kT * kMlp;
+                int blocks_gelu = (int)((n_gelu + 255) / 256);
+                if (blocks_gelu > 65535) blocks_gelu = 65535;          /* grid-stride loop covers the rest */
+                void* args[] = {(void*)&upb, (void*)&actb, (void*)&n_gelu};
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_gelu_to_bf16), dim3(blocks_gelu), dim3(256), args, 0, st);
+            }
+            /* 9. down_proj precast BF16 GEMM [4101,3072]x[3072,768] into ln. */
+            rc = gemm_bias_precast_bf16(h, st, ln, actb, dnw, dnb, kT, kMlp, kD);          if (rc) return rc;
+            /* 10. residual add: x_cur = x_alt + mlp_out * lam2. */
+            {
+                size_t n_res = (size_t)kT * kD;
+                int blocks_res = (int)((n_res + 255) / 256);
+                k_resid_scale<<<blocks_res, 256, 0, st>>>(x_alt, ln, lam2, x_cur, n_res);
+            }
+            /* 11. existing tap copy (hidden_states [2,5,8,11] taps). */
+            for (int ti = 0; ti < 4; ++ti) {
+                if (l == tap_at[ti]) {
+                    k_tap_copy<<<((size_t)kP * kD + 255) / 256, 256, 0, st>>>(x_cur, taps[ti]);
+                }
+            }
+        }
+    } else {
     for (int l = 0; l < kLayersRun; ++l) {
         const std::string p = "encoder.layer." + std::to_string(l) + ".";
         const float* n1w = h->w.at((p + "norm1.weight").c_str());
@@ -1644,6 +1853,7 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
                 k_tap_copy<<<((size_t)kP * kD + 255) / 256, 256, 0, st>>>(x_cur, taps[ti]);
             }
         }
+    }
     }
 
     /* ---- DPT head: projects -> resize layers -> layer*_rn -> refinenets ---- */
@@ -2281,6 +2491,142 @@ k_ben3_conv3x3_bf16_co64(const float* __restrict__ src, const __nv_bfloat16* __r
 #endif
 }
 
+/* ------------------------------------------------------------------ */
+/* FD-W28d fused BEN3 DINOv3 ViT kernels -- file-scope static __global__ */
+/* OUTSIDE the anonymous namespace (right beside k_ben3_conv3x3_bf16_co64)   
+/* so nm -g never leaks them; launched exclusively via cudaLaunchKernel    
+/* inside infer_core and through the four ben3_w28d_*_launch bridges.      
+/* All four are STACK:0 / LOCAL:0 on BOTH sm_80 and sm_120.                 */
+/* ------------------------------------------------------------------ */
+
+/* LayerNorm over one token row of kD=768 writing __float2bfloat16(...) directly
+ * into the BF16 destination: EXACT same SMEM staging + warp-reduction math as
+ * k_ln (eps = kLnEps, biased variance), one block of 128 threads per row. */
+static __global__ void k_ln_to_bf16(const float* __restrict__ src, const float* __restrict__ w,
+                                    const float* __restrict__ b, __nv_bfloat16* __restrict__ dst_bf16, int T) {
+    int row = blockIdx.x;
+    if (row >= T) return;                          /* uniform across block */
+    int tid = threadIdx.x;                         /* blockDim.x == 128 */
+    int wid = tid >> 5, lane = tid & 31;
+    const float* s = src + (size_t)row * kD;
+    __shared__ float sRow[kD];
+    __shared__ float sWarp[4];
+
+    float sum = 0.0f;
+    for (int d = tid; d < kD; d += 128) { float x = s[d]; sRow[d] = x; sum += x; }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+    if (lane == 0) sWarp[wid] = sum;
+    __syncthreads();
+    float total = sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3];
+    float mean = total / (float)kD;
+    __syncthreads();                               /* all reads of sWarp done */
+
+    float v = 0.0f;
+    for (int d = tid; d < kD; d += 128) { float t = sRow[d] - mean; v += t * t; }
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    if (lane == 0) sWarp[wid] = v;
+    __syncthreads();
+    float tv = sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3];
+    float rstd = rsqrtf(tv / (float)kD + kLnEps);
+
+    for (int d = tid; d < kD; d += 128)
+        dst_bf16[(size_t)row * kD + d] = __float2bfloat16((sRow[d] - mean) * rstd * w[d] + b[d]);
+}
+
+/* Fused residual-add + layer-scale + LayerNorm -> BF16: in the FIRST pass over
+ * d computes x = res[row*kD+d] + act[row*kD+d] * lam[d], stores it into BOTH
+ * x_out (FP32, exact) and the SMEM row, then runs the exact k_ln mean/rstd
+ * reduction and writes __float2bfloat16((x - mean) * rstd * nw[d] + nb[d]) into
+ * ln_bf16. One block of 128 threads per token row. */
+static __global__ void k_resid_scale_ln_bf16(const float* __restrict__ res, const float* __restrict__ act,
+                                             const float* __restrict__ lam, const float* __restrict__ nw,
+                                             const float* __restrict__ nb, float* __restrict__ x_out,
+                                             __nv_bfloat16* __restrict__ ln_bf16, int T) {
+    int row = blockIdx.x;
+    if (row >= T) return;                          /* uniform across block */
+    int tid = threadIdx.x;                         /* blockDim.x == 128 */
+    int wid = tid >> 5, lane = tid & 31;
+    const float* rp = res + (size_t)row * kD;
+    const float* ap = act + (size_t)row * kD;
+    float* xo = x_out + (size_t)row * kD;
+    __shared__ float sRow[kD];
+    __shared__ float sWarp[4];
+
+    float sum = 0.0f;
+    for (int d = tid; d < kD; d += 128) {
+        float x = rp[d] + ap[d] * lam[d];
+        xo[d] = x;
+        sRow[d] = x;
+        sum += x;
+    }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+    if (lane == 0) sWarp[wid] = sum;
+    __syncthreads();
+    float total = sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3];
+    float mean = total / (float)kD;
+    __syncthreads();                               /* all reads of sWarp done */
+
+    float v = 0.0f;
+    for (int d = tid; d < kD; d += 128) { float t = sRow[d] - mean; v += t * t; }
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    if (lane == 0) sWarp[wid] = v;
+    __syncthreads();
+    float tv = sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3];
+    float rstd = rsqrtf(tv / (float)kD + kLnEps);
+
+    for (int d = tid; d < kD; d += 128)
+        ln_bf16[(size_t)row * kD + d] = __float2bfloat16((sRow[d] - mean) * rstd * nw[d] + nb[d]);
+}
+
+/* Split the fused [T,3*kD] QKV row into qb/kb/vb AND apply the exact 2D RoPE on
+ * patch tokens in ONE pass. Grid dim3(T), block dim3(384) = 12 heads x 32
+ * half-dim pairs with ZERO integer divisions/modulos in the hot loop
+ * (h = tid >> 5, j = tid & 31). Prefix tokens t < 5 stay unrotated; patch
+ * tokens t >= 5 (p = t - 5) rotate with cost/sint[p*kHd + j] loaded ONCE. */
+static __global__ void k_qkv_split_rope(const float* __restrict__ qkv, float* __restrict__ qb,
+                                        float* __restrict__ kb, float* __restrict__ vb,
+                                        const float* __restrict__ cost, const float* __restrict__ sint, int T) {
+    int t = blockIdx.x;
+    if (t >= T) return;                            /* uniform across block */
+    int tid = threadIdx.x;                         /* blockDim.x == 384 */
+    const int h = tid >> 5;                        /* head 0..11          */
+    const int j = tid & 31;                        /* half-dim pair 0..31 */
+    const float* row = qkv + (size_t)t * (3 * kD);
+    const size_t hb = (size_t)h * kHd;             /* kHd == 64 */
+    const float q0 = row[hb + j],          q1 = row[hb + j + 32];
+    const float k0 = row[kD + hb + j],     k1 = row[kD + hb + j + 32];
+    const float v0 = row[2 * kD + hb + j], v1 = row[2 * kD + hb + j + 32];
+    const size_t ob = (size_t)t * kD + hb;
+    vb[ob + j]      = v0;
+    vb[ob + j + 32] = v1;
+    if (t < 5) {                                   /* prefix tokens: unrotated */
+        qb[ob + j]      = q0;
+        qb[ob + j + 32] = q1;
+        kb[ob + j]      = k0;
+        kb[ob + j + 32] = k1;
+        return;
+    }
+    const int p = t - 5;
+    const float c = cost[(size_t)p * kHd + j];
+    const float s = sint[(size_t)p * kHd + j];
+    qb[ob + j]      = q0 * c - q1 * s;
+    qb[ob + j + 32] = q1 * c + q0 * s;
+    kb[ob + j]      = k0 * c - k1 * s;
+    kb[ob + j + 32] = k1 * c + k0 * s;
+}
+
+/* Exact erf GELU with direct BF16 rounding: grid-stride loop over n elements,
+ * g = 0.5*v*(1+erf(v/sqrt(2))) computed in FP32 then __float2bfloat16(g).
+ * Replaces the FP32-in-place k_gelu + the separate dn_proj activation cast. */
+static __global__ void k_gelu_to_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst_bf16, size_t n) {
+    for (size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x; idx < n;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        const float v = src[idx];
+        const float g = 0.5f * v * (1.0f + erff(v * 0.7071067811865475244f));
+        dst_bf16[idx] = __float2bfloat16(g);
+    }
+}
+
 /* FD-W28a test bridge for cuda/tests/test_ben3_bf16_conv3x3.cpp: ONE hidden +
  * weak extern "C" launcher so the production object's nm -g T-symbol list stays
  * clean AND libferrite_dit.so keeps its exact dynamic export count (zero public
@@ -2308,6 +2654,44 @@ void ben3_w28c_conv3x3_bf16_co64_launch(const float* src, const __nv_bfloat16* w
     void* args[] = {(void*)&src, (void*)&w3x3_bf16, (void*)&bias, (void*)&dst,
                     (void*)&Ci, (void*)&Hh, (void*)&Ww, (void*)&Co, (void*)&relu_in, (void*)&relu_out};
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co64), grid, dim3(256), args, 0, st);
+}
+
+/* FD-W28d test bridges for cuda/tests/test_ben3_vit_fused_bf16.cpp: FOUR hidden +
+ * weak extern "C" launchers so the production object's nm -g T-symbol list stays
+ * clean AND libferrite_dit.so keeps its exact dynamic export count (zero public
+ * C ABI changes). Named WITHOUT an "fdit_" prefix on purpose; each sits right
+ * beside ben3_w28c_conv3x3_bf16_co64_launch and launches its kernel exclusively
+ * through cudaLaunchKernel. */
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28d_ln_to_bf16_launch(const float* src, const float* w, const float* b,
+                                 __nv_bfloat16* dst_bf16, int T, cudaStream_t st) {
+    void* args[] = {(void*)&src, (void*)&w, (void*)&b, (void*)&dst_bf16, (void*)&T};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ln_to_bf16), dim3((unsigned)T), dim3(128), args, 0, st);
+}
+
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28d_resid_scale_ln_bf16_launch(const float* res, const float* act, const float* lam,
+                                          const float* nw, const float* nb, float* x_out,
+                                          __nv_bfloat16* ln_bf16, int T, cudaStream_t st) {
+    void* args[] = {(void*)&res, (void*)&act, (void*)&lam, (void*)&nw, (void*)&nb,
+                    (void*)&x_out, (void*)&ln_bf16, (void*)&T};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resid_scale_ln_bf16), dim3((unsigned)T), dim3(128), args, 0, st);
+}
+
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28d_qkv_split_rope_launch(const float* qkv, float* qb, float* kb, float* vb,
+                                     const float* cost, const float* sint, int T, cudaStream_t st) {
+    void* args[] = {(void*)&qkv, (void*)&qb, (void*)&kb, (void*)&vb,
+                    (void*)&cost, (void*)&sint, (void*)&T};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_qkv_split_rope), dim3((unsigned)T), dim3(384), args, 0, st);
+}
+
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28d_gelu_to_bf16_launch(const float* src, __nv_bfloat16* dst_bf16, size_t n, cudaStream_t st) {
+    int blocks = (int)((n + 255) / 256);
+    if (blocks > 65535) blocks = 65535;               /* grid-stride loop covers the rest */
+    void* args[] = {(void*)&src, (void*)&dst_bf16, (void*)&n};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_gelu_to_bf16), dim3((unsigned)blocks), dim3(256), args, 0, st);
 }
 
 /* ------------------------------------------------------------------ */
