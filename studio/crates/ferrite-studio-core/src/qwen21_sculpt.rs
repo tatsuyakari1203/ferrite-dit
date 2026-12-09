@@ -23,8 +23,9 @@ use crate::ffi::{
     FDIT_Q21_TOK_ERR_OOM, FDIT_Q21_TOK_ERR_OVERFLOW, FDIT_Q21_TOK_OK, FDIT_QWEN21_PIPE_ERR_ARG,
     FDIT_QWEN21_PIPE_ERR_CUDA, FDIT_QWEN21_PIPE_ERR_FORMAT, FDIT_QWEN21_PIPE_ERR_IO,
     FDIT_QWEN21_PIPE_ERR_OOM, FDIT_QWEN21_PIPE_INTERNAL, FDIT_QWEN21_PIPE_OK,
-    FditOpticalSculptConfig, FditQwen21PipelineConfig, FditQwen21PipelineControlInput,
-    FditQwen21PipelinePaths, FditQwen21PipelineRefImage, FditQwen21Tokenizer,
+    FditOpticalSculptConfig, FditQwen21BatchItem, FditQwen21PipelineConfig,
+    FditQwen21PipelineControlInput, FditQwen21PipelinePaths, FditQwen21PipelineRefImage,
+    FditQwen21Tokenizer,
 };
 
 /// Maximum reference images accepted by `fdit_qwen21_tokenizer_encode_qwen21_prompt`
@@ -1003,6 +1004,272 @@ pub fn run_qwen21_pipeline_rgb_f32(
     Ok(out)
 }
 
+/// Maximum number of jobs accepted by one zero-reload batch call (`fdit_qwen21_pipeline_run_batch_f32`
+/// validates `num_items` within `[1..64]` before ANY model load / CUDA work).
+const QWEN21_BATCH_MAX_ITEMS: usize = 64;
+
+/// One job inside a zero-reload multi-image batch (FD-Q21-W7): per-item pipeline config, prompts,
+/// optional edit references and optional FunControlNet input. Mirrors the arguments of
+/// [`run_qwen21_pipeline_rgb_f32`] so every job is validated with the exact same contracts.
+#[derive(Debug, Clone, Copy)]
+pub struct Qwen21BatchJob<'a> {
+    pub params: Qwen21RunParams,
+    pub prompt_utf8: &'a str,
+    pub uncond_opt: Option<&'a str>,
+    pub refs: &'a [Qwen21RefImage<'a>],
+    pub ctrl_opt: Option<&'a Qwen21ControlInput<'a>>,
+}
+
+/// Run the FD-Q21-W7 zero-reload batch orchestrator over N jobs (1..=64) in ONE call to
+/// `fdit_qwen21_pipeline_run_batch_f32` — ZERO engine reloads across all jobs (the C side loads TE /
+/// VAE / DiT / texture-fix VAE once per stage and denoises every item with its prefix cache cleared
+/// between items). EVERY job is validated UP FRONT (params, refs <= 4 + dims % 16 + slice lengths,
+/// control-input pairing + `paths.fun_ctrl` wiring, CFG uncond requirement, checked output element
+/// budget) BEFORE any engine / CUDA / tokenizer acquisition; the tokenizer is loaded ONCE and every
+/// job's cond (+ text-only uncond when `cfg_scale > 1.001`) is encoded against it. Output buffers are
+/// plain host `Vec<f32>` (`out_is_device = 0` — the pipeline stages them HtoD/D2H itself), returned
+/// as `Vec<Vec<f32>>` in job order. Requires a live CUDA runtime and the FD-Q21 stack.
+pub fn run_qwen21_batch_rgb_f32(
+    engine: &DynamicEngine,
+    paths: &Qwen21ModelPaths,
+    jobs: &[Qwen21BatchJob<'_>],
+) -> Result<Vec<Vec<f32>>, String> {
+    // ---- Upfront validation #0: batch size (C contract: num_items within [1..64]) ----
+    if jobs.is_empty() || jobs.len() > QWEN21_BATCH_MAX_ITEMS {
+        return Err(format!(
+            "batch received {} jobs; num_items must be within [1, {QWEN21_BATCH_MAX_ITEMS}]",
+            jobs.len()
+        ));
+    }
+
+    // ---- Upfront validation #1..#5: EVERY job before any engine / CUDA / tokenizer work ----
+    let mut out_elems: Vec<usize> = Vec::with_capacity(jobs.len());
+    for (i, job) in jobs.iter().enumerate() {
+        validate_run_params(&job.params).map_err(|e| format!("job[{i}]: {e}"))?;
+        if job.refs.len() > QWEN21_PIPELINE_MAX_REFS {
+            return Err(format!(
+                "job[{i}] received {} refs; maximum is {QWEN21_PIPELINE_MAX_REFS}",
+                job.refs.len()
+            ));
+        }
+        for (r, rref) in job.refs.iter().enumerate() {
+            if rref.width == 0
+                || rref.height == 0
+                || !rref.width.is_multiple_of(16)
+                || !rref.height.is_multiple_of(16)
+                || rref.width > i32::MAX as u32
+                || rref.height > i32::MAX as u32
+            {
+                return Err(format!(
+                    "job[{i}] ref[{r}] dims {}x{} must be non-zero multiples of 16 within the i32 ABI limit",
+                    rref.width, rref.height
+                ));
+            }
+            let expected = u64::from(rref.width)
+                .checked_mul(u64::from(rref.height))
+                .and_then(|p| p.checked_mul(3))
+                .ok_or(format!(
+                    "job[{i}] ref[{r}] dims overflow the element budget"
+                ))?;
+            if rref.rgb_hwc_f32.len() as u64 != expected {
+                return Err(format!(
+                    "job[{i}] ref[{r}] rgb slice len {} but expected width*height*3 = {}",
+                    rref.rgb_hwc_f32.len(),
+                    expected
+                ));
+            }
+        }
+        if let Some(ctrl) = job.ctrl_opt {
+            validate_control_input(ctrl, job.params.width, job.params.height)
+                .map_err(|e| format!("job[{i}]: {e}"))?;
+        }
+        if job.ctrl_opt.is_some() && paths.fun_ctrl.is_none() {
+            return Err(format!(
+                "job[{i}]: control input supplied but paths.fun_ctrl is absent \
+                 (the FunControlNet checkpoint path is required for residual injection)"
+            ));
+        }
+        if job.params.cfg_scale > 1.001 && job.uncond_opt.is_none() {
+            return Err(format!(
+                "job[{i}]: cfg_scale={} > 1.001 requires an unconditional prompt (uncond_opt)",
+                job.params.cfg_scale
+            ));
+        }
+        // Checked output element budget (host buffer size; no wraparound possible). Reused below
+        // when the per-job host output buffer is allocated.
+        let px = u64::from(job.params.width)
+            .checked_mul(u64::from(job.params.height))
+            .ok_or(format!("job[{i}]: output pixel count overflows"))?;
+        let elems = px
+            .checked_mul(u64::from(job.params.out_channels.unsigned_abs()))
+            .and_then(|b| usize::try_from(b).ok())
+            .ok_or(format!("job[{i}]: output too large for this address space"))?;
+        out_elems.push(elems);
+    }
+
+    // ---- Engine symbols + CUDA runtime (only after ALL arg validation passed) ----
+    let stack = engine
+        .qwen21_stack()
+        .map_err(|e| format!("qwen21 batch symbols unavailable: {e}"))?;
+    let rt = global_cuda_runtime().ok_or("no CUDA runtime available for the qwen21 batch")?;
+
+    // ---- Tokenizer loaded ONCE for the entire batch (RAII guard frees it exactly once) ----
+    let tokenizer = Qwen21Tokenizer::load(engine, &paths.tokenizer_dir)?;
+
+    // ---- Path CStrings (kept alive for the entire FFI call) ----
+    let dit_c = path_to_cstr(&paths.dit)?;
+    let te_c = path_to_cstr(&paths.te)?;
+    let vae_c = path_to_cstr(&paths.vae)?;
+    let lora_c = match &paths.lora {
+        Some(p) => Some(path_to_cstr(p)?),
+        None => None,
+    };
+    let fun_ctrl_c = match &paths.fun_ctrl {
+        Some(p) => Some(path_to_cstr(p)?),
+        None => None,
+    };
+
+    let c_paths = FditQwen21PipelinePaths {
+        dit_path: dit_c.as_ptr(),
+        te_path: te_c.as_ptr(),
+        vae_path: vae_c.as_ptr(),
+        lora_path_opt: lora_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        fun_ctrl_path_opt: fun_ctrl_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+    };
+
+    // ---- Per-job descriptors: configs, tokens, ref/control structs, host output buffers ----
+    let mut c_cfgs: Vec<FditQwen21PipelineConfig> = Vec::with_capacity(jobs.len());
+    let mut cond_tokens: Vec<Vec<i32>> = Vec::with_capacity(jobs.len());
+    let mut uncond_tokens: Vec<Vec<i32>> = Vec::with_capacity(jobs.len());
+    let mut ref_images_per_job: Vec<Vec<FditQwen21PipelineRefImage>> =
+        Vec::with_capacity(jobs.len());
+    let mut c_ctrls: Vec<Option<FditQwen21PipelineControlInput>> = Vec::with_capacity(jobs.len());
+    let mut outs: Vec<Vec<f32>> = Vec::with_capacity(jobs.len());
+
+    for (i, job) in jobs.iter().enumerate() {
+        let params = &job.params;
+        c_cfgs.push(FditQwen21PipelineConfig {
+            width: params.width as i32,
+            height: params.height as i32,
+            num_steps: params.num_steps,
+            out_channels: params.out_channels,
+            cfg_scale: params.cfg_scale,
+            shift: params.shift,
+            lora_strength: params.lora_strength,
+            ctrl_strength: params.ctrl_strength,
+            seed: params.seed,
+            use_prefix_cache: i32::from(params.use_prefix_cache),
+            vae_tile_size_px: params.vae_tile_size_px as i32,
+            is_turbo: i32::from(params.is_turbo),
+            reserved0: 0,
+            reserved1: 0,
+        });
+
+        // cond tokens embed the job's vision spans; uncond is TEXT-ONLY (no ref dims), matching the
+        // C-side TE contract for the hook-free CFG branch.
+        let ref_dims: Vec<(i32, i32)> = job
+            .refs
+            .iter()
+            .map(|r| (r.width as i32, r.height as i32))
+            .collect();
+        cond_tokens.push(
+            tokenizer
+                .encode_qwen21_prompt(job.prompt_utf8, &ref_dims)
+                .map_err(|e| format!("job[{i}]: {e}"))?,
+        );
+        uncond_tokens.push(match job.uncond_opt {
+            Some(text) if params.cfg_scale > 1.001 => tokenizer
+                .encode_qwen21_prompt(text, &[])
+                .map_err(|e| format!("job[{i}] uncond: {e}"))?,
+            _ => Vec::new(), // cfg_scale <= 1.001: uncond branch never runs; keep it empty/NULL.
+        });
+
+        ref_images_per_job.push(
+            job.refs
+                .iter()
+                .map(|r| FditQwen21PipelineRefImage {
+                    rgb_hwc_ptr: r.rgb_hwc_f32.as_ptr(),
+                    width: r.width as i32,
+                    height: r.height as i32,
+                    is_device: 0,
+                })
+                .collect(),
+        );
+
+        c_ctrls.push(job.ctrl_opt.map(|ctrl| {
+            FditQwen21PipelineControlInput {
+                inpaint_src_rgb_opt: ctrl
+                    .inpaint_src_rgb_opt
+                    .map_or(std::ptr::null(), |s| s.as_ptr()),
+                inpaint_mask_hw_opt: ctrl
+                    .inpaint_mask_hw_opt
+                    .map_or(std::ptr::null(), |m| m.as_ptr()),
+                control_rgb_opt: ctrl
+                    .control_rgb_opt
+                    .map_or(std::ptr::null(), |c| c.as_ptr()),
+                is_device: 0,
+                start_percent: ctrl.start_percent,
+                end_percent: ctrl.end_percent,
+                reserved: [0, 0],
+            }
+        }));
+
+        // Host output buffer ([height, width, out_channels] f32; out_is_device = 0 => the pipeline
+        // stages it HtoD itself and D2H-writes the decode result back into this exact allocation).
+        outs.push(vec![0.0f32; out_elems[i]]);
+    }
+
+    // ---- Batch item array (all pointers reference already-finalized heap buffers above) ----
+    let items: Vec<FditQwen21BatchItem> = (0..jobs.len())
+        .map(|i| FditQwen21BatchItem {
+            cfg: &c_cfgs[i],
+            cond_token_ids: cond_tokens[i].as_ptr(),
+            cond_len: cond_tokens[i].len() as i32,
+            uncond_token_ids_opt: if uncond_tokens[i].is_empty() {
+                std::ptr::null()
+            } else {
+                uncond_tokens[i].as_ptr()
+            },
+            uncond_len: uncond_tokens[i].len() as i32,
+            ref_images_opt: if ref_images_per_job[i].is_empty() {
+                std::ptr::null()
+            } else {
+                ref_images_per_job[i].as_ptr()
+            },
+            num_refs: ref_images_per_job[i].len() as i32,
+            ctrl_opt: c_ctrls[i].as_ref().map_or(std::ptr::null(), |c| {
+                c as *const FditQwen21PipelineControlInput
+            }),
+            out_img_hwc_ptr: outs[i].as_mut_ptr(),
+            out_is_device: 0,
+            reserved0: 0,
+        })
+        .collect();
+
+    // ---- ONE batch call for ALL N jobs (zero engine reloads across the batch) ----
+    // SAFETY: every pointer above is live and validated; `c_cfgs` / `cond_tokens` / `uncond_tokens`
+    // / `ref_images_per_job` / `c_ctrls` / `outs` own their buffers for the whole call and are not
+    // mutated afterwards; `items` is a finalized slice of stack-independent descriptors; NULL stream
+    // == default stream.
+    let rc = unsafe {
+        (stack.pipeline_run_batch_f32)(
+            &c_paths,
+            items.as_ptr(),
+            items.len() as i32,
+            std::ptr::null_mut(),
+        )
+    };
+    // Synchronize BEFORE any error branch / buffer drop so no in-flight work can race the host
+    // output buffers (the C side syncs its stream, this is belt-and-braces parity with the
+    // single-run wrapper).
+    rt.device_synchronize()
+        .map_err(|e| format!("batch device synchronize failed: {e}"))?;
+    if rc != FDIT_QWEN21_PIPE_OK {
+        return Err(pipe_rc_msg(rc));
+    }
+    Ok(outs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1379,6 +1646,79 @@ mod tests {
             run_qwen21_pipeline_rgb_f32(&engine, &paths, &params, "hi", None, &many_refs, None)
                 .unwrap_err();
         assert!(err.contains("maximum"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn batch_rejects_zero_and_over_cap_jobs_upfront() {
+        let engine = DynamicEngine::offline("batch-count-test");
+        let paths = dummy_paths();
+
+        // 0 jobs rejected before any engine / CUDA / tokenizer acquisition.
+        let err = run_qwen21_batch_rgb_f32(&engine, &paths, &[]).unwrap_err();
+        assert!(err.contains("jobs"), "unexpected error: {err}");
+
+        // 65 jobs (> the C-side [1..64] cap) rejected upfront as well.
+        let jobs: Vec<Qwen21BatchJob<'_>> = (0..=QWEN21_BATCH_MAX_ITEMS)
+            .map(|_| Qwen21BatchJob {
+                params: test_params(64, 64),
+                prompt_utf8: "hi",
+                uncond_opt: None,
+                refs: &[],
+                ctrl_opt: None,
+            })
+            .collect();
+        let err = run_qwen21_batch_rgb_f32(&engine, &paths, &jobs).unwrap_err();
+        assert!(err.contains("65"), "unexpected error: {err}");
+        assert!(err.contains("jobs"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn batch_rejects_invalid_second_job_upfront() {
+        let engine = DynamicEngine::offline("batch-job2-test");
+        let paths = dummy_paths();
+
+        // Job #2 (index 1) carries an invalid num_steps; the whole batch must be rejected BEFORE
+        // any engine symbol / CUDA runtime / tokenizer load happens (offline engine proves it).
+        let mut bad_params = test_params(1024, 1024);
+        bad_params.num_steps = 0;
+        let jobs = vec![
+            Qwen21BatchJob {
+                params: test_params(64, 64),
+                prompt_utf8: "first",
+                uncond_opt: None,
+                refs: &[],
+                ctrl_opt: None,
+            },
+            Qwen21BatchJob {
+                params: bad_params,
+                prompt_utf8: "second",
+                uncond_opt: None,
+                refs: &[],
+                ctrl_opt: None,
+            },
+        ];
+        let err = run_qwen21_batch_rgb_f32(&engine, &paths, &jobs).unwrap_err();
+        assert!(err.contains("job[1]"), "unexpected error: {err}");
+        assert!(err.contains("num_steps"), "unexpected error: {err}");
+
+        // A control input on any job without a fun_ctrl checkpoint path is also rejected upfront.
+        let ctrl = Qwen21ControlInput {
+            inpaint_src_rgb_opt: Some(&[0.5f32; 64 * 64 * 3]),
+            inpaint_mask_hw_opt: Some(&[0.5f32; 64 * 64]),
+            control_rgb_opt: None,
+            start_percent: 0.0,
+            end_percent: 0.85,
+        };
+        let jobs = vec![Qwen21BatchJob {
+            params: test_params(64, 64),
+            prompt_utf8: "ctrl",
+            uncond_opt: None,
+            refs: &[],
+            ctrl_opt: Some(&ctrl),
+        }];
+        let err = run_qwen21_batch_rgb_f32(&engine, &paths, &jobs).unwrap_err();
+        assert!(err.contains("job[0]"), "unexpected error: {err}");
+        assert!(err.contains("fun_ctrl"), "unexpected error: {err}");
     }
 
     // ------------------------------------------------------------------

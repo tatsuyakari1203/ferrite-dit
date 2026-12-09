@@ -5016,7 +5016,7 @@ unsafe fn probe_ben3(lib: &Library) -> Option<Ben3Symbols> {
 
 // ============================================================================
 // Wave FD-W19..W24 Photo/Color/Optical-Sculpt + FD-Q21 Pure-CUDA Qwen-Image-2.1
-// Stack bindings (full 377/377 `FDIT_API` Rust FFI parity).
+// Stack bindings (full 378/378 `FDIT_API` Rust FFI parity).
 // ============================================================================
 
 // ---- Constants from fdit_hsl_selective.h ----
@@ -5722,6 +5722,26 @@ pub struct FditQwen21PipelineControlInput {
     pub reserved: [i32; 2],
 }
 
+/// Exact `FditQwen21BatchItem` (fdit_qwen21_pipeline.h, FD-Q21-W7): one job inside a zero-reload
+/// multi-image batch. sizeof == 80, alignof == 8; the five int32 scalars fold into pointer
+/// alignment padding (`cond_len` @ 16, `uncond_token_ids_opt` @ 24, `ref_images_opt` @ 40,
+/// `ctrl_opt` @ 56, `out_img_hwc_ptr` @ 64, `reserved0` @ 76).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditQwen21BatchItem {
+    pub cfg: *const FditQwen21PipelineConfig,
+    pub cond_token_ids: *const i32,
+    pub cond_len: i32,
+    pub uncond_token_ids_opt: *const i32,
+    pub uncond_len: i32,
+    pub ref_images_opt: *const FditQwen21PipelineRefImage,
+    pub num_refs: i32,
+    pub ctrl_opt: *const FditQwen21PipelineControlInput,
+    pub out_img_hwc_ptr: *mut f32,
+    pub out_is_device: i32,
+    pub reserved0: i32,
+}
+
 // ---- FD-Q21 opaque C handles ----
 #[repr(C)]
 pub struct FditQwen21Vae {
@@ -6278,6 +6298,13 @@ pub struct Qwen21StackSymbols {
         *mut f32,
         CudaStream,
     ) -> i32,
+    // FD-Q21-W7: zero-reload batch orchestrator (all N jobs in ONE call).
+    pub pipeline_run_batch_f32: unsafe extern "C" fn(
+        *const FditQwen21PipelinePaths,
+        *const FditQwen21BatchItem,
+        i32,
+        CudaStream,
+    ) -> i32,
 }
 
 unsafe fn probe_qwen21_stack(lib: &Library) -> Option<Qwen21StackSymbols> {
@@ -6314,6 +6341,7 @@ unsafe fn probe_qwen21_stack(lib: &Library) -> Option<Qwen21StackSymbols> {
             pipeline_default_config: load_sym(lib, b"fdit_qwen21_pipeline_default_config\0")?,
             pipeline_run_f32: load_sym(lib, b"fdit_qwen21_pipeline_run_f32\0")?,
             pipeline_run_with_ctrl_f32: load_sym(lib, b"fdit_qwen21_pipeline_run_with_ctrl_f32\0")?,
+            pipeline_run_batch_f32: load_sym(lib, b"fdit_qwen21_pipeline_run_batch_f32\0")?,
         })
     }
 }
@@ -7754,5 +7782,19 @@ mod tests {
         assert_eq!(size_of::<FditQwen21PipelineControlInput>(), 48);
         assert_eq!(align_of::<FditQwen21PipelineControlInput>(), 8);
         assert_eq!(offset_of!(FditQwen21PipelineControlInput, reserved), 36);
+        // FD-Q21-W7 batch item: 8 pointers + 5 int32 scalars folded into pointer padding.
+        assert_eq!(size_of::<FditQwen21BatchItem>(), 80);
+        assert_eq!(align_of::<FditQwen21BatchItem>(), 8);
+        assert_eq!(offset_of!(FditQwen21BatchItem, cfg), 0);
+        assert_eq!(offset_of!(FditQwen21BatchItem, cond_token_ids), 8);
+        assert_eq!(offset_of!(FditQwen21BatchItem, cond_len), 16);
+        assert_eq!(offset_of!(FditQwen21BatchItem, uncond_token_ids_opt), 24);
+        assert_eq!(offset_of!(FditQwen21BatchItem, uncond_len), 32);
+        assert_eq!(offset_of!(FditQwen21BatchItem, ref_images_opt), 40);
+        assert_eq!(offset_of!(FditQwen21BatchItem, num_refs), 48);
+        assert_eq!(offset_of!(FditQwen21BatchItem, ctrl_opt), 56);
+        assert_eq!(offset_of!(FditQwen21BatchItem, out_img_hwc_ptr), 64);
+        assert_eq!(offset_of!(FditQwen21BatchItem, out_is_device), 72);
+        assert_eq!(offset_of!(FditQwen21BatchItem, reserved0), 76);
     }
 }

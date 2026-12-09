@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (377/377, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (378/378, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_377_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_378_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,10 +87,93 @@ fn all_377_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 377,
-        "expected exactly 377 FDIT_API fdit_* declarations across headers"
+        total, 378,
+        "expected exactly 378 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
+}
+
+/// FD-Q21-W7: every one of the 378 header-declared `FDIT_API` symbols must ALSO resolve live
+/// against the built `/home/kari/project/ferrite-dit/build/libferrite_dit.so` (skips cleanly when
+/// the shared library is absent, e.g. on CI without a CUDA build).
+#[test]
+fn all_378_fdit_api_exports_resolve_live_against_shared_library() {
+    let dir = include_dir();
+    let mut names: Vec<String> = Vec::new();
+    for entry in fs::read_dir(&dir).expect("read cuda/include") {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("h") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("read header");
+        names.extend(fdit_api_names(&text));
+    }
+    assert_eq!(
+        names.len(),
+        378,
+        "header scan must find exactly 378 exports"
+    );
+
+    let so = std::path::Path::new("/home/kari/project/ferrite-dit/build/libferrite_dit.so");
+    if !so.exists() {
+        eprintln!("skip: live library absent at {}", so.display());
+        return;
+    }
+    let lib = unsafe { libloading::Library::new(so) }
+        .unwrap_or_else(|e| panic!("failed to open {}: {e}", so.display()));
+    let mut unresolved: Vec<String> = Vec::new();
+    for name in &names {
+        // Any function-pointer type resolves identically via dlsym; the type is irrelevant here.
+        let resolved = unsafe { lib.get::<unsafe extern "C" fn()>(name.as_bytes()) }.is_ok();
+        if !resolved {
+            unresolved.push(name.clone());
+        }
+    }
+    assert!(
+        unresolved.is_empty(),
+        "live symbols not resolvable in {}: {unresolved:?}",
+        so.display()
+    );
+}
+
+#[test]
+fn wave_w7_batch_item_symbols_bound_and_layout_exact() {
+    // FD-Q21-W7: the zero-reload batch orchestrator export must be bound exactly once.
+    let src = ffi_source();
+    let expected = ["fdit_qwen21_pipeline_run_batch_f32"];
+    for name in expected {
+        let needle = format!("b\"{name}\\0\"");
+        let hits = src.matches(&needle).count();
+        assert_eq!(hits, 1, "'{name}' bound {hits} times (expected exactly 1)");
+    }
+
+    // Header-parsed parity checklist: declared in fdit_qwen21_pipeline.h.
+    let header = fs::read_to_string(include_dir().join("fdit_qwen21_pipeline.h"))
+        .expect("read fdit_qwen21_pipeline.h");
+    let declared: Vec<String> = fdit_api_names(&header);
+    for name in expected {
+        assert!(
+            declared.iter().any(|d| d == name),
+            "'{name}' missing from fdit_qwen21_pipeline.h FDIT_API checklist"
+        );
+    }
+
+    // #[repr(C)] layout contract for FditQwen21BatchItem: 8 pointers + 5 int32 scalars folded
+    // into pointer alignment padding => 80 B / align 8 (mirrors the header static_asserts).
+    assert_eq!(size_of::<FditQwen21BatchItem>(), 80);
+    assert_eq!(align_of::<FditQwen21BatchItem>(), 8);
+    assert_eq!(offset_of!(FditQwen21BatchItem, cfg), 0);
+    assert_eq!(offset_of!(FditQwen21BatchItem, cond_token_ids), 8);
+    assert_eq!(offset_of!(FditQwen21BatchItem, cond_len), 16);
+    assert_eq!(offset_of!(FditQwen21BatchItem, uncond_token_ids_opt), 24);
+    assert_eq!(offset_of!(FditQwen21BatchItem, uncond_len), 32);
+    assert_eq!(offset_of!(FditQwen21BatchItem, ref_images_opt), 40);
+    assert_eq!(offset_of!(FditQwen21BatchItem, num_refs), 48);
+    assert_eq!(offset_of!(FditQwen21BatchItem, ctrl_opt), 56);
+    assert_eq!(offset_of!(FditQwen21BatchItem, out_img_hwc_ptr), 64);
+    assert_eq!(offset_of!(FditQwen21BatchItem, out_is_device), 72);
+    assert_eq!(offset_of!(FditQwen21BatchItem, reserved0), 76);
 }
 
 #[test]
@@ -567,8 +650,9 @@ fn wave_w19_w24_q21_all_new_symbols_bound_exactly_once() {
         }
     }
     assert_eq!(
-        checked, 80,
-        "expected exactly 80 FDIT_API declarations across the Wave-19..24 + FD-Q21 headers"
+        checked, 81,
+        "expected exactly 81 FDIT_API declarations across the Wave-19..24 + FD-Q21 headers \
+         (incl. the FD-Q21-W7 fdit_qwen21_pipeline_run_batch_f32 export)"
     );
 }
 
