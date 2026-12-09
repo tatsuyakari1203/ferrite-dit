@@ -2,6 +2,15 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Waves FD-W25q / FD-W26a — Pure-PTX TF32 Tensor-Core MoGe-2 GEMM & Silicon Speed-of-Light Bokeh (master `da5a2ac`)
+
+### Added
+- **FD-W25q (`a3a2589`) — Pure-PTX TF32 Tensor-Core MoGe-2 `k_gemm`:** `cuda/src/fdit_depth_moge2.cu` + `cuda/tests/test_moge2_gemm.cpp` — replaces the `64x64x8` FP32 scalar-tiled `k_gemm` (195 calls/inference) with pure-PTX `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` (`BM=BN=64, BK=16`, `128` threads / `4` warps `2x2`, pre-converted `uint32_t` TF32 SMEM, hoisted warp fragments, FP32 accumulation). Live RTX 5060 Ti interleaved ABBA vs VERBATIM pre-FD-W25q baseline: **`1.99x`** @ `1370x1536x384` (`mode=1` GELU, `0.205 ms -> 0.103 ms`) and **`1.96x`** @ `1370x384x1536` (`mode=2` LayerScale+Res, `0.221 ms -> 0.113 ms`). Resource footprint (`sm_120`): `70` registers, `10,240 B` SMEM, `0 B` stack frame / `0 B` spills (`STACK:0/LOCAL:0`). Verification: **479/479** checks PASS (incl. `12/12` exact-integer `0.0` checks, poisoned CUDA Graph bit-exact replay, `0 B` VRAM leak); live end-to-end MoGe-2 inference vs PyTorch GT: `depth_cosine = 1.000000`, `normal_mean_cos = 1.000000`, `mask_mae = 5.605e-07`, `0 B` VRAM leak (**96/96** PASS).
+- **FD-W26a (`da5a2ac`) — Silicon Speed-of-Light Optical Depth Bokeh:** `cuda/src/fdit_depth_bokeh.cu` + `cuda/tests/test_depth_bokeh_sol.cpp` — zero ABI / zero workspace-size change (`fdit_depth_bokeh_ws_bytes(w, h) = w * h * 4 * sizeof(float)`): packs linear `{r, g, b, coc}` into `float4` workspace (`LDG.128` single-load taps), switches gather to `dim3(32, 4)` warp-row tiling, exact circular chord `xspan` loop, pre-load polygonal iris rejection, `proj_max_n<3, true>` for 6-blade apertures, warp-uniform in-focus fast path (`__all_sync`), and exact 4-way quadrant symmetry `(+-dx, +-dy)` for circular/even-blade apertures. Live RTX 5060 Ti interleaved ABBA vs VERBATIM pre-FD-W26a baseline: **`1.86x`** (`1.858x`) @ `1920x1080 r=18 blades=6` (`9.229 ms -> 4.967 ms`) and **`2.35x`** (`2.349x`) @ `1024x1024 r=24 blades=0` (`6.473 ms -> 2.756 ms`). Resource footprint (`sm_120`): `48` registers (down from `60`), `0 B` stack frame / `0 B` spills (`STACK:0/LOCAL:0`). Verification: **95/95** SoL checks (`<= 1.13e-6` parity, poisoned CUDA Graph bit-exact replay, `0 B` VRAM leak) + **96/96** full depth/bokeh integration suite PASS.
+
+### Verified
+- Both kernels use file-scope `static __global__` with hidden-symbol guards (`FDIT_W25B_HIDDEN` / `FDIT_W26A_HIDDEN`) and zero symbol leaks — C ABI surface unchanged by these waves: **385/385** exports across **55** public headers compiled from **63** pure-CUDA/C++ sources.
+
 ## Waves FD-W25l-v2 / FD-W25p — V8 Server HTTP + MCP Endpoints & Remote `--server` CLI Execution (master `2cc6b36`)
 
 ### Added

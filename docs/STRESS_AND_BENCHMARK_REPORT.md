@@ -12,7 +12,7 @@ Reproducible end-to-end telemetry verified on real silicon with **zero Python, z
 
 > **Static Build Gate (historical, `5d22da7`, quad-arch `sm_80;86;89;120`):** `0` compiler warnings · exact **`229 / 229`** dynamic `T` `FDIT_API` exports across `11` public headers (`0` leaked internal symbols) · **`1716 / 1716` `LOCAL:0` (100%)** kernel instances.
 >
-> **Current HEAD build gate (HEAD `6eef915`):** exact **`385 / 385`** `FDIT_API` exports across **`55` public headers** compiled from **`63` pure-CUDA/C++ sources** (`0` leaked symbols) · Rust FFI parity **`385/385`** (`w2_full_ffi_parity.rs`, `0` missing, live `dlsym`) · Windows `scripts/build_windows.ps1` `ExpectedExports=385` · **`STACK:0 / LOCAL:0`** on real RTX 5060 Ti 16GB (`sm_120`) + `sm_80`.
+> **Current HEAD build gate (HEAD `6eef915`, extended to master `da5a2ac` by FD-W25q/FD-W26a):** exact **`385 / 385`** `FDIT_API` exports across **`55` public headers** compiled from **`63` pure-CUDA/C++ sources** (`0` leaked symbols) · Rust FFI parity **`385/385`** (`w2_full_ffi_parity.rs`, `0` missing, live `dlsym`) · Windows `scripts/build_windows.ps1` `ExpectedExports=385` · **`STACK:0 / LOCAL:0`** on real RTX 5060 Ti 16GB (`sm_120`) + `sm_80`.
 
 ---
 
@@ -118,6 +118,19 @@ Pure-CUDA optical finishing & ROI suite on top of the verified stack — all run
 | ferrite-cli remote `--server` V8 mode (FD-W25p, `2cc6b36`) | — | Remote HTTP execution for `ferrite skin-blotch-v8` / `lens-match` / `roi-chain-lock` with upfront client-side validation before any upload traffic; combined CLI suite **67/67** tests PASS (`11` unit + `21` `cli_e2e` + `18` `w25h_cli_v8` + `12` `w25n_cli_lens_match` + `5` `w25p_cli_v8_remote`), `cargo clippy -p ferrite-cli --all-targets -- -D warnings` 0 warnings |
 
 Final state: **385** `FDIT_API` C ABI exports across **55** public headers compiled from **63** pure-CUDA/C++ sources, Rust FFI parity **385/385**, Windows `ExpectedExports=385`, **0** leaked symbols.
+
+---
+
+## Waves FD-W25q / FD-W26a Verified Milestones — Live RTX 5060 Ti 16GB (`sm_120`) (master `da5a2ac`)
+
+Pure-PTX TF32 Tensor-Core MoGe-2 GEMM & silicon speed-of-light optical depth bokeh — all runs with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W25q (`a3a2589`) | MoGe-2 `k_gemm` pure-PTX TF32 tensor core (`cuda/src/fdit_depth_moge2.cu`, `cuda/tests/test_moge2_gemm.cpp`) | Replaces the `64x64x8` FP32 scalar-tiled `k_gemm` (195 calls/inference) with pure-PTX `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` (`BM=BN=64, BK=16`, `128` threads / `4` warps `2x2`, pre-converted `uint32_t` TF32 SMEM, hoisted warp fragments, FP32 accumulation). Interleaved ABBA vs VERBATIM pre-FD-W25q baseline: **1.99×** @ `1370x1536x384` (`mode=1` GELU, `0.205 → 0.103 ms`) & **1.96×** @ `1370x384x1536` (`mode=2` LayerScale+Res, `0.221 → 0.113 ms`). `70` regs, `10,240 B` SMEM, `STACK:0/LOCAL:0`. **479/479** checks PASS (incl. `12/12` exact-integer `0.0` checks, poisoned CUDA Graph bit-exact replay); live end-to-end MoGe-2 inference vs PyTorch GT: `depth_cosine = 1.000000`, `normal_mean_cos = 1.000000`, `mask_mae = 5.605e-07`, **96/96** PASS |
+| FD-W26a (`da5a2ac`) | Optical depth bokeh silicon speed-of-light (`cuda/src/fdit_depth_bokeh.cu`, `cuda/tests/test_depth_bokeh_sol.cpp`) | Zero ABI / zero workspace-size change (`fdit_depth_bokeh_ws_bytes(w, h) = w * h * 4 * sizeof(float)`): linear `{r, g, b, coc}` packed into `float4` workspace (`LDG.128` single-load taps), `dim3(32, 4)` warp-row gather tiling, exact circular chord `xspan` loop, pre-load polygonal iris rejection, `proj_max_n<3, true>` for 6-blade apertures, warp-uniform in-focus fast path (`__all_sync`), exact 4-way quadrant symmetry `(+-dx, +-dy)` for circular/even-blade apertures. Interleaved ABBA vs VERBATIM pre-FD-W26a baseline: **1.86×** (`1.858×`) @ `1920x1080 r=18 blades=6` (`9.229 → 4.967 ms`) & **2.35×** (`2.349×`) @ `1024x1024 r=24 blades=0` (`6.473 → 2.756 ms`). `48` regs (down from `60`), `STACK:0/LOCAL:0`. **95/95** SoL checks (`<= 1.13e-6` parity, poisoned CUDA Graph bit-exact replay) + **96/96** full depth/bokeh integration suite PASS |
+
+Final state: C ABI surface unchanged by both waves — **385** `FDIT_API` exports across **55** public headers compiled from **63** pure-CUDA/C++ sources, Rust FFI parity **385/385**, **0** leaked symbols (file-scope `static __global__` + `FDIT_W25B_HIDDEN` / `FDIT_W26A_HIDDEN`).
 
 ---
 
