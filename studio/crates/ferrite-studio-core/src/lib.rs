@@ -15,6 +15,7 @@ pub mod recipe;
 pub mod server;
 pub mod shot_store;
 pub mod tokenizer;
+pub mod v8_skin_roi;
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -43,6 +44,14 @@ pub use crate::qwen21_sculpt::{
     OpticalSculptPreset, QWEN21_MAX_REFS, Qwen21ControlInput, Qwen21ModelPaths, Qwen21RefImage,
     Qwen21RunParams, Qwen21Tokenizer, apply_optical_sculpt_rgb_f32,
     optical_sculpt_config_for_preset, run_qwen21_pipeline_rgb_f32,
+};
+
+/// Wave FD-W25f safe RAII wrappers over the V8 skin-blotch evening & ROI chain-lock / protect-mask
+/// engines (defined in [`crate::v8_skin_roi`]).
+pub use crate::v8_skin_roi::{
+    FDIT_ROI_MAX_SHAPES, ProtectedShape, SkinBlotchV8Preset, apply_skin_blotch_v8_rgb_f32,
+    generate_roi_protect_mask_f32, restore_roi_chain_lock_f32, restore_roi_chain_lock_u8,
+    skin_blotch_v8_config_for_preset,
 };
 
 pub const STUDIO_VERSION: &str = env!("CARGO_PKG_VERSION");
