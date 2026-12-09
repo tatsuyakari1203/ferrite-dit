@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W28a Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `3ef95e9`)
+
+BEN3 Zero-`im2col` Pure-PTX BF16 `m16n8k16` Halo-Tiled Implicit-GEMM NCHW Conv3x3 — verified with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W28a (`3ef95e9`) | BEN3 Zero-`im2col` Pure-PTX BF16 Halo-Tiled Implicit-GEMM NCHW Conv3x3 (`cuda/src/fdit_ben3.cu`, `cuda/tests/test_ben3_bf16_conv3x3.cpp`) | Replaces the `k_col_build_coal_bf16` + `cublasLt` BF16 GEMM + `k_bias_relu` chain across all 21 BEN3 decoder `Conv3x3 (K=3, s=1, p=1)` layers (`scratch.layer{1..4}_rn`, 7× `FFB` `RCU1`/`RCU2` `conv1`/`conv2`, `mask_head.output_conv1`, `mask_head.upsample_2x.2` `1024^2 64->64`, `mask_head.mask_heads.{best}.0` `1024^2 64->32`) with pure-PTX `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` kernel `k_ben3_conv3x3_bf16`, eliminating ~5.5 GB/frame of `im2col` DRAM traffic and fusing `relu_in`, bias, and `relu_out` directly into one kernel: `32` Co × `8` H × `16` W (`128` pixels/block) output tile, `dim3(256)` (`8` warps — 1 full 16-pixel tile row per warp, `acc[4][4]` FP32 accumulators), `100%` coalesced NCHW input loads into `sIn[10][18][20]` (`14,400 B`, zero padding, NaN-safe `relu_in`) + `100%` coalesced BF16 weight loads from `w_bf16_of` into `u.sW[32][9][20]` unioned with `u.sOut[32][8][17]` (`23,040 B`) = **37,440 B** total static SMEM for `100%` coalesced NCHW output writes, **104** registers, **0 B** stack frame / **0 B** spills (`STACK:0/LOCAL:0`), `sm<80` scalar fallback, quad-arch `sm_80` + `sm_120` verified — live RTX 5060 Ti sustained microkernel throughput: `1024x1024 64->64` **5.38 ms** (**14.34 TFLOP/s**), `1024x1024 64->32` **2.77 ms** (**13.95 TFLOP/s**), `512x512 256->128` **10.09 ms** (**15.32 TFLOP/s**), `256x256 256->256` **5.02 ms** (**15.38 TFLOP/s**); live BEN3 `1024x1024` 116M-param DINOv3+DPT warm E2E ABBA (`FDIT_BEN3_CONV3X3_LEGACY=1` vs default `0`) **137.34 → 117.62 ms** (**-19.72 ms / 1.168×** over FD-W26s; cumulative **4.39×** vs pre-FD-W26i `516.9 ms`; **2.136×** vs full `FDIT_BEN3_DECODER_LEGACY=1` `252.04 ms`), `alpha cosine = 1.000000` (vs legacy), `mae = 0.000001`, fast vs GT cosine `0.999996` / mae `0.000066`, FP32 exact identity cosine `1.00000000` / mae `0.00000000`, `0` NaN/Inf, **579/579** PASS (`test_ben3_bf16_conv3x3` **534/534** incl. 384/384 exact-integer + 112/112 BF16-rounded + NaN isolation + CUDA Graph replay + E2E ABBA; `test_ben3_resize_ps` **45/45**) |
+
+Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `FDIT_API` exports in rebuilt `libferrite_dit.so`, **0** leaked symbols; `FDIT_BEN3_CONV3X3_LEGACY=1` opt-out preserved alongside `FDIT_BEN3_DECODER_LEGACY=1`, `FDIT_BEN3_FP32_EXACT=1`, and `FDIT_BEN3_PRECISION=bf16|tf32|fp32`.
+
+---
+
 ## Wave FD-W27d Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `5fb43ee`)
 
 MoGe-2 Pure-PTX BF16 Tensor-Core Transposed-Conv2x2 + Fused Dual-GEMM Encoder Projection — verified with **0 B** VRAM leak:
