@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (378/378, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (383/383, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_378_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_383_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,17 +87,17 @@ fn all_378_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 378,
-        "expected exactly 378 FDIT_API fdit_* declarations across headers"
+        total, 383,
+        "expected exactly 383 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
 }
 
-/// FD-Q21-W7: every one of the 378 header-declared `FDIT_API` symbols must ALSO resolve live
-/// against the built `/home/kari/project/ferrite-dit/build/libferrite_dit.so` (skips cleanly when
-/// the shared library is absent, e.g. on CI without a CUDA build).
+/// FD-Q21-W7: every one of the 383 header-declared `FDIT_API` symbols must ALSO resolve live
+/// against the built `libferrite_dit.so` (skips cleanly when the shared library is absent at
+/// every candidate path, e.g. on CI without a CUDA build).
 #[test]
-fn all_378_fdit_api_exports_resolve_live_against_shared_library() {
+fn all_383_fdit_api_exports_resolve_live_against_shared_library() {
     let dir = include_dir();
     let mut names: Vec<String> = Vec::new();
     for entry in fs::read_dir(&dir).expect("read cuda/include") {
@@ -111,17 +111,28 @@ fn all_378_fdit_api_exports_resolve_live_against_shared_library() {
     }
     assert_eq!(
         names.len(),
-        378,
-        "header scan must find exactly 378 exports"
+        383,
+        "header scan must find exactly 383 exports"
     );
 
-    let so = std::path::Path::new("/home/kari/project/ferrite-dit/build/libferrite_dit.so");
-    if !so.exists() {
-        eprintln!("skip: live library absent at {}", so.display());
+    let candidates = [
+        std::env::var_os("FERRITE_DIT_LIB").map(PathBuf::from),
+        std::env::var_os("FDIT_DIT_SO").map(PathBuf::from),
+        Some(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../build/libferrite_dit.so"),
+        ),
+    ];
+    let so = candidates.into_iter().flatten().find(|p| p.exists());
+    let Some(so) = so else {
+        eprintln!(
+            "skip: live library absent (checked FERRITE_DIT_LIB, FDIT_DIT_SO, repo build dir)"
+        );
         return;
-    }
-    let lib = unsafe { libloading::Library::new(so) }
-        .unwrap_or_else(|e| panic!("failed to open {}: {e}", so.display()));
+    };
+    let so_path = so.as_path();
+    let lib = unsafe { libloading::Library::new(so_path) }
+        .unwrap_or_else(|e| panic!("failed to open {}: {e}", so_path.display()));
     let mut unresolved: Vec<String> = Vec::new();
     for name in &names {
         // Any function-pointer type resolves identically via dlsym; the type is irrelevant here.
@@ -601,8 +612,9 @@ fn wave_w16a_halo_3d_symbols_bound_with_zero_missing_and_zero_stale() {
 
 #[test]
 fn wave_w19_w24_q21_all_new_symbols_bound_exactly_once() {
-    // Waves FD-W19..W24 + FD-Q21: every `FDIT_API fdit_*` declaration in the 26 newly-wired
-    // headers (incl. the FD-Q21-W5d fdit_qwen21_tokenizer.h group) plus the fdit_halo_3d.h
+    // Waves FD-W19..W24 + FD-Q21 + FD-W25e: every `FDIT_API fdit_*` declaration in the 28
+    // newly-wired headers (incl. the FD-Q21-W5d fdit_qwen21_tokenizer.h group and the
+    // FD-W25e fdit_skin_blotch_v8.h / fdit_roi_chain_lock.h pair) plus the fdit_halo_3d.h
     // cranial-axis extension must appear as a `b"name\0"` needle in src/ffi.rs exactly once
     // (no missing, no stale/duplicate bindings).
     let src = ffi_source();
@@ -623,6 +635,8 @@ fn wave_w19_w24_q21_all_new_symbols_bound_exactly_once() {
         "fdit_normal_masks.h",
         "fdit_optical_sculpt.h",
         "fdit_output_sharpen.h",
+        "fdit_roi_chain_lock.h",
+        "fdit_skin_blotch_v8.h",
         "fdit_skin_harmonize.h",
         "fdit_skin_retouch.h",
         "fdit_tone_curve.h",
@@ -650,9 +664,10 @@ fn wave_w19_w24_q21_all_new_symbols_bound_exactly_once() {
         }
     }
     assert_eq!(
-        checked, 81,
-        "expected exactly 81 FDIT_API declarations across the Wave-19..24 + FD-Q21 headers \
-         (incl. the FD-Q21-W7 fdit_qwen21_pipeline_run_batch_f32 export)"
+        checked, 86,
+        "expected exactly 86 FDIT_API declarations across the Wave-19..24 + FD-Q21 + FD-W25e \
+         headers (incl. the FD-Q21-W7 fdit_qwen21_pipeline_run_batch_f32 export and the five \
+         Wave FD-W25e fdit_skin_blotch_v8_* / fdit_roi_chain_lock_* exports)"
     );
 }
 

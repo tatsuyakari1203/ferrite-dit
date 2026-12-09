@@ -69,6 +69,8 @@ add_library(ferrite_dit SHARED
   src/fdit_local_tonemap.cu
   src/fdit_normal_masks.cu
   src/fdit_optical_sculpt.cu
+  src/fdit_roi_chain_lock.cu
+  src/fdit_skin_blotch_v8.cu
   src/fdit_output_sharpen.cu
   src/fdit_skin_harmonize.cu
   src/fdit_skin_retouch.cu

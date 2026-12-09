@@ -5016,7 +5016,7 @@ unsafe fn probe_ben3(lib: &Library) -> Option<Ben3Symbols> {
 
 // ============================================================================
 // Wave FD-W19..W24 Photo/Color/Optical-Sculpt + FD-Q21 Pure-CUDA Qwen-Image-2.1
-// Stack bindings (full 378/378 `FDIT_API` Rust FFI parity).
+// Stack bindings (full 383/383 `FDIT_API` Rust FFI parity).
 // ============================================================================
 
 // ---- Constants from fdit_hsl_selective.h ----
@@ -5426,6 +5426,42 @@ pub struct FditOpticalSculptConfig {
     pub reserved0: i32,
 }
 
+/// Exact `FditSkinBlotchV8Config` (fdit_skin_blotch_v8.h): sizeof == 64, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditSkinBlotchV8Config {
+    pub luma_lift_strength: f32,
+    pub chroma_even_strength: f32,
+    pub max_dl_lift: f32,
+    pub sigma_uhf_4k: f32,
+    pub r_mid_4k: f32,
+    pub r_broad_4k: f32,
+    pub eps_mid: f32,
+    pub eps_broad: f32,
+    pub eps_chroma: f32,
+    pub edge_var_lo: f32,
+    pub edge_var_hi: f32,
+    pub max_lin: f32,
+    pub opacity: f32,
+    pub is_angel_tan: i32,
+    pub input_is_linear: i32,
+    pub reserved: u32,
+}
+
+/// Exact `FditProtectedShape` (fdit_roi_chain_lock.h): sizeof == 32, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditProtectedShape {
+    pub kind: i32,
+    pub p0: f32,
+    pub p1: f32,
+    pub p2: f32,
+    pub p3: f32,
+    pub p4: f32,
+    pub p5: f32,
+    pub flags: u32,
+}
+
 /// Exact `FditOutputSharpenConfig` (fdit_output_sharpen.h): sizeof == 56, alignof == 4.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -5768,7 +5804,8 @@ pub struct FditQwen21Tokenizer {
     _private: [u8; 0],
 }
 
-/// Wave FD-W19..W24 Photo/Color/Optical-Sculpt symbol group (47 `FDIT_API` exports).
+/// Wave FD-W19..W24 Photo/Color/Optical-Sculpt symbol group (47 `FDIT_API` exports)
+/// plus the Wave FD-W25e fdit_skin_blotch_v8 (2) and fdit_roi_chain_lock (3) exports (52 total).
 pub struct PhotoColorOpticsSymbols {
     // fdit_auto_balance.h
     pub auto_balance_default_targets: unsafe extern "C" fn(*mut FditAutoBalanceTargets),
@@ -6065,6 +6102,51 @@ pub struct PhotoColorOpticsSymbols {
         *const FditWhiteBalanceConfig,
         CudaStream,
     ) -> i32,
+    // fdit_skin_blotch_v8.h (Wave FD-W25e)
+    pub skin_blotch_v8_default_config: unsafe extern "C" fn(*mut FditSkinBlotchV8Config),
+    pub skin_blotch_v8_apply_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        *const f32,
+        *const f32,
+        i32,
+        i32,
+        *const FditSkinBlotchV8Config,
+        CudaStream,
+    ) -> i32,
+    // fdit_roi_chain_lock.h (Wave FD-W25e)
+    pub roi_chain_lock_restore_u8: unsafe extern "C" fn(
+        *const u8,
+        *const u8,
+        *mut u8,
+        *const f32,
+        f32,
+        *const FditProtectedShape,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub roi_chain_lock_restore_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *mut f32,
+        *const f32,
+        f32,
+        *const FditProtectedShape,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub roi_protect_mask_f32: unsafe extern "C" fn(
+        *mut f32,
+        *const FditProtectedShape,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> i32,
 }
 
 unsafe fn probe_photo_color_optics(lib: &Library) -> Option<PhotoColorOpticsSymbols> {
@@ -6129,6 +6211,17 @@ unsafe fn probe_photo_color_optics(lib: &Library) -> Option<PhotoColorOpticsSymb
             white_balance_default_config: load_sym(lib, b"fdit_white_balance_default_config\0")?,
             white_balance_compute_matrix: load_sym(lib, b"fdit_white_balance_compute_matrix\0")?,
             white_balance_apply_f32: load_sym(lib, b"fdit_white_balance_apply_f32\0")?,
+            skin_blotch_v8_default_config: load_sym(
+                lib,
+                b"fdit_skin_blotch_v8_default_config\0",
+            )?,
+            skin_blotch_v8_apply_rgb_f32: load_sym(
+                lib,
+                b"fdit_skin_blotch_v8_apply_rgb_f32\0",
+            )?,
+            roi_chain_lock_restore_u8: load_sym(lib, b"fdit_roi_chain_lock_restore_u8\0")?,
+            roi_chain_lock_restore_f32: load_sym(lib, b"fdit_roi_chain_lock_restore_f32\0")?,
+            roi_protect_mask_f32: load_sym(lib, b"fdit_roi_protect_mask_f32\0")?,
         })
     }
 }
@@ -7717,6 +7810,20 @@ mod tests {
         assert_eq!(offset_of!(FditOpticalSculptConfig, guided_radius), 52);
         assert_eq!(offset_of!(FditOpticalSculptConfig, input_is_linear), 56);
         assert_eq!(offset_of!(FditOpticalSculptConfig, reserved0), 60);
+        // fdit_skin_blotch_v8.h (Wave FD-W25e)
+        assert_eq!(size_of::<FditSkinBlotchV8Config>(), 64);
+        assert_eq!(align_of::<FditSkinBlotchV8Config>(), 4);
+        assert_eq!(offset_of!(FditSkinBlotchV8Config, luma_lift_strength), 0);
+        assert_eq!(offset_of!(FditSkinBlotchV8Config, opacity), 48);
+        assert_eq!(offset_of!(FditSkinBlotchV8Config, is_angel_tan), 52);
+        assert_eq!(offset_of!(FditSkinBlotchV8Config, input_is_linear), 56);
+        assert_eq!(offset_of!(FditSkinBlotchV8Config, reserved), 60);
+        // fdit_roi_chain_lock.h (Wave FD-W25e)
+        assert_eq!(size_of::<FditProtectedShape>(), 32);
+        assert_eq!(align_of::<FditProtectedShape>(), 4);
+        assert_eq!(offset_of!(FditProtectedShape, kind), 0);
+        assert_eq!(offset_of!(FditProtectedShape, p0), 4);
+        assert_eq!(offset_of!(FditProtectedShape, flags), 28);
         // fdit_output_sharpen.h
         assert_eq!(size_of::<FditOutputSharpenConfig>(), 56);
         assert_eq!(align_of::<FditOutputSharpenConfig>(), 4);

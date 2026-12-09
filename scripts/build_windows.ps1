@@ -12,9 +12,10 @@ param(
     [string]$Generator = "",
     [string]$CudaVersion = "",
     # Verified exact FDIT_API export count from libferrite_dit.so (nm -g --defined-only,
-    # TOTAL_T == FDIT_T == 378 after wiring Wave-19..24 + FD-Q21 W1..W7 engines incl. the
-    # fdit_qwen21_tokenizer_* group and fdit_qwen21_pipeline_run_batch_f32; 0 leaked globals).
-    [int]$ExpectedExports = 378
+    # TOTAL_T == FDIT_T == 383 after wiring Wave-19..24 + FD-Q21 W1..W7 engines + Wave FD-W25e
+    # fdit_skin_blotch_v8_* (2) and fdit_roi_chain_lock_* / fdit_roi_protect_mask_f32 (3);
+    # 0 leaked globals).
+    [int]$ExpectedExports = 383
 )
 
 $ErrorActionPreference = "Stop"
