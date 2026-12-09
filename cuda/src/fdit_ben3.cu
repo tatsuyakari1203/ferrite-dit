@@ -243,6 +243,16 @@ static inline bool ben3_vit_fused_off() {
     return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
 }
 
+/* FD-W28f runtime opt-out: FDIT_BEN3_ATTN_BF16_IO_OFF set to any non-empty value
+ * other than "0" keeps the exact FD-W28d/e fused-ViT FP32 Q/K/V/O attention path
+ * (k_qkv_split_rope + k_attn_bf16 + gemm_bias o_proj) for honest same-binary ABBA
+ * benchmarking. Also disabled automatically whenever !fused_vit (FDIT_BEN3_VIT_FUSED_OFF=1
+ * or !h->use_bf16) because the BF16-IO path only exists inside the fused ViT loop. */
+static inline bool ben3_attn_bf16_io_off() {
+    const char* env = std::getenv("FDIT_BEN3_ATTN_BF16_IO_OFF");
+    return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
+}
+
 /* FD-W28a forward declaration: k_ben3_conv3x3_bf16 is a file-scope static __global__
  * defined OUTSIDE this anonymous namespace (right after it closes, beside k_attn /
  * k_attn_bf16) and is launched exclusively via cudaLaunchKernel inside conv_as_gemm
@@ -289,6 +299,19 @@ static __global__ void k_qkv_split_rope(const float* __restrict__ qkv, float* __
                                         const float* __restrict__ cost, const float* __restrict__ sint, int T);
 static __global__ void k_gelu_to_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst_bf16, size_t n);
 
+/* FD-W28f forward declarations: k_qkv_split_rope_bf16 and k_attn_bf16_io are
+ * file-scope static __global__ defined OUTSIDE this anonymous namespace (right
+ * beside k_qkv_split_rope / k_attn_bf16) and are launched exclusively via
+ * cudaLaunchKernel inside infer_core and through the two extern "C" hidden+weak
+ * bridge launchers ben3_w28f_*_launch (NM_GLOBAL_CLEAN: nm -g never shows
+ * k_qkv_split_rope_bf16, k_attn_bf16_io or ben3_w28f_*). */
+static __global__ void k_qkv_split_rope_bf16(const float* __restrict__ qkv, __nv_bfloat16* __restrict__ qb_b,
+                                             __nv_bfloat16* __restrict__ kb_b, __nv_bfloat16* __restrict__ vb_b,
+                                             const float* __restrict__ cost, const float* __restrict__ sint, int T);
+static __global__ void __launch_bounds__(128, 5)
+k_attn_bf16_io(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K,
+               const __nv_bfloat16* __restrict__ V, __nv_bfloat16* __restrict__ O, int T);
+
 namespace {
 
 /* ---- Fixed architecture constants (BEN3 / DINOv3 ViT-B/16 @ 1024x1024) ---- */
@@ -304,6 +327,9 @@ constexpr int kT          = kP + 5;                     /* 4101    */
 constexpr int kLayersRun  = 11;                         /* layers 0..10 ONLY */
 constexpr float kLnEps    = 1e-5f;
 constexpr float kAttnScale = 0.125f;                    /* head_dim^-0.5 exactly (power of two) */
+/* FD-W28f: base-2 softmax scale -- preloading Q * kAttnScaleLog2E makes S = Q@K^T
+ * already in base-2 so the online softmax runs on single-instruction exp2f. */
+constexpr float kAttnScaleLog2E = kAttnScale * 1.4426950408889634074f;
 
 
 /* ------------------------------------------------------------------ */
@@ -1722,10 +1748,6 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
     float* xa      = (float*)h->ensure(S_XA, (size_t)kT * kD * sizeof(float));
     float* xb      = (float*)h->ensure(S_XB, (size_t)kT * kD * sizeof(float));
     float* ln      = (float*)h->ensure(S_LN, (size_t)kT * kD * sizeof(float));
-    float* qb      = (float*)h->ensure(S_Q, (size_t)kT * kD * sizeof(float));
-    float* kb      = (float*)h->ensure(S_K, (size_t)kT * kD * sizeof(float));
-    float* vb      = (float*)h->ensure(S_V, (size_t)kT * kD * sizeof(float));
-    float* ob      = (float*)h->ensure(S_O, (size_t)kT * kD * sizeof(float));
     float* upb     = (float*)h->ensure(S_UP, (size_t)kT * kMlp * sizeof(float));
     float* taps[4] = {
         (float*)h->ensure(S_TAP0, (size_t)kP * kD * sizeof(float)),
@@ -1733,7 +1755,7 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
         (float*)h->ensure(S_TAP2, (size_t)kP * kD * sizeof(float)),
         (float*)h->ensure(S_TAP3, (size_t)kP * kD * sizeof(float)),
     };
-    if (!img || !patches || !xa || !xb || !ln || !qb || !kb || !vb || !ob || !upb ||
+    if (!img || !patches || !xa || !xb || !ln || !upb ||
         !taps[0] || !taps[1] || !taps[2] || !taps[3]) return FDIT_BEN3_ERR_OOM;
 
     const float* cls = h->w.at("encoder.embeddings.cls_token");
@@ -1756,11 +1778,34 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
     if (fused_vit) {
         actb = (__nv_bfloat16*)h->ensure(S_ACT_BF16, (size_t)kT * kMlp * sizeof(__nv_bfloat16));
         if (!actb) return FDIT_BEN3_ERR_OOM;
-        static const int fkeys[3][3] = {{kT, kD, 3 * kD}, {kT, kD, kMlp}, {kT, kMlp, kD}};
-        for (int i = 0; i < 3 && fused_vit; ++i) {
+        /* FD-W28f: the FOURTH plan key {kT,kD,kD} guarantees gemm_bias_precast_bf16
+         * for o_proj has a BF16 cuBLASLt plan before the fused loop dispatches. */
+        static const int fkeys[4][3] = {{kT, kD, 3 * kD}, {kT, kD, kD}, {kT, kD, kMlp}, {kT, kMlp, kD}};
+        for (int i = 0; i < 4 && fused_vit; ++i) {
             const GemmPlan* plp = get_gemm_plan(h, fkeys[i][0], fkeys[i][1], fkeys[i][2]);
             if (!plp || !plp->is_bf16) fused_vit = false;
         }
+    }
+
+    /* FD-W28f: head-major BF16-IO attention when the fused ViT runs and the
+     * runtime opt-out is clear. Q/K/V/O scratch is allocated HERE (never
+     * unconditionally above): BF16 head-major halves with NO S_O at all when
+     * attn_bf16_io is true (31.50 MB peak scratch VRAM saved), else the
+     * untouched FP32 token-major quadruple for the 100% verbatim fallback. */
+    const bool attn_bf16_io = fused_vit && !ben3_attn_bf16_io_off();
+    float* qb = nullptr; float* kb = nullptr; float* vb = nullptr; float* ob = nullptr;
+    __nv_bfloat16 *qb_b = nullptr, *kb_b = nullptr, *vb_b = nullptr;
+    if (attn_bf16_io) {
+        qb_b = (__nv_bfloat16*)h->ensure(S_Q, (size_t)kT * kD * sizeof(__nv_bfloat16));
+        kb_b = (__nv_bfloat16*)h->ensure(S_K, (size_t)kT * kD * sizeof(__nv_bfloat16));
+        vb_b = (__nv_bfloat16*)h->ensure(S_V, (size_t)kT * kD * sizeof(__nv_bfloat16));
+        if (!qb_b || !kb_b || !vb_b) return FDIT_BEN3_ERR_OOM;
+    } else {
+        qb = (float*)h->ensure(S_Q, (size_t)kT * kD * sizeof(float));
+        kb = (float*)h->ensure(S_K, (size_t)kT * kD * sizeof(float));
+        vb = (float*)h->ensure(S_V, (size_t)kT * kD * sizeof(float));
+        ob = (float*)h->ensure(S_O, (size_t)kT * kD * sizeof(float));
+        if (!qb || !kb || !vb || !ob) return FDIT_BEN3_ERR_OOM;
     }
 
     /* ---- Preprocessing + patch embed + prefix tokens ---- */
@@ -1804,22 +1849,43 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
             }
             /* 2. fused QKV GEMM [4101,768]x[768,2304] into upb (S_UP reuse). */
             rc = gemm_bias_precast_bf16(h, st, upb, actb, qkvw, qkvb, kT, kD, 3 * kD);   if (rc) return rc;
-            /* 3. split Q/K/V + exact 2D RoPE on patch tokens in ONE pass. */
-            {
-                void* args[] = {(void*)&upb, (void*)&qb, (void*)&kb, (void*)&vb,
-                                (void*)&rcos, (void*)&rsin, (void*)&t_arg};
-                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_qkv_split_rope), dim3(kT), dim3(384), args, 0, st);
+            if (attn_bf16_io) {
+                /* 3. split Q/K/V + exact 2D RoPE on patch tokens in ONE pass,
+                 * writing HEAD-MAJOR [kHeads,T,kHd] BF16 straight from FP32. */
+                {
+                    void* args[] = {(void*)&upb, (void*)&qb_b, (void*)&kb_b, (void*)&vb_b,
+                                    (void*)&rcos, (void*)&rsin, (void*)&t_arg};
+                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_qkv_split_rope_bf16), dim3(kT), dim3(384), args, 0, st);
+                }
+                /* 4. BF16-IO FlashAttention-2: head-major BF16 Q/K/V in, token-major
+                 * BF16 O written DIRECTLY into actb (S_O never allocated). */
+                {
+                    int t_arg2 = kT;
+                    const void* args[] = {&qb_b, &kb_b, &vb_b, &actb, &t_arg2};
+                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn_bf16_io), dim3((kT + 63) / 64, kHeads), dim3(128),
+                                           const_cast<void**>(args), 0, st);
+                }
+                /* 5. precast BF16 o_proj: actb IS already the BF16 activation --
+                 * the last 11 FP32->BF16 activation casts are gone. */
+                rc = gemm_bias_precast_bf16(h, st, ln, actb, ow_, ob_b, kT, kD, kD);       if (rc) return rc;
+            } else {
+                /* 3. split Q/K/V + exact 2D RoPE on patch tokens in ONE pass. */
+                {
+                    void* args[] = {(void*)&upb, (void*)&qb, (void*)&kb, (void*)&vb,
+                                    (void*)&rcos, (void*)&rsin, (void*)&t_arg};
+                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_qkv_split_rope), dim3(kT), dim3(384), args, 0, st);
+                }
+                /* 4. BF16 FlashAttention-2 -> ob (unchanged kernel). */
+                {
+                    int t_arg2 = kT;
+                    const void* args[] = {&qb, &kb, &vb, &ob, &t_arg2};
+                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn_bf16), dim3((kT + 63) / 64, kHeads), dim3(128),
+                                           const_cast<void**>(args), 0, st);
+                }
+                /* 5. o_proj (gemm_bias casts ob into S_ACT_BF16 internally; actb is
+                 * dead here -- its qkv input was consumed by step 3). */
+                rc = gemm_bias(h, st, ln, ob, ow_, ob_b, kT, kD, kD);                      if (rc) return rc;
             }
-            /* 4. BF16 FlashAttention-2 -> ob (unchanged kernel). */
-            {
-                int t_arg2 = kT;
-                const void* args[] = {&qb, &kb, &vb, &ob, &t_arg2};
-                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn_bf16), dim3((kT + 63) / 64, kHeads), dim3(128),
-                                       const_cast<void**>(args), 0, st);
-            }
-            /* 5. o_proj (gemm_bias casts ob into S_ACT_BF16 internally; actb is
-             * dead here -- its qkv input was consumed by step 3). */
-            rc = gemm_bias(h, st, ln, ob, ow_, ob_b, kT, kD, kD);                          if (rc) return rc;
             /* 6. fused residual-add + layer-scale + LayerNorm -> x_alt AND actb. */
             {
                 void* args[] = {(void*)&x_cur, (void*)&ln, (void*)&lam1,
@@ -2944,6 +3010,46 @@ static __global__ void k_qkv_split_rope(const float* __restrict__ qkv, float* __
     kb[ob + j + 32] = k1 * c + k0 * s;
 }
 
+/* FD-W28f — BF16 head-major variant of k_qkv_split_rope: identical FP32 read of
+ * the fused [T,3*kD] QKV row and identical exact 2D RoPE on patch tokens t >= 5
+ * (p = t - 5; prefix tokens t < 5 stay unrotated), but the outputs are written
+ * HEAD-MAJOR [kHeads,T,kHd] BF16 (dst_base = ((size_t)h * T + t) * kHd with
+ * kHd == 64): every (h,t) row start is 128-byte aligned so all 32 warp threads
+ * coalesce cleanly, and per-head K+V become 100% L2-resident (1.05 MB contiguous
+ * per head instead of 3 KB strided). Grid dim3(T), block dim3(384), h = tid >> 5,
+ * j = tid & 31 -- ZERO div/mod, ZERO barriers. */
+static __global__ void k_qkv_split_rope_bf16(const float* __restrict__ qkv, __nv_bfloat16* __restrict__ qb_b,
+                                             __nv_bfloat16* __restrict__ kb_b, __nv_bfloat16* __restrict__ vb_b,
+                                             const float* __restrict__ cost, const float* __restrict__ sint, int T) {
+    int t = blockIdx.x;
+    if (t >= T) return;                            /* uniform across block */
+    int tid = threadIdx.x;                         /* blockDim.x == 384 */
+    const int h = tid >> 5;                        /* head 0..11          */
+    const int j = tid & 31;                        /* half-dim pair 0..31 */
+    const float* row = qkv + (size_t)t * (3 * kD);
+    const size_t hb = (size_t)h * kHd;             /* kHd == 64 */
+    const float q0 = row[hb + j],          q1 = row[hb + j + 32];
+    const float k0 = row[kD + hb + j],     k1 = row[kD + hb + j + 32];
+    const float v0 = row[2 * kD + hb + j], v1 = row[2 * kD + hb + j + 32];
+    const size_t dst_base = ((size_t)h * T + t) * kHd;   /* head-major [kHeads,T,kHd] */
+    vb_b[dst_base + j]      = __float2bfloat16(v0);
+    vb_b[dst_base + j + 32] = __float2bfloat16(v1);
+    if (t < 5) {                                   /* prefix tokens: unrotated */
+        qb_b[dst_base + j]      = __float2bfloat16(q0);
+        qb_b[dst_base + j + 32] = __float2bfloat16(q1);
+        kb_b[dst_base + j]      = __float2bfloat16(k0);
+        kb_b[dst_base + j + 32] = __float2bfloat16(k1);
+        return;
+    }
+    const int p = t - 5;
+    const float c = cost[(size_t)p * kHd + j];
+    const float s = sint[(size_t)p * kHd + j];
+    qb_b[dst_base + j]      = __float2bfloat16(q0 * c - q1 * s);
+    qb_b[dst_base + j + 32] = __float2bfloat16(q1 * c + q0 * s);
+    kb_b[dst_base + j]      = __float2bfloat16(k0 * c - k1 * s);
+    kb_b[dst_base + j + 32] = __float2bfloat16(k1 * c + k0 * s);
+}
+
 /* Exact erf GELU with direct BF16 rounding: grid-stride loop over n elements,
  * g = 0.5*v*(1+erf(v/sqrt(2))) computed in FP32 then __float2bfloat16(g).
  * Replaces the FP32-in-place k_gelu + the separate dn_proj activation cast. */
@@ -3840,6 +3946,362 @@ static __global__ void k_attn_bf16(const float* __restrict__ Q, const float* __r
 #endif
 }
 
+/* ------------------------------------------------------------------ */
+/* FD-W28f — Pure-PTX BF16 Tensor-Core FlashAttention-2 k_attn_bf16_io */
+/* (mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32). Same grid /  */
+/* block geometry as k_attn_bf16: dim3((T+63)/64, 12) x dim3(128),     */
+/* Br = 64 Q rows per block (4 warps x 16 rows), Bc = 32 keys per KV   */
+/* tile -- but Q/K/V are HEAD-MAJOR [kHeads,T,kHd] BF16 (stride kHd=64 */
+/* BF16 = 128 B per row) and O is TOKEN-MAJOR [T,kD] BF16 written      */
+/* DIRECTLY into actb = S_ACT_BF16 (S_O never allocated). K lands in   */
+/* SMEM with ZERO FP32 conversion / ZERO ben3_pack_bf16x2 (raw uint4   */
+/* words copied straight into Ks_u32), V transposes through only 8     */
+/* uniform lane^4 shuffles (ONE scalar temp register, NEVER vpar[16])  */
+/* fused with __byte_perm pair packing, Q is preloaded ONCE scaled by  */
+/* kAttnScaleLog2E so S = Q@K^T is already base-2 and the single-pass  */
+/* online softmax runs on single-instruction exp2f. __launch_bounds__  */
+/* (128, 5) holds the register budget at <= 96 regs with 0 spills on   */
+/* BOTH sm_80 and sm_120 (>= 5 blocks/SM). sm < 80 falls back to the   */
+/* identical scalar FP32 pipeline reading head-major BF16 and writing  */
+/* token-major BF16 so the grid matches on every arch.                 */
+/* ------------------------------------------------------------------ */
+
+static __global__ void __launch_bounds__(128, 5)
+k_attn_bf16_io(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K,
+               const __nv_bfloat16* __restrict__ V, __nv_bfloat16* __restrict__ O, int T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    /* ---- Pure-PTX BF16 Tensor-Core path (sm >= 80) ---- */
+    /* Same bank-conflict-free pre-packed BF16x2 SMEM layout as k_attn_bf16:
+     * Ks_u32[32][36] (K tile packed along the head dim, stride 36) plus
+     * transposed Vs_T_u32[64][20] (V^T tile packed along key pairs, stride 20)
+     * = 9,728 B total. */
+    __shared__ uint32_t Ks_u32[32][36];
+    __shared__ uint32_t Vs_T_u32[64][20];
+
+    const int tid     = threadIdx.x;            /* dim3(128): 4 warps linear */
+    const int warp_id = tid >> 5;                /* 0..3: one warp per 16 rows */
+    const int lane    = tid & 31;
+    const int group   = lane >> 2;               /* 0..7 */
+    const int t4      = lane & 3;                /* 0..3 */
+    const int h       = blockIdx.y;              /* head 0..11 */
+    const int q_base  = blockIdx.x * 64 + warp_id * 16;
+    const int r0      = q_base + group;          /* MMA row r   of this warp */
+    const int r1      = r0 + 8;                  /* MMA row r+8 of this warp */
+
+    /* Preload Q ONCE into BF16 A fragments scaled by kAttnScaleLog2E so
+     * S = Q@K^T is ALREADY in base-2 (single-instruction exp2f softmax).
+     * Per k-step ks = 0..3 (head dim 64 = 4 x k16) a0=(r0, kk+2*t4..+1),
+     * a1=(r1, same cols), a2=(r0, kk+2*t4+8..+9), a3=(r1, kk+2*t4+8..+9)
+     * with kk = ks*16 -- runs ONCE before the KV loop. */
+    uint32_t q_frag[4][4];
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int kk = ks * 16;
+        const __nv_bfloat16* qp0 = Q + ((size_t)h * T + r0) * kHd + kk;
+        const __nv_bfloat16* qp1 = Q + ((size_t)h * T + r1) * kHd + kk;
+        const bool ok0 = (r0 < T), ok1 = (r1 < T);
+        q_frag[ks][0] = ok0 ? ben3_pack_bf16x2(__bfloat162float(qp0[2 * t4])     * kAttnScaleLog2E,
+                                               __bfloat162float(qp0[2 * t4 + 1]) * kAttnScaleLog2E) : 0u;
+        q_frag[ks][1] = ok1 ? ben3_pack_bf16x2(__bfloat162float(qp1[2 * t4])     * kAttnScaleLog2E,
+                                               __bfloat162float(qp1[2 * t4 + 1]) * kAttnScaleLog2E) : 0u;
+        q_frag[ks][2] = ok0 ? ben3_pack_bf16x2(__bfloat162float(qp0[2 * t4 + 8]) * kAttnScaleLog2E,
+                                               __bfloat162float(qp0[2 * t4 + 9]) * kAttnScaleLog2E) : 0u;
+        q_frag[ks][3] = ok1 ? ben3_pack_bf16x2(__bfloat162float(qp1[2 * t4 + 8]) * kAttnScaleLog2E,
+                                               __bfloat162float(qp1[2 * t4 + 9]) * kAttnScaleLog2E) : 0u;
+    }
+
+    /* O accumulators: o[dt][e], dt = output-dim tile (8 x 8 dims), e =
+     * C-fragment element of the m16n8k16 MMA. m/l per row pair. */
+    float o[8][4];
+    #pragma unroll
+    for (int dt = 0; dt < 8; ++dt)
+        o[dt][0] = o[dt][1] = o[dt][2] = o[dt][3] = 0.0f;
+    float m0 = -1e30f, m1 = -1e30f, l0 = 0.0f, l1 = 0.0f;
+
+    /* ---- KV tile loop: Bc = 32 keys/values per tile ---- */
+    for (int j0 = 0; j0 < T; j0 += 32) {
+        /* Cooperative load: c = tid >> 2 (key row 0..31), dc = (tid&3)*16
+         * (head-dim offset). K rows are ALREADY BF16 head-major: two uint4
+         * loads (8 uint32 = 16 BF16) copy STRAIGHT into Ks_u32 -- ZERO FP32
+         * conversion, ZERO ben3_pack_bf16x2. V is loaded the same way and
+         * stored TRANSPOSED, packed bf16x2 along KEY PAIRS via __byte_perm:
+         * the odd-key half of each pair arrives via ONE uniform lane^4
+         * shuffle streamed as a SINGLE scalar temp register (NEVER vpar[16]).
+         * OOB rows zero-fill so padded keys never reach an MMA. */
+        const int c  = tid >> 2;
+        const int dc = (tid & 3) * 16;
+        {
+            const __nv_bfloat16* kp = K + ((size_t)h * T + (j0 + c)) * kHd + dc;
+            if (j0 + c < T && (reinterpret_cast<uintptr_t>(kp) & 15u) == 0u) {
+                const uint4 g0 = *reinterpret_cast<const uint4*>(kp);
+                const uint4 g1 = *reinterpret_cast<const uint4*>(kp + 8);
+                Ks_u32[c][dc / 2 + 0] = g0.x; Ks_u32[c][dc / 2 + 1] = g0.y;
+                Ks_u32[c][dc / 2 + 2] = g0.z; Ks_u32[c][dc / 2 + 3] = g0.w;
+                Ks_u32[c][dc / 2 + 4] = g1.x; Ks_u32[c][dc / 2 + 5] = g1.y;
+                Ks_u32[c][dc / 2 + 6] = g1.z; Ks_u32[c][dc / 2 + 7] = g1.w;
+            } else {
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const bool ok = (j0 + c < T);
+                    Ks_u32[c][dc / 2 + u] = ok ? ben3_pack_bf16x2(__bfloat162float(kp[u * 2]),
+                                                                  __bfloat162float(kp[u * 2 + 1])) : 0u;
+                }
+            }
+        }
+        {
+            const __nv_bfloat16* vp = V + ((size_t)h * T + (j0 + c)) * kHd + dc;
+            uint32_t vloc[8];
+            const bool self_ok = (j0 + c < T);
+            if (self_ok && (reinterpret_cast<uintptr_t>(vp) & 15u) == 0u) {
+                const uint4 g0 = *reinterpret_cast<const uint4*>(vp);
+                const uint4 g1 = *reinterpret_cast<const uint4*>(vp + 8);
+                vloc[0] = g0.x; vloc[1] = g0.y; vloc[2] = g0.z; vloc[3] = g0.w;
+                vloc[4] = g1.x; vloc[5] = g1.y; vloc[6] = g1.z; vloc[7] = g1.w;
+            } else {
+                #pragma unroll
+                for (int u = 0; u < 8; ++u)
+                    vloc[u] = self_ok ? ben3_pack_bf16x2(__bfloat162float(vp[u * 2]),
+                                                         __bfloat162float(vp[u * 2 + 1])) : 0u;
+            }
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const uint32_t vpar = __shfl_sync(0xffffffffu, vloc[u], lane ^ 4);
+                if ((c & 1) == 0) {   /* even-key thread stores the packed key pair */
+                    const uint32_t p = (j0 + c + 1 < T) ? vpar : 0u;
+                    Vs_T_u32[dc + 2 * u + 0][c >> 1] = __byte_perm(vloc[u], p, 0x5410u);
+                    Vs_T_u32[dc + 2 * u + 1][c >> 1] = __byte_perm(vloc[u], p, 0x7632u);
+                }
+            }
+        }
+        __syncthreads();
+
+        /* (2) S = Q@K^T via mma.sync.aligned.m16n8k16.row.col.f32.bf16:
+         * A frags from q_frag (ALREADY base-2 scaled), B frags from Ks_u32.
+         * C layout: s[nt][e] holds keys nt*8+t4*2(+1), rows r0 / r0+8. */
+        float s[4][4];
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const uint32_t b0 = Ks_u32[nt * 8 + group][ks * 8 + t4    ];
+                const uint32_t b1 = Ks_u32[nt * 8 + group][ks * 8 + t4 + 4];
+                float d0 = s[nt][0], d1 = s[nt][1], d2 = s[nt][2], d3 = s[nt][3];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(q_frag[ks][0]), "r"(q_frag[ks][1]), "r"(q_frag[ks][2]), "r"(q_frag[ks][3]),
+                      "r"(b0), "r"(b1));
+                s[nt][0] = d0; s[nt][1] = d1; s[nt][2] = d2; s[nt][3] = d3;
+            }
+        }
+
+        /* (3) SINGLE-pass online softmax on exp2f -- NO per-row continue before
+         * the shuffles: OOB rows/cols are masked to -1e30f up front so every
+         * lane reaches __shfl_xor_sync uniformly and padded keys produce exact
+         * 0.0 probability. ONE 4-lane butterfly max -> ONE alpha pair ->
+         * p written IN-PLACE over s -> ONE butterfly sum -> ONE o rescale. */
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int k_even = j0 + nt * 8 + t4 * 2;
+            const int k_odd  = k_even + 1;
+            if (k_even >= T) { s[nt][0] = -1e30f; s[nt][2] = -1e30f; }
+            if (k_odd  >= T) { s[nt][1] = -1e30f; s[nt][3] = -1e30f; }
+            if (r0 >= T)     { s[nt][0] = -1e30f; s[nt][1] = -1e30f; }
+            if (r1 >= T)     { s[nt][2] = -1e30f; s[nt][3] = -1e30f; }
+        }
+        float me0 = -1e30f, me1 = -1e30f;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            me0 = fmaxf(me0, fmaxf(s[nt][0], s[nt][1]));
+            me1 = fmaxf(me1, fmaxf(s[nt][2], s[nt][3]));
+        }
+        me0 = fmaxf(me0, __shfl_xor_sync(0xffffffffu, me0, 1));
+        me0 = fmaxf(me0, __shfl_xor_sync(0xffffffffu, me0, 2));
+        me1 = fmaxf(me1, __shfl_xor_sync(0xffffffffu, me1, 1));
+        me1 = fmaxf(me1, __shfl_xor_sync(0xffffffffu, me1, 2));
+        const float m_blk0 = fmaxf(m0, me0);
+        const float m_blk1 = fmaxf(m1, me1);
+        /* Guard the very first tile: alpha starts at exactly 0 when m is
+         * still -1e30f -- never exp2f(-1e30 - (-1e30)) or NaN on inf-inf. */
+        const float alpha0 = (m0 <= -1e29f) ? 0.0f : exp2f(m0 - m_blk0);
+        const float alpha1 = (m1 <= -1e29f) ? 0.0f : exp2f(m1 - m_blk1);
+        float le0 = 0.0f, le1 = 0.0f;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int k_even = j0 + nt * 8 + t4 * 2;
+            const int k_odd  = k_even + 1;
+            const float p0 = (k_even < T) ? exp2f(s[nt][0] - m_blk0) : 0.0f;
+            const float p1 = (k_odd  < T) ? exp2f(s[nt][1] - m_blk0) : 0.0f;
+            const float p2 = (k_even < T) ? exp2f(s[nt][2] - m_blk1) : 0.0f;
+            const float p3 = (k_odd  < T) ? exp2f(s[nt][3] - m_blk1) : 0.0f;
+            s[nt][0] = p0; s[nt][1] = p1; s[nt][2] = p2; s[nt][3] = p3;  /* in-place P */
+            le0 += p0 + p1;
+            le1 += p2 + p3;
+        }
+        le0 += __shfl_xor_sync(0xffffffffu, le0, 1);
+        le0 += __shfl_xor_sync(0xffffffffu, le0, 2);
+        le1 += __shfl_xor_sync(0xffffffffu, le1, 1);
+        le1 += __shfl_xor_sync(0xffffffffu, le1, 2);
+        l0 = l0 * alpha0 + le0;
+        l1 = l1 * alpha1 + le1;
+        #pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            o[dt][0] *= alpha0; o[dt][1] *= alpha0;
+            o[dt][2] *= alpha1; o[dt][3] *= alpha1;
+        }
+        m0 = m_blk0; m1 = m_blk1;
+
+        /* (4) ZERO-SHUFFLE P repack FUSED with O += P@V: the S-MMA C fragments
+         * already hold ADJACENT key pairs per thread, so each pair packs
+         * directly into ONE bf16x2 A fragment. Two m16n8k16 k-steps x eight
+         * dt output-dim tiles consume B fragments straight from the
+         * transposed V tile. */
+        #pragma unroll
+        for (int kt = 0; kt < 2; ++kt) {
+            const uint32_t a0 = ben3_pack_bf16x2(s[kt * 2 + 0][0], s[kt * 2 + 0][1]);
+            const uint32_t a1 = ben3_pack_bf16x2(s[kt * 2 + 0][2], s[kt * 2 + 0][3]);
+            const uint32_t a2 = ben3_pack_bf16x2(s[kt * 2 + 1][0], s[kt * 2 + 1][1]);
+            const uint32_t a3 = ben3_pack_bf16x2(s[kt * 2 + 1][2], s[kt * 2 + 1][3]);
+            #pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                const uint32_t b0 = Vs_T_u32[dt * 8 + group][kt * 8 + t4    ];
+                const uint32_t b1 = Vs_T_u32[dt * 8 + group][kt * 8 + t4 + 4];
+                float d0 = o[dt][0], d1 = o[dt][1], d2 = o[dt][2], d3 = o[dt][3];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+                      "r"(b0), "r"(b1));
+                o[dt][0] = d0; o[dt][1] = d1; o[dt][2] = d2; o[dt][3] = d3;
+            }
+        }
+        __syncthreads();
+    }
+
+    /* ---- epilogue: lane owns (row r0/r1, col dt*8 + t4*2..+1). Normalize by
+     * inv_l, pack bf16x2 and store as ONE aligned 32-bit word straight into the
+     * token-major BF16 O (= actb / S_ACT_BF16 on the fused path). ---- */
+    {
+        const float inv_l0 = 1.0f / l0;
+        const float inv_l1 = 1.0f / l1;
+        #pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            const int col = dt * 8 + t4 * 2;
+            if (r0 < T) {
+                uint32_t* op = reinterpret_cast<uint32_t*>(O + (size_t)r0 * kD + h * kHd + col);
+                op[0] = ben3_pack_bf16x2(o[dt][0] * inv_l0, o[dt][1] * inv_l0);
+            }
+            if (r1 < T) {
+                uint32_t* op = reinterpret_cast<uint32_t*>(O + (size_t)r1 * kD + h * kHd + col);
+                op[0] = ben3_pack_bf16x2(o[dt][2] * inv_l1, o[dt][3] * inv_l1);
+            }
+        }
+    }
+#else
+    /* ---- scalar FP32 CUDA-core fallback for sm < 80 ---- */
+    /* Br = 64 block with only 128 threads: two sequential sub = 0..1 passes
+     * over 32-row chunks (row base qbase = blockIdx.x*64 + sub*AT_TQ) so the
+     * grid is identical to the BF16 path on every arch. Each pass runs the
+     * pre-FD-W26i scalar pipeline verbatim (SMEM Q/K/V/P/O tiles + per-row
+     * online softmax over 4 threads per row), reading head-major BF16 Q/K/V
+     * via __bfloat162float and writing token-major BF16 O via __float2bfloat16. */
+    __shared__ float Qs[AT_TQ][kHd + AT_NP];
+    __shared__ float Ks[AT_TK][kHd + AT_NP];
+    __shared__ float Vs[AT_TK][kHd + AT_NP];
+    __shared__ float Ps[AT_TQ][AT_TK];
+    __shared__ float Os[AT_TQ][kHd + AT_NP];
+    __shared__ float ms[AT_TQ], ls[AT_TQ], als[AT_TQ];
+
+    const int h   = blockIdx.y;
+    const int tid = threadIdx.x;                    /* blockDim.x == 128 */
+
+    for (int sub = 0; sub < 2; ++sub) {
+        const int qbase = blockIdx.x * 64 + sub * AT_TQ;
+
+        for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* load Q tile + init accumulators */
+            int i = idx / kHd, d = idx % kHd;
+            int t = qbase + i;
+            Qs[i][d] = (t < T) ? __bfloat162float(Q[((size_t)h * T + t) * kHd + d]) : 0.0f;
+            Os[i][d] = 0.0f;
+        }
+        if (tid < AT_TQ) { ms[tid] = -INFINITY; ls[tid] = 0.0f; }
+        __syncthreads();
+
+        const int nk = (T + AT_TK - 1) / AT_TK;
+        for (int it = 0; it < nk; ++it) {
+            const int kb = it * AT_TK;
+            for (int idx = tid; idx < AT_TK * kHd; idx += 128) {
+                int j = idx / kHd, d = idx % kHd;
+                int t = kb + j;
+                bool ok = (t < T);
+                Ks[j][d] = ok ? __bfloat162float(K[((size_t)h * T + t) * kHd + d]) : 0.0f;
+                Vs[j][d] = ok ? __bfloat162float(V[((size_t)h * T + t) * kHd + d]) : 0.0f;
+            }
+            __syncthreads();
+
+            for (int o = 0; o < (AT_TQ * AT_TK) / 128; ++o) {   /* S tile: 8 dots of length 64 per thread */
+                int idx = tid + o * 128;
+                int i = idx / AT_TK, j = idx % AT_TK;
+                float s = 0.0f;
+                #pragma unroll
+                for (int d = 0; d < kHd; ++d) s += Qs[i][d] * Ks[j][d];
+                s *= kAttnScale;
+                Ps[i][j] = ((kb + j) < T) ? s : -INFINITY;      /* mask padded keys */
+            }
+            __syncthreads();
+
+            {                                                    /* per-row online softmax update */
+                const int i    = tid >> 2;
+                const int lane = tid & 3;
+                float mx = -INFINITY;
+                #pragma unroll
+                for (int jj = 0; jj < 8; ++jj) mx = fmaxf(mx, Ps[i][lane * 8 + jj]);
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+                const float mn = fmaxf(ms[i], mx);
+                const float al = (mn == -INFINITY) ? 0.0f : expf(ms[i] - mn);
+                float lsum = 0.0f;
+                #pragma unroll
+                for (int jj = 0; jj < 8; ++jj) {
+                    float pv = (mn == -INFINITY) ? 0.0f : expf(Ps[i][lane * 8 + jj] - mn);
+                    Ps[i][lane * 8 + jj] = pv;
+                    lsum += pv;
+                }
+                lsum += __shfl_xor_sync(0xffffffffu, lsum, 1);
+                lsum += __shfl_xor_sync(0xffffffffu, lsum, 2);
+                if (lane == 0) {
+                    als[i] = al;
+                    ms[i]  = mn;
+                    ls[i]  = ls[i] * al + lsum;
+                }
+            }
+            __syncthreads();
+
+            for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* fused rescale-by-alpha + P @ V accumulation */
+                int i = idx / kHd, d = idx % kHd;
+                float acc = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < AT_TK; ++j) acc += Ps[i][j] * Vs[j][d];
+                Os[i][d] = Os[i][d] * als[i] + acc;
+            }
+            __syncthreads();
+        }
+
+        for (int idx = tid; idx < AT_TQ * kHd; idx += 128) {   /* final normalize + token-major BF16 store */
+            int i = idx / kHd, d = idx % kHd;
+            int t = qbase + i;
+            if (t < T) O[(size_t)t * kD + h * kHd + d] = __float2bfloat16(Os[i][d] / ls[i]);
+        }
+        __syncthreads();   /* before the next sub pass reuses the SMEM tiles */
+    }
+#endif
+}
+
 /* Bridge launchers: the ONLY entry points the standalone test drives. Both
  * go through cudaLaunchKernel exclusively and carry hidden visibility so the
  * linker localizes them in the final binary (NM_GLOBAL_CLEAN). */
@@ -3869,6 +4331,29 @@ void fdit_w26q_ben3_attn_bf16_launch(const float* Q, const float* K, const float
     const void* args[] = {&Q, &K, &V, &O, &T};
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn_bf16),
                            dim3((T + 63) / 64, kHeads), dim3(128),
+                           const_cast<void**>(args), 0, st);
+}
+
+/* FD-W28f test bridges for cuda/tests/test_ben3_attn_bf16_io.cpp: TWO hidden +
+ * weak extern "C" launchers so the production object's nm -g T-symbol list stays
+ * clean AND libferrite_dit.so keeps its exact dynamic export count (zero public
+ * C ABI changes). Named WITHOUT an "fdit_" prefix on purpose; each launches its
+ * kernel exclusively through cudaLaunchKernel. */
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28f_qkv_split_rope_bf16_launch(const float* qkv, __nv_bfloat16* qb_b, __nv_bfloat16* kb_b,
+                                          __nv_bfloat16* vb_b, const float* cost, const float* sint,
+                                          int T, cudaStream_t st) {
+    void* args[] = {(void*)&qkv, (void*)&qb_b, (void*)&kb_b, (void*)&vb_b,
+                    (void*)&cost, (void*)&sint, (void*)&T};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_qkv_split_rope_bf16), dim3((unsigned)T), dim3(384), args, 0, st);
+}
+
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28f_attn_bf16_io_launch(const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
+                                   __nv_bfloat16* O, int T, cudaStream_t st) {
+    const void* args[] = {&Q, &K, &V, &O, &T};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn_bf16_io),
+                           dim3((unsigned)((T + 63) / 64), (unsigned)kHeads), dim3(128),
                            const_cast<void**>(args), 0, st);
 }
 
