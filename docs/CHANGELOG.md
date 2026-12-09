@@ -2,6 +2,14 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W28h — BEN3 Zero-Bubble Sub-80ms Completion Pack (HEAD `099a2cb`)
+
+### Added
+- **FD-W28h (`099a2cb`) — BEN3 Zero-Bubble Sub-80ms Completion Pack:** `cuda/src/fdit_ben3.cu` + `cuda/tests/test_ben3_zero_bubble_sub80ms.cpp` — three zero-spill pillars (opt-out `FDIT_BEN3_W28H_OFF=1`, zero compiler warnings, `SM_80`+`SM_120`, `NM_GLOBAL_T_CLEAN`, `STACK:0/LOCAL:0`) — (1) zero-bubble async classifier head: `k_bias_and_avgpool_vec4` (`40` regs on `sm_120`) fusing `refinenet1.out_conv.bias` + spatial avgpool in one `float4` pass while skipping the separate `268 MB` bias pass in `ffb`, plus single-block `k_classifier_head_3` (`42` regs) replacing 2 `M=1` cuBLASLt GEMMs + casts + ReLU, with pinned-host `h_logits_pinned` and `cudaEventRecord`/`cudaEventSynchronize` overlapped behind ~`14.7 ms` of `best`-independent `mask_head` trunk layers (`output_conv1` + `upsample_2x.0` + `upsample_2x.2`); (2) 128-bit `float4` `k_bias_relu_vec4` (`34` regs) for direct Conv1x1 outputs + gating of the redundant `k_add_kernel` in `ffb` under `!w28g`; (3) fused `k_pre_im2col_bf16` (`39` regs) writing the BF16 patch-embed directly from `d_rgb_hwc` into `S_ACT_BF16` feeding the precast BF16 GEMM (`S_IMG` & `S_PATCHES` never allocated → **`25,165,824 B (~24.00 MiB)`** peak scratch VRAM saved, **~389 MiB** cumulative across W28e+f+g+h!).
+
+### Verified
+- FD-W28h live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): `cuda/tests/test_ben3_zero_bubble_sub80ms.cpp` **54/54** PASS (`alpha cosine=1.000000`, `mae=0.000000`, **0 B** host/event/VRAM leak); BEN3 `1024x1024` E2E ABBA warm median **80.57 → 79.35 ms** (**sub-80ms target MET**, vs W28g-with-add-gate `80.02 ms`); rebuilt `libferrite_dit.so` (**385/385** exact dynamic C ABI exports, **0** warnings) `test_ben3_resize_ps` **45/45** PASS warm median **79.44 ms** (**3.0525×** vs legacy `242.48 ms`, **6.51×** cumulative vs original `516.9 ms`, `fast vs GT cosine=0.999999`, `mae=0.000041`, **0 B** VRAM leak); **0 B** stack/local spills on BOTH `sm_80` and `sm_120`; runtime opt-out `FDIT_BEN3_W28H_OFF=1` added alongside preserved prior BEN3 opt-outs.
+
 ## Wave FD-W29a — MoGe-2 Load-Time Pre-Packed BF16 Weight Arena + `exp2f` FlashAttention-2 (HEAD `71ba7bb`)
 
 ### Added
