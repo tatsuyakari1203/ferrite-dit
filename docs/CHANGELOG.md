@@ -2,6 +2,14 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W28c — BEN3 Sub-100ms Breakthrough: 64-Co Pure-PTX BF16 Tensor-Core Conv3x3 (`k_ben3_conv3x3_bf16_co64`) (HEAD `2591bf4`)
+
+### Added
+- **FD-W28c (`2591bf4`) — BEN3 64-Co Pure-PTX BF16 Tensor-Core Conv3x3 (`k_ben3_conv3x3_bf16_co64`):** `cuda/src/fdit_ben3.cu` + `cuda/tests/test_ben3_bf16_conv3x3_co64.cpp` — upgrades the FD-W28a 32-Co kernel to a `64` Co × `8` H × `16` W output tile (`__launch_bounds__(256, 2)`, `K_chunk=16`, **24,192 B** SMEM = `5,760 B` `sIn[10][18][8]` + `18,432 B` union `sW[9][64][8]/sOut[32][8][17]`, 1-bit XOR bank-conflict-free swizzle, `128` regs, `0 B` stack/spills, `SM_80`+`SM_120`, `NM_GLOBAL_CLEAN`) with load-time `#c3` `[Co, 9, Ci]` zero-division coalesced repack of all 22 `Co > 32` decoder Conv3x3 tensors; opt-out `FDIT_BEN3_CONV3X3_CO64_OFF=1`.
+
+### Verified
+- FD-W28c live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): ABBA microkernel vs FD-W28a 32-Co — `1024x1024 64->64` **5.3731 → 3.2976 ms** (**1.629×**, 23.4 TFLOP/s), `512x512 256->128` **10.0714 → 5.6962 ms** (**1.768×**, 27.1 TFLOP/s), `256x256 256->256` **5.0285 → 2.7917 ms** (**1.801×**, 27.7 TFLOP/s), `128x128 256->256` **1.1777 → 0.6799 ms** (**1.732×**, 28.4 TFLOP/s); live BEN3 `1024x1024` warm E2E ABBA **117.75 → 96.05 ms** (**-21.70 ms**, **1.226×** over FD-W28a, **1.429×** over im2col legacy `137.29 ms`, cumulative **5.38×** vs original `516.9 ms`) — breaking the **100 ms** barrier on consumer RTX 5060 Ti; **593/593** PASS (384/384 exact-integer `0.0` vs FP64 golden, `alpha cosine=1.000000`, `mae=0.000001` vs both `co32` and legacy, **0 B** VRAM leak across 3 create/infer/destroy cycles); public C ABI unchanged at **385/385** exact dynamic exports.
+
 ## Wave FD-W28a — BEN3 Zero-`im2col` Pure-PTX BF16 `m16n8k16` Halo-Tiled Implicit-GEMM NCHW Conv3x3 (HEAD `3ef95e9`)
 
 ### Added
