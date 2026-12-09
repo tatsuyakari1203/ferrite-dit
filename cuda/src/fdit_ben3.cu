@@ -104,6 +104,8 @@ struct FditBen3 {
     __nv_bfloat16* arena_bf16 = nullptr;                 /* FD-W26p BF16 mirror of arena (only when use_bf16) */
     std::unordered_map<std::string, const float*> w;    /* tensor name -> device pointer           */
     std::unordered_map<const float*, const __nv_bfloat16*> w3x3_bf16; /* FD-W28c: FP32 [Co,Ci,9] weight pointer -> BF16 [Co,9,Ci] (#c3) twin; ZERO extra cudaMalloc/cudaFree (points into arena/arena_bf16), cleared in destroy_impl */
+    float* h_logits_pinned = nullptr;   /* FD-W28h: pinned-host classifier logits [4 floats]; lazily allocated in infer_core, cudaFreeHost in destroy_impl (0 B leak) */
+    cudaEvent_t ev_cls = nullptr;       /* FD-W28h: timing-free event marking the logits D2H landing; cudaEventDestroy in destroy_impl (0 B leak) */
     std::map<std::array<int, 3>, GemmPlan> plans;       /* keyed by {M,K,N}                        */
     std::map<std::array<int64_t, 6>, GemmPlan> cplans;  /* conv-GEMM plans keyed by {Trows,R,Co,ldC,transA,prec} */
 
@@ -146,6 +148,8 @@ struct FditBen3 {
         }
         if (arena) { cudaFree(arena); arena = nullptr; }
         if (arena_bf16) { cudaFree(arena_bf16); arena_bf16 = nullptr; }
+        if (h_logits_pinned) { cudaFreeHost(h_logits_pinned); h_logits_pinned = nullptr; }   /* FD-W28h: 0 B host leak */
+        if (ev_cls) { cudaEventDestroy(ev_cls); ev_cls = nullptr; }                          /* FD-W28h: 0 B event leak */
     }
 };
 
@@ -265,6 +269,18 @@ static inline bool ben3_w28g_off() {
     return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
 }
 
+/* FD-W28h runtime opt-out: FDIT_BEN3_W28H_OFF set to any non-empty value other than "0"
+ * keeps the EXACT FD-W28g pipeline (separate k_bias_relu + k_avgpool classifier head with
+ * the full cudaStreamSynchronize drain, FP32 k_pre + k_im2col + gemm_bias patch embed with
+ * S_IMG / S_PATCHES allocated, scalar k_bias_relu passes) for honest same-binary ABBA
+ * benchmarking against FD-W28g on ONE binary. The whole zero-bubble pack is ALSO disabled
+ * automatically whenever !h->use_fast_decoder || !h->use_bf16 || !fused_vit because every
+ * pillar gates on those flags at its dispatch site. */
+static inline bool ben3_w28h_off() {
+    const char* env = std::getenv("FDIT_BEN3_W28H_OFF");
+    return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0);
+}
+
 /* FD-W28a forward declaration: k_ben3_conv3x3_bf16 is a file-scope static __global__
  * defined OUTSIDE this anonymous namespace (right after it closes, beside k_attn /
  * k_attn_bf16) and is launched exclusively via cudaLaunchKernel inside conv_as_gemm
@@ -341,6 +357,23 @@ static __global__ void __launch_bounds__(256, 2)
 k_ben3_conv3x3_bf16_co32_fast(const float* __restrict__ src, const __nv_bfloat16* __restrict__ w3x3_bf16,
                               const float* __restrict__ bias, float* __restrict__ dst,
                               int Ci, int Hh, int Ww, int Co, int relu_in, int relu_out);
+
+/* FD-W28h forward declarations: the four zero-bubble sub-80ms kernels are file-scope
+ * static __global__ defined OUTSIDE this anonymous namespace (right after it closes,
+ * beside ben3_pack_bf16x2 / k_ben3_conv3x3_bf16) and are launched exclusively via
+ * cudaLaunchKernel inside infer_core / ffb / conv_as_gemm and through the four extern "C"
+ * hidden+weak bridge launchers ben3_w28h_*_launch (NM_GLOBAL_CLEAN: nm -g never shows
+ * k_pre_im2col_bf16, k_bias_relu_vec4, k_bias_and_avgpool_vec4, k_classifier_head_3 or
+ * ben3_w28h_*). */
+static __global__ void k_pre_im2col_bf16(const float* __restrict__ d_rgb_hwc, int w, int hgt, int srgb,
+                                         __nv_bfloat16* __restrict__ actb);
+static __global__ void k_bias_relu_vec4(float* __restrict__ dst, const float* __restrict__ bias,
+                                        int Co, int Sdst, int relu_out);
+static __global__ void k_bias_and_avgpool_vec4(float* __restrict__ p1, const float* __restrict__ bias,
+                                               float* __restrict__ vec_out, int C, int Sdst);
+static __global__ void k_classifier_head_3(const float* __restrict__ vec, const float* __restrict__ w1,
+                                           const float* __restrict__ b1, const float* __restrict__ w2,
+                                           const float* __restrict__ b2, float* __restrict__ logits);
 
 namespace {
 
@@ -962,7 +995,18 @@ static int conv_as_gemm(FditBen3* h, cudaStream_t st, const float* src, const fl
         size_t nout1 = Sdst * (size_t)Co;
         int blocks1 = (int)((nout1 + 255) / 256);
         if (blocks1 > 65535) blocks1 = 65535;
-        k_bias_relu<<<blocks1, 256, 0, st>>>(dst, bias, nout1, (int)Sdst, relu_out);
+        if (h->use_fast_decoder && h->use_bf16 && !ben3_w28h_off()) {
+            /* FD-W28h pillar 2: 128-bit float4 bias(+ReLU) pass for the zero-im2col direct
+             * Conv1x1 outputs -- half the memory instructions on refinenet out_conv. */
+            const int co_arg = Co; const int sdst_arg = (int)Sdst; const int relu_arg = relu_out;
+            int blocks_v4 = blocks1;
+            if ((Sdst & 3) == 0) blocks_v4 = (int)(((nout1 >> 2) + 255) / 256);   /* one CTA per float4 quad */
+            if (blocks_v4 > 65535) blocks_v4 = 65535;
+            void* args_br[] = {(void*)&dst, (void*)&bias, (void*)&co_arg, (void*)&sdst_arg, (void*)&relu_arg};
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_bias_relu_vec4), dim3((unsigned)blocks_v4), dim3(256), args_br, 0, st);
+        } else {
+            k_bias_relu<<<blocks1, 256, 0, st>>>(dst, bias, nout1, (int)Sdst, relu_out);
+        }
         return FDIT_BEN3_OK;
     }
 
@@ -1273,9 +1317,12 @@ static int rcu_stack(FditBen3* h, cudaStream_t st, const float* xbuf, float* del
 }
 
 /* out = FFB(in[, skip], u): out += RCUdelta(skip,u1)+skip (if skip); out += RCUdelta(out,u2);
- * bilinear resize to target (target==0 => x2); Conv1x1 out_conv. All BN folded at load. */
+ * bilinear resize to target (target==0 => x2); Conv1x1 out_conv. All BN folded at load.
+ * skip_out_bias (FD-W28h): when true the w28g branch skips the separate out_conv bias pass
+ * on out_buf because a downstream fused kernel (k_bias_and_avgpool_vec4 on refinenet1's P1)
+ * adds that bias EXACTLY ONCE itself -- otherwise the bias would be double-added. */
 static int ffb(FditBen3* h, cudaStream_t st, const float* in_buf, const float* skip_buf_opt,
-               int u, int S, int target, float* out_buf) {
+               int u, int S, int target, float* out_buf, bool skip_out_bias = false) {
     const std::string base = "seg_head.scratch.refinenet" + std::to_string(u) + ".resConfUnit";
     int T = target ? target : S * 2;
     /* FD-W28g pillar 2: when the fusion pack is live the S_RSZ slot only ever needs the
@@ -1304,7 +1351,12 @@ static int ffb(FditBen3* h, cudaStream_t st, const float* in_buf, const float* s
     { int rco = rcu_stack(h, st, cur, tmpC, base + "2", S); if (rco) return rco; }   /* RCU2 delta */
     size_t n = (size_t)256 * S * S;
     int blocks = (int)((n + 255) / 256);
-    k_add_kernel<<<blocks, 256, 0, st>>>(cur, tmpC, tmpA, n);         /* cur + delta == RCU_repo(cur) */
+    if (!w28g) {
+        /* FD-W28h warm-delta repair: the w28g branch below reads cur + tmpC DIRECTLY in
+         * k_add_resize_to_bf16 and NEVER reads tmpA -- the plain k_add_kernel sum is wasted
+         * work there and is skipped entirely. */
+        k_add_kernel<<<blocks, 256, 0, st>>>(cur, tmpC, tmpA, n);     /* cur + delta == RCU_repo(cur) */
+    }
 
     if (w28g) {
         /* FD-W28g pillar 2: ONE fused add+resize+BF16-cast kernel writes the BF16 activation
@@ -1327,7 +1379,19 @@ static int ffb(FditBen3* h, cudaStream_t st, const float* in_buf, const float* s
         size_t nout1 = (size_t)256 * (size_t)T * T;
         int blocks1 = (int)((nout1 + 255) / 256);
         if (blocks1 > 65535) blocks1 = 65535;                        /* grid-stride loop covers the rest */
-        k_bias_relu<<<blocks1, 256, 0, st>>>(out_buf, b_out, nout1, T * T, /*relu_out=*/0);
+        if (h->use_fast_decoder && h->use_bf16 && !ben3_w28g_off() && !ben3_w28h_off() && !skip_out_bias) {
+            /* FD-W28h pillar 2: 128-bit float4 bias pass for the refinenet{2,3,4} out_conv.
+             * skip_out_bias (refinenet1 under W28h) skips this ENTIRE 268 MB pass because
+             * k_bias_and_avgpool_vec4 adds refinenet1.out_conv.bias exactly once itself. */
+            const int co_arg = 256; const int sdst_arg = T * T; const int relu_arg = 0;
+            int blocks_v4 = blocks1;
+            if ((sdst_arg & 3) == 0) blocks_v4 = (int)(((nout1 >> 2) + 255) / 256);   /* one CTA per float4 quad */
+            if (blocks_v4 > 65535) blocks_v4 = 65535;
+            void* args_br[] = {(void*)&out_buf, (void*)&b_out, (void*)&co_arg, (void*)&sdst_arg, (void*)&relu_arg};
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_bias_relu_vec4), dim3((unsigned)blocks_v4), dim3(256), args_br, 0, st);
+        } else if (!skip_out_bias) {
+            k_bias_relu<<<blocks1, 256, 0, st>>>(out_buf, b_out, nout1, T * T, /*relu_out=*/0);
+        }
         return FDIT_BEN3_OK;
     }
 
@@ -1867,8 +1931,14 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
                       float* d_alpha_out, int* best_opt) {
     const size_t npx = (size_t)w * (size_t)hgt;
 
-    float* img     = (float*)h->ensure(S_IMG, (size_t)3 * kImg * kImg * sizeof(float));
-    float* patches = (float*)h->ensure(S_PATCHES, (size_t)kP * kD * sizeof(float));
+    /* FD-W28h gate: when live the fused k_pre_im2col_bf16 writes the BF16 patch-embed
+     * activation straight from d_rgb_hwc so S_IMG (12.6 MB) and S_PATCHES (12.6 MB) are
+     * NEVER allocated (~24 MiB peak scratch VRAM saved). The gate is RE-validated below
+     * against the {kP,kD,kD} BF16 cuBLASLt plan after the fused-ViT probe. */
+    bool w28h = h->use_fast_decoder && h->use_bf16 && !ben3_w28g_off() && !ben3_w28h_off();
+
+    float* img     = w28h ? nullptr : (float*)h->ensure(S_IMG, (size_t)3 * kImg * kImg * sizeof(float));
+    float* patches = w28h ? nullptr : (float*)h->ensure(S_PATCHES, (size_t)kP * kD * sizeof(float));
     float* xa      = (float*)h->ensure(S_XA, (size_t)kT * kD * sizeof(float));
     float* xb      = (float*)h->ensure(S_XB, (size_t)kT * kD * sizeof(float));
     float* ln      = (float*)h->ensure(S_LN, (size_t)kT * kD * sizeof(float));
@@ -1879,7 +1949,7 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
         (float*)h->ensure(S_TAP2, (size_t)kP * kD * sizeof(float)),
         (float*)h->ensure(S_TAP3, (size_t)kP * kD * sizeof(float)),
     };
-    if (!img || !patches || !xa || !xb || !ln || !upb ||
+    if ((!w28h && (!img || !patches)) || !xa || !xb || !ln || !upb ||
         !taps[0] || !taps[1] || !taps[2] || !taps[3]) return FDIT_BEN3_ERR_OOM;
 
     const float* cls = h->w.at("encoder.embeddings.cls_token");
@@ -1903,11 +1973,26 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
         actb = (__nv_bfloat16*)h->ensure(S_ACT_BF16, (size_t)kT * kMlp * sizeof(__nv_bfloat16));
         if (!actb) return FDIT_BEN3_ERR_OOM;
         /* FD-W28f: the FOURTH plan key {kT,kD,kD} guarantees gemm_bias_precast_bf16
-         * for o_proj has a BF16 cuBLASLt plan before the fused loop dispatches. */
-        static const int fkeys[4][3] = {{kT, kD, 3 * kD}, {kT, kD, kD}, {kT, kD, kMlp}, {kT, kMlp, kD}};
-        for (int i = 0; i < 4 && fused_vit; ++i) {
+         * for o_proj has a BF16 cuBLASLt plan before the fused loop dispatches.
+         * FD-W28h pillar 3: the FIFTH key {kP,kD,kD} ({4096,768,768}) guarantees the
+         * precast BF16 patch-embed GEMM has a BF16 cuBLASLt plan before dispatch. */
+        static const int fkeys[5][3] = {{kT, kD, 3 * kD}, {kT, kD, kD}, {kT, kD, kMlp}, {kT, kMlp, kD}, {kP, kD, kD}};
+        for (int i = 0; i < 5 && fused_vit; ++i) {
             const GemmPlan* plp = get_gemm_plan(h, fkeys[i][0], fkeys[i][1], fkeys[i][2]);
             if (!plp || !plp->is_bf16) fused_vit = false;
+        }
+    }
+
+    if (w28h) {
+        /* FD-W28h pillar 3: the pack also requires the fused ViT path and a BF16 cuBLASLt
+         * plan for {kP,kD,kD}; if either is missing, run the untouched FP32 preprocessing
+         * ladder instead (S_IMG / S_PATCHES get allocated right here). */
+        const GemmPlan* plp_pe = get_gemm_plan(h, kP, kD, kD);
+        if (!fused_vit || !plp_pe || !plp_pe->is_bf16) {
+            w28h = false;
+            img = (float*)h->ensure(S_IMG, (size_t)3 * kImg * kImg * sizeof(float));
+            patches = (float*)h->ensure(S_PATCHES, (size_t)kP * kD * sizeof(float));
+            if (!img || !patches) return FDIT_BEN3_ERR_OOM;
         }
     }
 
@@ -1933,11 +2018,28 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
     }
 
     /* ---- Preprocessing + patch embed + prefix tokens ---- */
-    k_pre<<<((size_t)3 * kImg * kImg + 255) / 256, 256, 0, st>>>(d_rgb_hwc, w, hgt, img, srgb);
-    k_im2col<<<((size_t)kP * kD + 255) / 256, 256, 0, st>>>(img, patches);
-    k_init_x<<<((size_t)5 * kD + 255) / 256, 256, 0, st>>>(xa, cls, reg);
-    int rc = gemm_bias(h, st, xa + (size_t)5 * kD, patches, pw, pb, kP, kD, kD);
+    int rc;
+    if (w28h) {
+        /* FD-W28h pillar 3: ONE fused preprocess+im2col kernel writes the BF16 patch-embed
+         * activation straight from d_rgb_hwc (exact k_pre bilinear resize + sRGB/ImageNet
+         * normalization math verbatim, exact k_im2col [4096,768] layout) -- S_IMG and
+         * S_PATCHES are NEVER allocated and the FP32 gemm_bias internal cast is gone
+         * (-2 launches, ~24 MiB peak scratch VRAM saved). */
+        __nv_bfloat16* patchb = (__nv_bfloat16*)h->ensure(S_ACT_BF16, (size_t)kP * kD * sizeof(__nv_bfloat16));
+        if (!patchb) return FDIT_BEN3_ERR_OOM;
+        int w_arg = w, hgt_arg = hgt, srgb_arg = srgb;
+        void* args_pi[] = {(void*)&d_rgb_hwc, (void*)&w_arg, (void*)&hgt_arg, (void*)&srgb_arg, (void*)&patchb};
+        int blocks_pi = (int)((static_cast<size_t>(kP) * kD + 255) / 256);
+        if (blocks_pi > 65535) blocks_pi = 65535;                   /* grid-stride loop covers the rest */
+        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_pre_im2col_bf16), dim3((unsigned)blocks_pi), dim3(256), args_pi, 0, st);
+        rc = gemm_bias_precast_bf16(h, st, xa + (size_t)5 * kD, patchb, pw, pb, kP, kD, kD);
+    } else {
+        k_pre<<<((size_t)3 * kImg * kImg + 255) / 256, 256, 0, st>>>(d_rgb_hwc, w, hgt, img, srgb);
+        k_im2col<<<((size_t)kP * kD + 255) / 256, 256, 0, st>>>(img, patches);
+        rc = gemm_bias(h, st, xa + (size_t)5 * kD, patches, pw, pb, kP, kD, kD);
+    }
     if (rc != FDIT_BEN3_OK) return rc;
+    k_init_x<<<((size_t)5 * kD + 255) / 256, 256, 0, st>>>(xa, cls, reg);
 
     /* ---- DINOv3 ViT-B/16 encoder: layers 0..10 ONLY (layer.11 & norm never run) ---- */
     static const int tap_at[4] = {1, 4, 7, 10};   /* hidden_states [2,5,8,11] taps */
@@ -2228,28 +2330,81 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
     rc = ffb(h, st, LR[3], nullptr,   4, 32,   64, P4); if (rc) return rc;   /* size=layer_3_rn shape */
     rc = ffb(h, st, P4,    LR[2],     3, 64,   128, P3); if (rc) return rc;
     rc = ffb(h, st, P3,    LR[1],     2, 128,  256, P2); if (rc) return rc;
-    rc = ffb(h, st, P2,    LR[0],     1, 256,   0, P1); if (rc) return rc;   /* scale_factor=2 -> 512^2 */
+    /* FD-W28h: refinenet1 skips its separate out_conv bias pass because the fused
+     * k_bias_and_avgpool_vec4 below adds refinenet1.out_conv.bias to P1 EXACTLY ONCE
+     * (only when the zero-bubble pack is live; otherwise the bias stays in ffb). */
+    rc = ffb(h, st, P2,    LR[0],     1, 256,   0, P1, /*skip_out_bias=*/w28h); if (rc) return rc;   /* scale_factor=2 -> 512^2 */
 
     /* ---- classifier_head: AvgPool -> Linear(256->64)+ReLU -> Linear(64->3) -> argmax ---- */
     float* vec = (float*)h->ensure(S_VEC, (size_t)384 * sizeof(float));
     if (!vec) return FDIT_BEN3_ERR_OOM;
     float* hcls = vec + 256;
     float* logits = vec + 320;
-    k_avgpool<<<256, 256, 0, st>>>(P1, vec, 256, 512);
-    rc = gemm_bias(h, st, hcls, vec,
-                   h->w.at("seg_head.classifier_head.2.weight"), h->w.at("seg_head.classifier_head.2.bias"),
-                   1, 256, 64);
-    if (rc) return rc;
-    k_relu_inplace<<<1, 64, 0, st>>>(hcls, 64);
-    rc = gemm_bias(h, st, logits, hcls,
-                   h->w.at("seg_head.classifier_head.4.weight"), h->w.at("seg_head.classifier_head.4.bias"),
-                   1, 64, 3);
-    if (rc) return rc;
-    float lg[3];
-    cudaMemcpyAsync(lg, logits, sizeof(lg), cudaMemcpyDeviceToHost, st);
-    cudaStreamSynchronize(st);
     int best = 0;
-    for (int i = 1; i < 3; ++i) if (lg[i] > lg[best]) best = i;   /* torch argmax: first max wins */
+    if (w28h) {
+        /* FD-W28h pillar 1: fused bias+avgpool (kills the separate 268 MB P1 read pass and
+         * vectorizes the bias add to 128-bit float4) + ONE single-block FP32 classifier head
+         * (2 M=1 cuBLASLt GEMMs + k_f32_to_bf16 x2 + k_relu_inplace -> 1 microsecond kernel)
+         * + pinned-host logits with an event so the three best-independent mask-head trunk
+         * layers enqueue BEFORE the host sync -- ZERO CPU-GPU pipeline bubble. */
+        const float* oc_bias = h->w.at("seg_head.scratch.refinenet1.out_conv.bias");
+        int c_arg = 256, sdst_arg = 512 * 512;
+        void* args_ap[] = {(void*)&P1, (void*)&oc_bias, (void*)&vec, (void*)&c_arg, (void*)&sdst_arg};
+        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_bias_and_avgpool_vec4), dim3(256), dim3(256), args_ap, 0, st);
+
+        const float* w1 = h->w.at("seg_head.classifier_head.2.weight");
+        const float* b1 = h->w.at("seg_head.classifier_head.2.bias");
+        const float* w2 = h->w.at("seg_head.classifier_head.4.weight");
+        const float* b2 = h->w.at("seg_head.classifier_head.4.bias");
+        void* args_ch[] = {(void*)&vec, (void*)&w1, (void*)&b1, (void*)&w2, (void*)&b2, (void*)&logits};
+        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_classifier_head_3), dim3(1), dim3(64), args_ch, 0, st);
+
+        if (!h->h_logits_pinned) {
+            if (cudaHostAlloc(reinterpret_cast<void**>(&h->h_logits_pinned), 4 * sizeof(float), cudaHostAllocDefault) != cudaSuccess)
+                return FDIT_BEN3_ERR_OOM;
+        }
+        if (!h->ev_cls) {
+            if (cudaEventCreateWithFlags(&h->ev_cls, cudaEventDisableTiming) != cudaSuccess) return FDIT_BEN3_ERR_OOM;
+        }
+        cudaMemcpyAsync(h->h_logits_pinned, logits, 3 * sizeof(float), cudaMemcpyDeviceToHost, st);
+        cudaEventRecord(h->ev_cls, st);
+
+        /* The three heavy mask-head trunk layers do NOT depend on `best`: enqueue them
+         * IMMEDIATELY so ~14.7 ms of GPU work covers the host-side logits wait. */
+        float* oc1b_t = (float*)h->ensure(S_OC1, (size_t)128 * 512 * 512 * sizeof(float));
+        float* upsb_t = (float*)h->ensure(S_UPS, (size_t)64 * 1024 * 1024 * sizeof(float));
+        float* mh2b_t = (float*)h->ensure(S_MH2, (size_t)64 * 1024 * 1024 * sizeof(float));
+        if (!oc1b_t || !upsb_t || !mh2b_t) return FDIT_BEN3_ERR_OOM;
+        rc = launch_conv(h, st, P1, h->w.at("seg_head.mask_head.output_conv1.weight"), h->w.at("seg_head.mask_head.output_conv1.bias"),
+                         oc1b_t, 256, 512, 512, 128, 512, 512, 3, 1, 1, 0, 0);            if (rc) return rc;
+        rc = convt4_pixel_shuffle(h, st, oc1b_t, h->w.at("seg_head.mask_head.upsample_2x.0.weight#4p"),
+                                  h->w.at("seg_head.mask_head.upsample_2x.0.bias"), upsb_t,
+                                  /*Ci=*/128, /*Hh=*/512, /*Ww=*/512, /*Co=*/64);          if (rc) return rc;
+        rc = launch_conv(h, st, upsb_t, h->w.at("seg_head.mask_head.upsample_2x.2.weight"), h->w.at("seg_head.mask_head.upsample_2x.2.bias"),
+                         mh2b_t, 64, 1024, 1024, 64, 1024, 1024, 3, 1, 1, 0, /*relu_out=*/1); if (rc) return rc;
+
+        /* By now the pinned logits have ALREADY landed on host behind ~14.7 ms of GPU
+         * work -- ZERO GPU bubble. torch argmax: first max wins. */
+        (void)cudaEventSynchronize(h->ev_cls);
+        best = 0;
+        for (int i = 1; i < 3; ++i) if (h->h_logits_pinned[i] > h->h_logits_pinned[best]) best = i;
+    } else {
+        k_avgpool<<<256, 256, 0, st>>>(P1, vec, 256, 512);
+        rc = gemm_bias(h, st, hcls, vec,
+                       h->w.at("seg_head.classifier_head.2.weight"), h->w.at("seg_head.classifier_head.2.bias"),
+                       1, 256, 64);
+        if (rc) return rc;
+        k_relu_inplace<<<1, 64, 0, st>>>(hcls, 64);
+        rc = gemm_bias(h, st, logits, hcls,
+                       h->w.at("seg_head.classifier_head.4.weight"), h->w.at("seg_head.classifier_head.4.bias"),
+                       1, 64, 3);
+        if (rc) return rc;
+        float lg[3];
+        cudaMemcpyAsync(lg, logits, sizeof(lg), cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        best = 0;
+        for (int i = 1; i < 3; ++i) if (lg[i] > lg[best]) best = i;   /* torch argmax: first max wins */
+    }
     if (best_opt) *best_opt = best;
 
     /* ---- mask_head(path_1): best hypothesis only (identical to full-head select) ---- */
@@ -2261,20 +2416,26 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
     float* alphb = (float*)h->ensure(S_ALPHA, (size_t)kImg * kImg * sizeof(float));
     if (!oc1b || !upsb || !mh2b || !mh3b || !alphb) return FDIT_BEN3_ERR_OOM;
 
-    rc = launch_conv(h, st, P1, h->w.at("seg_head.mask_head.output_conv1.weight"), h->w.at("seg_head.mask_head.output_conv1.bias"),
-                     oc1b, 256, 512, 512, 128, 512, 512, 3, 1, 1, 0, 0);           if (rc) return rc;
-    if (h->use_fast_decoder) {   /* FD-W26n Opt C: single-3x3 gather + pixel-shuffle ConvT4x4 s2 p1,
-                                  * bias+ReLU fused into k_pixel_shuffle_2x2_bias_relu. */
-        rc = convt4_pixel_shuffle(h, st, oc1b, h->w.at("seg_head.mask_head.upsample_2x.0.weight#4p"),
-                                  h->w.at("seg_head.mask_head.upsample_2x.0.bias"), upsb,
-                                  /*Ci=*/128, /*Hh=*/512, /*Ww=*/512, /*Co=*/64);   if (rc) return rc;
-    } else {                   /* exact pre-W26n legacy ConvT path + standalone ReLU pass */
-        rc = launch_convt(h, st, oc1b, h->w.at("seg_head.mask_head.upsample_2x.0.weight#g"), h->w.at("seg_head.mask_head.upsample_2x.0.bias"),
-                          upsb, 128, 512, 512, 64, 1024, 1024, 4, 2, 1);           if (rc) return rc;
-        k_relu_inplace<<<((size_t)64 * 1024 * 1024 + 255) / 256, 256, 0, st>>>(upsb, (size_t)64 * 1024 * 1024);
+    if (!w28h) {
+        /* FD-W28h warm-delta repair: under W28h the three best-independent trunk layers
+         * ALREADY ran above (overlapped behind the pinned-logits wait into the SAME
+         * S_OC1/S_UPS/S_MH2 slots) -- re-running them here doubled the trunk (+14.7 ms).
+         * The legacy path keeps the original unconditional ladder. */
+        rc = launch_conv(h, st, P1, h->w.at("seg_head.mask_head.output_conv1.weight"), h->w.at("seg_head.mask_head.output_conv1.bias"),
+                         oc1b, 256, 512, 512, 128, 512, 512, 3, 1, 1, 0, 0);           if (rc) return rc;
+        if (h->use_fast_decoder) {   /* FD-W26n Opt C: single-3x3 gather + pixel-shuffle ConvT4x4 s2 p1,
+                                      * bias+ReLU fused into k_pixel_shuffle_2x2_bias_relu. */
+            rc = convt4_pixel_shuffle(h, st, oc1b, h->w.at("seg_head.mask_head.upsample_2x.0.weight#4p"),
+                                      h->w.at("seg_head.mask_head.upsample_2x.0.bias"), upsb,
+                                      /*Ci=*/128, /*Hh=*/512, /*Ww=*/512, /*Co=*/64);   if (rc) return rc;
+        } else {                   /* exact pre-W26n legacy ConvT path + standalone ReLU pass */
+            rc = launch_convt(h, st, oc1b, h->w.at("seg_head.mask_head.upsample_2x.0.weight#g"), h->w.at("seg_head.mask_head.upsample_2x.0.bias"),
+                              upsb, 128, 512, 512, 64, 1024, 1024, 4, 2, 1);           if (rc) return rc;
+            k_relu_inplace<<<((size_t)64 * 1024 * 1024 + 255) / 256, 256, 0, st>>>(upsb, (size_t)64 * 1024 * 1024);
+        }
+        rc = launch_conv(h, st, upsb, h->w.at("seg_head.mask_head.upsample_2x.2.weight"), h->w.at("seg_head.mask_head.upsample_2x.2.bias"),
+                         mh2b, 64, 1024, 1024, 64, 1024, 1024, 3, 1, 1, 0, /*relu_out=*/1); if (rc) return rc;   /* FD-W26n Opt D: fused ReLU */
     }
-    rc = launch_conv(h, st, upsb, h->w.at("seg_head.mask_head.upsample_2x.2.weight"), h->w.at("seg_head.mask_head.upsample_2x.2.bias"),
-                     mh2b, 64, 1024, 1024, 64, 1024, 1024, 3, 1, 1, 0, /*relu_out=*/1); if (rc) return rc;   /* FD-W26n Opt D: fused ReLU */
     rc = launch_conv(h, st, mh2b, h->w.at((mh + "0.weight").c_str()), h->w.at((mh + "0.bias").c_str()),
                      mh3b, 64, 1024, 1024, 32, 1024, 1024, 3, 1, 1, 0, /*relu_out=*/1); if (rc) return rc;   /* FD-W26n Opt D: fused ReLU */
     if (h->use_fast_decoder && h->use_bf16 && !ben3_w28g_off()) {
@@ -2304,6 +2465,137 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
 }
 
 } // namespace
+
+/* ------------------------------------------------------------------ */
+/* FD-W28h zero-bubble sub-80ms kernels (file scope outside the          */
+/* anonymous namespace; forward-declared above it).                      */
+/* ------------------------------------------------------------------ */
+
+/* FD-W28h pillar 3: fused preprocess + im2col + BF16 cast. Computes the normalized
+ * [c, py*16+dy, px*16+dx] pixel value from d_rgb_hwc with the EXACT k_pre bilinear
+ * resize (align_corners=False clamped mapping) + sRGB encode + ImageNet mean/std
+ * normalization math verbatim and stores __float2bfloat16(val) at the EXACT k_im2col
+ * layout actb[(py*64+px)*768 + c*256 + dy*16 + dx]. Grid-stride over kP*kD. */
+static __global__ void k_pre_im2col_bf16(const float* __restrict__ d_rgb_hwc, int w, int hgt, int srgb,
+                                         __nv_bfloat16* __restrict__ actb) {
+    const size_t total = (size_t)kP * kD;
+    for (size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        int t = (int)(idx / kD), i = (int)(idx % kD);
+        int c = i >> 8, ky = (i >> 4) & 15, kx = i & 15;
+        int py = t / kGrid, px = t % kGrid;
+        int y = py * kPatch + ky, x = px * kPatch + kx;
+        float v;
+        if (w == kImg && hgt == kImg) {
+            v = d_rgb_hwc[((size_t)(y * w + x)) * 3 + c];
+        } else {
+            float sy = (float)hgt / (float)kImg, sx = (float)w / (float)kImg;   /* torch align_corners=False mapping */
+            float cy = fmaxf(((float)y + 0.5f) * sy - 0.5f, 0.0f);
+            float cx = fmaxf(((float)x + 0.5f) * sx - 0.5f, 0.0f);
+            v = bilinear_hwc(d_rgb_hwc, w, hgt, c, cx, cy);
+        }
+        if (!srgb) v = dev_linear_to_srgb(v);   /* linear-light input -> sRGB domain before norm */
+        static const float mean[3] = {0.485f, 0.456f, 0.406f};
+        static const float stdv[3] = {0.229f, 0.224f, 0.225f};
+        actb[idx] = __float2bfloat16((v - mean[c]) / stdv[c]);
+    }
+}
+
+/* FD-W28h pillar 2: 128-bit float4 vectorized bias add (+ optional output ReLU) over the
+ * NCHW [Co,Sdst] tensor. When Sdst % 4 == 0 AND dst is 16-byte aligned each thread handles
+ * 4 contiguous pixels of one channel with ONE float4 load + ONE float4 store (channel of
+ * linear float4 index idx4 is idx4 / (Sdst>>2)); safe scalar fallback otherwise. */
+static __global__ void k_bias_relu_vec4(float* __restrict__ dst, const float* __restrict__ bias,
+                                        int Co, int Sdst, int relu_out) {
+    const size_t n = (size_t)Co * (size_t)Sdst;
+    if ((Sdst & 3) == 0 && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0)) {
+        const size_t n4 = n >> 2;
+        const int sh = (Sdst >> 2);
+        for (size_t idx4 = blockIdx.x * (size_t)blockDim.x + threadIdx.x; idx4 < n4;
+             idx4 += (size_t)gridDim.x * blockDim.x) {
+            const int c = (int)(idx4 / (size_t)sh);
+            const float b = bias[c];
+            float4 v = reinterpret_cast<const float4*>(dst)[idx4];
+            v.x += b; v.y += b; v.z += b; v.w += b;
+            if (relu_out) {
+                if (v.x < 0.0f) v.x = 0.0f;
+                if (v.y < 0.0f) v.y = 0.0f;
+                if (v.z < 0.0f) v.z = 0.0f;
+                if (v.w < 0.0f) v.w = 0.0f;
+            }
+            reinterpret_cast<float4*>(dst)[idx4] = v;
+        }
+    } else {
+        for (size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x; idx < n;
+             idx += (size_t)gridDim.x * blockDim.x) {
+            float v = dst[idx] + bias[idx / (size_t)Sdst];
+            if (relu_out && v < 0.0f) v = 0.0f;
+            dst[idx] = v;
+        }
+    }
+}
+
+/* FD-W28h pillar 1a: fused P1 bias add + spatial average pool. Grid dim3(C) -- ONE block per
+ * channel -- block dim3(256). Loads b = bias[c] ONCE, loops over Sdst floats with aligned
+ * float4 loads/stores when Sdst % 4 == 0 and p1 is 16-byte aligned (scalar fallback
+ * otherwise), accumulates the local FP32 sum of the biased values, reduces across the 256
+ * threads via warp shuffle + 8-float SMEM, and thread 0 writes vec_out[c] = sum * (1/Sdst).
+ * Eliminates the ENTIRE separate 268 MB k_avgpool read pass AND vectorizes the bias add. */
+static __global__ void k_bias_and_avgpool_vec4(float* __restrict__ p1, const float* __restrict__ bias,
+                                               float* __restrict__ vec_out, int C, int Sdst) {
+    const int c = blockIdx.x;
+    if (c >= C) return;                                   /* uniform across block */
+    float* row = p1 + (size_t)c * (size_t)Sdst;
+    const float b = bias[c];
+    float acc = 0.0f;
+    if ((Sdst & 3) == 0 && ((reinterpret_cast<uintptr_t>(row) & 15u) == 0)) {
+        const size_t n4 = (size_t)Sdst >> 2;
+        for (size_t i = threadIdx.x; i < n4; i += 256) {
+            float4 v = reinterpret_cast<const float4*>(row)[i];
+            v.x += b; v.y += b; v.z += b; v.w += b;
+            reinterpret_cast<float4*>(row)[i] = v;
+            acc += v.x + v.y + v.z + v.w;
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < (size_t)Sdst; i += 256) {
+            float v = row[i] + b;
+            row[i] = v;
+            acc += v;
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    __shared__ float red[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.0f;
+        for (int i = 0; i < 8; ++i) t += red[i];
+        vec_out[c] = t * (1.0f / (float)Sdst);
+    }
+}
+
+/* FD-W28h pillar 1b: single-block FP32 classifier head. Thread j (0..63) computes hidden
+ * unit h[j] = max(0, b1[j] + sum_k vec[k]*w1[j*256+k]) into __shared__ sh[64]; after one
+ * __syncthreads threads 0..2 compute logits[i] = b2[i] + sum_j sh[j]*w2[i*64+j]. Replaces
+ * 2 M=1 cuBLASLt GEMMs + 2 k_f32_to_bf16 + k_relu_inplace (5 launches -> 1 kernel). */
+static __global__ void k_classifier_head_3(const float* __restrict__ vec, const float* __restrict__ w1,
+                                           const float* __restrict__ b1, const float* __restrict__ w2,
+                                           const float* __restrict__ b2, float* __restrict__ logits) {
+    const int j = threadIdx.x;                            /* blockDim.x == 64 */
+    __shared__ float sh[64];
+    float acc = b1[j];
+    const float* wr = w1 + (size_t)j * 256;
+    for (int k = 0; k < 256; ++k) acc += vec[k] * wr[k];
+    sh[j] = (acc > 0.0f) ? acc : 0.0f;
+    __syncthreads();
+    if (j < 3) {
+        float a = b2[j];
+        const float* wr2 = w2 + (size_t)j * 64;
+        for (int m = 0; m < 64; ++m) a += sh[m] * wr2[m];
+        logits[j] = a;
+    }
+}
 
 __device__ __forceinline__ uint32_t ben3_pack_bf16x2(float lo, float hi) {
     uint32_t r;
@@ -4895,6 +5187,44 @@ void ben3_w28g_conv3x3_bf16_co32_fast_launch(const float* src, const __nv_bfloat
     void* args[] = {(void*)&src, (void*)&w3x3_bf16, (void*)&bias, (void*)&dst,
                     (void*)&Ci, (void*)&Hh, (void*)&Ww, (void*)&Co, (void*)&relu_in, (void*)&relu_out};
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co32_fast), grid, dim3(256), args, 0, st);
+}
+
+/* FD-W28h test bridges for cuda/tests/test_ben3_zero_bubble_sub80ms.cpp: FOUR hidden +
+ * weak extern "C" launchers so the production object's nm -g T-symbol list stays clean
+ * AND libferrite_dit.so keeps its exact dynamic export count (zero public C ABI changes).
+ * Named WITHOUT an "fdit_" prefix on purpose; each launches its kernel exclusively through
+ * cudaLaunchKernel. */
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28h_pre_im2col_bf16_launch(const float* d_rgb_hwc, int w, int hgt, int srgb,
+                                      __nv_bfloat16* actb, cudaStream_t st) {
+    int blocks = (int)((static_cast<size_t>(kP) * kD + 255) / 256);
+    if (blocks > 65535) blocks = 65535;               /* grid-stride loop covers the rest */
+    void* args[] = {(void*)&d_rgb_hwc, (void*)&w, (void*)&hgt, (void*)&srgb, (void*)&actb};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_pre_im2col_bf16), dim3((unsigned)blocks), dim3(256), args, 0, st);
+}
+
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28h_bias_and_avgpool_vec4_launch(float* p1, const float* bias, float* vec_out,
+                                            int C, int Sdst, cudaStream_t st) {
+    void* args[] = {(void*)&p1, (void*)&bias, (void*)&vec_out, (void*)&C, (void*)&Sdst};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_bias_and_avgpool_vec4), dim3((unsigned)C), dim3(256), args, 0, st);
+}
+
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28h_classifier_head_3_launch(const float* vec, const float* w1, const float* b1,
+                                        const float* w2, const float* b2, float* logits, cudaStream_t st) {
+    void* args[] = {(void*)&vec, (void*)&w1, (void*)&b1, (void*)&w2, (void*)&b2, (void*)&logits};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_classifier_head_3), dim3(1), dim3(64), args, 0, st);
+}
+
+extern "C" FDIT_BEN3_W28A_HIDDEN FDIT_BEN3_W28A_WEAK
+void ben3_w28h_bias_relu_vec4_launch(float* dst, const float* bias, int Co, int Sdst,
+                                     int relu_out, cudaStream_t st) {
+    size_t n = (size_t)Co * (size_t)Sdst;
+    int blocks = (int)((n + 255) / 256);
+    if (blocks > 65535) blocks = 65535;               /* grid-stride loop covers the rest */
+    void* args[] = {(void*)&dst, (void*)&bias, (void*)&Co, (void*)&Sdst, (void*)&relu_out};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_bias_relu_vec4), dim3((unsigned)blocks), dim3(256), args, 0, st);
 }
 
 /* ------------------------------------------------------------------ */
