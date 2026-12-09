@@ -61,10 +61,11 @@
 - **Native zero-Python text encoder & VAE** — C++/CUDA **Qwen3 TE** (`4B` / `8B` / `32B AWQ`, ~`25×` faster than PyTorch) plus a native **FLUX.2 VAE Encoder + Decoder** with `8K` O(1) row-strip streaming (`0.889 GiB`) and 16-bit OpenEXR export — no Python required for TE or I2I.
 - **Full editing & finishing stack** — C++ ConvRot LoRA folder, Darkroom Post-FX + Optical `V4.2` + VAE Despike, SeedVR2 `3B`/`7B-sharp` 1-step SR, MiniMax H3 `20B W4A8`, E1-v2c Outpaint / Inpaint / Attentive Eraser / LanPaint-RF, AlphaAnything + MLFE matting, ConceptAttention / FK Steering / FluxSpace, and `8` samplers / `7` schedulers with CFG-Zero\*, APG &amp; FreSca guidance.
 - **Complete zero-Python `Qwen-Image-2.1` E2E stack (`FD-Q21-W1..W5d`)** — Pure-C++/CUDA BPE tokenizer, `Qwen3-VL-8B` streaming TE (`16×–35×` faster than ComfyUI), WanVAE / Texture-Fix VAE, 7B INT8-ConvRot DiT with bit-exact Prefix KV Cache, IMMA Tensor-Core FunControlNet (`1.41×` faster than PyTorch), and a sequential orchestrator: `512×512` 8-step Turbo E2E in **`9.05 s @ 7.23 GiB`** peak VRAM (**`4.55 s`** warm at `256×256`) with **`0 B` leak** — zero Python / zero PyTorch / zero ComfyUI. Waves FD-W24b–FD-W24d add a safe RAII zero-Python Rust API (`ferrite-studio-core/qwen21_sculpt.rs`), a zero-reload 4-stage batch choreography (`fdit_qwen21_pipeline_run_batch_f32`: **2.04×–2.74×** throughput, 4/4 bit-exact parity incl. `CFG=2.0`, **7.57 GiB** peak VRAM, **0 B** leak), and zero-Python CLI commands `ferrite optical-sculpt` / `qwen21-run` / `qwen21-batch`.
+- **Wave FD-W25 optical finishing & ROI suite (HEAD `6eef915`)** — Pure-CUDA V8 3-band OKLab optical skin-blotch evening with He & Sun `s=4` Fast Guided Filter & exact `0-ULP` chain shield (**`15.32 ms @ 26MP`**, **104/104** PASS, **9/9** kernels `STACK:0/LOCAL:0`, **0 B** leak), pure-CUDA `0-ULP` post-composite chain & 16-shape (rect + rotated ellipse) ROI restorer with feathered protect mask (**0.85–2.37 ms @ 26MP**, **76/76** PASS, **3/3** `STACK:0/LOCAL:0`, CUDA Graph PASS), pure-CUDA 4-stage `13→27mm` optical lens match (**12.98 ms @ 26MP**, **119/119** PASS, **6/6** `STACK:0/LOCAL:0`, `1.6e-6` CPU golden parity), and MoGe-2 `k_conv3x3` SMEM halo-tiled optimization (**4.21×** @ `148×148 Ci=128 Co=128`, **4.12×** @ `296×296 Ci=64 Co=64`, **300/300** PASS, MSVC-portable) — plus a zero-Python Rust RAII API (`ferrite_studio_core::v8_skin_roi`, **14/14** live GPU PASS) and Rust CLI subcommands `ferrite skin-blotch-v8` / `roi-chain-lock` (**29/29** PASS).
 - **Built for real consumer GPUs (4–16 GiB)** — Frees the diffusion generator before decoding and streams layers asynchronously over PCIe when VRAM is tight, preventing system-RAM swap stalls.
 - **Native 4-bit, 6-bit &amp; 8-bit quantization** — Loads read-only `.safetensors` checkpoints directly with Blackwell 4-bit (`NVFP4`) on RTX 50 series and fast 4/6/8-bit kernels on RTX 30/40 series, delivering sharper results than naive two-pass quantization.
 - **100% reproducible, zero memory leaks** — Repeat runs produce byte-for-byte identical PNGs (`39/39` multi-res stress cases verified) with `0 B` leaked VRAM across repeated cycles.
-- **Drop-in ComfyUI support** — Includes optional custom nodes (`comfy_node/`) that handle text and image encoding automatically for artists, alongside the C++ CLI and a clean **`378`-function C API** exported across **`52` public headers** compiled from **`60` pure-CUDA/C++ sources** (`cuda/include/*.h`, verified `378/378` by `w2_full_ffi_parity.rs` with `0` missing, `0` leaked symbols, and `STACK:0`/`LOCAL:0` on real RTX 5060 Ti 16GB (`sm_120`) + `sm_80`, verified 2026-12-09).
+- **Drop-in ComfyUI support** — Includes optional custom nodes (`comfy_node/`) that handle text and image encoding automatically for artists, alongside the C++ CLI and a clean **`385`-function C API** exported across **`55` public headers** compiled from **`63` pure-CUDA/C++ sources** (`cuda/include/*.h`, verified `385/385` by `w2_full_ffi_parity.rs` with `0` missing, `0` leaked symbols, and `STACK:0`/`LOCAL:0` on real RTX 5060 Ti 16GB (`sm_120`) + `sm_80`, verified 2026-12-09 and re-verified at HEAD `6eef915`).
 
 ---
 
@@ -264,8 +265,8 @@ cd ferrite-dit
 
 # Linux (GCC/Clang + CUDA 12.8/13.x + CMake >= 3.22)
 # Archs: 80=A100, 86=RTX 30, 89=RTX 40, 120=RTX 50 (or use -DCMAKE_CUDA_ARCHITECTURES=native)
-cmake -S cuda -B /tmp/ferrite-dit-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="80;86;89;120"
-cmake --build /tmp/ferrite-dit-build -j"$(nproc)"
+cmake -S cuda -B build/ferrite-dit-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="80;86;89;120"
+cmake --build build/ferrite-dit-build -j"$(nproc)"
 ```
 
 ```powershell
@@ -307,7 +308,7 @@ Latent dimensions are pixel size divided by 16: `--lat-h (height / 16) --lat-w (
 
 ```bash
 # Text-to-Image (1024x1024, 4 steps, shifted FLUX.2 schedule)
-FDIT_NVFP4_1PASS=1 /tmp/ferrite-dit-build/bin/ferrite_dit_cli \
+FDIT_NVFP4_1PASS=1 build/ferrite-dit-build/bin/ferrite_dit_cli \
   --safetensors /path/to/flux2_klein9b_nvfp4.safetensors \
   --txt-bin prompt_bf16.bin \
   --seed 42 --lat-h 64 --lat-w 64 --steps 4 --attn sage --flux2-shift \
@@ -315,7 +316,7 @@ FDIT_NVFP4_1PASS=1 /tmp/ferrite-dit-build/bin/ferrite_dit_cli \
   --out-png output.png
 
 # Image-to-Image (restyle a pre-encoded 1216x832 latent [lat=52x76] at strength 0.56)
-FDIT_NVFP4_1PASS=1 /tmp/ferrite-dit-build/bin/ferrite_dit_cli \
+FDIT_NVFP4_1PASS=1 build/ferrite-dit-build/bin/ferrite_dit_cli \
   --safetensors /path/to/flux2_klein9b_nvfp4.safetensors \
   --init-latent source_lat_bf16.bin --denoise 0.56 --seed 108 \
   --txt-bin edit_prompt_bf16.bin \
@@ -324,13 +325,13 @@ FDIT_NVFP4_1PASS=1 /tmp/ferrite-dit-build/bin/ferrite_dit_cli \
   --out-png edited.png
 
 # Low-VRAM Streaming Mode (fits 4-6 GiB GPUs: 1.26 GiB peak DiT VRAM)
-FDIT_NVFP4_1PASS=1 FDIT_STREAM_BLOCKS=2 /tmp/ferrite-dit-build/bin/ferrite_dit_cli \
+FDIT_NVFP4_1PASS=1 FDIT_STREAM_BLOCKS=2 build/ferrite-dit-build/bin/ferrite_dit_cli \
   --safetensors /path/to/flux3_nvfp4.safetensors \
   --txt-bin prompt_bf16.bin --seed 55 --steps 4 --prog-ramp --flux2-shift \
   --vae /path/to/flux2-vae.safetensors --vae-tile 44 --vae-overlap 8 --out-png out_lowvram.png
 
 # Seamless 4K (4096x4096, lat=256x256) standalone decode in 0.63 GiB VRAM
-/tmp/ferrite-dit-build/bin/ferrite_dit_cli --vae-only \
+build/ferrite-dit-build/bin/ferrite_dit_cli --vae-only \
   --vae /path/to/flux2-vae.safetensors --latent-bin lat_256x256.bin \
   --lat-h 256 --lat-w 256 --vae-tile 44 --vae-overlap 8 --vae-sync-gn 1 --out-png out_4k.png
 ```
@@ -358,15 +359,15 @@ See **[docs/BUILD_AND_USAGE.md](docs/BUILD_AND_USAGE.md)** for all `17` node des
 
 ## Unified Ecosystem
 
-One C ABI, four first-class clients. `libferrite_dit.so` / `ferrite_dit.dll` exports **`378` C ABI functions** across **`52` public headers** (compiled from **`60` pure-CUDA/C++ sources**); `ferrite-studio-core` (Rust) binds all `378/378` symbols; `ferrite-server` exposes them over HTTP/SSE/WS; and four clients consume the stack.
+One C ABI, four first-class clients. `libferrite_dit.so` / `ferrite_dit.dll` exports **`385` C ABI functions** across **`55` public headers** (compiled from **`63` pure-CUDA/C++ sources**); `ferrite-studio-core` (Rust) binds all `385/385` symbols; `ferrite-server` exposes them over HTTP/SSE/WS; and four clients consume the stack.
 
 ```mermaid
 flowchart LR
     subgraph Core["C++/CUDA Core"]
-        DLL["libferrite_dit.so / ferrite_dit.dll<br/>378 C ABI exports · 52 public headers · 60 CUDA/C++ sources<br/>Flux2/3 · Z-Image DiT · Qwen-Image-2.1 E2E · Qwen3 TE · VAE Enc+Dec<br/>SeedVR2 · MiniMax H3 · Face-ROI · MoGe-2 Depth · Darkroom · Edit Ops"]
+        DLL["libferrite_dit.so / ferrite_dit.dll<br/>385 C ABI exports · 55 public headers · 63 CUDA/C++ sources<br/>Flux2/3 · Z-Image DiT · Qwen-Image-2.1 E2E · Qwen3 TE · VAE Enc+Dec<br/>SeedVR2 · MiniMax H3 · Face-ROI · MoGe-2 Depth · Darkroom · Edit Ops"]
     end
     subgraph Rust["Rust Workspace (studio/)"]
-        SC["ferrite-studio-core<br/>378/378 FFI bindings<br/>RAII CUDA pipeline · ShotStore<br/>pure-Rust HF Tokenizer · safe Qwen-Image-2.1 API"]
+        SC["ferrite-studio-core<br/>385/385 FFI bindings<br/>RAII CUDA pipeline · ShotStore<br/>pure-Rust HF Tokenizer · safe Qwen-Image-2.1 API"]
         SV["ferrite-server<br/>/v1/* HTTP·SSE·WS · Bearer auth<br/>/v1/assets · async GPU job queue + cancel<br/>binary Darkroom · --serve-ui · /v1/mcp"]
     end
     subgraph Clients["4 First-Class Clients"]
@@ -401,7 +402,7 @@ flowchart LR
 <details>
 <summary><strong>Under-the-Hood CUDA Engineering Details (click to expand)</strong></summary>
 
-- **Zero-Spill Multi-Arch Kernels (`sm_80;86;89;120`):** `0` compiler warnings (GCC + MSVC `/W4`), `1716/1716 LOCAL:0` across all 4 archs (quad-arch audit at `5d22da7`; Waves FD-W7–W10 kernels keep `STACK:0`/`LOCAL:0`, Z-Image engine live-verified and MoGe-2 depth suite passing), exact `378/378` exported `FDIT_API` C ABI symbols across `52` public headers compiled from `60` pure-CUDA/C++ sources (parity gate `w2_full_ffi_parity.rs`, `0` missing, `0` leaked symbols; Waves FD-W11–W16e landed BEN3 matting, FCEdit/DecFlowEdit, OT tone mapping, Helmlab color space, Pore Graft/COFb, and 3D Angel-Halo, while Waves FD-Q21-W1–W5d / FD-W19–W24d / FD-Q21-W7–W7b land the zero-Python Qwen-Image-2.1 E2E stack, zero-reload batch pipeline, Optical Sculpt, safe Rust API, and Pro Color/Retouch suite — verified 2026-12-09 and re-verified at master `acf6df9` on RTX 5060 Ti `sm_120` + `sm_80`, `STACK:0`/`LOCAL:0`).
+- **Zero-Spill Multi-Arch Kernels (`sm_80;86;89;120`):** `0` compiler warnings (GCC + MSVC `/W4`), `1716/1716 LOCAL:0` across all 4 archs (quad-arch audit at `5d22da7`; Waves FD-W7–W10 kernels keep `STACK:0`/`LOCAL:0`, Z-Image engine live-verified and MoGe-2 depth suite passing), exact `385/385` exported `FDIT_API` C ABI symbols across `55` public headers compiled from `63` pure-CUDA/C++ sources (parity gate `w2_full_ffi_parity.rs`, `0` missing, `0` leaked symbols; Waves FD-W11–W16e landed BEN3 matting, FCEdit/DecFlowEdit, OT tone mapping, Helmlab color space, Pore Graft/COFb, and 3D Angel-Halo, Waves FD-Q21-W1–W5d / FD-W19–W24d / FD-Q21-W7–W7b land the zero-Python Qwen-Image-2.1 E2E stack, zero-reload batch pipeline, Optical Sculpt, safe Rust API, and Pro Color/Retouch suite, and Wave FD-W25 lands V8 skin blotch, ROI chain lock, lens match & MoGe-2 `k_conv3x3` SMEM halo tiling — verified 2026-12-09, re-verified at master `acf6df9`, and re-verified at HEAD `6eef915` on RTX 5060 Ti `sm_120` + `sm_80`, `STACK:0`/`LOCAL:0`).
 - **Attention:** Custom deterministic `SageAttn-2` (`mma.sync.m16n8k32.s8` INT8 `QK^T` + `2×`-rate FP16-inner `PV` with FP32 outer accumulator), optional `Sol-Attn` / edge-guarded `SpargeAttn` with device-scalar `d_sol_tau` for 2-slot LRU CUDA Graph replay across progressive sparsity steps, fused QKNorm + 4D RoPE + in-place INT8 `Q` pre-quantization (`-3.41 GB` DRAM), and 0-ULP fused NVFP4 output epilogue in dead shared memory at `2 CTAs/SM`. Wave FD-W12a adds a **SageAttention-2++ FP8-PV** QMMA path (`mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16`, `S_P=64`, `S_V=4`, m-shift `l>64`, `8×` packed `cvt_f32x4_e4m3x4`) live-benchmarked on RTX 5060 Ti ABBA: up to **`1.355×`** (`N=1024 H=24`: `0.255 → 0.188 ms`, `68.4 TFLOP/s`) and **`1.304×`** at `N=8192 H=24` (`8.543 → 6.549 ms`, **`125.9 TFLOP/s`**; SOL-sparse peak **`163.5 TFLOP/s`**), accuracy `cos = 0.9993–1.000000`, `LOCAL:0` across all `164` kernel variants.
 - **Quantization:** Native Blackwell `CUDA_R_4F_E2M1` + swizzled `UE4M3 g16` with offline intra-group RMS SmoothQuant, Step-0 speculative 1-pass `ts0=0.5` SwiGLU quantization (`+1.00 dB` PNG PSNR vs 2-pass) with zero-host-sync GPU overflow fallback, `4 KiB` PRMT-LUT `W4A8` (`70.2 TOPS` on `sm_86`, `1.77×` `4096³`, `1.36×` faster `FDIT_LOW_VRAM=1` DiT) & zero-`I2FP` `W6A8` fused IMMA GEMMs, and Regular Hadamard `FWHT-256` ConvRot (`1,220.9 GB/s` on A100).
 - **Zero-cuDNN VAE:** Winograd $F(2\times2, 3\times3)$ + Implicit GEMM with zero-atomic producer-fused GroupNorm-32 epilogues (`3.50 GB` DRAM reads eliminated), `uint4` sparse upsample transforms, in-place bottom-to-top upsample (`-96.3%` D2D copy, `~7.6 MiB` prefix vs `208 MiB`), per-tile CUDA Graph cache (`FDIT_VAE_CUDA_GRAPH=auto`, `-114..-119 ms` on `4K`), consumer `FP16 C16F` accumulation (auto `BF16 C32F` on `sm_80`), and deferred Step-2 async `munmap` (`-83.6 ms` cold start).
@@ -435,7 +436,7 @@ flowchart LR
 | **BEN2 cutout** | Background-erased transparent cutouts |
 | **SageAttn-3** | Next-generation sparse attention backend |
 
-> **Shipped in Waves FD-W24b / FD-Q21-W7 / FD-W24c / FD-Q21-W7b / FD-W24d (master `acf6df9`):** Safe RAII zero-Python Rust API in `ferrite-studio-core` (`qwen21_sculpt.rs`: Qwen3-VL tokenizer + Qwen-Image-2.1 E2E + V7 optical sculpt; `45/45` unit + `12/12` FFI tests PASS), zero-reload 4-stage batch choreography `fdit_qwen21_pipeline_run_batch_f32` (Stage 1 VLM encode → Stage 2 VAE encode → Stage 3 DiT denoise → Stage 4 VAE decode, each stage loaded once per batch: **2.04×–2.74×** throughput, **4/4** bit-exact parity vs single-item path incl. `CFG=2.0`, **7.57 GiB** peak VRAM on RTX 5060 Ti 16GB, **0 B** leak), zero-Python Rust CLI commands `ferrite optical-sculpt` (~**147 ms** live) / `qwen21-run` (`27/27` tests PASS, `0 B` leak) / `qwen21-batch` JSON manifest runner (`32/32` tests PASS, live 2-item batch `0 B` leak), and Rust FFI `FditQwen21BatchItem` + `run_qwen21_batch_rgb_f32` — total C ABI surface now **`378` exports across `52` headers from `60` sources** with **378/378** live `dlsym` parity.
+> **Shipped in Waves FD-W24b / FD-Q21-W7 / FD-W24c / FD-Q21-W7b / FD-W24d (master `acf6df9`):** Safe RAII zero-Python Rust API in `ferrite-studio-core` (`qwen21_sculpt.rs`: Qwen3-VL tokenizer + Qwen-Image-2.1 E2E + V7 optical sculpt; `45/45` unit + `12/12` FFI tests PASS), zero-reload 4-stage batch choreography `fdit_qwen21_pipeline_run_batch_f32` (Stage 1 VLM encode → Stage 2 VAE encode → Stage 3 DiT denoise → Stage 4 VAE decode, each stage loaded once per batch: **2.04×–2.74×** throughput, **4/4** bit-exact parity vs single-item path incl. `CFG=2.0`, **7.57 GiB** peak VRAM on RTX 5060 Ti 16GB, **0 B** leak), zero-Python Rust CLI commands `ferrite optical-sculpt` (~**147 ms** live) / `qwen21-run` (`27/27` tests PASS, `0 B` leak) / `qwen21-batch` JSON manifest runner (`32/32` tests PASS, live 2-item batch `0 B` leak), and Rust FFI `FditQwen21BatchItem` + `run_qwen21_batch_rgb_f32` — total C ABI surface now **`385` exports across `55` headers from `63` sources** with **385/385** live `dlsym` parity (Wave FD-W25 adds the V8 skin-blotch / ROI chain-lock / lens-match exports on top of this wave's surface).
 
 > **Shipped in Waves FD-Q21-W1–W5d / FD-W19–W24a (verified 2026-12-09):** Complete zero-Python `Qwen-Image-2.1` E2E stack — tokenizer (`52/52` bit-exact HF/ComfyUI parity, `15/15` vision-grid match), Qwen3-VL-8B streaming TE (`1.36 s` text @ `152–156 MiB`, `16×–35×` faster than ComfyUI), WanVAE / Texture-Fix VAE (rFID `2.06`), 7B INT8-ConvRot DiT (Prefix KV Cache bit-exact `HIT==MISS 0.000e+00`, `72.6 ms/step` cached), IMMA FunControlNet (`cos=0.999631`, `254 MiB` streaming), and pipeline (`512×512` 8-step Turbo E2E `9.05 s @ 7.23 GiB`, `4.55 s` warm `256×256`, FCN E2E `7.57 GiB`, `0 B` leak) — plus Pure-CUDA Optical Sculpt (**`8.11 ms @ 26MP`**, `220×` faster than PyTorch) and the Wave-19..23 Pro Color/Retouch suite (D&B v2 `3.33 ms`, local tonemap `8.57 ms`, skin retouch `8.69 ms`, dehaze/clarity `12.65 ms`, guided-diff mask `14.89 ms` @ 26MP): **`377` C ABI exports across `52` headers from `60` sources, `STACK:0`/`LOCAL:0`, `0 B` leaks**.
 
@@ -463,7 +464,7 @@ flowchart LR
 
 ## Contributing
 
-Contributions are welcome — see **[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)** for build requirements, static gates (`0` warnings, `378` C ABI exports across `52` headers from `60` sources, `STACK:0`/`LOCAL:0`, Rust workspace clippy/fmt/test), determinism rules, and `compute-sanitizer` checks.
+Contributions are welcome — see **[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)** for build requirements, static gates (`0` warnings, `385` C ABI exports across `55` headers from `63` sources, `STACK:0`/`LOCAL:0`, Rust workspace clippy/fmt/test), determinism rules, and `compute-sanitizer` checks.
 
 ## License
 

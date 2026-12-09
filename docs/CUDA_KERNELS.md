@@ -9,7 +9,7 @@ All CUDA kernels in `cuda/src/` compile cleanly with zero warnings across `sm_80
 | `sm_80;86;89;120` (quad-arch, `5d22da7`) | A100 · RTX 30 / 40 / 50 series | **`1716`** | **`1716 / 1716` (100%)** | Zero local-memory spills across all kernel instances |
 | Historical triple-arch audit (`c0edc7a`, `sm_80;86;120`) | A100 · RTX 30 · RTX 50 | `128` | `128 / 128` (100%) | `STACK:0`: `128/128` on `sm_80` & `sm_86`; `122/128` on `sm_120` (`12/12` GEMM + `3/4` Sol/SpargeAttn `STACK:0`) |
 
-Dynamic symbol table (`nm -D --defined-only libferrite_dit.so`): **exact `378 / 378` `FDIT_API` `T` symbols** across `52` public headers compiled from `60` pure-CUDA/C++ sources (incl. the Qwen-Image-2.1 stack headers `fdit_qwen21_tokenizer.h`, `fdit_qwen3vl_te.h`, `fdit_qwen21_vae.h`, `fdit_qwen21_dit.h`, `fdit_qwen21_fun_ctrl.h`, `fdit_qwen21_pipeline.h`, plus `fdit_optical_sculpt.h`, `fdit_dodge_burn_v2.h`; `0` leaked internal symbols; Rust parity gate `w2_full_ffi_parity.rs`: `378/378`, `0` missing, `0` local/stack spills), `1716 / 1716 LOCAL:0` kernel instances on `sm_80;86;89;120`.
+Dynamic symbol table (`nm -D --defined-only libferrite_dit.so`): **exact `385 / 385` `FDIT_API` `T` symbols** across `55` public headers compiled from `63` pure-CUDA/C++ sources (incl. the Qwen-Image-2.1 stack headers `fdit_qwen21_tokenizer.h`, `fdit_qwen3vl_te.h`, `fdit_qwen21_vae.h`, `fdit_qwen21_dit.h`, `fdit_qwen21_fun_ctrl.h`, `fdit_qwen21_pipeline.h`, plus `fdit_optical_sculpt.h`, `fdit_dodge_burn_v2.h`, and the Wave FD-W25 `fdit_skin_blotch_v8.h` / `fdit_roi_chain_lock.h` / `fdit_lens_match.h`; `0` leaked internal symbols; Rust parity gate `w2_full_ffi_parity.rs`: `385/385`, `0` missing, `0` local/stack spills), `1716 / 1716 LOCAL:0` kernel instances on `sm_80;86;89;120`.
 
 ---
 
@@ -96,7 +96,7 @@ Zero-dependency, deterministic FlashAttention-2 with quantized inner loops (`hea
 
 ## New Kernel Modules (Waves 1–9, `5d22da7` .. `988d181`)
 
-Quad-arch build (`sm_80;86;89;120`), exact `378/378` `FDIT_API` exports across `52` public headers compiled from `60` pure-CUDA/C++ sources (parity gate `w2_full_ffi_parity.rs`, `0` missing), `1716/1716 LOCAL:0` (quad-arch audit at `5d22da7`; Waves FD-W7–W9 kernels keep `STACK:0`/`LOCAL:0`):
+Quad-arch build (`sm_80;86;89;120`), exact `385/385` `FDIT_API` exports across `55` public headers compiled from `63` pure-CUDA/C++ sources (parity gate `w2_full_ffi_parity.rs`, `0` missing), `1716/1716 LOCAL:0` (quad-arch audit at `5d22da7`; Waves FD-W7–W9 kernels keep `STACK:0`/`LOCAL:0`):
 
 | Module | File(s) | Role |
 |---|---|---|
@@ -131,5 +131,9 @@ Quad-arch build (`sm_80;86;89;120`), exact `378/378` `FDIT_API` exports across `
 | `fdit_optical_sculpt` | `fdit_optical_sculpt.cu`, `.h` | Zero-silhouette-mask optical 3D sculpt (FD-W24a; 2 exports; 8.11 ms @ 26MP = 220× faster than PyTorch, 2.10× fabric-fold relief, CUDA Graph replay PASS, 0 B leak) |
 | `fdit_dodge_burn_v2` | `fdit_dodge_burn_v2.cu`, `.h` | Zero-halo OKLab Dodge & Burn v2 with fixed-L gamut bisection (FD-W21d-v2; 2 exports; 3.33 ms @ 26MP) |
 | (Wave-19..23 pro suite) | `fdit_auto_balance.cu` … `fdit_white_balance.cu` | Pro Color/Retouch suite incl. dehaze_clarity **12.65 ms**, guided_diff_mask **14.89 ms**, local_tonemap **8.57 ms**, skin_retouch **8.69 ms** @ 26MP |
+| `fdit_skin_blotch_v8` | `fdit_skin_blotch_v8.cu`, `.h` | Pure-CUDA V8 3-band OKLab optical skin-blotch evening with He & Sun `s=4` Fast Guided Filter & exact `0-ULP` chain shield (Wave FD-W25; 2 exports; **15.32 ms @ 26MP**, **104/104** PASS, **9/9** kernels `STACK:0/LOCAL:0`, **0 B** leak) |
+| `fdit_roi_chain_lock` | `fdit_roi_chain_lock.cu`, `.h` | Pure-CUDA `0-ULP` post-composite chain & 16-shape (rect + rotated ellipse) ROI restorer + feathered protect mask (Wave FD-W25; 3 exports; **0.85–2.37 ms @ 26MP**, **76/76** PASS, **3/3** `STACK:0/LOCAL:0`, CUDA Graph PASS) |
+| `fdit_lens_match` | `fdit_lens_match.cu`, `.h` | Pure-CUDA 4-stage `13→27mm` optical lens match (Wave FD-W25; 2 exports; **12.98 ms @ 26MP**, **119/119** PASS, **6/6** `STACK:0/LOCAL:0`, `1.6e-6` CPU golden parity) |
+| (MoGe-2 conv3x3) | MoGe-2 k_conv3x3 | SMEM halo-tiled optimization: **4.21×** @ `148×148 Ci=128 Co=128` & **4.12×** @ `296×296 Ci=64 Co=64` on RTX 5060 Ti (Wave FD-W25; **300/300** PASS, `STACK:0/LOCAL:0`, MSVC-portable) |
 
 Plus: **S=4608 token-chunked SwiGLU MLP** scratch (Wave 2B, `kMlpChunkRows=4608` across FLUX.3/FLUX.2 double, single, and Ref-KV blocks; `1024²` stays unchunked, bit-exact), native **VAE encoder**, and **O(1) 8K row-strip** streaming (`0.889 GiB`).

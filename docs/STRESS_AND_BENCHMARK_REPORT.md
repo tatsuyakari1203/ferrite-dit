@@ -12,7 +12,7 @@ Reproducible end-to-end telemetry verified on real silicon with **zero Python, z
 
 > **Static Build Gate (historical, `5d22da7`, quad-arch `sm_80;86;89;120`):** `0` compiler warnings · exact **`229 / 229`** dynamic `T` `FDIT_API` exports across `11` public headers (`0` leaked internal symbols) · **`1716 / 1716` `LOCAL:0` (100%)** kernel instances.
 >
-> **Current HEAD build gate (master `acf6df9`):** exact **`378 / 378`** `FDIT_API` exports across **`52` public headers** compiled from **`60` pure-CUDA/C++ sources** (`0` leaked symbols) · Rust FFI parity **`378/378`** (`w2_full_ffi_parity.rs`, `0` missing, live `dlsym`) · Windows `scripts/build_windows.ps1` `ExpectedExports=378` · **`STACK:0 / LOCAL:0`** on real RTX 5060 Ti 16GB (`sm_120`) + `sm_80`.
+> **Current HEAD build gate (HEAD `6eef915`):** exact **`385 / 385`** `FDIT_API` exports across **`55` public headers** compiled from **`63` pure-CUDA/C++ sources** (`0` leaked symbols) · Rust FFI parity **`385/385`** (`w2_full_ffi_parity.rs`, `0` missing, live `dlsym`) · Windows `scripts/build_windows.ps1` `ExpectedExports=385` · **`STACK:0 / LOCAL:0`** on real RTX 5060 Ti 16GB (`sm_120`) + `sm_80`.
 
 ---
 
@@ -92,10 +92,27 @@ Safe Rust API, zero-reload batch choreography & zero-Python Rust CLI on top of t
 | FD-W24b (`d08ba80`) | Safe RAII Rust API (`qwen21_sculpt.rs`) | Qwen3-VL tokenizer + Qwen-Image-2.1 E2E + V7 optical sculpt wrappers; **45/45** unit + **12/12** FFI tests PASS |
 | FD-Q21-W7 (`093eb40`) | Zero-reload batch (`fdit_qwen21_pipeline_run_batch_f32`) | 4-stage batch (VLM encode → VAE encode → DiT denoise → VAE decode) loads each stage once per batch: **2.04×–2.74×** throughput speedup, **4/4** bit-exact parity vs single-item path (incl. `CFG=2.0`), **7.57 GiB** peak VRAM, **0 B** leak |
 | FD-W24c (`26e9395`) | Rust CLI (`ferrite optical-sculpt` / `qwen21-run`) | ~**147 ms** live optical sculpt, **27/27** tests PASS, **0 B** leak |
-| FD-Q21-W7b (`3e457ab`) | Rust FFI (`FditQwen21BatchItem` / `run_qwen21_batch_rgb_f32`) | **378/378** live `dlsym` parity |
+| FD-Q21-W7b (`3e457ab`) | Rust FFI (`FditQwen21BatchItem` / `run_qwen21_batch_rgb_f32`) | Full live `dlsym` parity at landing (surface since grown to `385` in Wave FD-W25) |
 | FD-W24d (`acf6df9`) | Rust CLI manifest runner (`ferrite qwen21-batch`) | **32/32** tests PASS, live 2-item RTX 5060 Ti batch **0 B** leak |
 
-Final state: **378** `FDIT_API` C ABI exports across **52** public headers compiled from **60** pure-CUDA/C++ sources, Rust FFI parity **378/378**, Windows `ExpectedExports=378`, **0** leaked symbols.
+Final state at landing: full `FDIT_API` C ABI parity across **52** public headers compiled from **60** pure-CUDA/C++ sources, matched Rust FFI parity, matched Windows `ExpectedExports`, **0** leaked symbols — superseded by Wave FD-W25 (**385** exports, **385/385** parity, `ExpectedExports=385`).
+
+---
+
+## Wave FD-W25 Verified Milestones — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `6eef915`)
+
+Pure-CUDA optical finishing & ROI suite on top of the verified stack — all runs with **0 B** VRAM leak:
+
+| Module | Exports | Verified Result |
+|---|---|---|
+| V8 Optical Skin Blotch (`fdit_skin_blotch_v8`) | 2 (`fdit_skin_blotch_v8_default_config`, `fdit_skin_blotch_v8_apply_rgb_f32`) | Pure-CUDA V8 3-band OKLab evening with He & Sun `s=4` Fast Guided Filter & exact `0-ULP` chain shield: **15.32 ms @ 26MP**, **104/104** PASS, **9/9** kernels `STACK:0/LOCAL:0`, **0 B** leak |
+| ROI Chain Lock (`fdit_roi_chain_lock`) | 3 (`fdit_roi_chain_lock_restore_u8`, `fdit_roi_chain_lock_restore_f32`, `fdit_roi_protect_mask_f32`) | Pure-CUDA `0-ULP` post-composite chain & 16-shape (rect + rotated ellipse) ROI restorer + feathered protect mask: **0.85–2.37 ms @ 26MP**, **76/76** PASS, **3/3** `STACK:0/LOCAL:0`, CUDA Graph PASS |
+| Optical Lens Match (`fdit_lens_match`) | 2 (`fdit_lens_match_default_config`, `fdit_lens_match_apply_rgb_f32`) | Pure-CUDA 4-stage `13→27mm` lens match: **12.98 ms @ 26MP**, **119/119** PASS, **6/6** `STACK:0/LOCAL:0`, `1.6e-6` CPU golden parity |
+| MoGe-2 `k_conv3x3` SMEM halo tiling | — | **4.21×** @ `148×148 Ci=128 Co=128` & **4.12×** @ `296×296 Ci=64 Co=64` on RTX 5060 Ti, **300/300** PASS, `STACK:0/LOCAL:0`, MSVC-portable |
+| Zero-Python Rust RAII API (`ferrite_studio_core::v8_skin_roi`) | — | Safe RAII wrappers over the W25 surface: **14/14** live GPU PASS |
+| Rust CLI subcommands (`ferrite skin-blotch-v8` / `roi-chain-lock`) | — | **29/29** tests PASS |
+
+Final state: **385** `FDIT_API` C ABI exports across **55** public headers compiled from **63** pure-CUDA/C++ sources, Rust FFI parity **385/385**, Windows `ExpectedExports=385`, **0** leaked symbols.
 
 ---
 
@@ -422,7 +439,7 @@ Verified facts from the repo (no fabricated numbers):
 | **Optical V4.2** | `0` fireflies, `13–15×` moire drop, ESF `0.97–1.19 px` |
 | **Wave 6 4-client RTX 5060 Ti E2E soak** | `0 B` VRAM leak across Studio UI / ComfyUI / CLI / MCP clients |
 | **Rust workspace tests** | `191/191` PASS + live 5-viewport Playwright QC (`0` errors, `0` overflow) |
-| **C ABI** | Historical (`5d22da7`): `229/229` exports across `11` public headers; current HEAD (master `acf6df9`): **`378/378`** exports across **`52` public headers** compiled from **`60` pure-CUDA/C++ sources**, Rust FFI parity `378/378`, Windows `ExpectedExports=378`; `STACK:0`/`LOCAL:0` on RTX 5060 Ti `sm_120` + `sm_80` |
+| **C ABI** | Historical (`5d22da7`): `229/229` exports across `11` public headers; current HEAD (`6eef915`): **`385/385`** exports across **`55` public headers** compiled from **`63` pure-CUDA/C++ sources**, Rust FFI parity `385/385`, Windows `ExpectedExports=385`; `STACK:0`/`LOCAL:0` on RTX 5060 Ti `sm_120` + `sm_80` |
 | **ComfyUI nodes** | `14/14` nodes OK (`19/19` ComfyUI venv tests PASS) |
 
 > **Klein 9B KV note:** `FLUX.2 [klein] 9B KV` runs natively via `--ref-latent` Ref-KV attach (KV prefill `474.9 ms`, hi-res refine `6.29 s` warm at `1152×1664`, see README showcase #5).

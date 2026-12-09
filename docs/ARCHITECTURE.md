@@ -4,7 +4,7 @@ Ferrite-DiT is a standalone, cross-platform C++17 / CUDA 17 inference library an
 
 ## System Overview
 
-Ferrite-DiT is a **4-tier architecture**: the C++/CUDA core (`378` C ABI exports across `52` public headers compiled from `60` pure-CUDA/C++ sources, verified `378/378` by `w2_full_ffi_parity.rs` with `0` missing, `0` leaked symbols, and `STACK:0`/`LOCAL:0` on real RTX 5060 Ti 16GB (`sm_120`) + `sm_80`, verified 2026-12-09 and re-verified at master `acf6df9`) → `ferrite-studio-core` (Rust, `378/378` FFI bindings) → `ferrite-server` (`/v1/*` HTTP/SSE/WS) → four first-class clients (Studio Web/Tauri v2 UI, `17` ComfyUI nodes, dual-mode `ferrite` CLI, `ferrite-mcp`).
+Ferrite-DiT is a **4-tier architecture**: the C++/CUDA core (`385` C ABI exports across `55` public headers compiled from `63` pure-CUDA/C++ sources, verified `385/385` by `w2_full_ffi_parity.rs` with `0` missing, `0` leaked symbols, and `STACK:0`/`LOCAL:0` on real RTX 5060 Ti 16GB (`sm_120`) + `sm_80`, verified 2026-12-09, re-verified at master `acf6df9`, and re-verified at HEAD `6eef915`) → `ferrite-studio-core` (Rust, `385/385` FFI bindings) → `ferrite-server` (`/v1/*` HTTP/SSE/WS) → four first-class clients (Studio Web/Tauri v2 UI, `17` ComfyUI nodes, dual-mode `ferrite` CLI, `ferrite-mcp`).
 
 ```mermaid
 flowchart LR
@@ -83,7 +83,7 @@ The FLUX.2 / FLUX.3 VAE uses 128 latent channels (32 channels × 2×2 patchify w
 
 ## C ABI Stability Contract
 
-The public C ABI spans **`52` headers** in `cuda/include/` (`ferrite_dit_api.h`, `fdit_vae_ext.h`, …, the zero-Python Qwen-Image-2.1 stack headers `fdit_qwen21_tokenizer.h`, `fdit_qwen3vl_te.h`, `fdit_qwen21_vae.h`, `fdit_qwen21_dit.h`, `fdit_qwen21_fun_ctrl.h`, `fdit_qwen21_pipeline.h`, plus the pro-suite headers incl. `fdit_optical_sculpt.h`, `fdit_dodge_burn_v2.h`, and the Wave-19..23 color/retouch headers) compiled from **`60` pure-CUDA/C++ sources** in `cuda/src/`, exposing **exactly `378`** `extern "C"` `FDIT_API` symbols — verified by the `w2_full_ffi_parity.rs` gate (`378/378`, `0` missing, all bound verbatim in `src/ffi.rs`; zero leaked internal symbols). All internal fused helpers reside in `namespace fdit_detail` with `FDIT_DETAIL_HIDDEN` (`__attribute__((visibility("hidden")))` on ELF, omitted `__declspec(dllexport)` on Windows PE).
+The public C ABI spans **`55` headers** in `cuda/include/` (`ferrite_dit_api.h`, `fdit_vae_ext.h`, …, the zero-Python Qwen-Image-2.1 stack headers `fdit_qwen21_tokenizer.h`, `fdit_qwen3vl_te.h`, `fdit_qwen21_vae.h`, `fdit_qwen21_dit.h`, `fdit_qwen21_fun_ctrl.h`, `fdit_qwen21_pipeline.h`, plus the pro-suite headers incl. `fdit_optical_sculpt.h`, `fdit_dodge_burn_v2.h`, the Wave-19..23 color/retouch headers, and the Wave FD-W25 optical finishing headers (`fdit_skin_blotch_v8.h`, `fdit_roi_chain_lock.h`, `fdit_lens_match.h`) compiled from **`63` pure-CUDA/C++ sources** in `cuda/src/`, exposing **exactly `385`** `extern "C"` `FDIT_API` symbols — verified by the `w2_full_ffi_parity.rs` gate (`385/385`, `0` missing, all bound verbatim in `src/ffi.rs`; zero leaked internal symbols). All internal fused helpers reside in `namespace fdit_detail` with `FDIT_DETAIL_HIDDEN` (`__attribute__((visibility("hidden")))` on ELF, omitted `__declspec(dllexport)` on Windows PE).
 
 ## Repository Layout
 
@@ -91,7 +91,7 @@ The public C ABI spans **`52` headers** in `cuda/include/` (`ferrite_dit_api.h`,
 ferrite-dit/
 ├── cuda/
 │   ├── CMakeLists.txt           # Quad-arch CUDA build (links only cudart + cublasLt)
-│   ├── include/                 # 52 public headers · 378 exported C ABI entry points
+│   ├── include/                 # 55 public headers · 385 exported C ABI entry points
 │   │   ├── ferrite_dit_api.h    # Core DiT/TE/VAE/sampler API
 │   │   ├── fdit_vae_ext.h       # VAE encoder / EXR / 8K strip extensions
 │   │   ├── fdit_darkroom_fx.h   # Darkroom Post-FX + Optical V4.2 + Despike
@@ -152,7 +152,7 @@ ferrite-dit/
 │   └── tests/                       # test_fwht256, test_samplers, test_optical_v4, ferrite_dit_cli, ...
 ├── studio/                      # Rust workspace (studio/Cargo.toml)
 │   ├── crates/
-│   │   ├── ferrite-studio-core/ # 378/378 FFI bindings, RAII CUDA pipeline, ShotStore, tokenizer, safe Qwen-Image-2.1 Rust API (qwen21_sculpt.rs)
+│   │   ├── ferrite-studio-core/ # 385/385 FFI bindings, RAII CUDA pipeline, ShotStore, tokenizer, safe Qwen-Image-2.1 Rust API (qwen21_sculpt.rs), V8 skin/ROI/lens-match RAII API (v8_skin_roi)
 │   │   ├── ferrite-server/      # /v1/* HTTP/SSE/WS server, jobs, assets, Darkroom, MCP, --serve-ui
 │   │   ├── ferrite-cli/         # Dual-mode `ferrite` CLI (local CUDA + remote --server; optical-sculpt / qwen21-run / qwen21-batch)
 │   │   └── ferrite-mcp/         # Dual-mode ferrite-mcp (--stdio JSON-RPC 2.0)
