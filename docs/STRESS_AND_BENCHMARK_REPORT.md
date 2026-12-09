@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W28e Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `3883b53`)
+
+BEN3 64-Co4 XOR-Swizzled Fused BF16 ConvT4x4 + 2x2 PixelShuffle (`k_ben3_convt4_ps_bf16_co64`) — verified with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W28e (`3883b53`) | BEN3 64-Co4 XOR-Swizzled Fused BF16 ConvT4x4 + 2x2 PixelShuffle (`cuda/src/fdit_ben3.cu`, `cuda/tests/test_ben3_bf16_convt4_co64.cpp`) | High-throughput 64-Co4 XOR-swizzled Pure-PTX BF16 `m16n8k16` zero-`im2col` fused kernel combining `ConvTranspose2d(k=4,s=2,p=1)` + `2x2` Pixel-Shuffle + Bias + ReLU for BEN3 `mask_head.upsample_2x.0` (`512x512`, `Ci=128 → Co=64`, `Co4=256`) (`__launch_bounds__(256, 2)`, `128` regs / `2 blocks/SM`, **24,192 B** SMEM with `u.sOut[8][16][33]` 128-byte full-warp coalesced flush, `0 B` stack/local spills (`STACK:0/LOCAL:0`), `SM_80`+`SM_120`, `NM_GLOBAL_CLEAN`) with load-time `#4p3` `[Co4, 9, Ci]` BF16 weight repack reusing `h->w3x3_bf16`; live RTX 5060 Ti standalone **5.7464 ms** (**26.9 TFLOP/s** sustained BF16→FP32 roofline), eliminating **1.48 GB** DRAM traffic and cutting **141 MB** peak scratch VRAM (`S_GCOL` `128 → 18.8 MB`, `S_UPS_TMP` `32 → 0 MB`); standalone ABBA warm E2E **92.81 → 92.74 ms** (**1.001×**), rebuilt `libferrite_dit.so` `test_ben3_resize_ps` (`45/45` PASS) warm median **89.46 ms** (**2.777×** vs legacy `248.40 ms`, cumulative **5.78×** vs original `516.9 ms`) |
+
+Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `FDIT_API` exports in rebuilt `libferrite_dit.so`, **0** leaked symbols (zero compiler warnings); **297/297** PASS (`264/264` exact-integer `0.0` error, FP64 ref parity, CUDA Graph capture/replay bit-exact, `alpha cosine=1.000000`, `mae=0.000000`, **0 B** VRAM leak); opt-out `FDIT_BEN3_CONVT4_PS_LEGACY=1` added alongside preserved `FDIT_BEN3_VIT_FUSED_OFF=1`, `FDIT_BEN3_CONV3X3_CO64_OFF=1`, `FDIT_BEN3_CONV3X3_LEGACY=1`, `FDIT_BEN3_DECODER_LEGACY=1`, `FDIT_BEN3_FP32_EXACT=1`, `FDIT_BEN3_PRECISION=bf16\|tf32\|fp32`; also clears `-Wcomment` warnings in `fdit_ben3.cu`
+
+---
+
 ## Wave FD-W28d Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `66112b1`)
 
 BEN3 DINOv3 ViT Fused BF16 Pipeline (load-time fused QKV weights/biases + 4 zero-spill fused kernels + shared cached BF16 cuBLASLt plans) — verified with **0 B** VRAM leak:
