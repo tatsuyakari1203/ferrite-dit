@@ -5016,7 +5016,7 @@ unsafe fn probe_ben3(lib: &Library) -> Option<Ben3Symbols> {
 
 // ============================================================================
 // Wave FD-W19..W24 Photo/Color/Optical-Sculpt + FD-Q21 Pure-CUDA Qwen-Image-2.1
-// Stack bindings (full 383/383 `FDIT_API` Rust FFI parity).
+// Stack bindings (full 385/385 `FDIT_API` Rust FFI parity).
 // ============================================================================
 
 // ---- Constants from fdit_hsl_selective.h ----
@@ -5460,6 +5460,41 @@ pub struct FditProtectedShape {
     pub p4: f32,
     pub p5: f32,
     pub flags: u32,
+}
+
+/// Exact `FditLensMatchConfig` (fdit_lens_match.h): sizeof == 96, alignof == 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditLensMatchConfig {
+    // --- Stage 1: De-veiling + Radial Shading + T-stop ---
+    pub deveil_strength: f32,
+    pub deveil_max_frac: f32,
+    pub veiling_base_r: f32,
+    pub veiling_base_g: f32,
+    pub veiling_base_b: f32,
+    pub vignette_lift: f32,
+    pub vignette_warm: f32,
+    pub tstop_ev: f32,
+    // --- Stage 2: Spectral Coating + C2 Pearl Shoulder + OKLCh Alignment ---
+    pub coating_warmth: f32,
+    pub coating_tint: f32,
+    pub spectral_sep: f32,
+    pub skin_hue_restore_deg: f32,
+    pub cobalt_hue_shift_deg: f32,
+    pub pearl_knee: f32,
+    pub pearl_ceil: f32,
+    // --- Stage 3: Skin-Protected Subtractive Dye Density ---
+    pub subtractive_chroma: f32,
+    pub subtractive_density: f32,
+    pub skin_protect: f32,
+    // --- Stage 4: Edge-Aware Band-Limited Mid-MTF Micro-Contrast ---
+    pub mtf_micro_contrast: f32,
+    pub mtf_fine_px: f32,
+    pub mtf_coarse_px: f32,
+    pub mtf_halo_tau: f32,
+    // --- Control ---
+    pub opacity: f32,
+    pub input_is_linear: i32,
 }
 
 /// Exact `FditOutputSharpenConfig` (fdit_output_sharpen.h): sizeof == 56, alignof == 4.
@@ -6147,6 +6182,16 @@ pub struct PhotoColorOpticsSymbols {
         i32,
         CudaStream,
     ) -> i32,
+    // fdit_lens_match.h (Wave FD-W25g)
+    pub lens_match_default_config: unsafe extern "C" fn(*mut FditLensMatchConfig),
+    pub lens_match_apply_rgb_f32: unsafe extern "C" fn(
+        *const f32,
+        *mut f32,
+        i32,
+        i32,
+        *const FditLensMatchConfig,
+        CudaStream,
+    ) -> i32,
 }
 
 unsafe fn probe_photo_color_optics(lib: &Library) -> Option<PhotoColorOpticsSymbols> {
@@ -6222,6 +6267,8 @@ unsafe fn probe_photo_color_optics(lib: &Library) -> Option<PhotoColorOpticsSymb
             roi_chain_lock_restore_u8: load_sym(lib, b"fdit_roi_chain_lock_restore_u8\0")?,
             roi_chain_lock_restore_f32: load_sym(lib, b"fdit_roi_chain_lock_restore_f32\0")?,
             roi_protect_mask_f32: load_sym(lib, b"fdit_roi_protect_mask_f32\0")?,
+            lens_match_default_config: load_sym(lib, b"fdit_lens_match_default_config\0")?,
+            lens_match_apply_rgb_f32: load_sym(lib, b"fdit_lens_match_apply_rgb_f32\0")?,
         })
     }
 }
@@ -7824,6 +7871,15 @@ mod tests {
         assert_eq!(offset_of!(FditProtectedShape, kind), 0);
         assert_eq!(offset_of!(FditProtectedShape, p0), 4);
         assert_eq!(offset_of!(FditProtectedShape, flags), 28);
+        // fdit_lens_match.h (Wave FD-W25g)
+        assert_eq!(size_of::<FditLensMatchConfig>(), 96);
+        assert_eq!(align_of::<FditLensMatchConfig>(), 4);
+        assert_eq!(offset_of!(FditLensMatchConfig, deveil_strength), 0);
+        assert_eq!(offset_of!(FditLensMatchConfig, coating_warmth), 32);
+        assert_eq!(offset_of!(FditLensMatchConfig, subtractive_chroma), 60);
+        assert_eq!(offset_of!(FditLensMatchConfig, mtf_micro_contrast), 72);
+        assert_eq!(offset_of!(FditLensMatchConfig, opacity), 88);
+        assert_eq!(offset_of!(FditLensMatchConfig, input_is_linear), 92);
         // fdit_output_sharpen.h
         assert_eq!(size_of::<FditOutputSharpenConfig>(), 56);
         assert_eq!(align_of::<FditOutputSharpenConfig>(), 4);
