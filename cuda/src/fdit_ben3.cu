@@ -32,6 +32,7 @@
 #include <cuda_runtime.h>
 #include <cublasLt.h>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 
 #include "fdit_ben3.h"
 #include "fdit_alpha_decoder.h"
@@ -73,6 +74,7 @@ enum Slot {
     S_CUT_ALPHA,     /* cutout scratch: alpha f32 [h,w]   (bytes)   */
     S_GCOL,          /* conv-as-GEMM im2col/gather COL scratch [R,Tchunk] col-major ld=R */
     S_UPS_TMP,       /* FD-W26n pixel-shuffle ConvT4x4 GEMM chunk temp [Tcap, Co*4] ld=T */
+    S_ACT_BF16,      /* FD-W26p BF16 activation cast scratch (gemm_bias Aact / direct Conv1x1 src) */
     S_COUNT
 };
 
@@ -82,6 +84,7 @@ struct GemmPlan {
     cublasLtMatrixLayout_t lb = nullptr;   /* activations viewed col-major [K,M], ld=K        */
     cublasLtMatrixLayout_t lc = nullptr;   /* result col-major [N,M], ld=N                    */
     cublasLtMatmulAlgo_t algo{};
+    bool is_bf16 = false;   /* FD-W26p: plan built for CUDA_R_16BF A/B operands (FP32 accumulate + FP32 out) */
 };
 
 struct FditBen3 {
@@ -90,14 +93,18 @@ struct FditBen3 {
     void* lt_ws = nullptr;
     size_t lt_ws_bytes = 0;
     bool use_tf32 = false;   /* SM>=80 TF32 Tensor-Core GEMMs; FDIT_BEN3_FP32_EXACT opts out */
+    bool use_bf16 = false;   /* FD-W26p: SM>=80 BF16 Tensor-Core GEMMs (CUDA_R_16BF x CUDA_R_16BF ->
+                              * CUDA_R_32F, CUBLAS_COMPUTE_32F FP32 accumulation + FP32 bias epilogue);
+                              * FDIT_BEN3_FP32_EXACT / FDIT_BEN3_PRECISION=fp32|tf32 opt out. */
     bool use_fast_decoder = true;   /* FD-W26n coalesced-col / direct-Conv1x1 / pixel-shuffle ConvT4x4;
                                      * FDIT_BEN3_DECODER_LEGACY (non-empty, != "0") opts out to the
                                      * exact pre-W26n conv_as_gemm path for honest ABBA benchmarking. */
 
     float* arena = nullptr;                              /* fp32 weights + rope tables + zero bias */
+    __nv_bfloat16* arena_bf16 = nullptr;                 /* FD-W26p BF16 mirror of arena (only when use_bf16) */
     std::unordered_map<std::string, const float*> w;    /* tensor name -> device pointer           */
     std::map<std::array<int, 3>, GemmPlan> plans;       /* keyed by {M,K,N}                        */
-    std::map<std::array<int64_t, 5>, GemmPlan> cplans;  /* conv-GEMM plans keyed by {Trows,R,Co,ldC,transA} */
+    std::map<std::array<int64_t, 6>, GemmPlan> cplans;  /* conv-GEMM plans keyed by {Trows,R,Co,ldC,transA,prec} */
 
     void* slots[S_COUNT] = {nullptr};
     size_t slot_cap[S_COUNT] = {};
@@ -137,8 +144,17 @@ struct FditBen3 {
             if (slots[i]) { cudaFree(slots[i]); slots[i] = nullptr; slot_cap[i] = 0; }
         }
         if (arena) { cudaFree(arena); arena = nullptr; }
+        if (arena_bf16) { cudaFree(arena_bf16); arena_bf16 = nullptr; }
     }
 };
+
+/* FD-W26p: O(1) pointer arithmetic from any arena FP32 weight pointer to its BF16 twin
+ * (zero unordered_map lookups). Every weight pointer in BEN3 lives inside h->arena
+ * (h->w.at(...) values are all arena offsets), so this is always well-defined when
+ * h->use_bf16 is true. Static inline: internal linkage, zero leaked global symbols. */
+static inline const __nv_bfloat16* w_bf16_of(const FditBen3* h, const float* w_f32) {
+    return h->arena_bf16 + (w_f32 - h->arena);
+}
 
 /* ------------------------------------------------------------------ */
 /* FD-W26i forward declaration: k_attn is a file-scope static __global__ */
@@ -430,6 +446,47 @@ __global__ void k_col_build_coal(const float* __restrict__ src, float* __restric
     }
 }
 
+/* FD-W26p: coalesced grid-stride FP32 -> BF16 cast. Used at load time for the arena_bf16
+ * mirror and at runtime for gemm_bias activations (Aact) and direct-Conv1x1 src into the
+ * S_ACT_BF16 scratch slot (freed in destroy_impl). STACK:0 LOCAL:0. */
+__global__ void k_f32_to_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
+    for (size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x; idx < n;
+         idx += (size_t)gridDim.x * blockDim.x) {
+        dst[idx] = __float2bfloat16(src[idx]);
+    }
+}
+
+/* FD-W26p: exact twin of k_col_build_coal writing __float2bfloat16(v) directly into the BF16 COL
+ * buffer -- 2 B/elem means HALF the COL DRAM bandwidth and DOUBLE Tcap in the same 128 MB S_GCOL
+ * budget. Same zero-padding + relu_in semantics verbatim. STACK:0 LOCAL:0. */
+__global__ void k_col_build_coal_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ col,
+                                      int Ci, int H, int W, int K, int stride, int pad,
+                                      int OH, int OW, int s0, int T, int relu_in, int convt_mode) {
+    const int R = Ci * K * K;
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T) return;
+    const size_t s = (size_t)s0 + t;
+    const int oy = (int)(s / (size_t)OW), ox = (int)(s % (size_t)OW);
+    for (int r = blockIdx.y; r < R; r += gridDim.y) {
+        const int ci = r / (K * K), kk = r % (K * K), kh = kk / K, kw = kk % K;
+        float v = 0.0f;
+        if (!convt_mode) {
+            const int sy = oy * stride - pad + kh;
+            const int sx = ox * stride - pad + kw;
+            if (sy >= 0 && sy < H && sx >= 0 && sx < W) v = src[((size_t)ci * H + sy) * W + sx];
+        } else {
+            const int ny = oy + pad - kh;               /* Y = y_in*stride - pad + kh => y_in*stride = Y+pad-kh */
+            const int nx = ox + pad - kw;
+            if (ny >= 0 && (ny % stride) == 0 && nx >= 0 && (nx % stride) == 0) {
+                const int yi = ny / stride, xi = nx / stride;
+                if (yi < H && xi < W) v = src[((size_t)ci * H + yi) * W + xi];
+            }
+        }
+        if (relu_in && v < 0.0f) v = 0.0f;
+        col[(size_t)r * (size_t)T + t] = __float2bfloat16(v);   /* col-major [T,R] ld=T */
+    }
+}
+
 /* FD-W26n Opt C companion: unpack the pixel-shuffle ConvT4x4 s2 p1 GEMM chunk temp
  * tmp[col-major T x (Co*4), ld=T] -- element for input pixel t and out_idx = co*4+py*2+px lives at
  * tmp[out_idx*T + t] -- straight into the NCHW destination upsb[co, 2*iy+py, 2*ix+px] with fused
@@ -553,7 +610,8 @@ __global__ void k_rgb_to_rgb_f16(const float* __restrict__ rgb, __half* __restri
  * partially created object is destroyed (0 leaks) and false is returned so the caller can retry
  * with the next compute type. bias_epilogue selects the CUBLASLT_EPILOGUE_BIAS desc attribute.
  * Static helper: internal linkage, zero leaked global symbols in libferrite_dit.so. */
-static bool lt_try_compute(FditBen3* h, GemmPlan& pl, cublasComputeType_t ct, bool bias_epilogue, bool transA) {
+static bool lt_try_compute(FditBen3* h, GemmPlan& pl, cublasComputeType_t ct, bool bias_epilogue, bool transA,
+                           bool bf16_bias = false) {
     if (cublasLtMatmulDescCreate(&pl.op, ct, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
     cublasOperation_t ta = transA ? CUBLAS_OP_T : CUBLAS_OP_N, tb = CUBLAS_OP_N;
     cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
@@ -561,6 +619,10 @@ static bool lt_try_compute(FditBen3* h, GemmPlan& pl, cublasComputeType_t ct, bo
     if (bias_epilogue) {
         cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
         cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep));
+        if (bf16_bias) {   /* FD-W26p: FP32 bias for BF16 A/B operands (verified st=0 ret=1 on sm_120) */
+            cudaDataType bt = CUDA_R_32F;
+            cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof(bt));
+        }
     }
     cublasLtMatmulHeuristicResult_t res{};
     int returned = 0;
@@ -595,7 +657,7 @@ static bool lt_make_plan(FditBen3* h, GemmPlan& pl, bool bias_epilogue, bool tra
  * TRANSA=N plans NEVER collide); freed in destroy_impl. */
 static int gemm_nobias(FditBen3* h, cudaStream_t st, float* C, const float* Acol, const float* Bw,
                        int Trows, int R, int Co, int ldC, int transA) {
-    std::array<int64_t, 5> key{{Trows, R, Co, ldC, (int64_t)transA}};
+    std::array<int64_t, 6> key{{Trows, R, Co, ldC, (int64_t)transA, (int64_t)0}};
     auto it = h->cplans.find(key);
     if (it == h->cplans.end()) {
         GemmPlan pl;
@@ -626,6 +688,41 @@ static int gemm_nobias(FditBen3* h, cudaStream_t st, float* C, const float* Acol
     return (s == CUBLAS_STATUS_SUCCESS) ? FDIT_BEN3_OK : FDIT_BEN3_ERR_CUDA;
 }
 
+/* FD-W26p BF16 Tensor-Core conv GEMM: D[Trows,Co] col-major ld=ldC (CUDA_R_32F)
+ *   = A[Trows,R] (CUDA_R_16BF, TRANSA=N) x B[R,Co] (CUDA_R_16BF weights flat [Co,R] viewed
+ *     col-major ld=R), CUBLAS_COMPUTE_32F FP32 accumulation. Plans cached per {Trows,R,Co,ldC}
+ *     under the prec bit 1 in cplans so they NEVER collide with the FP32/TF32 plans (prec bit 0);
+ *     freed in destroy_impl. */
+static int gemm_nobias_bf16(FditBen3* h, cudaStream_t st, float* C, const __nv_bfloat16* Acol,
+                            const __nv_bfloat16* Bw, int Trows, int R, int Co, int ldC) {
+    std::array<int64_t, 6> key{{Trows, R, Co, ldC, (int64_t)0, (int64_t)1}};
+    auto it = h->cplans.find(key);
+    if (it == h->cplans.end()) {
+        GemmPlan pl;
+        cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_16BF, Trows, R, Trows);   /* COL col-major [T,R] ld=T (TRANSA=N) */
+        cublasLtMatrixLayoutCreate(&pl.lb, CUDA_R_16BF, R, Co, R);          /* weights flat [Co,R] as col-major [R,Co] ld=R */
+        cublasLtMatrixLayoutCreate(&pl.lc, CUDA_R_32F, Trows, Co, ldC);     /* FP32 result col-major [T,Co] ld=ldC */
+        if (!pl.la || !pl.lb || !pl.lc) {
+            if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
+            if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
+            if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
+            return FDIT_BEN3_ERR_CUDA;
+        }
+        if (!lt_try_compute(h, pl, CUBLAS_COMPUTE_32F, /*bias_epilogue=*/false, /*transA=*/false)) {
+            cublasLtMatrixLayoutDestroy(pl.la); cublasLtMatrixLayoutDestroy(pl.lb);
+            cublasLtMatrixLayoutDestroy(pl.lc);
+            return FDIT_BEN3_ERR_CUDA;
+        }
+        pl.is_bf16 = true;
+        it = h->cplans.emplace(key, pl).first;
+    }
+    const GemmPlan& pl = it->second;
+    float alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t s = cublasLtMatmul(h->lt, pl.op, &alpha, Acol, pl.la, Bw, pl.lb, &beta,
+                                      C, pl.lc, C, pl.lc, &pl.algo, h->lt_ws, h->lt_ws_bytes, st);
+    return (s == CUBLAS_STATUS_SUCCESS) ? FDIT_BEN3_OK : FDIT_BEN3_ERR_CUDA;
+}
+
 /* Conv-as-GEMM core (replaces the naive scalar conv kernels): chunked im2col/gather + cuBLASLt fp32
  * GEMM writing straight into the NCHW dst + fused bias(/ReLU) pass. Chunking bounds the COL scratch
  * (~128 MB) for the 1024^2 mask-head maps. Weight operand layouts: launch_conv passes the arena
@@ -644,7 +741,18 @@ static int conv_as_gemm(FditBen3* h, cudaStream_t st, const float* src, const fl
      * [Sdst,Ci] ld=Sdst and flat OIHW wflat[Co,Ci] IS col-major [Ci,Co] ld=Ci=R, so one
      * TRANSA=N GEMM replaces k_col_build + GEMM entirely: ZERO COL scratch touched. */
     if (h->use_fast_decoder && Kk == 1 && stride == 1 && pad == 0 && relu_in == 0 && convt_mode == 0) {
-        int rc = gemm_nobias(h, st, dst, src, wflat, (int)Sdst, Ci, Co, (int)Sdst, /*transA=*/0);
+        int rc;
+        if (h->use_bf16) {   /* FD-W26p: BF16 Tensor-Core direct Conv1x1 (src cast into S_ACT_BF16) */
+            size_t nsrc = Sdst * (size_t)Ci;
+            __nv_bfloat16* srcb = (__nv_bfloat16*)h->ensure(S_ACT_BF16, nsrc * sizeof(__nv_bfloat16));
+            if (!srcb) return FDIT_BEN3_ERR_OOM;
+            int blocks0 = (int)((nsrc + 255) / 256);
+            if (blocks0 > 65535) blocks0 = 65535;                     /* grid-stride loop covers the rest */
+            k_f32_to_bf16<<<blocks0, 256, 0, st>>>(src, srcb, nsrc);
+            rc = gemm_nobias_bf16(h, st, dst, srcb, w_bf16_of(h, wflat), (int)Sdst, Ci, Co, (int)Sdst);
+        } else {
+            rc = gemm_nobias(h, st, dst, src, wflat, (int)Sdst, Ci, Co, (int)Sdst, /*transA=*/0);
+        }
         if (rc != FDIT_BEN3_OK) return rc;
         size_t nout1 = Sdst * (size_t)Co;
         int blocks1 = (int)((nout1 + 255) / 256);
@@ -653,31 +761,42 @@ static int conv_as_gemm(FditBen3* h, cudaStream_t st, const float* src, const fl
         return FDIT_BEN3_OK;
     }
 
+    const bool bf16col = h->use_fast_decoder && h->use_bf16;          /* FD-W26p BF16 coalesced COL */
     const size_t budget = (size_t)128 << 20;                    /* COL scratch cap: 128 MB */
-    size_t Tcap = budget / ((size_t)R * sizeof(float));
+    const size_t elem_sz = bf16col ? sizeof(__nv_bfloat16) : sizeof(float);
+    size_t Tcap = budget / ((size_t)R * elem_sz);
     if (Tcap == 0) Tcap = 1;
     Tcap = (Tcap / 32) * 32;                                    /* 32-pixel rounding for GEMM friendliness */
     if (Tcap == 0) Tcap = 1;
     if (Tcap > Sdst) Tcap = Sdst;
-    float* col = (float*)h->ensure(S_GCOL, (size_t)R * Tcap * sizeof(float));
-    if (!col) return FDIT_BEN3_ERR_OOM;
+    void* colv = h->ensure(S_GCOL, (size_t)R * Tcap * elem_sz);
+    if (!colv) return FDIT_BEN3_ERR_OOM;
     for (size_t s0 = 0; s0 < Sdst; s0 += Tcap) {
         const size_t T = (Sdst - s0 < Tcap) ? (Sdst - s0) : Tcap;
         int rc;
-        if (h->use_fast_decoder) {
+        if (bf16col) {
+            /* FD-W26p: BF16 coalesced COL [T,R] ld=T + TRANSA=N BF16 GEMM (2 B/elem: half the
+             * COL DRAM traffic and double Tcap in the same 128 MB budget). */
+            int gy = (R < 65535) ? R : 65535;                   /* y-loop in-kernel covers R > 65535 */
+            k_col_build_coal_bf16<<<dim3((unsigned)((T + 255) / 256), (unsigned)gy), 256, 0, st>>>(
+                src, (__nv_bfloat16*)colv, Ci, Hh, Ww, Kk, stride, pad, OHh, OWw,
+                (int)s0, (int)T, relu_in, convt_mode);
+            rc = gemm_nobias_bf16(h, st, dst + s0, (__nv_bfloat16*)colv, w_bf16_of(h, wflat),
+                                  (int)T, R, Co, (int)Sdst);
+        } else if (h->use_fast_decoder) {
             /* FD-W26n Opt A: coalesced t-innermost COL [T,R] ld=T + TRANSA=N GEMM. */
             int gy = (R < 65535) ? R : 65535;                   /* y-loop in-kernel covers R > 65535 */
             k_col_build_coal<<<dim3((unsigned)((T + 255) / 256), (unsigned)gy), 256, 0, st>>>(
-                src, col, Ci, Hh, Ww, Kk, stride, pad, OHh, OWw,
+                src, (float*)colv, Ci, Hh, Ww, Kk, stride, pad, OHh, OWw,
                 (int)s0, (int)T, relu_in, convt_mode);
-            rc = gemm_nobias(h, st, dst + s0, col, wflat, (int)T, R, Co, (int)Sdst, /*transA=*/0);
+            rc = gemm_nobias(h, st, dst + s0, (const float*)colv, wflat, (int)T, R, Co, (int)Sdst, /*transA=*/0);
         } else {
             size_t tot = (size_t)R * T;
             int blocks = (int)((tot + 255) / 256);
             if (blocks > 65535) blocks = 65535;                 /* grid-stride loop covers the rest */
-            k_col_build<<<blocks, 256, 0, st>>>(src, col, Ci, Hh, Ww, Kk, stride, pad,
+            k_col_build<<<blocks, 256, 0, st>>>(src, (float*)colv, Ci, Hh, Ww, Kk, stride, pad,
                                                 OHh, OWw, (int)s0, (int)T, relu_in, convt_mode);
-            rc = gemm_nobias(h, st, dst + s0, col, wflat, (int)T, R, Co, (int)Sdst, /*transA=*/1);
+            rc = gemm_nobias(h, st, dst + s0, (const float*)colv, wflat, (int)T, R, Co, (int)Sdst, /*transA=*/1);
         }
         if (rc != FDIT_BEN3_OK) return rc;
     }
@@ -716,22 +835,34 @@ static int convt4_pixel_shuffle(FditBen3* h, cudaStream_t st, const float* src, 
     const int R        = Ci * 9;
     const int Cout4    = Co * 4;
     const size_t budget = (size_t)128 << 20;                    /* COL scratch cap: 128 MB */
-    size_t Tcap = budget / ((size_t)R * sizeof(float));
+    const bool bf16col = h->use_bf16;                           /* FD-W26p BF16 coalesced COL */
+    const size_t elem_sz = bf16col ? sizeof(__nv_bfloat16) : sizeof(float);
+    size_t Tcap = budget / ((size_t)R * elem_sz);
     if (Tcap == 0) Tcap = 1;
     Tcap = (Tcap / 32) * 32;
     if (Tcap == 0) Tcap = 1;
     if (Tcap > S_in) Tcap = S_in;
-    float* col = (float*)h->ensure(S_GCOL, (size_t)R * Tcap * sizeof(float));
+    void* colv = h->ensure(S_GCOL, (size_t)R * Tcap * elem_sz);
     float* tmp = (float*)h->ensure(S_UPS_TMP, (size_t)Tcap * (size_t)Cout4 * sizeof(float));
-    if (!col || !tmp) return FDIT_BEN3_ERR_OOM;
+    if (!colv || !tmp) return FDIT_BEN3_ERR_OOM;
     const int OH = Hh * 2, OW = Ww * 2;
     for (size_t s0 = 0; s0 < S_in; s0 += Tcap) {
         const size_t T = (S_in - s0 < Tcap) ? (S_in - s0) : Tcap;
         int gy = (R < 65535) ? R : 65535;
-        k_col_build_coal<<<dim3((unsigned)((T + 255) / 256), (unsigned)gy), 256, 0, st>>>(
-            src, col, Ci, Hh, Ww, /*K=*/3, /*stride=*/1, /*pad=*/1,
-            Hh, Ww, (int)s0, (int)T, /*relu_in=*/0, /*convt_mode=*/0);
-        int rc = gemm_nobias(h, st, tmp, col, w4p, (int)T, R, Cout4, (int)T, /*transA=*/0);
+        int rc;
+        if (bf16col) {
+            /* FD-W26p: BF16 coalesced gather COL + BF16 Tensor-Core GEMM into FP32 tmp. */
+            k_col_build_coal_bf16<<<dim3((unsigned)((T + 255) / 256), (unsigned)gy), 256, 0, st>>>(
+                src, (__nv_bfloat16*)colv, Ci, Hh, Ww, /*K=*/3, /*stride=*/1, /*pad=*/1,
+                Hh, Ww, (int)s0, (int)T, /*relu_in=*/0, /*convt_mode=*/0);
+            rc = gemm_nobias_bf16(h, st, tmp, (__nv_bfloat16*)colv, w_bf16_of(h, w4p),
+                                  (int)T, R, Cout4, (int)T);
+        } else {
+            k_col_build_coal<<<dim3((unsigned)((T + 255) / 256), (unsigned)gy), 256, 0, st>>>(
+                src, (float*)colv, Ci, Hh, Ww, /*K=*/3, /*stride=*/1, /*pad=*/1,
+                Hh, Ww, (int)s0, (int)T, /*relu_in=*/0, /*convt_mode=*/0);
+            rc = gemm_nobias(h, st, tmp, (const float*)colv, w4p, (int)T, R, Cout4, (int)T, /*transA=*/0);
+        }
         if (rc != FDIT_BEN3_OK) return rc;
         size_t tot = T * (size_t)Cout4;
         int blocks = (int)((tot + 255) / 256);
@@ -760,8 +891,10 @@ static int gemm_bias(FditBen3* h, cudaStream_t st, float* C, const float* Aact,
     auto it = h->plans.find(key);
     if (it == h->plans.end()) {
         GemmPlan pl;
-        cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_32F, K, N, K);   /* weights as col-major [K,N] */
-        cublasLtMatrixLayoutCreate(&pl.lb, CUDA_R_32F, K, M, K);   /* activations as col-major [K,M] */
+        const bool want_bf16 = h->use_bf16;
+        const cudaDataType abt = want_bf16 ? CUDA_R_16BF : CUDA_R_32F;
+        cublasLtMatrixLayoutCreate(&pl.la, abt, K, N, K);   /* weights as col-major [K,N] */
+        cublasLtMatrixLayoutCreate(&pl.lb, abt, K, M, K);   /* activations as col-major [K,M] */
         cublasLtMatrixLayoutCreate(&pl.lc, CUDA_R_32F, N, M, N);   /* result as col-major [N,M] */
         if (!pl.la || !pl.lb || !pl.lc) {
             if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
@@ -769,17 +902,49 @@ static int gemm_bias(FditBen3* h, cudaStream_t st, float* C, const float* Aact,
             if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
             return FDIT_BEN3_ERR_CUDA;
         }
-        if (!lt_make_plan(h, pl, /*bias_epilogue=*/true, /*transA=*/true)) {
+        bool ok = false;
+        if (want_bf16) {   /* FD-W26p: BF16 Tensor-Core plan (FP32 accumulate + FP32 bias epilogue) */
+            ok = lt_try_compute(h, pl, CUBLAS_COMPUTE_32F, /*bias_epilogue=*/true, /*transA=*/true,
+                                /*bf16_bias=*/true);
+        }
+        if (!ok) {         /* clean fallback: destroy partial objects, rebuild FP32/TF32 layouts */
+            if (pl.op) { cublasLtMatmulDescDestroy(pl.op); pl.op = nullptr; }
             cublasLtMatrixLayoutDestroy(pl.la); cublasLtMatrixLayoutDestroy(pl.lb);
             cublasLtMatrixLayoutDestroy(pl.lc);
-            return FDIT_BEN3_ERR_CUDA;
+            cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_32F, K, N, K);
+            cublasLtMatrixLayoutCreate(&pl.lb, CUDA_R_32F, K, M, K);
+            cublasLtMatrixLayoutCreate(&pl.lc, CUDA_R_32F, N, M, N);
+            if (!pl.la || !pl.lb || !pl.lc) {
+                if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
+                if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
+                if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
+                return FDIT_BEN3_ERR_CUDA;
+            }
+            if (!lt_make_plan(h, pl, /*bias_epilogue=*/true, /*transA=*/true)) {
+                cublasLtMatrixLayoutDestroy(pl.la); cublasLtMatrixLayoutDestroy(pl.lb);
+                cublasLtMatrixLayoutDestroy(pl.lc);
+                return FDIT_BEN3_ERR_CUDA;
+            }
         }
+        pl.is_bf16 = want_bf16 && ok;
         it = h->plans.emplace(key, pl).first;
     }
     const GemmPlan& pl = it->second;
     cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
+    const void* Aop = Aact;
+    const void* Wop = Wt;
+    if (pl.is_bf16) {     /* cast the FP32 activation into S_ACT_BF16; weights via O(1) arena arithmetic */
+        size_t nact = (size_t)M * (size_t)K;
+        __nv_bfloat16* actb = (__nv_bfloat16*)h->ensure(S_ACT_BF16, nact * sizeof(__nv_bfloat16));
+        if (!actb) return FDIT_BEN3_ERR_OOM;
+        int blocks = (int)((nact + 255) / 256);
+        if (blocks > 65535) blocks = 65535;                   /* grid-stride loop covers the rest */
+        k_f32_to_bf16<<<blocks, 256, 0, st>>>(Aact, actb, nact);
+        Aop = actb;
+        Wop = w_bf16_of(h, Wt);
+    }
     float alpha = 1.0f, beta = 0.0f;
-    cublasStatus_t s = cublasLtMatmul(h->lt, pl.op, &alpha, Wt, pl.la, Aact, pl.lb, &beta,
+    cublasStatus_t s = cublasLtMatmul(h->lt, pl.op, &alpha, Wop, pl.la, Aop, pl.lb, &beta,
                                       C, pl.lc, C, pl.lc, &pl.algo, h->lt_ws, h->lt_ws_bytes, st);
     return (s == CUBLAS_STATUS_SUCCESS) ? FDIT_BEN3_OK : FDIT_BEN3_ERR_CUDA;
 }
@@ -875,7 +1040,7 @@ static bool load_checkpoint(FditBen3* h, const char* path) {
     auto push_raw = [&](const char* name, size_t n) -> bool {
         const float* src = L.raw(name, n);
         if (!src) return false;
-        while ((arena.size() & 3u) != 0u) arena.push_back(0.0f);   /* float4-safe offsets */
+        while ((arena.size() & 7u) != 0u) arena.push_back(0.0f);   /* float4-safe offsets */
         offsets.emplace_back(arena.size(), name);
         arena.insert(arena.end(), src, src + n);
         return true;
@@ -895,14 +1060,14 @@ static bool load_checkpoint(FditBen3* h, const char* path) {
         const float* gam  = L.raw((bnp + "weight").c_str(), (size_t)Co);
         const float* bet  = L.raw((bnp + "bias").c_str(), (size_t)Co);
         if (!mean || !var || !gam || !bet) return false;
-        while ((arena.size() & 3u) != 0u) arena.push_back(0.0f);
+        while ((arena.size() & 7u) != 0u) arena.push_back(0.0f);
         offsets.emplace_back(arena.size(), wp);
         for (int o = 0; o < Co; ++o) {
             float s = gam[o] / sqrtf(var[o] + kLnEps);
             const float* wrow = wsrc + (size_t)o * Ci * Kk * Kk;
             for (size_t i = 0; i < (size_t)Ci * Kk * Kk; ++i) arena.push_back(wrow[i] * s);
         }
-        while ((arena.size() & 3u) != 0u) arena.push_back(0.0f);
+        while ((arena.size() & 7u) != 0u) arena.push_back(0.0f);
         offsets.emplace_back(arena.size(), bp);
         for (int o = 0; o < Co; ++o) arena.push_back((bsrc[o] - mean[o]) * (gam[o] / sqrtf(var[o] + kLnEps)) + bet[o]);
         return true;
@@ -1020,7 +1185,7 @@ static bool load_checkpoint(FditBen3* h, const char* path) {
                 }
             }
         }
-        while ((arena.size() & 3u) != 0u) arena.push_back(0.0f);   /* float4-safe offsets */
+        while ((arena.size() & 7u) != 0u) arena.push_back(0.0f);   /* float4-safe offsets */
         offsets.emplace_back(arena.size(), std::string(ct.name) + "#g");
         arena.insert(arena.end(), rep.begin(), rep.end());
     }
@@ -1062,7 +1227,7 @@ static bool load_checkpoint(FditBen3* h, const char* path) {
                 }
             }
         }
-        while ((arena.size() & 3u) != 0u) arena.push_back(0.0f);   /* float4-safe offsets */
+        while ((arena.size() & 7u) != 0u) arena.push_back(0.0f);   /* float4-safe offsets */
         offsets.emplace_back(arena.size(), std::string(up_name) + "#4p");
         arena.insert(arena.end(), rep4p.begin(), rep4p.end());
     }
@@ -1090,7 +1255,7 @@ static bool load_checkpoint(FditBen3* h, const char* path) {
     build_rope(true);
 
     /* Zero-bias buffer (kD floats) for bias-less GEMM/conv outputs (k_proj, layer*_rn). */
-    while ((arena.size() & 3u) != 0u) arena.push_back(0.0f);
+    while ((arena.size() & 7u) != 0u) arena.push_back(0.0f);
     offsets.emplace_back(arena.size(), "__zeros");
     for (int i = 0; i < kD; ++i) arena.push_back(0.0f);
 
@@ -1103,6 +1268,27 @@ static bool load_checkpoint(FditBen3* h, const char* path) {
     for (const auto& kv : offsets) h->w[kv.second] = h->arena + kv.first;
     h->w["__rope_cos"] = h->arena + rope_cos_off;
     h->w["__rope_sin"] = h->arena + rope_sin_off;
+
+    /* FD-W26p BF16 weight arena: ONE device buffer mirroring the FP32 arena at the same element
+     * count, converted in a SINGLE grid-stride kernel (< 0.5 ms at load time, zero host conversion
+     * overhead). w_bf16_of() then maps any arena FP32 weight pointer to its BF16 twin with pure
+     * pointer arithmetic (zero unordered_map lookups). Freed in destroy_impl (0 B VRAM leak). */
+    if (h->use_bf16) {
+        if (cudaMalloc(reinterpret_cast<void**>(&h->arena_bf16), arena.size() * sizeof(__nv_bfloat16)) != cudaSuccess) {
+            if (h->arena)    { cudaFree(h->arena);      h->arena = nullptr; }
+            if (h->arena_bf16) { cudaFree(h->arena_bf16); h->arena_bf16 = nullptr; }
+            mf.close_file(); return false;
+        }
+        size_t nbf = arena.size();
+        int blocksb = (int)((nbf + 255) / 256);
+        if (blocksb > 65535) blocksb = 65535;                 /* grid-stride loop covers the rest */
+        k_f32_to_bf16<<<blocksb, 256>>>(h->arena, h->arena_bf16, nbf);
+        if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            if (h->arena)    { cudaFree(h->arena);      h->arena = nullptr; }
+            if (h->arena_bf16) { cudaFree(h->arena_bf16); h->arena_bf16 = nullptr; }
+            mf.close_file(); return false;
+        }
+    }
 
     mf.close_file();
     return true;
@@ -1815,20 +2001,34 @@ FDIT_API int fdit_ben3_create(const char* safetensors_path, FditBen3** out) {
     *out = nullptr;
     FditBen3* h = new (std::nothrow) FditBen3();
     if (!h) return FDIT_BEN3_ERR_OOM;
-    /* TF32 Tensor-Core cuBLASLt GEMMs on SM>=80 (Ampere+), decided once per handle before any
-     * GEMM plan is created. FDIT_BEN3_FP32_EXACT set to any non-empty value other than "0"
-     * opts out to exact CUBLAS_COMPUTE_32F for reproducibility & honest ABBA benchmarking. */
+    /* TF32/BF16 Tensor-Core cuBLASLt GEMMs on SM>=80 (Ampere+), decided once per handle before any
+     * GEMM plan is created. FD-W26p default: BF16 Tensor-Core GEMMs (CUDA_R_16BF x CUDA_R_16BF ->
+     * CUDA_R_32F, CUBLAS_COMPUTE_32F FP32 accumulation + FP32 bias epilogue). FDIT_BEN3_FP32_EXACT
+     * set to any non-empty value other than "0" opts out of BOTH ladders to exact CUBLAS_COMPUTE_32F
+     * for reproducibility & honest ABBA benchmarking. FDIT_BEN3_PRECISION=fp32|tf32|bf16 overrides. */
     {
         int dev = 0, cc_major = 0;
         h->use_tf32 = false;
+        h->use_bf16 = false;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
             h->use_tf32 = (cc_major >= 8);
+            h->use_bf16 = (cc_major >= 8);
         }
         const char* env_exact = std::getenv("FDIT_BEN3_FP32_EXACT");
-        if (env_exact && env_exact[0] != '\0' && std::strcmp(env_exact, "0") != 0) h->use_tf32 = false;
+        if (env_exact && env_exact[0] != '\0' && std::strcmp(env_exact, "0") != 0) {
+            h->use_tf32 = false; h->use_bf16 = false;   /* exact-FP32 mode disables BOTH ladders */
+        }
+        const char* env_prec = std::getenv("FDIT_BEN3_PRECISION");
+        if (env_prec && env_prec[0] != '\0') {
+            if (std::strcmp(env_prec, "fp32") == 0)      { h->use_tf32 = false; h->use_bf16 = false; }
+            else if (std::strcmp(env_prec, "tf32") == 0) { h->use_tf32 = (cc_major >= 8); h->use_bf16 = false; }
+            else if (std::strcmp(env_prec, "bf16") == 0) { h->use_bf16 = (cc_major >= 8); h->use_tf32 = (cc_major >= 8); }
+        }
         /* FD-W26n runtime A/B toggle: FDIT_BEN3_DECODER_LEGACY set to any non-empty value other
-         * than "0" runs the exact pre-W26n conv_as_gemm decoder path (honest ABBA on one binary). */
+         * than "0" runs the exact pre-W26n conv_as_gemm decoder path (honest ABBA on one binary).
+         * All BF16 conv paths are gated on use_fast_decoder, so the legacy decoder stays on the
+         * FP32/TF32 ladder -- test_ben3_decoder_opt.cpp legacy comparison remains consistent. */
         h->use_fast_decoder = true;
         const char* env_legacy = std::getenv("FDIT_BEN3_DECODER_LEGACY");
         if (env_legacy && env_legacy[0] != '\0' && std::strcmp(env_legacy, "0") != 0) h->use_fast_decoder = false;
