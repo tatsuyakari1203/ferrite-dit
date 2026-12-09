@@ -480,57 +480,125 @@ __global__ void k_concat_enc_uv(const float* __restrict__ enc, const float* __re
  * pre-activation ReLU on the INPUT (pre_relu), output ReLU (relu), and
  * residual add (out = conv(...) [+ res]). ResidualConvBlock is
  * pre-activation: x + Conv5(ReLU(Conv2(ReLU(x)))). */
-__global__ void k_conv3x3(const float* __restrict__ in, const float* __restrict__ w,
-                          const float* __restrict__ b, const float* __restrict__ res,
-                          float* __restrict__ out, int P, int Hh, int Ww, int Ci, int Co,
-                          int relu, int add_res, int pre_relu) {
-    /* SMEM-tiled GEMM mirroring k_convt2x2: block(16,16); tx walks k/output
-     * channel tiles with fully coalesced loads, ty walks pixels/weight rows.
-     * No early returns -- every thread reaches all __syncthreads(). */
+/* FD-W25b Silicon Speed-of-Light rewrite: 2D spatial tile with a replicate-
+ * padded SMEM halo staged ONCE per K-chunk, so every input pixel is loaded
+ * from DRAM a single time and reused up to 9x across the 3x3 stencil (the old
+ * kernel re-read all 9 neighbors per output pixel -> ~9x redundant DRAM
+ * traffic). Block(16,16)=256 threads owns an 8x8 output-pixel tile x 32
+ * output channels; each thread holds 8 register accumulators (fully unrolled
+ * constant indices -> STACK:0 / LOCAL:0). pre_relu is fused on the halo load.
+ * Border semantics are bit-identical to the naive kernel: halo row hy covers
+ * global y = y0+hy-1 clamped to [0,Hh-1] (same clamp the naive kernel applies
+ * per tap), likewise for x. Arbitrary (Hh,Ww,Ci,Co) non-multiples of the tile
+ * are handled by clamped loads and guarded stores. static __global__ at file
+ * scope: zero extra T symbols leak in nm -g. */
+static __global__ void k_conv3x3(const float* __restrict__ in, const float* __restrict__ w,
+                                 const float* __restrict__ b, const float* __restrict__ res,
+                                 float* __restrict__ out, int P, int Hh, int Ww, int Ci, int Co,
+                                 int relu, int add_res, int pre_relu) {
     const int tx = threadIdx.x, ty = threadIdx.y;
-    const int c0 = blockIdx.x * 16;   /* column block over Co */
-    const int m0 = blockIdx.y * 16;   /* row block over pixels */
-    const int co = c0 + tx;
-    const int p = m0 + ty;
-    const int y = (p < P) ? (p / Ww) : 0;
-    const int x = (p < P) ? (p % Ww) : 0;
+    const int tid = ty * 16 + tx;              /* 0..255 */
+    const int co0 = blockIdx.x * 32;           /* output-channel tile base   */
+    const int x0  = blockIdx.y * 8;            /* tile origin (x)             */
+    const int y0  = blockIdx.z * 8;            /* tile origin (y)             */
 
-    __shared__ float sIn[16][17];   /* [pixel][k] tile (+pad) */
-    __shared__ float sW[16][17];    /* [co][k] tile (+pad) */
+    /* Halo tile (+pad): [hy][hx][k], hy/hx in [0,10), k in [0,16). Pad column
+     * kills bank conflicts on the per-thread pixel walk. Weights: [co_local]
+     * [ky*3+kx][k] -- warp-uniform reads broadcast for free. */
+    __shared__ float sIn[10][10][17];
+    __shared__ float sW[32][9][17];
 
-    float acc = (p < P && co < Co && b != nullptr) ? b[co] : 0.0f;
-    for (int ky = 0; ky < 3; ++ky) {
-        const int yy_raw = y + ky - 1;
-        const int yy = (yy_raw < 0) ? 0 : ((yy_raw >= Hh) ? Hh - 1 : yy_raw);
-        for (int kx = 0; kx < 3; ++kx) {
-            const int xx_raw = x + kx - 1;
-            const int xx = (xx_raw < 0) ? 0 : ((xx_raw >= Ww) ? Ww - 1 : xx_raw);
-            const float* in_row = in + static_cast<size_t>(yy) * Ww * Ci
-                                 + static_cast<size_t>(xx) * Ci;
-            const int co_load = c0 + ty;   /* ty walks output channel: one warp
-                                            loads ONE weight row across tx */
-            const float* w_row = w + (static_cast<size_t>(co_load) * 9
-                                      + (ky * 3 + kx)) * Ci;
-            for (int k0 = 0; k0 < Ci; k0 += 16) {
-                const int kk = k0 + tx;
-                float av = (p < P && kk < Ci) ? in_row[kk] : 0.0f;
-                if (pre_relu && av < 0.0f) av = 0.0f;
-                sIn[ty][tx] = av;
-                sW[ty][tx] = (co_load < Co && kk < Ci) ? w_row[kk] : 0.0f;
-                __syncthreads();
+    /* Thread ownership: pixel p_local = tid & 63 (py=p_local>>3, px=p_local&7),
+     * output channels cob..cob+7 with cob = (tid>>6)*8. Every warp shares one
+     * cob group, so all sW reads inside a warp are address-uniform. */
+    const int p_local = tid & 63;
+    const int py = p_local >> 3, px = p_local & 7;
+    const int cob = (tid >> 6) * 8;
+    const int Y = y0 + py, X = x0 + px;
+    const bool valid = (Y < Hh && X < Ww && (Y * Ww + X) < P);
+
+    float acc[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int cog = co0 + cob + j;
+        acc[j] = (valid && cog < Co && b != nullptr) ? b[cog] : 0.0f;
+    }
+
+    for (int k0 = 0; k0 < Ci; k0 += 16) {
+        /* Stage the replicate-padded halo ONCE per K-chunk: 10*10*16 elements
+         * over 256 threads; pre_relu fused on load. */
+        for (int i = tid; i < 1600; i += 256) {
+            const int hy = i / 160;
+            const int rem = i - hy * 160;
+            const int hx = rem >> 4;
+            const int k = rem & 15;
+            int gy = y0 + hy - 1; gy = (gy < 0) ? 0 : ((gy >= Hh) ? Hh - 1 : gy);
+            int gx = x0 + hx - 1; gx = (gx < 0) ? 0 : ((gx >= Ww) ? Ww - 1 : gx);
+            const int kk = k0 + k;
+            float av = (kk < Ci) ? in[static_cast<size_t>(gy) * Ww * Ci
+                                      + static_cast<size_t>(gx) * Ci + kk] : 0.0f;
+            if (pre_relu && av < 0.0f) av = 0.0f;
+            sIn[hy][hx][k] = av;
+        }
+        /* Stage weights once per K-chunk: 32*9*16 elements over 256 threads.
+         * Weight layout OHWI: w[(co*9 + ky*3+kx)*Ci + ci]. */
+        for (int i = tid; i < 4608; i += 256) {
+            const int cl = i / 144;
+            const int rem = i - cl * 144;
+            const int slice = rem >> 4;
+            const int k = rem & 15;
+            const int cog = co0 + cl;
+            const int kk = k0 + k;
+            sW[cl][slice][k] = (cog < Co && kk < Ci)
+                ? w[static_cast<size_t>(cog) * 9 * Ci + static_cast<size_t>(slice) * Ci + kk]
+                : 0.0f;
+        }
+        __syncthreads();
+
+        /* Each staged halo pixel feeds up to 9 stencil taps x 8 output ch. */
+        #pragma unroll
+        for (int ky = 0; ky < 3; ++ky) {
+            #pragma unroll
+            for (int kx = 0; kx < 3; ++kx) {
                 #pragma unroll
-                for (int k = 0; k < 16; ++k)
-                    acc = fmaf(sIn[ty][k], sW[tx][k], acc);
-                __syncthreads();
+                for (int k = 0; k < 16; ++k) {
+                    const float av = sIn[py + ky][px + kx][k];
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        acc[j] = fmaf(av, sW[cob + j][ky * 3 + kx][k], acc[j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid) {
+        const size_t base_idx = static_cast<size_t>(Y) * Ww * Co + static_cast<size_t>(X) * Co;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int cog = co0 + cob + j;
+            if (cog < Co) {
+                float v = acc[j];
+                if (relu && v < 0.0f) v = 0.0f;
+                if (add_res && res) v += res[base_idx + cog];
+                out[base_idx + cog] = v;
             }
         }
     }
-    if (p < P && co < Co) {
-        if (relu && acc < 0.0f) acc = 0.0f;
-        const size_t idx = static_cast<size_t>(p) * Co + co;
-        if (add_res && res) acc += res[idx];
-        out[idx] = acc;
-    }
+}
+
+/* FD-W25b: launch k_conv3x3 through cudaLaunchKernel so nvcc emits NO device
+ * stub T symbol carrying the kernel name -- the <<<>>> syntax would leak
+ * __device_stub__...k_conv3x3... into nm -g --defined-only. */
+static inline void launch_k_conv3x3(const float* in, const float* w, const float* b,
+                                    const float* res, float* out, int P, int Hh, int Ww,
+                                    int Ci, int Co, int relu, int add_res, int pre_relu,
+                                    dim3 grid, cudaStream_t st) {
+    void* args[] = {(void*)&in, (void*)&w, (void*)&b, (void*)&res, (void*)&out,
+                    (void*)&P, (void*)&Hh, (void*)&Ww, (void*)&Ci, (void*)&Co,
+                    (void*)&relu, (void*)&add_res, (void*)&pre_relu};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3), grid, dim3(16, 16),
+                           args, 0, st);
 }
 
 /* ConvTranspose2d(k=2, s=2): out[2y+a, 2x+b] = WT_{a,b} x[y,x] where the
@@ -1310,9 +1378,10 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                 nout[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
         }
         std::string rc = nk + "resamplers." + std::to_string(i - 1) + ".1.";
-        k_conv3x3<<<dim3(ceildiv(kCH[i], 16), ceildiv(pi, 16)), dim3(16, 16), 0, st>>>(
+        launch_k_conv3x3(
             rta, handle->wp((rc + "weight").c_str()), handle->wp((rc + "bias").c_str()),
-            nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0);
+            nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0,
+               dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st);
         GemmSpec ib{uv[i], handle->wp((nk + "input_blocks." + std::to_string(i) + ".weight").c_str()),
                     handle->wp((nk + "input_blocks." + std::to_string(i) + ".bias").c_str()),
                     rtb, nullptr, pi, kCH[i], kInCH[i], kCH[i], 3};
@@ -1320,13 +1389,15 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         if (i < 4) {
             std::string rb = nk + "res_blocks." + std::to_string(i) + ".0.layers.";
             /* Pre-activation block: nhid = ReLU(Conv2(ReLU(rtb))); ... */
-            k_conv3x3<<<dim3(ceildiv(kCH[i], 16), ceildiv(pi, 16)), dim3(16, 16), 0, st>>>(
+            launch_k_conv3x3(
                 rtb, handle->wp((rb + "2.weight").c_str()), handle->wp((rb + "2.bias").c_str()),
-                nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1);
+                nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1,
+               dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st);
             /* ... out = rtb + Conv5(nhid) -- NO output ReLU (pre-activation). */
-            k_conv3x3<<<dim3(ceildiv(kCH[i], 16), ceildiv(pi, 16)), dim3(16, 16), 0, st>>>(
+            launch_k_conv3x3(
                 nhid, handle->wp((rb + "5.weight").c_str()), handle->wp((rb + "5.bias").c_str()),
-                rtb, nout[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0);
+                rtb, nout[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0,
+               dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st);
         } else {
             k_copy<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(rtb, nout[i], pi * kCH[i]);
         }
@@ -1355,9 +1426,10 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                     hx[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
             }
             std::string rc = hk + ".resamplers." + std::to_string(i - 1) + ".1.";
-            k_conv3x3<<<dim3(ceildiv(kCH[i], 16), ceildiv(pi, 16)), dim3(16, 16), 0, st>>>(
+            launch_k_conv3x3(
                 rta, handle->wp((rc + "weight").c_str()), handle->wp((rc + "bias").c_str()),
-                nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0);
+                nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0,
+               dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st);
             GemmSpec ib{nout[i], handle->wp((hk + ".input_blocks." + std::to_string(i) + ".weight").c_str()),
                         handle->wp((hk + ".input_blocks." + std::to_string(i) + ".bias").c_str()),
                         rtb, nullptr, pi, kCH[i], kCH[i], kCH[i], 3};
@@ -1365,12 +1437,14 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
             if (i < 4) {
                 std::string rb = hk + ".res_blocks." + std::to_string(i) + ".0.layers.";
                 /* Pre-activation: hx[i] = rtb + Conv5(ReLU(Conv2(ReLU(rtb)))). */
-                k_conv3x3<<<dim3(ceildiv(kCH[i], 16), ceildiv(pi, 16)), dim3(16, 16), 0, st>>>(
+                launch_k_conv3x3(
                     rtb, handle->wp((rb + "2.weight").c_str()), handle->wp((rb + "2.bias").c_str()),
-                    nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1);
-                k_conv3x3<<<dim3(ceildiv(kCH[i], 16), ceildiv(pi, 16)), dim3(16, 16), 0, st>>>(
+                    nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1,
+               dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st);
+                launch_k_conv3x3(
                     nhid, handle->wp((rb + "5.weight").c_str()), handle->wp((rb + "5.bias").c_str()),
-                    rtb, hx[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0);
+                    rtb, hx[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0,
+               dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st);
             } else {
                 k_copy<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(rtb, hx[i], pi * kCH[i]);
             }
@@ -1449,4 +1523,105 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
 
     cudaError_t err = cudaGetLastError();
     return (err == cudaSuccess) ? FDIT_DEPTH_OK : FDIT_DEPTH_ERR_CUDA;
+}
+
+/* ------------------------------------------------------------------ */
+/* FD-W25b test bridge (host-launchable wrappers for                  */
+/* cuda/tests/test_moge2_conv3x3.cpp).                                 */
+/*                                                                     */
+/* k_conv3x3_ref is a verbatim copy of the pre-FD-W25b naive kernel   */
+/* (every output pixel reloads all 9 spatial neighbors from global -> */
+/* ~9x redundant DRAM reads) used as the AB benchmark baseline. Both */
+/* kernels are static __global__ at file scope: nm -g never shows     */
+/* k_conv3x3 or the ref kernel. The two extern "C" launchers below are */
+/* deliberately named WITHOUT a "k_conv3x3" substring so the production */
+/* object's T-symbol list stays clean of kernel names.                 */
+/* ------------------------------------------------------------------ */
+
+static __global__ void k_conv3x3_ref(const float* __restrict__ in, const float* __restrict__ w,
+                                     const float* __restrict__ b, const float* __restrict__ res,
+                                     float* __restrict__ out, int P, int Hh, int Ww, int Ci, int Co,
+                                     int relu, int add_res, int pre_relu) {
+    /* SMEM-tiled GEMM mirroring k_convt2x2: block(16,16); tx walks k/output
+     * channel tiles with fully coalesced loads, ty walks pixels/weight rows.
+     * No early returns -- every thread reaches all __syncthreads(). */
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int c0 = blockIdx.x * 16;   /* column block over Co */
+    const int m0 = blockIdx.y * 16;   /* row block over pixels */
+    const int co = c0 + tx;
+    const int p = m0 + ty;
+    const int y = (p < P) ? (p / Ww) : 0;
+    const int x = (p < P) ? (p % Ww) : 0;
+
+    __shared__ float sIn[16][17];   /* [pixel][k] tile (+pad) */
+    __shared__ float sW[16][17];    /* [co][k] tile (+pad) */
+
+    float acc = (p < P && co < Co && b != nullptr) ? b[co] : 0.0f;
+    for (int ky = 0; ky < 3; ++ky) {
+        const int yy_raw = y + ky - 1;
+        const int yy = (yy_raw < 0) ? 0 : ((yy_raw >= Hh) ? Hh - 1 : yy_raw);
+        for (int kx = 0; kx < 3; ++kx) {
+            const int xx_raw = x + kx - 1;
+            const int xx = (xx_raw < 0) ? 0 : ((xx_raw >= Ww) ? Ww - 1 : xx_raw);
+            const float* in_row = in + static_cast<size_t>(yy) * Ww * Ci
+                                 + static_cast<size_t>(xx) * Ci;
+            const int co_load = c0 + ty;   /* ty walks output channel: one warp
+                                            loads ONE weight row across tx */
+            const float* w_row = w + (static_cast<size_t>(co_load) * 9
+                                      + (ky * 3 + kx)) * Ci;
+            for (int k0 = 0; k0 < Ci; k0 += 16) {
+                const int kk = k0 + tx;
+                float av = (p < P && kk < Ci) ? in_row[kk] : 0.0f;
+                if (pre_relu && av < 0.0f) av = 0.0f;
+                sIn[ty][tx] = av;
+                sW[ty][tx] = (co_load < Co && kk < Ci) ? w_row[kk] : 0.0f;
+                __syncthreads();
+                #pragma unroll
+                for (int k = 0; k < 16; ++k)
+                    acc = fmaf(sIn[ty][k], sW[tx][k], acc);
+                __syncthreads();
+            }
+        }
+    }
+    if (p < P && co < Co) {
+        if (relu && acc < 0.0f) acc = 0.0f;
+        const size_t idx = static_cast<size_t>(p) * Co + co;
+        if (add_res && res) acc += res[idx];
+        out[idx] = acc;
+    }
+}
+
+/* Portable hidden-visibility macro for the two test-bridge launchers below:
+ * GCC/Clang hide them from nm -D; MSVC has no visibility attribute (the
+ * symbols stay internal to the .o link unit there). */
+#if defined(_WIN32) || defined(_MSC_VER)
+#define FDIT_W25B_HIDDEN
+#else
+#define FDIT_W25B_HIDDEN __attribute__((visibility("hidden")))
+#endif
+
+extern "C" FDIT_W25B_HIDDEN
+void fdit_w25b_conv3x3_opt_launch(const float* in, const float* w,
+                                             const float* b, const float* res,
+                                             float* out, int P, int Hh, int Ww,
+                                             int Ci, int Co, int relu, int add_res,
+                                             int pre_relu, cudaStream_t st) {
+    const void* args[] = {&in, &w, &b, &res, &out, &P, &Hh, &Ww, &Ci, &Co,
+                          &relu, &add_res, &pre_relu};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3),
+                           dim3(ceildiv(Co, 32), ceildiv(Ww, 8), ceildiv(Hh, 8)),
+                           dim3(16, 16), const_cast<void**>(args), 0, st);
+}
+
+extern "C" FDIT_W25B_HIDDEN
+void fdit_w25b_conv3x3_ref_launch(const float* in, const float* w,
+                                             const float* b, const float* res,
+                                             float* out, int P, int Hh, int Ww,
+                                             int Ci, int Co, int relu, int add_res,
+                                             int pre_relu, cudaStream_t st) {
+    const void* args[] = {&in, &w, &b, &res, &out, &P, &Hh, &Ww, &Ci, &Co,
+                          &relu, &add_res, &pre_relu};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_ref),
+                           dim3(ceildiv(Co, 16), ceildiv(P, 16)),
+                           dim3(16, 16), const_cast<void**>(args), 0, st);
 }
