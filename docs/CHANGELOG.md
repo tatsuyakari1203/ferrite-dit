@@ -2,6 +2,30 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W29d — MoGe-2 Sub-21ms Breakthrough Pack (HEAD `f50aa38`)
+
+### Added
+- **FD-W29d (`f50aa38`) — MoGe-2 Sub-21ms Breakthrough Pack:** `cuda/src/fdit_depth_moge2.cu` + `cuda/tests/test_moge2_sub20ms_pack.cpp` — fused resize + ImageNet normalize + im2col patch-embed `k_resize_norm_patch_im2col` (`40` regs on `sm_80` / `38` regs on `sm_120`, **`0 B`** spills) feeding directly into `k_gemm_bf16` (replaces the scalar stride-588 `k_patch_embed` loop); BF16-IO neck/head conv kernels — `k_convt2x2_bf16_w16_to_bf16` (`67` regs on `sm_80` / `79` regs on `sm_120`, **12,800 B** SMEM), `k_conv3x3_bf16_co64_w16_bf16_out` (`86` regs on `sm_80` / `96` regs on `sm_120`, **21,632 B** SMEM), `k_conv3x3_bf16_co64_w16_bf16_in` (`80` regs on `sm_80` / `97` regs on `sm_120`, **21,632 B** SMEM) — ALL **`0 B`** stack/local spills on BOTH `sm_80` and `sm_120`; runtime opt-out `FDIT_MOGE2_W29D_OFF=1`, zero public C ABI changes.
+
+### Verified
+- FD-W29d live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): `cuda/tests/test_moge2_sub20ms_pack.cpp` **112/112** PASS (`16/16` im2col parity, `94/94` BF16-IO conv parity incl. exact bit-parity on unaligned `Ci=24`, CUDA Graph capture/replay bit-exact, **0 B** VRAM leak); MoGe-2 E2E ABBA warm median **23.93 → 20.96 ms** (**-2.97 ms**, **1.142×** over FD-W29c, **sub-21ms target MET**, **2.003×** cumulative vs pre-W27 `41.98 ms`) with `depth_cosine = 1.0000000`, `normal_cosine = 0.9999997`, `mask_mae = 3.798e-3`; peak scratch VRAM **560 → 538 MiB** (**-22.00 MiB**, **-86.00 MiB** cumulative across W29c+W29d); public C ABI unchanged at **385/385**; runtime opt-out `FDIT_MOGE2_W29D_OFF=1` for honest same-binary ABBA.
+
+## Wave FD-W28k — BEN3 `Br=128, Bc=64` Pure-PTX BF16-IO FlashAttention-2 (`k_attn_bf16_io_bc64`) (HEAD `214cfc9`)
+
+### Added
+- **FD-W28k (`214cfc9`) — BEN3 `Br=128, Bc=64` Pure-PTX BF16-IO FlashAttention-2 (`k_attn_bf16_io_bc64`):** `cuda/src/fdit_ben3.cu` + `cuda/tests/test_ben3_attn_br128_bc64.cpp` — 8-warp `Br=128, Bc=64` Pure-PTX `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` FlashAttention-2 (`dim3((T+127)/128, 12)` × `dim3(256)` — half the CTAs, half the KV iterations & online-softmax rescaling rounds vs `Br=64, Bc=32`), **18,432 B** SMEM, `121` regs on `sm_80` / `128` regs on `sm_120`, **`0 B`** stack/local spills on BOTH arches, `sm < 80` scalar fallback; runtime opt-out `FDIT_BEN3_ATTN_BC64_OFF=1`, zero public C ABI changes.
+
+### Verified
+- FD-W28k live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): `cuda/tests/test_ben3_attn_br128_bc64.cpp` **65/65** PASS (`T in {17, 64, 65, 128, 129, 1029, 4101}`, exact OOB guard, CUDA Graph capture/replay bit-exact, **0 B** leak); standalone attention microbench (`T=4101`) **1.382 → 1.356 ms** (**1.019×**; 11-layer equiv **15.20 → 14.92 ms**); BEN3 `1024x1024` E2E ABBA warm median **75.81 → 75.58 ms** (**-0.23 ms**, cumulative **6.84×** vs original `516.9 ms`) with `alpha cosine = 0.9999999`, `mae = 0.0000037`; runtime opt-out `FDIT_BEN3_ATTN_BC64_OFF=1` added alongside preserved prior BEN3 opt-outs.
+
+## Wave FD-W28j — BEN3 RefineNet BF16 `S_P1` + BF16 RCU `S_RSZ` + `float4` `k_add3_vec4` (HEAD `e97f293`)
+
+### Added
+- **FD-W28j (`e97f293`) — BEN3 RefineNet BF16 `S_P1` + BF16 RCU `S_RSZ` + `float4` `k_add3_vec4`:** `cuda/src/fdit_ben3.cu` + `cuda/tests/test_ben3_p1_rcu_bf16.cpp` — three zero-spill pillars (opt-out `FDIT_BEN3_P1_RCU_BF16_OFF=1`, zero public C ABI changes) — (1) RefineNet stage-1 BF16 output: `gemm_nobias_bf16_out_bf16` (`CUDA_R_16BF` output cached under `cplans key[5]=2`) + `uint4` 8-BF16 `k_bias_and_avgpool_bf16_vec4` (`30` regs on `sm_80` / `40` regs on `sm_120`, **`0 B`** spills) writing raw BF16 `output_conv1` (**-128.00 MiB** on `S_P1`); (2) `relu_out=1` conv1 + templated `<true,false>` `k_ben3_conv3x3_bf16_co64_bf16_to_f32` (`relu_in=0`, **-32.00 MiB** on `S_RSZ`); (3) vectorized `float4` `k_add3_vec4` (`25` regs on `sm_80` / `40` regs on `sm_120`, **`0 B`** spills).
+
+### Verified
+- FD-W28j live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): `cuda/tests/test_ben3_p1_rcu_bf16.cpp` **60/60** PASS (**38/38** exact-int `0.0`, CUDA Graph capture/replay bit-exact, **0 B** leak); BEN3 `1024x1024` E2E ABBA warm median **77.72 → 75.83 ms** (**-1.89 ms**, **1.025×** over FD-W28i, cumulative **6.82×** vs original `516.9 ms`) with `alpha cosine = 1.000000`, `mae = 0.000001`; peak scratch VRAM **-160.00 MiB** (**-933 MiB** cumulative across W28e+f+g+h+i+j!); runtime opt-out `FDIT_BEN3_P1_RCU_BF16_OFF=1` added alongside preserved prior BEN3 opt-outs.
+
 ## Wave FD-W29c — MoGe-2 Level-4 Fusion Pack (HEAD `18e06e6`)
 
 ### Added
