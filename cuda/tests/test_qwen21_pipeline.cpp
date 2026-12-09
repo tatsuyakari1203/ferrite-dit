@@ -16,6 +16,7 @@
  *      uint32_t bit patterns.
  */
 #include "fdit_qwen21_pipeline.h"
+#include "fdit_qwen21_dit.h"   /* FD-Q21-W5c block-hook ABI + parity tests */
 #include "fdit_qwen3vl_te.h" /* token-ID constants for the live E2E prompt shapes */
 
 #include <cuda_runtime.h>
@@ -545,15 +546,368 @@ static bool test_live_e2e() {
     return true;
 }
 
+/* ------------------------------------------- 7. FD-Q21-W5c control-input validation -- */
+
+static FditQwen21PipelineControlInput base_ctrl() {
+    FditQwen21PipelineControlInput c{};
+    std::memset(&c, 0xDD, sizeof(c));           /* prove every field gets set explicitly below */
+    c.inpaint_src_rgb_opt = nullptr; c.inpaint_mask_hw_opt = nullptr; c.control_rgb_opt = nullptr;
+    c.is_device = 0; c.start_percent = 0.0f; c.end_percent = 0.85f;
+    c.reserved[0] = 0; c.reserved[1] = 0;
+    return c;
+}
+
+static bool test_w5c_ctrl_validation() {
+    std::printf("[7] FD-Q21-W5c control-input validation (pure host — no CUDA touched)\n");
+
+    FditQwen21PipelinePaths paths{};
+    paths.dit_path = "/nonexistent/w5c_dit.safetensors";
+    paths.te_path = "/nonexistent/w5c_te.safetensors";
+    paths.vae_path = "/nonexistent/w5c_vae.safetensors";
+    paths.lora_path_opt = nullptr;
+    paths.fun_ctrl_path_opt = "/nonexistent/w5c_fun.safetensors"; /* validation precedes ALL file I/O */
+
+    FditQwen21PipelineConfig cfg = base_cfg();
+    float* sentinel_out = reinterpret_cast<float*>(0xDEC0DE00); /* never dereferenced on error paths */
+
+    /* Never-read host pixel buffers: validation fails before any HtoD staging happens. */
+    const std::vector<float> pix((size_t)64 * 64 * 3u, 0.5f), mask((size_t)64 * 64, 1.0f);
+
+    FditQwen21PipelineControlInput c = base_ctrl();
+    c.control_rgb_opt = pix.data();
+    /* A VALID ctrl struct must clear ctrl validation and then fail on the missing checkpoint
+     * files (never ERR_ARG, never OK): proves validation ordering is ctrl-struct-first. */
+    {
+        const int32_t rc_ok_shape = fdit_qwen21_pipeline_run_with_ctrl_f32(
+            &paths, &cfg, kFakeTokens, 4, nullptr, 0, nullptr, 0, &c, sentinel_out, nullptr);
+        EXPECT(rc_ok_shape != FDIT_QWEN21_PIPE_ERR_ARG && rc_ok_shape != FDIT_QWEN21_PIPE_OK,
+               "valid control-only shape clears validation (fails later on missing files)");
+    }
+    /* Each malformed variant below must fail with ERR_ARG specifically (validation precedes I/O). */
+
+    c.reserved[0] = 7;
+    EXPECT(fdit_qwen21_pipeline_run_with_ctrl_f32(&paths, &cfg, kFakeTokens, 4, nullptr, 0, nullptr, 0,
+                                                  &c, sentinel_out, nullptr)
+               == FDIT_QWEN21_PIPE_ERR_ARG, "reserved[0] != 0 -> ERR_ARG");
+    c.reserved[0] = 0; c.reserved[1] = -3;
+    EXPECT(fdit_qwen21_pipeline_run_with_ctrl_f32(&paths, &cfg, kFakeTokens, 4, nullptr, 0, nullptr, 0,
+                                                  &c, sentinel_out, nullptr)
+               == FDIT_QWEN21_PIPE_ERR_ARG, "reserved[1] != 0 -> ERR_ARG");
+    c.reserved[1] = 0;
+
+    c.inpaint_src_rgb_opt = pix.data();   /* mask half missing -> pair incomplete */
+    EXPECT(fdit_qwen21_pipeline_run_with_ctrl_f32(&paths, &cfg, kFakeTokens, 4, nullptr, 0, nullptr, 0,
+                                                  &c, sentinel_out, nullptr)
+               == FDIT_QWEN21_PIPE_ERR_ARG, "inpaint src without mask -> ERR_ARG");
+    c.inpaint_src_rgb_opt = nullptr;
+    c.inpaint_mask_hw_opt = mask.data();  /* src half missing -> pair incomplete */
+    EXPECT(fdit_qwen21_pipeline_run_with_ctrl_f32(&paths, &cfg, kFakeTokens, 4, nullptr, 0, nullptr, 0,
+                                                  &c, sentinel_out, nullptr)
+               == FDIT_QWEN21_PIPE_ERR_ARG, "inpaint mask without src -> ERR_ARG");
+    c.inpaint_mask_hw_opt = nullptr;
+
+    c.start_percent = 0.9f; c.end_percent = 0.5f;
+    EXPECT(fdit_qwen21_pipeline_run_with_ctrl_f32(&paths, &cfg, kFakeTokens, 4, nullptr, 0, nullptr, 0,
+                                                  &c, sentinel_out, nullptr)
+               == FDIT_QWEN21_PIPE_ERR_ARG, "start_percent > end_percent -> ERR_ARG");
+    c.start_percent = -0.1f; c.end_percent = 0.85f;
+    EXPECT(fdit_qwen21_pipeline_run_with_ctrl_f32(&paths, &cfg, kFakeTokens, 4, nullptr, 0, nullptr, 0,
+                                                  &c, sentinel_out, nullptr)
+               == FDIT_QWEN21_PIPE_ERR_ARG, "start_percent < 0 -> ERR_ARG");
+    c.start_percent = 0.0f; c.end_percent = 1.5f;
+    EXPECT(fdit_qwen21_pipeline_run_with_ctrl_f32(&paths, &cfg, kFakeTokens, 4, nullptr, 0, nullptr, 0,
+                                                  &c, sentinel_out, nullptr)
+               == FDIT_QWEN21_PIPE_ERR_ARG, "end_percent > 1 -> ERR_ARG");
+    c.end_percent = NAN;
+    EXPECT(fdit_qwen21_pipeline_run_with_ctrl_f32(&paths, &cfg, kFakeTokens, 4, nullptr, 0, nullptr, 0,
+                                                  &c, sentinel_out, nullptr)
+               == FDIT_QWEN21_PIPE_ERR_ARG, "NaN end_percent -> ERR_ARG");
+    c.end_percent = 0.85f;
+
+    /* No conditioning source at all (all three pointers NULL): clear the leftover control rgb
+     * from the valid-shape probe above or this would sail past validation into stage-1 file I/O. */
+    c.control_rgb_opt = nullptr;
+    EXPECT(fdit_qwen21_pipeline_run_with_ctrl_f32(&paths, &cfg, kFakeTokens, 4, nullptr, 0, nullptr, 0,
+                                                  &c, sentinel_out, nullptr)
+               == FDIT_QWEN21_PIPE_ERR_ARG, "no inpaint pair and no control rgb -> ERR_ARG");
+
+    /* ctrl_opt supplied but fun_ctrl_path_opt NULL -> ERR_ARG (nothing to inject with). */
+    FditQwen21PipelinePaths nofc = paths;
+    nofc.fun_ctrl_path_opt = nullptr;
+    c.control_rgb_opt = pix.data();
+    EXPECT(fdit_qwen21_pipeline_run_with_ctrl_f32(&nofc, &cfg, kFakeTokens, 4, nullptr, 0, nullptr, 0,
+                                                  &c, sentinel_out, nullptr)
+               == FDIT_QWEN21_PIPE_ERR_ARG, "ctrl_opt without fun_ctrl_path_opt -> ERR_ARG");
+
+    /* NULL ctrl_opt == frozen W5b behavior: identical validation ordering as run_f32. The NULL
+     * out_img_hwc_dev is checked FIRST in the entry point => ERR_ARG before any file/CUDA work
+     * (a non-null sentinel here would sail past every guard into stage-1 TE file I/O). */
+    EXPECT(fdit_qwen21_pipeline_run_with_ctrl_f32(&paths, &cfg, kFakeTokens, 4, nullptr, 0,
+                                                  nullptr, 0, nullptr,
+                                                  nullptr, nullptr)
+               == FDIT_QWEN21_PIPE_ERR_ARG, "NULL ctrl_opt + NULL out -> ERR_ARG (run_f32 parity)");
+
+    static_assert(sizeof(FditQwen21PipelineControlInput) == 48,
+                  "FditQwen21PipelineControlInput must be exactly 48 bytes");
+    return true;
+}
+
+/* ------------------------------------------- 8. FD-Q21-W5c DiT hook parity + count -- */
+
+static int g_w5c_hook_calls = 0;
+static int g_w5c_hook_last_idx = -999;
+static bool g_w5c_hook_ok = true;
+
+/* Probe hook: records invocation order/args and samples each device buffer (DtoH with
+ * sizeof-multiplied counts) verifying finiteness via std::isnan (hygiene rule #5). */
+static int32_t w5c_probe_hook(void* /*user_ctx*/, int32_t base_block_idx, float sigma,
+                              const float* x_pristine_dev, const float* mod_rows_dev,
+                              const float* pe_rope_dev, int32_t total_len, int32_t prefix_len,
+                              float* x_inout_dev, cudaStream_t stream) {
+    (void)stream;
+    ++g_w5c_hook_calls;
+    if (base_block_idx != (g_w5c_hook_calls - 1) * 2) g_w5c_hook_ok = false;   /* expect 0,2,...,30 */
+    if (!(total_len > 0 && prefix_len >= 0 && prefix_len <= total_len)) g_w5c_hook_ok = false;
+    if (!x_pristine_dev || !mod_rows_dev || !pe_rope_dev || !x_inout_dev) { g_w5c_hook_ok = false; return -1; }
+    if (std::isnan(sigma)) g_w5c_hook_ok = false;
+    float s[4];
+    const float* bufs[3] = {x_pristine_dev, mod_rows_dev, pe_rope_dev};
+    for (int b = 0; b < 3; ++b) {
+        if (cudaMemcpy(s, bufs[b], 4 * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            g_w5c_hook_ok = false; return -2;
+        }
+        for (int i = 0; i < 4; ++i) if (std::isnan(s[i])) g_w5c_hook_ok = false;
+    }
+    g_w5c_hook_last_idx = base_block_idx;
+    return 0;
+}
+
+static bool test_w5c_dit_hook() {
+    std::printf("[8] FD-Q21-W5c DiT null-hook parity + 16-even-block callback contract\n");
+
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
+        std::printf("  [SKIP] no visible CUDA device\n");
+        return true;
+    }
+    const char* e = std::getenv("FDIT_QWEN21_TURBO_CKPT");
+    const std::string ckpt = (e && e[0]) ? std::string(e)
+        : std::string("/home/kari/ComfyUI/models/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors");
+    if (!file_exists(ckpt.c_str())) {
+        std::printf("  [SKIP] turbo checkpoint absent (%s)\n", ckpt.c_str());
+        return true;
+    }
+
+    FditQwen21Dit* ctx = nullptr;
+    if (fdit_qwen21_dit_load(ckpt.c_str(), nullptr, &ctx) != FDIT_QWEN21_OK || !ctx) {
+        std::printf("  [SKIP] turbo checkpoint failed to load\n");
+        return true;
+    }
+
+    /* Tiny geometry: txt_len=8 + target 4x4 latent -> total_len = 24, prefix_len = 8. */
+    const int TXT = 8, HL = 4, WL = 4;
+    const long hw = (long)HL * WL;
+    std::vector<float> txt((size_t)TXT * 4096u), lat((size_t)64u * hw);
+    for (size_t i = 0; i < txt.size(); ++i) txt[i] = ((float)(i % 97) / 97.0f) - 0.5f;
+    for (size_t i = 0; i < lat.size(); ++i) lat[i] = ((float)(i % 61) / 61.0f) - 0.5f;
+
+    float *txt_dev = nullptr, *lat_dev = nullptr, *outA = nullptr, *outB = nullptr, *outC = nullptr;
+    const size_t out_bytes = (size_t)64u * hw * sizeof(float);
+    bool ok = true;
+    do {
+        if (cudaMalloc(&txt_dev, txt.size() * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&lat_dev, lat.size() * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&outA, out_bytes) != cudaSuccess ||
+            cudaMalloc(&outB, out_bytes) != cudaSuccess ||
+            cudaMalloc(&outC, out_bytes) != cudaSuccess) { std::printf("  FAIL(cuda) hook-test alloc\n"); ++g_fail; break; }
+        if (cudaMemcpy(txt_dev, txt.data(), txt.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(lat_dev, lat.data(), lat.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            std::printf("  FAIL(cuda) hook-test HtoD\n"); ++g_fail; break;
+        }
+        /* Hygiene #3: poison all three velocity outputs before every run. */
+        std::vector<float> poison(out_bytes / sizeof(float), poison_float());
+        for (float* p : {outA, outB, outC}) {
+            if (cudaMemcpy(p, poison.data(), out_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                std::printf("  FAIL(cuda) hook-test poison\n"); ++g_fail; break;
+            }
+        }
+
+        FditQwen21StepInput in{};
+        memset(&in, 0, sizeof(in));
+        in.x_64chw_dev = lat_dev; in.h_lat = HL; in.w_lat = WL; in.sigma = 0.5f;
+        in.txt_bf16_or_f32_dev = txt_dev; in.txt_len = TXT; in.txt_is_bf16 = 0;
+        in.reset_prefix_cache = 1; in.use_prefix_cache = 0;   /* force the full pass on every run */
+
+        const int32_t rcA = fdit_qwen21_dit_forward_step_f32(ctx, &in, outA, nullptr);
+        const int32_t rcB = fdit_qwen21_dit_forward_step_with_hook_f32(ctx, &in, nullptr, nullptr, outB, nullptr);
+        EXPECT(rcA == FDIT_QWEN21_OK && rcB == FDIT_QWEN21_OK, "both forward entry points succeed");
+
+        /* Null-hook parity: max |diff| must be EXACTLY 0.0f (bit-identical forwards). */
+        std::vector<float> hA(out_bytes / sizeof(float)), hB(out_bytes / sizeof(float));
+        cudaMemcpy(hA.data(), outA, out_bytes, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hB.data(), outB, out_bytes, cudaMemcpyDeviceToHost);
+        double maxdiff = 0.0;
+        for (size_t i = 0; i < hA.size(); ++i) {
+            if (std::isnan(hA[i]) || std::isnan(hB[i])) { maxdiff = 1e9; break; }
+            maxdiff = std::max(maxdiff, (double)std::fabs(hA[i] - hB[i]));
+        }
+        EXPECT(maxdiff == 0.0, "null-hook forward is bit-identical to fdit_qwen21_dit_forward_step_f32");
+
+        /* Hooked pass: exactly the 16 even blocks {0,2,...,30} in order. */
+        g_w5c_hook_calls = 0; g_w5c_hook_last_idx = -999; g_w5c_hook_ok = true;
+        const int32_t rcC = fdit_qwen21_dit_forward_step_with_hook_f32(ctx, &in, w5c_probe_hook,
+                                                                       nullptr, outC, nullptr);
+        EXPECT(rcC == FDIT_QWEN21_OK, "hooked forward succeeds");
+        EXPECT(g_w5c_hook_calls == 16, "hook invoked exactly 16 times (even blocks only)");
+        EXPECT(g_w5c_hook_last_idx == 30, "last hook invocation is base block 30");
+        EXPECT(g_w5c_hook_ok, "hook args valid + x_pristine/mod_rows/pe_rope finite at every call");
+
+        std::vector<float> hC(out_bytes / sizeof(float));
+        cudaMemcpy(hC.data(), outC, out_bytes, cudaMemcpyDeviceToHost);
+        bool fin = true;
+        for (const float v : hC) if (std::isnan(v)) { fin = false; break; }
+        EXPECT(fin, "hooked velocity output all finite (std::isnan check)");
+    } while (false);
+
+    cudaFree(txt_dev); cudaFree(lat_dev); cudaFree(outA); cudaFree(outB); cudaFree(outC);
+    fdit_qwen21_dit_free(ctx);
+    return ok;
+}
+
+/* ------------------------------------------- 9. FD-Q21-W5c live FunControlNet E2E -- */
+
+static double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    double m = 0.0;
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) m = std::max(m, (double)std::fabs(a[i] - b[i]));
+    return m;
+}
+
+static bool test_w5c_live_e2e() {
+    std::printf("[9] LIVE FD-Q21-W5c FunControlNet E2E (strength gating + distinctness + 0 B leak)\n");
+
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
+        std::printf("  [SKIP] no visible CUDA device\n");
+        return true;
+    }
+    std::string dit_path, te_path, vae_path;
+    if (!gather_checkpoint_paths(dit_path, te_path, vae_path)) {
+        std::printf("  [SKIP] real checkpoints absent\n");
+        return true;
+    }
+    const char* fe = std::getenv("FDIT_Q21_FUN_CTRL_CKPT");
+    const std::string fcpt = (fe && fe[0]) ? std::string(fe)
+        : std::string("/home/kari/ComfyUI/models/model_patches/qwen_image_2.1_fun_controlnet_union_int8_convrot.safetensors");
+    if (!file_exists(fcpt.c_str())) {
+        std::printf("  [SKIP] FunControlNet checkpoint absent (%s)\n", fcpt.c_str());
+        return true;
+    }
+
+    /* Warm up the CUDA context once so MemGetInfo baselines are stable (hygiene rule #4). */
+    { void* warm = nullptr; if (cudaMalloc(&warm, 1u << 20) != cudaSuccess) return true; cudaFree(warm); }
+
+    const int W = 256, H = 256, CH = 3;
+    const size_t out_n = (size_t)W * H * CH;
+
+    FditQwen21PipelinePaths paths{};
+    paths.dit_path = dit_path.c_str(); paths.te_path = te_path.c_str(); paths.vae_path = vae_path.c_str();
+    paths.lora_path_opt = nullptr;
+    paths.fun_ctrl_path_opt = fcpt.c_str();
+
+    FditQwen21PipelineConfig cfg = base_cfg();
+    cfg.width = W; cfg.height = H; cfg.num_steps = 4; cfg.out_channels = CH; cfg.is_turbo = 1;
+
+    const int32_t cond_ids[7] = {FDIT_QWEN3VL_TE_IM_START_TOKEN_ID, 1000, 1001,
+                                 FDIT_QWEN3VL_TE_IM_START_TOKEN_ID, 1002, 1003, 1004};
+
+    float* out_dev = nullptr;
+    CUDA_OK(cudaMalloc(&out_dev, out_n * sizeof(float)), "alloc ctrl-test output buffer");
+
+    auto run_into_host = [&](const FditQwen21PipelineControlInput* c, float strength,
+                             std::vector<float>* host_out) -> bool {
+        cfg.ctrl_strength = strength;
+        std::vector<float> poison(out_n, poison_float());   /* hygiene #3: re-poison before every run */
+        CUDA_OK(cudaMemcpy(out_dev, poison.data(), out_n * sizeof(float), cudaMemcpyHostToDevice), "poison");
+        const int32_t rc = fdit_qwen21_pipeline_run_with_ctrl_f32(&paths, &cfg, cond_ids, 7,
+                                                                  nullptr, 0, nullptr, 0,
+                                                                  c, out_dev, nullptr);
+        if (rc != FDIT_QWEN21_PIPE_OK) {
+            std::printf("  FAIL run_with_ctrl rc=%d (strength=%.2f)\n", rc, strength);
+            ++g_fail; return false;
+        }
+        host_out->resize(out_n);
+        if (cudaMemcpy(host_out->data(), out_dev, out_n * sizeof(float), cudaMemcpyDeviceToHost)
+            != cudaSuccess) { std::printf("  FAIL(cuda) DtoH\n"); ++g_fail; return false; }
+        return verify_output_pixels(out_dev, W, H, CH, 0.02f, "w5c-ctrl");
+    };
+
+    /* Baseline: no control conditioning at all (fun_ctrl path present but ctrl_opt == NULL). */
+    std::vector<float> base_px;
+    if (!run_into_host(nullptr, cfg.ctrl_strength, &base_px)) { cudaFree(out_dev); return false; }
+
+    /* Warm-up for the delta assertions (hygiene rule #4): one full ctrl cycle before baseline. */
+    const size_t pix_n = (size_t)W * H;
+    std::vector<float> src_rgb(pix_n * 3u), mask_hw(pix_n);
+    for (size_t i = 0; i < pix_n; ++i) {
+        src_rgb[i * 3u + 0] = static_cast<float>((i / 7) % 256) / 255.0f;
+        src_rgb[i * 3u + 1] = static_cast<float>((i / 13) % 256) / 255.0f;
+        src_rgb[i * 3u + 2] = static_cast<float>((i / 29) % 256) / 255.0f;
+        mask_hw[i] = ((i / W) < (H / 2)) ? 1.0f : 0.0f;   /* top half regenerates */
+    }
+    FditQwen21PipelineControlInput c{};
+    c.inpaint_src_rgb_opt = src_rgb.data();   /* HOST pointers, is_device=0: pipeline stages HtoD */
+    c.inpaint_mask_hw_opt = mask_hw.data();
+    c.control_rgb_opt = nullptr;
+    c.is_device = 0; c.start_percent = 0.0f; c.end_percent = 0.85f;
+    c.reserved[0] = 0; c.reserved[1] = 0;
+
+    std::vector<float> warm_px;
+    if (!run_into_host(&c, 1.0f, &warm_px)) { cudaFree(out_dev); return false; }
+
+    size_t vram_base = 0, vram_tot = 0;
+    CUDA_OK(cudaMemGetInfo(&vram_base, &vram_tot), "baseline memgetinfo");
+    EXPECT(vram_tot >= (12ull << 30), "device VRAM budget >= 12 GiB (pipeline stages keep peak below it)");
+
+    /* strength == 0 must match the no-ctrl baseline closely (injection scale is exactly zero). */
+    std::vector<float> zero_px;
+    if (!run_into_host(&c, 0.0f, &zero_px)) { cudaFree(out_dev); return false; }
+    const double d_zero = max_abs_diff(base_px, zero_px);
+    std::printf("  strength=0 vs no-ctrl max diff: %.6f\n", d_zero);
+    EXPECT(d_zero < 0.02, "ctrl_strength=0 matches no-ctrl output closely");
+
+    size_t f_now = 0, t_now = 0;
+    CUDA_OK(cudaMemGetInfo(&f_now, &t_now), "post-zero-strength memgetinfo");
+    EXPECT(static_cast<long long>(f_now) == static_cast<long long>(vram_base),
+           "delta free VRAM == 0 B after strength=0 cycle (zero leak)");
+
+    /* strength == 1 with inpaint src+mask: finite, in-range AND distinct from the baseline. */
+    std::vector<float> full_px;
+    if (!run_into_host(&c, 1.0f, &full_px)) { cudaFree(out_dev); return false; }
+    const double d_full = max_abs_diff(base_px, full_px);
+    std::printf("  strength=1 vs no-ctrl max diff: %.6f\n", d_full);
+    EXPECT(d_full > 1e-3, "ctrl_strength=1 with inpaint produces a distinct output (max_diff > 1e-3)");
+
+    CUDA_OK(cudaMemGetInfo(&f_now, &t_now), "post-full-strength memgetinfo");
+    EXPECT(static_cast<long long>(f_now) == static_cast<long long>(vram_base),
+           "delta free VRAM == 0 B after strength=1 cycle (zero leak)");
+
+    cudaFree(out_dev);
+    return true;
+}
+
 /* ------------------------------------------------------------------ main -- */
 
 int main() {
-    std::printf("== fdit-q21-w5b pipeline test suite ==\n");
+    std::printf("== fdit-q21-w5b/w5c pipeline test suite ==\n");
     if (!test_default_config_and_layout()) { /* fallthrough: keep running independent sections */ }
     test_sigma_schedule();
     test_euler_update_parity();
     test_arg_validation();
+    test_w5c_ctrl_validation();
     test_live_e2e();
+    test_w5c_dit_hook();
+    test_w5c_live_e2e();
     std::printf("== %s (%d failure%s) ==\n", g_fail ? "FAILED" : "PASSED", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
 }

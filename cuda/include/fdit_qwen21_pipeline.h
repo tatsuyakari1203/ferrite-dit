@@ -136,6 +136,48 @@ FDIT_API int32_t fdit_qwen21_pipeline_run_f32(
     float* out_img_hwc_dev,
     cudaStream_t stream);
 
+/* ---- FD-Q21-W5c — live 129-ch FunControlNet inpaint/control conditioning input ----
+ * Image tensors are [H, W, ...] at OUTPUT pixel resolution (H == cfg->height, W == cfg->width):
+ *   inpaint_src_rgb_opt [H, W, 3] F32 [0,1] source image the mask keeps (optional)
+ *   inpaint_mask_hw_opt [H, W]    F32 >= 0.5 => regenerate (mid-gray fill) region (optional)
+ *   control_rgb_opt     [H, W, 3] F32 [0,1] Canny/Depth/Pose control image (optional)
+ * At least one of (inpaint_src + inpaint_mask) or control_rgb must be supplied; inpaint src and
+ * mask must BOTH be present if either is. is_device == 0 -> host pointers (the pipeline stages them
+ * HtoD itself with sizeof-multiplied byte counts; host std::vector::data() is never handed to a
+ * kernel); is_device != 0 -> pre-existing cudaMalloc'd device buffers. start/end_percent gate the
+ * injection sigma window [1-end_percent, 1-start_percent]; reserved[] must be zero. */
+typedef struct FditQwen21PipelineControlInput {
+    const float* inpaint_src_rgb_opt;  /* [H, W, 3] F32 [0,1] (host or device per is_device); optional */
+    const float* inpaint_mask_hw_opt;  /* [H, W] F32 >= 0.5 => regenerate (host or device); optional   */
+    const float* control_rgb_opt;      /* [H, W, 3] F32 [0,1] Canny/Depth/Pose img (host or device); optional */
+    int32_t is_device;                 /* 0 = host ptrs, 1 = CUDA device ptrs                          */
+    float start_percent;               /* [0.0, 1.0] default 0.0f                                      */
+    float end_percent;                 /* [0.0, 1.0] default 0.85f                                     */
+    int32_t reserved[2];               /* must be 0                                                    */
+} FditQwen21PipelineControlInput;
+
+/* Run the full end-to-end pipeline WITH optional live FunControlNet residual injection.
+ * Identical argument validation / choreography to fdit_qwen21_pipeline_run_f32 (which forwards
+ * here with ctrl_opt == NULL). When paths->fun_ctrl_path_opt != NULL && ctrl_opt != NULL:
+ *   Stage 2 (VAE resident): prepare/pack the EXACT 129-ch conditioning tensor
+ *     [control_64 | keep_1 | inpaint_64] via fdit_qwen21_fun_ctrl_prepare_inpaint_image_f32 +
+ *     fdit_qwen21_vae_encode_f32 + fdit_qwen21_fun_ctrl_pack_129_f32, then release every temp.
+ *   Stage 3 (DiT resident): load FditQwen21FunCtrl (stream_blocks_low_vram=1, strength=
+ *     cfg->ctrl_strength, sigma window from start/end_percent), scatter the packed conditioning
+ *     into token rows [total_len, 129] (zeros on the prefix rows) and inject per EVEN base block
+ *     through fdit_qwen21_dit_forward_step_with_hook_f32's hook (CFG uncond branch stays hook-free).
+ *     Stream-synced + released BEFORE stage 4 VAE decode => peak VRAM < 12 GiB, 0 B leak.
+ * ctrl_opt validation errors return FDIT_QWEN21_PIPE_ERR_ARG before any file I/O / CUDA call. */
+FDIT_API int32_t fdit_qwen21_pipeline_run_with_ctrl_f32(
+    const FditQwen21PipelinePaths* paths,
+    const FditQwen21PipelineConfig* cfg,
+    const int32_t* cond_token_ids, int32_t cond_len,
+    const int32_t* uncond_token_ids_opt, int32_t uncond_len,
+    const FditQwen21PipelineRefImage* ref_images_opt, int32_t num_refs,
+    const FditQwen21PipelineControlInput* ctrl_opt,
+    float* out_img_hwc_dev,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 } /* extern "C" */
 
@@ -143,9 +185,12 @@ FDIT_API int32_t fdit_qwen21_pipeline_run_f32(
 static_assert(sizeof(FditQwen21PipelineConfig) == 64, "FditQwen21PipelineConfig must be 64 bytes");
 static_assert(offsetof(FditQwen21PipelineConfig, seed) == 32, "seed must start at offset 32 (8-byte aligned)");
 static_assert(alignof(FditQwen21PipelineConfig) == 8, "FditQwen21PipelineConfig must have uint64_t 8-byte alignment");
+static_assert(sizeof(FditQwen21PipelineControlInput) == 48, "FditQwen21PipelineControlInput must be 48 bytes");
+static_assert(offsetof(FditQwen21PipelineControlInput, reserved) == 36, "reserved must start at offset 36");
 #else /* !__cplusplus — strict C11 checks */
 _Static_assert(sizeof(FditQwen21PipelineConfig) == 64, "FditQwen21PipelineConfig must be 64 bytes");
 _Static_assert(offsetof(FditQwen21PipelineConfig, seed) == 32, "seed must start at offset 32 (8-byte aligned)");
+_Static_assert(sizeof(FditQwen21PipelineControlInput) == 48, "FditQwen21PipelineControlInput must be 48 bytes");
 #if !defined(_MSC_VER)
 _Static_assert(_Alignof(FditQwen21PipelineConfig) == 8, "FditQwen21PipelineConfig must have uint64_t 8-byte alignment");
 #endif

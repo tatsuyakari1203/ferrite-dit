@@ -326,6 +326,51 @@ static __global__ void q21_concat_qkv(const __nv_bfloat16* __restrict__ q, const
     qkv[i] = src[n * static_cast<long>(kDim) + c];
 }
 
+/* ------------------- FD-Q21-W5c hook scratch kernels (static linkage, OUTSIDE any anonymous namespace) ------------------- */
+
+/* BF16 [n] -> F32 [n] (residual-stream snapshot for the hook contract). */
+static __global__ void q21_w5c_cast_bf16_f32(const __nv_bfloat16* __restrict__ x, float* __restrict__ y, long n) {
+    long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = bf2f(x[i]);
+}
+
+/* Expand the dual-row BF16 modulation z->d_mod ([2][4*4096]) into per-token F32 rows [total][6*4096]:
+ * [shift_msa=0 | scale_msa=row[0..4095] | gate_msa=row[4096..8191] | shift_mlp=0 |
+ *  scale_mlp=row[8192..12287] | gate_mlp=row[12288..16383]] where row = group 1 (tok < prefix_thresh)
+ * else group 0. Field offsets verified against q21_ln_mod (field_off 0 / 2*kDim) and q21_residual_gate
+ * (field_off kDim / 3*kDim). This engine's LayerNorm carries no affine shift => shift fields are exact 0. */
+static __global__ void q21_w5c_expand_mod_rows(const __nv_bfloat16* __restrict__ mod, float* __restrict__ out_rows,
+                                               int prefix_thresh, long total_len) {
+    const long tok = blockIdx.x;                  /* one block per token row; blockDim.x == 256 */
+    if (tok >= total_len) return;
+    const int grp = (static_cast<int>(tok) < prefix_thresh) ? 1 : 0;
+    const __nv_bfloat16* row = mod + static_cast<long>(grp) * kModRowStride;
+    float* orow = out_rows + tok * (6L * kDim);
+    for (int c = threadIdx.x; c < kDim; c += blockDim.x) {
+        orow[c]            = 0.0f;                    /* shift_msa */
+        orow[kDim + c]     = bf2f(row[c]);            /* scale_msa */
+        orow[2 * kDim + c] = bf2f(row[kDim + c]);     /* gate_msa  */
+        orow[3 * kDim + c] = 0.0f;                    /* shift_mlp */
+        orow[4 * kDim + c] = bf2f(row[2 * kDim + c]); /* scale_mlp */
+        orow[5 * kDim + c] = bf2f(row[3 * kDim + c]); /* gate_mlp  */
+    }
+}
+
+/* Pack the per-token RoPE tables into the FunControlNet pe_rope contract [total][128]:
+ * cos(theta_j) at [tok][0..63], sin(theta_j) at [tok][64..127] (fdit_qwen21_fun_ctrl.h). */
+static __global__ void q21_w5c_pack_pe_rope(const float* __restrict__ cosp, const float* __restrict__ sinp,
+                                            float* __restrict__ out, long total_len) {
+    const long stride = static_cast<long>(gridDim.x) * blockDim.x;
+    const long roww = 2L * kRopePairs;               /* 128 floats per token */
+    const long n = total_len * roww;
+    for (long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const long tok = i / roww;
+        const int j = static_cast<int>(i - tok * roww);
+        out[i] = (j < kRopePairs) ? cosp[tok * kRopePairs + j]
+                                  : sinp[tok * kRopePairs + (j - kRopePairs)];
+    }
+}
+
 namespace {
 
 /* ----------------------------- engine internals ----------------------------- */
@@ -397,6 +442,11 @@ struct FditQwen21Dit {
     __nv_bfloat16* d_qkv = nullptr;              /* [cap][3*4096] fused QKV for SageAttention */
     void* d_sage_ws = nullptr;                   /* fdit_sage_attn workspace (lazy) */
     size_t sage_ws_bytes = 0;
+
+    /* FD-Q21-W5c hook scratch (lazily allocated on the first hooked step; freed in free_engine) */
+    float *d_hook_x_pristine = nullptr, *d_hook_x_inout = nullptr, *d_hook_mod_rows = nullptr,
+          *d_hook_pe_rope = nullptr;
+    long hook_cap_tok = 0;                        /* monotonic token capacity of the four buffers above */
     std::vector<float> sig_hash_host;            /* D2H scratch for ref content hashing */
     std::vector<uint8_t> sig_hash_bytes_host;    /* D2H scratch for txt content hashing */
 };
@@ -435,6 +485,11 @@ static void free_engine(FditQwen21Dit* z) {
     cudaFree(z->d_gemm_scratch); z->d_gemm_scratch = nullptr;
     cudaFree(z->d_kcache); z->d_kcache = nullptr;
     cudaFree(z->d_vcache); z->d_vcache = nullptr;
+    cudaFree(z->d_hook_x_pristine); z->d_hook_x_pristine = nullptr;
+    cudaFree(z->d_hook_x_inout);    z->d_hook_x_inout = nullptr;
+    cudaFree(z->d_hook_mod_rows);   z->d_hook_mod_rows = nullptr;
+    cudaFree(z->d_hook_pe_rope);    z->d_hook_pe_rope = nullptr;
+    z->hook_cap_tok = 0;
     delete z;
 }
 
@@ -502,6 +557,25 @@ static cudaError_t ensure_cap(FditQwen21Dit* z, long need) {
         cudaFree(z->d_seg_of_tok); z->d_seg_of_tok = ip;
     }
     z->cap_tok = c;
+    return cudaSuccess;
+}
+
+/* Lazily (re)grow the W5c hook scratch buffers to hold `need` tokens (monotonic capacity; old
+ * buffers are released only after the replacement allocation succeeds => no leak on OOM paths). */
+static cudaError_t ensure_hook_scratch(FditQwen21Dit* z, long need) {
+    if (need <= z->hook_cap_tok) return cudaSuccess;
+    const long c = (z->hook_cap_tok == 0) ? need : std::max(z->hook_cap_tok * 2, need);
+    cudaError_t e;
+    void* np = nullptr;
+#define GROW_HOOK_F(field, per_row) \
+    do { np = nullptr; e = cudaMalloc(&np, static_cast<size_t>(c) * (per_row) * sizeof(float)); \
+         if (e != cudaSuccess) return e; cudaFree(z->field); z->field = static_cast<float*>(np); } while (0)
+    GROW_HOOK_F(d_hook_x_pristine, kDim);
+    GROW_HOOK_F(d_hook_x_inout, kDim);
+    GROW_HOOK_F(d_hook_mod_rows, 6 * kDim);
+    GROW_HOOK_F(d_hook_pe_rope, 2 * kRopePairs);   /* 128 floats per token */
+#undef GROW_HOOK_F
+    z->hook_cap_tok = c;
     return cudaSuccess;
 }
 
@@ -900,20 +974,23 @@ int32_t fdit_qwen21_dit_load(const char* safetensors_path, const FditQwen21DitCo
 }
 namespace {
 
-/* One unified DiT step. `hit` selects the prefix-cache-hit path (target rows only). */
+/* One unified DiT step. `hit` selects the prefix-cache-hit path (target rows only).
+ * FD-Q21-W5c: when hook_fn != nullptr the step FORCES a full-sequence pass (use_hit == false,
+ * want_cache == false) so M == L.total_len and every hook invocation sees prefix + target rows. */
 static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, float* out_vel, cudaStream_t s,
-                     const Layout& L, bool hit) {
+                     const Layout& L, bool hit, FditQwen21BlockHookFn hook_fn, void* hook_ctx) {
     const long hw = static_cast<long>(in->h_lat) * in->w_lat;
-    const long M = hit ? hw : L.total_len;
+    const bool use_hit = hit && (hook_fn == nullptr);
+    const long M = use_hit ? hw : L.total_len;
     const int grp_thresh = static_cast<int>(L.prefix_len);
     /* Global-row -> modulation-group base: the miss pass indexes global sequence rows, while a
      * cache-hit pass runs LOCAL target rows that must always take group 0 (sigma row), so the
      * hit path offsets every local row by prefix_len before the group comparison. */
-    const int grp_base = hit ? static_cast<int>(L.prefix_len) : 0;
-    __nv_bfloat16* xw = hit ? z->d_x_tmp : z->d_x;
+    const int grp_base = use_hit ? static_cast<int>(L.prefix_len) : 0;
+    __nv_bfloat16* xw = use_hit ? z->d_x_tmp : z->d_x;
 
     /* ---- sequence assembly (full/miss pass only; cache-hit reuses cached prefix KV) ---- */
-    if (!hit) {
+    if (!use_hit) {
         if (in->txt_len > 0) {
             if (in->txt_is_bf16) {
                 cudaError_t e = cudaMemcpyAsync(z->d_ctx, in->txt_bf16_or_f32_dev,
@@ -961,7 +1038,7 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
          * stream: never alias a GEMM's C operand with the buffer it feeds downstream. */
         cudaError_t e = lin_bf(z, z->img_in, z->d_act, z->d_v, hw, s);
         if (e != cudaSuccess) return map_cuda(e);
-        __nv_bfloat16* dst = hit ? xw : xw + static_cast<size_t>(L.prefix_len) * kDim;
+        __nv_bfloat16* dst = use_hit ? xw : xw + static_cast<size_t>(L.prefix_len) * kDim;
         e = cudaMemcpyAsync(dst, z->d_v, static_cast<size_t>(hw) * kDim * sizeof(__nv_bfloat16),
                             cudaMemcpyDeviceToDevice, s);
         if (e != cudaSuccess) return map_cuda(e);
@@ -991,15 +1068,32 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
                         L.rope_sin.size() * sizeof(float), cudaMemcpyHostToDevice, s);
     if (e != cudaSuccess) return map_cuda(e);
 
-    /* ---- prefix KV cache store sizing (full pass only) ---- */
-    const bool want_cache = z->cfg.use_prefix_kv_cache != 0;
-    if (!hit && want_cache && L.prefix_len > 0) {
+    /* ---- FD-Q21-W5c: snapshot the hook input tensors once per hooked step ----
+     * xw is fully assembled at this point (text + refs + target rows all live in d_x because a
+     * hooked step never takes the cache-hit path), d_mod holds both modulation groups and the
+     * device rope tables are uploaded above. All scratch buffers are engine-owned device memory
+     * (lazily grown on ctx, released by fdit_qwen21_dit_free => 0 B VRAM leak). */
+    if (hook_fn) {
+        e = ensure_hook_scratch(z, L.total_len);
+        if (e != cudaSuccess) return map_cuda(e);
+        const long hn_all = L.total_len * kDim;
+        q21_w5c_cast_bf16_f32<<<(hn_all + 255) / 256, 256, 0, s>>>(xw, z->d_hook_x_pristine, hn_all);
+        q21_w5c_expand_mod_rows<<<static_cast<unsigned>(L.total_len), 256, 0, s>>>(
+            z->d_mod, z->d_hook_mod_rows, grp_thresh, L.total_len);
+        const long pn = L.total_len * (2L * kRopePairs);   /* [total][128] F32 */
+        q21_w5c_pack_pe_rope<<<(pn + 255) / 256, 256, 0, s>>>(z->d_rope_cos, z->d_rope_sin,
+                                                              z->d_hook_pe_rope, L.total_len);
+    }
+
+    /* ---- prefix KV cache store sizing (full pass only; hooked steps bypass the cache entirely) ---- */
+    const bool want_cache = (z->cfg.use_prefix_kv_cache != 0) && (hook_fn == nullptr);
+    if (!use_hit && want_cache && L.prefix_len > 0) {
         e = ensure_cache(z, L.prefix_len);
         if (e != cudaSuccess) return map_cuda(e);
     }
 
     /* ---- segment descriptor upload (miss/full pass only; drives the attention mask) ---- */
-    if (!hit) {
+    if (!use_hit) {
         const int nsegs = static_cast<int>(L.segs.size());
         std::vector<int> h_ss(static_cast<size_t>(nsegs)), h_se(static_cast<size_t>(nsegs)),
                          h_sk(static_cast<size_t>(nsegs)), h_sot(static_cast<size_t>(M));
@@ -1035,11 +1129,11 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
         e = lin_i8(z, z->blk[b][2], z->d_ln, z->d_v, M, s); if (e != cudaSuccess) return map_cuda(e);
         q21_rmsnorm_heads<<<static_cast<int>(M * kHeads), 32, 0, s>>>(z->d_q, z->norm_q[b], static_cast<int>(M));
         q21_rmsnorm_heads<<<static_cast<int>(M * kHeads), 32, 0, s>>>(z->d_k, z->norm_k[b], static_cast<int>(M));
-        const long rope_off = hit ? static_cast<long>(L.prefix_len) : 0L;
+        const long rope_off = use_hit ? static_cast<long>(L.prefix_len) : 0L;
         const long rope_total = M * kHeads * kRopePairs;
         q21_rope_apply<<<(rope_total + 255) / 256, 256, 0, s>>>(z->d_q, z->d_k,
                 z->d_rope_cos + rope_off * kRopePairs, z->d_rope_sin + rope_off * kRopePairs, rope_total);
-        if (hit) {
+        if (use_hit) {
             const __nv_bfloat16* kc = z->d_kcache + static_cast<long>(b) * z->cache_cap * kDim;
             const __nv_bfloat16* vc = z->d_vcache + static_cast<long>(b) * z->cache_cap * kDim;
             q21_attn_cachehit<<<static_cast<int>(hw * kHeads), 32, 0, s>>>(
@@ -1106,6 +1200,21 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
                                                                   grp_thresh, grp_base,
                                                                   3 * kDim,
                                                                   static_cast<int>(M), kDim);
+
+        /* ---- FD-Q21-W5c: per-EVEN-block FunControlNet residual injection ----
+         * Snapshot xw -> d_hook_x_inout (F32), let the hook add residuals in place, then convert
+         * back to BF16. A non-zero hook return code aborts the step immediately (propagated verbatim). */
+        if (hook_fn && ((b & 1) == 0)) {
+            const long hn_blk = M * kDim;   /* hooked steps always run M == L.total_len */
+            q21_w5c_cast_bf16_f32<<<(hn_blk + 255) / 256, 256, 0, s>>>(xw, z->d_hook_x_inout, hn_blk);
+            const int32_t hrc = hook_fn(hook_ctx, b, in->sigma, z->d_hook_x_pristine,
+                                        z->d_hook_mod_rows, z->d_hook_pe_rope,
+                                        static_cast<int32_t>(L.total_len),
+                                        static_cast<int32_t>(L.prefix_len),
+                                        z->d_hook_x_inout, s);
+            if (hrc != FDIT_QWEN21_OK) return hrc;
+            q21_cast_f32_bf16<<<(hn_blk + 255) / 256, 256, 0, s>>>(z->d_hook_x_inout, xw, hn_blk);
+        }
     }
 
     /* ---- output head: target rows only ---- */
@@ -1118,7 +1227,7 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
     if (e != cudaSuccess) return map_cuda(e);
     e = lin_bf(z, z->norm_out_lin, z->d_temb_silu, z->d_nrm_out_scale, 1, s);
     if (e != cudaSuccess) return map_cuda(e);
-    const __nv_bfloat16* tgt = hit ? z->d_x_tmp : xw + static_cast<long>(L.prefix_len) * kDim;
+    const __nv_bfloat16* tgt = use_hit ? z->d_x_tmp : xw + static_cast<long>(L.prefix_len) * kDim;
     q21_ln_mod<<<static_cast<int>(hw), 256, 0, s>>>(tgt, z->d_ln, nullptr,
                                                      0 /*thresh*/, 0 /*row_base*/, 0 /*field_off*/, 1 /*shared*/,
                                                      z->d_nrm_out_scale, kDim);
@@ -1127,12 +1236,12 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
     q21_transpose_chw<<<(hw * 64 + 255) / 256, 256, 0, s>>>(z->d_proj_t, out_vel,
                                                              static_cast<int>(hw), static_cast<int>(hw));
 
-    /* ---- cache bookkeeping ---- */
-    if (!hit && want_cache) {
+    /* ---- cache bookkeeping (hooked steps neither read nor write the prefix cache) ---- */
+    if (!use_hit && want_cache) {
         z->cache_valid = 1;
         z->cache_prefix_len = L.prefix_len;
         z->cache_sig = L.sig;
-    } else if (hit == false && !want_cache) {
+    } else if (use_hit == false && !want_cache && hook_fn == nullptr) {
         z->cache_valid = 0;
     }
     return FDIT_QWEN21_OK;
@@ -1160,7 +1269,8 @@ void fdit_qwen21_dit_clear_prefix_cache(FditQwen21Dit* ctx) {
     ctx->cache_sig = 0;
 }
 
-int32_t fdit_qwen21_dit_forward_step_f32(FditQwen21Dit* ctx, const FditQwen21StepInput* in,
+int32_t fdit_qwen21_dit_forward_step_with_hook_f32(FditQwen21Dit* ctx, const FditQwen21StepInput* in,
+                                         FditQwen21BlockHookFn hook_fn_opt, void* hook_user_ctx,
                                          float* out_vel_64chw_dev, cudaStream_t stream) {
     if (!ctx || !in || !out_vel_64chw_dev) return FDIT_QWEN21_ERR_ARG;
     if (in->h_lat <= 0 || in->w_lat <= 0) return FDIT_QWEN21_ERR_ARG;
@@ -1195,9 +1305,19 @@ int32_t fdit_qwen21_dit_forward_step_f32(FditQwen21Dit* ctx, const FditQwen21Ste
                        ref_content_hash, txt_content_hash);
 
     if (in->reset_prefix_cache) fdit_qwen21_dit_clear_prefix_cache(ctx);
+    /* FD-Q21-W5c: a hooked step always forces the full-sequence pass (want_cache/hit == 0 inside
+     * forward_impl), so the cache-hit decision below only ever applies to unhooked steps. */
     const bool want_cache = ctx->cfg.use_prefix_kv_cache != 0;
-    const bool hit = in->use_prefix_cache != 0 && want_cache && ctx->cache_valid
+    const bool hit = (hook_fn_opt == nullptr) && in->use_prefix_cache != 0 && want_cache && ctx->cache_valid
                      && ctx->cache_sig == L.sig && ctx->cache_prefix_len == L.prefix_len;
 
-    return forward_impl(ctx, in, out_vel_64chw_dev, stream, L, hit);
+    return forward_impl(ctx, in, out_vel_64chw_dev, stream, L, hit, hook_fn_opt, hook_user_ctx);
+}
+
+int32_t fdit_qwen21_dit_forward_step_f32(FditQwen21Dit* ctx, const FditQwen21StepInput* in,
+                                         float* out_vel_64chw_dev, cudaStream_t stream) {
+    /* Zero duplicated block loop: the frozen W2 entry point is a thin forward onto the W5c hook
+     * engine with a NULL hook => bit-identical behavior (and zero extra allocations/kernels). */
+    return fdit_qwen21_dit_forward_step_with_hook_f32(ctx, in, nullptr, nullptr,
+                                                      out_vel_64chw_dev, stream);
 }

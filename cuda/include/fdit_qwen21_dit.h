@@ -113,6 +113,43 @@ FDIT_API int32_t fdit_qwen21_dit_forward_step_f32(
 /* Drop the cached prefix K/V of every layer (keeps the engine usable). NULL-safe. */
 FDIT_API void fdit_qwen21_dit_clear_prefix_cache(FditQwen21Dit* ctx);
 
+/* ---- FD-Q21-W5c — decoupled per-block FunControlNet residual-injection hook ----
+ * All buffer pointers handed to the hook are DEVICE memory owned by the engine for the duration
+ * of the call (lazily allocated reusable scratch on ctx, released by fdit_qwen21_dit_free):
+ *   x_pristine_dev [total_len, 4096]    F32 residual-stream snapshot taken BEFORE block `base_block_idx`
+ *   mod_rows_dev   [total_len, 6*4096]  F32 per-token modulation rows laid out as
+ *                                       [shift_msa=0 | scale_msa | gate_msa | shift_mlp=0 | scale_mlp | gate_mlp]
+ *                                       (row group 1 for tok < prefix_len, row group 0 otherwise)
+ *   pe_rope_dev    [total_len, 128]     F32 per-token rotation: cos(theta_j) at j<64, sin(theta_j) at j>=64
+ *                                       (fdit_qwen21_fun_ctrl.h contract)
+ *   x_inout_dev    [total_len, 4096]    F32 in/out residual stream (hook may add residuals in place)
+ * The hook is invoked at the END of every EVEN block (b & 1) == 0, after the MLP residual gate,
+ * with base_block_idx == b and sigma == the step sigma. A non-zero return code aborts the step
+ * immediately and is propagated verbatim. Hooked steps force a full-sequence pass (no prefix KV
+ * cache use/store) so M == total_len for every hook invocation. */
+typedef int32_t (*FditQwen21BlockHookFn)(
+    void* user_ctx,
+    int32_t base_block_idx,
+    float sigma,
+    const float* x_pristine_dev,   /* [total_len, 4096] F32 device */
+    const float* mod_rows_dev,     /* [total_len, 6*4096] F32 device */
+    const float* pe_rope_dev,      /* [total_len, 128] F32 device */
+    int32_t total_len,
+    int32_t prefix_len,
+    float* x_inout_dev,            /* [total_len, 4096] F32 device (in/out) */
+    cudaStream_t stream);
+
+/* Unified step WITH optional per-block hook. `hook_fn_opt == nullptr` behaves bit-identically to
+ * fdit_qwen21_dit_forward_step_f32 (zero extra allocations / kernels). Otherwise identical argument
+ * validation applies; see FditQwen21BlockHookFn for the hook contract. */
+FDIT_API int32_t fdit_qwen21_dit_forward_step_with_hook_f32(
+    FditQwen21Dit* ctx,
+    const FditQwen21StepInput* in,
+    FditQwen21BlockHookFn hook_fn_opt,
+    void* hook_user_ctx,
+    float* out_vel_64chw_dev,
+    cudaStream_t stream);
+
 /* ---- Static ABI layout guards (#if !defined(_MSC_VER) _Static_assert guard in #else) ---- */
 #if !defined(_MSC_VER)
   #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L) && !defined(__cplusplus)

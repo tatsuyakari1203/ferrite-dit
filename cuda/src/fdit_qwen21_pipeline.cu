@@ -23,7 +23,11 @@
  *      never on launch geometry, so repeated runs are bit-identical.
  *  (5) NaN handling downstream uses std::isnan / uint32_t bit comparisons (test-suite side).
  * All static __global__ kernels live OUTSIDE anonymous namespaces with internal linkage, so the
- * dynamic symbol table exports ONLY the two FDIT_API T symbols declared in the public header.
+ * dynamic symbol table exports ONLY the three FDIT_API T symbols declared in the public header
+ * (default_config, run_f32, run_with_ctrl_f32).
+ *
+ * FD-Q21-W5c: run_with_ctrl_f32 adds LIVE per-even-block FunControlNet residual injection through
+ * fdit_qwen21_dit_forward_step_with_hook_f32's decoupled block hook (run_f32 forwards with NULL).
  */
 
 #include "fdit_qwen21_pipeline.h"
@@ -141,6 +145,41 @@ static __global__ void fdit_q21_w5b_euler_update_kernel(unsigned long long n, fl
     }
 }
 
+/* FD-Q21-W5c: scatter packed [129,h_lat,w_lat] CHW conditioning into token-major [total_len,129]:
+ * zeros on conditioning-prefix rows [0,prefix_len), per-pixel 129-ch vectors on target rows
+ * [prefix_len, prefix_len+hw). One block per token row; scalar args only => STACK:0 LOCAL:0. */
+static __global__ void fdit_q21_w5c_scatter_ctrl_kernel(const float* __restrict__ chw129,
+                                                        float* __restrict__ tok,
+                                                        int prefix_len, int hw) {
+    const int row = blockIdx.x;                    /* gridDim.x == total_len */
+    const bool is_target = (row >= prefix_len) && (row < prefix_len + hw);
+    float* orow = tok + static_cast<long long>(row) * 129LL;
+    for (int c = threadIdx.x; c < 129; c += blockDim.x) {   /* blockDim.x == 128 */
+        orow[c] = is_target ? chw129[static_cast<long long>(c) * hw + (row - prefix_len)] : 0.0f;
+    }
+}
+
+/* FD-Q21-W5c per-block hook payload + callback: forwards straight into the FunControlNet
+ * residual-injection step (static/internal linkage => invisible to nm -g). */
+struct W5cHookArgs {
+    FditQwen21FunCtrl* fun_ctrl;
+    const float* ctrl_129_tok_dev;
+    float* c_state_dev;
+    float sigma_low;
+    float sigma_high;
+};
+
+static int32_t fdit_q21_w5c_fun_ctrl_hook(void* user_ctx, int32_t base_block_idx, float sigma,
+                                          const float* x_pristine_dev, const float* mod_rows_dev,
+                                          const float* pe_rope_dev, int32_t total_len, int32_t prefix_len,
+                                          float* x_inout_dev, cudaStream_t stream) {
+    W5cHookArgs* a = static_cast<W5cHookArgs*>(user_ctx);
+    return fdit_qwen21_fun_ctrl_step_block_f32(a->fun_ctrl, base_block_idx, sigma, a->sigma_low,
+                                               a->sigma_high, x_pristine_dev, a->ctrl_129_tok_dev,
+                                               mod_rows_dev, pe_rope_dev, total_len, prefix_len,
+                                               a->c_state_dev, x_inout_dev, stream);
+}
+
 /* ===================================================================== helpers == */
 
 namespace {
@@ -186,6 +225,22 @@ static bool valid_cfg(const FditQwen21PipelineConfig* cfg) {
     return true;
 }
 
+/* FD-Q21-W5c control-input validation (pure host). NULL ctrl_opt == "no control conditioning"
+ * (valid); a non-NULL struct must carry zeroed reserved fields, an ordered percent window inside
+ * [0,1], and at least one conditioning source (the inpaint src/mask pair counts as ONE source and
+ * must be complete if either half is present). Range checks also reject NaN endpoints. */
+static bool ctrl_input_valid(const FditQwen21PipelineControlInput* c) {
+    if (!c) return true;
+    if (c->reserved[0] != 0 || c->reserved[1] != 0) return false;
+    if (!(c->start_percent >= 0.0f && c->start_percent <= c->end_percent && c->end_percent <= 1.0f))
+        return false;
+    const bool has_src = (c->inpaint_src_rgb_opt != nullptr);
+    const bool has_mask = (c->inpaint_mask_hw_opt != nullptr);
+    if (has_src != has_mask) return false;                       /* pair must be complete */
+    if (!has_src && (c->control_rgb_opt == nullptr)) return false; /* >= one source required */
+    return true;
+}
+
 /* RAII guard: owns every resource acquired by run_f32 and releases ALL of them on destruction —
  * success or error — so VRAM/host leaks are strictly 0 B on every path. Engine frees are NULL-safe. */
 struct PipeGuard {
@@ -203,6 +258,13 @@ struct PipeGuard {
     float* x_dev = nullptr;                /* [64, h_lat, w_lat] running latent                    */
     float* v_cond_dev = nullptr;           /* [64, h_lat, w_lat] conditional velocity              */
     float* v_uncond_dev = nullptr;         /* [64, h_lat, w_lat] unconditional velocity (CFG only) */
+
+    /* FD-Q21-W5c FunControlNet conditioning resources (all NULL unless ctrl_active). */
+    float* ctrl_staging[3] = {nullptr};    /* HtoD staging for host inpaint src / mask / control rgb */
+    float* ctrl_tmp[5] = {nullptr};        /* W5c stage-2 temps: inpaint_rgb|keep_lat|inpaint_64|ctrl_64|ctrl_129 */
+    float* ctrl_129chw_dev = nullptr;      /* [129, h_lat, w_lat] packed conditioning (stage 2 -> 3) */
+    float* ctrl_129_tok_dev = nullptr;     /* [total_len, 129] token-major scatter (stage 3)         */
+    float* c_state_dev = nullptr;          /* [total_len, 4096] fun-ctrl residual state (stage 3)    */
 
     std::string folded_temp_path;          /* LoRA-folded temp checkpoint (removed on destruction)  */
 
@@ -223,6 +285,17 @@ struct PipeGuard {
         if (x_dev)        { cudaFree(x_dev);        x_dev = nullptr; }
         if (v_cond_dev)   { cudaFree(v_cond_dev);   v_cond_dev = nullptr; }
         if (v_uncond_dev) { cudaFree(v_uncond_dev); v_uncond_dev = nullptr; }
+        for (int i = 0; i < 3; ++i) {
+            if (ctrl_staging[i]) { cudaFree(ctrl_staging[i]); ctrl_staging[i] = nullptr; }
+        }
+        /* P0: stage-2 temps are guard-owned too — EVERY error return inside the ctrl_active block
+         * is covered here (the stream was settled at destructor entry above), so no VRAM leak. */
+        for (int i = 0; i < 5; ++i) {
+            if (ctrl_tmp[i]) { cudaFree(ctrl_tmp[i]); ctrl_tmp[i] = nullptr; }
+        }
+        if (ctrl_129chw_dev)  { cudaFree(ctrl_129chw_dev);  ctrl_129chw_dev = nullptr; }
+        if (ctrl_129_tok_dev) { cudaFree(ctrl_129_tok_dev); ctrl_129_tok_dev = nullptr; }
+        if (c_state_dev)      { cudaFree(c_state_dev);      c_state_dev = nullptr; }
         if (!folded_temp_path.empty()) { std::remove(folded_temp_path.c_str()); folded_temp_path.clear(); }
     }
 };
@@ -266,6 +339,23 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_f32(
     const FditQwen21PipelineRefImage* ref_images_opt, int32_t num_refs,
     float* out_img_hwc_dev,
     cudaStream_t stream) {
+    /* Zero duplicated choreography: the frozen W5b entry point forwards to the W5c engine with
+     * no control conditioning => bit-identical behavior. */
+    return fdit_qwen21_pipeline_run_with_ctrl_f32(paths, cfg, cond_token_ids, cond_len,
+                                                  uncond_token_ids_opt, uncond_len,
+                                                  ref_images_opt, num_refs, nullptr,
+                                                  out_img_hwc_dev, stream);
+}
+
+extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_with_ctrl_f32(
+    const FditQwen21PipelinePaths* paths,
+    const FditQwen21PipelineConfig* cfg,
+    const int32_t* cond_token_ids, int32_t cond_len,
+    const int32_t* uncond_token_ids_opt, int32_t uncond_len,
+    const FditQwen21PipelineRefImage* ref_images_opt, int32_t num_refs,
+    const FditQwen21PipelineControlInput* ctrl_opt,
+    float* out_img_hwc_dev,
+    cudaStream_t stream) {
 
     const auto t_start = Clock::now();
 
@@ -284,6 +374,11 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_f32(
         if (ref.width <= 0 || (ref.width % 16) != 0) return FDIT_QWEN21_PIPE_ERR_ARG;
         if (ref.height <= 0 || (ref.height % 16) != 0) return FDIT_QWEN21_PIPE_ERR_ARG;
     }
+
+    /* FD-Q21-W5c control-input validation (pure host; precedes ALL file I/O / CUDA work). */
+    if (!ctrl_input_valid(ctrl_opt)) return FDIT_QWEN21_PIPE_ERR_ARG;
+    const bool ctrl_active = (ctrl_opt != nullptr);
+    if (ctrl_active && !paths->fun_ctrl_path_opt) return FDIT_QWEN21_PIPE_ERR_ARG;
 
     PipeGuard g;
     g.stream = stream;
@@ -359,7 +454,7 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_f32(
 
     /* ------------------------------------------------- Stage 2: ref latent encode -- */
     FditQwen21RefLatent ref_arr[4];
-    if (num_refs > 0) {
+    if (num_refs > 0 || ctrl_active) {
         const auto t_stage = Clock::now();
         FditQwen21VaeConfig vcfg;
         fill_vae_cfg(&vcfg, cfg);
@@ -406,17 +501,107 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_f32(
             ref_arr[r].slot_idx = ref_slot_idx[r]; /* TE-recorded splice point inside the text stream */
         }
 
+        /* ---- FD-Q21-W5c: build the live 129-ch FunControlNet conditioning while VAE resident ---- */
+        if (ctrl_active) {
+            const int CW = cfg->width, CHGT = cfg->height;   /* source pixel dims == output dims */
+            /* Hygiene #1/#2: host pointers are staged HtoD into guard-owned buffers with
+             * sizeof-multiplied byte counts; device pointers are used as-is (never freed here). */
+            auto stage_rgb = [&](const float* p, int is_device, size_t n_floats, int slot) -> const float* {
+                if (is_device) return p;
+                float* d = nullptr;
+                if (cudaMalloc(&d, n_floats * sizeof(float)) != cudaSuccess) return nullptr;
+                if (cudaMemcpy(d, p, n_floats * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cudaFree(d);
+                    return nullptr;
+                }
+                g.ctrl_staging[slot] = d;
+                return d;
+            };
+            auto allocf = [](float** p, size_t bytes) {
+                return cudaMalloc(reinterpret_cast<void**>(p), bytes) == cudaSuccess;
+            };
+
+            const bool has_inpaint = (ctrl_opt->inpaint_src_rgb_opt != nullptr);
+            const float* src_dev = nullptr; const float* mask_dev = nullptr; const float* ctrlrgb_dev = nullptr;
+            if (has_inpaint) {
+                src_dev = stage_rgb(ctrl_opt->inpaint_src_rgb_opt, ctrl_opt->is_device,
+                                    (size_t)CW * (size_t)CHGT * 3u, 0);
+                mask_dev = stage_rgb(ctrl_opt->inpaint_mask_hw_opt, ctrl_opt->is_device,
+                                     (size_t)CW * (size_t)CHGT, 1);
+                if (!src_dev || !mask_dev) return FDIT_QWEN21_PIPE_ERR_OOM;
+            }
+            if (ctrl_opt->control_rgb_opt) {
+                ctrlrgb_dev = stage_rgb(ctrl_opt->control_rgb_opt, ctrl_opt->is_device,
+                                        (size_t)CW * (size_t)CHGT * 3u, 2);
+                if (!ctrlrgb_dev) return FDIT_QWEN21_PIPE_ERR_OOM;
+            }
+
+            const size_t keep_bytes = (size_t)h_lat * (size_t)w_lat * sizeof(float);
+            const size_t rgb_bytes = (size_t)CW * (size_t)CHGT * 3u * sizeof(float);
+            const size_t lat64_bytes = 64ull * (size_t)h_lat * (size_t)w_lat * sizeof(float);
+            /* P0: every stage-2 temp is GUARD-OWNED (references into g.ctrl_tmp) — any error return
+             * below is covered by the RAII destructor, so no path can leak these buffers. Fields
+             * default to nullptr and allocf only overwrites on success => no spurious frees. */
+            float*& inpaint_rgb = g.ctrl_tmp[0]; float*& keep_lat = g.ctrl_tmp[1];
+            float*& inpaint_64 = g.ctrl_tmp[2]; float*& ctrl_64 = g.ctrl_tmp[3];
+            float*& ctrl_129   = g.ctrl_tmp[4];
+            const bool temps_ok = allocf(&inpaint_rgb, rgb_bytes) && allocf(&keep_lat, keep_bytes) &&
+                                  allocf(&inpaint_64, lat64_bytes) &&
+                                  allocf(&ctrl_129, 129ull * (size_t)h_lat * (size_t)w_lat * sizeof(float)) &&
+                                  (!ctrlrgb_dev || allocf(&ctrl_64, lat64_bytes));
+            if (!temps_ok) return FDIT_QWEN21_PIPE_ERR_OOM; /* guard frees whatever got allocated */
+            /* Hygiene #3: poison every device output buffer before use. */
+            launch_poison(keep_lat, (unsigned long long)((size_t)h_lat * w_lat), stream);
+            launch_poison(inpaint_64, 64ull * (unsigned long long)((size_t)h_lat * w_lat), stream);
+            if (ctrl_64) launch_poison(ctrl_64, 64ull * (unsigned long long)((size_t)h_lat * w_lat), stream);
+            launch_poison(ctrl_129, 129ull * (unsigned long long)((size_t)h_lat * w_lat), stream);
+
+            int32_t crc;
+            if (has_inpaint) {
+                crc = fdit_qwen21_fun_ctrl_prepare_inpaint_image_f32(src_dev, mask_dev, CW, CHGT,
+                                                                     inpaint_rgb, keep_lat, h_lat, w_lat, stream);
+                if (crc != 0) return eng_rc(crc);
+                crc = fdit_qwen21_vae_encode_f32(g.vae, inpaint_rgb, CW, CHGT, 3, inpaint_64, stream);
+                if (crc != 0) return eng_rc(crc);
+            } else {
+                if (cudaMemsetAsync(keep_lat, 0, keep_bytes, stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+                if (cudaMemsetAsync(inpaint_64, 0, lat64_bytes, stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+            }
+            if (ctrlrgb_dev) {
+                crc = fdit_qwen21_vae_encode_f32(g.vae, ctrlrgb_dev, CW, CHGT, 3, ctrl_64, stream);
+                if (crc != 0) return eng_rc(crc);
+            } else {
+                ctrl_64 = nullptr;   /* pack_129 treats a NULL control plane as an exact zero plane */
+            }
+            crc = fdit_qwen21_fun_ctrl_pack_129_f32(ctrl_64, keep_lat, inpaint_64, h_lat, w_lat,
+                                                    ctrl_129, stream);
+            if (crc != 0) return eng_rc(crc);
+
+            /* Settle the stream BEFORE releasing temps so no in-flight kernel can touch them; every
+             * temporary RGB/64chw buffer is freed BEFORE the VAE unloads / DiT loads. */
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+            /* Sync'd above => safe to release the four working temps BEFORE the VAE unloads. */
+            for (int i = 0; i < 4; ++i) { cudaFree(g.ctrl_tmp[i]); g.ctrl_tmp[i] = nullptr; }
+            for (int i = 0; i < 3; ++i) {
+                if (g.ctrl_staging[i]) { cudaFree(g.ctrl_staging[i]); g.ctrl_staging[i] = nullptr; }
+            }
+            g.ctrl_129chw_dev = ctrl_129;   /* guard-owned until released at the end of stage 3 */
+            g.ctrl_tmp[4] = nullptr;        /* ownership transferred to the ctrl_129chw_dev slot */
+        }
+
         if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
         fdit_qwen21_vae_free(g.vae); /* release the 1.5 GiB VAE before the DiT loads */
         g.vae = nullptr;
-        std::printf("[fdit-q21-w5b] stage2 ref encode: %.2f ms (%d refs)\n", ms_since(t_stage), num_refs);
+        std::printf("[fdit-q21-w5c] stage2 ref+ctrl encode: %.2f ms (%d refs%s)\n", ms_since(t_stage), num_refs,
+                    ctrl_active ? ", ctrl packed" : "");
     }
 
     /* ------------------------------------- FunControlNet validation (W3/W3b hook) -- */
     /* Residual injection requires per-block mod_rows / pe_rope hooks that are NOT part of the frozen
      * W2 C ABI, so a non-NULL fun_ctrl_path_opt is loaded + fully validated and then released here —
-     * explicit and loud, never a silent skip. ctrl_strength is handed to the validator verbatim. */
-    if (paths->fun_ctrl_path_opt) {
+     * explicit and loud, never a silent skip. ctrl_strength is handed to the validator verbatim.
+     * With ctrl_active the REAL injection path takes over in stage 3 instead (never validate-only). */
+    if (paths->fun_ctrl_path_opt && !ctrl_active) {
         const auto t_stage = Clock::now();
         FditQwen21FunCtrlConfig fcfg;
         fdit_qwen21_fun_ctrl_default_config(&fcfg);
@@ -470,6 +655,51 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_f32(
         launch_poison(g.v_cond_dev, n_lat, stream);
         if (do_cfg) launch_poison(g.v_uncond_dev, n_lat, stream);
 
+        /* ---- FD-Q21-W5c: live FunControlNet injection setup (stage 3) ---- */
+        FditQwen21BlockHookFn hook_fn_arg = nullptr;
+        void* hook_ctx_arg = nullptr;
+        W5cHookArgs w5c_args;
+        memset(&w5c_args, 0, sizeof(w5c_args));
+        if (ctrl_active) {
+            FditQwen21FunCtrlConfig fcfg;
+            fdit_qwen21_fun_ctrl_default_config(&fcfg);
+            fcfg.stream_blocks_low_vram = 1;              /* ~254-420 MiB streamed VRAM budget */
+            fcfg.strength = cfg->ctrl_strength;
+            fcfg.start_percent = ctrl_opt->start_percent;
+            fcfg.end_percent = ctrl_opt->end_percent;
+            int32_t crc = fdit_qwen21_fun_ctrl_load(paths->fun_ctrl_path_opt, &fcfg, &g.fun_ctrl);
+            if (crc != 0) return eng_rc(crc);
+
+            long ref_tokens = 0;
+            for (int r = 0; r < num_refs; ++r) {
+                ref_tokens += static_cast<long>(ref_arr[r].h_lat) * static_cast<long>(ref_arr[r].w_lat);
+            }
+            const long hw_l = static_cast<long>(h_lat) * static_cast<long>(w_lat);
+            const long total_len = static_cast<long>(cond_out_len) + ref_tokens + hw_l;
+            const long prefix_len = total_len - hw_l;   /* == cond_out_len + ref_tokens */
+
+            const size_t tok_bytes = static_cast<size_t>(total_len) * 129u * sizeof(float);
+            if (cudaMalloc(&g.ctrl_129_tok_dev, tok_bytes) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_OOM;
+            launch_poison(g.ctrl_129_tok_dev,
+                          static_cast<unsigned long long>(total_len) * 129ull, stream);
+            fdit_q21_w5c_scatter_ctrl_kernel<<<static_cast<unsigned>(total_len), 128, 0, stream>>>(
+                g.ctrl_129chw_dev, g.ctrl_129_tok_dev, static_cast<int>(prefix_len), static_cast<int>(hw_l));
+            if (cudaGetLastError() != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+
+            const size_t cs_bytes = static_cast<size_t>(total_len) * 4096u * sizeof(float);
+            if (cudaMalloc(&g.c_state_dev, cs_bytes) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_OOM;
+            launch_poison(g.c_state_dev,
+                          static_cast<unsigned long long>(total_len) * 4096ull, stream);
+
+            w5c_args.fun_ctrl = g.fun_ctrl;
+            w5c_args.ctrl_129_tok_dev = g.ctrl_129_tok_dev;
+            w5c_args.c_state_dev = g.c_state_dev;
+            w5c_args.sigma_low = 1.0f - ctrl_opt->end_percent;
+            w5c_args.sigma_high = 1.0f - ctrl_opt->start_percent;
+            hook_fn_arg = fdit_q21_w5c_fun_ctrl_hook;
+            hook_ctx_arg = &w5c_args;
+        }
+
         /* Deterministic Philox/Box-Muller N(0,1) initial noise x ~ N(0,1), shape [64, h/16, w/16].
          * The full u64 seed reaches the kernel untouched; splitmix64 avalanches it into the key. */
         launch_gauss(cfg->seed, g.x_dev, n_lat, stream);
@@ -500,7 +730,10 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_f32(
             last_txt = g.cond_dev;
             in.use_prefix_cache = cfg->use_prefix_cache;
 
-            rc = fdit_qwen21_dit_forward_step_f32(g.dit, &in, g.v_cond_dev, stream);
+            /* Conditional branch carries the W5c hook (NULL when ctrl inactive => bit-identical
+             * to the frozen W5b call). The CFG uncond branch below stays text-only / hook-free. */
+            rc = fdit_qwen21_dit_forward_step_with_hook_f32(g.dit, &in, hook_fn_arg, hook_ctx_arg,
+                                                            g.v_cond_dev, stream);
             if (rc != 0) return eng_rc(rc);
 
             if (do_cfg) {
@@ -534,6 +767,15 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_f32(
          * kernel can touch memory that fdit_qwen21_dit_free / cudaFree are about to release. */
         if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
         if (cudaGetLastError() != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+
+        /* FD-Q21-W5c: release FunControlNet + ALL conditioning VRAM BEFORE stage 4 reloads the VAE
+         * (stream is settled above, so no in-flight kernel can touch these buffers). */
+        if (ctrl_active) {
+            fdit_qwen21_fun_ctrl_free(g.fun_ctrl); g.fun_ctrl = nullptr;
+            if (g.ctrl_129chw_dev)  { cudaFree(g.ctrl_129chw_dev);  g.ctrl_129chw_dev = nullptr; }
+            if (g.ctrl_129_tok_dev) { cudaFree(g.ctrl_129_tok_dev); g.ctrl_129_tok_dev = nullptr; }
+            if (g.c_state_dev)      { cudaFree(g.c_state_dev);      g.c_state_dev = nullptr; }
+        }
 
         /* Free the DiT NOW — its ~7.3 GiB must be released before stage 4 reloads the VAE. */
         fdit_qwen21_dit_free(g.dit);
