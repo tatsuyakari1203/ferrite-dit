@@ -10,6 +10,7 @@ pub mod cuda_rt;
 pub mod ffi;
 pub mod pipeline;
 pub mod prompt_cache;
+pub mod qwen21_sculpt;
 pub mod recipe;
 pub mod server;
 pub mod shot_store;
@@ -35,6 +36,14 @@ use crate::tokenizer::{PromptTemplate, TokenizerBridge, TokenizerMode};
 
 /// Wave FD-W11d PramaLLC/BEN3 foreground-matting DTOs (defined in [`crate::pipeline`]).
 pub use crate::pipeline::{Ben3MattingRequest, Ben3MattingResponse};
+
+/// Wave FD-W24b safe RAII wrappers over the FD-Q21 tokenizer / Qwen-Image-2.1 E2E pipeline /
+/// V7 optical sculpt engines (defined in [`crate::qwen21_sculpt`]).
+pub use crate::qwen21_sculpt::{
+    OpticalSculptPreset, QWEN21_MAX_REFS, Qwen21ControlInput, Qwen21ModelPaths, Qwen21RefImage,
+    Qwen21RunParams, Qwen21Tokenizer, apply_optical_sculpt_rgb_f32,
+    optical_sculpt_config_for_preset, run_qwen21_pipeline_rgb_f32,
+};
 
 pub const STUDIO_VERSION: &str = env!("CARGO_PKG_VERSION");
 
