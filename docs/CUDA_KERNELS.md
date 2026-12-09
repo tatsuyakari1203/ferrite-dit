@@ -9,7 +9,7 @@ All CUDA kernels in `cuda/src/` compile cleanly with zero warnings across `sm_80
 | `sm_80;86;89;120` (quad-arch, `5d22da7`) | A100 · RTX 30 / 40 / 50 series | **`1716`** | **`1716 / 1716` (100%)** | Zero local-memory spills across all kernel instances |
 | Historical triple-arch audit (`c0edc7a`, `sm_80;86;120`) | A100 · RTX 30 · RTX 50 | `128` | `128 / 128` (100%) | `STACK:0`: `128/128` on `sm_80` & `sm_86`; `122/128` on `sm_120` (`12/12` GEMM + `3/4` Sol/SpargeAttn `STACK:0`) |
 
-Dynamic symbol table (`nm -D --defined-only libferrite_dit.so`): **exact `253 / 253` `FDIT_API` `T` symbols** across `14` public headers (incl. `fdit_depth.h`; `0` leaked internal symbols; Rust parity gate `w2_full_ffi_parity.rs`: `253/253`, `0` missing, `0` local/stack spills), `1716 / 1716 LOCAL:0` kernel instances on `sm_80;86;89;120`.
+Dynamic symbol table (`nm -D --defined-only libferrite_dit.so`): **exact `279 / 279` `FDIT_API` `T` symbols** across `18` public headers (incl. `fdit_depth.h`, `fdit_ben3.h`, `fdit_helmlab.h`, `fdit_pore_graft.h`, `fdit_halo_3d.h`; `0` leaked internal symbols; Rust parity gate `w2_full_ffi_parity.rs`: `279/279`, `0` missing, `0` local/stack spills), `1716 / 1716 LOCAL:0` kernel instances on `sm_80;86;89;120`.
 
 ---
 
@@ -96,7 +96,7 @@ Zero-dependency, deterministic FlashAttention-2 with quantized inner loops (`hea
 
 ## New Kernel Modules (Waves 1–9, `5d22da7` .. `988d181`)
 
-Quad-arch build (`sm_80;86;89;120`), exact `253/253` `FDIT_API` exports across `14` public headers (parity gate `w2_full_ffi_parity.rs`, `0` missing), `1716/1716 LOCAL:0` (quad-arch audit at `5d22da7`; Waves FD-W7–W9 kernels keep `STACK:0`/`LOCAL:0`):
+Quad-arch build (`sm_80;86;89;120`), exact `279/279` `FDIT_API` exports across `18` public headers (parity gate `w2_full_ffi_parity.rs`, `0` missing), `1716/1716 LOCAL:0` (quad-arch audit at `5d22da7`; Waves FD-W7–W9 kernels keep `STACK:0`/`LOCAL:0`):
 
 | Module | File(s) | Role |
 |---|---|---|
@@ -113,5 +113,14 @@ Quad-arch build (`sm_80;86;89;120`), exact `253/253` `FDIT_API` exports across `
 | `fdit_zimage` | `fdit_zimage.cu` | Z-Image-Turbo / Base / Edit 6B S3-DiT engine (Apache-2.0; Wave FD-W7d live-verified: resident INT8 ConvRot + NVFP4 Schema A/B TC GEMM, `0.998 s` warm load, `3.91 s` DiT, `6.66 GiB` VRAM) |
 | `fdit_depth` | `fdit_depth_moge2.cu`, `fdit_depth_bokeh.cu` | MoGe-2-ViT-S metric depth + physical linear-light optical bokeh (Wave FD-W10a/b/c; CUDA-Graph zero-alloc bokeh, `STACK:0`/`LOCAL:0`, `0 B` leak; Wave FD-W12b `e0a8b9f`: zero-trig half-plane polygonal bokeh, tiered compile-time unroll `4/8/16/32`, `sqrtf(t2)` removal — live RTX 5060 Ti ABBA **`2.51×`** @ `r=18 blades=6` (`17.488 → 6.977 ms`, `-60.1%`) & **`2.49×`** @ `r=64 blades=6` (`217.124 → 87.110 ms`, `-59.9%`), `max_abs <= 2.98e-7`, `96/96 PASS`, `LOCAL:0` across `sm_80;86;89;120`, `0 B` VRAM leak) |
 | `fdit_lora_fold` | `fdit_lora_fold.cpp` | ConvRot LoRA folder runtime |
+| `fdit_ben3` | `fdit_ben3.cu`, `fdit_ben3.h` | PramaLLC/BEN3 DINOv3+DPT multi-hypothesis foreground matting (Wave FD-W11; 4 exports, 253 → 257) |
+| (edit/sampler extensions) | `fdit_edit_ops.cu`, `fdit_samplers.cu` | Training-free flow-matching edit & self-localized editing — FCEdit & DecFlowEdit (Wave FD-W12; 257 → 263) |
+| (darkroom extensions) | `fdit_darkroom_fx.cu` | 1D Wasserstein OT histogram tone transfer + 3D pixel relighting upgrades (Wave FD-W13; 263 → 267) |
+| `fdit_helmlab` | `fdit_helmlab.cu`, `fdit_helmlab.h` | 15-stage analytical uniform perceptual color space + Rust FFI (Wave FD-W14; 267 → 271) |
+| `fdit_pore_graft` | `fdit_pore_graft.cu`, `fdit_pore_graft.h` | Band-0 UHF pore graft + COFb chroma-gated Oklch + Rust FFI (Waves FD-W15a/b; 271 → 277; live RTX 5060 Ti **41.86 ms** @ 26 MP Pore Graft, **2.41 ms** @ 26 MP COFb) |
+| (MoGe-2 encoder) | MoGe-2 projection | Coalesced 16×16 SMEM tiling for MoGe-2 encoder projection (Wave FD-W15c) |
+| `fdit_halo_3d` | `fdit_halo_3d.cu`, `fdit_halo_3d.h` | Pure-CUDA 3D angel-halo + Rust FFI (Wave FD-W16a; 277 → 279; live RTX 5060 Ti **0.381 ms** @ 26 MP, 0-ULP outside ROI, 11/11 FFI parity) |
+| (MoGe-2 convt) | MoGe-2 k_convt2x2 | Coalesced 16×16 `[16][17]`-padded smem GEMM, grid.z=4, 0 spills (Wave FD-W16d, #402 `de926e4`; **96/96** live RTX 5060 Ti test_depth_bokeh PASS, depth_cos=1.000000) |
+| (Z-Image CFG) | Z-Image sampler loop | Persistent d_zero_cap: zero per-step cudaMalloc/cudaFree inside fdit_zimage_sample_f32 CFG loop (Wave FD-W16e, #399 `709b928`; test_zimage PASS) |
 
 Plus: **S=4608 token-chunked SwiGLU MLP** scratch (Wave 2B, `kMlpChunkRows=4608` across FLUX.3/FLUX.2 double, single, and Ref-KV blocks; `1024²` stays unchunked, bit-exact), native **VAE encoder**, and **O(1) 8K row-strip** streaming (`0.889 GiB`).

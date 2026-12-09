@@ -4,7 +4,7 @@ Ferrite-DiT is a standalone, cross-platform C++17 / CUDA 17 inference library an
 
 ## System Overview
 
-Ferrite-DiT is a **4-tier architecture**: the C++/CUDA core (`253` C ABI exports across `14` public headers, verified `253/253` by `w2_full_ffi_parity.rs` with `0` missing and `STACK:0`/`LOCAL:0` on quad-arch `sm_80;86;89;120`) → `ferrite-studio-core` (Rust, `253/253` FFI bindings) → `ferrite-server` (`/v1/*` HTTP/SSE/WS) → four first-class clients (Studio Web/Tauri v2 UI, `17` ComfyUI nodes, dual-mode `ferrite` CLI, `ferrite-mcp`).
+Ferrite-DiT is a **4-tier architecture**: the C++/CUDA core (`279` C ABI exports across `18` public headers, verified `279/279` by `w2_full_ffi_parity.rs` with `0` missing and `STACK:0`/`LOCAL:0` on quad-arch `sm_80;86;89;120`) → `ferrite-studio-core` (Rust, `279/279` FFI bindings) → `ferrite-server` (`/v1/*` HTTP/SSE/WS) → four first-class clients (Studio Web/Tauri v2 UI, `17` ComfyUI nodes, dual-mode `ferrite` CLI, `ferrite-mcp`).
 
 ```mermaid
 flowchart LR
@@ -83,7 +83,7 @@ The FLUX.2 / FLUX.3 VAE uses 128 latent channels (32 channels × 2×2 patchify w
 
 ## C ABI Stability Contract
 
-The public C ABI spans **`14` headers** in `cuda/include/` (`ferrite_dit_api.h`, `fdit_vae_ext.h`, `fdit_darkroom_fx.h`, `fdit_lora_fold.h`, `fdit_optical_v4.h`, `fdit_optical_latents.h`, `fdit_edit_ops.h`, `fdit_seedvr2.h`, `fdit_minimax_h3.h`, `fdit_alpha_decoder.h`, `fdit_samplers.h`, `fdit_face_roi.h`, `fdit_zimage.h`, `fdit_depth.h`) exposing **exactly `253`** `extern "C"` `FDIT_API` symbols — verified by the `w2_full_ffi_parity.rs` gate (`253/253`, `0` missing, all bound verbatim in `src/ffi.rs`; zero leaked internal symbols). All internal fused helpers reside in `namespace fdit_detail` with `FDIT_DETAIL_HIDDEN` (`__attribute__((visibility("hidden")))` on ELF, omitted `__declspec(dllexport)` on Windows PE).
+The public C ABI spans **`18` headers** in `cuda/include/` (`ferrite_dit_api.h`, `fdit_vae_ext.h`, `fdit_darkroom_fx.h`, `fdit_lora_fold.h`, `fdit_optical_v4.h`, `fdit_optical_latents.h`, `fdit_edit_ops.h`, `fdit_seedvr2.h`, `fdit_minimax_h3.h`, `fdit_alpha_decoder.h`, `fdit_samplers.h`, `fdit_face_roi.h`, `fdit_zimage.h`, `fdit_depth.h`, `fdit_ben3.h`, `fdit_helmlab.h`, `fdit_pore_graft.h`, `fdit_halo_3d.h`) exposing **exactly `279`** `extern "C"` `FDIT_API` symbols — verified by the `w2_full_ffi_parity.rs` gate (`279/279`, `0` missing, all bound verbatim in `src/ffi.rs`; zero leaked internal symbols). All internal fused helpers reside in `namespace fdit_detail` with `FDIT_DETAIL_HIDDEN` (`__attribute__((visibility("hidden")))` on ELF, omitted `__declspec(dllexport)` on Windows PE).
 
 ## Repository Layout
 
@@ -91,7 +91,7 @@ The public C ABI spans **`14` headers** in `cuda/include/` (`ferrite_dit_api.h`,
 ferrite-dit/
 ├── cuda/
 │   ├── CMakeLists.txt           # Quad-arch CUDA build (links only cudart + cublasLt)
-│   ├── include/                 # 14 public headers · 253 exported C ABI entry points
+│   ├── include/                 # 18 public headers · 279 exported C ABI entry points
 │   │   ├── ferrite_dit_api.h    # Core DiT/TE/VAE/sampler API
 │   │   ├── fdit_vae_ext.h       # VAE encoder / EXR / 8K strip extensions
 │   │   ├── fdit_darkroom_fx.h   # Darkroom Post-FX + Optical V4.2 + Despike
@@ -105,7 +105,11 @@ ferrite-dit/
 │   │   ├── fdit_samplers.h      # 8 samplers / 7 schedulers / CFG-Zero* / APG / FreSca
 │   │   ├── fdit_face_roi.h      # BlazeFaceFullRange detector & Optical V4.2 Face-ROI
 │   │   ├── fdit_zimage.h        # Z-Image-Turbo/Base/Edit 6B S3-DiT engine
-│   │   └── fdit_depth.h         # MoGe-2-ViT-S metric depth & physical optical bokeh
+│   │   ├── fdit_depth.h         # MoGe-2-ViT-S metric depth & physical optical bokeh
+│   │   ├── fdit_ben3.h          # PramaLLC/BEN3 DINOv3+DPT foreground matting (Wave FD-W11)
+│   │   ├── fdit_helmlab.h       # Helmlab perceptual color space (Wave FD-W14)
+│   │   ├── fdit_pore_graft.h    # Band-0 UHF pore graft + COFb chroma-gated Oklch (FD-W15a/b)
+│   │   └── fdit_halo_3d.h       # Pure-CUDA 3D angel-halo (Wave FD-W16a)
 │   │   ├── fdit_pinned_ring.hpp # (internal) double-buffered PCIe block streamer
 │   │   └── fdit_safetensors.hpp # (internal) mmap safetensors loader
 │   ├── src/
@@ -132,7 +136,7 @@ ferrite-dit/
 │   └── tests/                       # test_fwht256, test_samplers, test_optical_v4, ferrite_dit_cli, ...
 ├── studio/                      # Rust workspace (studio/Cargo.toml)
 │   ├── crates/
-│   │   ├── ferrite-studio-core/ # 253/253 FFI bindings, RAII CUDA pipeline, ShotStore, tokenizer
+│   │   ├── ferrite-studio-core/ # 279/279 FFI bindings, RAII CUDA pipeline, ShotStore, tokenizer
 │   │   ├── ferrite-server/      # /v1/* HTTP/SSE/WS server, jobs, assets, Darkroom, MCP, --serve-ui
 │   │   ├── ferrite-cli/         # Dual-mode `ferrite` CLI (local CUDA + remote --server)
 │   │   └── ferrite-mcp/         # Dual-mode ferrite-mcp (--stdio JSON-RPC 2.0)

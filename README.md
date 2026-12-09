@@ -63,7 +63,7 @@
 - **Built for real consumer GPUs (4–16 GiB)** — Frees the diffusion generator before decoding and streams layers asynchronously over PCIe when VRAM is tight, preventing system-RAM swap stalls.
 - **Native 4-bit, 6-bit &amp; 8-bit quantization** — Loads read-only `.safetensors` checkpoints directly with Blackwell 4-bit (`NVFP4`) on RTX 50 series and fast 4/6/8-bit kernels on RTX 30/40 series, delivering sharper results than naive two-pass quantization.
 - **100% reproducible, zero memory leaks** — Repeat runs produce byte-for-byte identical PNGs (`39/39` multi-res stress cases verified) with `0 B` leaked VRAM across repeated cycles.
-- **Drop-in ComfyUI support** — Includes optional custom nodes (`comfy_node/`) that handle text and image encoding automatically for artists, alongside the C++ CLI and a clean **`253`-function C API** exported across **`14` public headers** (`cuda/include/*.h`, verified `253/253` by `w2_full_ffi_parity.rs` with `0` missing and `STACK:0`/`LOCAL:0` on quad-arch `sm_80;86;89;120`).
+- **Drop-in ComfyUI support** — Includes optional custom nodes (`comfy_node/`) that handle text and image encoding automatically for artists, alongside the C++ CLI and a clean **`279`-function C API** exported across **`18` public headers** (`cuda/include/*.h`, verified `279/279` by `w2_full_ffi_parity.rs` with `0` missing and `STACK:0`/`LOCAL:0` on quad-arch `sm_80;86;89;120`).
 
 ---
 
@@ -357,15 +357,15 @@ See **[docs/BUILD_AND_USAGE.md](docs/BUILD_AND_USAGE.md)** for all `17` node des
 
 ## Unified Ecosystem
 
-One C ABI, four first-class clients. `libferrite_dit.so` / `ferrite_dit.dll` exports **`253` C ABI functions** across **`14` public headers**; `ferrite-studio-core` (Rust) binds all `253/253` symbols; `ferrite-server` exposes them over HTTP/SSE/WS; and four clients consume the stack.
+One C ABI, four first-class clients. `libferrite_dit.so` / `ferrite_dit.dll` exports **`279` C ABI functions** across **`18` public headers**; `ferrite-studio-core` (Rust) binds all `279/279` symbols; `ferrite-server` exposes them over HTTP/SSE/WS; and four clients consume the stack.
 
 ```mermaid
 flowchart LR
     subgraph Core["C++/CUDA Core"]
-        DLL["libferrite_dit.so / ferrite_dit.dll<br/>253 C ABI exports · 14 public headers<br/>Flux2/3 · Z-Image DiT · Qwen3 TE · VAE Enc+Dec<br/>SeedVR2 · MiniMax H3 · Face-ROI · MoGe-2 Depth · Darkroom · Edit Ops"]
+        DLL["libferrite_dit.so / ferrite_dit.dll<br/>279 C ABI exports · 18 public headers<br/>Flux2/3 · Z-Image DiT · Qwen3 TE · VAE Enc+Dec<br/>SeedVR2 · MiniMax H3 · Face-ROI · MoGe-2 Depth · Darkroom · Edit Ops"]
     end
     subgraph Rust["Rust Workspace (studio/)"]
-        SC["ferrite-studio-core<br/>253/253 FFI bindings<br/>RAII CUDA pipeline · ShotStore<br/>pure-Rust HF Tokenizer"]
+        SC["ferrite-studio-core<br/>279/279 FFI bindings<br/>RAII CUDA pipeline · ShotStore<br/>pure-Rust HF Tokenizer"]
         SV["ferrite-server<br/>/v1/* HTTP·SSE·WS · Bearer auth<br/>/v1/assets · async GPU job queue + cancel<br/>binary Darkroom · --serve-ui · /v1/mcp"]
     end
     subgraph Clients["4 First-Class Clients"]
@@ -400,7 +400,7 @@ flowchart LR
 <details>
 <summary><strong>Under-the-Hood CUDA Engineering Details (click to expand)</strong></summary>
 
-- **Zero-Spill Multi-Arch Kernels (`sm_80;86;89;120`):** `0` compiler warnings (GCC + MSVC `/W4`), `1716/1716 LOCAL:0` across all 4 archs (quad-arch audit at `5d22da7`; Waves FD-W7–W10 kernels keep `STACK:0`/`LOCAL:0`, Z-Image engine live-verified and MoGe-2 depth suite passing), exact `253/253` exported `FDIT_API` C ABI symbols across `14` public headers (parity gate `w2_full_ffi_parity.rs`, `0` missing).
+- **Zero-Spill Multi-Arch Kernels (`sm_80;86;89;120`):** `0` compiler warnings (GCC + MSVC `/W4`), `1716/1716 LOCAL:0` across all 4 archs (quad-arch audit at `5d22da7`; Waves FD-W7–W10 kernels keep `STACK:0`/`LOCAL:0`, Z-Image engine live-verified and MoGe-2 depth suite passing), exact `279/279` exported `FDIT_API` C ABI symbols across `18` public headers (parity gate `w2_full_ffi_parity.rs`, `0` missing; Waves FD-W11–W16e land BEN3 matting, FCEdit/DecFlowEdit, OT tone mapping, Helmlab color space, Pore Graft/COFb, and 3D Angel-Halo through HEAD `de926e4`).
 - **Attention:** Custom deterministic `SageAttn-2` (`mma.sync.m16n8k32.s8` INT8 `QK^T` + `2×`-rate FP16-inner `PV` with FP32 outer accumulator), optional `Sol-Attn` / edge-guarded `SpargeAttn` with device-scalar `d_sol_tau` for 2-slot LRU CUDA Graph replay across progressive sparsity steps, fused QKNorm + 4D RoPE + in-place INT8 `Q` pre-quantization (`-3.41 GB` DRAM), and 0-ULP fused NVFP4 output epilogue in dead shared memory at `2 CTAs/SM`. Wave FD-W12a adds a **SageAttention-2++ FP8-PV** QMMA path (`mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16`, `S_P=64`, `S_V=4`, m-shift `l>64`, `8×` packed `cvt_f32x4_e4m3x4`) live-benchmarked on RTX 5060 Ti ABBA: up to **`1.355×`** (`N=1024 H=24`: `0.255 → 0.188 ms`, `68.4 TFLOP/s`) and **`1.304×`** at `N=8192 H=24` (`8.543 → 6.549 ms`, **`125.9 TFLOP/s`**; SOL-sparse peak **`163.5 TFLOP/s`**), accuracy `cos = 0.9993–1.000000`, `LOCAL:0` across all `164` kernel variants.
 - **Quantization:** Native Blackwell `CUDA_R_4F_E2M1` + swizzled `UE4M3 g16` with offline intra-group RMS SmoothQuant, Step-0 speculative 1-pass `ts0=0.5` SwiGLU quantization (`+1.00 dB` PNG PSNR vs 2-pass) with zero-host-sync GPU overflow fallback, `4 KiB` PRMT-LUT `W4A8` (`70.2 TOPS` on `sm_86`, `1.77×` `4096³`, `1.36×` faster `FDIT_LOW_VRAM=1` DiT) & zero-`I2FP` `W6A8` fused IMMA GEMMs, and Regular Hadamard `FWHT-256` ConvRot (`1,220.9 GB/s` on A100).
 - **Zero-cuDNN VAE:** Winograd $F(2\times2, 3\times3)$ + Implicit GEMM with zero-atomic producer-fused GroupNorm-32 epilogues (`3.50 GB` DRAM reads eliminated), `uint4` sparse upsample transforms, in-place bottom-to-top upsample (`-96.3%` D2D copy, `~7.6 MiB` prefix vs `208 MiB`), per-tile CUDA Graph cache (`FDIT_VAE_CUDA_GRAPH=auto`, `-114..-119 ms` on `4K`), consumer `FP16 C16F` accumulation (auto `BF16 C32F` on `sm_80`), and deferred Step-2 async `munmap` (`-83.6 ms` cold start).
@@ -457,7 +457,7 @@ flowchart LR
 
 ## Contributing
 
-Contributions are welcome — see **[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)** for build requirements, static gates (`0` warnings, `253` C ABI exports across `14` headers, `STACK:0`/`LOCAL:0`, Rust workspace clippy/fmt/test), determinism rules, and `compute-sanitizer` checks.
+Contributions are welcome — see **[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)** for build requirements, static gates (`0` warnings, `279` C ABI exports across `18` headers, `STACK:0`/`LOCAL:0`, Rust workspace clippy/fmt/test), determinism rules, and `compute-sanitizer` checks.
 
 ## License
 

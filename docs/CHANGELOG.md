@@ -2,6 +2,22 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W11 – FD-W16e — BEN3 Matting, Flow-Matching Edits, OT Tone Mapping, Helmlab Color, Pore Graft/COFb, 3D Angel-Halo (HEAD `de926e4`)
+
+### Added
+- **FD-W11 — BEN3 Foreground Matting:** `cuda/src/fdit_ben3.cu` / `cuda/include/fdit_ben3.h` — PramaLLC/BEN3 DINOv3+DPT multi-hypothesis foreground matting (4 exports; 253 → 257).
+- **FD-W12 — FCEdit & DecFlowEdit:** `cuda/src/fdit_edit_ops.cu` / `cuda/src/fdit_samplers.cu` — training-free flow-matching edit & self-localized editing (257 → 263).
+- **FD-W13 — OT Tone Mapping + Pixel Relighting:** `cuda/src/fdit_darkroom_fx.cu` — 1D Wasserstein OT histogram transfer & 3D relight upgrades (263 → 267).
+- **FD-W14 — Helmlab Perceptual Color Space:** `cuda/src/fdit_helmlab.cu` / `cuda/include/fdit_helmlab.h` — 15-stage analytical uniform perceptual color space + Rust FFI (267 → 271).
+- **FD-W15a/b — Band-0 UHF Pore Graft + COFb Chroma-Gated Oklch:** `cuda/src/fdit_pore_graft.cu` / `cuda/include/fdit_pore_graft.h` + Rust FFI (271 → 277; live RTX 5060 Ti **41.86 ms** @ 26 MP Pore Graft, **2.41 ms** @ 26 MP COFb).
+- **FD-W15c — MoGe-2 k_enc_proj SMEM Tiling:** coalesced 16×16 SMEM tiling for MoGe-2 encoder projection.
+- **FD-W16a — Pure-CUDA 3D Angel-Halo:** `cuda/src/fdit_halo_3d.cu` / `cuda/include/fdit_halo_3d.h` + Rust FFI (277 → 279; live RTX 5060 Ti **0.381 ms** @ 26 MP, 0-ULP outside ROI, 11/11 FFI parity).
+- **FD-W16d — MoGe-2 k_convt2x2 SMEM GEMM (#402, `de926e4`):** coalesced 16×16 `[16][17]`-padded smem GEMM (grid.z=4), **0 spills**, **96/96** live RTX 5060 Ti test_depth_bokeh PASS, depth_cos=1.000000.
+- **FD-W16e — Z-Image CFG Persistent d_zero_cap (#399, `709b928`):** zero per-step cudaMalloc/cudaFree inside `fdit_zimage_sample_f32` CFG loop; test_zimage PASS.
+
+### Verified
+- Total C ABI surface: **`279` `FDIT_API` exports across `18` public headers** (`279/279` Rust FFI parity via `w2_full_ffi_parity.rs`, `scripts/build_windows.ps1` ExpectedExports=279), `STACK:0`/`LOCAL:0` on quad-arch `sm_80;86;89;120` at HEAD `de926e4`.
+
 ## Wave FD-W10c2 / FD-W12a–b — Depth & Bokeh Full-Surface Exposure, Zero-Trig Bokeh Kernel, SageAttention-2++ FP8-PV (`de69ddb`, `e0a8b9f`, `bb0fe6e`, `ca685ec`; master `bb0fe6e`)
 
 ### Added
