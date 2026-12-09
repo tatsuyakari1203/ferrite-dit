@@ -147,25 +147,24 @@ __global__ void k_resize_norm(const float* __restrict__ src, const float* __rest
 __global__ void k_patch_embed(const float* __restrict__ img, const float* __restrict__ w,
                               const float* __restrict__ b, float* __restrict__ out,
                               int bh, int bw) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int tot = bh * bw * kDim;
-    if (idx >= tot) return;
-    int co = idx % kDim;
-    int t = idx / kDim;                 /* patch index 0..bh*bw-1 */
-    int r = t / bw, c = t % bw;
+    const int t = blockIdx.x;           /* patch index 0..bh*bw-1 */
+    const int r = t / bw, c = t % bw;
     const int H14 = 14 * bh, W14 = 14 * bw;
-    float acc = b[co];
-    const float* wp = w + co * 588;     /* OIHW [384,3,14,14] */
-    for (int ci = 0; ci < 3; ++ci) {
-        const float* ip = img + ci * H14 * W14 + (r * 14) * W14 + c * 14;
-        const float* wrow = wp + ci * 196;
-        for (int ky = 0; ky < 14; ++ky) {
-            const float* ipr = ip + ky * W14;
-            const float* wr = wrow + ky * 14;
-            for (int kx = 0; kx < 14; ++kx) acc += wr[kx] * ipr[kx];
-        }
+    __shared__ float sPatch[588];       /* 3*196 floats staged once per patch */
+    for (int k = threadIdx.x; k < 588; k += blockDim.x) {
+        int ci = k / 196;
+        int rem = k % 196;
+        int ky = rem / 14;
+        int kx = rem % 14;
+        sPatch[k] = img[((size_t)ci * H14 + (r * 14 + ky)) * W14 + (c * 14 + kx)];
     }
-    out[(t + 1) * kDim + co] = acc;     /* row 0 reserved for cls */
+    __syncthreads();
+    for (int co = threadIdx.x; co < kDim; co += blockDim.x) {
+        float acc = b[co];
+        const float* wp = w + (size_t)co * 588;   /* OIHW [384,3,14,14] */
+        for (int k = 0; k < 588; ++k) acc = fmaf(wp[k], sPatch[k], acc);
+        out[(size_t)(t + 1) * kDim + co] = acc;   /* row 0 reserved for cls */
+    }
 }
 
 __global__ void k_pos_bicubic(const float* __restrict__ pe, float* __restrict__ out,
@@ -1164,7 +1163,7 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
     /* 2) patch embed -> tokens rows 1..T-1. */
     const float* pe_w = handle->wp("encoder.backbone.patch_embed.proj.weight");
     const float* pe_b = handle->wp("encoder.backbone.patch_embed.proj.bias");
-    k_patch_embed<<<ceildiv(P0 * kDim, 256), 256, 0, st>>>(img, pe_w, pe_b, xa, bh, bw);
+    k_patch_embed<<<P0, 128, 0, st>>>(img, pe_w, pe_b, xa, bh, bw);
 
     /* 3) positional embedding (direct when 37x37, else bicubic). */
     const float* pos_pe = handle->wp("encoder.backbone.pos_embed");
