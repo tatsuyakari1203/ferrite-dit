@@ -2,6 +2,30 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W32j — Qwen3-8B FP8 Text Encoder Zero-Materialization Pure-PTX 2-Stage cp.async + 4B SWAR W8A16 Tensor-Core GEMM & 2D SoL Kernels (HEAD `552aa30`)
+
+### Added
+- **FD-W32j (`552aa30`) — Qwen3-8B FP8 Text Encoder Zero-Materialization Pure-PTX 2-Stage cp.async + 4B SWAR W8A16 Tensor-Core GEMM & 2D SoL Kernels:** `cuda/src/fdit_qwen3_te.cu` + `cuda/tests/test_qwen3_te_sol.cpp` — adds 5 file-scope static `__global__` SoL kernels OUTSIDE anonymous namespace: `q3_fp8_gemm_bf16_smallm_sol_kernel` (`M<=32`, BM=16 BN=64 BK=64, 2-stage `cp.async.cg` **14,848 B** SMEM, **36/55** regs sm_80/sm_120, reads **1 B/weight** directly = **5x** weight DRAM reduction vs dequant+cuBLASLt), `q3_fp8_gemm_bf16_128x64_sol_kernel` (`32<M<=256`, BM=128 BN=64 BK=32, 2x2 warps 4x4 MMA, 2-stage `cp.async.cg` **26,624 B** SMEM 16B-aligned `sB[2][64][48]`, **113/138** regs, lossless FP8 E4M3FN->BF16 4B SWAR NaN mask + single FP32 epilogue scaling), `q3_dequant_fp8_to_bf16_sol_kernel` (`M>256` 2D zero-division SWAR dequant + cuBLASLt, **30/38** regs), `q3_add_bias_bf16_sol_kernel` (2D uint4, **24/23** regs), and `q3_pack_extract_layer_bf16_sol_kernel` (2D uint4, **14/14** regs); dynamic per-call `FDIT_QWEN3_TE_SOL_LEGACY=1` rollback + once-per-handle SM major cache; compiled `sm_80`+`sm_120`: **0** warnings, **0 B** spills, exact **5/5** exports (**388/388** total in rebuilt `libferrite_dit.so`).
+
+### Verified
+- FD-W32j live-verified on RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2) on real **8.1 GB** Qwen3-8B FP8 checkpoint: `test_qwen3_te_sol` ALL PASS — RESIDENT M=16/64/128/256 cos=**0.999999/0.999993/0.999988/0.999983**, M=512 exact cos=**1.000000**/rel_l2=**0.000000** (**0-bit-diff**), STREAM M=64 cos=**0.999998**, **0-bit-diff** determinism across all 5 shapes, **0 B** VRAM leak x3; palindromic ABBA: M=16 **49.180 -> 22.609 ms** (**2.175x**), M=64 **51.233 -> 41.809 ms** (**1.225x**), M=128 **55.816 -> 44.439 ms** (**1.256x**), M=256 **83.651 -> 76.978 ms** (**1.087x**), M=512 **140.678 -> 140.852 ms** (**0.999x**).
+
+## Wave FD-W32l — NVFP4 Register-Resident Zero-Re-Read AdaLN, Zero-SMEM Gated-Res & Coalesced STG.32 Quantization SoL (HEAD `67ec458`)
+
+### Added
+- **FD-W32l (`67ec458`) — NVFP4 Register-Resident Zero-Re-Read AdaLN, Zero-SMEM Gated-Res & Coalesced STG.32 Quantization SoL:** `cuda/src/fdit_nvfp4.cu` + `cuda/tests/test_nvfp4_sol.cpp` — adds 7 file-scope static `__global__` SoL kernels OUTSIDE anonymous namespace: `nvfp4_adaln_quant_1pass_reg_sol_kernel` (`K<=4096`, **45/44** regs sm_80/sm_120, **72 B** disjoint SMEM, **3x->1x** DRAM reads via register-resident 2-pass LayerNorm), `nvfp4_gated_res_adaln_quant_1pass_reg_sol_kernel` (**44/44** regs, eliminates **8 KiB** `s_x[4096]` SMEM -> **72 B** = **114x** reduction), `nvfp4_adaln_quant_1pass_wide_sol_kernel` (`K>4096`, **40/40** regs, uint4 Pass 1+2), templated division-free `nvfp4_absmax_bf16_sol_kernel<kHasInvS>` (**18-24/32-40** regs), and 4-lane warp-shuffle STG.32 coalesced `nvfp4_quant_bf16_sol_kernel` (**40/39** regs), `nvfp4_swiglu_quant_sol_kernel` (**52/46** regs, 2x8 half-loop register cut), `nvfp4_concat_swiglu_quant_sol_kernel` (**48/40** regs) with power-of-2 SM-balanced blockDim; dynamic per-call `FDIT_NVFP4_SOL_LEGACY=1` rollback; 100% CUDA-Graph safe; compiled `sm_80`+`sm_120`: **0** warnings, **0 B** spills, exact **11/11** exports (**388/388** total in rebuilt `libferrite_dit.so`).
+
+### Verified
+- FD-W32l live-verified on RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2): `test_nvfp4_sol` **1062/1062** PASS (exact **0-bit-diff** quant/swiglu/concat 2-pass & 1-pass across K={256,768,3072,3840,4096,6144} and M={1,17,129,1024} w/ hostile NaN/Inf/subnormal BF16, **0-bit-diff** det & 3x poisoned CUDA Graph replay, **0 B** VRAM leak x3); M=4096 palindromic ABBA: adaln_1pass K=3072 **0.108 -> 0.084 ms** (**1.286x**, **385 GB/s** = **86%** GDDR7), K=4096 **0.133 -> 0.103 ms** (**1.295x**, **417 GB/s** = **93%** GDDR7), K=6144 **0.331 -> 0.175 ms** (**1.892x**); swiglu_quant **1.033-1.050x**; concat_swiglu_quant **1.042-1.069x**.
+
+## Wave FD-W32k — 0-BIT-DIFF Zero-Dynamic-SMEM Register-Resident ConvRot FWHT-256 & SwiGLU/Concat INT8 SoL (HEAD `ab5322d`)
+
+### Added
+- **FD-W32k (`ab5322d`) — 0-BIT-DIFF Zero-Dynamic-SMEM Register-Resident ConvRot FWHT-256 & SwiGLU/Concat INT8 SoL:** `cuda/src/fdit_convrot_fwht256.cu` + `cuda/tests/test_convrot_fwht_sol.cpp` — replaces **36-82 KiB** dynamic `s_rot[K]` SMEM across all widths `K<=24,576` with register-resident `template<int kGPW>` (`kGPW` in {1,2,3}, explicit scalar `v0[8]`/`v1[8]`/`v2[8]`, **144 B** static SMEM, **0 B** dynamic SMEM, zero `cudaFuncSetAttribute` opt-in) + occupancy-tuned `sol_kgpw()` (<=16->1, <=40->2, <=48->3, <=64->2, >64->3 for 32-42 warps/SM under 65,536 regs/SM); dynamic per-call `FDIT_CONVROT_SOL_LEGACY=1` rollback; compiled `sm_80`+`sm_120`: **0** warnings, **0 B** spills, exact **5/5** exports (**388/388** total in rebuilt `libferrite_dit.so`).
+
+### Verified
+- FD-W32k live-verified on RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2): `test_convrot_fwht_sol` **550/550** PASS (EXACT **0-BIT-DIFF** on `q_out` & `scale_out`, hostile NaN/Inf/subnormal BF16, 3x poisoned CUDA Graph replay, **0 B** VRAM leak x3); palindromic ABBA (M=2048 & 4096, zero regressions across all **18** configs): swiglu K=14336 **1.952 -> 1.285 ms** (**1.52x**), K=16384 **2.001 -> 1.387 ms** (**1.44x**), K=9216 **0.850 -> 0.713 ms** (**1.19x**); concat (4096,16384) **2.132 -> 1.706 ms** (**1.25x**); convrot K=16384 **0.561 -> 0.498 ms** (**1.13x**, **404 GB/s** = **90%** GDDR7 peak).
+
 ## Wave FD-W32i — MiniMax-H3 DiT 0-BIT-DIFF Fused Gate-Add+RMSNorm+AdaLN+FWHT256+INT8 & 2D Vectorized SoL Kernels (HEAD `074e1de`)
 
 ### Added
