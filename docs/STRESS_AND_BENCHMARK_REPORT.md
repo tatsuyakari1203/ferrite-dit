@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W29e Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `9a9181c`)
+
+MoGe-2 Sub-20ms Algebraic Level-4 Contraction Pack (exact-FP32 algebraic level-4 head contraction, fused bilinear resize + head post-op, packed uint32 BF16x2 epilogue stores) — verified with **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W29e (`9a9181c`) | MoGe-2 Sub-20ms Algebraic Level-4 Contraction Pack (`cuda/src/fdit_depth_moge2.cu`, `cuda/tests/test_moge2_sub18ms_pack.cpp`) | Three zero-spill pillars: (1) exact-FP32 algebraic level-4 head contraction `k_head_l4_fused_out` (**784 B** SMEM, `255` regs on `sm_80` / `182` regs on `sm_120`, **`0 B`** spills, **0.2240 ms** @ `P=350464 cout=3` = ~420 GB/s DRAM roofline) contracting `input_blocks.4` + `output_blocks.4` straight from `nout[4]` + `rtb` into raw, eliminating 3x level-4 GEMMs and `S_HX4` (**-42.78 MiB** at `592x592`); (2) fused bilinear resize + head post-op `k_resize_post_out` (`32` regs on `sm_80` / `37` regs on `sm_120`, **`0 B`** spills, `post_mode 0=remap_points / 1=normalize_l2 / 2=sigmoid` with exact same-size identity fast path) replacing 3x `k_resize_out` + post-op kernel pairs; plus dead `S_QH/S_KH/S_VH/S_SC` scratch elimination (**-13.9 MiB** at `592x592`); (3) packed uint32 BF16x2 epilogue stores via `moge2_pack_bf16x2` in `convt2x2_bf16_w16_impl<true>` / `k_convt2x2_bf16_w16_to_bf16` (`67` regs on `sm_80` / `80` regs on `sm_120`, **12,800 B** SMEM, **`0 B`** spills), halving BF16 epilogue store transactions with identical RN-to-even bits — ALL **`0 B`** stack frame / spill stores / spill loads on BOTH `sm_80` and `sm_120`; runtime opt-out `FDIT_MOGE2_W29E_OFF=1`, `-Wall -Wextra -Werror` clean, zero public C ABI changes |
+
+Final state: Public C ABI unchanged by this wave — zero public C ABI changes (**385/385** exact dynamic exports); live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification **47/47** PASS (head_l4 parity across `cout in {1,3}` × `P in {17,1024,350464}`, all 3 resize_post modes identity + bilinear, CUDA Graph capture/replay bit-exact on poisoned buffers, **0 B** VRAM leak across 3 create/infer/destroy cycles); MoGe-2 `592x592` E2E ABBA warm median **20.67 → 19.94 ms** (`20.6667 → 19.9393 ms`, **-0.73 ms**, **1.036×** over FD-W29d, **sub-20ms milestone achieved**, **2.105×** cumulative vs pre-W27 `41.98 ms`) with `depth_cosine = 1.0000000`, `normal_cosine = 1.0000000`, `mask_mae = 7.476e-5`; peak scratch VRAM **536 → 474 MiB** (**-62.00 MiB**, **-148.00 MiB** cumulative across W29c+W29d+W29e); runtime opt-out `FDIT_MOGE2_W29E_OFF=1` for honest same-binary ABBA.
+
+---
+
 ## Wave FD-W29d Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `f50aa38`)
 
 MoGe-2 Sub-21ms Breakthrough Pack (fused resize + ImageNet normalize + im2col patch-embed feeding `k_gemm_bf16`, BF16-IO neck/head conv kernels) — verified with **0 B** VRAM leak:
