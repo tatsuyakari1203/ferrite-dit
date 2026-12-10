@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W30k Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `6e255d9`)
+
+O(1) Modular-Q25 / i64-Q28 Fused-V4+coeffs & V2+finalize 26MP Guided Diff Mask (replaces the legacy guided-diff-mask ladder with O(1) kernels for `fdit_guided_diff_mask_f32`, exact ABI preserved with exact `7*n*sizeof(float)` caller workspace, runtime per-call `FDIT_GUIDED_DIFF_MASK_LEGACY=1` opt-out read per call) — verified against CPU FP64 golden parity (`max_abs_err = 6.855e-7` @ `128x96`, `0.000e+00` @ `16x16`):
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30k (`6e255d9`) | O(1) Modular-Q25 / i64-Q28 Fused-V4+coeffs & V2+finalize 26MP Guided Diff Mask (`cuda/src/fdit_guided_diff_mask.cu`, `cuda/tests/test_guided_diff_mask_sol.cpp`) | Keeps the OKLab L guide (`pI`) alive in plane 0 so finalize never re-reads `base_rgb` (**-311 MB** @ 26MP) or recomputes sRGB/cbrt; SMEM-tiled edge-stopped dilation (`r<=12`); single-pass chunk-2 warp prefix scans `k_gdm_h4_sol` (Q25 `uint4`) & `k_gdm_h2_sol` (i64 Q28) with hardware `__float2uint_rn`/`__float2ll_rn` and pure FP32 scaling; fused `k_gdm_vab_sol` (V4+coeffs) and `k_gdm_v2_finalize_sol` (V2+finalize); exact ABI preserved — exact **3/3** C exports, exact `7*n*sizeof(float)` caller workspace (**0 B** extra VRAM, **ZERO** `cudaMalloc`, **100%** CUDA-Graph capture/replay bit-exact), **385/385** `libferrite_dit.so`, **0 B** local stack spills on `sm_80` & `sm_120` |
+
+Final state: Public C ABI unchanged by this wave — exact **3/3** `fdit_guided_diff_mask_*` C exports, **385/385** dynamic exports in rebuilt `libferrite_dit.so`; live RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2) verification: `cuda/tests/test_guided_diff_mask_sol.cpp`: **1,304/1,304** PASS + existing golden regression `cuda/tests/test_guided_diff_mask.cpp`: **51/51** PASS (CPU FP64 parity `max_abs_err = 6.855e-7` @ `128x96`, `0.000e+00` @ `16x16`, CUDA Graph capture/replay bit-exact, **0 B** VRAM leak across 3 cycles); interleaved ABBA @ `6240x4160` (26MP): R=16 **14.85 -> 11.92 ms** (**1.25×**), R=32 **19.44 -> 12.02 ms** (**1.62×**, O(1) radius invariance).
+
+---
+
 ## Wave FD-W30i Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `0c529a8`)
 
 4-Kernel O(1) Modular-Q25+tile32 26MP Local Tonemap & 4-Plane Compact Scratch Pool (replaces the legacy local-tonemap ladder with 4 O(1) kernels + a compact dynamic 4-plane scratch pool, runtime per-call `FDIT_LOCAL_TONEMAP_LEGACY=1` opt-out) — verified against CPU golden parity (`max_abs` `4.50e-6..2.31e-5`, worst `4.24e-5` vs legacy):
