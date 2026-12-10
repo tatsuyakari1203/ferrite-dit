@@ -58,6 +58,13 @@ static inline unsigned pg_grid(int64_t n) {
     return g < 4096 ? (unsigned)g : 4096u;         /* grid <= 4096 per house contract */
 }
 
+/* Wave FD-W30s tiled-kernel grid: one block per tile (clamped to [1, 4096]). NEVER feed n_tiles
+ * to pg_grid(), which divides by 256 and would under-launch every *_sol tiled kernel. */
+static inline unsigned pg_tile_grid(int64_t n_tiles) {
+    unsigned g = (unsigned)(n_tiles < 4096 ? n_tiles : 4096);
+    return g < 1u ? 1u : g;
+}
+
 static inline int64_t pg_align256(int64_t v) {
     return (v + 255) & ~((int64_t)255);
 }
@@ -95,7 +102,7 @@ static __device__ __forceinline__ float pg_srgb_encode_f(float c) {
 }
 
 /* IEC 61966-2-1 sRGB EOTF + D65 XYZ -> CIE Lab (L in [0,100]). */
-static __device__ void pg_rgb_to_lab_f(float r, float g, float b, int lin,
+static __device__ __forceinline__ void pg_rgb_to_lab_f(float r, float g, float b, int lin,
                                        float& L, float& A, float& Bc) {
     if (!lin) {
         r = pg_srgb_decode_f(r); g = pg_srgb_decode_f(g); b = pg_srgb_decode_f(b);
@@ -115,8 +122,66 @@ static __device__ void pg_rgb_to_lab_f(float r, float g, float b, int lin,
     Bc = 200.0f * (fy - fz);
 }
 
+/* ================================================================== */
+/* Wave FD-W30s Speed-of-Light device helpers (SFU-only transcendentals,
+ * zero stack frame).                                                   */
+/* ================================================================== */
+
+static __device__ __forceinline__ float pg_srgb_decode_sol(float c) {
+    if (!(c > 0.04045f)) return c * (1.0f / 12.92f);
+    const float t = (c + 0.055f) * (1.0f / 1.055f);
+    return t * t * exp2f(0.4f * log2f(t));                 /* t^2 * t^0.4 == t^2.4 */
+}
+
+static __device__ __forceinline__ float pg_srgb_encode_sol(float c) {
+    if (c <= 0.0031308f) return c * 12.92f;
+    return 1.055f * (sqrtf(c) * exp2f((-1.0f / 12.0f) * log2f(c))) - 0.055f;   /* c^(5/12) */
+}
+
+static __device__ __forceinline__ float pg_cbrt_sol(float x) {
+    const float ax = fabsf(x);
+    if (!(ax > 0.0f)) return 0.0f;                          /* also sanitizes NaN -> 0 */
+    float y = exp2f((1.0f / 3.0f) * log2f(ax));             /* SFU cube-root seed */
+    const float y3 = y * y * y;
+    y = y * (y3 + 2.0f * ax) / (2.0f * y3 + ax);            /* one Newton step: O(seed^2) */
+    return copysignf(y, x);
+}
+
+/* IEC 61966-2-1 sRGB EOTF + D65 XYZ -> CIE Lab (L in [0,100]), SFU transcoders / SFU cbrt. */
+static __device__ __forceinline__ void pg_rgb_to_lab_sol(float r, float g, float b, int lin,
+                                         float& L, float& A, float& Bc) {
+    if (!lin) {
+        r = pg_srgb_decode_sol(r); g = pg_srgb_decode_sol(g); b = pg_srgb_decode_sol(b);
+        r = pg_fin(r); g = pg_fin(g); b = pg_fin(b);      /* pow domain guard */
+    }
+    const float X = 0.4124564f * r + 0.3575761f * g + 0.1804375f * b;
+    const float Y = 0.2126729f * r + 0.7151522f * g + 0.0721750f * b;
+    const float Z = 0.0193339f * r + 0.1191920f * g + 0.9503041f * b;
+    const float eps = 216.0f / 24389.0f;                  /* 6^6/29^3 */
+    const float kappa = 24389.0f / 27.0f;                 /* 29^3/3^3 */
+    const float rx = X / 0.95047f, ry = Y / 1.0f, rz = Z / 1.08883f;   /* D65 white */
+    const float fx = (rx > eps) ? pg_cbrt_sol(rx) : (kappa * rx + 16.0f) * (1.0f / 116.0f);
+    const float fy = (ry > eps) ? pg_cbrt_sol(ry) : (kappa * ry + 16.0f) * (1.0f / 116.0f);
+    const float fz = (rz > eps) ? pg_cbrt_sol(rz) : (kappa * rz + 16.0f) * (1.0f / 116.0f);
+    L  = 116.0f * fy - 16.0f;
+    A  = 500.0f * (fx - fy);
+    Bc = 200.0f * (fy - fz);
+}
+
+/* Björn Ottosson exact Oklab forward (SFU cbrt form). */
+static __device__ __forceinline__ void pg_oklab_fwd_sol(float r, float g, float b,
+                                        float& L, float& A, float& Bc) {
+    const float l = 0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b;
+    const float m = 0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b;
+    const float s = 0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b;
+    const float l_ = pg_cbrt_sol(l), m_ = pg_cbrt_sol(m), s_ = pg_cbrt_sol(s);
+    L  = 0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_;
+    A  = 1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_;
+    Bc = 0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_;
+}
+
 /* Björn Ottosson exact Oklab forward / inverse (FP32 device form). */
-static __device__ void pg_oklab_fwd_f(float r, float g, float b,
+static __device__ __forceinline__ void pg_oklab_fwd_f(float r, float g, float b,
                                       float& L, float& A, float& Bc) {
     const float l = 0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b;
     const float m = 0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b;
@@ -127,7 +192,7 @@ static __device__ void pg_oklab_fwd_f(float r, float g, float b,
     Bc = 0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_;
 }
 
-static __device__ void pg_oklab_inv_f(float L, float A, float Bc,
+static __device__ __forceinline__ void pg_oklab_inv_f(float L, float A, float Bc,
                                       float& r, float& g, float& b) {
     const float l_ = L + 0.3963377774f * A + 0.2158037573f * Bc;
     const float m_ = L - 0.1055613458f * A - 0.0638541728f * Bc;
@@ -784,8 +849,8 @@ static __global__ void cf_k_mix(const float* __restrict__ A, const float* __rest
         const float dh = remainderf(hb - ha, 6.283185307179586f);   /* shortest arc: wrap to [-pi, pi] */
         const float C_pol = Ca + tc * (Cb - Ca);
         const float h_pol = ha + tc * dh;
-        const float a_pol = C_pol * cosf(h_pol);
-        const float b_pol = C_pol * sinf(h_pol);
+        const float a_pol = C_pol * __cosf(h_pol);          /* SFU trig: zero-stack-frame form */
+        const float b_pol = C_pol * __sinf(h_pol);
 
         /* Continuous differentiable chroma gate: w = C_eff^n / (C_eff^n + sigma^n), stable form. */
         const float C_eff = fminf(Ca, Cb);           /* achromatic endpoint -> w -> 0 smoothly */
@@ -802,6 +867,731 @@ static __global__ void cf_k_mix(const float* __restrict__ A, const float* __rest
         rr = pg_clamp01(pg_fin(rr)); gg = pg_clamp01(pg_fin(gg)); bb2 = pg_clamp01(pg_fin(bb2));
         if (!lin) {
             rr = pg_srgb_encode_f(rr); gg = pg_srgb_encode_f(gg); bb2 = pg_srgb_encode_f(bb2);
+            rr = pg_fin(rr); gg = pg_fin(gg); bb2 = pg_fin(bb2);
+        }
+        out_img[o]     = rr;
+        out_img[o + 1] = gg;
+        out_img[o + 2] = bb2;
+    }
+}
+
+/* ================================================================== */
+/* Wave FD-W30s Speed-of-Light kernels (zero stack frame, zero spills). */
+/* ================================================================== */
+
+/* Single parallel 4-warp half-LUT fill into the existing 192-float (768 B) LUT slot:
+ *   LUT_LO   = LUT+0   (R_lo <= 5,  8 floats)
+ *   LUT_HI   = LUT+8   (R_hi <= 64, 68 floats)
+ *   LUT_MESO = LUT+76  (R_meso <= 48, 52 floats)
+ *   LUT_SP   = LUT+128 (R_sp <= 24, 28 floats)
+ * Each warp w fills region w with the SYMMETRIC half-LUT w[k], k = 0..R (Gaussian symmetry lets
+ * every consumer index taps by |k|). Lane l owns taps k0 = l and k1 = l+32; every store is guarded
+ * by `k <= R` (plus lane 0 handles k == 64 when R == 64) so warp 0 NEVER overwrites LUT_HI.
+ * Must be launched BEFORE the gate branch so BOTH gate==1 AND gate==0 get initialized halves. */
+static __global__ void pg_k_fill_luts_sol(float* __restrict__ LUT, float s_lo, int R_lo,
+                                          float s_hi, int R_hi, float s_meso, int R_meso,
+                                          float s_sp, int R_sp) {
+    const int warp = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    float sigma; int R; float* base;
+    switch (warp) {
+        case 0:  sigma = s_lo;   R = R_lo;   base = LUT + 0;   break;
+        case 1:  sigma = s_hi;   R = R_hi;   base = LUT + 8;   break;
+        case 2:  sigma = s_meso; R = R_meso; base = LUT + 76;  break;
+        default: sigma = s_sp;   R = R_sp;   base = LUT + 128; break;
+    }
+    const float s2 = 2.0f * sigma * sigma;
+    const int k0 = lane;
+    const int k1 = lane + 32;
+    const float w0 = (k0 <= R) ? expf(-(float)(k0 * k0) / s2) : 0.0f;
+    const float w1 = (k1 <= R) ? expf(-(float)(k1 * k1) / s2) : 0.0f;
+    float half_sum = w0 + w1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) half_sum += __shfl_down_sync(0xFFFFFFFFu, half_sum, off);
+    half_sum = __shfl_sync(0xFFFFFFFFu, half_sum, 0);
+    const float w_zero = __shfl_sync(0xFFFFFFFFu, w0, 0);      /* weight at k == 0 */
+    const float w64 = (R == 64) ? expf(-(64.0f * 64.0f) / s2) : 0.0f;   /* k == 64 tail tap */
+    /* Symmetric kernel carries BOTH -64 and +64 taps when R == 64: count w64 twice. */
+    const float total = 2.0f * half_sum - w_zero + 2.0f * w64; /* w(0) + 2*sum_{k>=1} w(k) + 2*w(64) */
+    const float inv_sum = 1.0f / total;
+    if (k0 <= R) base[k0] = w0 * inv_sum;
+    if (k1 <= R) base[k1] = w1 * inv_sum;
+    if (lane == 0 && R == 64) base[64] = w64 * inv_sum;
+}
+
+/* Fused Lab-diff + horizontal Band-1 blur at BOTH radii over interleaved RGB [H,W,3]: TW=256 x
+ * TH=2 per tile, planar halo staging s_ch[3][2*384] (SW = TW + 2*R_hi <= 384). Writes PLANAR
+ * [3][H][W] G_LO & G_HI so the vertical pass can stage one plane-channel at a time. No __restrict__
+ * on orig/ai (potentially aliasing image pointers). */
+static __global__ void pg_k_b1_lab_h_dual_sol(const float* orig, const float* ai,
+                                              float* __restrict__ G_LO, float* __restrict__ G_HI,
+                                              int W, int H, int R_lo, int R_hi,
+                                              const float* __restrict__ LUT, int lin) {
+    const int TW = 256;
+    const int SW = TW + 2 * R_hi;                             /* <= 384 slots staged per row */
+    __shared__ float s_ch[3][2 * 384];                        /* 9 KiB planar halo staging */
+    const float* __restrict__ LUT_LO = LUT + 0;
+    const float* __restrict__ LUT_HI = LUT + 8;
+    const int tiles_x = (W + TW - 1) / TW;
+    const int tiles_y = (H + 1) / 2;
+    const int64_t n_tiles = (int64_t)tiles_x * tiles_y;
+    const int tid = (int)threadIdx.x;
+    for (int64_t t = blockIdx.x; t < n_tiles; t += gridDim.x) {
+        const int tx = (int)(t % tiles_x);                    /* one div per tile, never per pixel */
+        const int ty = (int)(t / tiles_x);
+        const int x0 = tx * TW;
+        const int y0 = ty * 2;
+        const int rows = (H - y0) < 2 ? (H - y0) : 2;
+        const bool interior = (x0 >= R_hi) && (x0 + TW + R_hi <= W);
+        for (int r = 0; r < rows; ++r) {
+            const int64_t grow = (int64_t)(y0 + r) * W;
+            if (interior) {
+                for (int i = tid; i < SW; i += 256) {         /* one Lab conversion per pixel */
+                    const int s = i;
+                    const int64_t gi = (grow + x0 - R_hi + s) * 3;   /* pixel base; channels at gi+0..2 */
+                    float L0, A0, B0, L1, A1, B1;
+                    pg_rgb_to_lab_sol(orig[gi], orig[gi + 1], orig[gi + 2], lin, L0, A0, B0);
+                    pg_rgb_to_lab_sol(ai[gi], ai[gi + 1], ai[gi + 2], lin, L1, A1, B1);
+                    s_ch[0][r * 384 + s] = L0 - L1;
+                    s_ch[1][r * 384 + s] = A0 - A1;
+                    s_ch[2][r * 384 + s] = B0 - B1;
+                }
+            } else {
+                for (int s = tid; s < SW; s += 256) {         /* sanitized reflect-folded halo load */
+                    const int sx = pg_refl((int64_t)x0 - R_hi + s, W);
+                    const int64_t gi = (grow + sx) * 3;
+                    float L0, A0, B0, L1, A1, B1;
+                    pg_rgb_to_lab_sol(orig[gi], orig[gi + 1], orig[gi + 2], lin, L0, A0, B0);
+                    pg_rgb_to_lab_sol(ai[gi], ai[gi + 1], ai[gi + 2], lin, L1, A1, B1);
+                    s_ch[0][r * 384 + s] = L0 - L1;
+                    s_ch[1][r * 384 + s] = A0 - A1;
+                    s_ch[2][r * 384 + s] = B0 - B1;
+                }
+            }
+        }
+        __syncthreads();
+        const int cx = tid;                                   /* output column within tile */
+        const int x = x0 + cx;
+        if (x < W) {
+            const int64_t HW = (int64_t)H * W;
+            for (int r = 0; r < rows; ++r) {
+                const int rowbase = r * 384 + cx + R_hi;      /* tap k lives at rowbase +- k */
+                for (int c = 0; c < 3; ++c) {
+                    const float* sc = s_ch[c];
+                    float alo = LUT_LO[0] * sc[rowbase];
+                    float ahi = LUT_HI[0] * sc[rowbase];
+                    for (int k = 1; k <= R_lo; ++k) {         /* symmetric fold: one wk per pair */
+                        const float wk = LUT_LO[k];
+                        alo = fmaf(wk, sc[rowbase - k] + sc[rowbase + k], alo);
+                    }
+                    for (int k = 1; k <= R_hi; ++k) {
+                        const float wk = LUT_HI[k];
+                        ahi = fmaf(wk, sc[rowbase - k] + sc[rowbase + k], ahi);
+                    }
+                    const int64_t pix = (int64_t)(y0 + r) * W + x;
+                    G_LO[(int64_t)c * HW + pix] = alo;
+                    G_HI[(int64_t)c * HW + pix] = ahi;
+                }
+            }
+        }
+        __syncthreads();                                      /* smem reuse guard for next tile */
+    }
+}
+
+/* Fused vertical blur (both Band-1 radii) + delta combine over the PLANAR [3][H][W] G_LO/G_HI pair:
+ * TC=32 columns x TH=64 rows per tile, blockDim.x = 256 = 8 warps x 32 lanes (lane = column, warp
+ * owns output rows warp*8 .. warp*8+7 in two register-blocked groups of 4). Each channel is staged
+ * twice into the single s_tile[192*TC] buffer (G_LO halo first, then G_HI halo), so the whole pass
+ * needs only one 24 KiB static smem tile. Delta combine is expression-identical to pg_k_b1_delta:
+ * sqrt(sum_c ((G_hi - G_lo)*0.01)^2 + 1e-10). */
+static __global__ void pg_k_b1_v_delta_fused_sol(const float* __restrict__ G_LO,
+                                                 const float* __restrict__ G_HI,
+                                                 float* __restrict__ D_raw,
+                                                 int W, int H, int R_lo, int R_hi,
+                                                 const float* __restrict__ LUT) {
+    const int TC = 32;
+    const int TH = 64;
+    __shared__ float s_tile[192 * TC];                         /* 24 KB static smem */
+    const float* __restrict__ LUT_LO = LUT + 0;
+    const float* __restrict__ LUT_HI = LUT + 8;
+    const int tiles_x = (W + TC - 1) / TC;
+    const int tiles_y = (H + TH - 1) / TH;
+    const int64_t n_tiles = (int64_t)tiles_x * tiles_y;
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int64_t t = blockIdx.x; t < n_tiles; t += gridDim.x) {
+        const int tx = (int)(t % tiles_x);
+        const int ty = (int)(t / tiles_x);
+        const int c0 = tx * TC;
+        const int y0 = ty * TH;
+        const int rows = (H - y0) < TH ? (H - y0) : TH;
+        const int cols = (W - c0) < TC ? (W - c0) : TC;
+        const bool interior = (y0 >= R_hi) && (y0 + TH + R_hi <= H);   /* implies LO interior too */
+        const int SH_lo = TH + 2 * R_lo;                        /* <= 138 */
+        const int SH_hi = TH + 2 * R_hi;                        /* <= 256 */
+        const int r0 = warp * 8;                                /* first owned output row */
+        float acc[8];                                           /* per-owned-row delta sums */
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+        for (int c = 0; c < 3; ++c) {
+            const int64_t pbase = (int64_t)c * ((int64_t)H * W);
+            for (int j = tid; j < SH_lo * TC; j += 256) {       /* stage G_LO[c] halo rows */
+                const int r = j >> 5;
+                const int cc = j & 31;
+                const int sy = interior ? (y0 - R_lo + r) : pg_refl((int64_t)y0 - R_lo + r, H);
+                s_tile[r * TC + cc] = ((c0 + cc) < W) ? pg_fin(G_LO[pbase + (int64_t)sy * W + c0 + cc]) : 0.0f;
+            }
+            __syncthreads();
+            float lo[8];
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) {                       /* two groups of 4 consecutive rows */
+                const int bL = (r0 + g * 4 + R_lo) * TC + lane; /* tap k lives at bL +- k*TC */
+                float a0 = LUT_LO[0] * s_tile[bL];
+                float a1 = LUT_LO[0] * s_tile[bL + TC];
+                float a2 = LUT_LO[0] * s_tile[bL + 2 * TC];
+                float a3 = LUT_LO[0] * s_tile[bL + 3 * TC];
+                for (int k = 1; k <= R_lo; ++k) {               /* symmetric fold: one wk per pair */
+                    const float wk = LUT_LO[k];
+                    a0 = fmaf(wk, s_tile[bL - k * TC] + s_tile[bL + k * TC], a0);
+                    a1 = fmaf(wk, s_tile[bL + TC - k * TC] + s_tile[bL + TC + k * TC], a1);
+                    a2 = fmaf(wk, s_tile[bL + 2 * TC - k * TC] + s_tile[bL + 2 * TC + k * TC], a2);
+                    a3 = fmaf(wk, s_tile[bL + 3 * TC - k * TC] + s_tile[bL + 3 * TC + k * TC], a3);
+                }
+                lo[g * 4] = a0; lo[g * 4 + 1] = a1; lo[g * 4 + 2] = a2; lo[g * 4 + 3] = a3;
+            }
+            __syncthreads();                                    /* reads done before re-stage */
+            for (int j = tid; j < SH_hi * TC; j += 256) {       /* stage G_HI[c] halo rows */
+                const int r = j >> 5;
+                const int cc = j & 31;
+                const int sy = interior ? (y0 - R_hi + r) : pg_refl((int64_t)y0 - R_hi + r, H);
+                s_tile[r * TC + cc] = ((c0 + cc) < W) ? pg_fin(G_HI[pbase + (int64_t)sy * W + c0 + cc]) : 0.0f;
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const int bH = (r0 + g * 4 + R_hi) * TC + lane;
+                float h0 = LUT_HI[0] * s_tile[bH];
+                float h1 = LUT_HI[0] * s_tile[bH + TC];
+                float h2 = LUT_HI[0] * s_tile[bH + 2 * TC];
+                float h3 = LUT_HI[0] * s_tile[bH + 3 * TC];
+                for (int k = 1; k <= R_hi; ++k) {
+                    const float wk = LUT_HI[k];
+                    h0 = fmaf(wk, s_tile[bH - k * TC] + s_tile[bH + k * TC], h0);
+                    h1 = fmaf(wk, s_tile[bH + TC - k * TC] + s_tile[bH + TC + k * TC], h1);
+                    h2 = fmaf(wk, s_tile[bH + 2 * TC - k * TC] + s_tile[bH + 2 * TC + k * TC], h2);
+                    h3 = fmaf(wk, s_tile[bH + 3 * TC - k * TC] + s_tile[bH + 3 * TC + k * TC], h3);
+                }
+                const float d0 = (h0 - lo[g * 4])     * 0.01f;
+                const float d1 = (h1 - lo[g * 4 + 1]) * 0.01f;
+                const float d2 = (h2 - lo[g * 4 + 2]) * 0.01f;
+                const float d3 = (h3 - lo[g * 4 + 3]) * 0.01f;
+                acc[g * 4]     += d0 * d0; acc[g * 4 + 1] += d1 * d1;
+                acc[g * 4 + 2] += d2 * d2; acc[g * 4 + 3] += d3 * d3;
+            }
+            __syncthreads();                                    /* guard re-staging for next channel */
+        }
+        if (lane < cols) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (r0 + j < rows)
+                    D_raw[(int64_t)(y0 + r0 + j) * W + c0 + lane] = sqrtf(acc[j] + 1e-10f);
+            }
+        }
+    }
+}
+
+/* gate==0 fused abs-diff max + meso horizontal blur: TW=256 x TH=2 per tile with s_tile[2*384]
+ * staging (SW = TW + 2*R_meso <= 352). One staged pass writes BOTH the raw delta plane D_raw and
+ * its horizontally blurred meso row scratch D_row (LUT_MESO half-LUT taps indexed by |k|). */
+static __global__ void pg_k_absdiff_meso_h_sol(const float* orig, const float* ai,
+                                               float* __restrict__ D_raw, float* __restrict__ D_row,
+                                               int W, int H, int R, const float* __restrict__ LUT) {
+    const int TW = 256;
+    const int SW = TW + 2 * R;                                  /* <= 352 for R <= 48 */
+    __shared__ float s_tile[2 * 384];                           /* 3 KiB staged halo */
+    const float* __restrict__ w_lut = LUT + 76;
+    const int tiles_x = (W + TW - 1) / TW;
+    const int tiles_y = (H + 1) / 2;
+    const int64_t n_tiles = (int64_t)tiles_x * tiles_y;
+    const int tid = (int)threadIdx.x;
+    for (int64_t t = blockIdx.x; t < n_tiles; t += gridDim.x) {
+        const int tx = (int)(t % tiles_x);
+        const int ty = (int)(t / tiles_x);
+        const int x0 = tx * TW;
+        const int y0 = ty * 2;
+        const int rows = (H - y0) < 2 ? (H - y0) : 2;
+        const bool interior = (x0 >= R) && (x0 + TW + R <= W);
+        for (int r = 0; r < rows; ++r) {
+            const int64_t grow = (int64_t)(y0 + r) * W;
+            if (interior) {
+                for (int s = tid; s < SW; s += 256) {
+                    const int64_t gi = (grow + x0 - R + s) * 3;
+                    const float m0 = fabsf(pg_fin(orig[gi])     - pg_fin(ai[gi]));
+                    const float m1 = fabsf(pg_fin(orig[gi + 1]) - pg_fin(ai[gi + 1]));
+                    const float m2 = fabsf(pg_fin(orig[gi + 2]) - pg_fin(ai[gi + 2]));
+                    s_tile[r * 384 + s] = fmaxf(m0, fmaxf(m1, m2));
+                }
+            } else {
+                for (int s = tid; s < SW; s += 256) {
+                    const int sx = pg_refl((int64_t)x0 - R + s, W);
+                    const int64_t gi = (grow + sx) * 3;
+                    const float m0 = fabsf(pg_fin(orig[gi])     - pg_fin(ai[gi]));
+                    const float m1 = fabsf(pg_fin(orig[gi + 1]) - pg_fin(ai[gi + 1]));
+                    const float m2 = fabsf(pg_fin(orig[gi + 2]) - pg_fin(ai[gi + 2]));
+                    s_tile[r * 384 + s] = fmaxf(m0, fmaxf(m1, m2));
+                }
+            }
+        }
+        __syncthreads();
+        const int cx = tid;
+        const int x = x0 + cx;
+        if (x < W) {
+            for (int r = 0; r < rows; ++r) {
+                const int rowbase = r * 384 + cx + R;           /* tap k lives at rowbase +- k */
+                const float d0 = s_tile[rowbase];
+                D_raw[(int64_t)(y0 + r) * W + x] = d0;
+                float acc = w_lut[0] * d0;
+                for (int k = 1; k <= R; ++k) {
+                    const float wk = w_lut[k];
+                    acc += wk * (s_tile[rowbase - k] + s_tile[rowbase + k]);
+                }
+                D_row[(int64_t)(y0 + r) * W + x] = acc;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/* gate==1 meso horizontal blur: reads the Band-1 delta plane D_raw -> D_row with the LUT_MESO
+ * half-LUT. TW=256 x TH=4 per tile with s_tile[4*384] staging. */
+static __global__ void pg_k_meso_h_sol(const float* __restrict__ D_raw, float* __restrict__ D_row,
+                                       int W, int H, int R, const float* __restrict__ LUT) {
+    const int TW = 256;
+    const int SW = TW + 2 * R;                                  /* <= 352 for R <= 48 */
+    __shared__ float s_tile[4 * 384];                           /* 6 KiB staged halo */
+    const float* __restrict__ w_lut = LUT + 76;
+    const int tiles_x = (W + TW - 1) / TW;
+    const int tiles_y = (H + 3) / 4;
+    const int64_t n_tiles = (int64_t)tiles_x * tiles_y;
+    const int tid = (int)threadIdx.x;
+    for (int64_t t = blockIdx.x; t < n_tiles; t += gridDim.x) {
+        const int tx = (int)(t % tiles_x);
+        const int ty = (int)(t / tiles_x);
+        const int x0 = tx * TW;
+        const int y0 = ty * 4;
+        const int rows = (H - y0) < 4 ? (H - y0) : 4;
+        const bool interior = (x0 >= R) && (x0 + TW + R <= W);
+        for (int r = 0; r < rows; ++r) {
+            const int64_t grow = (int64_t)(y0 + r) * W;
+            if (interior) {
+                for (int s = tid; s < SW; s += 256)
+                    s_tile[r * 384 + s] = pg_fin(D_raw[grow + x0 - R + s]);
+            } else {
+                for (int s = tid; s < SW; s += 256)
+                    s_tile[r * 384 + s] = pg_fin(D_raw[grow + pg_refl((int64_t)x0 - R + s, W)]);
+            }
+        }
+        __syncthreads();
+        const int cx = tid;
+        const int x = x0 + cx;
+        if (x < W) {
+            for (int r = 0; r < rows; ++r) {
+                const int rowbase = r * 384 + cx + R;           /* tap k lives at rowbase +- k */
+                float acc = w_lut[0] * s_tile[rowbase];
+                for (int k = 1; k <= R; ++k) {
+                    const float wk = w_lut[k];
+                    acc += wk * (s_tile[rowbase - k] + s_tile[rowbase + k]);
+                }
+                D_row[(int64_t)(y0 + r) * W + x] = acc;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/* Fused vertical meso blur + delta_eff over the single-channel D_row scratch: TC=32 x TH=128 warp-
+ * blocked pass (SH = TH + 2*R_meso <= 224 fits the fixed s_tile[256*TC] buffer); the store updates
+ * D_raw in place as max(fin(D_raw[idx]), fin(a)*meso_boost) — expression-identical to pg_k_delta_eff
+ * with the blurred value inlined. Each idx is read and written by exactly one thread -> race-free. */
+static __global__ void pg_k_blur_v_delta_eff_fused_sol(const float* __restrict__ src,
+                                                       float* __restrict__ dst_raw,
+                                                       int Wch, int H, int R,
+                                                       const float* __restrict__ LUT,
+                                                       float meso_boost) {
+    const int TC = 32;
+    const int TH = 128;
+    __shared__ float s_tile[256 * TC];                          /* 32 KB static smem */
+    const float* __restrict__ w_lut = LUT + 76;
+    const int tiles_x = (Wch + TC - 1) / TC;
+    const int tiles_y = (H + TH - 1) / TH;
+    const int64_t n_tiles = (int64_t)tiles_x * tiles_y;
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int64_t t = blockIdx.x; t < n_tiles; t += gridDim.x) {
+        const int tx = (int)(t % tiles_x);
+        const int ty = (int)(t / tiles_x);
+        const int c0 = tx * TC;
+        const int y0 = ty * TH;
+        const int rows = (H - y0) < TH ? (H - y0) : TH;
+        const int cols = (Wch - c0) < TC ? (Wch - c0) : TC;
+        const bool interior = (y0 >= R) && (y0 + TH + R <= H);
+        const int SH = TH + 2 * R;                              /* <= 224 for R <= 48 */
+        for (int j = tid; j < SH * TC; j += 256) {
+            const int r = j >> 5;
+            const int c = j & 31;
+            const int sy = interior ? (y0 - R + r) : pg_refl((int64_t)y0 - R + r, H);
+            s_tile[r * TC + c] = ((c0 + c) < Wch) ? pg_fin(src[(int64_t)sy * Wch + c0 + c]) : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {                           /* four groups of 4 consecutive rows */
+            const int r0 = warp * 16 + g * 4;
+            const int b0 = (r0 + R) * TC + lane;                /* tap k lives at b0 +- k*TC */
+            float a0 = w_lut[0] * s_tile[b0];
+            float a1 = w_lut[0] * s_tile[b0 + TC];
+            float a2 = w_lut[0] * s_tile[b0 + 2 * TC];
+            float a3 = w_lut[0] * s_tile[b0 + 3 * TC];
+            for (int k = 1; k <= R; ++k) {                      /* symmetric fold: one wk per pair */
+                const float wk = w_lut[k];
+                a0 = fmaf(wk, s_tile[b0 - k * TC] + s_tile[b0 + k * TC], a0);
+                a1 = fmaf(wk, s_tile[b0 + TC - k * TC] + s_tile[b0 + TC + k * TC], a1);
+                a2 = fmaf(wk, s_tile[b0 + 2 * TC - k * TC] + s_tile[b0 + 2 * TC + k * TC], a2);
+                a3 = fmaf(wk, s_tile[b0 + 3 * TC - k * TC] + s_tile[b0 + 3 * TC + k * TC], a3);
+            }
+            if (r0     < rows && lane < cols) {
+                const int64_t idx = (int64_t)(y0 + r0) * Wch + c0 + lane;
+                dst_raw[idx] = fmaxf(pg_fin(dst_raw[idx]), pg_fin(a0) * meso_boost);
+            }
+            if (r0 + 1 < rows && lane < cols) {
+                const int64_t idx = (int64_t)(y0 + r0 + 1) * Wch + c0 + lane;
+                dst_raw[idx] = fmaxf(pg_fin(dst_raw[idx]), pg_fin(a1) * meso_boost);
+            }
+            if (r0 + 2 < rows && lane < cols) {
+                const int64_t idx = (int64_t)(y0 + r0 + 2) * Wch + c0 + lane;
+                dst_raw[idx] = fmaxf(pg_fin(dst_raw[idx]), pg_fin(a2) * meso_boost);
+            }
+            if (r0 + 3 < rows && lane < cols) {
+                const int64_t idx = (int64_t)(y0 + r0 + 3) * Wch + c0 + lane;
+                dst_raw[idx] = fmaxf(pg_fin(dst_raw[idx]), pg_fin(a3) * meso_boost);
+            }
+        }
+        __syncthreads();                                        /* smem reuse guard for next tile */
+    }
+}
+
+/* Fused RGB diff + sigma_pore horizontal blur over interleaved RGB [H,W,3]: TW=256 x TH=2 per tile
+ * with planar staging s_ch[3][2*320] (SW = TW + 2*R_sp <= 304). Writes PLANAR [3][H][W] T_SCR —
+ * eliminates the separate pg_k_rgb_diff plane write and the LABD reuse entirely. */
+static __global__ void pg_k_rgb_diff_h_sol(const float* orig, const float* ai,
+                                           float* __restrict__ T_SCR,
+                                           int W, int H, int R, const float* __restrict__ LUT) {
+    const int TW = 256;
+    const int SW = TW + 2 * R;                                  /* <= 304 for R <= 24 */
+    __shared__ float s_ch[3][2 * 320];                          /* 7.5 KiB planar halo staging */
+    const float* __restrict__ w_lut = LUT + 128;
+    const int tiles_x = (W + TW - 1) / TW;
+    const int tiles_y = (H + 1) / 2;
+    const int64_t n_tiles = (int64_t)tiles_x * tiles_y;
+    const int tid = (int)threadIdx.x;
+    for (int64_t t = blockIdx.x; t < n_tiles; t += gridDim.x) {
+        const int tx = (int)(t % tiles_x);
+        const int ty = (int)(t / tiles_x);
+        const int x0 = tx * TW;
+        const int y0 = ty * 2;
+        const int rows = (H - y0) < 2 ? (H - y0) : 2;
+        const bool interior = (x0 >= R) && (x0 + TW + R <= W);
+        for (int r = 0; r < rows; ++r) {
+            const int64_t grow = (int64_t)(y0 + r) * W;
+            if (interior) {
+                for (int i = tid; i < SW * 3; i += 256) {       /* linear coalesced RGB load */
+                    const int s = i / 3;
+                    const int c = i - s * 3;
+                    const int64_t gi = (grow + x0 - R + s) * 3 + c;
+                    s_ch[c][r * 320 + s] = pg_fin(orig[gi]) - pg_fin(ai[gi]);
+                }
+            } else {
+                for (int s = tid; s < SW; s += 256) {           /* sanitized reflect-folded halo load */
+                    const int sx = pg_refl((int64_t)x0 - R + s, W);
+                    const int64_t gi = (grow + sx) * 3;
+                    s_ch[0][r * 320 + s] = pg_fin(orig[gi])     - pg_fin(ai[gi]);
+                    s_ch[1][r * 320 + s] = pg_fin(orig[gi + 1]) - pg_fin(ai[gi + 1]);
+                    s_ch[2][r * 320 + s] = pg_fin(orig[gi + 2]) - pg_fin(ai[gi + 2]);
+                }
+            }
+        }
+        __syncthreads();
+        const int cx = tid;
+        const int x = x0 + cx;
+        if (x < W) {
+            const int64_t HW = (int64_t)H * W;
+            for (int r = 0; r < rows; ++r) {
+                const int rowbase = r * 320 + cx + R;           /* tap k lives at rowbase +- k */
+                float a0 = w_lut[0] * s_ch[0][rowbase];
+                float a1 = w_lut[0] * s_ch[1][rowbase];
+                float a2 = w_lut[0] * s_ch[2][rowbase];
+                for (int k = 1; k <= R; ++k) {                  /* symmetric fold: one wk per pair */
+                    const float wk = w_lut[k];
+                    a0 = fmaf(wk, s_ch[0][rowbase - k] + s_ch[0][rowbase + k], a0);
+                    a1 = fmaf(wk, s_ch[1][rowbase - k] + s_ch[1][rowbase + k], a1);
+                    a2 = fmaf(wk, s_ch[2][rowbase - k] + s_ch[2][rowbase + k], a2);
+                }
+                const int64_t pix = (int64_t)(y0 + r) * W + x;
+                T_SCR[pix]          = a0;
+                T_SCR[HW + pix]     = a1;
+                T_SCR[2 * HW + pix] = a2;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/* Fused vertical sigma_pore blur + final composite over the PLANAR [3][H][W] T_SCR low-frequency
+ * split: TC=32 x TH=64 per tile with s_tile[112*TC] staging (SH = TH + 2*R_sp <= 112 for R_sp <=
+ * 24). Each warp owns output rows warp*8 .. +7; the three planar channels are staged sequentially
+ * into the single buffer, keeping the per-row low-pass values in registers. hf is recomputed as
+ * fin(orig) - fin(ai) - lf (blur linearity: identical FP expression to the stored diff minus lf),
+ * and orig/ai/out are read/written at exactly the pixel index written, so exact full aliasing
+ * (d_out == d_ai / d_out == d_orig) stays race-free. NO __restrict__ on orig_img/ai_img/out_img.
+ * The smoothstep gate, clamp, finite sanitization and bitwise p >= 1.0f protect lock are
+ * expression-identical to pg_k_composite. */
+static __global__ void pg_k_blur_v_composite_fused_sol(const float* __restrict__ T_SCR,
+                                                       const float* orig_img, const float* ai_img,
+                                                       const float* __restrict__ D_raw,
+                                                       const float* __restrict__ protect_opt,
+                                                       float* out_img,
+                                                       int W, int H, int R, const float* __restrict__ LUT,
+                                                       float defect_thresh, float pore_strength) {
+    const int TC = 32;
+    const int TH = 64;
+    __shared__ float s_tile[112 * TC];                          /* 14 KB static smem */
+    const float* __restrict__ w_lut = LUT + 128;
+    const int tiles_x = (W + TC - 1) / TC;
+    const int tiles_y = (H + TH - 1) / TH;
+    const int64_t n_tiles = (int64_t)tiles_x * tiles_y;
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;                                  /* owns output rows warp*8 .. +7 */
+    const float lo = 0.5f * defect_thresh;
+    const float hi = 1.5f * defect_thresh;
+    const float inv_span = 1.0f / fmaxf(hi - lo, 1e-6f);
+    for (int64_t t = blockIdx.x; t < n_tiles; t += gridDim.x) {
+        const int tx = (int)(t % tiles_x);
+        const int ty = (int)(t / tiles_x);
+        const int c0 = tx * TC;
+        const int y0 = ty * TH;
+        const int rows = (H - y0) < TH ? (H - y0) : TH;
+        const bool interior = (y0 >= R) && (y0 + TH + R <= H);
+        const int SH = TH + 2 * R;                              /* <= 112 for R <= 24 */
+        float lf0[8], lf1[8], lf2[8];
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            const int64_t pbase = (int64_t)c * ((int64_t)H * W);
+            for (int j = tid; j < SH * TC; j += 256) {          /* stage channel c halo rows */
+                const int r = j >> 5;
+                const int cc = j & 31;
+                const int sy = interior ? (y0 - R + r) : pg_refl((int64_t)y0 - R + r, H);
+                const int x = c0 + cc;
+                s_tile[r * TC + cc] = (x < W) ? pg_fin(T_SCR[pbase + (int64_t)sy * W + x]) : 0.0f;
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int g = 0; g < 8; ++g) {                       /* eight owned output rows */
+                const int r = warp * 8 + g;
+                const int b = (r + R) * TC + lane;              /* tap k lives at b +- k*TC */
+                float acc = w_lut[0] * s_tile[b];
+                for (int k = 1; k <= R; ++k) {                  /* symmetric fold: one wk per pair */
+                    const float wk = w_lut[k];
+                    acc = fmaf(wk, s_tile[b - k * TC] + s_tile[b + k * TC], acc);
+                }
+                if (c == 0)      lf0[g] = acc;
+                else if (c == 1) lf1[g] = acc;
+                else             lf2[g] = acc;
+            }
+            __syncthreads();                                    /* reads done before re-stage */
+        }
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const int r = warp * 8 + g;
+            if (r >= rows) continue;
+            const int x = c0 + lane;
+            if (x >= W) continue;
+            const int64_t pix = (int64_t)(y0 + r) * W + x;
+            const int64_t o = pix * 3;
+            const float de = pg_fin(D_raw[pix]);
+            float tt = (de - lo) * inv_span;
+            tt = pg_clamp01(tt);
+            const float m_cleaned = tt * tt * (3.0f - 2.0f * tt);      /* smoothstep */
+            const float ks = (1.0f - m_cleaned) * pore_strength;       /* gate */
+            const float has_prot = (protect_opt != nullptr) ? 1.0f : 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                const float lfc = (c == 0) ? lf0[g] : (c == 1) ? lf1[g] : lf2[g];
+                const float hf = pg_fin(orig_img[o + c]) - pg_fin(ai_img[o + c]) - lfc;
+                float v = pg_clamp01(pg_fin(pg_fin(ai_img[o + c]) + ks * hf));
+                if (has_prot > 0.5f) {
+                    const float p   = pg_clamp01(pg_fin(protect_opt[pix]));
+                    const float os  = pg_fin(orig_img[o + c]);
+                    v = (p >= 1.0f) ? os : (v * (1.0f - p) + os * p);  /* bitwise lock copy */
+                }
+                out_img[o + c] = pg_fin(v);
+            }
+        }
+    }
+}
+
+/* Wave FD-W30s Speed-of-Light COFb mix: SFU sRGB transcoders, SFU cbrt Oklab forward, rintf
+ * shortest-arc wrap, __cosf/__sinf polar reconstruction and the exp2f/log2f chroma gate — zero
+ * stack frame. NO __restrict__ on A/Bimg/out_img so exact full aliasing stays UB-free; endpoint
+ * invariants (bitwise copies of A / B) are expression-identical to cf_k_mix. The interior fast
+ * path processes FOUR pixels per iteration with 16B-aligned float4 loads/stores (A/B/out only —
+ * tmap stays scalar); the tail loop covers the remaining pixels with the scalar path. */
+static __global__ void cf_k_mix_sol(const float* A, const float* Bimg,
+                                    const float* __restrict__ tmap_opt, float* out_img,
+                                    int64_t npx, float t_scalar, float chroma_n, float chroma_sigma,
+                                    int lin, int vec4_ok) {
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    /* vec4_ok: host-verified that A/Bimg/out_img are all simultaneously 16B aligned, so every
+     * float4 group load/store below is alignment-legal. Otherwise the scalar path handles all
+     * pixels. */
+    const int64_t npx4 = vec4_ok ? (npx >> 2) : (int64_t)0;      /* full float4 pixel groups */
+    for (int64_t i4 = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i4 < npx4; i4 += stride) {
+        const int64_t o = i4 * 12;                               /* 4 pixels x 3 floats */
+        /* 16B-aligned vector loads: every group starts on a pixel boundary (o % 4 == 0). */
+        const float4 va0 = *reinterpret_cast<const float4*>(A + o);
+        const float4 va1 = *reinterpret_cast<const float4*>(A + o + 4);
+        const float4 va2 = *reinterpret_cast<const float4*>(A + o + 8);
+        const float4 vb0 = *reinterpret_cast<const float4*>(Bimg + o);
+        const float4 vb1 = *reinterpret_cast<const float4*>(Bimg + o + 4);
+        const float4 vb2 = *reinterpret_cast<const float4*>(Bimg + o + 8);
+        float ra[12], rb[12];                                      /* sanitized A / B channels */
+        ra[0]=pg_fin(va0.x); ra[1]=pg_fin(va0.y); ra[2]=pg_fin(va0.z); ra[3]=pg_fin(va0.w);
+        ra[4]=pg_fin(va1.x); ra[5]=pg_fin(va1.y); ra[6]=pg_fin(va1.z); ra[7]=pg_fin(va1.w);
+        ra[8]=pg_fin(va2.x); ra[9]=pg_fin(va2.y); ra[10]=pg_fin(va2.z); ra[11]=pg_fin(va2.w);
+        rb[0]=pg_fin(vb0.x); rb[1]=pg_fin(vb0.y); rb[2]=pg_fin(vb0.z); rb[3]=pg_fin(vb0.w);
+        rb[4]=pg_fin(vb1.x); rb[5]=pg_fin(vb1.y); rb[6]=pg_fin(vb1.z); rb[7]=pg_fin(vb1.w);
+        rb[8]=pg_fin(vb2.x); rb[9]=pg_fin(vb2.y); rb[10]=pg_fin(vb2.z); rb[11]=pg_fin(vb2.w);
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int64_t pi = i4 * 4 + p;
+            const float raw_t = (tmap_opt != nullptr) ? pg_fin(tmap_opt[pi]) : t_scalar;
+            if (!(raw_t > 0.0f)) {                               /* t <= 0 or NaN -> copy A */
+                out_img[o + p * 3 + 0] = ra[p * 3 + 0];
+                out_img[o + p * 3 + 1] = ra[p * 3 + 1];
+                out_img[o + p * 3 + 2] = ra[p * 3 + 2];
+                continue;
+            }
+            if (raw_t >= 1.0f) {                                 /* t >= 1 -> copy B */
+                out_img[o + p * 3 + 0] = rb[p * 3 + 0];
+                out_img[o + p * 3 + 1] = rb[p * 3 + 1];
+                out_img[o + p * 3 + 2] = rb[p * 3 + 2];
+                continue;
+            }
+            const float tc = raw_t;                              /* already in (0, 1) */
+            float ar = ra[p * 3], ag = ra[p * 3 + 1], ab = ra[p * 3 + 2];
+            float br = rb[p * 3], bg = rb[p * 3 + 1], bb = rb[p * 3 + 2];
+            if (!lin) {
+                ar = pg_fin(pg_srgb_decode_sol(ar)); ag = pg_fin(pg_srgb_decode_sol(ag)); ab = pg_fin(pg_srgb_decode_sol(ab));
+                br = pg_fin(pg_srgb_decode_sol(br)); bg = pg_fin(pg_srgb_decode_sol(bg)); bb = pg_fin(pg_srgb_decode_sol(bb));
+            }
+            float La, Aa, Ba, Lb, Ab_, Bb;
+            pg_oklab_fwd_sol(ar, ag, ab, La, Aa, Ba);
+            pg_oklab_fwd_sol(br, bg, bb, Lb, Ab_, Bb);
+            const float L_lin  = La + tc * (Lb - La);
+            const float a_lin  = Aa + tc * (Ab_ - Aa);
+            const float b_lin  = Ba + tc * (Bb - Ba);
+            const float Ca = sqrtf(Aa * Aa + Ba * Ba);
+            const float Cb = sqrtf(Ab_ * Ab_ + Bb * Bb);
+            const float ha = atan2f(Ba, Aa);
+            const float hb = atan2f(Bb, Ab_);
+            float dh = hb - ha;                                  /* shortest arc: wrap to [-pi, pi] */
+            dh -= 6.283185307179586f * rintf(dh * 0.15915494309189535f);
+            const float C_pol = Ca + tc * (Cb - Ca);
+            const float h_pol = ha + tc * dh;
+            const float a_pol = C_pol * __cosf(h_pol);
+            const float b_pol = C_pol * __sinf(h_pol);
+            const float C_eff = fminf(Ca, Cb);
+            const float r = C_eff / chroma_sigma;
+            const float w = (r > 0.0f) ? (1.0f / (1.0f + exp2f(-chroma_n * log2f(r)))) : 0.0f;
+            const float a_out  = w * a_pol + (1.0f - w) * a_lin;
+            const float b_outv = w * b_pol + (1.0f - w) * b_lin;
+            float rr, gg, bb2;
+            pg_oklab_inv_f(L_lin, a_out, b_outv, rr, gg, bb2);
+            rr = pg_clamp01(pg_fin(rr)); gg = pg_clamp01(pg_fin(gg)); bb2 = pg_clamp01(pg_fin(bb2));
+            if (!lin) {
+                rr = pg_srgb_encode_sol(rr); gg = pg_srgb_encode_sol(gg); bb2 = pg_srgb_encode_sol(bb2);
+                rr = pg_fin(rr); gg = pg_fin(gg); bb2 = pg_fin(bb2);
+            }
+            out_img[o + p * 3 + 0] = rr;
+            out_img[o + p * 3 + 1] = gg;
+            out_img[o + p * 3 + 2] = bb2;
+        }
+    }
+    /* Scalar tail for the remaining npx % 4 pixels (expression-identical to the scalar path). */
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x + npx4 * 4; i < npx; i += stride) {
+        const int64_t o = i * 3;
+        const float raw_t = (tmap_opt != nullptr) ? pg_fin(tmap_opt[i]) : t_scalar;
+
+        /* Exact endpoint invariants: bitwise copies for finite inputs (sanitized otherwise). */
+        if (!(raw_t > 0.0f)) {                       /* t <= 0 or NaN -> copy A */
+            out_img[o]     = pg_fin(A[o]);
+            out_img[o + 1] = pg_fin(A[o + 1]);
+            out_img[o + 2] = pg_fin(A[o + 2]);
+            continue;
+        }
+        if (raw_t >= 1.0f) {                         /* t >= 1 -> copy B */
+            out_img[o]     = pg_fin(Bimg[o]);
+            out_img[o + 1] = pg_fin(Bimg[o + 1]);
+            out_img[o + 2] = pg_fin(Bimg[o + 2]);
+            continue;
+        }
+
+        const float tc = raw_t;                      /* already in (0, 1) */
+        float ar = pg_fin(A[o]), ag = pg_fin(A[o + 1]), ab = pg_fin(A[o + 2]);
+        float br = pg_fin(Bimg[o]), bg = pg_fin(Bimg[o + 1]), bb = pg_fin(Bimg[o + 2]);
+        if (!lin) {
+            ar = pg_fin(pg_srgb_decode_sol(ar)); ag = pg_fin(pg_srgb_decode_sol(ag)); ab = pg_fin(pg_srgb_decode_sol(ab));
+            br = pg_fin(pg_srgb_decode_sol(br)); bg = pg_fin(pg_srgb_decode_sol(bg)); bb = pg_fin(pg_srgb_decode_sol(bb));
+        }
+
+        float La, Aa, Ba, Lb, Ab_, Bb;               /* Bb shadows blue channel name; fine locally */
+        pg_oklab_fwd_sol(ar, ag, ab, La, Aa, Ba);
+        pg_oklab_fwd_sol(br, bg, bb, Lb, Ab_, Bb);
+
+        /* Linear Oklab interpolation. */
+        const float L_lin  = La + tc * (Lb - La);
+        const float a_lin  = Aa + tc * (Ab_ - Aa);
+        const float b_lin  = Ba + tc * (Bb - Ba);
+
+        /* Polar OKLCH interpolation along the shortest angular arc (rintf wrap). */
+        const float Ca = sqrtf(Aa * Aa + Ba * Ba);
+        const float Cb = sqrtf(Ab_ * Ab_ + Bb * Bb);
+        const float ha = atan2f(Ba, Aa);
+        const float hb = atan2f(Bb, Ab_);
+        float dh = hb - ha;                          /* shortest arc: wrap to [-pi, pi] */
+        dh -= 6.283185307179586f * rintf(dh * 0.15915494309189535f);
+        const float C_pol = Ca + tc * (Cb - Ca);
+        const float h_pol = ha + tc * dh;
+        const float a_pol = C_pol * __cosf(h_pol);
+        const float b_pol = C_pol * __sinf(h_pol);
+
+        /* Continuous differentiable chroma gate: w = C_eff^n / (C_eff^n + sigma^n), stable form
+         * w = 1/(1 + r^-n) with r^-n evaluated on the SFU as exp2f(-n*log2f(r)). */
+        const float C_eff = fminf(Ca, Cb);           /* achromatic endpoint -> w -> 0 smoothly */
+        const float r = C_eff / chroma_sigma;
+        const float w = (r > 0.0f) ? (1.0f / (1.0f + exp2f(-chroma_n * log2f(r)))) : 0.0f;
+
+        /* L_pol = lerp(L_a, L_b, t) is bitwise identical to the linear-Oklab L lerp, so only
+           (a, b) need the gated blend. */
+        const float a_out  = w * a_pol + (1.0f - w) * a_lin;
+        const float b_outv = w * b_pol + (1.0f - w) * b_lin;
+
+        float rr, gg, bb2;
+        pg_oklab_inv_f(L_lin, a_out, b_outv, rr, gg, bb2);
+        rr = pg_clamp01(pg_fin(rr)); gg = pg_clamp01(pg_fin(gg)); bb2 = pg_clamp01(pg_fin(bb2));
+        if (!lin) {
+            rr = pg_srgb_encode_sol(rr); gg = pg_srgb_encode_sol(gg); bb2 = pg_srgb_encode_sol(bb2);
             rr = pg_fin(rr); gg = pg_fin(gg); bb2 = pg_fin(bb2);
         }
         out_img[o]     = rr;
@@ -958,11 +1748,21 @@ FDIT_API int32_t fdit_pore_graft_rgb_f32(const float* d_orig_rgb_hwc, const floa
         pg_k_blur_v_smem<<<pg_grid(n_el), 256, 0, stream>>>(tmp, dst, (int)((int64_t)width * ch), height, R, LUT);
     };
 
-    /* Opt-out env var for exact ABBA comparison: FDIT_PORE_GRAFT_LEGACY=1 keeps the legacy smem
-     * kernels so fast vs legacy A/B benchmarks compare cleanly in the same binary. The host-side
-     * getenv runs before any launch, so it is CUDA-Graph capture safe. */
+    /* Wave FD-W30s dynamic per-call env dispatch: FDIT_PORE_GRAFT_LEGACY unset or "0" -> new
+     * Speed-of-Light fused path (default); "1" -> Wave-15a legacy smem path; "2" -> Wave-15b
+     * previous fast path (enables direct SoL vs prev-fast ABBA). The host-side getenv runs before
+     * any launch, so it is CUDA-Graph capture safe. */
     const char* legacy_env = getenv("FDIT_PORE_GRAFT_LEGACY");
-    const bool use_legacy = (legacy_env && legacy_env[0] == '1');
+    int mode = 0;
+    if (legacy_env && legacy_env[0] == '1')      mode = 1;   /* Wave-15a legacy smem path */
+    else if (legacy_env && legacy_env[0] == '2') mode = 2;   /* Wave-15b previous fast path */
+
+    if (mode == 0) {
+        /* Single parallel 4-warp half-LUT fill of all four radii at once, launched BEFORE the gate
+         * branch so BOTH gate==1 AND gate==0 get initialized half-LUTs. */
+        pg_k_fill_luts_sol<<<1, 128, 0, stream>>>(LUT, s_b1_lo, R_lo, s_b1_hi, R_hi,
+                                                  meso_sigma, R_meso, sp, R_sp);
+    }
 
     /* Fast separable blur pair: symmetric-tap planar-smem h pass + warp-blocked v pass. */
     auto blur_h_fast = [&](const float* src, float* tmp, int ch, int R, float sigma) {
@@ -980,24 +1780,55 @@ FDIT_API int32_t fdit_pore_graft_rgb_f32(const float* d_orig_rgb_hwc, const floa
         /* --- Band-1 bandpass difference gate in CIE Lab via blur linearity on lab_diff (4 blurs total
          *     for the whole pipeline instead of 7): G_lo/G_hi of the single diff plane replace the
          *     per-image lo/hi blur pairs. --- */
-        pg_k_lab_diff<<<pg_grid(u), 256, 0, stream>>>(d_orig_rgb_hwc, d_ai_rgb_hwc, LABD, u, lin);
-        if (use_legacy) {
+        if (mode == 0) {
+            /* Fused Lab-diff + dual-radius horizontal blur -> PLANAR G_LO/G_HI, then fused dual-radius
+             * vertical blur + delta combine -> D_raw in one pass each. */
+            const int hx = (width + 255) / 256;                 /* TW=256 x TH=2 tiles */
+            const int hy = (height + 1) / 2;
+            pg_k_b1_lab_h_dual_sol<<<pg_tile_grid((int64_t)hx * hy), 256, 0, stream>>>(
+                d_orig_rgb_hwc, d_ai_rgb_hwc, G_LO, G_HI, width, height, R_lo, R_hi, LUT, lin);
+            const int vx = (width + 31) / 32;                   /* TC=32 x TH=64 tiles */
+            const int vy = (height + 63) / 64;
+            pg_k_b1_v_delta_fused_sol<<<pg_tile_grid((int64_t)vx * vy), 256, 0, stream>>>(
+                G_LO, G_HI, D_raw, width, height, R_lo, R_hi, LUT);
+        } else if (mode == 1) {
+            pg_k_lab_diff<<<pg_grid(u), 256, 0, stream>>>(d_orig_rgb_hwc, d_ai_rgb_hwc, LABD, u, lin);
             blur_pair(LABD, T_SCR, G_LO, 3, R_lo, s_b1_lo);      /* G_lo(orig_lab - ai_lab) */
             blur_pair(LABD, T_SCR, G_HI, 3, R_hi, s_b1_hi);      /* G_hi(orig_lab - ai_lab) */
+            pg_k_b1_delta<<<pg_grid(u), 256, 0, stream>>>(G_LO, G_HI, D_raw, u);
         } else {
+            pg_k_lab_diff<<<pg_grid(u), 256, 0, stream>>>(d_orig_rgb_hwc, d_ai_rgb_hwc, LABD, u, lin);
             blur_h_fast(LABD, T_SCR, 3, R_lo, s_b1_lo);          /* G_lo(orig_lab - ai_lab) */
             blur_v_fast(T_SCR, G_LO, 3, R_lo);
             blur_h_fast(LABD, T_SCR, 3, R_hi, s_b1_hi);          /* G_hi(orig_lab - ai_lab) */
             blur_v_fast(T_SCR, G_HI, 3, R_hi);
+            pg_k_b1_delta<<<pg_grid(u), 256, 0, stream>>>(G_LO, G_HI, D_raw, u);
         }
-        pg_k_b1_delta<<<pg_grid(u), 256, 0, stream>>>(G_LO, G_HI, D_raw, u);
+    } else if (mode == 0) {
+        /* --- RGB abs-diff gate fused with the meso horizontal blur: one staged pass writes both
+         *     the raw delta plane and its horizontally blurred meso row scratch. --- */
+        const int hx = (width + 255) / 256;                     /* TW=256 x TH=2 tiles */
+        const int hy = (height + 1) / 2;
+        pg_k_absdiff_meso_h_sol<<<pg_tile_grid((int64_t)hx * hy), 256, 0, stream>>>(
+            d_orig_rgb_hwc, d_ai_rgb_hwc, D_raw, D_row, width, height, R_meso, LUT);
     } else {
         /* --- RGB abs-diff gate --- */
         pg_k_absdiff_max<<<pg_grid(u), 256, 0, stream>>>(d_orig_rgb_hwc, d_ai_rgb_hwc, D_raw, u);
     }
 
     /* --- Meso-scale delta smoothing + boost --- */
-    if (use_legacy) {
+    if (mode == 0) {
+        if (gate == 1) {                                        /* horizontal meso pass only */
+            const int hx = (width + 255) / 256;                 /* TW=256 x TH=4 tiles */
+            const int hy = (height + 3) / 4;
+            pg_k_meso_h_sol<<<pg_tile_grid((int64_t)hx * hy), 256, 0, stream>>>(
+                D_raw, D_row, width, height, R_meso, LUT);
+        }
+        const int vx = (width + 31) / 32;                       /* TC=32 x TH=128 tiles */
+        const int vy = (height + 127) / 128;
+        pg_k_blur_v_delta_eff_fused_sol<<<pg_tile_grid((int64_t)vx * vy), 256, 0, stream>>>(
+            D_row, D_raw, width, height, R_meso, LUT, boost);   /* in-place max into D_raw */
+    } else if (mode == 1) {
         blur_pair(D_raw, D_row, D_meso, 1, R_meso, meso_sigma);
         pg_k_delta_eff<<<pg_grid(u), 256, 0, stream>>>(D_raw, D_meso, u, boost);
     } else {
@@ -1010,8 +1841,22 @@ FDIT_API int32_t fdit_pore_graft_rgb_f32(const float* d_orig_rgb_hwc, const floa
     /* --- Low-frequency split at sigma_pore on the single RGB diff plane (the LABD region is dead
      *     after the gate combine and is reused as the diff plane; one blurred plane replaces the
      *     per-image LF/HF quartet by linearity). --- */
-    pg_k_rgb_diff<<<pg_grid(u * 3), 256, 0, stream>>>(d_orig_rgb_hwc, d_ai_rgb_hwc, LABD, u * 3);
-    if (use_legacy) {
+    if (mode == 0) {
+        /* Fused RGB diff + sigma_pore horizontal blur -> PLANAR T_SCR (eliminates pg_k_rgb_diff &
+         * LABD), then fused vertical blur + composite with exact bitwise protect lock. */
+        const int hx = (width + 255) / 256;                     /* TW=256 x TH=2 tiles */
+        const int hy = (height + 1) / 2;
+        pg_k_rgb_diff_h_sol<<<pg_tile_grid((int64_t)hx * hy), 256, 0, stream>>>(
+            d_orig_rgb_hwc, d_ai_rgb_hwc, T_SCR, width, height, R_sp, LUT);
+        const int vx = (width + 31) / 32;                       /* TC=32 x TH=64 tiles */
+        const int vy = (height + 63) / 64;
+        pg_k_blur_v_composite_fused_sol<<<pg_tile_grid((int64_t)vx * vy), 256, 0, stream>>>(
+            T_SCR /*planar lf*/, d_orig_rgb_hwc, d_ai_rgb_hwc,
+            D_raw /*delta_eff*/, d_protect_hw_opt,
+            d_out_rgb_hwc, width, height, R_sp, LUT,
+            thr, ps);
+    } else if (mode == 1) {
+        pg_k_rgb_diff<<<pg_grid(u * 3), 256, 0, stream>>>(d_orig_rgb_hwc, d_ai_rgb_hwc, LABD, u * 3);
         blur_pair(LABD /*diff*/, T_SCR, LFD, 3, R_sp, sp);       /* G_sp(orig - ai) == lf_orig - lf_ai */
 
         /* --- Final composite (reads d_ai/diff/lf-diff only at the pixel index it writes -> exact full
@@ -1022,6 +1867,7 @@ FDIT_API int32_t fdit_pore_graft_rgb_f32(const float* d_orig_rgb_hwc, const floa
     } else if (R_sp <= 24) {
         /* sigma_pore <= 8.0f guarantees R_sp = ceil(3*sigma_pore) <= 24; fused vertical blur +
          * composite reads/writes each pixel index exactly once -> exact full aliasing safe. */
+        pg_k_rgb_diff<<<pg_grid(u * 3), 256, 0, stream>>>(d_orig_rgb_hwc, d_ai_rgb_hwc, LABD, u * 3);
         blur_h_fast(LABD /*diff*/, T_SCR, 3, R_sp, sp);
         pg_k_blur_v_composite_fused<<<pg_grid(u), 256, 0, stream>>>(LABD /*diff_rgb*/, T_SCR /*lf*/, 
                                                     d_orig_rgb_hwc, d_ai_rgb_hwc,
@@ -1030,6 +1876,7 @@ FDIT_API int32_t fdit_pore_graft_rgb_f32(const float* d_orig_rgb_hwc, const floa
                                                     thr, ps);
     } else {
         /* Defensive fallback (never hit while sigma_pore <= 8.0f): unfused v pass + composite. */
+        pg_k_rgb_diff<<<pg_grid(u * 3), 256, 0, stream>>>(d_orig_rgb_hwc, d_ai_rgb_hwc, LABD, u * 3);
         blur_h_fast(LABD /*diff*/, T_SCR, 3, R_sp, sp);
         blur_v_fast(T_SCR, LFD, 3, R_sp);
         pg_k_composite<<<pg_grid(u), 256, 0, stream>>>(d_ai_rgb_hwc, LABD /*diff*/, LFD, D_raw,
@@ -1074,7 +1921,22 @@ FDIT_API int32_t fdit_cofb_oklch_mix_rgb_f32(const float* d_rgb_a_hwc, const flo
         }
     }
 
-    cf_k_mix<<<pg_grid(npx), 256, 0, stream>>>(d_rgb_a_hwc, d_rgb_b_hwc, d_t_hw_opt, d_out_rgb_hwc,
-                                               npx, t_scalar, chroma_n, chroma_sigma, (int)input_is_linear);
+    /* Wave FD-W30s: default Speed-of-Light SFU mix; FDIT_PORE_GRAFT_LEGACY=1 keeps the original
+     * cf_k_mix for exact ABBA comparison. The host-side getenv runs before any launch, so it is
+     * CUDA-Graph capture safe. */
+    const char* cf_env = getenv("FDIT_PORE_GRAFT_LEGACY");
+    if (cf_env && cf_env[0] == '1') {
+        cf_k_mix<<<pg_grid(npx), 256, 0, stream>>>(d_rgb_a_hwc, d_rgb_b_hwc, d_t_hw_opt, d_out_rgb_hwc,
+                                                   npx, t_scalar, chroma_n, chroma_sigma, (int)input_is_linear);
+    } else {
+        /* vec4 fast path is legal only when A/Bimg/out_img are ALL simultaneously 16B aligned:
+         * each buffer is read/written at identical offsets, so one shared alignment class covers
+         * every float4 group access. Otherwise fall back to the fully scalar kernel. */
+        const uintptr_t ab = ((uintptr_t)d_rgb_a_hwc | (uintptr_t)d_rgb_b_hwc | (uintptr_t)d_out_rgb_hwc);
+        const int vec4_ok = ((ab & (uintptr_t)15u) == 0u) ? 1 : 0;
+        cf_k_mix_sol<<<pg_grid(npx), 256, 0, stream>>>(d_rgb_a_hwc, d_rgb_b_hwc, d_t_hw_opt, d_out_rgb_hwc,
+                                                       npx, t_scalar, chroma_n, chroma_sigma,
+                                                       (int)input_is_linear, vec4_ok);
+    }
     return 0;                                                 /* no sync / no alloc: graph-capture safe */
 }
