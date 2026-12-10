@@ -631,6 +631,344 @@ static __global__ void qv_gemm_bf16_kernel(
     }
 }
 
+/* ============================================================================
+ * FD-W31v Speed-of-Light pure-PTX BF16 tensor-core GEMM (sm >= 80).
+ * out[M,N] = A[M,K] @ B[N,K]^T (+bias[N]) (+residual[M,N]), FP32 accumulate,
+ * BF16 output. NO __restrict__ on out/residual. 64x128 output tile, BK=32,
+ * 256 threads (8 warps in a 2x4 grid; each warp owns a 32x32 sub-tile =
+ * 2x4 m16n8k16 MMA tiles = 32 FP32 accumulators). Double-buffered SMEM
+ * sA[2][64][40] + sB[2][128][40] = 30,720 B (16 B aligned). Vectorized uint4
+ * loads when A/B are 16 B aligned, K % 8 == 0 and the tile is interior;
+ * scalar zero-filled fallback for arbitrary tail M/N/K.
+ * ==========================================================================*/
+static __global__ void qv_gemm_bf16_64x128_sol_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ B,
+    const __nv_bfloat16* __restrict__ bias,
+    const __nv_bfloat16* __restrict__ residual,
+    __nv_bfloat16* out,
+    int M, int N, int K, int has_bias, int has_res)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __shared__ __align__(16) __nv_bfloat16 sA[2][64][40];
+    __shared__ __align__(16) __nv_bfloat16 sB[2][128][40];
+    const int tid = threadIdx.x;                 /* 0..255 */
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 128;
+    const bool vec_ok = (((reinterpret_cast<uintptr_t>(A) & 15u) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(B) & 15u) == 0) &&
+                         ((K & 7) == 0));
+
+    /* Cooperative load of one K-tile [rows x 32 k] into SMEM buffer `buf`. */
+    const auto load_tile = [&](int kt, int buf) {
+        const int k0 = kt * 32;
+        /* A tile [64 rows x 32 k] = 256 uint4 chunks (exactly one per thread). */
+        {
+            const int r = tid >> 2, c = (tid & 3) * 8;
+            const int gr = m0 + r;
+            __nv_bfloat16* dst = &sA[buf][r][c];
+            if (vec_ok && gr < M && k0 + c + 8 <= K) {
+                *reinterpret_cast<uint4*>(dst) =
+                    *reinterpret_cast<const uint4*>(A + static_cast<size_t>(gr) * K + k0 + c);
+            } else {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    dst[e] = (gr < M && k0 + c + e < K)
+                                 ? A[static_cast<size_t>(gr) * K + k0 + c + e]
+                                 : __nv_bfloat16{0};
+            }
+        }
+        /* B tile [128 rows x 32 k] = 512 uint4 chunks (two per thread). */
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int idx = tid + h * 256;
+            const int r = idx >> 2, c = (idx & 3) * 8;
+            const int gr = n0 + r;
+            __nv_bfloat16* dst = &sB[buf][r][c];
+            if (vec_ok && gr < N && k0 + c + 8 <= K) {
+                *reinterpret_cast<uint4*>(dst) =
+                    *reinterpret_cast<const uint4*>(B + static_cast<size_t>(gr) * K + k0 + c);
+            } else {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    dst[e] = (gr < N && k0 + c + e < K)
+                                 ? B[static_cast<size_t>(gr) * K + k0 + c + e]
+                                 : __nv_bfloat16{0};
+            }
+        }
+    };
+
+    const int ntiles = (K + 31) / 32;
+    load_tile(0, 0);
+    __syncthreads();
+
+    const int warp = tid >> 5;                   /* 0..7 */
+    const int lane = tid & 31;
+    const int wm = warp >> 2;                    /* warp row band (32 rows)   */
+    const int wn = warp & 3;                     /* warp col band (32 cols)   */
+    const int gid = lane >> 2;                   /* fragment group id 0..7    */
+    const int tig = lane & 3;                    /* thread-in-group id 0..3   */
+
+    float acc[2][4][4];                          /* [m-tile][n-tile][c0..c3] = 32 FP32 acc */
+    #pragma unroll
+    for (int a = 0; a < 2; ++a)
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            acc[a][b][0] = 0.0f; acc[a][b][1] = 0.0f; acc[a][b][2] = 0.0f; acc[a][b][3] = 0.0f;
+        }
+
+    for (int kt = 0; kt < ntiles; ++kt) {
+        const int buf = kt & 1;
+        if (kt + 1 < ntiles) load_tile(kt + 1, buf ^ 1);   /* double-buffer prefetch */
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {                   /* two k16 steps in BK=32 */
+            const int kb = kk * 16;
+            uint32_t af[2][4], bf[4][2];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int rbase = wm * 32 + mi * 16;
+                af[mi][0] = *reinterpret_cast<const uint32_t*>(&sA[buf][rbase + gid][kb + tig * 2]);
+                af[mi][1] = *reinterpret_cast<const uint32_t*>(&sA[buf][rbase + gid + 8][kb + tig * 2]);
+                af[mi][2] = *reinterpret_cast<const uint32_t*>(&sA[buf][rbase + gid][kb + tig * 2 + 8]);
+                af[mi][3] = *reinterpret_cast<const uint32_t*>(&sA[buf][rbase + gid + 8][kb + tig * 2 + 8]);
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int rbase = wn * 32 + ni * 8;
+                bf[ni][0] = *reinterpret_cast<const uint32_t*>(&sB[buf][rbase + gid][kb + tig * 2]);
+                bf[ni][1] = *reinterpret_cast<const uint32_t*>(&sB[buf][rbase + gid][kb + tig * 2 + 8]);
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(acc[mi][ni][0]), "+f"(acc[mi][ni][1]),
+                          "+f"(acc[mi][ni][2]), "+f"(acc[mi][ni][3])
+                        : "r"(af[mi][0]), "r"(af[mi][1]), "r"(af[mi][2]), "r"(af[mi][3]),
+                          "r"(bf[ni][0]), "r"(bf[ni][1]));
+                }
+            }
+        }
+        __syncthreads();   /* every warp done reading buf before it is overwritten */
+    }
+
+    /* Epilogue: bias + residual, PTX cvt.rn.bf16x2.f32 packing on interior pairs,
+     * scalar rounding for the odd tail column. */
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {   /* half=0: row gid, half=1: row gid+8 */
+                const int grow = m0 + wm * 32 + mi * 16 + gid + half * 8;
+                if (grow >= M) continue;
+                const int col = n0 + wn * 32 + ni * 8 + tig * 2;
+                float v0 = acc[mi][ni][half * 2];
+                float v1 = acc[mi][ni][half * 2 + 1];
+                if (col < N) {
+                    if (has_bias && bias) v0 += qv_bf16_to_f32(bias[col]);
+                    if (has_res && residual) v0 += qv_bf16_to_f32(residual[static_cast<size_t>(grow) * N + col]);
+                }
+                if (col + 1 < N) {
+                    if (has_bias && bias) v1 += qv_bf16_to_f32(bias[col + 1]);
+                    if (has_res && residual) v1 += qv_bf16_to_f32(residual[static_cast<size_t>(grow) * N + col + 1]);
+                    uint32_t p;
+                    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(p) : "f"(v1), "f"(v0));
+                    if ((N & 1) == 0) {
+                        *reinterpret_cast<uint32_t*>(out + static_cast<size_t>(grow) * N + col) = p;
+                    } else {
+                        out[static_cast<size_t>(grow) * N + col] =
+                            __ushort_as_bfloat16(static_cast<uint16_t>(p & 0xFFFFu));
+                        out[static_cast<size_t>(grow) * N + col + 1] =
+                            __ushort_as_bfloat16(static_cast<uint16_t>(p >> 16));
+                    }
+                } else if (col < N) {
+                    out[static_cast<size_t>(grow) * N + col] = qv_f32_to_bf16_host(v0);
+                }
+            }
+        }
+    }
+#else
+    /* sm < 80 scalar fallback: identical math, plain FP32 FMA over the same tile. */
+    const int tid = threadIdx.x;
+    const int m0 = blockIdx.y * 64;
+    const int n0 = blockIdx.x * 128;
+    for (int idx = tid; idx < 64 * 128; idx += 256) {
+        const int r = idx / 128, c = idx % 128;
+        const int grow = m0 + r, gcol = n0 + c;
+        if (grow < M && gcol < N) {
+            float v = 0.0f;
+            for (int k = 0; k < K; ++k)
+                v += qv_bf16_to_f32(A[static_cast<size_t>(grow) * K + k]) *
+                     qv_bf16_to_f32(B[static_cast<size_t>(gcol) * K + k]);
+            if (has_bias && bias) v += qv_bf16_to_f32(bias[gcol]);
+            if (has_res && residual) v += qv_bf16_to_f32(residual[static_cast<size_t>(grow) * N + gcol]);
+            out[static_cast<size_t>(grow) * N + gcol] = qv_f32_to_bf16_host(v);
+        }
+    }
+#endif
+}
+
+/* Small-M variant (dispatched when M <= 32 so short prompts S=6..32 get 4x grid parallelism
+ * along N with zero idle warps): 16x128 output tile, BK=32, 128 threads (4 warps in a 1x4
+ * grid; each warp owns a 16x32 sub-tile = 1x4 m16n8k16 MMA tiles = 16 FP32 accumulators).
+ * Double-buffered SMEM sA[2][16][40] + sB[2][128][40] = 23,040 B. */
+static __global__ void qv_gemm_bf16_16x128_sol_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ B,
+    const __nv_bfloat16* __restrict__ bias,
+    const __nv_bfloat16* __restrict__ residual,
+    __nv_bfloat16* out,
+    int M, int N, int K, int has_bias, int has_res)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __shared__ __align__(16) __nv_bfloat16 sA[2][16][40];
+    __shared__ __align__(16) __nv_bfloat16 sB[2][128][40];
+    const int tid = threadIdx.x;                 /* 0..127 */
+    const int m0 = blockIdx.y * 16;
+    const int n0 = blockIdx.x * 128;
+    const bool vec_ok = (((reinterpret_cast<uintptr_t>(A) & 15u) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(B) & 15u) == 0) &&
+                         ((K & 7) == 0));
+
+    const auto load_tile = [&](int kt, int buf) {
+        const int k0 = kt * 32;
+        /* A tile [16 rows x 32 k] = 64 uint4 chunks (one per thread for tid < 64). */
+        if (tid < 64) {
+            const int r = tid >> 2, c = (tid & 3) * 8;
+            const int gr = m0 + r;
+            __nv_bfloat16* dst = &sA[buf][r][c];
+            if (vec_ok && gr < M && k0 + c + 8 <= K) {
+                *reinterpret_cast<uint4*>(dst) =
+                    *reinterpret_cast<const uint4*>(A + static_cast<size_t>(gr) * K + k0 + c);
+            } else {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    dst[e] = (gr < M && k0 + c + e < K)
+                                 ? A[static_cast<size_t>(gr) * K + k0 + c + e]
+                                 : __nv_bfloat16{0};
+            }
+        }
+        /* B tile [128 rows x 32 k] = 512 uint4 chunks (four per thread). */
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const int idx = tid + h * 128;
+            const int r = idx >> 2, c = (idx & 3) * 8;
+            const int gr = n0 + r;
+            __nv_bfloat16* dst = &sB[buf][r][c];
+            if (vec_ok && gr < N && k0 + c + 8 <= K) {
+                *reinterpret_cast<uint4*>(dst) =
+                    *reinterpret_cast<const uint4*>(B + static_cast<size_t>(gr) * K + k0 + c);
+            } else {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    dst[e] = (gr < N && k0 + c + e < K)
+                                 ? B[static_cast<size_t>(gr) * K + k0 + c + e]
+                                 : __nv_bfloat16{0};
+            }
+        }
+    };
+
+    const int ntiles = (K + 31) / 32;
+    load_tile(0, 0);
+    __syncthreads();
+
+    const int warp = tid >> 5;                   /* 0..3 */
+    const int lane = tid & 31;
+    const int wn = warp;                         /* warp col band (32 cols) */
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+
+    float acc[4][4];                             /* [n-tile][c0..c3] = 16 FP32 acc */
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        acc[b][0] = 0.0f; acc[b][1] = 0.0f; acc[b][2] = 0.0f; acc[b][3] = 0.0f;
+    }
+
+    for (int kt = 0; kt < ntiles; ++kt) {
+        const int buf = kt & 1;
+        if (kt + 1 < ntiles) load_tile(kt + 1, buf ^ 1);
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const int kb = kk * 16;
+            uint32_t af[4], bf[4][2];
+            af[0] = *reinterpret_cast<const uint32_t*>(&sA[buf][gid][kb + tig * 2]);
+            af[1] = *reinterpret_cast<const uint32_t*>(&sA[buf][gid + 8][kb + tig * 2]);
+            af[2] = *reinterpret_cast<const uint32_t*>(&sA[buf][gid][kb + tig * 2 + 8]);
+            af[3] = *reinterpret_cast<const uint32_t*>(&sA[buf][gid + 8][kb + tig * 2 + 8]);
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int rbase = wn * 32 + ni * 8;
+                bf[ni][0] = *reinterpret_cast<const uint32_t*>(&sB[buf][rbase + gid][kb + tig * 2]);
+                bf[ni][1] = *reinterpret_cast<const uint32_t*>(&sB[buf][rbase + gid][kb + tig * 2 + 8]);
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(acc[ni][0]), "+f"(acc[ni][1]), "+f"(acc[ni][2]), "+f"(acc[ni][3])
+                    : "r"(af[0]), "r"(af[1]), "r"(af[2]), "r"(af[3]),
+                      "r"(bf[ni][0]), "r"(bf[ni][1]));
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int grow = m0 + gid + half * 8;
+            if (grow >= M) continue;
+            const int col = n0 + wn * 32 + ni * 8 + tig * 2;
+            float v0 = acc[ni][half * 2];
+            float v1 = acc[ni][half * 2 + 1];
+            if (col < N) {
+                if (has_bias && bias) v0 += qv_bf16_to_f32(bias[col]);
+                if (has_res && residual) v0 += qv_bf16_to_f32(residual[static_cast<size_t>(grow) * N + col]);
+            }
+            if (col + 1 < N) {
+                if (has_bias && bias) v1 += qv_bf16_to_f32(bias[col + 1]);
+                if (has_res && residual) v1 += qv_bf16_to_f32(residual[static_cast<size_t>(grow) * N + col + 1]);
+                uint32_t p;
+                asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(p) : "f"(v1), "f"(v0));
+                if ((N & 1) == 0) {
+                    *reinterpret_cast<uint32_t*>(out + static_cast<size_t>(grow) * N + col) = p;
+                } else {
+                    out[static_cast<size_t>(grow) * N + col] =
+                        __ushort_as_bfloat16(static_cast<uint16_t>(p & 0xFFFFu));
+                    out[static_cast<size_t>(grow) * N + col + 1] =
+                        __ushort_as_bfloat16(static_cast<uint16_t>(p >> 16));
+                }
+            } else if (col < N) {
+                out[static_cast<size_t>(grow) * N + col] = qv_f32_to_bf16_host(v0);
+            }
+        }
+    }
+#else
+    const int tid = threadIdx.x;
+    const int m0 = blockIdx.y * 16;
+    const int n0 = blockIdx.x * 128;
+    for (int idx = tid; idx < 16 * 128; idx += 128) {
+        const int r = idx / 128, c = idx % 128;
+        const int grow = m0 + r, gcol = n0 + c;
+        if (grow < M && gcol < N) {
+            float v = 0.0f;
+            for (int k = 0; k < K; ++k)
+                v += qv_bf16_to_f32(A[static_cast<size_t>(grow) * K + k]) *
+                     qv_bf16_to_f32(B[static_cast<size_t>(gcol) * K + k]);
+            if (has_bias && bias) v += qv_bf16_to_f32(bias[gcol]);
+            if (has_res && residual) v += qv_bf16_to_f32(residual[static_cast<size_t>(grow) * N + gcol]);
+            out[static_cast<size_t>(grow) * N + gcol] = qv_f32_to_bf16_host(v);
+        }
+    }
+#endif
+}
+
 /* silu(gate) * up elementwise over [M, N]. */
 static __global__ void qv_silu_mul_kernel(
     const __nv_bfloat16* __restrict__ gate,
@@ -665,6 +1003,21 @@ static __global__ void qv_vit_rope_kernel(
 static __global__ void qv_mrope_kernel(
     __nv_bfloat16* __restrict__ Q, __nv_bfloat16* __restrict__ K,
     const int* __restrict__ pos3, int S, int nq_heads, int nk_heads);
+/* FD-W31v Speed-of-Light pure-PTX BF16 tensor-core kernels (definitions later in this TU; all
+ * static OUTSIDE the anonymous namespace so nm -C reports them next to the legacy kernels). */
+static __global__ void qv_gemm_bf16_64x128_sol_kernel(
+    const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ B,
+    const __nv_bfloat16* __restrict__ bias, const __nv_bfloat16* __restrict__ residual,
+    __nv_bfloat16* out, int M, int N, int K, int has_bias, int has_res);
+static __global__ void qv_gemm_bf16_16x128_sol_kernel(
+    const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ B,
+    const __nv_bfloat16* __restrict__ bias, const __nv_bfloat16* __restrict__ residual,
+    __nv_bfloat16* out, int M, int N, int K, int has_bias, int has_res);
+template <int D_HEAD, int D_PAD, int K_STEPS>
+static __global__ void __launch_bounds__(128, 2) qv_attn_fa2_sol_kernel(
+    const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ Kbuf,
+    const __nv_bfloat16* __restrict__ Vbuf, __nv_bfloat16* O,
+    int S, int num_heads, int kv_heads, int causal, int qs, int ks, int vs);
 /* Forward declaration: identical linkage + signature to the definition below (both static,
  * same anonymous namespace) so no extern/static mismatch diagnostic can arise. */
 namespace {
@@ -675,6 +1028,23 @@ namespace {
 
 static dim3 grid_x(size_t n, int per_block = 256) {
     return dim3(static_cast<unsigned>((n + per_block - 1) / per_block));
+}
+
+/* FD-W31v dynamic per-call opt-out: FDIT_QWEN3VL_TE_LEGACY == "1" restores the legacy
+ * qv_gemm_bf16_kernel / qv_attn_kernel verbatim. Re-read EVERY call - never cached in a
+ * static bool. */
+static bool qv_te_use_legacy() {
+    const char* e = getenv("FDIT_QWEN3VL_TE_LEGACY");
+    return (e != nullptr) && (strcmp(e, "1") == 0);
+}
+
+/* Device SM major version, queried per call (never cached). */
+static int qv_sm_major() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return 0;
+    return major;
 }
 
 static void qv_launch_ln(const __nv_bfloat16* x, const __nv_bfloat16* w, const __nv_bfloat16* b,
@@ -696,6 +1066,17 @@ static void qv_launch_gemm(const __nv_bfloat16* A, const __nv_bfloat16* B,
                            const __nv_bfloat16* bias, const __nv_bfloat16* residual,
                            __nv_bfloat16* out, int M, int N, int K,
                            bool has_bias, bool has_res, cudaStream_t st) {
+    if (!qv_te_use_legacy() && qv_sm_major() >= 8) {
+        if (M <= 32) {
+            /* Small-M kernel: 4x grid parallelism along N for short prompts (S=6..32). */
+            qv_gemm_bf16_16x128_sol_kernel<<<dim3((N + 127) / 128, (M + 15) / 16), 128, 0, st>>>(
+                A, B, bias, residual, out, M, N, K, has_bias ? 1 : 0, has_res ? 1 : 0);
+        } else {
+            qv_gemm_bf16_64x128_sol_kernel<<<dim3((N + 127) / 128, (M + 63) / 64), 256, 0, st>>>(
+                A, B, bias, residual, out, M, N, K, has_bias ? 1 : 0, has_res ? 1 : 0);
+        }
+        return;
+    }
     dim3 grid((N + 31) / 32, (M + 31) / 32);
     qv_gemm_bf16_kernel<<<grid, dim3(32, 8), 0, st>>>(A, B, bias, residual, out, M, N, K,
                                                       has_bias ? 1 : 0, has_res ? 1 : 0);
@@ -719,6 +1100,17 @@ static void qv_launch_attn(const __nv_bfloat16* q, const __nv_bfloat16* k,
                            const __nv_bfloat16* v, __nv_bfloat16* o,
                            int S_, int heads, int kv_heads, int D, bool causal,
                            int qs, int ks, int vs, cudaStream_t st) {
+    if (!qv_te_use_legacy() && qv_sm_major() >= 8 && (D == kHeadDim || D == kVitHeadDim)) {
+        const dim3 grid((S_ + 63) / 64, heads);
+        if (D == kHeadDim) {
+            qv_attn_fa2_sol_kernel<128, 128, 8><<<grid, 128, 0, st>>>(
+                q, k, v, o, S_, heads, kv_heads, causal ? 1 : 0, qs, ks, vs);
+        } else {
+            qv_attn_fa2_sol_kernel<72, 80, 5><<<grid, 128, 0, st>>>(
+                q, k, v, o, S_, heads, kv_heads, causal ? 1 : 0, qs, ks, vs);
+        }
+        return;
+    }
     const size_t smem = (static_cast<size_t>(65) * D + 72u) * sizeof(float);
     qv_attn_kernel<<<dim3(S_, heads), 128, smem, st>>>(q, k, v, o, S_, heads, kv_heads, D,
                                                        causal ? 1 : 0, qs, ks, vs);
@@ -1531,6 +1923,322 @@ static __global__ void qv_attn_kernel(
         if (tid + nthr < D) O[(static_cast<size_t>(q_idx) * num_heads + head) * D + tid + nthr] = qv_f32_to_bf16_host(acc1 * inv);
     }
 }
+
+/* ============================================================================
+ * FD-W31v Speed-of-Light pure-PTX BF16 tensor-core FlashAttention-2 (sm >= 80).
+ * One block = 64 query rows x one head; block = 128 threads (4 warps x 16 query
+ * rows); Bc = 32 keys/tile. SMEM: sQ[64][D_PAD+8] + reused sKV[32][D_PAD+8]
+ * BF16 (<= 26.1 KB). Instantiated for <128,128,8> (LLM causal GQA 32Q/8KV)
+ * and <72,80,5> (ViT bidirectional 16Q/16KV). Explicit row strides qs/ks/vs
+ * (ViT passes qs=ks=vs=3456); GQA kv_head = head / (num_heads / kv_heads).
+ * Padded dims D_HEAD..D_PAD-1 are explicitly zeroed so the K_STEPS MMA sees
+ * exact zeros; FP32 scores are scaled by scale_log2 ONCE after the ks loop.
+ * ==========================================================================*/
+template <int D_HEAD, int D_PAD, int K_STEPS>
+static __global__ void __launch_bounds__(128, 2) qv_attn_fa2_sol_kernel(
+    const __nv_bfloat16* __restrict__ Q,
+    const __nv_bfloat16* __restrict__ Kbuf,
+    const __nv_bfloat16* __restrict__ Vbuf,
+    __nv_bfloat16* O,
+    int S, int num_heads, int kv_heads, int causal,
+    int qs, int ks, int vs)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __shared__ __align__(16) __nv_bfloat16 sQ[64][D_PAD + 8];
+    __shared__ __align__(16) __nv_bfloat16 sKV[32][D_PAD + 8];
+
+    const int q_block = blockIdx.x * 64;
+    const int head = blockIdx.y;
+    const int kv_head = head / (num_heads / kv_heads);
+    const int tid = threadIdx.x;                 /* 0..127 */
+    const int warp = tid >> 5;                   /* 0..3 -> query rows warp*16 .. warp*16+15 */
+    const int lane = tid & 31;
+    const int gid = lane >> 2;                   /* fragment row group 0..7 */
+    const int tig = lane & 3;                    /* thread-in-group id 0..3 */
+
+    /* ---- Phase 1: stage Q [64 rows x D_HEAD] as ONE uint4 (8 BF16) per idx over
+     * 64*(D_HEAD/8) chunks; explicitly zero padded cols D_HEAD..D_PAD-1. ---- */
+    {
+        const int nchunks = 64 * (D_HEAD / 8);
+        for (int idx = tid; idx < nchunks; idx += 128) {
+            const int r = idx / (D_HEAD / 8);
+            const int c = (idx % (D_HEAD / 8)) * 8;
+            const int gr = q_block + r;
+            __nv_bfloat16* dst = &sQ[r][c];
+            if (gr < S) {
+                *reinterpret_cast<uint4*>(dst) =
+                    *reinterpret_cast<const uint4*>(Q + static_cast<size_t>(gr) * qs + head * D_HEAD + c);
+            } else {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) dst[e] = __nv_bfloat16{0};
+            }
+        }
+        if (D_HEAD != D_PAD) {                   /* ViT D=72: zero cols 72..79 exactly */
+            for (int r = tid; r < 64; r += 128) {
+                #pragma unroll
+                for (int c = D_HEAD; c < D_PAD; ++c) sQ[r][c] = __nv_bfloat16{0};
+            }
+        }
+    }
+    __syncthreads();
+
+    /* Cooperative K/V tile load [32 rows x D_HEAD] into sKV (+ exact zero pad dims). */
+    const auto load_kv = [&](const __nv_bfloat16* src, int stride, int t0) {
+        const int nchunks = 32 * (D_HEAD / 8);
+        for (int idx = tid; idx < nchunks; idx += 128) {
+            const int r = idx / (D_HEAD / 8);
+            const int c = (idx % (D_HEAD / 8)) * 8;
+            const int gr = t0 + r;
+            __nv_bfloat16* dst = &sKV[r][c];
+            if (gr < S) {
+                *reinterpret_cast<uint4*>(dst) =
+                    *reinterpret_cast<const uint4*>(src + static_cast<size_t>(gr) * stride + kv_head * D_HEAD + c);
+            } else {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) dst[e] = __nv_bfloat16{0};
+            }
+        }
+        if (D_HEAD != D_PAD) {
+            for (int r = tid; r < 32; r += 128) {
+                #pragma unroll
+                for (int c = D_HEAD; c < D_PAD; ++c) sKV[r][c] = __nv_bfloat16{0};
+            }
+        }
+    };
+
+    float m_run[2] = {-1e30f, -1e30f};           /* running row max: rows gid / gid+8 of this warp band */
+    float l_run[2] = {0.0f, 0.0f};               /* running row softmax normalizer */
+    float oacc[D_PAD / 8][4];                    /* PV accumulator: one m16n8 tile per output dim octet */
+    #pragma unroll
+    for (int t = 0; t < D_PAD / 8; ++t) {
+        oacc[t][0] = 0.0f; oacc[t][1] = 0.0f; oacc[t][2] = 0.0f; oacc[t][3] = 0.0f;
+    }
+
+    const int kv_end = causal ? ((q_block + 64 < S) ? (q_block + 64) : S) : S;
+    const float scale_log2 = rsqrtf(static_cast<float>(D_HEAD)) * 1.4426950408889634f;
+    const unsigned full_mask = 0xffffffffu;
+
+    for (int t0 = 0; t0 < kv_end; t0 += 32) {
+        load_kv(Kbuf, ks, t0);
+        __syncthreads();
+
+        /* ---- Q @ K^T: per-warp [16 rows x 32 keys] via K_STEPS m16n8k16 MMAs ---- */
+        float s[4][4];                           /* [n-tile][c0..c3]: rows gid/gid+8, keys tig*2/+1 */
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            s[nt][0] = 0.0f; s[nt][1] = 0.0f; s[nt][2] = 0.0f; s[nt][3] = 0.0f;
+        }
+        #pragma unroll
+        for (int kk = 0; kk < K_STEPS; ++kk) {
+            const int kb = kk * 16;
+            uint32_t af[4], bf[4][2];
+            af[0] = *reinterpret_cast<const uint32_t*>(&sQ[warp * 16 + gid][kb + tig * 2]);
+            af[1] = *reinterpret_cast<const uint32_t*>(&sQ[warp * 16 + gid + 8][kb + tig * 2]);
+            af[2] = *reinterpret_cast<const uint32_t*>(&sQ[warp * 16 + gid][kb + tig * 2 + 8]);
+            af[3] = *reinterpret_cast<const uint32_t*>(&sQ[warp * 16 + gid + 8][kb + tig * 2 + 8]);
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                bf[nt][0] = *reinterpret_cast<const uint32_t*>(&sKV[nt * 8 + gid][kb + tig * 2]);
+                bf[nt][1] = *reinterpret_cast<const uint32_t*>(&sKV[nt * 8 + gid][kb + tig * 2 + 8]);
+            }
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(s[nt][0]), "+f"(s[nt][1]), "+f"(s[nt][2]), "+f"(s[nt][3])
+                    : "r"(af[0]), "r"(af[1]), "r"(af[2]), "r"(af[3]),
+                      "r"(bf[nt][0]), "r"(bf[nt][1]));
+            }
+        }
+        /* Scale FP32 scores ONCE after the ks loop (log2-domain for exp2f). */
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            s[nt][0] *= scale_log2; s[nt][1] *= scale_log2;
+            s[nt][2] *= scale_log2; s[nt][3] *= scale_log2;
+        }
+
+        /* Causal masking (k > row) + tail masking (k >= S); skipped on interior full tiles. */
+        const bool partial = (t0 + 32 > kv_end);
+        const bool diag = causal && (t0 + 31 > q_block);
+        if (partial || diag) {
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int ka = t0 + nt * 8 + tig * 2;
+                const int kb2 = ka + 1;
+                const int ra = q_block + warp * 16 + gid;
+                const int rb = ra + 8;
+                if (ka >= S || (causal && ka > ra)) s[nt][0] = -1e30f;
+                if (kb2 >= S || (causal && kb2 > ra)) s[nt][1] = -1e30f;
+                if (ka >= S || (causal && ka > rb)) s[nt][2] = -1e30f;
+                if (kb2 >= S || (causal && kb2 > rb)) s[nt][3] = -1e30f;
+            }
+        }
+
+        /* Online softmax update per row pair (butterfly reduce across the 4 lanes
+         * of each row group; shuffled results bound to const locals first). */
+        float tm_a = fmaxf(fmaxf(s[0][0], s[0][1]), fmaxf(fmaxf(s[1][0], s[1][1]),
+                       fmaxf(fmaxf(s[2][0], s[2][1]), fmaxf(s[3][0], s[3][1]))));
+        float tm_b = fmaxf(fmaxf(s[0][2], s[0][3]), fmaxf(fmaxf(s[1][2], s[1][3]),
+                       fmaxf(fmaxf(s[2][2], s[2][3]), fmaxf(s[3][2], s[3][3]))));
+        const float x1a = __shfl_xor_sync(full_mask, tm_a, 1);
+        tm_a = fmaxf(tm_a, x1a);
+        const float x2a = __shfl_xor_sync(full_mask, tm_a, 2);
+        tm_a = fmaxf(tm_a, x2a);
+        const float x1b = __shfl_xor_sync(full_mask, tm_b, 1);
+        tm_b = fmaxf(tm_b, x1b);
+        const float x2b = __shfl_xor_sync(full_mask, tm_b, 2);
+        tm_b = fmaxf(tm_b, x2b);
+
+        const float m_new_a = fmaxf(m_run[0], tm_a);
+        const float m_new_b = fmaxf(m_run[1], tm_b);
+        /* First/empty-tile guard: a dead running max contributes nothing, and a fully masked
+         * tile (m_new still -1e30) must yield p == 0 instead of exp2f(0) == 1. */
+        const float scale_old_a = (m_run[0] <= -1e29f) ? 0.0f : exp2f(m_run[0] - m_new_a);
+        const float scale_old_b = (m_run[1] <= -1e29f) ? 0.0f : exp2f(m_run[1] - m_new_b);
+        const bool dead_a = (m_new_a <= -1e29f);
+        const bool dead_b = (m_new_b <= -1e29f);
+        float ls_a = 0.0f, ls_b = 0.0f;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const float p0 = dead_a ? 0.0f : exp2f(s[nt][0] - m_new_a);
+            const float p1 = dead_a ? 0.0f : exp2f(s[nt][1] - m_new_a);
+            const float p2 = dead_b ? 0.0f : exp2f(s[nt][2] - m_new_b);
+            const float p3 = dead_b ? 0.0f : exp2f(s[nt][3] - m_new_b);
+            s[nt][0] = p0; s[nt][1] = p1; s[nt][2] = p2; s[nt][3] = p3;
+            ls_a += p0 + p1; ls_b += p2 + p3;
+        }
+        const float r1a = __shfl_xor_sync(full_mask, ls_a, 1);
+        ls_a += r1a;
+        const float r2a = __shfl_xor_sync(full_mask, ls_a, 2);
+        ls_a += r2a;
+        const float r1b = __shfl_xor_sync(full_mask, ls_b, 1);
+        ls_b += r1b;
+        const float r2b = __shfl_xor_sync(full_mask, ls_b, 2);
+        ls_b += r2b;
+
+        l_run[0] = l_run[0] * scale_old_a + ls_a;
+        l_run[1] = l_run[1] * scale_old_b + ls_b;
+        m_run[0] = m_new_a;
+        m_run[1] = m_new_b;
+        #pragma unroll
+        for (int t = 0; t < D_PAD / 8; ++t) {
+            oacc[t][0] *= scale_old_a; oacc[t][1] *= scale_old_a;
+            oacc[t][2] *= scale_old_b; oacc[t][3] *= scale_old_b;
+        }
+
+        /* CRITICAL BARRIER: all 4 warps finish reading K from sKV BEFORE V overwrites it. */
+        __syncthreads();
+
+        load_kv(Vbuf, vs, t0);
+        __syncthreads();
+
+        /* ---- P @ V: two k16 steps over the 32 keys; D_PAD/8 n8 output tiles ---- */
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            uint32_t af[4];
+            #pragma unroll
+            for (int half = 0; half < 4; ++half) {   /* [row gid / gid+8] x [key octet 2kk / 2kk+1] */
+                const int nt = (half & 2) ? (2 * kk + 1) : (2 * kk);
+                const int base = (half & 1) ? 2 : 0;   /* c0/c1 hold row gid, c2/c3 row gid+8 */
+                uint32_t p;
+                asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(p)
+                    : "f"(s[nt][base + 1]), "f"(s[nt][base]));
+                af[half] = p;
+            }
+            #pragma unroll
+            for (int t = 0; t < D_PAD / 8; ++t) {
+                const int c = t * 8 + gid;
+                const int r0 = kk * 16 + tig * 2;
+                uint32_t b0 = static_cast<uint32_t>(__bfloat16_as_ushort(sKV[r0][c])) |
+                              (static_cast<uint32_t>(__bfloat16_as_ushort(sKV[r0 + 1][c])) << 16);
+                uint32_t b1 = static_cast<uint32_t>(__bfloat16_as_ushort(sKV[r0 + 8][c])) |
+                              (static_cast<uint32_t>(__bfloat16_as_ushort(sKV[r0 + 9][c])) << 16);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(oacc[t][0]), "+f"(oacc[t][1]), "+f"(oacc[t][2]), "+f"(oacc[t][3])
+                    : "r"(af[0]), "r"(af[1]), "r"(af[2]), "r"(af[3]),
+                      "r"(b0), "r"(b1));
+            }
+        }
+        __syncthreads();   /* all warps done reading sKV before the next tile's K load */
+    }
+
+    /* ---- Epilogue: inv_l = (l > 0) ? 1/l : 0; write ONLY columns < D_HEAD ---- */
+    const float inv_a = (l_run[0] > 0.0f) ? (1.0f / l_run[0]) : 0.0f;
+    const float inv_b = (l_run[1] > 0.0f) ? (1.0f / l_run[1]) : 0.0f;
+    #pragma unroll
+    for (int t = 0; t < D_PAD / 8; ++t) {
+        const int col = t * 8 + tig * 2;
+        if (col >= D_HEAD) continue;              /* skips dt=9 cols 72..79 for D_HEAD=72 */
+        const int ra = q_block + warp * 16 + gid;
+        const int rb = ra + 8;
+        if (ra < S) {
+            if (col + 1 < D_HEAD) {
+                uint32_t p;
+                asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(p)
+                    : "f"(oacc[t][1] * inv_a), "f"(oacc[t][0] * inv_a));
+                *reinterpret_cast<uint32_t*>(O + (static_cast<size_t>(ra) * num_heads + head) * D_HEAD + col) = p;
+            } else {
+                O[(static_cast<size_t>(ra) * num_heads + head) * D_HEAD + col] =
+                    qv_f32_to_bf16_host(oacc[t][0] * inv_a);
+            }
+        }
+        if (rb < S) {
+            if (col + 1 < D_HEAD) {
+                uint32_t p;
+                asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(p)
+                    : "f"(oacc[t][3] * inv_b), "f"(oacc[t][2] * inv_b));
+                *reinterpret_cast<uint32_t*>(O + (static_cast<size_t>(rb) * num_heads + head) * D_HEAD + col) = p;
+            } else {
+                O[(static_cast<size_t>(rb) * num_heads + head) * D_HEAD + col] =
+                    qv_f32_to_bf16_host(oacc[t][2] * inv_b);
+            }
+        }
+    }
+#else
+    /* sm < 80 scalar fallback: naive online-softmax per query row (never runs on target). */
+    const int q_block = blockIdx.x * 64;
+    const int head = blockIdx.y;
+    const int kv_head = head / (num_heads / kv_heads);
+    const int tid = threadIdx.x;
+    const float inv_sqrt_d = rsqrtf(static_cast<float>(D_HEAD));
+    for (int r = tid; r < 64; r += 128) {
+        const int gr = q_block + r;
+        if (gr >= S) continue;
+        float acc[D_HEAD];
+        #pragma unroll
+        for (int d = 0; d < D_HEAD; ++d) acc[d] = 0.0f;
+        float m = -1e30f, l = 0.0f;
+        const int limit = causal ? ((gr + 1 < S) ? (gr + 1) : S) : S;
+        for (int t = 0; t < limit; ++t) {
+            float dot = 0.0f;
+            for (int d = 0; d < D_HEAD; ++d)
+                dot += qv_bf16_to_f32(Q[static_cast<size_t>(gr) * qs + head * D_HEAD + d]) *
+                       qv_bf16_to_f32(Kbuf[static_cast<size_t>(t) * ks + kv_head * D_HEAD + d]);
+            dot *= inv_sqrt_d;
+            const float mn = fmaxf(m, dot);
+            const float sc = expf(m - mn);
+            const float p = expf(dot - mn);
+            l = l * sc + p; m = mn;
+            for (int d = 0; d < D_HEAD; ++d)
+                acc[d] = acc[d] * sc + p * qv_bf16_to_f32(Vbuf[static_cast<size_t>(t) * vs + kv_head * D_HEAD + d]);
+        }
+        const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        for (int d = 0; d < D_HEAD; ++d)
+            O[(static_cast<size_t>(gr) * num_heads + head) * D_HEAD + d] = qv_f32_to_bf16_host(acc[d] * inv);
+    }
+#endif
+}
+
+/* Explicit instantiations: LLM D=128 causal GQA and ViT D=72 bidirectional. */
+template __global__ void qv_attn_fa2_sol_kernel<128, 128, 8>(
+    const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
+    int, int, int, int, int, int, int);
+template __global__ void qv_attn_fa2_sol_kernel<72, 80, 5>(
+    const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
+    int, int, int, int, int, int, int);
 
 /* ViT 2D split-half RoPE on fused qkv [S, 3*1152] (q|k|v). Per head (72 dims) NeoX split-half:
  * pair (t, t+36), t in [0,36); inv_freq[k] = 10000^(-2k/36), k in [0,18) per axis -- pairs t<18
