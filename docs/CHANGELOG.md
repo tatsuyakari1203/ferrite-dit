@@ -2,6 +2,14 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W29f — P0 Shared-Memory WAR Reduction Race Elimination (HEAD `9585292`)
+
+### Added
+- **FD-W29f (`9585292`) — P0 Shared-Memory WAR Reduction Race Elimination:** `cuda/src/fdit_depth_moge2.cu`, `cuda/src/fdit_alpha_decoder.cu`, `cuda/src/fdit_zimage.cu`, `cuda/src/fdit_optical_fingerprint.cu` + `cuda/tests/test_moge2_smem_war_determinism.cpp` — eliminates shared-memory Write-After-Read (WAR) data races in two-pass warp-block reductions where Warp 0 could overwrite slot `[0]` in pass 2 before other warps finished reading the pass-1 broadcast (causing ~1-in-20 full-image non-determinism on `sm_120`) via disjoint reduction slots: (1) `k_ln` uses disjoint unused `red[4..7]` for pass-2 variance reduction (**0 extra barriers**, **0 B** extra SMEM, `22` regs, **0 B** spills on BOTH `sm_80` and `sm_120`); `k_softmax` uses disjoint `red_sum[8]` in both register fast path and general SMEM path (**0 extra barriers**, `64` B SMEM, `32/40` regs, **0 B** spills on both arches); (2) `ad_row_softmax_f32_to_f16_kernel` uses disjoint `s_sum[8]` (**0 extra barriers**, `31/32` regs, `64` B SMEM, **0 B** spills on both arches); (3) `zi_ln_mod_bf16` uses disjoint `red_var[32]` (**0 extra barriers**, `18/28` regs, `256` B SMEM, **0 B** spills on both arches); (4) `fp_sum256` captures `red[0]` followed by `__syncthreads()` so back-to-back `fp_sum256` calls in `fp_candidate_k` cannot race — ALL **`0 B`** stack frame / spill stores / spill loads on BOTH `sm_80` and `sm_120`; `-Wall -Wextra -Werror` clean, zero public C ABI changes.
+
+### Verified
+- FD-W29f live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): `cuda/tests/test_moge2_smem_war_determinism.cpp` **53/53** PASS (200/200 bit-exact `k_ln` launches at `T=1370, D=384`, `max_abs=3.337e-7` vs CPU FP64 + 40/40 consecutive live `592x592` MoGe-2 inferences after 256 MiB VRAM poison/free with 0 differing bits on depth, normal, and mask, 0 NaN/Inf, **0 B** VRAM leak across 3 create/infer/destroy cycles); multi-mode determinism stress against rebuilt `libferrite_dit.so` (**385/385** exact dynamic exports): **180/180** live `592x592` MoGe-2 inferences across all 6 modes (default, W29E_OFF, W29D_OFF, W29C_OFF, GEMM_TF32, ATTN_TF32 × 30 iters each) → **0 differing bits** (`0/174` diffs).
+
 ## Wave FD-W29e — MoGe-2 Sub-20ms Algebraic Level-4 Contraction Pack (HEAD `9a9181c`)
 
 ### Added
