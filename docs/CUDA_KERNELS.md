@@ -230,3 +230,39 @@ Speed-of-light kernels in `cuda/src/fdit_color_wheels.cu` (exact ABI preserved, 
 ## Wave FD-W30s — Fused Planar-SMEM Speed-of-Light Pore Graft & Cofb OKLab (`f70ad2b`)
 
 Fused planar-SMEM speed-of-light kernels in `cuda/src/fdit_pore_graft.cu` (exact ABI preserved, exact **4/4** C exports, dynamic per-call `FDIT_PORE_GRAFT_LEGACY=0/1/2` dispatch): parallel 4-warp half-LUT fill (`pg_k_fill_luts_sol`) hoisted for gate=0 & gate=1; fused Lab-diff + dual-radius horizontal blur (`pg_k_b1_lab_h_dual_sol`, 1x Lab/px) + TH=64 fused vertical blur & delta combine (`pg_k_b1_v_delta_fused_sol`, **48 regs** sm_120); fused absdiff+meso_h (gate=0), fused vertical meso+delta_eff, fused RGB-diff+sigma_pore_h + fused vertical pore blur+composite (kills intermediate LABD/LFD/D_meso DRAM round-trips); SFU sRGB/cbrt/exp2 + aligned float4 `cf_k_mix_sol`. Live RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2): **0 B** stack/spills on ALL **9** `*_sol` kernels on both arches; golden PASS **1,361/1,361**; `test_pore_graft_sol` **2,810/2,810** SoL PASS, **0 B** VRAM leak; interleaved ABBA @ `6240x4160` (26MP): gate=1 prot=1 **42.846/29.184 -> 20.191 ms** (**1.445×** prev / **2.122×** legacy), gate=1 prot=0 **41.870/28.222 -> 19.945 ms** (**1.415×** prev / **2.099×** legacy), gate=0 prot=1 **17.019/12.745 -> 9.388 ms** (**1.358×** prev / **1.813×** legacy).
+
+## Wave FD-W31e — Speed-of-Light Shared Tetrahedral Simplex Spatial LUT (`8db62a9`)
+
+Speed-of-light kernels in `cuda/src/fdit_spatial_lut.cu` (exact ABI preserved): shared pre-scaled tetrahedral simplex across unrolled K=1..4 LUTs + single-read masks + `__ldg` + 3-op MUFU `__powf` + non-restrict in-place + host zero-effect D2D fast path. Live RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2): **0 B** stack/spills on both arches; golden PASS; `test_spatial_lut_sol` **576/576** combos **0 fails** (worst **1.37e-6** leg / **1.55e-6** vs FP64 ref), **0 B** VRAM leak; golden **3.026 -> 2.818 ms** (**1.074×**); interleaved ABBA @ `6240x4160` (26MP): K=4 **1.05×**, K=1 **1.01×**.
+
+## Wave FD-W31d — Speed-of-Light Cached CIE CMF Table MUFU White Balance (`1ed2c79`)
+
+Speed-of-light kernels in `cuda/src/fdit_white_balance.cu` (exact ABI preserved): cached 471-sample host CIE CMF / lam^-5 table eliminating **8,478** host transcendentals per call + **23–28 reg** (**-42%**) MUFU `__expf`/`__logf` + `__fdividef` kernel. Live RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2): **0 B** stack/spills on both arches; golden PASS; `test_white_balance_sol` **1,162/1,162** SoL PASS, **0 B** VRAM leak; interleaved ABBA @ `6240x4160` (26MP): **4/4** win at **100%** GDDR7 roofline (**1.609–1.867 ms**).
+
+## Wave FD-W31c — Speed-of-Light Split Composed-SMEM RGB + MUFU Chroma Tone Curve (`92c28d5`)
+
+Speed-of-light kernels in `cuda/src/fdit_tone_curve.cu` (exact ABI preserved): split **12 KiB** composed-SMEM RGB vec kernel (**0** `powf`) + **4 KiB** MUFU `__powf` chroma kernel + host D2D fast path. Live RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2): **0 B** stack/spills on both arches; golden PASS **178/178**; `test_tone_curve_sol` **28,957/28,957** SoL PASS (**1.630 vs 1.780 ms** = **1.092×**), **0 B** VRAM leak; interleaved ABBA @ `6240x4160` (26MP): **1.03×–1.07×** (**99%** GDDR7 roofline).
+
+## Wave FD-W31b — Speed-of-Light 4 KiB Interleaved Float4 SMEM LUT HSL Selective (`deedf3e`)
+
+Speed-of-light kernels in `cuda/src/fdit_hsl_selective.cu` (exact ABI preserved): **4 KiB** interleaved `float4` SMEM LUT + 1024-block grid-stride eliminating cmem warp replay (**30–34 regs** sm_120). Live RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2): **0 B** stack/spills on both arches; golden PASS; `test_hsl_selective_sol` **428/428** SoL PASS, **0 B** VRAM leak; interleaved ABBA @ `6240x4160` (26MP): moderate sRGB **8.032 -> 2.616 ms** (**3.070×**), hue sRGB **7.351 -> 2.844 ms** (**2.584×**), extreme **4.102 -> 2.900 ms** (**1.414×**).
+
+## Wave FD-W31a — Speed-of-Light Full-Occupancy SFU + Halley + Horner Gamut Highlight Recovery (`9c1e7f3`)
+
+Speed-of-light kernels in `cuda/src/fdit_highlight_recovery.cu` (exact ABI preserved): 1-px/thread full occupancy (**32/27 regs** sm_80/sm_120), SFU + Halley OKLab, Horner gamut probes, host D2D fast path. Live RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2): **0 B** stack/spills on both arches; golden PASS; `test_highlight_recovery_sol` **442/442** SoL PASS, **0 B** VRAM leak; interleaved ABBA @ `6240x4160` (26MP): **1.23×–1.36×** speedup (**3.599 -> 2.661 ms**, **2.499 -> 2.034 ms**).
+
+## Wave FD-W30z — Speed-of-Light 9,476 B L-Only SMEM + Norelief Flat Crystal Grade (`580ab37`)
+
+Speed-of-light kernels in `cuda/src/fdit_crystal_grade.cu` (exact ABI preserved): 32x16 **9,476 B** L-only SMEM + `sSpat[17]` + dedicated norelief flat kernel + early protect skip + MUFU `__expf`/`__logf` + Horner (**34/40 regs** sm_120). Live RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2): **0 B** stack/spills on both arches; golden PASS; `test_crystal_grade_sol` **414/414** SoL PASS, **0 B** VRAM leak; interleaved ABBA @ `6240x4160` (26MP): relief=0 flat **9.680 -> 2.801 ms** (**3.456×**), protect-50% **9.712 -> 4.781 ms** (**2.031×**), r=4 **9.635 -> 7.418 ms** (**1.299×**), r=8 **19.538 -> 15.234 ms** (**1.283×**).
+
+## Wave FD-W30y — Speed-of-Light Two-Tier Early Sparse Bypass Dodge/Burn V2 (`ff59e83`)
+
+Speed-of-light kernels in `cuda/src/fdit_dodge_burn_v2.cu` (exact ABI preserved): 2-tier early sparse bypass skipping skin/guard/metal loads when `dev==bev==0 && k_toe<=0` (**31/30 regs** sm_80/sm_120). Live RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2): **0 B** stack/spills on both arches; golden PASS; `test_dodge_burn_v2_sol` **496/496** SoL PASS, **0 B** VRAM leak; interleaved ABBA @ `6240x4160` (26MP): sparse bypass **2.956 -> 2.359 ms** (**1.253×**), default masked **3.341 -> 3.138 ms** (**1.065×**), nomask **1.613 ms** (at the **1.611 ms** D2D roofline).
+
+## Wave FD-W30x — Speed-of-Light Full-Occupancy SFU + Halley + Horner Editorial Grade (`5535886`)
+
+Speed-of-light kernels in `cuda/src/fdit_editorial_grade.cu` (exact ABI preserved): 1-px/thread full occupancy (**26/28 regs** sm_80/sm_120), SFU + Halley OKLab + Horner gamut probes. Live RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2): **0 B** stack/spills on both arches; golden PASS; `test_editorial_grade_sol` **411/411** SoL PASS, **0 B** VRAM leak; interleaved ABBA @ `6240x4160` (26MP): **1.45×–1.56×** speedup (**3.739 -> 2.403 ms**).
+
+## Wave FD-W30w — Speed-of-Light SFU + Halley OKLab Skin Harmonize (-97.4% SMEM) (`3091450`)
+
+Speed-of-light kernels in `cuda/src/fdit_skin_harmonize.cu` (exact ABI preserved): SFU + Halley OKLab with **-97.4%** SMEM (**640 B**). Live RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2): **0 B** stack/spills on both arches; golden PASS **94/94**; `test_skin_harmonize_sol` **132/132** SoL PASS, **0 B** VRAM leak; interleaved ABBA @ `6240x4160` (26MP): **1.44×–2.78×** speedup (apply in-place sparse **1.853 -> 0.666 ms**).
