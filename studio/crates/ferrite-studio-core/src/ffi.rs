@@ -4279,6 +4279,9 @@ pub struct EngineCapabilities {
     pub has_minimax_h3: bool,
     #[serde(default)]
     pub has_z_image: bool,
+    /// Wave FD-W33d: the attached library exports the `fdit_ideogram46_*` engine group.
+    #[serde(default)]
+    pub has_ideogram46: bool,
     #[serde(default)]
     pub has_depth: bool,
     #[serde(default)]
@@ -4310,6 +4313,7 @@ impl EngineCapabilities {
             has_seedvr2: false,
             has_minimax_h3: false,
             has_z_image: false,
+            has_ideogram46: false,
             has_depth: false,
             has_ben3: false,
             nvfp4_hw_supported: None,
@@ -6866,7 +6870,8 @@ impl DynamicEngine {
                         || ben3.is_some()
                         || photo_color_optics.is_some()
                         || halo_cranial_axis.is_some()
-                        || qwen21_stack.is_some();
+                        || qwen21_stack.is_some()
+                        || ido46.is_some();
                     let caps = EngineCapabilities {
                         engine_mode: if any_group {
                             EngineMode::Cuda
@@ -6894,6 +6899,7 @@ impl DynamicEngine {
                         has_seedvr2: seedvr2.is_some(),
                         has_minimax_h3: minimax_h3.is_some(),
                         has_z_image: zimage.is_some(),
+                        has_ideogram46: ido46.is_some(),
                         has_depth: depth.is_some(),
                         has_ben3: ben3.is_some(),
                         nvfp4_hw_supported: nvfp4_hw,
@@ -7017,6 +7023,18 @@ impl DynamicEngine {
         self.raw32_vae_decode
             .as_ref()
             .ok_or(FfiError::MissingCapability("raw32_vae_decode"))
+    }
+
+    /// Wave FD-W33d clean alias for [`DynamicEngine::ideogram46`] — the Ideogram 4.6 Dev engine
+    /// symbol group (12 `FDIT_API` exports from fdit_ideogram46.h).
+    pub fn ideogram46_symbols(&self) -> Result<&Ideogram46Symbols, FfiError> {
+        self.ideogram46()
+    }
+
+    /// Wave FD-W33d clean alias for [`DynamicEngine::raw32_vae_decode`] — the
+    /// `fdit_flux2_vae_decode_raw32_hann_rgb8` export used by the Ideogram 4.6 VAE phase.
+    pub fn flux2_vae_decode_raw32(&self) -> Result<&Raw32VaeDecodeSymbols, FfiError> {
+        self.raw32_vae_decode()
     }
 
     pub fn qwen3_te(&self) -> Result<&Qwen3TeSymbols, FfiError> {

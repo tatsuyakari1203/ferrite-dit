@@ -9,6 +9,7 @@
 pub mod cuda_rt;
 pub mod color_grade;
 pub mod ffi;
+pub mod ideogram46;
 pub mod lens_match;
 pub mod pipeline;
 pub mod prompt_cache;
@@ -49,6 +50,14 @@ pub use crate::qwen21_sculpt::{
     OpticalSculptPreset, QWEN21_MAX_REFS, Qwen21ControlInput, Qwen21ModelPaths, Qwen21RefImage,
     Qwen21RunParams, Qwen21Tokenizer, apply_optical_sculpt_rgb_f32,
     optical_sculpt_config_for_preset, run_qwen21_pipeline_rgb_f32,
+};
+
+/// Wave FD-W33d safe RAII wrappers over the native Zero-Python Ideogram 4.6 Dev stack
+/// (defined in [`crate::ideogram46`]).
+pub use crate::ideogram46::{
+    IDEGRAM46_MIN_DIM, IDEGRAM46_TAP_LAYERS, Ideogram46ModelPaths, ideogram46_snapback_rgb8,
+    resolve_ideogram46_te, resolve_ideogram46_tokenizer, resolve_ideogram46_vae,
+    run_ideogram46_pipeline_rgb_f32,
 };
 
 /// Wave FD-W25f safe RAII wrappers over the V8 skin-blotch evening & ROI chain-lock / protect-mask
@@ -440,6 +449,15 @@ fn classify_model_asset(path: &Path) -> Option<(&'static str, Option<&'static st
             if name.contains("vae") { "seedvr2_vae" } else { "seedvr2" },
             Some("seedvr2-7b-sharp"),
         ))
+    } else if name.contains("ideogram46")
+        || name.contains("ideogram-4.6")
+        || name.contains("ideogram_46")
+    {
+        // Ideogram 4.6 Dev assets split into the dedicated VAE slot vs the DiT checkpoint.
+        Some((
+            if name.contains("vae") { "ideogram46_vae" } else { "ideogram46_dit" },
+            Some("ideogram-4.6-dev"),
+        ))
     } else if name.contains("fun_ctrl")
         || name.contains("fun_controlnet")
         || name.contains("qwen21")
@@ -528,6 +546,11 @@ struct ServiceState {
     seq_counter: u64,
     shot_store: ShotStore,
     aux_paths: AuxPaths,
+    /// Ideogram 4.6 Dev VAE checkpoint (`ideogram46_vae_bf16.safetensors`, Wave FD-W33d). Kept
+    /// beside `aux_paths` because the shared `pipeline::AuxPaths` DTO is owned by the server /
+    /// Tauri crates and cannot grow this field in-place; resolved through
+    /// [`resolve_ideogram46_vae`] with the `FERRITE_DIT_IDEOGRAM46_VAE` env fallback.
+    ideogram46_vae_path: Option<String>,
 }
 
 impl Drop for ServiceState {
@@ -656,6 +679,11 @@ fn builtin_models() -> Vec<ModelDescriptor> {
     ]
 }
 
+// NOTE (Wave FD-W33d): `ideogram-4.6-dev` is NOT a static built-in preset — like `z-image-turbo`,
+// it is appended to the live catalog by [`StudioService::with_engine_and_cache_bytes`] /
+// [`StudioService::attach_library`] whenever the attached library exports the `fdit_ideogram46_*`
+// capability group (see [`ideogram46_model_descriptor`]), keeping the offline catalog stable.
+
 /// Z-Image Turbo catalog entry (Wave FD-W7b): appended to the model catalog whenever the
 /// attached `ferrite_dit` library exports the `fdit_zimage_*` capability group, keeping the
 /// offline built-in catalog at the six historical presets while still registering Z-Image
@@ -672,6 +700,27 @@ fn zimage_model_descriptor() -> ModelDescriptor {
         min_recommended_px: None,
         arch: "z-image".into(),
         supports_kv_ref: false,
+        local_path: None,
+        registered: false,
+    }
+}
+
+/// Ideogram 4.6 Dev catalog entry (Wave FD-W33d): appended to the model catalog whenever the
+/// attached `ferrite_dit` library exports the `fdit_ideogram46_*` capability group — mirrors the
+/// `qwen-image-2.1` preset cleanly (Apache-2.0, 12 V4_6_TURBO_12 Euler steps, INT8 ConvRot
+/// quantization, Qwen3-VL-8B TE, dedicated raw-32ch Ideogram 4.6 VAE).
+pub fn ideogram46_model_descriptor() -> ModelDescriptor {
+    ModelDescriptor {
+        id: "ideogram-4.6-dev".into(),
+        label: "Ideogram 4.6 Dev · Apache-2.0".into(),
+        license: "Apache-2.0".into(),
+        default_quant: "int8".into(),
+        default_steps: 12,
+        default_width: 1024,
+        default_height: 1024,
+        min_recommended_px: None,
+        arch: "ideogram46".into(),
+        supports_kv_ref: true,
         local_path: None,
         registered: false,
     }
@@ -702,6 +751,10 @@ impl StudioService {
         if engine.capabilities().has_z_image {
             models.push(zimage_model_descriptor());
         }
+        // Register Ideogram 4.6 Dev in the model catalog only when the live library exports it.
+        if engine.capabilities().has_ideogram46 {
+            models.push(ideogram46_model_descriptor());
+        }
         Self {
             state: Mutex::new(ServiceState {
                 gpu_session: GpuSession::default(),
@@ -712,6 +765,7 @@ impl StudioService {
                 seq_counter: 0,
                 shot_store: ShotStore::default_sized(),
                 aux_paths: AuxPaths::default(),
+                ideogram46_vae_path: None,
             }),
         }
     }
@@ -733,6 +787,13 @@ impl StudioService {
             && !st.models.iter().any(|m| m.id == "z-image-turbo")
         {
             st.models.push(zimage_model_descriptor());
+        }
+        // Register Ideogram 4.6 Dev when the newly attached library exports the `fdit_ideogram46_*`
+        // capability group (idempotent: never duplicates an existing entry).
+        if st.engine.capabilities().has_ideogram46
+            && !st.models.iter().any(|m| m.id == "ideogram-4.6-dev")
+        {
+            st.models.push(ideogram46_model_descriptor());
         }
         st.engine.capabilities().clone()
     }
@@ -1006,6 +1067,7 @@ impl StudioService {
             prompt_cache,
             tokenizer,
             aux_paths,
+            ideogram46_vae_path,
             shot_store,
             ..
         } = &mut *st;
@@ -1134,6 +1196,87 @@ impl StudioService {
                 height: Some(height),
                 sha256: Some(sha256),
             })
+        }
+
+        // ---- Ideogram 4.6 Dev routing: native Zero-Python E2E pipeline (Wave FD-W33d) ----------
+        if recipe.model == "ideogram-4.6-dev" || model_arch == "ideogram46" {
+            // Smart VRAM auto-eviction: free every resident handle so the sequential TE -> DiT -> VAE
+            // phase lifecycle never co-resides with other engines on 12-16 GB GPUs.
+            gpu_session.unload_all(engine);
+            // Fail closed when any required Ideogram 4.6 asset is unregistered / unresolvable.
+            let vae_path = resolve_ideogram46_vae(ideogram46_vae_path.as_deref()).ok_or_else(|| {
+                ServiceError::MissingAsset("ideogram-4.6-dev VAE checkpoint".to_string())
+            })?;
+            let te_path = resolve_ideogram46_te(aux_paths.resolve_qwen21_te().as_deref()).ok_or_else(|| {
+                ServiceError::MissingAsset("ideogram-4.6-dev text encoder checkpoint".to_string())
+            })?;
+            let tokenizer_dir =
+                resolve_ideogram46_tokenizer(aux_paths.resolve_qwen21_tokenizer().as_deref())
+                    .ok_or_else(|| {
+                        ServiceError::MissingAsset("ideogram-4.6-dev tokenizer directory".to_string())
+                    })?;
+            // Pipeline dims must be >= 256 and multiples of 16; round down defensively.
+            let width = (recipe.width / 16) * 16;
+            let height = (recipe.height / 16) * 16;
+            if width < crate::ideogram46::IDEGRAM46_MIN_DIM
+                || height < crate::ideogram46::IDEGRAM46_MIN_DIM
+            {
+                return Err(ServiceError::InvalidRequest(
+                    "ideogram-4.6-dev output dims must be at least 256x256".into(),
+                ));
+            }
+            let steps = i32::try_from(recipe.steps.clamp(1, 100))
+                .map_err(|_| ServiceError::InvalidRequest("steps overflow".to_string()))?;
+            let paths = Ideogram46ModelPaths {
+                dit: std::path::PathBuf::from(&dit_path),
+                te: std::path::PathBuf::from(&te_path),
+                vae: std::path::PathBuf::from(&vae_path),
+                tokenizer_dir: std::path::PathBuf::from(&tokenizer_dir),
+            };
+            let started = Instant::now();
+            let linear = run_ideogram46_pipeline_rgb_f32(
+                engine,
+                &paths,
+                width,
+                height,
+                steps,
+                recipe.seed,
+                &recipe.prompt,
+            )
+            .map_err(ServiceError::Engine)?;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let rgb8 = shot_store::f32_linear_to_srgb_rgb8(&linear, width, height)
+                .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+            let sha256 = crate::shot_store::sha256_hex(&rgb8);
+            let preview_png_b64 = pipeline::preview_png_b64(&rgb8, width, height)?;
+            let shot = StoredShot::new(
+                shot_id.clone(),
+                width,
+                height,
+                Some(linear.clone()),
+                rgb8.clone(),
+                recipe.clone(),
+                pipeline::now_unix_ms(),
+            );
+            shot_store.insert(shot);
+            return Ok(GenerateResponse {
+                id: shot_id,
+                engine_mode: caps.engine_mode,
+                prompt_cache_hit: false,
+                elapsed_ms: Some(elapsed_ms),
+                te_elapsed_ms: None,
+                recipe,
+                darkroom,
+                prompt_cache: prompt_cache.stats(),
+                message: format!(
+                    "Live CUDA Ideogram 4.6 Dev pipeline complete in {:.1} ms.",
+                    elapsed_ms
+                ),
+                preview_png_b64: Some(preview_png_b64),
+                width: Some(width),
+                height: Some(height),
+                sha256: Some(sha256),
+            });
         }
 
         // ---- Z-Image Turbo routing: native fdit_zimage S3-DiT branch (Wave FD-W7b) -------------
@@ -1843,6 +1986,18 @@ impl StudioService {
         st.aux_paths.clone()
     }
 
+    /// Registered Ideogram 4.6 Dev VAE checkpoint path (Wave FD-W33d), or `None` when unset.
+    pub fn ideogram46_vae_path(&self) -> Option<String> {
+        let st = self.state.lock().expect("studio state poisoned");
+        st.ideogram46_vae_path.clone()
+    }
+
+    /// Register / override the Ideogram 4.6 Dev VAE checkpoint path (Wave FD-W33d).
+    pub fn register_ideogram46_vae_path(&self, path: String) {
+        let mut st = self.state.lock().expect("studio state poisoned");
+        st.ideogram46_vae_path = Some(path);
+    }
+
     /// Register/override auxiliary asset paths from a partial patch; returns the merged [`AuxPaths`].
     pub fn register_aux_paths(&self, patch: AuxPathsPatch) -> AuxPaths {
         let mut st = self
@@ -2156,6 +2311,7 @@ impl StudioService {
                 "qwen21_vae" => st.aux_paths.qwen21_vae_path = Some(path_str.clone()),
                 "qwen21_te" => st.aux_paths.qwen21_te_path = Some(path_str.clone()),
                 "qwen21_fun_ctrl" => st.aux_paths.qwen21_fun_ctrl_path = Some(path_str.clone()),
+                "ideogram46_vae" => st.ideogram46_vae_path = Some(path_str.clone()),
                 "seedvr2" => register_scanned_model(
                     &mut st.models,
                     builtin_id.unwrap_or("seedvr2-7b-sharp"),
@@ -2164,6 +2320,11 @@ impl StudioService {
                 "qwen21_dit" => register_scanned_model(
                     &mut st.models,
                     builtin_id.unwrap_or("qwen-image-2.1"),
+                    path_str.clone(),
+                ),
+                "ideogram46_dit" => register_scanned_model(
+                    &mut st.models,
+                    builtin_id.unwrap_or("ideogram-4.6-dev"),
                     path_str.clone(),
                 ),
                 _ => {

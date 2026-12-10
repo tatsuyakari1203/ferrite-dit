@@ -373,6 +373,7 @@ export const DEFAULT_MODELS: ModelDescriptor[] = [
   { id: 'seedvr2-7b-sharp', label: 'SeedVR2 7B-sharp', license: 'Apache-2.0', default_quant: 'convrot_int8', default_steps: 1, default_width: 1024, default_height: 1024, min_recommended_px: null, arch: 'seedvr2', supports_kv_ref: false, local_path: null, registered: false },
   { id: 'minimax-h3', label: 'MiniMax H3 · 4 MP', license: 'Community', default_quant: 'w4a8', default_steps: 6, default_width: 2048, default_height: 2048, min_recommended_px: MINIMAX_H3_MIN_PIXELS, arch: 'h3', supports_kv_ref: false, local_path: null, registered: false },
   { id: 'qwen-image-2.1', label: 'Qwen-Image 2.1 · Apache-2.0', license: 'Apache-2.0', default_quant: 'bf16', default_steps: 20, default_width: 1024, default_height: 1024, min_recommended_px: null, arch: 'qwen21', supports_kv_ref: true, local_path: null, registered: false },
+  { id: 'ideogram-4.6-dev', label: 'Ideogram 4.6 Dev · Apache-2.0', license: 'Apache-2.0', default_quant: 'int8', default_steps: 12, default_width: 1024, default_height: 1024, min_recommended_px: null, arch: 'ideogram46', supports_kv_ref: true, local_path: null, registered: false },
 ];
 
 export function createDefaultRecipe(): FerriteRecipe {
@@ -738,6 +739,8 @@ export interface AuxPaths {
   qwen21_vae_path: string | null;
   qwen21_tokenizer_path: string | null;
   qwen21_fun_ctrl_path: string | null;
+  /** Ideogram 4.6 Dev VAE checkpoint (`ideogram46_vae_bf16.safetensors`, Wave FD-W33d). */
+  ideogram46_vae_path: string | null;
 }
 
 /** Partial patch applied on top of live AuxPaths (`POST /v1/models/aux`). */
@@ -753,6 +756,8 @@ export interface AuxPathsPatch {
   qwen21_vae_path?: string | null;
   qwen21_tokenizer_path?: string | null;
   qwen21_fun_ctrl_path?: string | null;
+  /** Ideogram 4.6 Dev VAE checkpoint override (Wave FD-W33d). */
+  ideogram46_vae_path?: string | null;
 }
 
 /** Tauri embedded loopback server info (`get_local_server_info` IPC command). */

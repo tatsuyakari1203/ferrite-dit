@@ -20,6 +20,7 @@ const AUX_FIELDS: { key: keyof AuxPaths; label: string }[] = [
   { key: 'qwen21_vae_path', label: 'Qwen-Image-2.1 VAE' },
   { key: 'qwen21_tokenizer_path', label: 'Qwen-Image-2.1 Tokenizer' },
   { key: 'qwen21_fun_ctrl_path', label: 'Qwen-Image-2.1 Fun-Control' },
+  { key: 'ideogram46_vae_path', label: 'Ideogram 4.6 VAE' },
 ];
 
 /** One-click model folder auto-scanner + auxiliary asset paths panel. */
