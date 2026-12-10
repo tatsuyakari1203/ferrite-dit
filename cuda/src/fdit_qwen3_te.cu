@@ -482,6 +482,88 @@ static __device__ __forceinline__ void q3_mma_m16n8k16_bf16(
 #endif
 }
 
+/* ---- FD-W32j Zero-Materialization Pure-PTX W8A16 FP8 GEMM SoL helpers ---- */
+
+/* Register-only lossless FP8x2 -> BF16x2 helper. NaN handling is the CALLER's job (the SWAR
+ * mask in q3_fp8x4_to_bf16x4 zeroes every E4M3FN NaN lane before this runs), so the duplicate
+ * per-byte NaN if() is stripped here; every finite E4M3FN value converts losslessly into BF16. */
+static __device__ __forceinline__ uint32_t q3_fp8x2_to_bf16x2(uint16_t pair) {
+    __nv_fp8x2_storage_t st = static_cast<__nv_fp8x2_storage_t>(pair);
+    __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2(st, __NV_E4M3);
+    __half2 hh;
+    memcpy(&hh, &h2, sizeof(hh));
+    float2 f2 = __half22float2(hh);
+    __nv_bfloat162 bf2 = __float22bfloat162_rn(f2);
+    uint32_t out;
+    memcpy(&out, &bf2, sizeof(out));
+    return out;
+}
+
+/* Four packed E4M3FN bytes (p0 = bytes 0..1, p1 = bytes 2..3) -> four BF16 values (o0/o1 each
+ * hold two BF16 lanes). The 4B SWAR NaN mask zeroes every lane whose magnitude bits are all
+ * ones (E4M3FN NaN 0x7F/0xFF -> +0.0, exact parity with q3_fp8_e4m3_to_f32): z marks NaN lanes
+ * with zero bytes, y = z | 0x80.. keeps every byte >= 128 so the per-byte subtract never borrows
+ * across a byte boundary, and f flags each NaN byte. Remaining lanes convert losslessly through
+ * cvt.rn.f16x2.e4m3x2 inside q3_fp8x2_to_bf16x2. */
+static __device__ __forceinline__ void q3_fp8x4_to_bf16x4(
+    uint16_t p0, uint16_t p1, uint32_t* o0, uint32_t* o1) {
+    uint32_t w = static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+    uint32_t z = (w & 0x7F7F7F7Fu) ^ 0x7F7F7F7Fu;        /* zero bytes mark NaN lanes */
+    uint32_t y = z | 0x80808080u;                        /* borrow-free per-byte flag base */
+    uint32_t f = (~(y - 0x01010101u)) & y & 0x80808080u; /* 0x80 per NaN byte */
+    w &= ~((f >> 7) * 255u);                             /* SWAR NaN mask -> +0.0 lanes */
+    *o0 = q3_fp8x2_to_bf16x2(static_cast<uint16_t>(w & 0xFFFFu));
+    *o1 = q3_fp8x2_to_bf16x2(static_cast<uint16_t>(w >> 16));
+}
+
+/* cp.async.cg 16B global->shared issue (src_bytes < 16 zero-fills the remainder), group commit
+ * and wait_group-1 helpers for the two-stage SoL GEMM pipelines (sm_80+). */
+static __device__ __forceinline__ void q3_cp_async_cg_16(
+    void* smem_dst, const void* gmem_src, uint32_t src_bytes) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    if (src_bytes == 16u) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                     :: "r"(s), "l"(gmem_src));
+    } else {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                     :: "r"(s), "l"(gmem_src), "r"(src_bytes));
+    }
+#else
+    (void)smem_dst; (void)gmem_src; (void)src_bytes;
+#endif
+}
+
+static __device__ __forceinline__ void q3_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n");
+#endif
+}
+
+static __device__ __forceinline__ void q3_cp_async_wait1() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_group 1;\n");
+#endif
+}
+
+/* Pure-PTX mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 (in-place FP32 accumulate).
+ * Safe scalar #else fallback keeps sm < 80 compiles clean (host never dispatches there). */
+static __device__ __forceinline__ void q3_mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
 /* ---- 1. Vectorized RMSNorm & Fused Residual-Add + RMSNorm ---- */
 
 __global__ void q3_rmsnorm_bf16_kernel(
@@ -1419,6 +1501,316 @@ struct EmbedSpec {
 
 } /* anonymous namespace */
 
+/* ---- FD-W32j Zero-Materialization Pure-PTX W8A16 FP8 GEMM SoL kernels (file scope!) ---- */
+
+/* Clean 2D-grid SoL FP8 dequantizer: grid ((K/16+255)/256, N), 256 threads. Each thread owns one
+ * 16-byte K-group of one weight row (zero 64-bit divisions anywhere): ONE uint4 load is split into
+ * four lo/hi byte pairs, each converted by the q3_fp8x4_to_bf16x4 SWAR NaN mask + cvt.f16x2, then
+ * a single FP32 scale-and-repack writes the two output uint4s (fp8->bf16 is lossless, so the
+ * rounding parity with the legacy elementwise path is exact). */
+static __global__ void q3_dequant_fp8_to_bf16_sol_kernel(
+    const uint8_t* __restrict__ w_fp8,
+    const float* __restrict__ row_scales, /* nullable -> use scalar_scale */
+    float scalar_scale,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int32_t N,
+    int32_t K)
+{
+    const int32_t r = static_cast<int32_t>(blockIdx.y);
+    const int32_t g = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (r >= N || g >= (K >> 4)) return;
+    const float sc = (row_scales != nullptr) ? row_scales[r] : scalar_scale;
+
+    const uint4 raw = *reinterpret_cast<const uint4*>(
+        w_fp8 + static_cast<int64_t>(r) * K + static_cast<int64_t>(g) * 16);
+
+    auto scale_pair = [sc](uint32_t u) -> uint32_t {
+        __nv_bfloat162 h; memcpy(&h, &u, 4);   /* lossless: finite E4M3FN fits BF16 exactly */
+        float2 f = __bfloat1622float2(h);
+        __nv_bfloat162 b = __floats2bfloat162_rn(f.x * sc, f.y * sc);
+        uint32_t o; memcpy(&o, &b, 4);
+        return o;
+    };
+    uint32_t o0, o1, o2, o3, o4, o5, o6, o7;
+    q3_fp8x4_to_bf16x4(static_cast<uint16_t>(raw.x & 0xFFFFu), static_cast<uint16_t>(raw.x >> 16), &o0, &o1);
+    q3_fp8x4_to_bf16x4(static_cast<uint16_t>(raw.y & 0xFFFFu), static_cast<uint16_t>(raw.y >> 16), &o2, &o3);
+    q3_fp8x4_to_bf16x4(static_cast<uint16_t>(raw.z & 0xFFFFu), static_cast<uint16_t>(raw.z >> 16), &o4, &o5);
+    q3_fp8x4_to_bf16x4(static_cast<uint16_t>(raw.w & 0xFFFFu), static_cast<uint16_t>(raw.w >> 16), &o6, &o7);
+
+    uint4* dst = reinterpret_cast<uint4*>(
+        out_bf16 + static_cast<int64_t>(r) * K + static_cast<int64_t>(g) * 16);
+    dst[0] = make_uint4(scale_pair(o0), scale_pair(o1), scale_pair(o2), scale_pair(o3));
+    dst[1] = make_uint4(scale_pair(o4), scale_pair(o5), scale_pair(o6), scale_pair(o7));
+}
+
+/* Small-M Zero-Materialization W8A16 GEMM (M <= 32): BM=16, BN=64, BK=64, 128 threads =
+ * 4 warps; each warp owns a 16x16 strip (2 N-tiles of m16n8k16 = only 8 FP32 accumulators).
+ * Two-stage cp.async pipeline: sA[2][16][72] BF16 + sB[2][64][80] uint8 = 14,848 B, every tile
+ * moved by cp.async.cg 16B chunks (src-size zero-fill pads rows r >= M). Reads raw FP8 weights
+ * directly (1 B/weight), converts via the q3_fp8x4_to_bf16x4 SWAR NaN mask + cvt.f16x2 and
+ * scales ONCE in the FP32 epilogue. */
+static __global__ void __launch_bounds__(128, 4)
+q3_fp8_gemm_bf16_smallm_sol_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ row_scales,
+    float scalar_scale,
+    __nv_bfloat16* __restrict__ out,
+    int M, int N, int K)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __shared__ __align__(16) __nv_bfloat16 sA[2][16][72];
+    __shared__ __align__(16) uint8_t sB[2][64][80];
+    const int tid = threadIdx.x;
+    const int m0 = blockIdx.y * 16;
+    const int n0 = blockIdx.x * 64;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;              /* fragment group id 0..7 */
+    const int t = (lane & 3) << 1;        /* fragment column offset 0,2,4,6 */
+
+    /* One cp.async.cg stage: A [16 x 64] BF16 = one 16B chunk per thread (zero-filled when the
+     * global row is past M) + W [64 x 64] uint8 = two 16B chunks per thread. */
+    auto load_stage = [&](int kstep, int buf) {
+        const int r = tid >> 3, c = (tid & 7) * 8;
+        const int gr = m0 + r;
+        q3_cp_async_cg_16(&sA[buf][r][c],
+                          (gr < M) ? (A + static_cast<size_t>(gr) * K + kstep + c) : A,
+                          (gr < M) ? 16u : 0u);
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int idx = tid + h * 128;
+            const int wr = idx >> 2, wc = (idx & 3) * 16;   /* 16 bytes per chunk! */
+            q3_cp_async_cg_16(&sB[buf][wr][wc],
+                              W + static_cast<size_t>(n0 + wr) * K + kstep + wc, 16u);
+        }
+    };
+
+    load_stage(0, 0);
+    q3_cp_async_commit();
+
+    float acc[2][4];
+    #pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
+    }
+
+    for (int kstep = 0; kstep < K; kstep += 64) {
+        const int buf = (kstep >> 6) & 1;
+        if (kstep + 64 < K) load_stage(kstep + 64, buf ^ 1);
+        q3_cp_async_commit();                 /* one group in flight keeps wait_group 1 honest */
+        q3_cp_async_wait1();                  /* current stage fully landed */
+        __syncthreads();
+
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {          /* four k16 steps inside BK=64 */
+            const int kb = kk * 16;
+            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sA[buf][g][kb + t]);
+            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sA[buf][g + 8][kb + t]);
+            uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sA[buf][g][kb + t + 8]);
+            uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sA[buf][g + 8][kb + t + 8]);
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int rb = warp * 16 + nt * 8 + g;
+                uint32_t b0, b1;
+                q3_fp8x4_to_bf16x4(   /* ONE call: pairs kb+t and kb+t+8 -> b0/b1 fragments */
+                    *reinterpret_cast<const uint16_t*>(&sB[buf][rb][kb + t]),
+                    *reinterpret_cast<const uint16_t*>(&sB[buf][rb][kb + t + 8]), &b0, &b1);
+                q3_mma_m16n8k16_bf16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
+                                     a0, a1, a2, a3, b0, b1);
+            }
+        }
+        __syncthreads();   /* every warp done reading this stage before it is refilled */
+    }
+
+    /* FP32 epilogue: scale ONCE by row_scales[n] / scalar_scale and pack to BF16. */
+    #pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int col = n0 + warp * 16 + nt * 8 + t;
+        const float sc_lo = row_scales ? row_scales[col] : scalar_scale;
+        const float sc_hi = row_scales ? row_scales[col + 1] : scalar_scale;
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int grow = m0 + g + half * 8;
+            if (grow >= M || col >= N) continue;
+            out[static_cast<size_t>(grow) * N + col] = __float2bfloat16_rn(acc[nt][half * 2] * sc_lo);
+            if (col + 1 < N) {
+                out[static_cast<size_t>(grow) * N + col + 1] = __float2bfloat16_rn(acc[nt][half * 2 + 1] * sc_hi);
+            }
+        }
+    }
+#else
+    (void)A; (void)W; (void)row_scales; (void)scalar_scale; (void)out; (void)M; (void)N; (void)K;
+#endif
+}
+
+/* Large-M Zero-Materialization W8A16 GEMM (32 < M <= 256 or K % 64 != 0): BM=128, BN=64, BK=32,
+ * 128 threads = 4 warps in a 2x2 warp grid; each warp owns 64x32 (4 M-tiles x 4 N-tiles of
+ * m16n8k16 = 64 FP32 accumulators, zero spills). Two-stage cp.async pipeline: sA[2][128][40]
+ * BF16 (20,480 B) + sB[2][64][48] uint8 (6,144 B) = 26,624 B (the 48-byte row stride keeps every
+ * sB row 16B-aligned for cp.async.cg), every tile moved by cp.async.cg
+ * 16B chunks (src-size zero-fill pads rows r >= M). Same raw-FP8 read via the q3_fp8x4_to_bf16x4
+ * SWAR NaN mask + cvt.f16x2 and a single FP32 epilogue scaling. */
+static __global__ void __launch_bounds__(128, 2)
+q3_fp8_gemm_bf16_128x64_sol_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ row_scales,
+    float scalar_scale,
+    __nv_bfloat16* __restrict__ out,
+    int M, int N, int K)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __shared__ __align__(16) __nv_bfloat16 sA[2][128][40];
+    __shared__ __align__(16) uint8_t sB[2][64][48];
+    const int tid = threadIdx.x;
+    const int m0 = blockIdx.y * 128;
+    const int n0 = blockIdx.x * 64;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = warp >> 1;                 /* warp row band (64 rows)   */
+    const int wn = warp & 1;                  /* warp col band (32 cols)   */
+    const int g = lane >> 2;                  /* fragment group id 0..7 */
+    const int t = (lane & 3) << 1;            /* fragment column offset 0,2,4,6 */
+
+    float acc[4][4][4];                       /* [m-tile][n-tile][c0..c3] = 64 FP32 acc */
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            acc[mi][ni][0] = 0.0f; acc[mi][ni][1] = 0.0f; acc[mi][ni][2] = 0.0f; acc[mi][ni][3] = 0.0f;
+        }
+
+    /* One cp.async.cg stage: A [128 x 32] BF16 = four 16B chunks per thread (zero-filled when the
+     * global row is past M) + W [64 x 32] uint8 = two 16B chunks per thread. */
+    auto load_stage = [&](int kstep, int buf) {
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const int idx = tid + h * 128;
+            const int r = idx >> 2, c = (idx & 3) * 8;
+            const int gr = m0 + r;
+            q3_cp_async_cg_16(&sA[buf][r][c],
+                              (gr < M) ? (A + static_cast<size_t>(gr) * K + kstep + c) : A,
+                              (gr < M) ? 16u : 0u);
+        }
+        {
+            const int wr = tid >> 1, wc = (tid & 1) * 16;   /* 16 bytes per chunk! */
+            q3_cp_async_cg_16(&sB[buf][wr][wc],
+                              W + static_cast<size_t>(n0 + wr) * K + kstep + wc, 16u);
+        }
+    };
+
+    load_stage(0, 0);
+    q3_cp_async_commit();
+
+    for (int kstep = 0; kstep < K; kstep += 32) {
+        const int buf = (kstep >> 5) & 1;
+        if (kstep + 32 < K) load_stage(kstep + 32, buf ^ 1);
+        q3_cp_async_commit();                 /* one group in flight keeps wait_group 1 honest */
+        q3_cp_async_wait1();                  /* current stage fully landed */
+        __syncthreads();
+
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {          /* two k16 steps inside BK=32 */
+            const int kb = kk * 16;
+            uint32_t bf[4][2];                    /* hoisted: only the B fragments stay live */
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int rb = wn * 32 + ni * 8 + g;
+                q3_fp8x4_to_bf16x4(   /* ONE call per ni: pairs kb+t and kb+t+8 -> bf[ni] */
+                    *reinterpret_cast<const uint16_t*>(&sB[buf][rb][kb + t]),
+                    *reinterpret_cast<const uint16_t*>(&sB[buf][rb][kb + t + 8]),
+                    &bf[ni][0], &bf[ni][1]);
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {      /* a0..a3 loaded per mi: cuts live regs ~126->~100 */
+                const int rb = wm * 64 + mi * 16;
+                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sA[buf][rb + g][kb + t]);
+                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sA[buf][rb + g + 8][kb + t]);
+                uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sA[buf][rb + g][kb + t + 8]);
+                uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sA[buf][rb + g + 8][kb + t + 8]);
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni)
+                    q3_mma_m16n8k16_bf16(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
+                                         a0, a1, a2, a3,
+                                         bf[ni][0], bf[ni][1]);
+            }
+        }
+        __syncthreads();   /* every warp done reading this stage before it is refilled */
+    }
+
+    /* FP32 epilogue: scale ONCE by row_scales[n] / scalar_scale and pack to BF16. */
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int col = n0 + wn * 32 + ni * 8 + t;
+            const float sc_lo = row_scales ? row_scales[col] : scalar_scale;
+            const float sc_hi = row_scales ? row_scales[col + 1] : scalar_scale;
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int grow = m0 + wm * 64 + mi * 16 + g + half * 8;
+                if (grow >= M || col >= N) continue;
+                out[static_cast<size_t>(grow) * N + col] = __float2bfloat16_rn(acc[mi][ni][half * 2] * sc_lo);
+                if (col + 1 < N) {
+                    out[static_cast<size_t>(grow) * N + col + 1] = __float2bfloat16_rn(acc[mi][ni][half * 2 + 1] * sc_hi);
+                }
+            }
+        }
+    }
+#else
+    (void)A; (void)W; (void)row_scales; (void)scalar_scale; (void)out; (void)M; (void)N; (void)K;
+#endif
+}
+
+/* Clean 2D-grid SoL bias add: grid (ceil((N/8)/256), M), 256 threads, uint4 vectorized.
+ * Kills the legacy kernel's per-element 64-bit integer division. */
+static __global__ void q3_add_bias_bf16_sol_kernel(
+    __nv_bfloat16* __restrict__ y,
+    const __nv_bfloat16* __restrict__ bias,
+    int32_t N)
+{
+    const int32_t row = static_cast<int32_t>(blockIdx.y);
+    const int32_t c = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+    const int32_t n8 = N >> 3;
+    if (c >= n8) return;
+    const int64_t idx = static_cast<int64_t>(row) * n8 + c;
+    uint4* yp = reinterpret_cast<uint4*>(y);
+    const uint4* bp = reinterpret_cast<const uint4*>(bias);
+    uint4 yv = yp[idx];
+    uint4 bv = bp[c];
+    float2 y0 = q3_unpack_bf16x2(yv.x), b0 = q3_unpack_bf16x2(bv.x);
+    float2 y1 = q3_unpack_bf16x2(yv.y), b1 = q3_unpack_bf16x2(bv.y);
+    float2 y2 = q3_unpack_bf16x2(yv.z), b2 = q3_unpack_bf16x2(bv.z);
+    float2 y3 = q3_unpack_bf16x2(yv.w), b3 = q3_unpack_bf16x2(bv.w);
+    yp[idx] = make_uint4(
+        q3_pack_bf16x2(y0.x + b0.x, y0.y + b0.y),
+        q3_pack_bf16x2(y1.x + b1.x, y1.y + b1.y),
+        q3_pack_bf16x2(y2.x + b2.x, y2.y + b2.y),
+        q3_pack_bf16x2(y3.x + b3.x, y3.y + b3.y));
+}
+
+/* Clean 2D-grid SoL extract-layer packer: grid (ceil((H/8)/256), M), 256 threads, uint4.
+ * Kills the legacy kernel's per-element 64-bit integer division. */
+static __global__ void q3_pack_extract_layer_bf16_sol_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out,
+    int32_t H,
+    int32_t num_extract,
+    int32_t slot)
+{
+    const int32_t row = static_cast<int32_t>(blockIdx.y);
+    const int32_t c = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+    const int32_t h8 = H >> 3;
+    if (c >= h8) return;
+    const int64_t src_idx = static_cast<int64_t>(row) * h8 + c;
+    const uint4* srcp = reinterpret_cast<const uint4*>(x);
+    uint4* dstp = reinterpret_cast<uint4*>(out);
+    dstp[static_cast<int64_t>(row) * (h8 * num_extract) + h8 * slot + c] = srcp[src_idx];
+}
+
 struct fdit_qwen3_te {
     fdit::MappedFile mmap_file;
     uint64_t data_base_off = 0;
@@ -1479,6 +1871,7 @@ struct fdit_qwen3_te {
     std::vector<uint8_t> h_embed_stage;
     std::vector<float>   h_pos_stage;
     bool                 is_vl = false;
+    int32_t              sol_sm_major = -1;   /* FD-W32j cached device SM major (-1 = not yet queried) */
 };
 
 namespace {
@@ -2221,6 +2614,11 @@ static inline cudaError_t run_linear_gemm(
 {
     cudaError_t ce = cudaSuccess;
     const bool hw_fp4 = (te->info.native_nvfp4_hw != 0);
+    /* FD-W32j dynamic per-call opt-out: re-read getenv EVERY invocation - never cached in a
+     * static bool - so FDIT_QWEN3_TE_SOL_LEGACY=1 rolls back to the legacy dequant + cuBLASLt
+     * path seamlessly in-process for honest ABBA benchmarking. */
+    const char* sol_legacy_env = getenv("FDIT_QWEN3_TE_SOL_LEGACY");
+    const bool sol_legacy = (sol_legacy_env != nullptr && strcmp(sol_legacy_env, "1") == 0);
 
     if (s.fmt == FDIT_TE_DTYPE_NVFP4) {
         const uint8_t* qw = layer_dev + s.off_w;
@@ -2257,12 +2655,49 @@ static inline cudaError_t run_linear_gemm(
     } else if (s.fmt == FDIT_TE_DTYPE_FP8) {
         const uint8_t* wf = layer_dev + s.off_w;
         const float* rs = s.has_row_scale ? reinterpret_cast<const float*>(layer_dev + s.off_s) : nullptr;
-        const int64_t total_g = static_cast<int64_t>(s.N) * (s.K >> 4);
-        int32_t grid = static_cast<int32_t>(std::min<int64_t>((total_g + 255) / 256, 4096));
-        q3_dequant_fp8_to_bf16_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
-            wf, rs, s.scalar_scale, te->d_w_deq, s.N, s.K);
-        ce = fdit_bf16_gemm_bf16(te->lt, x_bf16, te->d_w_deq, out_bf16,
-                                 te->d_lt_ws, kLtWsBytes, M, s.N, s.K, stream);
+        if (te->sol_sm_major < 0) {   /* cache device SM major ONCE per te (never per linear!) */
+            int dev = 0, maj = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+                te->sol_sm_major = maj;
+            } else {
+                te->sol_sm_major = 0;
+            }
+        }
+        const bool vec_ok = ((reinterpret_cast<uintptr_t>(x_bf16) & 15u) == 0u &&
+                             (reinterpret_cast<uintptr_t>(wf) & 15u) == 0u &&
+                             (reinterpret_cast<uintptr_t>(out_bf16) & 15u) == 0u);
+        if (!sol_legacy && te->sol_sm_major >= 8 && vec_ok && (s.K & 31) == 0 && (s.N & 63) == 0) {
+            if (M <= 32 && (s.K & 63) == 0) {
+                q3_fp8_gemm_bf16_smallm_sol_kernel<<<dim3(static_cast<uint32_t>(s.N / 64),
+                    static_cast<uint32_t>((M + 15) / 16)), 128, 0, stream>>>(
+                    x_bf16, wf, rs, s.scalar_scale, out_bf16, M, s.N, s.K);
+                ce = cudaGetLastError();   /* never skip the has_bias epilogue below! */
+            } else if (M <= 256) {
+                q3_fp8_gemm_bf16_128x64_sol_kernel<<<dim3(static_cast<uint32_t>(s.N / 64),
+                    static_cast<uint32_t>((M + 127) / 128)), 128, 0, stream>>>(
+                    x_bf16, wf, rs, s.scalar_scale, out_bf16, M, s.N, s.K);
+                ce = cudaGetLastError();   /* never skip the has_bias epilogue below! */
+            } else {
+                /* Large-M: zero-division 2D SoL dequantizer + cuBLASLt beats the legacy path. */
+                const int32_t gx = static_cast<int32_t>((s.K / 16 + 255) / 256);
+                q3_dequant_fp8_to_bf16_sol_kernel<<<dim3(static_cast<uint32_t>(gx),
+                    static_cast<uint32_t>(s.N)), 256, 0, stream>>>(
+                    wf, rs, s.scalar_scale, te->d_w_deq, s.N, s.K);
+                ce = cudaGetLastError();
+                if (ce == cudaSuccess) {
+                    ce = fdit_bf16_gemm_bf16(te->lt, x_bf16, te->d_w_deq, out_bf16,
+                                             te->d_lt_ws, kLtWsBytes, M, s.N, s.K, stream);
+                }
+            }
+        } else {
+            const int64_t total_g = static_cast<int64_t>(s.N) * (s.K >> 4);
+            int32_t grid = static_cast<int32_t>(std::min<int64_t>((total_g + 255) / 256, 4096));
+            q3_dequant_fp8_to_bf16_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
+                wf, rs, s.scalar_scale, te->d_w_deq, s.N, s.K);
+            ce = fdit_bf16_gemm_bf16(te->lt, x_bf16, te->d_w_deq, out_bf16,
+                                     te->d_lt_ws, kLtWsBytes, M, s.N, s.K, stream);
+        }
     } else if (s.fmt == FDIT_TE_DTYPE_W4A8) {
         if (s.convrot) {
             if (!i8_convrot_ready) {
@@ -2305,10 +2740,18 @@ static inline cudaError_t run_linear_gemm(
     if (ce != cudaSuccess) return ce;
 
     if (s.has_bias) {
-        int64_t tot8 = static_cast<int64_t>(M) * (s.N >> 3);
-        int32_t bg = static_cast<int32_t>(std::min<int64_t>((tot8 + 255) / 256, 4096));
-        q3_add_bias_bf16_kernel<<<static_cast<uint32_t>(bg), 256, 0, stream>>>(
-            out_bf16, reinterpret_cast<const __nv_bfloat16*>(layer_dev + s.off_bias), M, s.N);
+        const __nv_bfloat16* bias_p = reinterpret_cast<const __nv_bfloat16*>(layer_dev + s.off_bias);
+        if (!sol_legacy && (reinterpret_cast<uintptr_t>(out_bf16) & 15u) == 0u &&
+            (reinterpret_cast<uintptr_t>(bias_p) & 15u) == 0u && (s.N & 7) == 0) {
+            const uint32_t gx = static_cast<uint32_t>(((s.N >> 3) + 255) / 256);
+            q3_add_bias_bf16_sol_kernel<<<dim3(gx, static_cast<uint32_t>(M)), 256, 0, stream>>>(
+                out_bf16, bias_p, s.N);
+        } else {
+            int64_t tot8 = static_cast<int64_t>(M) * (s.N >> 3);
+            int32_t bg = static_cast<int32_t>(std::min<int64_t>((tot8 + 255) / 256, 4096));
+            q3_add_bias_bf16_kernel<<<static_cast<uint32_t>(bg), 256, 0, stream>>>(
+                out_bf16, bias_p, M, s.N);
+        }
     }
     return cudaGetLastError();
 }
@@ -2324,10 +2767,21 @@ static inline void pack_matching_extracts(
     const int32_t K = te->info.num_extract;
     const int64_t tot8 = static_cast<int64_t>(M) * (H >> 3);
     const uint32_t grid = static_cast<uint32_t>(std::min<int64_t>((tot8 + 255) / 256, 4096));
+    const char* sol_legacy_env = getenv("FDIT_QWEN3_TE_SOL_LEGACY");
+    const bool sol_legacy = (sol_legacy_env != nullptr && strcmp(sol_legacy_env, "1") == 0);
+    const bool vec_ok = !sol_legacy &&
+                        ((reinterpret_cast<uintptr_t>(te->d_x) & 15u) == 0u &&
+                         (reinterpret_cast<uintptr_t>(d_out) & 15u) == 0u && (H & 7) == 0);
     for (int32_t slot = 0; slot < K; ++slot) {
         if (te->extract_layers[slot] == hidden_state_idx) {
-            q3_pack_extract_layer_bf16_kernel<<<grid, 256, 0, stream>>>(
-                te->d_x, d_out, M, H, K, slot);
+            if (vec_ok) {
+                const uint32_t gx = static_cast<uint32_t>(((H >> 3) + 255) / 256);
+                q3_pack_extract_layer_bf16_sol_kernel<<<dim3(gx, static_cast<uint32_t>(M)), 256, 0, stream>>>(
+                    te->d_x, d_out, H, K, slot);
+            } else {
+                q3_pack_extract_layer_bf16_kernel<<<grid, 256, 0, stream>>>(
+                    te->d_x, d_out, M, H, K, slot);
+            }
         }
     }
 }
