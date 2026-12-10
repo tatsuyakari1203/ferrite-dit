@@ -2758,6 +2758,18 @@ static inline bool fdit_optical_v4_use_legacy() {
     return (env != nullptr && env[0] == '1' && env[1] == '\0');
 }
 
+/* [Wave FD-W31y] Dynamic per-call opt-out of the Speed-of-Light MKS2021 path.
+ * Read on EVERY launch_mks2021_internal call (NEVER cached in a static bool):
+ * FDIT_MKS2021_LEGACY=1 routes to the verbatim legacy v4_mks_* kernels; anything
+ * else uses the SoL path (SMEM-cached Magic weights + fused 2D Sharp/AR kernel).
+ * The workspace layout from fdit_resize_mks2021_ws_bytes is IDENTICAL for both
+ * paths so caller-supplied d_ws works seamlessly and CUDA Graph capture/replay
+ * stays 100% zero-allocation. */
+static inline bool v4_mks_use_legacy() {
+    const char* env = std::getenv("FDIT_MKS2021_LEGACY");
+    return (env != nullptr && env[0] == '1' && env[1] == '\0');
+}
+
 FDIT_DEV float v4_clamp01(float v) {
     if (!isfinite(v)) return (v > 0.0f) ? 1.0f : 0.0f;
     return fminf(fmaxf(v, 0.0f), 1.0f);
@@ -3096,6 +3108,367 @@ __global__ static void v4_copy_clamp01_rgb_kernel(
     if (i < n3) dst[i] = v4_clamp01(src[i]);
 }
 
+/* [Wave FD-W31y] Vectorized float4 identity copy (in_w==out_w && in_h==out_h).
+ * Requires 16-byte aligned src/dst (checked by launch_mks2021_internal); the
+ * trailing n3 % 4 scalars are handled by threads [n4, n4+rem) of the same grid. */
+__global__ static void v4_copy_clamp01_rgb4_kernel(
+    const float* __restrict__ src, float* __restrict__ dst, size_t n3)
+{
+    const size_t n4 = n3 >> 2;
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        const float4 v = reinterpret_cast<const float4*>(src)[i];
+        float4 o;
+        o.x = v4_clamp01(v.x);
+        o.y = v4_clamp01(v.y);
+        o.z = v4_clamp01(v.z);
+        o.w = v4_clamp01(v.w);
+        reinterpret_cast<float4*>(dst)[i] = o;
+    } else {
+        const size_t j = (n4 << 2) + (i - n4);
+        if (j < n3) dst[j] = v4_clamp01(src[j]);
+    }
+}
+
+/* ---- Stage 7b: Speed-of-Light MKS2021 Kernels (Wave FD-W31y) ---- */
+
+/* [Wave FD-W31y] SoL vertical Magic Kernel resize: dim3(32,8). Each ty row is one
+ * output row; the 32 threads across x share the EXACT same vertical Magic weights
+ * cached in SMEM (sW[8][32], sK0[8], sK1[8] computed by tx < n_taps) so
+ * v4_magic_weight is NOT recomputed 32x per warp. When n_taps > 32 (extreme
+ * downscale, ratio up to 64 -> up to ~192 taps) the kernel falls back cleanly to
+ * inline weight computation inside the tap loop. Every thread reaches the block-wide
+ * __syncthreads() BEFORE any early return. */
+__global__ static void v4_mks_vert_sol_kernel(
+    const float* __restrict__ src, int32_t W, int32_t H_in,
+    float* __restrict__ dst, int32_t H_out)
+{
+    const int32_t tx = threadIdx.x;
+    const int32_t ty = threadIdx.y;
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * 32 + tx;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * 8 + ty;
+
+    const float ratio = static_cast<float>(H_in) / static_cast<float>(H_out);
+    const float fs = fmaxf(1.0f, ratio);
+    const float inv_fs = 1.0f / fs;
+    const float cy = (static_cast<float>(y) + 0.5f) * ratio - 0.5f;
+    const float rad = 1.5f * fs;
+    const int32_t k0 = static_cast<int32_t>(floorf(cy - rad));
+    const int32_t k1 = static_cast<int32_t>(ceilf(cy + rad));
+    float w_lo = 0.0f, w_hi = 0.0f;
+    for (int32_t k = k0; k < 0; ++k) {
+        w_lo += v4_magic_weight((static_cast<float>(k) - cy) * inv_fs);
+    }
+    for (int32_t k = H_in; k <= k1; ++k) {
+        w_hi += v4_magic_weight((static_cast<float>(k) - cy) * inv_fs);
+    }
+    const int32_t c0 = max(k0, 0);
+    const int32_t c1 = min(k1, H_in - 1);
+
+    __shared__ float sW[8][32];
+    __shared__ int32_t sK0[8];
+    __shared__ int32_t sK1[8];
+    if (y < H_out && (c1 - c0 + 1) <= 32 && tx < (c1 - c0 + 1)) {
+        const int32_t k = c0 + tx;
+        float wk = v4_magic_weight((static_cast<float>(k) - cy) * inv_fs);
+        if (k == 0) wk += w_lo;
+        if (k == H_in - 1) wk += w_hi;
+        sW[ty][tx] = wk;
+    }
+    if (tx == 0) { sK0[ty] = c0; sK1[ty] = c1; }
+    __syncthreads();   /* block-wide sync: NO thread returns before this point */
+
+    if (x >= W || y >= H_out) return;
+
+    float r = 0.0f, g = 0.0f, b = 0.0f, ws = 0.0f;
+    const int32_t nc = sK1[ty] - sK0[ty] + 1;
+    if (nc <= 32) {
+        /* SMEM-cached weights: bit-identical to the legacy inline computation. */
+        for (int32_t t = 0; t < nc; ++t) {
+            const float wk = sW[ty][t];
+            if (wk > 0.0f) {
+                const size_t p3 = (static_cast<size_t>(sK0[ty] + t) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+                r = fmaf(wk, v4_clamp01(__ldg(&src[p3 + 0u])), r);
+                g = fmaf(wk, v4_clamp01(__ldg(&src[p3 + 1u])), g);
+                b = fmaf(wk, v4_clamp01(__ldg(&src[p3 + 2u])), b);
+                ws += wk;
+            }
+        }
+    } else {
+        /* Extreme downscale fallback: recompute weights inline (legacy math). */
+        for (int32_t k = sK0[ty]; k <= sK1[ty]; ++k) {
+            float wk = v4_magic_weight((static_cast<float>(k) - cy) * inv_fs);
+            if (k == 0) wk += w_lo;
+            if (k == H_in - 1) wk += w_hi;
+            if (wk > 0.0f) {
+                const size_t p3 = (static_cast<size_t>(k) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+                r = fmaf(wk, v4_clamp01(__ldg(&src[p3 + 0u])), r);
+                g = fmaf(wk, v4_clamp01(__ldg(&src[p3 + 1u])), g);
+                b = fmaf(wk, v4_clamp01(__ldg(&src[p3 + 2u])), b);
+                ws += wk;
+            }
+        }
+    }
+    const float inv = (ws > 1e-8f) ? (1.0f / ws) : 1.0f;
+    const size_t d3 = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+    dst[d3 + 0u] = r * inv;
+    dst[d3 + 1u] = g * inv;
+    dst[d3 + 2u] = b * inv;
+}
+
+/* [Wave FD-W31y] SoL horizontal Magic Kernel resize: dim3(32,8). Each ty row is one
+ * full warp, so the block-row input span [k0_min .. k1_max] is warp-reduced over
+ * VALID x only and staged in SMEM (sRow[8][256][3] = 24,576 B) with coalesced warp
+ * loads whenever the span fits (<= 256 RGB pixels per row); extreme downscale spans
+ * > 256 px fall back cleanly to __ldg. NO thread returns before __syncthreads(). */
+__global__ static void v4_mks_horiz_sol_kernel(
+    const float* __restrict__ src, int32_t W_in, int32_t H,
+    float* __restrict__ dst, int32_t W_out)
+{
+    const int32_t tx = threadIdx.x;
+    const int32_t ty = threadIdx.y;
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * 32 + tx;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * 8 + ty;
+
+    const float ratio = static_cast<float>(W_in) / static_cast<float>(W_out);
+    const float fs = fmaxf(1.0f, ratio);
+    const float inv_fs = 1.0f / fs;
+    const float cx = (static_cast<float>(x) + 0.5f) * ratio - 0.5f;
+    const float rad = 1.5f * fs;
+    const int32_t k0 = static_cast<int32_t>(floorf(cx - rad));
+    const int32_t k1 = static_cast<int32_t>(ceilf(cx + rad));
+
+    /* Warp-reduce the block-row span over valid threads only (blockDim.x == 32,
+     * so every ty row is exactly one warp -> uniform span decision per row). */
+    const bool xv = (x < W_out && y < H);
+    int32_t wmin = xv ? k0 : 2147483647;                 /* INT32_MAX literal */
+    int32_t wmax = xv ? k1 : (-2147483647 - 1);          /* INT32_MIN literal */
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        wmin = min(wmin, __shfl_xor_sync(0xFFFFFFFFu, wmin, off));
+        wmax = max(wmax, __shfl_xor_sync(0xFFFFFFFFu, wmax, off));
+    }
+
+    __shared__ float sRow[8][256][3];
+    const int32_t slo = max(wmin, 0);
+    const int32_t shi = min(wmax, W_in - 1);
+    /* int64 span length: fully-invalid warp rows (y >= H) reduce to
+     * [INT_MAX .. INT_MIN] which must NOT overflow nor stage an OOB row. */
+    const int64_t slen64 = static_cast<int64_t>(shi) - static_cast<int64_t>(slo) + 1;
+    const bool staged = (y < H && slen64 > 0 && slen64 <= 256);
+    const int32_t slen = static_cast<int32_t>(slen64);
+    if (staged) {
+        for (int32_t t = tx; t < slen; t += 32) {
+            const size_t p3 = (static_cast<size_t>(y) * static_cast<size_t>(W_in) + static_cast<size_t>(slo + t)) * 3u;
+            sRow[ty][t][0] = v4_clamp01(__ldg(&src[p3 + 0u]));
+            sRow[ty][t][1] = v4_clamp01(__ldg(&src[p3 + 1u]));
+            sRow[ty][t][2] = v4_clamp01(__ldg(&src[p3 + 2u]));
+        }
+    }
+    __syncthreads();   /* block-wide sync: NO thread returns before this point */
+
+    if (!xv) return;
+
+    float w_lo = 0.0f, w_hi = 0.0f;
+    for (int32_t k = k0; k < 0; ++k) {
+        w_lo += v4_magic_weight((static_cast<float>(k) - cx) * inv_fs);
+    }
+    for (int32_t k = W_in; k <= k1; ++k) {
+        w_hi += v4_magic_weight((static_cast<float>(k) - cx) * inv_fs);
+    }
+    const int32_t c0 = max(k0, 0);
+    const int32_t c1 = min(k1, W_in - 1);
+    float r = 0.0f, g = 0.0f, b = 0.0f, ws = 0.0f;
+    for (int32_t k = c0; k <= c1; ++k) {
+        float wk = v4_magic_weight((static_cast<float>(k) - cx) * inv_fs);
+        if (k == 0) wk += w_lo;
+        if (k == W_in - 1) wk += w_hi;
+        if (wk > 0.0f) {
+            float pr, pg, pb;
+            if (staged) {
+                pr = sRow[ty][k - slo][0];
+                pg = sRow[ty][k - slo][1];
+                pb = sRow[ty][k - slo][2];
+            } else {
+                const size_t p3 = static_cast<size_t>(y) * static_cast<size_t>(W_in) * 3u + static_cast<size_t>(k) * 3u;
+                pr = v4_clamp01(__ldg(&src[p3 + 0u]));
+                pg = v4_clamp01(__ldg(&src[p3 + 1u]));
+                pb = v4_clamp01(__ldg(&src[p3 + 2u]));
+            }
+            r = fmaf(wk, pr, r);
+            g = fmaf(wk, pg, g);
+            b = fmaf(wk, pb, b);
+            ws += wk;
+        }
+    }
+    const float inv = (ws > 1e-8f) ? (1.0f / ws) : 1.0f;
+    const size_t d3 = (static_cast<size_t>(y) * static_cast<size_t>(W_out) + static_cast<size_t>(x)) * 3u;
+    dst[d3 + 0u] = r * inv;
+    dst[d3 + 1u] = g * inv;
+    dst[d3 + 2u] = b * inv;
+}
+
+/* [Wave FD-W31y] Fused 2D SMEM Sharp-2021 + Oklab Anti-Ringing SoL kernel.
+ * Replaces BOTH v4_mks_sharp_h_kernel AND v4_mks_sharp_v_ar_kernel in ONE launch:
+ * the entire sh_h DRAM write+read round-trip is eliminated (-623 MB at 26MP) and
+ * v4_lin_to_oklab / cbrtf calls drop from ~30/px to ~4/px. Tile BW=32, BH=16 with
+ * dim3(32,8) = 256 threads and 2 output rows per thread (amortizes the halo load).
+ * SMEM budget: sMk[22][38][3] (10,032 B) + sSh[22][32][3] (8,448 B) +
+ * sLab[18][34][3] (7,344 B) = 25,824 B (< 26 KB, high occupancy). */
+__global__ static void v4_mks_sharp_2d_ar_sol_kernel(
+    const float* __restrict__ mk,
+    float* __restrict__ dst,
+    int32_t W, int32_t H,
+    float ar_strength, float ar_lim_L)
+{
+    constexpr int BW = 32;
+    constexpr int BH = 16;
+    constexpr float kInv = 1.0f / 144.0f;
+    __shared__ float sMk[BH + 6][BW + 6][3];   /* 22 x 38 x 3 = 10,032 B */
+    __shared__ float sSh[BH + 6][BW][3];       /* 22 x 32 x 3 =  8,448 B */
+    __shared__ float sLab[BH + 2][BW + 2][3];  /* 18 x 34 x 3 =  7,344 B */
+
+    const int32_t tx = threadIdx.x;
+    const int32_t ty = threadIdx.y;
+    const int32_t x0g = static_cast<int32_t>(blockIdx.x) * BW;
+    const int32_t y0g = static_cast<int32_t>(blockIdx.y) * BH;
+
+    /* (1) Cooperative halo load: (BW+6) x (BH+6) = 38 x 22 RGB pixels of mk,
+     * coordinates clamped strictly to [0, W-1] / [0, H-1], values clamp01. */
+    for (int32_t i = ty * BW + tx; i < (BH + 6) * (BW + 6); i += BW * 8) {
+        const int32_t sy = i / (BW + 6);
+        const int32_t sx = i - sy * (BW + 6);
+        const int32_t ry = min(max(y0g - 3 + sy, 0), H - 1);
+        const int32_t rx = min(max(x0g - 3 + sx, 0), W - 1);
+        const size_t p3 = (static_cast<size_t>(ry) * static_cast<size_t>(W) + static_cast<size_t>(rx)) * 3u;
+        sMk[sy][sx][0] = v4_clamp01(__ldg(&mk[p3 + 0u]));
+        sMk[sy][sx][1] = v4_clamp01(__ldg(&mk[p3 + 1u]));
+        sMk[sy][sx][2] = v4_clamp01(__ldg(&mk[p3 + 2u]));
+    }
+    /* [P0 fix] Stages (2) and (3) read sMk entries written by OTHER threads in
+     * stage (1): block-wide sync before any cross-thread sMk consumption. */
+    __syncthreads();
+
+    /* (2) Horizontal Costella Sharp {-1,+6,-35,+204,-35,+6,-1}/144 for all
+     * 22 rows x 32 cols into sSh -- exact legacy v4_mks_sharp_h_kernel math. */
+    for (int32_t i = ty * BW + tx; i < (BH + 6) * BW; i += BW * 8) {
+        const int32_t sy = i / BW;
+        const int32_t sx = i - sy * BW;
+        const float* t = &sMk[sy][sx][0];   /* taps at column offsets -3..+3 */
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            sSh[sy][sx][c] = (-1.0f * (t[0 + c] + t[18 + c])
+                              + 6.0f * (t[3 + c] + t[15 + c])
+                              - 35.0f * (t[6 + c] + t[12 + c])
+                              + 204.0f * t[9 + c]) * kInv;
+        }
+    }
+
+    /* (3) v4_lin_to_oklab ONCE per pixel for the (BH+2) x (BW+2) = 18 x 34
+     * interior+1px halo (612 pixels) into sLab -- ZERO redundant Oklab calls
+     * for the 8 neighbors in stage (5). */
+    for (int32_t i = ty * BW + tx; i < (BH + 2) * (BW + 2); i += BW * 8) {
+        const int32_t ly = i / (BW + 2);
+        const int32_t lx = i - ly * (BW + 2);
+        const float3 lab = v4_lin_to_oklab(
+            sMk[ly + 2][lx + 2][0], sMk[ly + 2][lx + 2][1], sMk[ly + 2][lx + 2][2]);
+        sLab[ly][lx][0] = lab.x;
+        sLab[ly][lx][1] = lab.y;
+        sLab[ly][lx][2] = lab.z;
+    }
+
+    __syncthreads();
+
+    const int32_t x = x0g + tx;
+    if (x >= W) return;
+
+    #pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int32_t y = y0g + ty + rr * 8;   /* 2 output rows per thread */
+        if (y >= H) continue;
+        const int32_t r = ty + rr * 8;         /* local output row 0..15 */
+
+        /* (a) Vertical Costella Sharp from sSh (rows r..r+6, center r+3),
+         * clamped >= 0 -- exact legacy v4_mks_sharp_v_ar_kernel math. */
+        float sv0, sv1, sv2;
+        {
+            const float m3 = sSh[r    ][tx][0], p3v = sSh[r+6][tx][0];
+            const float m2 = sSh[r+1][tx][0], p2v = sSh[r+5][tx][0];
+            const float m1 = sSh[r+2][tx][0], p1v = sSh[r+4][tx][0];
+            sv0 = fmaxf((-1.0f * (m3 + p3v) + 6.0f * (m2 + p2v)
+                        - 35.0f * (m1 + p1v) + 204.0f * sSh[r+3][tx][0]) * kInv, 0.0f);
+            const float q3 = sSh[r    ][tx][1], q3v = sSh[r+6][tx][1];
+            const float q2 = sSh[r+1][tx][1], q2v = sSh[r+5][tx][1];
+            const float q1 = sSh[r+2][tx][1], q1v = sSh[r+4][tx][1];
+            sv1 = fmaxf((-1.0f * (q3 + q3v) + 6.0f * (q2 + q2v)
+                        - 35.0f * (q1 + q1v) + 204.0f * sSh[r+3][tx][1]) * kInv, 0.0f);
+            const float z3 = sSh[r    ][tx][2], z3v = sSh[r+6][tx][2];
+            const float z2 = sSh[r+1][tx][2], z2v = sSh[r+5][tx][2];
+            const float z1 = sSh[r+2][tx][2], z1v = sSh[r+4][tx][2];
+            sv2 = fmaxf((-1.0f * (z3 + z3v) + 6.0f * (z2 + z2v)
+                        - 35.0f * (z1 + z1v) + 204.0f * sSh[r+3][tx][2]) * kInv, 0.0f);
+        }
+        const float sr = sv0, sg = sv1, sb = sv2;
+
+        /* Center mk pixel (already clamp01 from the halo load). */
+        const float mr = sMk[r+3][tx+3][0];
+        const float mg = sMk[r+3][tx+3][1];
+        const float mb = sMk[r+3][tx+3][2];
+
+        /* (b) Exact constant-region fast path (legacy < 1e-6 preservation). */
+        const float dmax = fmaxf(fabsf(sr - mr), fmaxf(fabsf(sg - mg), fabsf(sb - mb)));
+        const size_t c_off = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+        if (dmax < 1e-6f) {
+            dst[c_off + 0u] = mr;
+            dst[c_off + 1u] = mg;
+            dst[c_off + 2u] = mb;
+            continue;
+        }
+
+        /* (c) Oklab anti-ringing guard -- center + all 8 neighbors read directly
+         * from sLab with ZERO redundant v4_lin_to_oklab calls. */
+        const float l_c = sLab[r+1][tx+1][0];
+        const float a_c = sLab[r+1][tx+1][1];
+        const float b_c = sLab[r+1][tx+1][2];
+        float l_lo = l_c, l_hi = l_c;
+        float a_lo = a_c, a_hi = a_c;
+        float b_lo = b_c, b_hi = b_c;
+        #pragma unroll
+        for (int dy = -1; dy <= 1; ++dy) {
+            #pragma unroll
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                const float n0 = sLab[r+1+dy][tx+1+dx][0];
+                const float n1 = sLab[r+1+dy][tx+1+dx][1];
+                const float n2 = sLab[r+1+dy][tx+1+dx][2];
+                l_lo = fminf(l_lo, n0); l_hi = fmaxf(l_hi, n0);
+                a_lo = fminf(a_lo, n1); a_hi = fmaxf(a_hi, n1);
+                b_lo = fminf(b_lo, n2); b_hi = fmaxf(b_hi, n2);
+            }
+        }
+        const float3 lab_s = v4_lin_to_oklab(fminf(sr, 2.0f), fminf(sg, 2.0f), fminf(sb, 2.0f));
+
+        const float over_hi = fmaxf(lab_s.x - l_hi, 0.0f);
+        const float over_lo = fmaxf(l_lo - lab_s.x, 0.0f);
+        float L_cl = lab_s.x;
+        if (ar_lim_L > 1e-6f) {
+            L_cl = lab_s.x - over_hi + ar_lim_L * tanhf(fminf(over_hi / ar_lim_L, 20.0f))
+                   + over_lo - ar_lim_L * tanhf(fminf(over_lo / ar_lim_L, 20.0f));
+        } else {
+            L_cl = fminf(fmaxf(lab_s.x, l_lo), l_hi);
+        }
+        const float L_out = v4_clamp01(lab_s.x + ar_strength * (L_cl - lab_s.x));
+        const float a_out = fminf(fmaxf(lab_s.y, a_lo), a_hi);
+        const float b_out = fminf(fmaxf(lab_s.z, b_lo), b_hi);
+
+        /* [V4.1 Fix #2] 2-step chroma-safe projection -> 0 neon fringes! */
+        const float3 rgb = v4_oklab_to_lin_gamut_safe(L_out, l_c, a_out, b_out);
+        dst[c_off + 0u] = rgb.x;
+        dst[c_off + 1u] = rgb.y;
+        dst[c_off + 2u] = rgb.z;
+    }
+}
+
 static int32_t launch_mks2021_internal(
     const float* d_in, int32_t in_w, int32_t in_h,
     float* d_out, int32_t out_w, int32_t out_h,
@@ -3104,8 +3477,19 @@ static int32_t launch_mks2021_internal(
 {
     if (in_w == out_w && in_h == out_h) {
         const size_t n3 = static_cast<size_t>(in_w) * static_cast<size_t>(in_h) * 3u;
-        v4_copy_clamp01_rgb_kernel<<<static_cast<uint32_t>((n3 + 255u) / 256u), 256u, 0, stream>>>(
-            d_in, d_out, n3);
+        if (((reinterpret_cast<uintptr_t>(d_in) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(d_out) & 15u) == 0u)) {
+            /* [Wave FD-W31y] Vectorized float4 identity copy when aligned.
+             * [P2 fix] Grid trimmed to exactly n4 full float4 groups + the
+             * trailing rem scalars (no wasted CTAs). */
+            const size_t n4 = n3 >> 2;
+            const size_t rem = n3 & 3u;
+            v4_copy_clamp01_rgb4_kernel<<<static_cast<uint32_t>((n4 + rem + 255u) / 256u), 256u, 0, stream>>>(
+                d_in, d_out, n3);
+        } else {
+            v4_copy_clamp01_rgb_kernel<<<static_cast<uint32_t>((n3 + 255u) / 256u), 256u, 0, stream>>>(
+                d_in, d_out, n3);
+        }
         return (cudaGetLastError() == cudaSuccess) ? FDIT_OPT_OK : FDIT_OPT_ERR_CUDA;
     }
     size_t tv_b = 0u, out_b = 0u;
@@ -3126,10 +3510,25 @@ static int32_t launch_mks2021_internal(
     const dim3 blk(32u, 8u);
     const dim3 gv(static_cast<uint32_t>((in_w + 31) / 32),  static_cast<uint32_t>((out_h + 7) / 8));
     const dim3 go(static_cast<uint32_t>((out_w + 31) / 32), static_cast<uint32_t>((out_h + 7) / 8));
-    v4_mks_vert_kernel<<<gv, blk, 0, stream>>>(d_in, in_w, in_h, tmp_v, out_h);
-    v4_mks_horiz_kernel<<<go, blk, 0, stream>>>(tmp_v, in_w, out_h, mk, out_w);
-    v4_mks_sharp_h_kernel<<<go, blk, 0, stream>>>(mk, sh_h, out_w, out_h);
-    v4_mks_sharp_v_ar_kernel<<<go, blk, 0, stream>>>(sh_h, mk, d_out, out_w, out_h, ar_strength, ar_overshoot);
+    if (v4_mks_use_legacy()) {
+        /* Verbatim legacy 4-kernel chain (ALL legacy kernels stay intact). */
+        v4_mks_vert_kernel<<<gv, blk, 0, stream>>>(d_in, in_w, in_h, tmp_v, out_h);
+        v4_mks_horiz_kernel<<<go, blk, 0, stream>>>(tmp_v, in_w, out_h, mk, out_w);
+        v4_mks_sharp_h_kernel<<<go, blk, 0, stream>>>(mk, sh_h, out_w, out_h);
+        v4_mks_sharp_v_ar_kernel<<<go, blk, 0, stream>>>(sh_h, mk, d_out, out_w, out_h, ar_strength, ar_overshoot);
+    } else {
+        /* Speed-of-Light chain: SMEM-cached Magic weights + fused 2D SMEM
+         * Sharp-2021 + Oklab AR kernel. The sh_h round-trip is eliminated but the
+         * workspace layout is UNCHANGED (sh_h region simply unused), so caller-
+         * supplied d_ws works for BOTH paths and CUDA Graph capture/replay stays
+         * 100% zero-allocation. */
+        v4_mks_vert_sol_kernel<<<gv, blk, 0, stream>>>(d_in, in_w, in_h, tmp_v, out_h);
+        v4_mks_horiz_sol_kernel<<<go, blk, 0, stream>>>(tmp_v, in_w, out_h, mk, out_w);
+        /* [P0 fix] Fused kernel covers BH=16 output rows per CTA -> grid.y must
+         * be (out_h+15)/16, not the legacy (out_h+7)/8 (halves wasted CTAs). */
+        const dim3 gs(static_cast<uint32_t>((out_w + 31) / 32), static_cast<uint32_t>((out_h + 15) / 16));
+        v4_mks_sharp_2d_ar_sol_kernel<<<gs, blk, 0, stream>>>(mk, d_out, out_w, out_h, ar_strength, ar_overshoot);
+    }
     return (cudaGetLastError() == cudaSuccess) ? FDIT_OPT_OK : FDIT_OPT_ERR_CUDA;
 }
 
