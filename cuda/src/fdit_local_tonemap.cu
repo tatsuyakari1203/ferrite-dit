@@ -28,6 +28,9 @@
 #define FD_LT_TILE_Y  32                  /* V-pass tile rows */
 #define FD_LT_VBLOCK  512                 /* V-pass block: TX*TY/2 threads -> 2 output rows/thread */
 #define FD_LT_NWORK   7u                  /* working planes packed inside the workspace */
+#define FD_LT_SOL_TW  256                 /* SoL horizontal scan tile width (cols/block) */
+#define FD_LT_SOL_TX  32                  /* SoL vertical tile columns */
+#define FD_LT_SOL_TY  64                  /* SoL vertical tile rows (8 rows/thread octant) */
 
 /* Tone-curve constants (mirrored bit-for-bit by the CPU reference test). */
 #define FD_LT_LIFT_MAX     2.5f           /* max shadow lift in octaves at shadow_recover==1 */
@@ -80,6 +83,13 @@ static __device__ __forceinline__ float fd_lt_sstep(float x, float e0, float e1)
     float t = (x - e0) / (e1 - e0);
     t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
     return t * t * (3.0f - 2.0f * t);
+}
+
+/* Quantize clamp01(v) -> Q25 uint32 via __float2uint_rn: max value 2^25, window sums
+ * <= 320*2^25 < 2^31
+ * (zero overflow); every consumer unscales by invn = (1/2^25)/(2R+1). */
+static __device__ __forceinline__ uint32_t fd_lt_q25(float v) {
+    return __float2uint_rn(fd_lt_clamp01(v) * 33554432.0f);
 }
 
 /* ------------------------------------------------------------------ */
@@ -358,6 +368,323 @@ static __global__ void fd_lt_reconstruct_kernel(const float* __restrict__ PL,
 }
 
 /* ------------------------------------------------------------------ */
+/* FD-W30i Speed-of-Light Q25+tile32 kernels (default SoL path).        */
+/* Affine-invariant guided filter on u = (log2(max(Y,1e-4))+14)/14 in   */
+/* [0,1]: mean(L)=14*m_u-14, var(L)=196*var(u), a = var_u/(var_u+eps/196), */
+/* b_u = m_u*(1-a), B = 14*(mean_a*u + mean_b_u) - 14. All window sums  */
+/* are Q25 uint32 prefix/sliding accumulators unscaled by               */
+/* invn = (1/2^25)/(2R+1); max tap count 320 -> < 2^31, zero overflow.  */
+/* ------------------------------------------------------------------ */
+
+/* SoL pass 1 (fd_lt_k_hl_src_sol): reads dev_src directly, computes Y, L, u and u*u
+ * per pixel, quantizes both planes to Q25 uint32 and runs a fused dual-plane in-place
+ * warp+block prefix scan over the halo-padded TILE_W=256 column span (two __syncthreads()
+ * inside the scan), then writes the exact horizontal box means of u and u*u as interleaved
+ * float2 into pUU2. Eliminates the legacy sanitize kernel and the separate PL plane. */
+static __global__ void fd_lt_k_hl_src_sol(const float* dev_src, float2* pUU2,
+                                          int W, int H, int R, int linear) {
+    const int span = FD_LT_SOL_TW + 2 * R;                 /* <= 320 halo-staged taps */
+    extern __shared__ uint32_t sh_scan[];                  /* [sa | sb | wtot x16 ] */
+    uint32_t* sa = sh_scan;
+    uint32_t* sb = sh_scan + span;
+    uint32_t* wtot = sh_scan + 2 * span;                        /* 8 warp totals per plane */
+    const float invn = (1.0f / 33554432.0f) / (float)(2 * R + 1);   /* exact Q25 unscale */
+    for (int jb = blockIdx.x; (size_t)jb * FD_LT_SOL_TW < (size_t)W; jb += gridDim.x) {
+        const int j0 = jb * FD_LT_SOL_TW;
+        for (int y = blockIdx.y; y < H; y += gridDim.y) {
+            for (int t = threadIdx.x; t < span; t += blockDim.x) {     /* coalesced load */
+                const int jj = fd_lt_clampi(j0 - R + t, 0, W - 1);
+                const size_t g = ((size_t)y * (size_t)W + (size_t)jj) * 3u;
+                const float r = fd_lt_chan(dev_src[g + 0], linear);
+                const float gg = fd_lt_chan(dev_src[g + 1], linear);
+                const float b = fd_lt_chan(dev_src[g + 2], linear);
+                const float Y = 0.2126f * r + 0.7152f * gg + 0.0722f * b;
+                const float L = log2f(fmaxf(Y, FD_LT_Y_FLOOR));
+                const float u = (L + 14.0f) * (1.0f / 14.0f);          /* affine map to [0,1] */
+                sa[t] = fd_lt_q25(u);
+                sb[t] = fd_lt_q25(u * u);
+            }
+            __syncthreads();
+            /* Fused dual-plane in-place Q25 prefix scan over span <= 320 elements with
+             * 256 threads: contiguous pair chunks (2t, 2t+1), warp shfl scan, cross-warp
+             * combine through wtot — exactly two __syncthreads() inside the scan. */
+            const int e0 = 2 * (int)threadIdx.x;
+            uint32_t la = 0u, lb = 0u;
+            if (e0 < span) { la = sa[e0]; lb = sb[e0]; }
+            if (e0 + 1 < span) { la += sa[e0 + 1]; lb += sb[e0 + 1]; }
+            const uint32_t la0 = la, lb0 = lb;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {                   /* warp inclusive scan */
+                const uint32_t ua = __shfl_up_sync(0xFFFFFFFFu, la, off);
+                const uint32_t ub = __shfl_up_sync(0xFFFFFFFFu, lb, off);
+                if ((threadIdx.x & 31u) >= (unsigned)off) { la += ua; lb += ub; }
+            }
+            if ((threadIdx.x & 31u) == 31u) {                         /* warp totals */
+                wtot[threadIdx.x >> 5] = la;
+                wtot[8 + (threadIdx.x >> 5)] = lb;
+            }
+            __syncthreads();                                          /* scan barrier 1 */
+            if (threadIdx.x == 0) {                                   /* exclusive warp offsets */
+                uint32_t ra = 0u, rb = 0u;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    const uint32_t ta = wtot[w], tb = wtot[8 + w];
+                    wtot[w] = ra; wtot[8 + w] = rb;
+                    ra += ta; rb += tb;
+                }
+            }
+            __syncthreads();                                          /* scan barrier 2 */
+            const uint32_t pa = la + wtot[threadIdx.x >> 5];          /* inclusive chunk prefix */
+            const uint32_t pb = lb + wtot[8 + (threadIdx.x >> 5)];
+            const uint32_t xa = pa - la0, xb = pb - lb0;              /* exclusive chunk prefix */
+            if (e0 < span) {                                          /* write prefixes in place */
+                const uint32_t a0 = sa[e0], b0 = sb[e0];
+                sa[e0] = xa + a0; sb[e0] = xb + b0;
+                if (e0 + 1 < span) {
+                    const uint32_t a1 = sa[e0 + 1], b1 = sb[e0 + 1];
+                    sa[e0 + 1] = xa + a0 + a1; sb[e0 + 1] = xb + b0 + b1;
+                }
+            }
+            __syncthreads();                                          /* prefixes visible */
+            const int j = j0 + (int)threadIdx.x;                      /* one thread per column */
+            if (j < W) {
+                const uint32_t pre_a = sa[(int)threadIdx.x + 2 * R];
+                const uint32_t pre_b = sb[(int)threadIdx.x + 2 * R];
+                const uint32_t lo_a = threadIdx.x ? sa[(int)threadIdx.x - 1] : 0u;
+                const uint32_t lo_b = threadIdx.x ? sb[(int)threadIdx.x - 1] : 0u;
+                const float mu = (float)(pre_a - lo_a) * invn;        /* exact box mean of u */
+                const float muu = (float)(pre_b - lo_b) * invn;       /* exact box mean of u*u */
+                pUU2[(size_t)y * (size_t)W + (size_t)j] = make_float2(mu, muu);
+            }
+            __syncthreads();                                          /* shared-reuse barrier */
+        }
+    }
+}
+
+/* SoL pass 2 (fd_lt_k_boxv_ab_sol): vertical box over the two pUU2 planes with a 32x64
+ * SMEM Q25 uint2 tile (grid ((W+31)/32,(H+63)/64), blk=256 = 32 cols x 8 row-octants,
+ * 8 rows/thread O(1) uint32 slide). Dynamic SMEM (64+2R)*32*sizeof(uint2) <= 32 KiB at
+ * R=32 (no cudaFuncSetAttribute needed). Forms the exact vertical means, then fuses the
+ * affine-invariant guided-filter epilogue in u units: eps_u = eps/196, var_u = max(0,
+ * m_uu - m_u^2), a = var_u/(var_u+eps_u), b_u = m_u*(1-a) -> interleaved float2 pAB. */
+static __global__ void fd_lt_k_boxv_ab_sol(const float2* __restrict__ pUU2, float2* __restrict__ pAB,
+                                           int W, int H, int R, float eps) {
+    const int rows = FD_LT_SOL_TY + 2 * R;                   /* <= 128 halo-staged rows */
+    extern __shared__ uint2 sh_tile[];                          /* rows x TX Q25 uint2 tile */
+    const float invn = (1.0f / 33554432.0f) / (float)(2 * R + 1);   /* exact Q25 unscale */
+    const float eps_u = eps * (1.0f / 196.0f);               /* var(u) = var(L)/196 */
+    const int tx = threadIdx.x & 31;                         /* column in [0,32) */
+    const int base = (threadIdx.x >> 5) * 8;                 /* first output row of this octant */
+    for (int xb = blockIdx.x; (size_t)xb * FD_LT_SOL_TX < (size_t)W; xb += gridDim.x) {
+        const int x0 = xb * FD_LT_SOL_TX;
+        for (int yb = blockIdx.y; (size_t)yb * FD_LT_SOL_TY < (size_t)H; yb += gridDim.y) {
+            const int i0 = yb * FD_LT_SOL_TY;
+            for (int e = threadIdx.x; e < rows * FD_LT_SOL_TX; e += FD_LT_BLOCK) {   /* coalesced load */
+                const int r = e >> 5, c = e & 31;
+                const int gr = fd_lt_clampi(i0 - R + r, 0, H - 1);
+                const int gc = fd_lt_clampi(x0 + c, 0, W - 1);
+                const float2 v = pUU2[(size_t)gr * (size_t)W + (size_t)gc];
+                sh_tile[r * FD_LT_SOL_TX + c] = make_uint2(fd_lt_q25(v.x), fd_lt_q25(v.y));
+            }
+            __syncthreads();
+            uint32_t su = 0u, sv = 0u;                       /* initial window sums */
+            for (int r = base; r < base + 2 * R + 1; ++r) {
+                su += sh_tile[r * FD_LT_SOL_TX + tx].x; sv += sh_tile[r * FD_LT_SOL_TX + tx].y;
+            }
+            for (int k = 0; k < 8; ++k) {                    /* 8 output rows per thread */
+                const int i = i0 + base + k;
+                if (i < H && x0 + tx < W) {
+                    const float mu = (float)su * invn;       /* exact vertical mean of u */
+                    const float muu = (float)sv * invn;      /* exact vertical mean of u*u */
+                    const float var_u = fmaxf(0.0f, muu - mu * mu);
+                    const float a = var_u / (var_u + eps_u); /* affine-invariant coefficient */
+                    pAB[(size_t)i * (size_t)W + (size_t)(x0 + tx)] = make_float2(a, mu * (1.0f - a));
+                }
+                if (k < 7) {                                 /* O(1) uint32 slide down one row */
+                    su += sh_tile[(base + k + 2 * R + 1) * FD_LT_SOL_TX + tx].x - sh_tile[(base + k) * FD_LT_SOL_TX + tx].x;
+                    sv += sh_tile[(base + k + 2 * R + 1) * FD_LT_SOL_TX + tx].y - sh_tile[(base + k) * FD_LT_SOL_TX + tx].y;
+                }
+            }
+            __syncthreads();                                 /* shared-reuse barrier */
+        }
+    }
+}
+
+/* SoL pass 3 (fd_lt_k_boxh_ab_sol): identical fused dual-plane in-place Q25 warp scan as
+ * pass 1, but reading the precomputed (a, b_u) planes from pAB and writing the exact
+ * horizontal box means into pTATB — which REUSES the dead pUU2 region after pass 2. */
+static __global__ void fd_lt_k_boxh_ab_sol(const float2* __restrict__ pAB, float2* __restrict__ pTATB,
+                                           int W, int H, int R) {
+    const int span = FD_LT_SOL_TW + 2 * R;                 /* <= 320 halo-staged taps */
+    extern __shared__ uint32_t sh_scan[];                  /* [sa | sb | wtot x16 ] */
+    uint32_t* sa = sh_scan;
+    uint32_t* sb = sh_scan + span;
+    uint32_t* wtot = sh_scan + 2 * span;                        /* 8 warp totals per plane */
+    const float invn = (1.0f / 33554432.0f) / (float)(2 * R + 1);   /* exact Q25 unscale */
+    for (int jb = blockIdx.x; (size_t)jb * FD_LT_SOL_TW < (size_t)W; jb += gridDim.x) {
+        const int j0 = jb * FD_LT_SOL_TW;
+        for (int y = blockIdx.y; y < H; y += gridDim.y) {
+            for (int t = threadIdx.x; t < span; t += blockDim.x) {     /* coalesced load */
+                const int jj = fd_lt_clampi(j0 - R + t, 0, W - 1);
+                const float2 v = pAB[(size_t)y * (size_t)W + (size_t)jj];
+                sa[t] = fd_lt_q25(v.x);
+                sb[t] = fd_lt_q25(v.y);
+            }
+            __syncthreads();
+            const int e0 = 2 * (int)threadIdx.x;
+            uint32_t la = 0u, lb = 0u;
+            if (e0 < span) { la = sa[e0]; lb = sb[e0]; }
+            if (e0 + 1 < span) { la += sa[e0 + 1]; lb += sb[e0 + 1]; }
+            const uint32_t la0 = la, lb0 = lb;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {                   /* warp inclusive scan */
+                const uint32_t ua = __shfl_up_sync(0xFFFFFFFFu, la, off);
+                const uint32_t ub = __shfl_up_sync(0xFFFFFFFFu, lb, off);
+                if ((threadIdx.x & 31u) >= (unsigned)off) { la += ua; lb += ub; }
+            }
+            if ((threadIdx.x & 31u) == 31u) {                         /* warp totals */
+                wtot[threadIdx.x >> 5] = la;
+                wtot[8 + (threadIdx.x >> 5)] = lb;
+            }
+            __syncthreads();                                          /* scan barrier 1 */
+            if (threadIdx.x == 0) {                                   /* exclusive warp offsets */
+                uint32_t ra = 0u, rb = 0u;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    const uint32_t ta = wtot[w], tb = wtot[8 + w];
+                    wtot[w] = ra; wtot[8 + w] = rb;
+                    ra += ta; rb += tb;
+                }
+            }
+            __syncthreads();                                          /* scan barrier 2 */
+            const uint32_t pa = la + wtot[threadIdx.x >> 5];          /* inclusive chunk prefix */
+            const uint32_t pb = lb + wtot[8 + (threadIdx.x >> 5)];
+            const uint32_t xa = pa - la0, xb = pb - lb0;              /* exclusive chunk prefix */
+            if (e0 < span) {                                          /* write prefixes in place */
+                const uint32_t a0 = sa[e0], b0 = sb[e0];
+                sa[e0] = xa + a0; sb[e0] = xb + b0;
+                if (e0 + 1 < span) {
+                    const uint32_t a1 = sa[e0 + 1], b1 = sb[e0 + 1];
+                    sa[e0 + 1] = xa + a0 + a1; sb[e0 + 1] = xb + b0 + b1;
+                }
+            }
+            __syncthreads();                                          /* prefixes visible */
+            const int j = j0 + (int)threadIdx.x;                      /* one thread per column */
+            if (j < W) {
+                const uint32_t pre_a = sa[(int)threadIdx.x + 2 * R];
+                const uint32_t pre_b = sb[(int)threadIdx.x + 2 * R];
+                const uint32_t lo_a = threadIdx.x ? sa[(int)threadIdx.x - 1] : 0u;
+                const uint32_t lo_b = threadIdx.x ? sb[(int)threadIdx.x - 1] : 0u;
+                const float mu = (float)(pre_a - lo_a) * invn;        /* exact box mean of a */
+                const float muu = (float)(pre_b - lo_b) * invn;       /* exact box mean of b_u */
+                pTATB[(size_t)y * (size_t)W + (size_t)j] = make_float2(mu, muu);
+            }
+            __syncthreads();                                          /* shared-reuse barrier */
+        }
+    }
+}
+
+/* SoL pass 4 (fd_lt_k_boxv_recon_sol): same 32x64 SMEM Q25 uint2 tile scheme as pass 2
+ * (same grid/blk/SMEM) over pTATB; the O(1) slide forms mean_a/mean_b_u in registers per
+ * output row. Then per pixel: reads dev_src + optional RAW mask/protect (sanitizing and
+ * applying invert inline — NO D2D copy for device masks!), recomputes L & u from the
+ * sanitized RGB, B = 14*(mean_a*u + mean_b_u) - 14, D = L - B, exact tone curve + chroma
+ * reconstruct + masked blend -> dst_buf. NO __restrict__ on dev_src/dst_buf so dst == src
+ * in-place is 100% race-free. */
+static __global__ void fd_lt_k_boxv_recon_sol(const float2* __restrict__ pTATB,
+                                              const float* dev_src,          /* NO __restrict__ */
+                                              const float* Mraw,             /* nullable raw mask */
+                                              const float* Pp,               /* nullable raw protect */
+                                              float* dst_buf,                /* NO __restrict__: aliases dev_src in-place */
+                                              int W, int H, int R, FditLocalTonemapConfig cfg, int invert) {
+    const int rows = FD_LT_SOL_TY + 2 * R;                   /* <= 128 halo-staged rows */
+    extern __shared__ uint2 sh_tile[];                          /* rows x TX Q25 uint2 tile */
+    const float invn = (1.0f / 33554432.0f) / (float)(2 * R + 1);   /* exact Q25 unscale */
+    const int tx = threadIdx.x & 31;                         /* column in [0,32) */
+    const int base = (threadIdx.x >> 5) * 8;                 /* first output row of this octant */
+    const int linear = cfg.is_linear != 0 ? 1 : 0;
+    for (int xb = blockIdx.x; (size_t)xb * FD_LT_SOL_TX < (size_t)W; xb += gridDim.x) {
+        const int x0 = xb * FD_LT_SOL_TX;
+        for (int yb = blockIdx.y; (size_t)yb * FD_LT_SOL_TY < (size_t)H; yb += gridDim.y) {
+            const int i0 = yb * FD_LT_SOL_TY;
+            for (int e = threadIdx.x; e < rows * FD_LT_SOL_TX; e += FD_LT_BLOCK) {   /* coalesced load */
+                const int r = e >> 5, c = e & 31;
+                const int gr = fd_lt_clampi(i0 - R + r, 0, H - 1);
+                const int gc = fd_lt_clampi(x0 + c, 0, W - 1);
+                const float2 v = pTATB[(size_t)gr * (size_t)W + (size_t)gc];
+                sh_tile[r * FD_LT_SOL_TX + c] = make_uint2(fd_lt_q25(v.x), fd_lt_q25(v.y));
+            }
+            __syncthreads();
+            uint32_t sa_sum = 0u, sb_sum = 0u;               /* initial window sums */
+            for (int r = base; r < base + 2 * R + 1; ++r) {
+                sa_sum += sh_tile[r * FD_LT_SOL_TX + tx].x; sb_sum += sh_tile[r * FD_LT_SOL_TX + tx].y;
+            }
+            for (int k = 0; k < 8; ++k) {                    /* 8 output rows per thread */
+                const int i = i0 + base + k;
+                const int x = x0 + tx;
+                if (i < H && x < W) {
+                    const float mean_a = (float)sa_sum * invn;      /* box mean of a */
+                    const float mean_b_u = (float)sb_sum * invn;    /* box mean of b_u */
+                    const size_t pxi = (size_t)i * (size_t)W + (size_t)x;
+                    const size_t o = pxi * 3u;
+                    /* Recompute L & u from sanitized RGB (identical pure fd_lt_chan path). */
+                    const float r = fd_lt_chan(dev_src[o + 0], linear);
+                    const float g = fd_lt_chan(dev_src[o + 1], linear);
+                    const float b = fd_lt_chan(dev_src[o + 2], linear);
+                    const float Y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                    const float L = log2f(fmaxf(Y, FD_LT_Y_FLOOR));
+                    const float u = (L + 14.0f) * (1.0f / 14.0f);
+                    const float B = 14.0f * (mean_a * u + mean_b_u) - 14.0f;   /* affine base layer */
+                    const float D = L - B;                                    /* detail layer */
+                    /* Shadow lift with crystal black anchor: below A_L nothing lifts at all. */
+                    const float ba = cfg.black_anchor < 0.0f ? 0.0f : cfg.black_anchor;
+                    const float A_L = log2f(ba * FD_LT_ANCHOR_SCALE + FD_LT_ANCHOR_EPS);
+                    const float w_up = fd_lt_sstep(B, A_L, A_L + FD_LT_UP_SPAN);
+                    const float w_dn = 1.0f - fd_lt_sstep(B, FD_LT_DN_LO, FD_LT_DN_HI);
+                    const float g_sh = cfg.shadow_recover * FD_LT_LIFT_MAX * w_up * w_dn;
+                    /* Highlight compression toward the pivot (one-sided: only above it). */
+                    const float w_hl = fd_lt_sstep(B, FD_LT_HL_LO, FD_LT_HL_HI);
+                    const float g_hl = cfg.highlight_recover * fmaxf(0.0f, B - FD_LT_PIVOT) * w_hl;
+                    const float B_adj = B + g_sh - g_hl;
+                    const float L_out = B_adj + (1.0f + cfg.detail_boost) * D;
+                    const float Y_out = exp2f(L_out);
+                    /* Chroma-ratio-preserving reconstruction interpolated by chroma_preserve. */
+                    const float Yin = fmaxf(0.2126f * r + 0.7152f * g + 0.0722f * b, FD_LT_Y_FLOOR);
+                    float sY = Y_out / Yin;
+                    if (!(sY > 0.0f)) sY = 0.0f;                          /* also catches NaN defensively */
+                    if (sY > FD_LT_SY_CLAMP) sY = FD_LT_SY_CLAMP;
+                    const float cp = cfg.chroma_preserve;
+                    const float nr = fd_lt_clamp01((1.0f - cp) * Y_out + cp * (r * sY));
+                    const float ng = fd_lt_clamp01((1.0f - cp) * Y_out + cp * (g * sY));
+                    const float nb = fd_lt_clamp01((1.0f - cp) * Y_out + cp * (b * sY));
+                    /* Masked blend against the sanitized input; raw mask/protect sanitized and
+                     * invert applied inline (device masks run zero-copy — no D2D copy). */
+                    float m;
+                    if (Mraw != NULL) { const float ms = fd_lt_clamp01(Mraw[pxi]); m = invert ? (1.0f - ms) : ms; }
+                    else m = invert ? 0.0f : 1.0f;                        /* NULL mask == full strength */
+                    const float p = (Pp != NULL) ? fd_lt_clamp01(Pp[pxi]) : 0.0f;   /* NULL protect == no lock */
+                    const float a_eff = cfg.opacity * m * (1.0f - p);
+                    if (!linear) {
+                        dst_buf[o + 0] = fd_lt_linear_to_srgb(a_eff * nr + (1.0f - a_eff) * r);
+                        dst_buf[o + 1] = fd_lt_linear_to_srgb(a_eff * ng + (1.0f - a_eff) * g);
+                        dst_buf[o + 2] = fd_lt_linear_to_srgb(a_eff * nb + (1.0f - a_eff) * b);
+                    } else {
+                        dst_buf[o + 0] = a_eff * nr + (1.0f - a_eff) * r;
+                        dst_buf[o + 1] = a_eff * ng + (1.0f - a_eff) * g;
+                        dst_buf[o + 2] = a_eff * nb + (1.0f - a_eff) * b;
+                    }
+                }
+                if (k < 7) {                                 /* O(1) uint32 slide down one row */
+                    sa_sum += sh_tile[(base + k + 2 * R + 1) * FD_LT_SOL_TX + tx].x - sh_tile[(base + k) * FD_LT_SOL_TX + tx].x;
+                    sb_sum += sh_tile[(base + k + 2 * R + 1) * FD_LT_SOL_TX + tx].y - sh_tile[(base + k) * FD_LT_SOL_TX + tx].y;
+                }
+            }
+            __syncthreads();                                 /* shared-reuse barrier */
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Host helpers (all static — nm -g exports only the two FDIT_API symbols). */
 /* ------------------------------------------------------------------ */
 
@@ -511,6 +838,11 @@ FDIT_API int32_t fdit_local_tonemap_apply_f32(const float* src, float* dst, cons
     const int src_dev = fd_lt_is_device_ptr(src);
     const int dst_dev = fd_lt_is_device_ptr(dst);
 
+    /* Dynamic per-call legacy toggle: getenv on EVERY call, never cached. FDIT_LOCAL_TONEMAP_LEGACY=1
+     * runs the verbatim legacy 6-launch / 13-plane path; anything else takes the SoL path. */
+    const char* lt_legacy_env = getenv("FDIT_LOCAL_TONEMAP_LEGACY");
+    const int legacy_path = (lt_legacy_env != NULL && strcmp(lt_legacy_env, "1") == 0);
+
     /* ---- neutral fast path: bit-exact copy, never touches the compute pipeline ---- */
     if (cfg->opacity == 0.0f ||
         (cfg->shadow_recover == 0.0f && cfg->highlight_recover == 0.0f && cfg->detail_boost == 0.0f)) {
@@ -539,6 +871,7 @@ FDIT_API int32_t fdit_local_tonemap_apply_f32(const float* src, float* dst, cons
     std::lock_guard<std::mutex> lt_lock(g_lt_scratch_mu);
 
     do {
+      if (legacy_path) {                                  /* verbatim legacy 6-launch / 13-plane path */
         float* ws = fd_lt_acquire_scratch(total);         /* pooled: zero per-call alloc/free churn */
         if (ws == NULL) { err = -3; break; }
 
@@ -610,6 +943,84 @@ FDIT_API int32_t fdit_local_tonemap_apply_f32(const float* src, float* dst, cons
             if (cudaStreamSynchronize(stream) != cudaSuccess) { err = -3; break; }
         }
         if (cudaGetLastError() != cudaSuccess) { err = -3; break; }
+      } else {
+        /* ---- SoL path (default): 4 launches, affine-invariant Q25+tile32 guided filter ----
+         * Compact dynamic scratch: base region [pUU2: 2 float planes | pAB: 2 float planes]
+         * (pTATB REUSES pUU2 in pass 3), PLUS staging regions appended ONLY for host-resident
+         * pointers (!src_dev -> praw, !dst_dev -> pout, host mask -> PMs, host protect -> PPp).
+         * Device-resident calls allocate ONLY the 4 base planes (-69% VRAM vs legacy 13 planes). */
+        size_t pair_bytes = 0, base_bytes = 0, need = 0;
+        if (!fd_lt_mul_ok(n, sizeof(float2), &pair_bytes)) { err = -2; break; }        /* one float2 plane pair */
+        const size_t pair_aligned = (pair_bytes + 255u) & ~(size_t)255u;               /* 256B-aligned plane stride */
+        if (!fd_lt_mul_ok(2u, pair_aligned, &base_bytes)) { err = -2; break; }         /* pUU2 + pAB regions */
+        need = base_bytes;
+        const int mask_dev = (mask != NULL) ? fd_lt_is_device_ptr(mask) : 0;
+        const int prot_dev = (protect_mask != NULL) ? fd_lt_is_device_ptr(protect_mask) : 0;
+        if (!src_dev && !fd_lt_add_ok(need, b_raw, &need)) { err = -2; break; }
+        if (!dst_dev && !fd_lt_add_ok(need, b_raw, &need)) { err = -2; break; }
+        if (mask != NULL && !mask_dev && !fd_lt_add_ok(need, plane_bytes, &need)) { err = -2; break; }
+        if (protect_mask != NULL && !prot_dev && !fd_lt_add_ok(need, plane_bytes, &need)) { err = -2; break; }
+        float* ws = fd_lt_acquire_scratch(need);          /* pooled: zero per-call alloc/free churn */
+        if (ws == NULL) { err = -3; break; }
+        size_t cur = base_bytes;
+        float* praw = NULL; float* pout = NULL; float* PMs = NULL; float* PPp = NULL;
+        if (!src_dev) { praw = (float*)((char*)ws + cur); cur += b_raw; }
+        if (!dst_dev) { pout = (float*)((char*)ws + cur); cur += b_raw; }
+        if (mask != NULL && !mask_dev) { PMs = (float*)((char*)ws + cur); cur += plane_bytes; }
+        if (protect_mask != NULL && !prot_dev) { PPp = (float*)((char*)ws + cur); cur += plane_bytes; }
+
+        float2* pUU2 = (float2*)ws;                      /* hU,hUU -> later pTATB (reuse) */
+        /* pAB sits exactly one 256B-aligned plane stride after pUU2 (base is 256B-aligned
+         * from the pool), so neither region can clobber the appended staging areas. */
+        float2* pAB = (float2*)((char*)ws + pair_aligned);   /* a,b_u */
+        float2* pTATB = pUU2;                            /* pass 3 reuses the dead pUU2 region */
+        const int R = cfg->radius_px;                    /* [4..32] validated */
+        const int linear = cfg->is_linear != 0 ? 1 : 0;
+        const int invert = cfg->invert_mask != 0 ? 1 : 0;
+
+        const float* dev_src = src;
+        if (!src_dev) {                                  /* host buffer: H2D into scratch */
+            dev_src = praw;
+            if (cudaMemcpyAsync(praw, src, b_raw, cudaMemcpyHostToDevice, stream) != cudaSuccess) { err = -3; break; }
+        }
+        const float* Mraw = NULL; const float* Pp = NULL;   /* raw planes: sanitized inline in pass 4 */
+        if (mask != NULL) {
+            Mraw = mask_dev ? mask : PMs;                /* device masks run zero-copy: no D2D copy */
+            if (!mask_dev && cudaMemcpyAsync(PMs, mask, plane_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) { err = -3; break; }
+        }
+        if (protect_mask != NULL) {
+            Pp = prot_dev ? protect_mask : PPp;
+            if (!prot_dev && cudaMemcpyAsync(PPp, protect_mask, plane_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) { err = -3; break; }
+        }
+
+        unsigned gxs = (unsigned)(((size_t)width + FD_LT_SOL_TW - 1u) / FD_LT_SOL_TW);
+        unsigned gys = (unsigned)((size_t)height < 65535u ? (size_t)height : 65535u);
+        unsigned gxv = (unsigned)(((size_t)width + FD_LT_SOL_TX - 1u) / FD_LT_SOL_TX);
+        unsigned gyv = (unsigned)(((size_t)height + FD_LT_SOL_TY - 1u) / FD_LT_SOL_TY);
+        if (gxs > 65535u) gxs = 65535u;                  /* tile stride loops cover the remainder */
+        if (gxv > 65535u) gxv = 65535u;
+        if (gyv > 65535u) gyv = 65535u;
+        const size_t sm_scan = 2u * ((size_t)FD_LT_SOL_TW + 2u * (size_t)R) * sizeof(uint32_t)
+                             + 16u * sizeof(uint32_t);                          /* scan SMEM ~2.6 KB */
+        const size_t sm_tile = ((size_t)FD_LT_SOL_TY + 2u * (size_t)R) * FD_LT_SOL_TX * sizeof(uint2); /* <= 32 KiB at R=32 */
+        const dim3 gs(gxs, gys), gv(gxv, gyv);
+
+        fd_lt_k_hl_src_sol<<<gs, FD_LT_BLOCK, sm_scan, stream>>>(dev_src, pUU2, width, height, R, linear);       /* pass 1 */
+        fd_lt_k_boxv_ab_sol<<<gv, FD_LT_BLOCK, sm_tile, stream>>>(pUU2, pAB, width, height, R, cfg->guided_eps); /* pass 2 */
+        fd_lt_k_boxh_ab_sol<<<gs, FD_LT_BLOCK, sm_scan, stream>>>(pAB, pTATB, width, height, R);                 /* pass 3 */
+        float* dst_buf = dst_dev ? dst : pout;           /* device dst runs zero-copy */
+        fd_lt_k_boxv_recon_sol<<<gv, FD_LT_BLOCK, sm_tile, stream>>>(pTATB, dev_src, Mraw, Pp, dst_buf,
+                                                                     width, height, R, *cfg, invert);            /* pass 4 */
+
+        if (cudaGetLastError() != cudaSuccess) { err = -3; break; }
+        if (!dst_dev) {                                  /* host dst: D2H the result */
+            if (cudaMemcpyAsync(dst, pout, b_raw, cudaMemcpyDeviceToHost, stream) != cudaSuccess) { err = -3; break; }
+            if (cudaStreamSynchronize(stream) != cudaSuccess) { err = -3; break; }   /* only host D2H needs it */
+        } else {
+            if (cudaStreamSynchronize(stream) != cudaSuccess) { err = -3; break; }   /* sync before releasing g_lt_scratch_mu */
+        }
+        if (cudaGetLastError() != cudaSuccess) { err = -3; break; }
+      }
     } while (0);
 
     return err;                                          /* pool lives until process exit (atexit hook) */
