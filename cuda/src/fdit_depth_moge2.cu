@@ -5738,6 +5738,38 @@ void fdit_w27a_moge2_attn_bf16_launch(const float* qkv, float* att, int T, cudaS
 /* Handle                                                                  */
 /* ---------------------------------------------------------------------- */
 
+/* ---------------------------------------------------------------------- */
+/* FD-W30a: CUDA Graph capture/replay cache                                */
+/* ---------------------------------------------------------------------- */
+
+/* Full-body graph key: EVERY host-visible input that changes WHICH kernels
+ * get launched OR WHERE they read/write. mode_bits packs ALL env-var
+ * booleans that affect launched kernels so dynamic setenv/unsetenv
+ * in-process NEVER replays a stale graph; scratch_gen invalidates every
+ * cached graph whenever any scratch slot is reallocated (kernel argument
+ * pointers moved). */
+struct GraphKey {
+    int h = 0, w = 0, bh = 0, bw = 0;
+    int input_is_srgb = 0, want_normal = 0, want_mask = 0;
+    uint32_t mode_bits = 0;
+    const float* d_rgb_hwc = nullptr;
+    const float* d_out_normal_f32_opt = nullptr;
+    const float* d_out_mask_f32_opt = nullptr;
+    uint64_t scratch_gen = 0;
+};
+inline bool graph_key_eq(const GraphKey& a, const GraphKey& b) {
+    return a.h == b.h && a.w == b.w && a.bh == b.bh && a.bw == b.bw &&
+           a.input_is_srgb == b.input_is_srgb && a.want_normal == b.want_normal &&
+           a.want_mask == b.want_mask && a.mode_bits == b.mode_bits &&
+           a.d_rgb_hwc == b.d_rgb_hwc && a.d_out_normal_f32_opt == b.d_out_normal_f32_opt &&
+           a.d_out_mask_f32_opt == b.d_out_mask_f32_opt && a.scratch_gen == b.scratch_gen;
+}
+struct GraphEntry {
+    GraphKey key{};
+    cudaGraphExec_t exec = nullptr;
+    uint64_t last_use = 0;   /* LRU eviction order when the cache is full */
+};
+
 struct FditDepthMoge2 {
     float* arena = nullptr;                       /* all weights (fp32) */
     __nv_bfloat16* arena_bf16 = nullptr;          /* FD-W29a: pre-packed BF16 mirror arena */
@@ -5747,6 +5779,15 @@ struct FditDepthMoge2 {
     Scratch scr[S_COUNT];
     std::vector<float> h_pts_lr, h_mk_lr;         /* host D2H scratch */
 
+    /* FD-W30a: full-body CUDA Graph cache + capture plumbing + pinned D2H. */
+    GraphEntry graph_cache[4];                     /* fixed 4-slot LRU cache */
+    uint64_t graph_clock = 0;                      /* monotonic LRU clock */
+    uint64_t scratch_gen = 0;                      /* bumped by ensure() on every realloc */
+    cudaStream_t graph_stream = nullptr;           /* lazy cudaStreamNonBlocking */
+    cudaEvent_t graph_ev = nullptr;                /* lazy cudaEventDisableTiming */
+    float* h_pts_lr_pinned = nullptr;              /* lazy cudaHostAlloc 64*64*3 floats */
+    float* h_mk_lr_pinned = nullptr;               /* lazy cudaHostAlloc 64*64 floats */
+
     ~FditDepthMoge2() { destroy_impl(); }
 
     void destroy_impl() {
@@ -5755,6 +5796,18 @@ struct FditDepthMoge2 {
         for (auto& sc : scr) {
             if (sc.ptr) { (void)cudaFree(sc.ptr); sc.ptr = nullptr; sc.cap = 0; }
         }
+        /* FD-W30a: destroy EVERY cached graph exec + capture plumbing + pinned
+         * readback buffers and reset all pointers -> 0 B VRAM / host leak. */
+        for (auto& ge : graph_cache) {
+            if (ge.exec) { (void)cudaGraphExecDestroy(ge.exec); ge.exec = nullptr; }
+            ge.key = GraphKey{};
+            ge.last_use = 0;
+        }
+        graph_clock = 0;
+        if (graph_ev) { (void)cudaEventDestroy(graph_ev); graph_ev = nullptr; }
+        if (graph_stream) { (void)cudaStreamDestroy(graph_stream); graph_stream = nullptr; }
+        if (h_pts_lr_pinned) { (void)cudaFreeHost(h_pts_lr_pinned); h_pts_lr_pinned = nullptr; }
+        if (h_mk_lr_pinned) { (void)cudaFreeHost(h_mk_lr_pinned); h_mk_lr_pinned = nullptr; }
         w.clear();
     }
 
@@ -5765,6 +5818,8 @@ struct FditDepthMoge2 {
         if (cudaMalloc(reinterpret_cast<void**>(&sc.ptr), floats * sizeof(float)) != cudaSuccess)
             return nullptr;
         sc.cap = floats;
+        ++scratch_gen;   /* FD-W30a: invalidate every cached graph -- kernel
+                          * argument pointers moved. */
         return sc.ptr;
     }
 
@@ -5790,8 +5845,8 @@ struct FditDepthMoge2 {
 
 FDIT_API int fdit_depth_moge2_create(const char* safetensors_path,
                                      FditDepthMoge2** out) {
+    if (out) *out = nullptr;   /* zero *out BEFORE any ERR_ARG return */
     if (!safetensors_path || !safetensors_path[0] || !out) return FDIT_DEPTH_ERR_ARG;
-    *out = nullptr;
 
     fdit::MappedFile mf;
     if (!mf.open_ro(safetensors_path)) return FDIT_DEPTH_ERR_LOAD;
@@ -6031,6 +6086,32 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
      * output_blocks.4 straight from nout[4] + rtb into raw. */
     const bool w29e_l4_fuse = use_w29e && use_w29c;
 
+    /* FD-W30a: hoisted per-call env reads that feed the graph mode_bits pack
+     * (read ONCE here so the captured body, every launch and the cache key
+     * all agree on ONE env read per call). */
+    const char* attn_tf32_env = std::getenv("FDIT_MOGE2_ATTN_TF32");
+    const bool attn_tf32 = (attn_tf32_env && attn_tf32_env[0] == '1');
+    const char* encproj_tf32_env = std::getenv("FDIT_MOGE2_ENCPROJ_TF32");
+    const bool encproj_tf32 = (encproj_tf32_env && encproj_tf32_env[0] == '1');
+    /* FD-W27a: default is the Pure-PTX BF16 m16n8k16 kernel
+     * k_moge2_flash_attn_bf16; FDIT_MOGE2_ATTN_TF32=1 opts back into the
+     * TF32 m16n8k8 kernel k_moge2_flash_attn. */
+    const void* attn_kernel = attn_tf32 ? reinterpret_cast<const void*>(k_moge2_flash_attn)
+                                        : reinterpret_cast<const void*>(k_moge2_flash_attn_bf16);
+    /* FD-W30a: pack ALL env-var booleans that affect launched kernels into one
+     * word so dynamic setenv/unsetenv in-process NEVER replays a stale graph. */
+    uint32_t mode_bits = 0;
+    if (attn_tf32)        mode_bits |= 1u << 0;
+    if (gemm_tf32)        mode_bits |= 1u << 1;
+    if (encproj_tf32)     mode_bits |= 1u << 2;
+    if (conv3x3_tf32)     mode_bits |= 1u << 3;
+    if (convt_tf32)       mode_bits |= 1u << 4;
+    if (use_bf16_w)       mode_bits |= 1u << 5;
+    if (use_conv3x3_co64) mode_bits |= 1u << 6;
+    if (use_w29c)         mode_bits |= 1u << 7;
+    if (use_w29d)         mode_bits |= 1u << 8;
+    if (use_w29e)         mode_bits |= 1u << 9;
+
     /* ---- ensure scratch ---- */
     /* FD-W29d pillar 1: S_IMG (-3.07 MiB peak scratch at 592x592) is skipped
      * entirely -- k_resize_norm_patch_im2col writes patch-major tokens
@@ -6089,6 +6170,14 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
     float* resp = handle->ensure(S_RESP, (size_t)h * w * 3);
     float* pts_lr = handle->ensure(S_PTS_LR, 64 * 64 * 3);
     float* mk_lr  = handle->ensure(S_MK_LR, 64 * 64);
+    /* FD-W30a: hoist S_MASK_TMP BEFORE Step 1 so ZERO cudaMalloc occurs inside
+     * the captured region -- the caller skipped the mask output but the LM
+     * shift still needs a sigmoid mask. */
+    float* mt = nullptr;
+    if (!d_out_mask_f32_opt) {
+        mt = handle->ensure(S_MASK_TMP, (size_t)h * w);
+        if (!mt) return FDIT_DEPTH_ERR_OOM;
+    }
     if ((!img && !use_w29d_patch) || !xa || !xb || !ln || !qkv || !att || !mid ||
         (!use_w29e && (!qh || !kh || !vh || !sc)) ||
         !tap5 || !tap11 || !enc || !feat0 || !pos || !h1 || !h2 || !ms || !nhid ||
@@ -6100,10 +6189,26 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
     const float* mean_p = handle->wp("encoder.image_mean");
     const float* std_p  = handle->wp("encoder.image_std");
 
+    /* FD-W30a: uv spans are needed BOTH inside the captured body (k_uv) and
+     * after it (LM gather) -- compute once here, outside the lambda. */
+    float span_x = aspect / sqrtf(1.0f + aspect * aspect);
+    float span_y = 1.0f / sqrtf(1.0f + aspect * aspect);
+
+    /* FD-W30a: Steps 1..11a as ONE capturable lambda -- every launch uses
+     * run_st (NEVER st) so the same body can be captured on exec_st or run
+     * directly on the caller's stream. All scratch pointers were ensured
+     * above: ZERO cudaMalloc happens inside the captured region. */
+    auto launch_body = [&](cudaStream_t run_st) {
+
+    /* FD-W30a hotfix: LOCAL token ping-pong pointers -- the std::swap calls
+     * inside the block loop must NEVER mutate the outer xa/xb captures. */
+    float* cur_xa = xa;
+    float* cur_xb = xb;
+
     /* 1+2) FD-W29d pillar 1: fused resize + normalize + patch im2col writes
      * DIRECTLY into mid (S_MID holds T * kMlpDim floats >= P0 * 588 and is
      * completely unused before ViT block 0), then ONE tensor-core k_gemm_bf16
-     * patch embed into rows 1..P0 of xa (row 0 stays reserved for cls_token
+     * patch embed into rows 1..P0 of cur_xa (row 0 stays reserved for cls_token
      * exactly like k_patch_embed). */
     const float* pe_w = handle->wp("encoder.backbone.patch_embed.proj.weight");
     const float* pe_b = handle->wp("encoder.backbone.patch_embed.proj.bias");
@@ -6112,54 +6217,43 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         const void* rip_args[] = {&d_rgb_hwc, &mean_p, &std_p, &mid, &h, &w, &bh, &bw, &srgb_flag};
         (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resize_norm_patch_im2col),
                                dim3(ceildiv(TH * TW * 3, 256)), dim3(256),
-                               const_cast<void**>(rip_args), 0, st);
+                               const_cast<void**>(rip_args), 0, run_st);
         GemmSpec pe{mid, pe_w, pe_b, nullptr, nullptr, P0, kDim, 588, kDim, 0,
                     use_bf16_w ? handle->w_bf16_of(pe_w) : nullptr};
-        launch_gemm(pe, xa + kDim, st, gemm_tf32);
+        launch_gemm(pe, cur_xa + kDim, run_st, gemm_tf32);
     } else {
         /* Untouched pre-FD-W29d path: resize + normalize -> NCHW [3, TH, TW]. */
-        k_resize_norm<<<ceildiv(TH * TW * 3, 256), 256, 0, st>>>(
+        k_resize_norm<<<ceildiv(TH * TW * 3, 256), 256, 0, run_st>>>(
             d_rgb_hwc, mean_p, std_p, img, h, w, TH, TW, input_is_srgb ? 1 : 0);
         /* Patch embed -> tokens rows 1..T-1. */
-        k_patch_embed<<<P0, 128, 0, st>>>(img, pe_w, pe_b, xa, bh, bw);
+        k_patch_embed<<<P0, 128, 0, run_st>>>(img, pe_w, pe_b, cur_xa, bh, bw);
     }
 
     /* 3) positional embedding (direct when 37x37, else bicubic). */
     const float* pos_pe = handle->wp("encoder.backbone.pos_embed");
     const float* pos_ptr = pos_pe;
     if (!(bh == 37 && bw == 37)) {
-        k_pos_bicubic<<<ceildiv(T * kDim, 256), 256, 0, st>>>(pos_pe, pos, bh, bw);
+        k_pos_bicubic<<<ceildiv(T * kDim, 256), 256, 0, run_st>>>(pos_pe, pos, bh, bw);
         pos_ptr = pos;
     }
     const float* cls_tok = handle->wp("encoder.backbone.cls_token");
 
-    /* 4) prepend cls + add pos -> xb. */
-    k_add_cls_pos<<<ceildiv(T * kDim, 256), 256, 0, st>>>(xa, pos_ptr, cls_tok, xb, T);
+    /* 4) prepend cls + add pos -> cur_xb. */
+    k_add_cls_pos<<<ceildiv(T * kDim, 256), 256, 0, run_st>>>(cur_xa, pos_ptr, cls_tok, cur_xb, T);
 
     /* 5) transformer blocks. */
     const float* attn_qkv = qkv;
     float*       attn_att = att;
     int          attn_T   = T;
     const void* args_attn[] = {&attn_qkv, &attn_att, &attn_T};
-    /* FD-W27a: default is the Pure-PTX BF16 m16n8k16 kernel
-     * k_moge2_flash_attn_bf16; FDIT_MOGE2_ATTN_TF32=1 opts back into the
-     * TF32 m16n8k8 kernel k_moge2_flash_attn. Read ONCE on the host before
-     * the block loop so CUDA Graph capture/replay stays safe. */
-    const char* attn_tf32_env = std::getenv("FDIT_MOGE2_ATTN_TF32");
-    const void* attn_kernel = (attn_tf32_env && attn_tf32_env[0] == '1')
-                                  ? reinterpret_cast<const void*>(k_moge2_flash_attn)
-                                  : reinterpret_cast<const void*>(k_moge2_flash_attn_bf16);
+    /* FD-W27a/FD-W27d: attn_kernel / encproj_tf32 selection was hoisted above
+     * the captured body so the graph cache key (mode_bits) and every launch
+     * agree on ONE env read per call. */
     /* FD-W27b: default is the Pure-PTX BF16 m16n8k16 kernel k_gemm_bf16;
      * FDIT_MOGE2_GEMM_TF32=1 opts back into the TF32 m16n8k8 kernel
      * k_gemm. Read ONCE on the host before the block loop so CUDA Graph
      * capture/replay stays safe (dynamic setenv/unsetenv in-process works
      * because the flag is re-read per fdit_moge2_infer call). */
-    /* FD-W27d: default is the Pure-PTX BF16 m16n8k16 fused dual-GEMM
-     * k_enc_proj_bf16; FDIT_MOGE2_ENCPROJ_TF32=1 opts back into the TF32
-     * m16n8k8 kernel k_enc_proj. Read ONCE on the host before the encoder
-     * output-projection launch so CUDA Graph capture/replay stays safe. */
-    const char* encproj_tf32_env = std::getenv("FDIT_MOGE2_ENCPROJ_TF32");
-    const bool encproj_tf32 = (encproj_tf32_env && encproj_tf32_env[0] == '1');
     for (int b = 0; b < kBlocks; ++b) {
         std::string p = "encoder.backbone.blocks." + std::to_string(b) + ".";
         const float* n1w = handle->wp((p + "norm1.weight").c_str());
@@ -6177,10 +6271,10 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         const float* f2b = handle->wp((p + "mlp.fc2.bias").c_str());
         const float* ls2 = handle->wp((p + "ls2.gamma").c_str());
 
-        k_ln<<<T, 128, 0, st>>>(xb, n1w, n1b, ln, T, kLnEps);
+        k_ln<<<T, 128, 0, run_st>>>(cur_xb, n1w, n1b, ln, T, kLnEps);
         GemmSpec g{ln, qkvw, qkvb, nullptr, nullptr, T, 3 * kDim, kDim, 3 * kDim, 0,
                    use_bf16_w ? handle->w_bf16_of(qkvw) : nullptr};
-        launch_gemm(g, qkv, st, gemm_tf32);
+        launch_gemm(g, qkv, run_st, gemm_tf32);
         /* FD-W26d: fused Multi-Head FlashAttention-2 replaces the pre-wave
          * 19-kernel sequence (k_split_qkv + 6x [Q@K^T GEMM + k_softmax +
          * P@V GEMM]) with ONE cudaLaunchKernel -- the T x T score matrix
@@ -6190,24 +6284,24 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
          * TF32 m16n8k8 when FDIT_MOGE2_ATTN_TF32=1). */
         (void)cudaLaunchKernel(attn_kernel,
                                dim3(ceildiv(T, 64), kHeads), dim3(128),
-                               const_cast<void**>(args_attn), 0, st);
-        GemmSpec gj{att, pw, pb, xb, ls1, T, kDim, kDim, kDim, 2,
+                               const_cast<void**>(args_attn), 0, run_st);
+        GemmSpec gj{att, pw, pb, cur_xb, ls1, T, kDim, kDim, kDim, 2,
                     use_bf16_w ? handle->w_bf16_of(pw) : nullptr};
-        launch_gemm(gj, xa, st, gemm_tf32);
-        std::swap(xa, xb);
+        launch_gemm(gj, cur_xa, run_st, gemm_tf32);
+        std::swap(cur_xa, cur_xb);
 
-        k_ln<<<T, 128, 0, st>>>(xb, n2w, n2b, ln, T, kLnEps);
+        k_ln<<<T, 128, 0, run_st>>>(cur_xb, n2w, n2b, ln, T, kLnEps);
         GemmSpec g1{ln, f1w, f1b, nullptr, nullptr, T, kMlpDim, kDim, kMlpDim, 1,
                     use_bf16_w ? handle->w_bf16_of(f1w) : nullptr};
-        launch_gemm(g1, mid, st, gemm_tf32);
-        GemmSpec g2{mid, f2w, f2b, xb, ls2, T, kDim, kMlpDim, kDim, 2,
+        launch_gemm(g1, mid, run_st, gemm_tf32);
+        GemmSpec g2{mid, f2w, f2b, cur_xb, ls2, T, kDim, kMlpDim, kDim, 2,
                     use_bf16_w ? handle->w_bf16_of(f2w) : nullptr};
-        launch_gemm(g2, xa, st, gemm_tf32);
-        std::swap(xa, xb);
+        launch_gemm(g2, cur_xa, run_st, gemm_tf32);
+        std::swap(cur_xa, cur_xb);
 
-        if (b == 5)  k_ln<<<T, 128, 0, st>>>(xb, handle->wp("encoder.backbone.norm.weight"),
+        if (b == 5)  k_ln<<<T, 128, 0, run_st>>>(cur_xb, handle->wp("encoder.backbone.norm.weight"),
                                              handle->wp("encoder.backbone.norm.bias"), tap5, T, kLnEps);
-        if (b == 11) k_ln<<<T, 128, 0, st>>>(xb, handle->wp("encoder.backbone.norm.weight"),
+        if (b == 11) k_ln<<<T, 128, 0, run_st>>>(cur_xb, handle->wp("encoder.backbone.norm.weight"),
                                              handle->wp("encoder.backbone.norm.bias"), tap11, T, kLnEps);
     }
 
@@ -6227,7 +6321,7 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                                            : reinterpret_cast<const void*>(k_enc_proj_bf16);
         (void)cudaLaunchKernel(ep_kern,
                                dim3(ceildiv(kDim, 64), ceildiv(P0, 64)),
-                               dim3(128), const_cast<void**>(ep_args), 0, st);
+                               dim3(128), const_cast<void**>(ep_args), 0, run_st);
     }
 
     /* 7) scale_head MLP on cls_tok -> ms_raw (metric_scale = exp(ms_raw)). */
@@ -6237,24 +6331,22 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
     GemmSpec m0{tap11, m0w, handle->wp("scale_head.0.bias"),
                 nullptr, nullptr, 1, kDim, kDim, kDim, 4,
                 use_bf16_w ? handle->w_bf16_of(m0w) : nullptr};
-    launch_gemm(m0, h1, st, gemm_tf32);
+    launch_gemm(m0, h1, run_st, gemm_tf32);
     GemmSpec m1{h1, m1w, handle->wp("scale_head.2.bias"),
                 nullptr, nullptr, 1, kDim, kDim, kDim, 4,
                 use_bf16_w ? handle->w_bf16_of(m1w) : nullptr};
-    launch_gemm(m1, h2, st, gemm_tf32);
+    launch_gemm(m1, h2, run_st, gemm_tf32);
     GemmSpec m2{h2, m2w, handle->wp("scale_head.4.bias"),
                 nullptr, nullptr, 1, 1, kDim, 1, 0,
                 use_bf16_w ? handle->w_bf16_of(m2w) : nullptr};
-    launch_gemm(m2, ms, st, gemm_tf32);
+    launch_gemm(m2, ms, run_st, gemm_tf32);
 
-    /* 8) UV levels + level-0 concat. */
-    float span_x = aspect / sqrtf(1.0f + aspect * aspect);
-    float span_y = 1.0f / sqrtf(1.0f + aspect * aspect);
+    /* 8) UV levels + level-0 concat (span_x/span_y computed above the body). */
     for (int i = 0; i < kLevels; ++i) {
         int wl = bw << i, hl = bh << i;
-        k_uv<<<ceildiv(wl * hl, 256), 256, 0, st>>>(uv[i], wl, hl, span_x, span_y);
+        k_uv<<<ceildiv(wl * hl, 256), 256, 0, run_st>>>(uv[i], wl, hl, span_x, span_y);
     }
-    k_concat_enc_uv<<<ceildiv(P0 * 386, 256), 256, 0, st>>>(enc, uv[0], feat0, P0);
+    k_concat_enc_uv<<<ceildiv(P0 * 386, 256), 256, 0, run_st>>>(enc, uv[0], feat0, P0);
 
     /* 9) neck ConvStack. */
     std::string nk = "neck.";
@@ -6263,7 +6355,7 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                 handle->wp((nk + "input_blocks.0.bias").c_str()), nullptr, nullptr,
                 P0, kCH[0], kInCH[0], kCH[0], 0,
                 use_bf16_w ? handle->w_bf16_of(nbw) : nullptr};
-    launch_gemm(nb, nout[0], st, gemm_tf32);
+    launch_gemm(nb, nout[0], run_st, gemm_tf32);
     for (int i = 1; i < kLevels; ++i) {
         int pi = (bh << i) * (bw << i);
         int rs_ci = (i < 4) ? kCH[i] : kCH[3];   /* resampler-3 conv: 64 -> 32 */
@@ -6283,16 +6375,16 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                                          &hi, &wi, &kCH[i - 1], &kCH[i]};
                 (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_convt2x2_bf16_w16_to_bf16),
                                        dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)),
-                                       dim3(128), const_cast<void**>(ct_args), 0, st);
+                                       dim3(128), const_cast<void**>(ct_args), 0, run_st);
             } else {
                 launch_k_convt2x2(
                     nout[i - 1], rsw, rsb, rta, hi, wi, kCH[i - 1], kCH[i],
-                    dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)), st,
+                    dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)), run_st,
                     convt_tf32,
                     (!convt_tf32 && use_bf16_w) ? handle->w_bf16_of(rsw) : nullptr);
             }
         } else if (!l4_fuse) {
-            k_up2<<<ceildiv(pi * kCH[i - 1], 256), 256, 0, st>>>(
+            k_up2<<<ceildiv(pi * kCH[i - 1], 256), 256, 0, run_st>>>(
                 nout[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
         }
         std::string rc = nk + "resamplers." + std::to_string(i - 1) + ".1.";
@@ -6311,12 +6403,12 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                                          &z0, &z0, &z0};
                 (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_in),
                                        dim3(ceildiv(kCH[i], 64), ceildiv(bw << i, 8), ceildiv(bh << i, 8)),
-                                       dim3(256), const_cast<void**>(ci_args), 0, st);
+                                       dim3(256), const_cast<void**>(ci_args), 0, run_st);
             } else {
                 launch_k_conv3x3(
                     rta, rcw, handle->wp((rc + "bias").c_str()),
                     nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0,
-                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
+                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), run_st,
                    conv3x3_tf32,
                     (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(rcw) : nullptr,
                     use_conv3x3_co64);
@@ -6330,14 +6422,14 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                                       &fus_Hi, &fus_Wi, &rs_ci, &kCH[i]};
             (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_up2_conv3x3_bf16_co32_w16),
                                    dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)),
-                                   dim3(128), const_cast<void**>(fus_args), 0, st);
+                                   dim3(128), const_cast<void**>(fus_args), 0, run_st);
         }
         const float* ibw = handle->wp((nk + "input_blocks." + std::to_string(i) + ".weight").c_str());
         const float* ibb = handle->wp((nk + "input_blocks." + std::to_string(i) + ".bias").c_str());
         if (!use_w29c) {
             GemmSpec ib{uv[i], ibw, ibb, rtb, nullptr, pi, kCH[i], kInCH[i], kCH[i], 3,
                         use_bf16_w ? handle->w_bf16_of(ibw) : nullptr};
-            launch_gemm(ib, rtb, st, gemm_tf32);
+            launch_gemm(ib, rtb, run_st, gemm_tf32);
         } else {
             /* FD-W29c pillar 2: exact-FP32 K=2 uv projection replaces the
              * 87.5%-empty MMA-K GEMM. i < 4 stays IN PLACE in rtb; i == 4
@@ -6349,7 +6441,7 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
             unsigned uvp_blocks = static_cast<unsigned>(((size_t)pi * (size_t)kCH[i] + 255u) / 256u);
             if (uvp_blocks > 65535u) uvp_blocks = 65535u;
             (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_uv_proj_add),
-                                   dim3(uvp_blocks), dim3(256), const_cast<void**>(uvp_args), 0, st);
+                                   dim3(uvp_blocks), dim3(256), const_cast<void**>(uvp_args), 0, run_st);
         }
         if (i < 4) {
             std::string rb = nk + "res_blocks." + std::to_string(i) + ".0.layers.";
@@ -6368,12 +6460,12 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                                          &o_relu, &o_add, &o_pre};
                 (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_out),
                                        dim3(ceildiv(kCH[i], 64), ceildiv(bw << i, 8), ceildiv(bh << i, 8)),
-                                       dim3(256), const_cast<void**>(co_args), 0, st);
+                                       dim3(256), const_cast<void**>(co_args), 0, run_st);
             } else {
                 launch_k_conv3x3(
                     rtb, r2w, handle->wp((rb + "2.bias").c_str()),
                     nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1,
-                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
+                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), run_st,
                    conv3x3_tf32,
                 (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r2w) : nullptr,
                 use_conv3x3_co64);
@@ -6392,18 +6484,18 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                                          &a_relu, &a_add, &a_pre};
                 (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_in),
                                        dim3(ceildiv(kCH[i], 64), ceildiv(bw << i, 8), ceildiv(bh << i, 8)),
-                                       dim3(256), const_cast<void**>(ci_args), 0, st);
+                                       dim3(256), const_cast<void**>(ci_args), 0, run_st);
             } else {
                 launch_k_conv3x3(
                     nhid, r5w, handle->wp((rb + "5.bias").c_str()),
                     rtb, nout[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0,
-                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
+                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), run_st,
                    conv3x3_tf32,
                 (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r5w) : nullptr,
                 use_conv3x3_co64);
             }
         } else if (!use_w29c) {
-            k_copy<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(rtb, nout[i], pi * kCH[i]);
+            k_copy<<<ceildiv(pi * kCH[i], 256), 256, 0, run_st>>>(rtb, nout[i], pi * kCH[i]);
         }
     }
 
@@ -6417,7 +6509,7 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                     handle->wp((hk + ".input_blocks.0.bias").c_str()), nullptr, nullptr,
                     P0, kCH[0], kCH[0], kCH[0], 0,
                     use_bf16_w ? handle->w_bf16_of(hbw) : nullptr};
-        launch_gemm(hb, hx[0], st, gemm_tf32);
+        launch_gemm(hb, hx[0], run_st, gemm_tf32);
         for (int i = 1; i < kLevels; ++i) {
             int pi = (bh << i) * (bw << i);
             int rs_ci = (i < 4) ? kCH[i] : kCH[3];   /* resampler-3 conv: 64 -> 32 */
@@ -6437,16 +6529,16 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                                              &hi, &wi, &kCH[i - 1], &kCH[i]};
                     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_convt2x2_bf16_w16_to_bf16),
                                            dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)),
-                                           dim3(128), const_cast<void**>(ct_args), 0, st);
+                                           dim3(128), const_cast<void**>(ct_args), 0, run_st);
                 } else {
                     launch_k_convt2x2(
                         hx[i - 1], rsw, rsb, rta, hi, wi, kCH[i - 1], kCH[i],
-                        dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)), st,
+                        dim3(ceildiv(kCH[i], FDIT_CONVT2X2_TN), ceildiv(hi * wi, FDIT_CONVT2X2_TM)), run_st,
                         convt_tf32,
                         (!convt_tf32 && use_bf16_w) ? handle->w_bf16_of(rsw) : nullptr);
                 }
             } else if (!l4_fuse) {
-                k_up2<<<ceildiv(pi * kCH[i - 1], 256), 256, 0, st>>>(
+                k_up2<<<ceildiv(pi * kCH[i - 1], 256), 256, 0, run_st>>>(
                     hx[i - 1], rta, pi, bh << (i - 1), bw << (i - 1), kCH[i - 1]);
             }
             std::string rc = hk + ".resamplers." + std::to_string(i - 1) + ".1.";
@@ -6465,12 +6557,12 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                                              &z0, &z0, &z0};
                     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_in),
                                            dim3(ceildiv(kCH[i], 64), ceildiv(bw << i, 8), ceildiv(bh << i, 8)),
-                                           dim3(256), const_cast<void**>(ci_args), 0, st);
+                                           dim3(256), const_cast<void**>(ci_args), 0, run_st);
                 } else {
                     launch_k_conv3x3(
                         rta, rcw, handle->wp((rc + "bias").c_str()),
                         nullptr, rtb, pi, bh << i, bw << i, rs_ci, kCH[i], 0, 0, 0,
-                       dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
+                       dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), run_st,
                        conv3x3_tf32,
                         (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(rcw) : nullptr,
                         use_conv3x3_co64);
@@ -6484,7 +6576,7 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                                           &fus_Hi, &fus_Wi, &rs_ci, &kCH[i]};
                 (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_up2_conv3x3_bf16_co32_w16),
                                        dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)),
-                                       dim3(128), const_cast<void**>(fus_args), 0, st);
+                                       dim3(128), const_cast<void**>(fus_args), 0, run_st);
             }
             const float* ibw = handle->wp((hk + ".input_blocks." + std::to_string(i) + ".weight").c_str());
             GemmSpec ib{nout[i], ibw,
@@ -6499,9 +6591,9 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                 /* FD-W29c pillar 3: the level-4 input block lands DIRECTLY in
                  * hx[4] (res = rtb is a disjoint buffer) -- the level-4 head
                  * k_copy is gone. */
-                launch_gemm(ib, hx[4], st, gemm_tf32);
+                launch_gemm(ib, hx[4], run_st, gemm_tf32);
             } else {
-                launch_gemm(ib, rtb, st, gemm_tf32);
+                launch_gemm(ib, rtb, run_st, gemm_tf32);
             }
             if (i < 4) {
                 std::string rb = hk + ".res_blocks." + std::to_string(i) + ".0.layers.";
@@ -6520,12 +6612,12 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                                              &o_relu, &o_add, &o_pre};
                     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_out),
                                            dim3(ceildiv(kCH[i], 64), ceildiv(bw << i, 8), ceildiv(bh << i, 8)),
-                                           dim3(256), const_cast<void**>(co_args), 0, st);
+                                           dim3(256), const_cast<void**>(co_args), 0, run_st);
                 } else {
                     launch_k_conv3x3(
                         rtb, r2w, handle->wp((rb + "2.bias").c_str()),
                         nullptr, nhid, pi, bh << i, bw << i, kCH[i], kCH[i], 1, 0, 1,
-                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
+                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), run_st,
                    conv3x3_tf32,
                     (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r2w) : nullptr,
                     use_conv3x3_co64);
@@ -6543,18 +6635,18 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                                              &a_relu, &a_add, &a_pre};
                     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_in),
                                            dim3(ceildiv(kCH[i], 64), ceildiv(bw << i, 8), ceildiv(bh << i, 8)),
-                                           dim3(256), const_cast<void**>(ci_args), 0, st);
+                                           dim3(256), const_cast<void**>(ci_args), 0, run_st);
                 } else {
                     launch_k_conv3x3(
                         nhid, r5w, handle->wp((rb + "5.bias").c_str()),
                         rtb, hx[i], pi, bh << i, bw << i, kCH[i], kCH[i], 0, 1, 0,
-                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), st,
+                   dim3(ceildiv(kCH[i], 32), ceildiv(bw << i, 8), ceildiv(bh << i, 8)), run_st,
                    conv3x3_tf32,
                     (!conv3x3_tf32 && use_bf16_w) ? handle->w_bf16_of(r5w) : nullptr,
                     use_conv3x3_co64);
                 }
             } else if (!use_w29c) {
-                k_copy<<<ceildiv(pi * kCH[i], 256), 256, 0, st>>>(rtb, hx[i], pi * kCH[i]);
+                k_copy<<<ceildiv(pi * kCH[i], 256), 256, 0, run_st>>>(rtb, hx[i], pi * kCH[i]);
             }
         }
         int cout = (hs == 2) ? 1 : 3;   /* mask -> 1ch, points/normal -> 3ch */
@@ -6575,7 +6667,7 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
             unsigned hf_blocks = static_cast<unsigned>((p4 + 255) / 256);
             if (hf_blocks > 65535u) hf_blocks = 65535u;
             (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_head_l4_fused_out),
-                                   dim3(hf_blocks), dim3(256), const_cast<void**>(hf_args), 0, st);
+                                   dim3(hf_blocks), dim3(256), const_cast<void**>(hf_args), 0, run_st);
         } else if (use_w29c) {
             /* FD-W29c pillar 3: exact-FP32 float4 head output projection at
              * the memory-bandwidth roofline instead of the 95.3%-98.4%-empty
@@ -6587,13 +6679,13 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
             unsigned ho_blocks = static_cast<unsigned>((p4 + 255) / 256);
             if (ho_blocks > 65535u) ho_blocks = 65535u;
             (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_head_out_c32),
-                                   dim3(ho_blocks), dim3(256), const_cast<void**>(ho_args), 0, st);
+                                   dim3(ho_blocks), dim3(256), const_cast<void**>(ho_args), 0, run_st);
         } else {
             GemmSpec ob{hx[4], obw,
                         handle->wp((hk + ".output_blocks.4.bias").c_str()), nullptr, nullptr,
                         p4, cout, kCH[4], cout, 0,
                         use_bf16_w ? handle->w_bf16_of(obw) : nullptr};
-            launch_gemm(ob, raw, st, gemm_tf32);
+            launch_gemm(ob, raw, run_st, gemm_tf32);
         }
 
         const int sh4 = bh << 4, sw4 = bw << 4;
@@ -6613,83 +6705,192 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                 unsigned rp_blocks = static_cast<unsigned>(((size_t)h * (size_t)w + 255u) / 256u);
                 if (rp_blocks > 65535u) rp_blocks = 65535u;
                 (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resize_post_out),
-                                       dim3(rp_blocks), dim3(256), const_cast<void**>(rp_args), 0, st);
+                                       dim3(rp_blocks), dim3(256), const_cast<void**>(rp_args), 0, run_st);
             }
         } else if (hs == 0) {   /* points: resize -> remap(exp) */
-            k_resize_out<<<ceildiv(h * w * 3, 256), 256, 0, st>>>(raw, resp, sh4, sw4, h, w, 3);
-            k_remap_points<<<ceildiv(h * w, 256), 256, 0, st>>>(resp, h * w);
+            k_resize_out<<<ceildiv(h * w * 3, 256), 256, 0, run_st>>>(raw, resp, sh4, sw4, h, w, 3);
+            k_remap_points<<<ceildiv(h * w, 256), 256, 0, run_st>>>(resp, h * w);
         } else if (hs == 1 && d_out_normal_f32_opt) {
-            k_resize_out<<<ceildiv(h * w * 3, 256), 256, 0, st>>>(raw, d_out_normal_f32_opt,
+            k_resize_out<<<ceildiv(h * w * 3, 256), 256, 0, run_st>>>(raw, d_out_normal_f32_opt,
                                                                   sh4, sw4, h, w, 3);
-            k_normalize_l2<<<ceildiv(h * w, 256), 256, 0, st>>>(d_out_normal_f32_opt, h * w);
+            k_normalize_l2<<<ceildiv(h * w, 256), 256, 0, run_st>>>(d_out_normal_f32_opt, h * w);
         } else if (hs == 2 && d_out_mask_f32_opt) {
-            k_resize_out<<<ceildiv(h * w, 256), 256, 0, st>>>(raw, d_out_mask_f32_opt,
+            k_resize_out<<<ceildiv(h * w, 256), 256, 0, run_st>>>(raw, d_out_mask_f32_opt,
                                                               sh4, sw4, h, w, 1);
-            k_sigmoid<<<ceildiv(h * w, 256), 256, 0, st>>>(d_out_mask_f32_opt, h * w);
+            k_sigmoid<<<ceildiv(h * w, 256), 256, 0, run_st>>>(d_out_mask_f32_opt, h * w);
         }
     }
 
-    /* 11) recover_focal_shift: ALWAYS run. When the caller did not request
-     *     the mask output, compute it into S_MASK_TMP so the LM shift is
-     *     applied regardless. Nearest-downsample masked samples to 64x64,
-     *     D2H, LM solve on host. */
-    float shift = 0.0f;
-    {
-        const float* mask_src = d_out_mask_f32_opt;
-        if (!mask_src) {
-            float* mt = handle->ensure(S_MASK_TMP, (size_t)h * w);
-            if (!mt) return FDIT_DEPTH_ERR_OOM;
-            if (use_w29e) {
-                /* FD-W29e pillar 2: fused resize + sigmoid for the scratch
-                 * mask replaces the k_resize_out + k_sigmoid pair. */
-                const int sh4m = bh << 4, sw4m = bw << 4;
-                const int rp_mode = 2;
-                const void* rp_args[] = {&raw, &mt, &sh4m, &sw4m, &h, &w, &rp_mode};
-                unsigned rp_blocks = static_cast<unsigned>(((size_t)h * (size_t)w + 255u) / 256u);
-                if (rp_blocks > 65535u) rp_blocks = 65535u;
-                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resize_post_out),
-                                       dim3(rp_blocks), dim3(256), const_cast<void**>(rp_args), 0, st);
-            } else {
-                k_resize_out<<<ceildiv(h * w, 256), 256, 0, st>>>(raw, mt, bh << 4, bw << 4, h, w, 1);
-                k_sigmoid<<<ceildiv(h * w, 256), 256, 0, st>>>(mt, h * w);
-            }
-            mask_src = mt;
+    /* 11a) recover_focal_shift prep -- INSIDE the captured body: when the
+     *      caller did not request the mask output, compute it into the
+     *      HOISTED S_MASK_TMP scratch (ensured above Step 1, zero cudaMalloc
+     *      during capture), then nearest-downsample masked samples to 64x64
+     *      into pts_lr/mk_lr. The D2H copy, LM solve and Step 12 run AFTER
+     *      the body below. */
+    const float* mask_src = d_out_mask_f32_opt;
+    if (!mask_src) {
+        if (use_w29e) {
+            /* FD-W29e pillar 2: fused resize + sigmoid for the scratch
+             * mask replaces the k_resize_out + k_sigmoid pair. */
+            const int sh4m = bh << 4, sw4m = bw << 4;
+            const int rp_mode = 2;
+            const void* rp_args[] = {&raw, &mt, &sh4m, &sw4m, &h, &w, &rp_mode};
+            unsigned rp_blocks = static_cast<unsigned>(((size_t)h * (size_t)w + 255u) / 256u);
+            if (rp_blocks > 65535u) rp_blocks = 65535u;
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resize_post_out),
+                                   dim3(rp_blocks), dim3(256), const_cast<void**>(rp_args), 0, run_st);
+        } else {
+            k_resize_out<<<ceildiv(h * w, 256), 256, 0, run_st>>>(raw, mt, bh << 4, bw << 4, h, w, 1);
+            k_sigmoid<<<ceildiv(h * w, 256), 256, 0, run_st>>>(mt, h * w);
         }
-        k_ds_nearest<<<ceildiv(64 * 64 * 3, 256), 256, 0, st>>>(resp, pts_lr, h, w, 3);
-        k_ds_nearest<<<ceildiv(64 * 64, 256), 256, 0, st>>>(mask_src, mk_lr, h, w, 1);
-        if (cudaMemcpyAsync(handle->h_pts_lr.data(), pts_lr, handle->h_pts_lr.size() * sizeof(float),
-                            cudaMemcpyDeviceToHost, st) == cudaSuccess &&
-            cudaMemcpyAsync(handle->h_mk_lr.data(), mk_lr, handle->h_mk_lr.size() * sizeof(float),
-                            cudaMemcpyDeviceToHost, st) == cudaSuccess &&
-            cudaStreamSynchronize(st) == cudaSuccess) {
-            /* gather masked samples + analytic uv at nearest source coords */
-            std::vector<float> uv_s, xy_s, z_s;
-            uv_s.reserve(4096); xy_s.reserve(4096); z_s.reserve(4096);
-            float u_step_x = (w > 1) ? (2.0f * span_x * (float)(w - 1) / (float)w) / (float)(w - 1) : 0.0f;
-            float u_base_x = -span_x * (float)(w - 1) / (float)w;
-            float v_step_y = (h > 1) ? (2.0f * span_y * (float)(h - 1) / (float)h) / (float)(h - 1) : 0.0f;
-            float v_base_y = -span_y * (float)(h - 1) / (float)h;
-            for (int dy = 0; dy < 64; ++dy) {
-                for (int dx = 0; dx < 64; ++dx) {
-                    int li = dy * 64 + dx;
-                    if (handle->h_mk_lr[li] <= 0.5f) continue;
-                    int syy = (int)floorf((dy + 0.5f) * ((float)h / 64.0f) - 0.5f);
-                    int sxx = (int)floorf((dx + 0.5f) * ((float)w / 64.0f) - 0.5f);
-                    syy = (syy < 0) ? 0 : ((syy >= h) ? h - 1 : syy);
-                    sxx = (sxx < 0) ? 0 : ((sxx >= w) ? w - 1 : sxx);
-                    uv_s.push_back(u_base_x + u_step_x * (float)sxx);
-                    uv_s.push_back(v_base_y + v_step_y * (float)syy);
-                    const float* pp = &handle->h_pts_lr[li * 3];
-                    xy_s.push_back(pp[0]); xy_s.push_back(pp[1]);
-                    z_s.push_back(pp[2]);
+        mask_src = mt;
+    }
+    k_ds_nearest<<<ceildiv(64 * 64 * 3, 256), 256, 0, run_st>>>(resp, pts_lr, h, w, 3);
+    k_ds_nearest<<<ceildiv(64 * 64, 256), 256, 0, run_st>>>(mask_src, mk_lr, h, w, 1);
+
+    };   /* end FD-W30a launch_body */
+
+    /* ---- FD-W30a: CUDA Graph capture/replay execution path ---- */
+    const char* g_off_env = std::getenv("FDIT_MOGE2_GRAPH_OFF");
+    bool use_graph = !(g_off_env && g_off_env[0] == '1');
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (use_graph && st != nullptr && cudaStreamIsCapturing(st, &cap_st) != cudaSuccess) {
+        cap_st = cudaStreamCaptureStatusNone;   /* tolerate: assume not capturing */
+        (void)cudaGetLastError();
+    }
+    /* An OUTER caller's stream capture continues seamlessly: disable internal
+     * graph capture, record the body into the OUTER capture and return cleanly
+     * BEFORE any D2H sync / HostAlloc / Step 12 so the outer capture stays valid. */
+    if (cap_st != cudaStreamCaptureStatusNone) {
+        use_graph = false;
+        launch_body(st);
+        return FDIT_DEPTH_ERR_CUDA;
+    }
+
+    cudaStream_t exec_st = st;
+    if (use_graph && st == nullptr) {
+        /* Legacy default stream 0 cannot be captured directly: lazily create a
+         * private non-blocking stream + timing-free event and chain it behind
+         * whatever is already queued on stream 0. */
+        if (!handle->graph_stream &&
+            cudaStreamCreateWithFlags(&handle->graph_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            handle->graph_stream = nullptr; (void)cudaGetLastError(); use_graph = false;
+        }
+        if (use_graph && !handle->graph_ev &&
+            cudaEventCreateWithFlags(&handle->graph_ev, cudaEventDisableTiming) != cudaSuccess) {
+            handle->graph_ev = nullptr; (void)cudaGetLastError(); use_graph = false;
+        }
+        if (use_graph) {
+            (void)cudaEventRecord(handle->graph_ev, st);
+            (void)cudaStreamWaitEvent(handle->graph_stream, handle->graph_ev, 0);
+            exec_st = handle->graph_stream;
+        }
+    }
+
+    if (use_graph) {
+        const GraphKey key{h, w, bh, bw, input_is_srgb ? 1 : 0,
+                           d_out_normal_f32_opt ? 1 : 0, d_out_mask_f32_opt ? 1 : 0,
+                           mode_bits, d_rgb_hwc, d_out_normal_f32_opt, d_out_mask_f32_opt,
+                           handle->scratch_gen};
+        int hit = -1;
+        for (int i = 0; i < 4; ++i)
+            if (handle->graph_cache[i].exec && graph_key_eq(handle->graph_cache[i].key, key)) { hit = i; break; }
+        if (hit >= 0) {
+            GraphEntry& ge = handle->graph_cache[hit];
+            ge.last_use = ++handle->graph_clock;
+            if (cudaGraphLaunch(ge.exec, exec_st) != cudaSuccess) {
+                (void)cudaGetLastError();
+                launch_body(exec_st);          /* direct fallback */
+            }
+        } else {
+            cudaGraph_t raw_g = nullptr;
+            cudaGraphExec_t new_exec = nullptr;
+            bool ok = false;
+            if (cudaStreamBeginCapture(exec_st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                launch_body(exec_st);           /* recorded, NOT executed */
+                if (cudaStreamEndCapture(exec_st, &raw_g) == cudaSuccess && raw_g != nullptr) {
+                    /* CUDA 12/13 3-arg instantiate (NOT the deprecated 5-arg). */
+                    if (cudaGraphInstantiate(&new_exec, raw_g, 0) == cudaSuccess && new_exec != nullptr)
+                        ok = true;
+                }
+                if (raw_g != nullptr) (void)cudaGraphDestroy(raw_g);
+            }
+            if (!ok) {
+                (void)cudaGetLastError();       /* clean partial capture/error state */
+                launch_body(exec_st);           /* direct fallback */
+            } else {
+                int slot = -1;
+                for (int i = 0; i < 4; ++i) if (!handle->graph_cache[i].exec) { slot = i; break; }
+                if (slot < 0) {                 /* full: evict oldest (LRU) slot */
+                    slot = 0;
+                    for (int i = 1; i < 4; ++i)
+                        if (handle->graph_cache[i].last_use < handle->graph_cache[slot].last_use) slot = i;
+                    (void)cudaGraphExecDestroy(handle->graph_cache[slot].exec);
+                    handle->graph_cache[slot].exec = nullptr;
+                }
+                handle->graph_cache[slot].key = key;
+                handle->graph_cache[slot].exec = new_exec;
+                handle->graph_cache[slot].last_use = ++handle->graph_clock;
+                if (cudaGraphLaunch(new_exec, exec_st) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    launch_body(exec_st);       /* direct fallback */
                 }
             }
-            int n = static_cast<int>(z_s.size());
-            shift = lm_solve_shift(uv_s.data(), xy_s.data(), z_s.data(), n);
         }
+    } else {
+        launch_body(exec_st);
     }
 
-    /* 12) final metric depth = (points.z + shift) * metric_scale. */
+    /* ---- FD-W30a: pinned LM D2H readback + host LM solve + Step 12 ---- */
+    if (!handle->h_pts_lr_pinned) {
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, 64 * 64 * 3 * sizeof(float), cudaHostAllocDefault) == cudaSuccess)
+            handle->h_pts_lr_pinned = static_cast<float*>(p);
+        else { (void)cudaGetLastError(); }      /* graceful vector fallback */
+    }
+    if (!handle->h_mk_lr_pinned) {
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, 64 * 64 * sizeof(float), cudaHostAllocDefault) == cudaSuccess)
+            handle->h_mk_lr_pinned = static_cast<float*>(p);
+        else { (void)cudaGetLastError(); }
+    }
+    float* hp_pts = handle->h_pts_lr_pinned ? handle->h_pts_lr_pinned : handle->h_pts_lr.data();
+    float* hp_mk  = handle->h_mk_lr_pinned ? handle->h_mk_lr_pinned : handle->h_mk_lr.data();
+
+    float shift = 0.0f;
+    if (cudaMemcpyAsync(hp_pts, pts_lr, 64 * 64 * 3 * sizeof(float),
+                        cudaMemcpyDeviceToHost, exec_st) == cudaSuccess &&
+        cudaMemcpyAsync(hp_mk, mk_lr, 64 * 64 * sizeof(float),
+                        cudaMemcpyDeviceToHost, exec_st) == cudaSuccess &&
+        cudaStreamSynchronize(exec_st) == cudaSuccess) {
+        /* gather masked samples + analytic uv at nearest source coords */
+        std::vector<float> uv_s, xy_s, z_s;
+        uv_s.reserve(4096); xy_s.reserve(4096); z_s.reserve(4096);
+        float u_step_x = (w > 1) ? (2.0f * span_x * (float)(w - 1) / (float)w) / (float)(w - 1) : 0.0f;
+        float u_base_x = -span_x * (float)(w - 1) / (float)w;
+        float v_step_y = (h > 1) ? (2.0f * span_y * (float)(h - 1) / (float)h) / (float)(h - 1) : 0.0f;
+        float v_base_y = -span_y * (float)(h - 1) / (float)h;
+        for (int dy = 0; dy < 64; ++dy) {
+            for (int dx = 0; dx < 64; ++dx) {
+                int li = dy * 64 + dx;
+                if (hp_mk[li] <= 0.5f) continue;
+                int syy = (int)floorf((dy + 0.5f) * ((float)h / 64.0f) - 0.5f);
+                int sxx = (int)floorf((dx + 0.5f) * ((float)w / 64.0f) - 0.5f);
+                syy = (syy < 0) ? 0 : ((syy >= h) ? h - 1 : syy);
+                sxx = (sxx < 0) ? 0 : ((sxx >= w) ? w - 1 : sxx);
+                uv_s.push_back(u_base_x + u_step_x * (float)sxx);
+                uv_s.push_back(v_base_y + v_step_y * (float)syy);
+                const float* pp = &hp_pts[li * 3];
+                xy_s.push_back(pp[0]); xy_s.push_back(pp[1]);
+                z_s.push_back(pp[2]);
+            }
+        }
+        int n = static_cast<int>(z_s.size());
+        shift = lm_solve_shift(uv_s.data(), xy_s.data(), z_s.data(), n);
+    }
+
+    /* 12) final metric depth = (points.z + shift) * metric_scale -- ALWAYS on
+     * the CALLER's stream st (host sync above orders it after the body). */
     k_final_depth<<<ceildiv(h * w, 256), 256, 0, st>>>(resp, ms, shift, d_out_depth_f32, h * w);
 
     cudaError_t err = cudaGetLastError();
