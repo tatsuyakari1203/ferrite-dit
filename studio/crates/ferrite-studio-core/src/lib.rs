@@ -546,11 +546,6 @@ struct ServiceState {
     seq_counter: u64,
     shot_store: ShotStore,
     aux_paths: AuxPaths,
-    /// Ideogram 4.6 Dev VAE checkpoint (`ideogram46_vae_bf16.safetensors`, Wave FD-W33d). Kept
-    /// beside `aux_paths` because the shared `pipeline::AuxPaths` DTO is owned by the server /
-    /// Tauri crates and cannot grow this field in-place; resolved through
-    /// [`resolve_ideogram46_vae`] with the `FERRITE_DIT_IDEOGRAM46_VAE` env fallback.
-    ideogram46_vae_path: Option<String>,
 }
 
 impl Drop for ServiceState {
@@ -765,7 +760,6 @@ impl StudioService {
                 seq_counter: 0,
                 shot_store: ShotStore::default_sized(),
                 aux_paths: AuxPaths::default(),
-                ideogram46_vae_path: None,
             }),
         }
     }
@@ -1067,7 +1061,6 @@ impl StudioService {
             prompt_cache,
             tokenizer,
             aux_paths,
-            ideogram46_vae_path,
             shot_store,
             ..
         } = &mut *st;
@@ -1204,7 +1197,8 @@ impl StudioService {
             // phase lifecycle never co-resides with other engines on 12-16 GB GPUs.
             gpu_session.unload_all(engine);
             // Fail closed when any required Ideogram 4.6 asset is unregistered / unresolvable.
-            let vae_path = resolve_ideogram46_vae(ideogram46_vae_path.as_deref()).ok_or_else(|| {
+            let vae_path = resolve_ideogram46_vae(aux_paths.ideogram46_vae_path.as_deref())
+                .ok_or_else(|| {
                 ServiceError::MissingAsset("ideogram-4.6-dev VAE checkpoint".to_string())
             })?;
             let te_path = resolve_ideogram46_te(aux_paths.resolve_qwen21_te().as_deref()).ok_or_else(|| {
@@ -1986,16 +1980,17 @@ impl StudioService {
         st.aux_paths.clone()
     }
 
-    /// Registered Ideogram 4.6 Dev VAE checkpoint path (Wave FD-W33d), or `None` when unset.
+    /// Registered Ideogram 4.6 Dev VAE checkpoint path (Wave FD-W33d/W33e), or `None` when unset.
+    /// Delegates to the shared [`AuxPaths`] slot so HTTP / Tauri patches round-trip identically.
     pub fn ideogram46_vae_path(&self) -> Option<String> {
         let st = self.state.lock().expect("studio state poisoned");
-        st.ideogram46_vae_path.clone()
+        st.aux_paths.ideogram46_vae_path.clone()
     }
 
-    /// Register / override the Ideogram 4.6 Dev VAE checkpoint path (Wave FD-W33d).
+    /// Register / override the Ideogram 4.6 Dev VAE checkpoint path (Wave FD-W33d/W33e).
     pub fn register_ideogram46_vae_path(&self, path: String) {
         let mut st = self.state.lock().expect("studio state poisoned");
-        st.ideogram46_vae_path = Some(path);
+        st.aux_paths.ideogram46_vae_path = Some(path);
     }
 
     /// Register/override auxiliary asset paths from a partial patch; returns the merged [`AuxPaths`].
@@ -2311,7 +2306,7 @@ impl StudioService {
                 "qwen21_vae" => st.aux_paths.qwen21_vae_path = Some(path_str.clone()),
                 "qwen21_te" => st.aux_paths.qwen21_te_path = Some(path_str.clone()),
                 "qwen21_fun_ctrl" => st.aux_paths.qwen21_fun_ctrl_path = Some(path_str.clone()),
-                "ideogram46_vae" => st.ideogram46_vae_path = Some(path_str.clone()),
+                "ideogram46_vae" => st.aux_paths.ideogram46_vae_path = Some(path_str.clone()),
                 "seedvr2" => register_scanned_model(
                     &mut st.models,
                     builtin_id.unwrap_or("seedvr2-7b-sharp"),

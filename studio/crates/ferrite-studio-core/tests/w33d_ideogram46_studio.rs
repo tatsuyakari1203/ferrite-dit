@@ -229,6 +229,53 @@ fn ideogram46_vae_registration_and_resolver_fallbacks() {
     assert!(svc.aux_paths().vae_path.is_none());
 }
 
+#[test]
+fn aux_paths_patch_roundtrips_ideogram46_vae_path() {
+    let svc = offline_service();
+
+    // Legacy payloads without the new field still deserialize cleanly (`serde(default)`).
+    let legacy: AuxPaths =
+        serde_json::from_str(r#"{"vae_path": "/v.safetensors"}"#).expect("legacy aux json");
+    assert!(legacy.ideogram46_vae_path.is_none());
+
+    // The tri-state patch round-trips through BOTH the merged AuxPaths snapshot and the
+    // dedicated service accessor (Wave FD-W33e HTTP/UI wiring).
+    let merged = svc.register_aux_paths(ferrite_studio_core::pipeline::AuxPathsPatch {
+        ideogram46_vae_path: Some(Some("/models/ideogram46_vae_bf16.safetensors".into())),
+        ..Default::default()
+    });
+    assert_eq!(
+        merged.ideogram46_vae_path.as_deref(),
+        Some("/models/ideogram46_vae_bf16.safetensors")
+    );
+    assert_eq!(
+        svc.aux_paths().ideogram46_vae_path.as_deref(),
+        Some("/models/ideogram46_vae_bf16.safetensors")
+    );
+    assert_eq!(
+        svc.ideogram46_vae_path().as_deref(),
+        Some("/models/ideogram46_vae_bf16.safetensors")
+    );
+
+    // The AuxPaths resolver honors the registered override (env fallback only when unset).
+    assert_eq!(
+        svc.aux_paths().resolve_ideogram46_vae().as_deref(),
+        Some("/models/ideogram46_vae_bf16.safetensors")
+    );
+
+    // `Some(None)` clears the slot; a bare `None` leaves it untouched.
+    let cleared = svc.register_aux_paths(ferrite_studio_core::pipeline::AuxPathsPatch {
+        ideogram46_vae_path: Some(None),
+        ..Default::default()
+    });
+    assert_eq!(cleared.ideogram46_vae_path, None);
+    assert_eq!(svc.ideogram46_vae_path(), None);
+
+    let untouched =
+        svc.register_aux_paths(ferrite_studio_core::pipeline::AuxPathsPatch::default());
+    assert_eq!(untouched.ideogram46_vae_path, None);
+}
+
 // ---------------------------------------------------------------------------
 // 4. Upfront argument validation + graceful offline errors (no GPU required)
 // ---------------------------------------------------------------------------

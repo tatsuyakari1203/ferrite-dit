@@ -99,6 +99,11 @@ pub struct AuxPaths {
     /// `FERRITE_DIT_QWEN21_FUN_CTRL` environment variable when `None`.
     #[serde(default)]
     pub qwen21_fun_ctrl_path: Option<String>,
+    /// Ideogram 4.6 Dev VAE checkpoint (`ideogram46_vae_bf16.safetensors`, Wave FD-W33e). Falls
+    /// back to the `FERRITE_DIT_IDEOGRAM46_VAE` environment variable when `None`; legacy payloads
+    /// deserialize to `None`.
+    #[serde(default)]
+    pub ideogram46_vae_path: Option<String>,
 }
 
 impl AuxPaths {
@@ -173,6 +178,14 @@ impl AuxPaths {
             .clone()
             .or_else(|| std::env::var("FERRITE_DIT_QWEN21_FUN_CTRL").ok())
     }
+
+    /// Resolve the Ideogram 4.6 Dev VAE path from an explicit override or
+    /// `FERRITE_DIT_IDEOGRAM46_VAE` (Wave FD-W33e).
+    pub fn resolve_ideogram46_vae(&self) -> Option<String> {
+        self.ideogram46_vae_path
+            .clone()
+            .or_else(|| std::env::var("FERRITE_DIT_IDEOGRAM46_VAE").ok())
+    }
 }
 
 /// Partial patch applied on top of the live [`AuxPaths`] by `StudioService::register_aux_paths`
@@ -201,6 +214,10 @@ pub struct AuxPathsPatch {
     pub qwen21_tokenizer_path: Option<String>,
     #[serde(default)]
     pub qwen21_fun_ctrl_path: Option<String>,
+    /// Tri-state Ideogram 4.6 Dev VAE override (Wave FD-W33e): `None` leaves the live value
+    /// untouched, `Some(None)` clears it, `Some(Some(path))` sets it.
+    #[serde(default)]
+    pub ideogram46_vae_path: Option<Option<String>>,
 }
 
 impl AuxPathsPatch {
@@ -238,6 +255,9 @@ impl AuxPathsPatch {
         }
         if let Some(v) = self.qwen21_fun_ctrl_path {
             paths.qwen21_fun_ctrl_path = Some(v);
+        }
+        if let Some(v) = self.ideogram46_vae_path {
+            paths.ideogram46_vae_path = v;
         }
     }
 }
