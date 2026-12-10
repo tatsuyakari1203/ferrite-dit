@@ -136,6 +136,28 @@ FDIT_API int32_t fdit_qwen3vl_te_encode_tokens_f32(
     FditQwen3VlEncodeOutput* out_meta,
     cudaStream_t stream);
 
+/* Multi-layer text-only hidden-state extraction (e.g. Ideogram 4.6 Dev 13-layer tap:
+ * layers {0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35} -> [num_tokens, 53248]).
+ * Runs the existing streaming 36-layer INT8-ConvRot LLM trunk in text-only mode (NO ViT load,
+ * NO <|im_start|> stripping; M-RoPE positions are (p, p, p) for p = 0..num_tokens-1).
+ * Captures each layer's post-block hidden state (BEFORE model.norm) whenever layer_idx == tap_layers[t].
+ * layout_mode == 0: [num_tokens, 4096, num_taps] (feature-major, tap-fastest — exact Ideogram 4.6 permute(1,2,3,0)!)
+ * layout_mode == 1: [num_tokens, num_taps, 4096] (tap-outer, feature-fastest).
+ * out_hidden_f32_dev must hold at least num_tokens * 4096 * num_taps floats on device.
+ * Fail-closed: returns -1 on NULL ctx/token_ids/tap_layers/out_hidden_f32_dev, num_tokens <= 0,
+ * num_tokens > max_out_tokens, num_taps < 1 or num_taps > 36, layout_mode not in {0, 1},
+ * or any tap_layers[i] outside [0, 35]. */
+FDIT_API int32_t fdit_qwen3vl_te_encode_multilayer_f32(
+    FditQwen3VlTe* ctx,
+    const int32_t* token_ids,
+    int num_tokens,
+    const int32_t* tap_layers,
+    int num_taps,
+    int layout_mode,
+    float* out_hidden_f32_dev,
+    int max_out_tokens,
+    cudaStream_t stream);
+
 /* Build interleaved M-RoPE position ids for a token sequence. out_pos_3xS_host must hold 3*num_tokens
  * ints laid out axis-major: pos[axis*num_tokens + s]. Text tokens get (p,p,p) with p = running
  * counter + accumulated offset off; an image span [start,end) with merged grid (gh,gw)

@@ -990,6 +990,9 @@ static __global__ void qv_silu_mul_kernel(
 static __global__ void qv_gather_rows_f32_kernel(
     const __nv_bfloat16* __restrict__ src, const int* __restrict__ idx,
     float* __restrict__ dst, int out_len, int H);
+static __global__ void qv_scatter_tap_f32_kernel(
+    const __nv_bfloat16* __restrict__ d_h, float* __restrict__ d_out,
+    int S, int H, int num_taps, int tap_idx, int layout_mode);
 static __global__ void qv_dequant_i8_kernel(
     const int8_t* __restrict__ w_i8, const float* __restrict__ scale,
     __nv_bfloat16* __restrict__ w_bf16, int N, int K);
@@ -1178,6 +1181,68 @@ static int32_t qv_linear_i8_stream(FditQwen3VlTe* te, const std::string& stem,
         qv_launch_dequant(te->d_w_i8, te->d_scale_dev, te->d_w_bf16, N_, K_, st);
     }
     qv_launch_gemm(x_in, te->d_w_bf16, nullptr, nullptr, out_, M_, N_, K_, false, false, st);
+    return 0;
+}
+
+/* H2D one BF16 parameter tensor from the CPU mmap into a device slot (explicit element count). */
+static bool qv_copy_param(FditQwen3VlTe* ctx, const std::string& key, size_t elems, void* dst,
+                          cudaStream_t st) {
+    const auto* ti = qv_find(ctx, key);
+    if (!ti || ti->dtype != "BF16") return false;
+    cudaMemcpyAsync(dst, qv_tensor_ptr(ctx, *ti), elems * sizeof(__nv_bfloat16),
+                    cudaMemcpyHostToDevice, st);
+    return true;
+}
+
+/* One streamed INT8-ConvRot LLM layer — shared VERBATIM by fdit_qwen3vl_te_encode_tokens_f32 and
+ * fdit_qwen3vl_te_encode_multilayer_f32 (zero code duplication): input_layernorm RMSNorm ->
+ * QKV INT8-ConvRot linears -> per-head QK RMSNorm -> interleaved M-RoPE -> causal GQA attention
+ * -> o_proj + residual -> post_attention_layernorm RMSNorm -> SwiGLU MLP + residual. On return
+ * d_x holds the POST-BLOCK hidden state of this layer BEFORE model.norm. Returns 0 or negative. */
+static int32_t qv_llm_layer_stream(
+    FditQwen3VlTe* ctx, const std::string& pre,
+    __nv_bfloat16* d_x, __nv_bfloat16* d_norm, __nv_bfloat16* d_q, __nv_bfloat16* d_k,
+    __nv_bfloat16* d_v, __nv_bfloat16* d_attn, __nv_bfloat16* d_gate, __nv_bfloat16* d_up,
+    __nv_bfloat16* d_act, __nv_bfloat16* d_param, int S, cudaStream_t st)
+{
+    /* input_layernorm RMSNorm(4096, 1e-6) */
+    if (!qv_copy_param(ctx, pre + "input_layernorm.weight", kHidden, d_param, st)) return -6;
+    qv_launch_rms(d_x, d_param, d_norm, S, kHidden, kRmsEps, st);
+    int32_t rc2 = qv_linear_i8_stream(ctx, pre + "self_attn.q_proj", S, kHidden, kHidden,
+                                      d_norm, d_q, st);
+    if (rc2) return rc2;
+    rc2 = qv_linear_i8_stream(ctx, pre + "self_attn.k_proj", S, kKVHeads * kHeadDim, kHidden,
+                              d_norm, d_k, st);
+    if (rc2) return rc2;
+    rc2 = qv_linear_i8_stream(ctx, pre + "self_attn.v_proj", S, kKVHeads * kHeadDim, kHidden,
+                              d_norm, d_v, st);
+    if (rc2) return rc2;
+    if (!qv_copy_param(ctx, pre + "self_attn.q_norm.weight", kHeadDim, d_param, st)) return -6;
+    qv_launch_qknorm(d_q, d_param, S, kQHeads, kRmsEps, st);
+    if (!qv_copy_param(ctx, pre + "self_attn.k_norm.weight", kHeadDim, d_param, st)) return -6;
+    qv_launch_qknorm(d_k, d_param, S, kKVHeads, kRmsEps, st);
+    /* Interleaved 3-axis M-RoPE (theta=5e6): pair p axis = p<60 ? p%3 : T. */
+    qv_launch_mrope(d_q, d_k, ctx->d_mrope_pos, S, kQHeads, kKVHeads, st);
+    qv_launch_attn(d_q, d_k, d_v, d_attn, S, kQHeads, kKVHeads, kHeadDim, true /*causal*/,
+                   kHidden, kKVHeads * kHeadDim, kKVHeads * kHeadDim, st);
+    rc2 = qv_linear_i8_stream(ctx, pre + "self_attn.o_proj", S, kHidden, kHidden,
+                              d_attn, d_norm, st);
+    if (rc2) return rc2;
+    qv_launch_add(d_x, d_norm, static_cast<size_t>(S) * kHidden, st);
+
+    if (!qv_copy_param(ctx, pre + "post_attention_layernorm.weight", kHidden, d_param, st)) return -6;
+    qv_launch_rms(d_x, d_param, d_norm, S, kHidden, kRmsEps, st);
+    rc2 = qv_linear_i8_stream(ctx, pre + "mlp.gate_proj", S, kMlp, kHidden,
+                              d_norm, d_gate, st);
+    if (rc2) return rc2;
+    rc2 = qv_linear_i8_stream(ctx, pre + "mlp.up_proj", S, kMlp, kHidden,
+                              d_norm, d_up, st);
+    if (rc2) return rc2;
+    qv_launch_silu_mul(d_gate, d_up, d_act, static_cast<size_t>(S) * kMlp, st);
+    rc2 = qv_linear_i8_stream(ctx, pre + "mlp.down_proj", S, kHidden, kMlp,
+                              d_act, d_norm, st);
+    if (rc2) return rc2;
+    qv_launch_add(d_x, d_norm, static_cast<size_t>(S) * kHidden, st);
     return 0;
 }
 
@@ -1690,54 +1755,11 @@ FDIT_API int32_t fdit_qwen3vl_te_encode_tokens_f32(
         }
     }
 
-    const auto copy_param = [&](const std::string& key, size_t elems, void* dst) -> bool {
-        const auto* ti = qv_find(ctx, key);
-        if (!ti || ti->dtype != "BF16") return false;
-        cudaMemcpyAsync(dst, qv_tensor_ptr(ctx, *ti), elems * sizeof(__nv_bfloat16),
-                        cudaMemcpyHostToDevice, stream);
-        return true;
-    };
-
     for (int li = 0; li < kLlmLayers; ++li) {
         const std::string pre = "model.layers." + std::to_string(li) + ".";
-        /* input_layernorm RMSNorm(4096, 1e-6) */
-        if (!copy_param(pre + "input_layernorm.weight", kHidden, d_param)) return -6;
-        qv_launch_rms(d_x, d_param, d_norm, S, kHidden, kRmsEps, stream);
-        int32_t rc2 = qv_linear_i8_stream(ctx, pre + "self_attn.q_proj", S, kHidden, kHidden,
-                                          d_norm, d_q, stream);
+        const int32_t rc2 = qv_llm_layer_stream(ctx, pre, d_x, d_norm, d_q, d_k, d_v, d_attn,
+                                                d_gate, d_up, d_act, d_param, S, stream);
         if (rc2) return rc2;
-        rc2 = qv_linear_i8_stream(ctx, pre + "self_attn.k_proj", S, kKVHeads * kHeadDim, kHidden,
-                                  d_norm, d_k, stream);
-        if (rc2) return rc2;
-        rc2 = qv_linear_i8_stream(ctx, pre + "self_attn.v_proj", S, kKVHeads * kHeadDim, kHidden,
-                                  d_norm, d_v, stream);
-        if (rc2) return rc2;
-        if (!copy_param(pre + "self_attn.q_norm.weight", kHeadDim, d_param)) return -6;
-        qv_launch_qknorm(d_q, d_param, S, kQHeads, kRmsEps, stream);
-        if (!copy_param(pre + "self_attn.k_norm.weight", kHeadDim, d_param)) return -6;
-        qv_launch_qknorm(d_k, d_param, S, kKVHeads, kRmsEps, stream);
-        /* Interleaved 3-axis M-RoPE (theta=5e6): pair p axis = p<60 ? p%3 : T. */
-        qv_launch_mrope(d_q, d_k, ctx->d_mrope_pos, S, kQHeads, kKVHeads, stream);
-        qv_launch_attn(d_q, d_k, d_v, d_attn, S, kQHeads, kKVHeads, kHeadDim, true /*causal*/,
-                       kHidden, kKVHeads * kHeadDim, kKVHeads * kHeadDim, stream);
-        rc2 = qv_linear_i8_stream(ctx, pre + "self_attn.o_proj", S, kHidden, kHidden,
-                                  d_attn, d_norm, stream);
-        if (rc2) return rc2;
-        qv_launch_add(d_x, d_norm, static_cast<size_t>(S) * kHidden, stream);
-
-        if (!copy_param(pre + "post_attention_layernorm.weight", kHidden, d_param)) return -6;
-        qv_launch_rms(d_x, d_param, d_norm, S, kHidden, kRmsEps, stream);
-        rc2 = qv_linear_i8_stream(ctx, pre + "mlp.gate_proj", S, kMlp, kHidden,
-                                  d_norm, d_gate, stream);
-        if (rc2) return rc2;
-        rc2 = qv_linear_i8_stream(ctx, pre + "mlp.up_proj", S, kMlp, kHidden,
-                                  d_norm, d_up, stream);
-        if (rc2) return rc2;
-        qv_launch_silu_mul(d_gate, d_up, d_act, static_cast<size_t>(S) * kMlp, stream);
-        rc2 = qv_linear_i8_stream(ctx, pre + "mlp.down_proj", S, kHidden, kMlp,
-                                  d_act, d_norm, stream);
-        if (rc2) return rc2;
-        qv_launch_add(d_x, d_norm, static_cast<size_t>(S) * kHidden, stream);
 
         /* DeepStack residual injection IMMEDIATELY AFTER full LLM layers {0,1,2} (post-MLP):
          * x[visual_pos[j]] += deepstack[i][j]. */
@@ -1793,6 +1815,125 @@ FDIT_API int32_t fdit_qwen3vl_te_encode_tokens_f32(
     } catch (...) { return -6; }
 }
 
+FDIT_API int32_t fdit_qwen3vl_te_encode_multilayer_f32(
+    FditQwen3VlTe* ctx,
+    const int32_t* token_ids,
+    int num_tokens,
+    const int32_t* tap_layers,
+    int num_taps,
+    int layout_mode,
+    float* out_hidden_f32_dev,
+    int max_out_tokens,
+    cudaStream_t stream)
+{
+    /* Fail-closed argument validation (never dereferences ctx before this point). */
+    if (!ctx || !token_ids || !tap_layers || !out_hidden_f32_dev) return -1;
+    if (num_tokens <= 0 || num_tokens > max_out_tokens) return -1;
+    if (num_taps < 1 || num_taps > kLlmLayers) return -1;
+    if (layout_mode != 0 && layout_mode != 1) return -1;
+    int max_layer = 0;
+    for (int t = 0; t < num_taps; ++t) {
+        const int L = tap_layers[t];
+        if (L < 0 || L >= kLlmLayers) return -1;
+        if (L > max_layer) max_layer = L;
+    }
+    const int S = num_tokens;
+    if (S > kMaxSeq) return -9;
+
+    /* Text-only 1D->3D M-RoPE positions: (p, p, p) for p = 0..S-1. NO image slots, NO DeepStack. */
+    std::vector<int32_t> pos(static_cast<size_t>(3) * S);
+    for (int s = 0; s < S; ++s) {
+        pos[s] = s;
+        pos[S + s] = s;
+        pos[2 * S + s] = s;
+    }
+
+    try {
+    /* ---- scratch arena layout (text-only subset of the encode_tokens_f32 arena) ---- */
+    size_t off = 0;
+    const auto take = [&](size_t bytes) { const size_t o = off; off += align_up_256(bytes); return o; };
+    const size_t o_x     = take(static_cast<size_t>(S) * kHidden * sizeof(__nv_bfloat16));
+    const size_t o_norm  = take(static_cast<size_t>(S) * kHidden * sizeof(__nv_bfloat16));
+    const size_t o_q     = take(static_cast<size_t>(S) * kHidden * sizeof(__nv_bfloat16));
+    const size_t o_k     = take(static_cast<size_t>(S) * kKVHeads * kHeadDim * sizeof(__nv_bfloat16));
+    const size_t o_v     = take(static_cast<size_t>(S) * kKVHeads * kHeadDim * sizeof(__nv_bfloat16));
+    const size_t o_attn  = take(static_cast<size_t>(S) * kHidden * sizeof(__nv_bfloat16));
+    const size_t o_gate  = take(static_cast<size_t>(S) * kMlp * sizeof(__nv_bfloat16));
+    const size_t o_up    = take(static_cast<size_t>(S) * kMlp * sizeof(__nv_bfloat16));
+    const size_t o_act   = take(static_cast<size_t>(S) * kMlp * sizeof(__nv_bfloat16));
+    const size_t o_param = take(16384u); /* BF16 param slot for per-layer norm weights */
+
+    if (ctx->d_scratch_bytes < off || !ctx->d_scratch) {
+        if (ctx->d_scratch) cudaFree(ctx->d_scratch);
+        ctx->d_scratch = nullptr;
+        void* p = nullptr;
+        if (cudaMalloc(&p, off) != cudaSuccess) return -6;
+        ctx->d_scratch = p;
+        ctx->d_scratch_bytes = off;
+    }
+    if (!ctx->d_mrope_pos) {
+        if (cudaMalloc(&ctx->d_mrope_pos, static_cast<size_t>(kMaxSeq) * 3u * sizeof(int32_t)) != cudaSuccess) return -6;
+    }
+    /* Blocking H2D copy: the stack vector pos stays alive for the whole copy (no UAF when
+     * `stream` is a non-default stream that outlives this frame). Explicit element byte count. */
+    if (cudaMemcpy(ctx->d_mrope_pos, pos.data(), static_cast<size_t>(3) * S * sizeof(int32_t),
+                   cudaMemcpyHostToDevice) != cudaSuccess) return -6;
+
+    uint8_t* arena = static_cast<uint8_t*>(ctx->d_scratch);
+    auto bf = [&](size_t o) { return reinterpret_cast<__nv_bfloat16*>(arena + o); };
+
+    __nv_bfloat16* d_x = bf(o_x), *d_norm = bf(o_norm), *d_q = bf(o_q), *d_k = bf(o_k),
+                  *d_v = bf(o_v), *d_attn = bf(o_attn), *d_gate = bf(o_gate), *d_up = bf(o_up),
+                  *d_act = bf(o_act), *d_param = bf(o_param);
+
+    /* ---- LLM trunk input: CPU-mmap INT8 embed dequantized on host (same path as encode_tokens_f32,
+     * minus the ViT scatter — text-only mode never loads the ViT). ---- */
+    const auto* emb_w = qv_find(ctx, "model.embed_tokens.weight");
+    const auto* emb_s = qv_find(ctx, "model.embed_tokens.weight_scale");
+    if (!emb_w || !emb_s) return -6;
+    {
+        const int8_t* ew = reinterpret_cast<const int8_t*>(qv_tensor_ptr(ctx, *emb_w));
+        const float* es = reinterpret_cast<const float*>(qv_tensor_ptr(ctx, *emb_s));
+        std::vector<__nv_bfloat16> xh(static_cast<size_t>(S) * kHidden);
+        std::vector<float> emb_scratch(static_cast<size_t>(kHidden));
+        const bool emb_convrot = qv_convrot_flag(ctx, "model.embed_tokens") && (kHidden % 256 == 0);
+        const int emb_groups = kHidden / 256;
+        for (int s = 0; s < S; ++s) {
+            const int tok = token_ids[s];
+            if (tok < 0 || tok >= 151936) return -9;
+            const float sc = es[tok];
+            __nv_bfloat16* row = xh.data() + static_cast<size_t>(s) * kHidden;
+            const int8_t* wr = ew + static_cast<size_t>(tok) * kHidden;
+            for (int d = 0; d < kHidden; ++d) emb_scratch[d] = static_cast<float>(wr[d]) * sc;
+            /* embed_tokens is ConvRot-quantized: un-rotate each 256-group on host (self-inverse). */
+            if (emb_convrot) qv_fwht256_host_row(emb_scratch.data(), emb_groups);
+            for (int d = 0; d < kHidden; ++d) row[d] = qv_f32_to_bf16_host(emb_scratch[d]);
+        }
+        /* Blocking H2D copy: xh stays alive for the whole copy (no UAF on non-default streams). */
+        if (cudaMemcpy(d_x, xh.data(), static_cast<size_t>(S) * kHidden * sizeof(__nv_bfloat16),
+                       cudaMemcpyHostToDevice) != cudaSuccess) return -6;
+    }
+
+    /* ---- Streamed trunk, early-stopped at max_layer; scatter every tap at its layer's
+     * post-block hidden state (BEFORE model.norm). Duplicate tap_layers entries are handled by
+     * writing every matching t slot independently. ---- */
+    for (int li = 0; li <= max_layer; ++li) {
+        const std::string pre = "model.layers." + std::to_string(li) + ".";
+        const int32_t rc2 = qv_llm_layer_stream(ctx, pre, d_x, d_norm, d_q, d_k, d_v, d_attn,
+                                                d_gate, d_up, d_act, d_param, S, stream);
+        if (rc2) return rc2;
+        for (int t = 0; t < num_taps; ++t) {
+            if (tap_layers[t] == li) {
+                qv_scatter_tap_f32_kernel<<<S, 256, 0, stream>>>(d_x, out_hidden_f32_dev,
+                                                                 S, kHidden, num_taps, t,
+                                                                 layout_mode);
+            }
+        }
+    }
+    return 0;
+    } catch (...) { return -6; }
+}
+
 } /* extern "C" */
 
 /* Gather surviving token rows into caller-owned device f32 buffer [out_len, H]. */
@@ -1808,6 +1949,29 @@ static __global__ void qv_gather_rows_f32_kernel(
     const __nv_bfloat16* srow = src + static_cast<size_t>(s) * H;
     float* drow = dst + static_cast<size_t>(j) * H;
     for (int i = threadIdx.x; i < H; i += blockDim.x) drow[i] = qv_bf16_to_f32(srow[i]);
+}
+
+/* Scatter one tap's post-block hidden state [S, H] into the caller-owned device f32 multi-tap
+ * buffer. layout_mode == 0: out[s, h, t] (feature-major, tap-fastest — Ideogram 4.6 permute(1,2,3,0));
+ * layout_mode == 1: out[s, t, h] (tap-outer, feature-fastest). One block per token row. */
+static __global__ void qv_scatter_tap_f32_kernel(
+    const __nv_bfloat16* __restrict__ d_h,
+    float* __restrict__ d_out,
+    int S, int H, int num_taps, int tap_idx, int layout_mode)
+{
+    const int s = blockIdx.x;
+    if (s >= S) return;
+    const __nv_bfloat16* hrow = d_h + static_cast<size_t>(s) * H;
+    if (layout_mode == 0) {
+        float* orow = d_out + static_cast<size_t>(s) * (static_cast<size_t>(H) * num_taps);
+        for (int h = threadIdx.x; h < H; h += blockDim.x)
+            orow[static_cast<size_t>(h) * num_taps + tap_idx] = __bfloat162float(hrow[h]);
+    } else {
+        float* orow = d_out + static_cast<size_t>(s) * (static_cast<size_t>(num_taps) * H)
+                             + static_cast<size_t>(tap_idx) * H;
+        for (int h = threadIdx.x; h < H; h += blockDim.x)
+            orow[h] = __bfloat162float(hrow[h]);
+    }
 }
 
 /* INT8 rowwise-symmetric dequant: w_bf16[n,k] = i8[n,k] * scale[n]. Explicit element counts. */
