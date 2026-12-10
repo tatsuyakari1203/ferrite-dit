@@ -84,6 +84,7 @@ add_library(ferrite_dit SHARED
   src/fdit_qwen21_dit.cu
   src/fdit_qwen21_fun_ctrl.cu
   src/fdit_qwen3vl_te.cu
+  src/fdit_ideogram46.cu
   src/fdit_qwen21_pipeline.cu
   src/fdit_qwen21_tokenizer.cpp
 )
@@ -309,9 +310,15 @@ function(fdit_add_cuda_test target_name src_file)
   target_link_libraries(${target_name} PRIVATE ferrite_dit CUDA::cudart)
   if(MSVC)
     target_compile_definitions(${target_name} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
-    target_compile_options(${target_name} PRIVATE /W4 /EHsc /utf-8)
+    target_compile_options(${target_name} PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:/W4 /EHsc /utf-8>
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/W4,/utf-8>)
   else()
-    target_compile_options(${target_name} PRIVATE -Wall -Wextra)
+    # Per-language options so .cu test sources (nvcc) get -Wall -Wextra forwarded cleanly
+    # through -Xcompiler exactly like the library targets (FD-W33c).
+    target_compile_options(${target_name} PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
   endif()
 endfunction()
 
@@ -345,6 +352,9 @@ fdit_add_cuda_test(test_qwen21_pipeline    tests/test_qwen21_pipeline.cpp)
 fdit_add_cuda_test(test_qwen21_tokenizer   tests/test_qwen21_tokenizer.cpp)
 # Wave FD-W31f zero-workspace CUDA-Graph-safe uint8 <-> float32 bridge test.
 fdit_add_cuda_test(test_u8_f32_bridge      tests/test_u8_f32_bridge.cpp)
+# Wave FD-W33a/b/c: Ideogram 4.6 Dev engine suite + Qwen3-VL TE 13-tap multilayer extraction.
+fdit_add_cuda_test(test_ideogram46         tests/test_ideogram46.cu)
+fdit_add_cuda_test(test_qwen3vl_te_13tap   tests/test_qwen3vl_te_13tap.cu)
 # Mirror the tokenizer unit test at the top level of the build tree so runtime gates can
 # execute <build>/test_qwen21_tokenizer directly; libferrite_dit.so is mirrored there too,
 # so BUILD_RPATH "$ORIGIN" keeps resolving the shared library (FD-Q21-W5d).
@@ -352,6 +362,17 @@ add_custom_command(TARGET test_qwen21_tokenizer POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
           $<TARGET_FILE:test_qwen21_tokenizer>
           ${CMAKE_BINARY_DIR}/$<TARGET_FILE_NAME:test_qwen21_tokenizer>)
+# Mirror the Wave FD-W33a/b/c unit tests at the top level of the build tree so runtime gates can
+# execute <build>/test_ideogram46 and <build>/test_qwen3vl_te_13tap directly; libferrite_dit.so is
+# mirrored there too, so BUILD_RPATH "$ORIGIN" keeps resolving the shared library.
+add_custom_command(TARGET test_ideogram46 POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          $<TARGET_FILE:test_ideogram46>
+          ${CMAKE_BINARY_DIR}/$<TARGET_FILE_NAME:test_ideogram46>)
+add_custom_command(TARGET test_qwen3vl_te_13tap POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          $<TARGET_FILE:test_qwen3vl_te_13tap>
+          ${CMAKE_BINARY_DIR}/$<TARGET_FILE_NAME:test_qwen3vl_te_13tap>)
 
 if(UNIX)
   set(FDIT_TEST_TARGETS
@@ -366,7 +387,9 @@ if(UNIX)
     test_local_tonemap test_normal_masks test_optical_sculpt test_output_sharpen
     test_skin_harmonize test_skin_retouch test_tone_curve test_white_balance
     test_qwen21_vae test_qwen21_dit test_qwen21_fun_ctrl test_qwen3vl_te
-    test_qwen21_pipeline test_qwen21_tokenizer test_u8_f32_bridge)
+    test_qwen21_pipeline test_qwen21_tokenizer test_u8_f32_bridge
+    # Wave FD-W33a/b/c Ideogram 4.6 + Qwen3-VL TE 13-tap tests
+    test_ideogram46 test_qwen3vl_te_13tap)
   set_target_properties(${FDIT_TEST_TARGETS} PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()
 

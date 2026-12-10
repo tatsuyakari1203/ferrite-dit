@@ -5839,6 +5839,43 @@ pub struct FditQwen21Tokenizer {
     _private: [u8; 0],
 }
 
+/// Wave FD-W33b opaque Ideogram 4.6 Dev engine handle (fdit_ideogram46.h).
+#[repr(C)]
+pub struct FditIdeogram46 {
+    _private: [u8; 0],
+}
+
+/// Exact `FditIdeogram46Config` (fdit_ideogram46.h): steps i32 + padding + mu/std/alpha f64 ==
+/// 32 bytes / align 8 on LP64.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditIdeogram46Config {
+    pub steps: i32,
+    pub mu: f64,
+    pub std_: f64,
+    pub alpha: f64,
+}
+
+/// Exact `FditIdeogram46Stats` (fdit_ideogram46.h): 4 f64 + 2 usize + 8 i32 == 80 bytes / align 8.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FditIdeogram46Stats {
+    pub load_ms: f64,
+    pub fwd_ms: f64,
+    pub sample_ms: f64,
+    pub cond_ms: f64,
+    pub weights_vram_bytes: usize,
+    pub scratch_vram_bytes: usize,
+    pub num_layers: i32,
+    pub num_heads: i32,
+    pub head_dim: i32,
+    pub emb_dim: i32,
+    pub int8_linears: i32,
+    pub bf16_linears: i32,
+    pub quantized: i32,
+    pub is_loaded: i32,
+}
+
 /// Wave FD-W19..W24 Photo/Color/Optical-Sculpt symbol group (47 `FDIT_API` exports)
 /// plus the Wave FD-W25e fdit_skin_blotch_v8 (2) and fdit_roi_chain_lock (3) exports (52 total).
 pub struct PhotoColorOpticsSymbols {
@@ -6416,6 +6453,18 @@ pub struct Qwen21StackSymbols {
         *mut FditQwen3VlEncodeOutput,
         CudaStream,
     ) -> i32,
+    /// Wave FD-W33a: multi-layer text-only hidden-state extraction (Ideogram 4.6 13-tap).
+    pub te_encode_multilayer_f32: unsafe extern "C" fn(
+        *mut FditQwen3VlTe,
+        *const i32,
+        i32,
+        *const i32,
+        i32,
+        i32,
+        *mut f32,
+        i32,
+        CudaStream,
+    ) -> i32,
     pub te_build_mrope_positions:
         unsafe extern "C" fn(*const i32, i32, *const i32, *const i32, i32, *mut i32) -> i32,
     // fdit_qwen21_pipeline.h
@@ -6484,6 +6533,8 @@ unsafe fn probe_qwen21_stack(lib: &Library) -> Option<Qwen21StackSymbols> {
             te_load: load_sym(lib, b"fdit_qwen3vl_te_load\0")?,
             te_free: load_sym(lib, b"fdit_qwen3vl_te_free\0")?,
             te_encode_tokens_f32: load_sym(lib, b"fdit_qwen3vl_te_encode_tokens_f32\0")?,
+            te_encode_multilayer_f32:
+                load_sym(lib, b"fdit_qwen3vl_te_encode_multilayer_f32\0")?,
             te_build_mrope_positions: load_sym(lib, b"fdit_qwen3vl_te_build_mrope_positions\0")?,
             pipeline_default_config: load_sym(lib, b"fdit_qwen21_pipeline_default_config\0")?,
             pipeline_run_f32: load_sym(lib, b"fdit_qwen21_pipeline_run_f32\0")?,
@@ -6516,6 +6567,92 @@ pub struct Qwen21TokenizerSymbols {
         *mut i32,
     ) -> i32,
     pub tokenizer_compute_vision_grid: unsafe extern "C" fn(i32, i32, *mut i32, *mut i32) -> i32,
+}
+
+/// Wave FD-W33b Ideogram 4.6 Dev engine symbol group (12 `FDIT_API` exports from
+/// fdit_ideogram46.h) plus the Wave FD-W33c raw-32ch Hann VAE decode export.
+pub struct Ideogram46Symbols {
+    pub default_config: unsafe extern "C" fn(*mut FditIdeogram46Config),
+    pub create:
+        unsafe extern "C" fn(*const c_char, *const FditIdeogram46Config, *mut *mut FditIdeogram46) -> i32,
+    pub destroy: unsafe extern "C" fn(*mut FditIdeogram46),
+    pub build_schedule_f32:
+        unsafe extern "C" fn(i32, i32, i32, f64, f64, f64, *mut f32) -> i32,
+    pub pack_ref_latent_f32: unsafe extern "C" fn(*const f32, i32, i32, *mut f32) -> i32,
+    pub unpack_out_latent_f32: unsafe extern "C" fn(*const f32, i32, i32, *mut f32) -> i32,
+    pub attn_d256_bf16:
+        unsafe extern "C" fn(*const c_void, *mut c_void, i32, i32, CudaStream) -> i32,
+    pub set_conditioning: unsafe extern "C" fn(
+        *mut FditIdeogram46,
+        *const f32,
+        i32,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        CudaStream,
+    ) -> i32,
+    pub forward_f32:
+        unsafe extern "C" fn(*mut FditIdeogram46, *const f32, i32, i32, f32, *mut f32, CudaStream) -> i32,
+    pub sample_f32:
+        unsafe extern "C" fn(*mut FditIdeogram46, *const f32, i32, i32, u32, *mut f32, CudaStream) -> i32,
+    pub snapback_rgb8: unsafe extern "C" fn(
+        *const u8,
+        *const u8,
+        i32,
+        i32,
+        f32,
+        f32,
+        f32,
+        i32,
+        *mut u8,
+    ) -> i32,
+    pub get_stats: unsafe extern "C" fn(*const FditIdeogram46, *mut FditIdeogram46Stats) -> i32,
+}
+
+unsafe fn probe_ideogram46(lib: &Library) -> Option<Ideogram46Symbols> {
+    unsafe {
+        Some(Ideogram46Symbols {
+            default_config: load_sym(lib, b"fdit_ideogram46_default_config\0")?,
+            create: load_sym(lib, b"fdit_ideogram46_create\0")?,
+            destroy: load_sym(lib, b"fdit_ideogram46_destroy\0")?,
+            build_schedule_f32: load_sym(lib, b"fdit_ideogram46_build_schedule_f32\0")?,
+            pack_ref_latent_f32: load_sym(lib, b"fdit_ideogram46_pack_ref_latent_f32\0")?,
+            unpack_out_latent_f32: load_sym(lib, b"fdit_ideogram46_unpack_out_latent_f32\0")?,
+            attn_d256_bf16: load_sym(lib, b"fdit_ideogram46_attn_d256_bf16\0")?,
+            set_conditioning: load_sym(lib, b"fdit_ideogram46_set_conditioning\0")?,
+            forward_f32: load_sym(lib, b"fdit_ideogram46_forward_f32\0")?,
+            sample_f32: load_sym(lib, b"fdit_ideogram46_sample_f32\0")?,
+            snapback_rgb8: load_sym(lib, b"fdit_ideogram46_snapback_rgb8\0")?,
+            get_stats: load_sym(lib, b"fdit_ideogram46_get_stats\0")?,
+        })
+    }
+}
+
+/// Wave FD-W33c raw-32ch Hann VAE decode export (fdit_flux2_vae_decode_raw32_hann_rgb8).
+pub struct Raw32VaeDecodeSymbols {
+    pub decode_raw32_hann_rgb8: unsafe extern "C" fn(
+        *mut FditFlux2Vae,
+        *const f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *mut u8,
+        CudaStream,
+    ) -> i32,
+}
+
+unsafe fn probe_raw32_vae_decode(lib: &Library) -> Option<Raw32VaeDecodeSymbols> {
+    unsafe {
+        Some(Raw32VaeDecodeSymbols {
+            decode_raw32_hann_rgb8:
+                load_sym(lib, b"fdit_flux2_vae_decode_raw32_hann_rgb8\0")?,
+        })
+    }
 }
 
 unsafe fn probe_qwen21_tokenizer(lib: &Library) -> Option<Qwen21TokenizerSymbols> {
@@ -6564,6 +6701,8 @@ pub struct DynamicEngine {
     halo_cranial_axis: Option<HaloCranialAxisSymbols>,
     qwen21_stack: Option<Qwen21StackSymbols>,
     qwen21_tokenizer: Option<Qwen21TokenizerSymbols>,
+    ideogram46: Option<Ideogram46Symbols>,
+    raw32_vae_decode: Option<Raw32VaeDecodeSymbols>,
     caps: EngineCapabilities,
     _library: Option<Library>,
 }
@@ -6607,6 +6746,8 @@ impl DynamicEngine {
             halo_cranial_axis: None,
             qwen21_stack: None,
             qwen21_tokenizer: None,
+            ideogram46: None,
+            raw32_vae_decode: None,
             caps: EngineCapabilities::offline(Vec::new(), Some(reason.into())),
         }
     }
@@ -6658,6 +6799,8 @@ impl DynamicEngine {
                         halo_cranial_axis,
                         qwen21_stack,
                         q21tok,
+                        ido46,
+                        r32vae,
                         resolved_kernels,
                     ) = unsafe {
                         let ck = probe_core_kernels(&lib);
@@ -6683,6 +6826,8 @@ impl DynamicEngine {
                         let hca = probe_halo_cranial_axis(&lib);
                         let q21 = probe_qwen21_stack(&lib);
                         let q21tok = probe_qwen21_tokenizer(&lib);
+                        let ido46 = probe_ideogram46(&lib);
+                        let r32vae = probe_raw32_vae_decode(&lib);
                         let rk = CORE_KERNEL_EXPORTS
                             .iter()
                             .filter(|sym| {
@@ -6693,7 +6838,7 @@ impl DynamicEngine {
                             .count();
                         (
                             ck, c, te, ve, fx, lf, ov4, smp, eo, am, froi, ca, e1, frnd, sv2, mmh3,
-                            zi, dp, bn3, pco, hca, q21, q21tok, rk,
+                            zi, dp, bn3, pco, hca, q21, q21tok, ido46, r32vae, rk,
                         )
                     };
                     // Avoid invoking CUDA device queries if core_dit failed to resolve.
@@ -6781,6 +6926,8 @@ impl DynamicEngine {
                         halo_cranial_axis,
                         qwen21_stack,
                         qwen21_tokenizer: q21tok,
+                        ideogram46: ido46,
+                        raw32_vae_decode: r32vae,
                         caps,
                     };
                 }
@@ -6821,6 +6968,8 @@ impl DynamicEngine {
             halo_cranial_axis: None,
             qwen21_stack: None,
             qwen21_tokenizer: None,
+            ideogram46: None,
+            raw32_vae_decode: None,
             caps: EngineCapabilities::offline(searched, Some(msg)),
         }
     }
@@ -6852,6 +7001,22 @@ impl DynamicEngine {
         self.core_dit
             .as_ref()
             .ok_or(FfiError::MissingCapability("core_dit"))
+    }
+
+    /// Wave FD-W33b Ideogram 4.6 Dev engine symbol group (12 exports).
+    pub fn ideogram46(&self) -> Result<&Ideogram46Symbols, FfiError> {
+        self.require_lib()?;
+        self.ideogram46
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("ideogram46"))
+    }
+
+    /// Wave FD-W33c raw-32ch Hann VAE decode export.
+    pub fn raw32_vae_decode(&self) -> Result<&Raw32VaeDecodeSymbols, FfiError> {
+        self.require_lib()?;
+        self.raw32_vae_decode
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("raw32_vae_decode"))
     }
 
     pub fn qwen3_te(&self) -> Result<&Qwen3TeSymbols, FfiError> {

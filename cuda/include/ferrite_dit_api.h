@@ -524,6 +524,30 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
     uint8_t* out_rgb8_host,
     cudaStream_t stream);
 
+/* Wave FD-W33c: decode already-denormalized 32-channel NCHW FP32 latents [32, lat_h, lat_w]
+ * (from fdit_ideogram46_unpack_out_latent_f32 -> output RGB8 [lat_h*8, lat_w*8, 3]) directly
+ * through the 32-channel decoder (post_quant_conv if present -> conv_in -> 8x Hann-tiled
+ * upsample), SKIPPING bn_mean/bn_std and the 2x2 unpatchify! Ideogram 4.6's VAE stores bn.* in
+ * (pi,pj,c) order while FLUX.2 stores (c,pi,pj), so unpacking to raw [32, lh, lw] first gives
+ * exact 0-ULP parity on ideogram46_vae_bf16.safetensors!
+ *   - lat_h/lat_w are ALREADY the 32-ch spatial dims (e.g. 128x128 for 1024x1024 RGB, NOT
+ *     64x64!), so RGB output is (lat_h*8) x (lat_w*8) x 3 (scale=8 like is_flux1_16ch).
+ *   - is_device_ptr: 0 if latent_f32_nchw is host pointer, != 0 if CUDA device pointer.
+ *   - tile_latent must be >= 16 (clamped to <= 128); overlap_latent must be >= 0 (clamped to
+ *     tile_latent - 1). sync_groupnorm uses the fixed 0.5f Hann GN blend alpha.
+ * Returns 0 on success, negative error code on failure. */
+FDIT_API int32_t fdit_flux2_vae_decode_raw32_hann_rgb8(
+    FditFlux2Vae* vae,
+    const float* latent_f32_nchw,
+    int32_t is_device_ptr,
+    int32_t lat_h,
+    int32_t lat_w,
+    int32_t tile_latent,
+    int32_t overlap_latent,
+    int32_t sync_groupnorm,
+    uint8_t* out_rgb8_hwc,
+    cudaStream_t stream);
+
 FDIT_API int32_t fdit_flux2_vae_get_stats(const FditFlux2Vae* vae, FditFlux2VaeStats* out_stats);
 FDIT_API void    fdit_flux2_vae_destroy(FditFlux2Vae* vae);
 

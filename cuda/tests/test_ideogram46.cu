@@ -9,6 +9,7 @@
  */
 
 #include "fdit_ideogram46.h"
+#include "ferrite_dit_api.h" /* fdit_flux2_vae_decode_raw32_hann_rgb8 (Wave FD-W33c). */
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -157,6 +158,140 @@ __global__ void t_mrope_probe_kernel(float* __restrict__ out_cos_sin, const floa
 /* ------------------------------------------------------------------ */
 /* Unit tests. */
 /* ------------------------------------------------------------------ */
+
+void test_raw32_vae_decode() {
+    std::printf("[test_ideogram46] raw-32ch Hann VAE decode (fdit_flux2_vae_decode_raw32_hann_rgb8)\n");
+    /* NULL-handle guard (never dereferences vae). */
+    check(fdit_flux2_vae_decode_raw32_hann_rgb8(nullptr, nullptr, 0, 64, 64, 64, 12, 0, nullptr, nullptr) == -1,
+          "raw32 decode(NULL vae) == -1");
+
+    const char* vae_path = std::getenv("FDIT_IDEO46_VAE");
+    if (!vae_path || vae_path[0] == '\0') {
+        check(true, "FDIT_IDEO46_VAE unset — raw32 decode live test skipped");
+        return;
+    }
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        check(true, "no CUDA device — raw32 decode live test skipped");
+        return;
+    }
+
+    FditFlux2Vae* vae = nullptr;
+    const int32_t crc = fdit_flux2_vae_create(vae_path, &vae);
+    check(crc == 0 && vae != nullptr, "fdit_flux2_vae_create(ideogram46_vae_bf16.safetensors) == 0");
+    if (!vae) return;
+
+    /* Argument guards on the live handle. */
+    std::vector<float> lat(static_cast<size_t>(32) * 64 * 64);
+    std::vector<uint8_t> rgb_host(static_cast<size_t>(512) * 512 * 3);
+    std::vector<uint8_t> rgb_dev(static_cast<size_t>(512) * 512 * 3);
+    check(fdit_flux2_vae_decode_raw32_hann_rgb8(vae, nullptr, 0, 64, 64, 64, 12, 0, rgb_host.data(), nullptr) == -1,
+          "raw32 decode(NULL latent) == -1");
+    check(fdit_flux2_vae_decode_raw32_hann_rgb8(vae, lat.data(), 0, 64, 64, 64, 12, 0, nullptr, nullptr) == -1,
+          "raw32 decode(NULL out) == -1");
+    check(fdit_flux2_vae_decode_raw32_hann_rgb8(vae, lat.data(), 0, 0, 64, 64, 12, 0, rgb_host.data(), nullptr) == -1,
+          "raw32 decode(lat_h=0) == -1");
+    check(fdit_flux2_vae_decode_raw32_hann_rgb8(vae, lat.data(), 0, 64, 64, 8, 4, 0, rgb_host.data(), nullptr) == -1,
+          "raw32 decode(tile_latent=8 < 16) == -1");
+    check(fdit_flux2_vae_decode_raw32_hann_rgb8(vae, lat.data(), 0, 64, 64, 64, -1, 0, rgb_host.data(), nullptr) == -1,
+          "raw32 decode(overlap_latent=-1) == -1");
+
+    /* Deterministic non-constant FP32 latent [32, 64, 64] (already denormalized). */
+    for (size_t i = 0; i < lat.size(); ++i) {
+        lat[i] = std::sin(static_cast<float>(i) * 0.017f) * 0.5f + static_cast<float>(i % 97) * 0.001f;
+        if (std::isnan(lat[i])) { check(false, "latent fill finite via std::isnan"); break; }
+    }
+
+    /* Host-pointer decode: [32,64,64] -> [512,512,3] RGB8 (poison output first). */
+    std::fill(rgb_host.begin(), rgb_host.end(), uint8_t(0xFF));
+    const int32_t rc_h = fdit_flux2_vae_decode_raw32_hann_rgb8(
+        vae, lat.data(), /*is_device_ptr=*/0, 64, 64, /*tile_latent=*/64, /*overlap=*/12,
+        /*sync_groupnorm=*/0, rgb_host.data(), nullptr);
+    check(rc_h == 0, "raw32 decode host latent [32,64,64] -> [512,512,3] rc==0");
+
+    /* Device-pointer decode via cudaMalloc + cudaMemcpyHostToDevice (never pass host .data()
+     * to a kernel); byte counts multiplied by sizeof(float). Must be bit-identical to host path. */
+    float* d_lat = nullptr;
+    bool dev_ok = true;
+    if (cudaMalloc(&d_lat, lat.size() * sizeof(float)) != cudaSuccess) dev_ok = false;
+    if (dev_ok && cudaMemcpy(d_lat, lat.data(), lat.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) dev_ok = false;
+    if (dev_ok) {
+        std::fill(rgb_dev.begin(), rgb_dev.end(), uint8_t(0xFF));
+        const int32_t rc_d = fdit_flux2_vae_decode_raw32_hann_rgb8(
+            vae, d_lat, /*is_device_ptr=*/1, 64, 64, 64, 12, 0, rgb_dev.data(), nullptr);
+        check(rc_d == 0, "raw32 decode device latent rc==0");
+        check(rc_d == rc_h && rgb_dev == rgb_host,
+              "raw32 decode host vs device pointer paths bit-identical");
+    } else {
+        check(false, "raw32 decode device latent cudaMalloc/cudaMemcpy");
+    }
+    if (d_lat) cudaFree(d_lat);
+
+    /* Non-uniform finite output: u8 range is trivially finite; verify real variation. */
+    bool non_uniform = false;
+    if (rc_h == 0) {
+        const uint8_t first = rgb_host[0];
+        size_t diff = 0;
+        uint8_t lo = first, hi = first;
+        for (size_t i = 0; i < rgb_host.size(); ++i) {
+            const uint8_t v = rgb_host[i];
+            if (v != first) ++diff;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        non_uniform = (diff > rgb_host.size() / 4u) && (hi > lo);
+    }
+    check(non_uniform, "raw32 decode output non-uniform (varied RGB8 range)");
+
+    /* Multi-tile Hann path with sync GroupNorm on a smaller tile to exercise tiling + blend. */
+    if (rc_h == 0) {
+        std::vector<uint8_t> rgb_mt(static_cast<size_t>(512) * 512 * 3);
+        std::fill(rgb_mt.begin(), rgb_mt.end(), uint8_t(0xFF));
+        const int32_t rc_mt = fdit_flux2_vae_decode_raw32_hann_rgb8(
+            vae, lat.data(), 0, 64, 64, /*tile_latent=*/32, /*overlap=*/8,
+            /*sync_groupnorm=*/1, rgb_mt.data(), nullptr);
+        check(rc_mt == 0, "raw32 decode multi-tile (tile=32 overlap=8 sync_gn=1) rc==0");
+        bool mt_finite = (rc_mt == 0);
+        if (rc_mt == 0) {
+            /* Hann blend must stay close to the single-tile reference: mean abs diff over all
+             * RGB8 channels <= 4.0/255 (real VAE multi-tile vs single-tile MAE ~ 2.23/255). */
+            double mae = 0.0;
+            for (size_t i = 0; i < rgb_mt.size(); ++i) {
+                mae += std::fabs(double(rgb_mt[i]) - double(rgb_host[i]));
+            }
+            mae /= static_cast<double>(rgb_mt.size());
+            mt_finite = (mae <= 4.0);
+            std::printf("    raw32 multi-tile vs single-tile MAE = %.3f/255\n", mae);
+        }
+        check(mt_finite, "raw32 multi-tile Hann blend within MAE <= 4.0 of single-tile reference");
+    }
+
+    fdit_flux2_vae_destroy(vae);
+
+    /* Warm up one full create/destroy cycle so driver-side lazy state settles BEFORE measuring,
+     * then assert cudaMemGetInfo delta == 0 across 3 repeated cycles (0 B VRAM leak x2+). */
+    {
+        FditFlux2Vae* w = nullptr;
+        (void)fdit_flux2_vae_create(vae_path, &w);
+        fdit_flux2_vae_destroy(w);
+    }
+    size_t free_b0 = 0, tot_b0 = 0;
+    if (cudaMemGetInfo(&free_b0, &tot_b0) != cudaSuccess) {
+        check(false, "raw32 VAE cudaMemGetInfo baseline");
+        return;
+    }
+    bool leak_ok = true;
+    for (int cyc = 0; cyc < 3; ++cyc) {
+        FditFlux2Vae* vv = nullptr;
+        (void)fdit_flux2_vae_create(vae_path, &vv);
+        fdit_flux2_vae_destroy(vv);
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { leak_ok = false; break; }
+        if (cyc == 0) free_b0 = fb;
+        else if (fb != free_b0) leak_ok = false;
+    }
+    check(leak_ok, "raw32 VAE 0 B VRAM leak x3 create/destroy cycles (warm delta == 0)");
+}
 
 void test_schedule() {
     std::printf("[test_ideogram46] V4_6_TURBO_12 schedule\n");
@@ -618,6 +753,7 @@ int main() {
     test_fa2_parity();
     test_pack_unpack();
     test_snapback();
+    test_raw32_vae_decode();
 
     /* NULL guards on the engine C ABI (no CUDA context required). */
     fdit_ideogram46_t* e = nullptr;

@@ -3742,6 +3742,46 @@ static bool vae_lt_warmup(cublasLtHandle_t lt, void* ws, size_t ws_bytes) {
     return all_ok;
 }
 
+/* Wave FD-W33c raw-32ch decoder front end: FP32 NCHW [32, th, tw] tile of already-denormalized
+ * latents (e.g. fdit_ideogram46_unpack_out_latent_f32 output) -> BF16 NHWC [th, tw, 32]. Skips
+ * bn_mean/bn_std de-normalization AND the 2x2 unpatchify entirely (Ideogram 4.6's VAE stores
+ * bn.* in (pi,pj,c) order while FLUX.2 stores (c,pi,pj), so unpacking to raw [32, lh, lw] first
+ * gives exact 0-ULP parity on ideogram46_vae_bf16.safetensors!). */
+static __global__ void vae_raw32_f32_to_bf16_nhwc_kernel(
+    const float* __restrict__ z_nchw,
+    __nv_bfloat16* __restrict__ out_nhwc,
+    int32_t th, int32_t tw)
+{
+    const int64_t total = static_cast<int64_t>(th) * tw * 32LL;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int32_t c = static_cast<int32_t>(idx & 31LL);
+    const int64_t pix = idx >> 5;
+    const int32_t y = static_cast<int32_t>(pix / tw);
+    const int32_t x = static_cast<int32_t>(pix - static_cast<int64_t>(y) * tw);
+    out_nhwc[pix * 32LL + c] = __float2bfloat16(z_nchw[(static_cast<int64_t>(c) * th + y) * tw + x]);
+}
+
+/* Wave FD-W33c: strided sub-tile extract from a device FP32 NCHW [32, lat_h, lat_w] latent into
+ * a tile-local FP32 NCHW [32, th, tw] staging buffer (d_z_tile reinterpreted as float*). */
+static __global__ void vae_extract_raw32_f32_kernel(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    int32_t lat_h, int32_t lat_w,
+    int32_t y0, int32_t x0, int32_t sy, int32_t sx,
+    int32_t th, int32_t tw)
+{
+    const int64_t tplane = static_cast<int64_t>(th) * tw;
+    const int64_t total = 32LL * tplane;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int32_t c = static_cast<int32_t>(idx / tplane);
+    const int64_t rem = idx - static_cast<int64_t>(c) * tplane;
+    const int32_t y = static_cast<int32_t>(rem / tw);
+    const int32_t x = static_cast<int32_t>(rem - static_cast<int64_t>(y) * tw);
+    dst[idx] = src[(static_cast<int64_t>(c) * lat_h + (y0 + y * sy)) * lat_w + (x0 + x * sx)];
+}
+
 struct FditFlux2Vae {
     cublasLtHandle_t lt = nullptr;
     void* lt_ws = nullptr;
@@ -6131,6 +6171,98 @@ struct FditFlux2Vae {
         return cudaSuccess;
     }
 
+    /* Wave FD-W33c raw-32ch front end: d_z_tile holds an FP32 NCHW [32, th, tw] tile of
+     * already-denormalized latents (SKIP bn de-norm + 2x2 unpatchify); convert -> BF16 NHWC,
+     * optional post_quant_conv (32->32 1x1), conv_in (32->512 3x3), then the IDENTICAL
+     * resblock/mid/up/conv_out tail as decode_tile at spatial scale 8 (H = th, W = tw). */
+    cudaError_t decode_tile_raw32(int32_t th, int32_t tw, int32_t gn_mode, float gn_alpha, bool need_rgb, cudaStream_t stream, uint8_t* opt_rgb8_out = nullptr, cudaEvent_t wait_rgb_free_ev = nullptr, bool clamp_rgb = true) {
+        pending_rgb_ev = wait_rgb_free_ev;
+        clear_gn_stat();
+        int32_t H = th;
+        int32_t W = tw;
+        cudaError_t e = cudaSuccess;
+        const int64_t zn = static_cast<int64_t>(32) * th * tw;
+        /* Optional post_quant_conv path mirrors the FLUX.1 branch: convert writes buf_a when pqc
+         * is present (pqc buf_a -> buf_b), else buf_b directly so conv_in never aliases in/out. */
+        __nv_bfloat16* aff_out = has_post_quant_conv ? d_buf_a : d_buf_b;
+        vae_raw32_f32_to_bf16_nhwc_kernel<<<static_cast<uint32_t>((zn + 255LL) / 256LL), 256, 0, stream>>>(
+            reinterpret_cast<const float*>(d_z_tile), aff_out, th, tw);
+        e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
+        if (has_post_quant_conv) {
+            e = run_conv1x1(d_buf_a, d_buf_b, H * W, post_quant_conv, false, stream);
+            if (e != cudaSuccess) return e;
+        }
+        e = run_conv3x3(d_buf_b, d_buf_a, H, W, conv_in, nullptr, -1, 0, 0.0f, nullptr, false, nullptr, stream);
+        if (e != cudaSuccess) return e;
+
+        int32_t gn_cur = 0;
+        e = run_resblock(mid_b1, H, W, gn_cur, gn_mode, gn_alpha, stream); if (e != cudaSuccess) return e;
+        e = run_mid_attn(H, W, gn_cur, gn_mode, gn_alpha, stream);         if (e != cudaSuccess) return e;
+        e = run_resblock(mid_b2, H, W, gn_cur, gn_mode, gn_alpha, stream); if (e != cudaSuccess) return e;
+
+        for (int lvl = 3; lvl >= 0; --lvl) {
+            for (int bi = 0; bi < 3; ++bi) {
+                const bool conv2_want_gn = !(bi == 2 && up[lvl].has_upsample);
+                e = run_resblock(up[lvl].block[bi], H, W, gn_cur, gn_mode, gn_alpha, stream, conv2_want_gn);
+                if (e != cudaSuccess) return e;
+            }
+            if (up[lvl].has_upsample) {
+                cudaError_t ierr = cudaSuccess;
+                int iwr = run_upsample_conv3x3_inplace(d_buf_a, d_buf_b, H, W, up[lvl].upsample, stream, &ierr, /*want_gn=*/true);
+                if (iwr == -1) return ierr;
+                if (iwr == 0) {
+                    size_t src_b = static_cast<size_t>(H) * static_cast<size_t>(W) * static_cast<size_t>(up[lvl].upsample.c_in) * 2u;
+                    e = cudaMemcpyAsync(d_buf_b, d_buf_a, src_b, cudaMemcpyDeviceToDevice, stream);
+                    if (e != cudaSuccess) return e;
+                    e = run_upsample_conv3x3(d_buf_b, d_buf_a, H, W, up[lvl].upsample, stream, /*want_gn=*/true);
+                    if (e != cudaSuccess) return e;
+                }
+                H <<= 1;
+                W <<= 1;
+            }
+        }
+        int32_t gn_last = gn_cur++;
+        if (!need_rgb) {
+            return prepare_gn(d_buf_a, H, W, norm_out, gn_last, gn_mode, gn_alpha, stream);
+        }
+        if (pending_rgb_ev != nullptr) {
+            e = cudaStreamWaitEvent(stream, pending_rgb_ev, 0);
+            pending_rgb_ev = nullptr;
+            if (e != cudaSuccess) return e;
+        }
+        if (despike_enable == 0) {
+            return run_conv3x3(d_buf_a, nullptr, H, W, conv_out, &norm_out, gn_last, gn_mode, gn_alpha,
+                               nullptr, /*out_rgb_f32=*/true, d_rgb_tile, stream, opt_rgb8_out, /*want_gn=*/false, clamp_rgb);
+        }
+        e = run_conv3x3(d_buf_a, nullptr, H, W, conv_out, &norm_out, gn_last, gn_mode, gn_alpha,
+                        nullptr, /*out_rgb_f32=*/true, d_rgb_tile, stream, nullptr, /*want_gn=*/false, clamp_rgb);
+        if (e != cudaSuccess) return e;
+        FditVaeDespikeConfig dcfg = despike_cfg;
+        dcfg.input_is_linear = 0; /* d_rgb_tile is sRGB [0,1] */
+        const size_t dws_need = fdit_vae_despike_ws_bytes(W, H, dcfg.mode);
+        const bool can_borrow_b = (d_buf_b != nullptr && dws_need > 0u && buf_b_bytes >= dws_need);
+        const int32_t drc = fdit_vae_despike_rgb_f32(
+            d_rgb_tile, d_rgb_tile, W, H, &dcfg,
+            can_borrow_b ? static_cast<void*>(d_buf_b) : nullptr,
+            can_borrow_b ? buf_b_bytes : 0u,
+            nullptr, stream);
+        if (drc != FDIT_OPT_OK) return cudaErrorUnknown;
+        if (opt_rgb8_out != nullptr) {
+            uint8_t* d_tmp_u8 = reinterpret_cast<uint8_t*>(d_buf_b);
+            const int32_t qrc = fdit_quantize_rgb_f32_to_u8_tpdf(
+                d_rgb_tile, d_tmp_u8, W, H, /*input_is_linear=*/0, 0, 0, 0u,
+                FDIT_DITHER_NONE, stream);
+            if (qrc != FDIT_OPT_OK) return cudaErrorUnknown;
+            const size_t nbytes = static_cast<size_t>(H) * static_cast<size_t>(W) * 3u;
+            if (opt_rgb8_out != d_tmp_u8) {
+                e = cudaMemcpyAsync(opt_rgb8_out, d_tmp_u8, nbytes, cudaMemcpyDeviceToDevice, stream);
+                if (e != cudaSuccess) return e;
+            }
+        }
+        return cudaSuccess;
+    }
+
     /* W-4: Per-tile CUDA Graph capture & replay wrapper around decode_tile().
      * Caller MUST wait on any prior tile's external D2H event on `stream` BEFORE calling this
      * so no external cross-stream cudaStreamWaitEvent is ever captured inside a reusable graph. */
@@ -7066,6 +7198,291 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
                     out_rgb8_host[p*3+0] = f_to_u8(acc.get()[p*3+0] * iw);
                     out_rgb8_host[p*3+1] = f_to_u8(acc.get()[p*3+1] * iw);
                     out_rgb8_host[p*3+2] = f_to_u8(acc.get()[p*3+2] * iw);
+                }
+            }
+        }
+
+        vae->stats.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        vae->stats.weights_vram_bytes = vae->weights_bytes;
+        vae->stats.scratch_vram_bytes = vae->scratch_bytes;
+        vae->stats.tiles_x = static_cast<int32_t>(xs.size());
+        vae->stats.tiles_y = static_cast<int32_t>(ys.size());
+        vae->stats.tile_latent = tile_latent;
+        vae->stats.overlap_latent = overlap_latent;
+        vae->stats.sync_groupnorm = do_sync_gn ? 1 : 0;
+        return 0;
+    } catch (...) {
+        (void)cudaStreamSynchronize(stream);
+        return -99;
+    }
+}
+
+/* Wave FD-W33c: decode already-denormalized 32-channel NCHW FP32 latents [32, lat_h, lat_w]
+ * (e.g. fdit_ideogram46_unpack_out_latent_f32 output) straight through the 32-channel decoder
+ * (post_quant_conv if present -> conv_in -> 8x Hann-tiled upsample), SKIPPING bn_mean/bn_std and
+ * the 2x2 unpatchify. RGB output is [lat_h*8, lat_w*8, 3] HWC uint8 on host (lat_h/lat_w are the
+ * ALREADY 32-ch spatial dims at scale 8, like is_flux1_16ch). sync_groupnorm uses the fixed
+ * 0.5f Hann GN blend alpha matching the multi-tile convention of fdit_flux2_vae_decode_hann_rgb8. */
+FDIT_API int32_t fdit_flux2_vae_decode_raw32_hann_rgb8(
+    FditFlux2Vae* vae,
+    const float* latent_f32_nchw,
+    int32_t is_device_ptr,
+    int32_t lat_h,
+    int32_t lat_w,
+    int32_t tile_latent,
+    int32_t overlap_latent,
+    int32_t sync_groupnorm,
+    uint8_t* out_rgb8_hwc,
+    cudaStream_t stream)
+{
+    if (!vae || vae->is_flux1_16ch) return -1;
+    if (!latent_f32_nchw || !out_rgb8_hwc) return -1;
+    if (lat_h <= 0 || lat_w <= 0 || lat_h > 1024 || lat_w > 1024) return -1;
+    if (tile_latent < 16) return -1;
+    if (overlap_latent < 0) return -1;
+    if (tile_latent > 128) tile_latent = 128;
+    if (overlap_latent >= tile_latent) overlap_latent = tile_latent - 1;
+    const float gn_blend_alpha = 0.5f;
+
+    try {
+        auto t0 = std::chrono::steady_clock::now();
+        /* Raw-32ch latents are already at pixel/8 resolution (spatial scale 8x, NO unpatchify). */
+        const int32_t kScale = 8;
+        const int32_t out_h = lat_h * kScale;
+        const int32_t out_w = lat_w * kScale;
+
+        std::vector<int32_t> ys = make_tile_starts(lat_h, tile_latent, overlap_latent);
+        std::vector<int32_t> xs = make_tile_starts(lat_w, tile_latent, overlap_latent);
+        const bool multi_tile = (ys.size() * xs.size()) > 1u;
+        const bool do_sync_gn = multi_tile && (sync_groupnorm != 0);
+
+        int32_t max_th = (lat_h < tile_latent) ? lat_h : tile_latent;
+        int32_t max_tw = (lat_w < tile_latent) ? lat_w : tile_latent;
+        int32_t sh = 1, sw = 1, ph = 0, pw = 0;
+        if (do_sync_gn) {
+            sh = (lat_h + 47) / 48; if (sh < 1) sh = 1;
+            sw = (lat_w + 47) / 48; if (sw < 1) sw = 1;
+            ph = (lat_h + sh - 1) / sh;
+            pw = (lat_w + sw - 1) / sw;
+            if (ph > max_th) max_th = ph;
+            if (pw > max_tw) max_tw = pw;
+        }
+        if (!vae->ensure_scratch(max_th, max_tw)) return -3;
+
+        std::vector<float> h_tile_stage;
+        auto upload_sub = [&](int32_t y0, int32_t x0, int32_t sy, int32_t sx, int32_t th, int32_t tw) -> cudaError_t {
+            if (is_device_ptr != 0) {
+                const int64_t tot = static_cast<int64_t>(32) * th * tw;
+                vae_extract_raw32_f32_kernel<<<static_cast<uint32_t>((tot + 255LL) / 256LL), 256, 0, stream>>>(
+                    latent_f32_nchw, reinterpret_cast<float*>(vae->d_z_tile),
+                    lat_h, lat_w, y0, x0, sy, sx, th, tw);
+                return cudaGetLastError();
+            }
+            const size_t tplane = static_cast<size_t>(th) * static_cast<size_t>(tw);
+            h_tile_stage.resize(static_cast<size_t>(32) * tplane);
+            for (int32_t c = 0; c < 32; ++c) {
+                const float* sc = latent_f32_nchw + static_cast<size_t>(c) * static_cast<size_t>(lat_h) * static_cast<size_t>(lat_w);
+                float* dc = h_tile_stage.data() + static_cast<size_t>(c) * tplane;
+                for (int32_t ty = 0; ty < th; ++ty) {
+                    const float* sr = sc + static_cast<size_t>(y0 + ty * sy) * static_cast<size_t>(lat_w) + static_cast<size_t>(x0);
+                    float* dr = dc + static_cast<size_t>(ty) * static_cast<size_t>(tw);
+                    if (sx == 1) {
+                        memcpy(dr, sr, static_cast<size_t>(tw) * sizeof(float));
+                    } else {
+                        for (int32_t tx = 0; tx < tw; ++tx) dr[tx] = sr[static_cast<size_t>(tx) * sx];
+                    }
+                }
+            }
+            cudaError_t ce = cudaMemcpyAsync(vae->d_z_tile, h_tile_stage.data(),
+                                             h_tile_stage.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) return ce;
+            return cudaStreamSynchronize(stream);
+        };
+
+        /* 1. Optional variance-preserving strided proxy pass for global GroupNorm stats. */
+        int32_t gn_mode = 0;
+        if (do_sync_gn) {
+            cudaError_t e = upload_sub(0, 0, sh, sw, ph, pw);
+            if (e != cudaSuccess) return -10;
+            e = vae->decode_tile_raw32(ph, pw, /*gn_mode=*/1, gn_blend_alpha, /*need_rgb=*/false, stream);
+            if (e != cudaSuccess) return -11;
+            gn_mode = 2;
+        }
+
+        auto f_to_u8 = [](float v) -> uint8_t {
+            if (v <= 0.0f) return 0u;
+            if (v >= 1.0f) return 255u;
+            int iv = static_cast<int>(nearbyintf(v * 255.0f));
+            if (iv < 0) iv = 0;
+            if (iv > 255) iv = 255;
+            return static_cast<uint8_t>(iv);
+        };
+
+        if (!multi_tile) {
+            cudaError_t e = upload_sub(0, 0, 1, 1, lat_h, lat_w);
+            if (e != cudaSuccess) return -12;
+            /* Single-tile on-GPU rgb8 pack into d_rgb_tile (np*3*4 B >= np*3 B): zero extra VRAM. */
+            uint8_t* d_rgb8 = reinterpret_cast<uint8_t*>(vae->d_rgb_tile);
+            e = vae->decode_tile_raw32(lat_h, lat_w, 0, 0.0f, true, stream, d_rgb8);
+            if (e != cudaSuccess) return -13;
+            size_t np = static_cast<size_t>(out_h) * out_w;
+            e = cudaMemcpyAsync(out_rgb8_hwc, d_rgb8, np * 3u, cudaMemcpyDeviceToHost, stream);
+            if (e != cudaSuccess) return -14;
+            e = cudaStreamSynchronize(stream);
+            if (e != cudaSuccess) return -14;
+        } else {
+            /* K-10a: overlapped double-buffered pinned D2H + async sequential CPU Hann blend. */
+            size_t full_pix = static_cast<size_t>(out_h) * out_w;
+            std::unique_ptr<float, decltype(&std::free)> acc(
+                static_cast<float*>(std::calloc(full_pix * 3u, sizeof(float))), &std::free);
+            std::unique_ptr<float, decltype(&std::free)> wsum(
+                static_cast<float*>(std::calloc(full_pix, sizeof(float))), &std::free);
+            if (!acc || !wsum) return -23;
+
+            size_t max_tile_pix = 0;
+            for (size_t yi = 0; yi < ys.size(); ++yi) {
+                int32_t y0 = ys[yi];
+                int32_t y1 = (y0 + tile_latent < lat_h) ? (y0 + tile_latent) : lat_h;
+                for (size_t xi = 0; xi < xs.size(); ++xi) {
+                    int32_t x0 = xs[xi];
+                    int32_t x1 = (x0 + tile_latent < lat_w) ? (x0 + tile_latent) : lat_w;
+                    size_t tp = static_cast<size_t>(y1 - y0) * kScale * static_cast<size_t>(x1 - x0) * kScale;
+                    if (tp > max_tile_pix) max_tile_pix = tp;
+                }
+            }
+            if (!vae->ensure_host_helpers(max_tile_pix)) return -23;
+
+            struct BlendJob { int32_t slot; int32_t py0, px0, pth, ptw;
+                              std::vector<float> wy, wx; cudaEvent_t d2h_ev; };
+            std::deque<BlendJob> jobs;
+            std::mutex mtx; std::condition_variable cv;
+            bool slot_busy[2] = {false, false};
+            bool stop = false; std::atomic<bool> blend_err{false};
+
+            std::thread blender([&]() {
+                for (;;) {
+                    BlendJob j;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv.wait(lk, [&]{ return stop || !jobs.empty(); });
+                        if (stop && jobs.empty()) break;
+                        j = std::move(jobs.front()); jobs.pop_front();
+                    }
+                    cudaError_t se = cudaEventSynchronize(j.d2h_ev);
+                    if (se != cudaSuccess) { blend_err.store(true); }
+                    else {
+                        const float* src = vae->h_pin_rgb[j.slot];
+                        for (int32_t dy = 0; dy < j.pth; ++dy) {
+                            float rwy = j.wy[static_cast<size_t>(dy)];
+                            const float* sr = src + static_cast<size_t>(dy) * static_cast<size_t>(j.ptw) * 3u;
+                            size_t dst_row = static_cast<size_t>(j.py0 + dy) * static_cast<size_t>(out_w) + static_cast<size_t>(j.px0);
+                            float* ar = acc.get() + dst_row * 3u;
+                            float* wr = wsum.get() + dst_row;
+                            for (int32_t dx = 0; dx < j.ptw; ++dx) {
+                                float w = rwy * j.wx[static_cast<size_t>(dx)];
+                                const size_t d3 = static_cast<size_t>(dx) * 3u;
+                                ar[d3 + 0u] += sr[d3 + 0u] * w;
+                                ar[d3 + 1u] += sr[d3 + 1u] * w;
+                                ar[d3 + 2u] += sr[d3 + 2u] * w;
+                                wr[dx] += w;
+                            }
+                        }
+                    }
+                    { std::lock_guard<std::mutex> lk(mtx); slot_busy[j.slot] = false; }
+                    cv.notify_all();
+                }
+            });
+
+            /* RAII teardown: always join blender + drain d2h_stream. */
+            struct Guard { bool* s; std::condition_variable* c; std::thread* t; cudaStream_t* ds; std::mutex* m;
+                           void finish() { if (t && t->joinable()) { { std::lock_guard<std::mutex> lk(*m); *s = true; } c->notify_all(); t->join(); } if (ds && *ds) (void)cudaStreamSynchronize(*ds); }
+                           ~Guard() { finish(); } }
+                    guard{&stop, &cv, &blender, &vae->d2h_stream, &mtx};
+
+            cudaEvent_t prev_d2h_ev = nullptr; bool has_prev_d2h = false;
+            size_t tile_idx = 0;
+            for (size_t yi = 0; yi < ys.size(); ++yi) {
+                int32_t y0 = ys[yi];
+                int32_t y1 = (y0 + tile_latent < lat_h) ? (y0 + tile_latent) : lat_h;
+                int32_t th = y1 - y0;
+                int32_t py0 = y0 * kScale, pth = th * kScale;
+                int32_t fade_t = (yi > 0) ? (overlap_latent * kScale) : 0;
+                int32_t fade_b = (yi + 1u < ys.size()) ? (overlap_latent * kScale) : 0;
+                std::vector<float> wy = make_1d_hann_ramp(pth, fade_t, fade_b);
+
+                for (size_t xi = 0; xi < xs.size(); ++xi) {
+                    int32_t x0 = xs[xi];
+                    int32_t x1 = (x0 + tile_latent < lat_w) ? (x0 + tile_latent) : lat_w;
+                    int32_t tw = x1 - x0;
+                    int32_t px0 = x0 * kScale, ptw = tw * kScale;
+                    int32_t fade_l = (xi > 0) ? (overlap_latent * kScale) : 0;
+                    int32_t fade_r = (xi + 1u < xs.size()) ? (overlap_latent * kScale) : 0;
+                    std::vector<float> wx = make_1d_hann_ramp(ptw, fade_l, fade_r);
+
+                    int32_t slot = static_cast<int32_t>(tile_idx & 1u);
+                    { std::unique_lock<std::mutex> lk(mtx);
+                      cv.wait(lk, [&]{ return !slot_busy[slot] || stop || blend_err.load(); }); }
+                    if (blend_err.load()) return -22;
+
+                    cudaError_t e = upload_sub(y0, x0, 1, 1, th, tw);
+                    if (e != cudaSuccess) return -20;
+                    e = vae->decode_tile_raw32(th, tw, gn_mode, gn_blend_alpha, true, stream, nullptr,
+                                               has_prev_d2h ? prev_d2h_ev : nullptr);
+                    if (e != cudaSuccess) return -21;
+
+                    size_t tnp = static_cast<size_t>(pth) * ptw;
+                    e = cudaEventRecord(vae->ev_tile_ready, stream);
+                    if (e != cudaSuccess) return -22;
+                    e = cudaStreamWaitEvent(vae->d2h_stream, vae->ev_tile_ready, 0);
+                    if (e != cudaSuccess) return -22;
+                    e = cudaMemcpyAsync(vae->h_pin_rgb[slot], vae->d_rgb_tile, tnp * 3u * sizeof(float),
+                                        cudaMemcpyDeviceToHost, vae->d2h_stream);
+                    if (e != cudaSuccess) return -22;
+                    e = cudaEventRecord(vae->ev_d2h_done[slot], vae->d2h_stream);
+                    if (e != cudaSuccess) return -22;
+#ifdef _WIN32
+                    /* Flush WDDM queues so async tile D2H overlaps with next tile compute. */
+                    (void)cudaStreamQuery(stream);
+                    (void)cudaStreamQuery(vae->d2h_stream);
+#endif
+
+                    { std::lock_guard<std::mutex> lk(mtx);
+                      slot_busy[slot] = true;
+                      jobs.push_back({slot, py0, px0, pth, ptw, wy, wx, vae->ev_d2h_done[slot]}); }
+                    cv.notify_all();
+
+                    prev_d2h_ev = vae->ev_d2h_done[slot]; has_prev_d2h = true;
+                    ++tile_idx;
+                }
+            }
+            guard.finish();
+            if (blend_err.load()) return -22;
+
+            /* Parallel f_to_u8 for large images. */
+            if (full_pix >= (1u << 20)) {
+                unsigned n_threads = std::min(4u, std::max(1u, std::thread::hardware_concurrency()));
+                std::vector<std::thread> ths;
+                size_t chunk = (full_pix + n_threads - 1) / n_threads;
+                for (unsigned t = 0; t < n_threads; ++t) {
+                    size_t ps = static_cast<size_t>(t) * chunk;
+                    if (ps >= full_pix) break;
+                    size_t pe = ps + chunk; if (pe > full_pix) pe = full_pix;
+                    ths.emplace_back([&, ps, pe]() {
+                        for (size_t p = ps; p < pe; ++p) {
+                            float iw = 1.0f / ((wsum.get()[p] > 1e-6f) ? wsum.get()[p] : 1e-6f);
+                            out_rgb8_hwc[p*3+0] = f_to_u8(acc.get()[p*3+0] * iw);
+                            out_rgb8_hwc[p*3+1] = f_to_u8(acc.get()[p*3+1] * iw);
+                            out_rgb8_hwc[p*3+2] = f_to_u8(acc.get()[p*3+2] * iw);
+                        }
+                    });
+                }
+                for (auto& th : ths) th.join();
+            } else {
+                for (size_t p = 0; p < full_pix; ++p) {
+                    float iw = 1.0f / ((wsum.get()[p] > 1e-6f) ? wsum.get()[p] : 1e-6f);
+                    out_rgb8_hwc[p*3+0] = f_to_u8(acc.get()[p*3+0] * iw);
+                    out_rgb8_hwc[p*3+1] = f_to_u8(acc.get()[p*3+1] * iw);
+                    out_rgb8_hwc[p*3+2] = f_to_u8(acc.get()[p*3+2] * iw);
                 }
             }
         }

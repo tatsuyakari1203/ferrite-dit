@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (388/388, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (402/402, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -63,6 +63,8 @@ fn ffi_source() -> String {
 
 #[test]
 fn all_388_fdit_api_exports_are_bound_in_ffi_rs() {
+    // Wave FD-W33c: total rose from 388 to 402 (+1 fdit_qwen3vl_te_encode_multilayer_f32,
+    // +12 fdit_ideogram46_*, +1 fdit_flux2_vae_decode_raw32_hann_rgb8).
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,13 +89,13 @@ fn all_388_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 388,
-        "expected exactly 388 FDIT_API fdit_* declarations across headers"
+        total, 402,
+        "expected exactly 402 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
 }
 
-/// FD-Q21-W7: every one of the 388 header-declared `FDIT_API` symbols must ALSO resolve live
+/// FD-Q21-W7: every one of the 402 header-declared `FDIT_API` symbols must ALSO resolve live
 /// against the built `libferrite_dit.so` (skips cleanly when the shared library is absent at
 /// every candidate path, e.g. on CI without a CUDA build).
 #[test]
@@ -111,8 +113,8 @@ fn all_388_fdit_api_exports_resolve_live_against_shared_library() {
     }
     assert_eq!(
         names.len(),
-        388,
-        "header scan must find exactly 388 exports"
+        402,
+        "header scan must find exactly 402 exports"
     );
 
     let candidates = [
@@ -668,12 +670,13 @@ fn wave_w19_w24_q21_all_new_symbols_bound_exactly_once() {
         }
     }
     assert_eq!(
-        checked, 91,
-        "expected exactly 91 FDIT_API declarations across the Wave-19..24 + FD-Q21 + FD-W25e + \
+        checked, 92,
+        "expected exactly 92 FDIT_API declarations across the Wave-19..24 + FD-Q21 + FD-W25e + \
          FD-W25g + FD-W31f headers (incl. the FD-Q21-W7 fdit_qwen21_pipeline_run_batch_f32 export, \
          the five Wave FD-W25e fdit_skin_blotch_v8_* / fdit_roi_chain_lock_* exports, the two \
-         Wave FD-W25g fdit_lens_match_* exports, and the three Wave FD-W31f \
-         fdit_u8_to_f32_div255 / fdit_f32_to_u8_rint_clip / fdit_u8_mask_gt0_to_f32 exports)"
+         Wave FD-W25g fdit_lens_match_* exports, the three Wave FD-W31f \
+         fdit_u8_to_f32_div255 / fdit_f32_to_u8_rint_clip / fdit_u8_mask_gt0_to_f32 exports, and \
+         the Wave FD-W33a fdit_qwen3vl_te_encode_multilayer_f32 export in fdit_qwen3vl_te.h)"
     );
 }
 
@@ -1007,4 +1010,74 @@ fn engine_capabilities_serialize_with_new_flags_and_back_compat() {
     assert!(!parsed.has_e1v2c_edit);
     assert!(!parsed.has_minimax_h3);
     assert!(!parsed.has_depth);
+}
+
+#[test]
+fn wave_w33c_ideogram46_symbols_bound_exactly_once() {
+    // Wave FD-W33a/b/c: the 14 new exports must each be bound exactly once in src/ffi.rs.
+    let src = ffi_source();
+    let expected = [
+        "fdit_qwen3vl_te_encode_multilayer_f32",
+        "fdit_ideogram46_default_config",
+        "fdit_ideogram46_create",
+        "fdit_ideogram46_destroy",
+        "fdit_ideogram46_build_schedule_f32",
+        "fdit_ideogram46_pack_ref_latent_f32",
+        "fdit_ideogram46_unpack_out_latent_f32",
+        "fdit_ideogram46_attn_d256_bf16",
+        "fdit_ideogram46_set_conditioning",
+        "fdit_ideogram46_forward_f32",
+        "fdit_ideogram46_sample_f32",
+        "fdit_ideogram46_snapback_rgb8",
+        "fdit_ideogram46_get_stats",
+        "fdit_flux2_vae_decode_raw32_hann_rgb8",
+    ];
+    let mut missing: Vec<String> = Vec::new();
+    let mut duplicated: Vec<String> = Vec::new();
+    for name in expected {
+        let needle = format!("b\"{name}\\0\"");
+        let hits = src.matches(&needle).count();
+        if hits == 0 {
+            missing.push(name.to_string());
+        } else if hits > 1 {
+            duplicated.push(format!("{name} x{hits}"));
+        }
+    }
+    assert!(missing.is_empty(), "unbound Wave FD-W33c symbols: {missing:?}");
+    assert!(duplicated.is_empty(), "duplicate Wave FD-W33c bindings: {duplicated:?}");
+
+    // Header-parsed parity checklist: all symbols are declared behind FDIT_API markers.
+    let ido_header =
+        fs::read_to_string(include_dir().join("fdit_ideogram46.h")).expect("read fdit_ideogram46.h");
+    let q3vl_header =
+        fs::read_to_string(include_dir().join("fdit_qwen3vl_te.h")).expect("read fdit_qwen3vl_te.h");
+    let api_header = fs::read_to_string(include_dir().join("ferrite_dit_api.h"))
+        .expect("read ferrite_dit_api.h");
+    let declared_ido: Vec<String> = fdit_api_names(&ido_header);
+    let declared_q3vl: Vec<String> = fdit_api_names(&q3vl_header);
+    let declared_api: Vec<String> = fdit_api_names(&api_header);
+    for name in expected {
+        let found = declared_ido.iter().any(|d| d == name)
+            || declared_q3vl.iter().any(|d| d == name)
+            || declared_api.iter().any(|d| d == name);
+        assert!(found, "'{name}' missing from FDIT_API header checklist");
+    }
+
+    // #[repr(C)] layout contract for FditIdeogram46Config: i32 + pad + 3 f64 == 32 B / align 8.
+    assert_eq!(size_of::<FditIdeogram46Config>(), 32);
+    assert_eq!(align_of::<FditIdeogram46Config>(), 8);
+    assert_eq!(offset_of!(FditIdeogram46Config, steps), 0);
+    assert_eq!(offset_of!(FditIdeogram46Config, mu), 8);
+    assert_eq!(offset_of!(FditIdeogram46Config, std_), 16);
+    assert_eq!(offset_of!(FditIdeogram46Config, alpha), 24);
+
+    // #[repr(C)] layout contract for FditIdeogram46Stats: 4 f64 + 2 usize + 8 i32 == 80 B / align 8.
+    assert_eq!(size_of::<FditIdeogram46Stats>(), 80);
+    assert_eq!(align_of::<FditIdeogram46Stats>(), 8);
+    assert_eq!(offset_of!(FditIdeogram46Stats, load_ms), 0);
+    assert_eq!(offset_of!(FditIdeogram46Stats, cond_ms), 24);
+    assert_eq!(offset_of!(FditIdeogram46Stats, weights_vram_bytes), 32);
+    assert_eq!(offset_of!(FditIdeogram46Stats, scratch_vram_bytes), 40);
+    assert_eq!(offset_of!(FditIdeogram46Stats, num_layers), 48);
+    assert_eq!(offset_of!(FditIdeogram46Stats, is_loaded), 76);
 }
