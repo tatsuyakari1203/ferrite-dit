@@ -58,6 +58,12 @@
 #include <utility>
 #include <vector>
 
+/* FD-W32i SoL forward declarations: kernels consumed by run_refiner_f32 inside the anonymous
+ * namespace below; their full definitions live at file scope AFTER the namespace closes
+ * (file-scope static __global__, outside any anonymous namespace). */
+__global__ static void h3_add_bias_bf16_sol_kernel(__nv_bfloat16* y, const float* bias, int32_t D);
+__global__ static void h3_swiglu_bf16_sol_kernel(const __nv_bfloat16* gu, __nv_bfloat16* act, int32_t H);
+
 namespace {
 
 #ifdef __linux__
@@ -119,6 +125,15 @@ static inline double now_ms() {
     return std::chrono::duration<double, std::milli>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+/* FD-W32i dynamic per-call SoL <-> LEGACY rollback: read FDIT_H3_DIT_LEGACY on EVERY
+ * refine/forward invocation (NEVER cached in a static bool!) so tests can flip paths
+ * in-process. Any value other than "0"/empty selects LEGACY. */
+static bool h3_dit_use_legacy() {
+    const char* e = std::getenv("FDIT_H3_DIT_LEGACY");
+    if (!e || e[0] == '\0') return false;
+    return !(e[0] == '0' && e[1] == '\0');
 }
 
 static inline bool safe_mul_size(size_t a, size_t b, size_t& out) {
@@ -1268,6 +1283,7 @@ static int32_t run_refiner_f32(
         txt_len <= 0 || txt_len > kMaxTxtLen) {
         return FDIT_H3_ERR_ARG;
     }
+    const bool legacy = h3_dit_use_legacy(); /* FD-W32i: per-call SoL <-> LEGACY rollback */
 
     const size_t L = static_cast<size_t>(txt_len);
     size_t tin_elems = 0u, tin_bytes = 0u, tout_elems = 0u, tout_bytes = 0u;
@@ -1334,7 +1350,13 @@ static int32_t run_refiner_f32(
     if (ce == cudaSuccess)
         ce = fdit_bf16_gemm_bf16(lt, d_big, rs.d_cond_w, d_x, lt_ws, kLtWsBytes, txt_len, kHidden, kTextDim, stream);
     if (ce == cudaSuccess) {
-        h3_add_bias_bf16_kernel<<<div_up_u32(L * kHidden, 256u), 256u, 0, stream>>>(d_x, rs.d_cond_b, txt_len, kHidden);
+        if (legacy) {
+            h3_add_bias_bf16_kernel<<<div_up_u32(L * kHidden, 256u), 256u, 0, stream>>>(d_x, rs.d_cond_b, txt_len, kHidden);
+        } else {
+            h3_add_bias_bf16_sol_kernel<<<dim3(div_up_u32(div_up_u32(static_cast<size_t>(kHidden), 8u), 256u),
+                                               static_cast<uint32_t>(L)), 256u, 0, stream>>>(
+                d_x, rs.d_cond_b, kHidden);
+        }
         ce = cudaGetLastError();
     }
     if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
@@ -1371,7 +1393,13 @@ static int32_t run_refiner_f32(
             d_x, pf32(rl.norm2), d_h, kNormEps);
         ce = fdit_bf16_gemm_bf16(lt, d_h, pbf16(rl.fc1_w), d_big, lt_ws, kLtWsBytes, txt_len, 2 * kFfn, kHidden, stream);
         if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
-        h3_swiglu_bf16_kernel<<<div_up_u32(L * kFfn, 256u), 256u, 0, stream>>>(d_big, d_mid, txt_len, kFfn);
+        if (legacy || (kFfn & 7) != 0) {
+            h3_swiglu_bf16_kernel<<<div_up_u32(L * kFfn, 256u), 256u, 0, stream>>>(d_big, d_mid, txt_len, kFfn);
+        } else {
+            h3_swiglu_bf16_sol_kernel<<<dim3(div_up_u32(div_up_u32(static_cast<size_t>(kFfn), 8u), 256u),
+                                             static_cast<uint32_t>(txt_len)), 256u, 0, stream>>>(
+                d_big, d_mid, kFfn);
+        }
         ce = fdit_bf16_gemm_bf16(lt, d_mid, pbf16(rl.fc2_w), d_h, lt_ws, kLtWsBytes, txt_len, kHidden, kFfn, stream);
         if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
         h3_add_res_bf16_kernel<<<div_up_u32(L * (kHidden / 8u), 256u), 256u, 0, stream>>>(d_x, d_h, L * (kHidden / 8u));
@@ -1719,6 +1747,330 @@ static void build_pdd_schedule(const std::vector<float>& grid, int32_t num_steps
 
 } /* namespace */
 
+/* ============================================================================
+ * FD-W32i Speed-of-Light fused & 2D-vectorized kernels.
+ * File-scope static __global__ OUTSIDE any anonymous namespace; 0 B stack /
+ * 0 B local spills on sm_80 AND sm_120 (exact CMake IEEE flags, no fast math).
+ * Every kernel below is an EXACT 0-BIT-DIFF replacement for its legacy
+ * counterpart defined inside the anonymous namespace above.
+ * ============================================================================ */
+
+/* FUSED Step-5e gated residual (slot 2) + Step-5f affine RMSNorm(5376) + AdaLN
+ * (1+scale)+shift (slots 3,4) + Regular FWHT-256 + rowwise symmetric INT8 quant.
+ * 21 warps = 672 threads/CTA, 1 CTA per row. col = warp*256 + lane*8 matches
+ * h3_rmsnorm_adaln_convrot_quant_i8_bf16_kernel thread-for-thread, so the warp
+ * reduction order / RMSNorm / AdaLN / FWHT / amax / INT8 quant are bit-identical
+ * to running h3_mod_gate_add_bf16_kernel + h3_rmsnorm_adaln_convrot_quant_i8_bf16_kernel
+ * back-to-back (the BF16 store round-trip is reproduced register-side via
+ * __float2bfloat16_rn before the squared-sum). Eliminates 32 launches + 32 full
+ * [cm, 5376] BF16 DRAM reads per step! */
+__global__ static void __launch_bounds__(672) h3_mod_gate_add_rmsnorm_adaln_convrot_quant_i8_sol_kernel(
+    __nv_bfloat16* __restrict__ x_bf16,          /* [M, 5376] in/out */
+    const __nv_bfloat16* __restrict__ other_bf16, /* [M, 5376] residual source */
+    const float* __restrict__ norm_w_f32,         /* [5376] */
+    const float* __restrict__ mod_f32,            /* [M_u * 2, 6, 5376] */
+    const int32_t* __restrict__ tok_mod_row,      /* [M] -> index in [0, M_u * 2) */
+    int32_t slot_gate,   /* 2 (MSA gated residual) */
+    int32_t slot_shift,  /* 3 (MLP shift) */
+    int32_t slot_scale,  /* 4 (MLP scale) */
+    int8_t* __restrict__ q_out,                   /* [M, 5376] */
+    float* __restrict__ scale_out,                /* [M] */
+    float eps)
+{
+    __shared__ float s_red[kWarpsHidden + 1];
+    const size_t row = static_cast<size_t>(blockIdx.x);
+    const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+    const int32_t col = warp * kGroupRot + lane * 8;
+
+    /* Step-5e fusion: xv[r] = fmaf(ov[r], g[r], xv[r]) — identical to h3_mod_gate_add_bf16_kernel. */
+    float xv[8], ov[8];
+    h3_load_bf16x8(x_bf16 + row * kHidden + col, xv);
+    h3_load_bf16x8(other_bf16 + row * kHidden + col, ov);
+    const int32_t mr = __ldg(tok_mod_row + row);
+    const float* gp = mod_f32 + (static_cast<size_t>(mr) * kAdaExpand + slot_gate) * kHidden + col;
+    const float4 g0 = *reinterpret_cast<const float4*>(gp);
+    const float4 g1 = *reinterpret_cast<const float4*>(gp + 4);
+    xv[0] = fmaf(ov[0], g0.x, xv[0]);
+    xv[1] = fmaf(ov[1], g0.y, xv[1]);
+    xv[2] = fmaf(ov[2], g0.z, xv[2]);
+    xv[3] = fmaf(ov[3], g0.w, xv[3]);
+    xv[4] = fmaf(ov[4], g1.x, xv[4]);
+    xv[5] = fmaf(ov[5], g1.y, xv[5]);
+    xv[6] = fmaf(ov[6], g1.z, xv[6]);
+    xv[7] = fmaf(ov[7], g1.w, xv[7]);
+    h3_store_bf16x8(x_bf16 + row * kHidden + col, xv);
+
+    /* Bit-exact round-trip: the legacy back-to-back pair re-reads the BF16 store as FP32. */
+    float v[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) v[r] = __bfloat162float(__float2bfloat16_rn(xv[r]));
+
+    /* Remainder of h3_rmsnorm_adaln_convrot_quant_i8_bf16_kernel body, verbatim. */
+    float lsq = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) lsq = fmaf(v[r], v[r], lsq);
+    lsq = h3_warp_sum(lsq);
+    if (lane == 0) s_red[warp] = lsq;
+    __syncthreads();
+    if (warp == 0) {
+        float t = (lane < kWarpsHidden) ? s_red[lane] : 0.0f;
+        t = h3_warp_sum(t);
+        if (lane == 0) {
+            const float ms = t * (1.0f / static_cast<float>(kHidden)) + eps;
+            s_red[kWarpsHidden] = (isfinite(ms) && ms > 0.0f) ? rsqrtf(ms) : 0.0f;
+        }
+    }
+    __syncthreads();
+    const float irms = s_red[kWarpsHidden];
+
+    const float* sh_p = mod_f32 + (static_cast<size_t>(mr) * kAdaExpand + slot_shift) * kHidden + col;
+    const float* sc_p = mod_f32 + (static_cast<size_t>(mr) * kAdaExpand + slot_scale) * kHidden + col;
+
+    const float4 nw0 = *reinterpret_cast<const float4*>(norm_w_f32 + col);
+    const float4 nw1 = *reinterpret_cast<const float4*>(norm_w_f32 + col + 4);
+    const float4 sh0 = *reinterpret_cast<const float4*>(sh_p);
+    const float4 sh1 = *reinterpret_cast<const float4*>(sh_p + 4);
+    const float4 sc0 = *reinterpret_cast<const float4*>(sc_p);
+    const float4 sc1 = *reinterpret_cast<const float4*>(sc_p + 4);
+
+    v[0] = fmaf(v[0] * irms * nw0.x, 1.0f + sc0.x, sh0.x);
+    v[1] = fmaf(v[1] * irms * nw0.y, 1.0f + sc0.y, sh0.y);
+    v[2] = fmaf(v[2] * irms * nw0.z, 1.0f + sc0.z, sh0.z);
+    v[3] = fmaf(v[3] * irms * nw0.w, 1.0f + sc0.w, sh0.w);
+    v[4] = fmaf(v[4] * irms * nw1.x, 1.0f + sc1.x, sh1.x);
+    v[5] = fmaf(v[5] * irms * nw1.y, 1.0f + sc1.y, sh1.y);
+    v[6] = fmaf(v[6] * irms * nw1.z, 1.0f + sc1.z, sh1.z);
+    v[7] = fmaf(v[7] * irms * nw1.w, 1.0f + sc1.w, sh1.w);
+
+    h3_fwht256_regular_warp(v);
+
+    float amax = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) amax = fmaxf(amax, fabsf(v[r]));
+    amax = h3_warp_max(amax);
+    __syncthreads(); /* separate s_red reuse from sum reduction (WAR-safe!) */
+    if (lane == 0) s_red[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < kWarpsHidden) ? s_red[lane] : 0.0f;
+        m = h3_warp_max(m);
+        if (lane == 0) s_red[kWarpsHidden] = m;
+    }
+    __syncthreads();
+    const float rmax = s_red[kWarpsHidden];
+    const float sc = isfinite(rmax) ? fmaxf(rmax * (1.0f / 127.0f), 1e-30f) : 1.0f;
+    const float inv_sc = 1.0f / sc;
+    if (threadIdx.x == 0) scale_out[row] = sc;
+
+    h3_store_i8x8(q_out + row * kHidden + col, v, inv_sc);
+}
+
+/* 2D-vectorized gated residual add: grid (ceil(672/256), M), 256 threads — zero 64-bit
+ * idx / 672 integer division. Identical h3_load_bf16x8 / fmaf / h3_store_bf16x8 math as
+ * h3_mod_gate_add_bf16_kernel -> EXACT 0-BIT-DIFF. */
+__global__ static void h3_mod_gate_add_sol_kernel(
+    __nv_bfloat16* __restrict__ x_bf16,
+    const __nv_bfloat16* __restrict__ other_bf16,
+    const float* __restrict__ mod_f32,
+    const int32_t* __restrict__ tok_mod_row,
+    int32_t slot_gate,
+    int32_t M)
+{
+    const uint32_t vec = static_cast<uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (vec >= static_cast<uint32_t>(kHidden / 8u)) return;
+    const size_t row = static_cast<size_t>(blockIdx.y);
+    if (static_cast<int32_t>(row) >= M) return;
+    const int32_t col = static_cast<int32_t>(vec) * 8;
+    const int32_t mr = __ldg(tok_mod_row + row);
+    const float* gp = mod_f32 + (static_cast<size_t>(mr) * kAdaExpand + slot_gate) * kHidden + col;
+
+    float xv[8], ov[8];
+    h3_load_bf16x8(x_bf16 + row * kHidden + col, xv);
+    h3_load_bf16x8(other_bf16 + row * kHidden + col, ov);
+    const float4 g0 = *reinterpret_cast<const float4*>(gp);
+    const float4 g1 = *reinterpret_cast<const float4*>(gp + 4);
+    xv[0] = fmaf(ov[0], g0.x, xv[0]);
+    xv[1] = fmaf(ov[1], g0.y, xv[1]);
+    xv[2] = fmaf(ov[2], g0.z, xv[2]);
+    xv[3] = fmaf(ov[3], g0.w, xv[3]);
+    xv[4] = fmaf(ov[4], g1.x, xv[4]);
+    xv[5] = fmaf(ov[5], g1.y, xv[5]);
+    xv[6] = fmaf(ov[6], g1.z, xv[6]);
+    xv[7] = fmaf(ov[7], g1.w, xv[7]);
+    h3_store_bf16x8(x_bf16 + row * kHidden + col, xv);
+}
+
+/* 2D-vectorized curve-basis AdaLN projection: grid (ceil(rows_per_t/256), M_u), 256 threads —
+ * zero 64-bit idx / rows_per_t division. t_emb[m][0..7] loaded once as two float4 and
+ * w_f16[r][0..7] as one uint4 (8 x __half, 16B aligned since kCurveDim == 8 -> LDG.E.128).
+ * Identical sequential fmaf order k = 0..7 -> EXACT 0-BIT-DIFF. */
+__global__ static void h3_adaln_curve_proj_sol_kernel(
+    const float* __restrict__ t_emb_f32,      /* [M_u, 8] */
+    const __half* __restrict__ w_f16,         /* [rows_per_t, 8] */
+    const __nv_bfloat16* __restrict__ b_bf16, /* [rows_per_t] */
+    float* __restrict__ out_f32,              /* [M_u * rows_per_t] */
+    int32_t rows_per_t)
+{
+    const uint32_t r = static_cast<uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (r >= static_cast<uint32_t>(rows_per_t)) return;
+    const size_t m = static_cast<size_t>(blockIdx.y);
+    const float4 t0 = *reinterpret_cast<const float4*>(t_emb_f32 + m * static_cast<size_t>(kCurveDim));
+    const float4 t1 = *reinterpret_cast<const float4*>(t_emb_f32 + m * static_cast<size_t>(kCurveDim) + 4);
+    const uint4 wv = *reinterpret_cast<const uint4*>(w_f16 + r * static_cast<size_t>(kCurveDim));
+    __half wh[8];
+    std::memcpy(wh, &wv, 16u);
+    float acc = __bfloat162float(b_bf16[r]);
+    acc = fmaf(t0.x, __half2float(wh[0]), acc);
+    acc = fmaf(t0.y, __half2float(wh[1]), acc);
+    acc = fmaf(t0.z, __half2float(wh[2]), acc);
+    acc = fmaf(t0.w, __half2float(wh[3]), acc);
+    acc = fmaf(t1.x, __half2float(wh[4]), acc);
+    acc = fmaf(t1.y, __half2float(wh[5]), acc);
+    acc = fmaf(t1.z, __half2float(wh[6]), acc);
+    acc = fmaf(t1.w, __half2float(wh[7]), acc);
+    out_f32[m * static_cast<size_t>(rows_per_t) + r] = acc;
+}
+
+/* 2D-vectorized BF16 SwiGLU: grid (ceil(H/8/256), M), 256 threads (used when (H & 7) == 0) —
+ * replaces the scalar h3_swiglu_bf16_kernel 64-bit idx / H division with 8-wide
+ * h3_load_bf16x8 on gate & up + exact identical sg * u math + h3_store_bf16x8 -> 0-BIT-DIFF. */
+__global__ static void h3_swiglu_bf16_sol_kernel(
+    const __nv_bfloat16* __restrict__ gu,   /* [M, 2H] */
+    __nv_bfloat16* __restrict__ act,        /* [M, H] */
+    int32_t H)
+{
+    const uint32_t vec = static_cast<uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (vec * 8u >= static_cast<uint32_t>(H)) return;
+    const size_t row = static_cast<size_t>(blockIdx.y);
+    const int32_t c = static_cast<int32_t>(vec) * 8;
+    const size_t base = row * (2u * static_cast<size_t>(H));
+    float gv[8], uv[8];
+    h3_load_bf16x8(gu + base + c, gv);
+    h3_load_bf16x8(gu + base + static_cast<size_t>(H) + c, uv);
+    float ov[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const float g = gv[r];
+        const float sg = !isfinite(g) ? ((g > 0.0f) ? g : 0.0f)
+                                      : ((g < -88.0f) ? 0.0f : (g / (1.0f + expf(-g))));
+        const float prod = sg * uv[r];
+        ov[r] = isfinite(prod) ? prod : 0.0f;
+    }
+    h3_store_bf16x8(act + row * static_cast<size_t>(H) + c, ov);
+}
+
+/* 2D-vectorized add-bias (BF16 in-place): grid (ceil(D/8/256), M), uint4 (8 x BF16) — zero
+ * 64-bit idx % D modulo; scalar tail fallback when D is not divisible by 8 -> 0-BIT-DIFF. */
+__global__ static void h3_add_bias_bf16_sol_kernel(
+    __nv_bfloat16* __restrict__ y,      /* [M, D] in/out */
+    const float* __restrict__ bias,     /* [D] */
+    int32_t D)
+{
+    const uint32_t v = static_cast<uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t row = static_cast<size_t>(blockIdx.y);
+    __nv_bfloat16* yr = y + row * static_cast<size_t>(D);
+    const uint32_t c = v * 8u;
+    if (c + 8u <= static_cast<uint32_t>(D)) {
+        float x[8];
+        h3_load_bf16x8(yr + c, x);
+        const float4 p0 = *reinterpret_cast<const float4*>(bias + c);
+        const float4 p1 = *reinterpret_cast<const float4*>(bias + c + 4);
+        x[0] += p0.x; x[1] += p0.y; x[2] += p0.z; x[3] += p0.w;
+        x[4] += p1.x; x[5] += p1.y; x[6] += p1.z; x[7] += p1.w;
+        h3_store_bf16x8(yr + c, x);
+    } else if (c < static_cast<uint32_t>(D)) {
+        for (uint32_t j = c; j < static_cast<uint32_t>(D); ++j) {
+            yr[j] = __float2bfloat16_rn(__bfloat162float(yr[j]) + __ldg(bias + j));
+        }
+    }
+}
+
+/* 2D-vectorized F32 + bias -> BF16 cast: grid (ceil(D/4/256), M), float4 in / uint2 out — zero
+ * 64-bit idx % D modulo; scalar tail fallback when D is not divisible by 4 -> 0-BIT-DIFF. */
+__global__ static void h3_add_bias_f32_to_bf16_sol_kernel(
+    const float* __restrict__ y_f32,      /* [M, D] */
+    const float* __restrict__ bias_f32,   /* [D] */
+    __nv_bfloat16* __restrict__ out_bf16, /* [M, D] */
+    int32_t D)
+{
+    const uint32_t v = static_cast<uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t row = static_cast<size_t>(blockIdx.y);
+    const uint32_t c = v * 4u;
+    const float* src = y_f32 + row * static_cast<size_t>(D);
+    __nv_bfloat16* dst = out_bf16 + row * static_cast<size_t>(D);
+    if (c + 4u <= static_cast<uint32_t>(D)) {
+        const float4 f = *reinterpret_cast<const float4*>(src + c);
+        const float4 p = *reinterpret_cast<const float4*>(bias_f32 + c);
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(f.x + p.x, f.y + p.y);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(f.z + p.z, f.w + p.w);
+        uint2 u;
+        std::memcpy(&u.x, &lo, 4u);
+        std::memcpy(&u.y, &hi, 4u);
+        *reinterpret_cast<uint2*>(dst + c) = u;
+    } else if (c < static_cast<uint32_t>(D)) {
+        for (uint32_t j = c; j < static_cast<uint32_t>(D); ++j) {
+            dst[j] = __float2bfloat16_rn(src[j] + __ldg(bias_f32 + j));
+        }
+    }
+}
+
+/* 2D-vectorized F32 += bias: grid (ceil(D/4/256), M), float4 — zero 64-bit idx % D modulo;
+ * scalar tail fallback when D is not divisible by 4 -> 0-BIT-DIFF. */
+__global__ static void h3_add_bias_f32_sol_kernel(
+    float* __restrict__ y_f32,         /* [M, D] in/out */
+    const float* __restrict__ bias_f32, /* [D] */
+    int32_t D)
+{
+    const uint32_t v = static_cast<uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t row = static_cast<size_t>(blockIdx.y);
+    const uint32_t c = v * 4u;
+    float* yr = y_f32 + row * static_cast<size_t>(D);
+    if (c + 4u <= static_cast<uint32_t>(D)) {
+        float4 f = *reinterpret_cast<const float4*>(yr + c);
+        const float4 p = *reinterpret_cast<const float4*>(bias_f32 + c);
+        f.x += p.x; f.y += p.y; f.z += p.z; f.w += p.w;
+        *reinterpret_cast<float4*>(yr + c) = f;
+    } else if (c < static_cast<uint32_t>(D)) {
+        for (uint32_t j = c; j < static_cast<uint32_t>(D); ++j) yr[j] += __ldg(bias_f32 + j);
+    }
+}
+
+/* float4 4-wide vectorized PDD delta-head blending (used when (elems & 3u) == 0 and the
+ * bank/out pointers are 16B aligned): identical acc = bank[i]; then sequential
+ * fmaf(weights[k], bank[k*elems+i], acc) order -> EXACT 0-BIT-DIFF; clean scalar tail. */
+__global__ static void h3_blend_pdd_f32_sol_kernel(
+    const float* __restrict__ bank,    /* [pdd_steps, elems] */
+    const float* __restrict__ weights, /* [pdd_steps] (weights[0] unused; base=1.0) */
+    float* __restrict__ out,           /* [elems] */
+    size_t elems,
+    int32_t first_k,
+    int32_t stop_k)
+{
+    const size_t i = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4u;
+    if (i >= elems) return;
+    if (i + 4u <= elems) {
+        float4 acc = *reinterpret_cast<const float4*>(bank + i);
+        for (int32_t k = first_k; k < stop_k; ++k) {
+            const float wk = __ldg(weights + k);
+            const float4 bk = *reinterpret_cast<const float4*>(bank + static_cast<size_t>(k) * elems + i);
+            acc.x = fmaf(wk, bk.x, acc.x);
+            acc.y = fmaf(wk, bk.y, acc.y);
+            acc.z = fmaf(wk, bk.z, acc.z);
+            acc.w = fmaf(wk, bk.w, acc.w);
+        }
+        *reinterpret_cast<float4*>(out + i) = acc;
+    } else {
+        for (size_t j = i; j < elems; ++j) {
+            float a = bank[j];
+            for (int32_t k = first_k; k < stop_k; ++k) {
+                a = fmaf(__ldg(weights + k), bank[static_cast<size_t>(k) * elems + j], a);
+            }
+            out[j] = a;
+        }
+    }
+}
+
 struct FditMinimaxH3Dit {
     cublasLtHandle_t lt = nullptr;
     int32_t num_layers = 0;
@@ -1779,6 +2131,7 @@ static int32_t forward_with_scratch(
         return FDIT_H3_ERR_ARG;
     }
     if (num_refs > 0 && !optional_refs) return FDIT_H3_ERR_ARG;
+    const bool legacy = h3_dit_use_legacy(); /* FD-W32i: per-call SoL <-> LEGACY rollback */
 
     size_t x_hw = 0u, x_elems = 0u, x_bytes = 0u, txt_elems = 0u, txt_bytes = 0u;
     if (!safe_mul_size(static_cast<size_t>(orig_h), static_cast<size_t>(orig_w), x_hw) ||
@@ -1938,8 +2291,14 @@ static int32_t forward_with_scratch(
     ce = lt_f32_gemm(dit->lt, sc.patch_f32, dit->d_vpatch_w, sc.vid_f32, sc.lt_ws,
                      all_vid, kHidden, kPatchDim, stream);
     if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
-    h3_add_bias_f32_to_bf16_kernel<<<div_up_u32(static_cast<size_t>(all_vid) * kHidden, 256u), 256u, 0, stream>>>(
-        sc.vid_f32, dit->d_vpatch_b, sc.x + static_cast<size_t>(txt_len) * kHidden, all_vid, kHidden);
+    if (legacy) {
+        h3_add_bias_f32_to_bf16_kernel<<<div_up_u32(static_cast<size_t>(all_vid) * kHidden, 256u), 256u, 0, stream>>>(
+            sc.vid_f32, dit->d_vpatch_b, sc.x + static_cast<size_t>(txt_len) * kHidden, all_vid, kHidden);
+    } else {
+        h3_add_bias_f32_to_bf16_sol_kernel<<<dim3(div_up_u32(div_up_u32(static_cast<size_t>(kHidden), 4u), 256u),
+                                                  static_cast<uint32_t>(all_vid)), 256u, 0, stream>>>(
+            sc.vid_f32, dit->d_vpatch_b, sc.x + static_cast<size_t>(txt_len) * kHidden, kHidden);
+    }
     ce = cudaGetLastError();
     if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
 
@@ -1979,8 +2338,14 @@ static int32_t forward_with_scratch(
         auto praw  = [&](size_t o) { return static_cast<const void*>(bp + o); };
 
         /* 5a. Curve-basis AdaLN projection (no SiLU!) -> sc.mod [M_u * 2, 6, 5376] */
-        h3_adaln_curve_proj_kernel<<<div_up_u32(static_cast<size_t>(M_u) * kAdaRows, 256u), 256u, 0, stream>>>(
-            sc.t_emb, pf16(lo.adaln_w), pbf16(lo.adaln_b), sc.mod, M_u, kAdaRows);
+        if (legacy) {
+            h3_adaln_curve_proj_kernel<<<div_up_u32(static_cast<size_t>(M_u) * kAdaRows, 256u), 256u, 0, stream>>>(
+                sc.t_emb, pf16(lo.adaln_w), pbf16(lo.adaln_b), sc.mod, M_u, kAdaRows);
+        } else {
+            h3_adaln_curve_proj_sol_kernel<<<dim3(div_up_u32(static_cast<size_t>(kAdaRows), 256u),
+                                                  static_cast<uint32_t>(M_u)), 256u, 0, stream>>>(
+                sc.t_emb, pf16(lo.adaln_w), pbf16(lo.adaln_b), sc.mod, kAdaRows);
+        }
 
         /* 5b. MSA: fused affine RMSNorm + AdaLN + FWHT-256 + INT8 -> W4A8 qkv_proj */
         h3_rmsnorm_adaln_convrot_quant_i8_bf16_kernel<<<static_cast<uint32_t>(S), kWarpsHidden * 32u, 0, stream>>>(
@@ -2011,16 +2376,36 @@ static int32_t forward_with_scratch(
                                      S, kHidden, kInner, stream);
         }
         if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
-        h3_mod_gate_add_bf16_kernel<<<div_up_u32(static_cast<size_t>(S) * (kHidden / 8u), 256u), 256u, 0, stream>>>(
-            sc.x, sc.qkv_or_gu, sc.mod, sc.tok_mod, 2, S);
+        if (legacy) {
+            h3_mod_gate_add_bf16_kernel<<<div_up_u32(static_cast<size_t>(S) * (kHidden / 8u), 256u), 256u, 0, stream>>>(
+                sc.x, sc.qkv_or_gu, sc.mod, sc.tok_mod, 2, S);
+        } else {
+            /* FD-W32i fusion: chunk-0 rows get gate-add (slot 2) + RMSNorm/AdaLN/FWHT/INT8
+             * (slots 3,4) in ONE register-resident kernel; multi-chunk tails get the 2D
+             * vectorized gate-add BEFORE fc1 overwrites sc.qkv_or_gu. */
+            const int32_t cm0 = std::min(mlp_chk, S);
+            h3_mod_gate_add_rmsnorm_adaln_convrot_quant_i8_sol_kernel<<<cm0, 672, 0, stream>>>(
+                sc.x, sc.qkv_or_gu, pf32(lo.norm2), sc.mod, sc.tok_mod, 2, 3, 4,
+                sc.q_x, sc.s_x, kNormEps);
+            if (S > mlp_chk) {
+                h3_mod_gate_add_sol_kernel<<<dim3(div_up_u32(static_cast<size_t>(kHidden / 8u), 256u),
+                                                  static_cast<uint32_t>(S - mlp_chk)), 256u, 0, stream>>>(
+                    sc.x + static_cast<size_t>(mlp_chk) * kHidden,
+                    sc.qkv_or_gu + static_cast<size_t>(mlp_chk) * kHidden,
+                    sc.mod, sc.tok_mod + mlp_chk, 2, S - mlp_chk);
+            }
+        }
 
         /* 5f. Token-chunked SwiGLU MLP (1 shot for S <= 2048, O(1) scratch for >=2K!) */
         for (int32_t off = 0; off < S; off += mlp_chk) {
             const int32_t cm = std::min(mlp_chk, S - off);
             __nv_bfloat16* xs = sc.x + static_cast<size_t>(off) * kHidden;
             const int32_t* tms = sc.tok_mod + off;
-            h3_rmsnorm_adaln_convrot_quant_i8_bf16_kernel<<<static_cast<uint32_t>(cm), kWarpsHidden * 32u, 0, stream>>>(
-                xs, pf32(lo.norm2), sc.mod, tms, 3, 4, sc.q_x, sc.s_x, kNormEps);
+            if (legacy || off > 0) {
+                /* SoL chunk-0 rows were already quantized by the fused 5e/5f kernel! */
+                h3_rmsnorm_adaln_convrot_quant_i8_bf16_kernel<<<static_cast<uint32_t>(cm), kWarpsHidden * 32u, 0, stream>>>(
+                    xs, pf32(lo.norm2), sc.mod, tms, 3, 4, sc.q_x, sc.s_x, kNormEps);
+            }
             ce = fdit_w4a8_gemm_bf16(sc.q_x, praw(lo.fc1.w), praw(lo.fc1.s_rel), pf32(lo.fc1.cb),
                                      sc.s_x, pf32(lo.fc1.s_ch), nullptr, sc.qkv_or_gu,
                                      cm, 2 * kFfn, kHidden, stream);
@@ -2032,8 +2417,14 @@ static int32_t forward_with_scratch(
                                          cm, kHidden, kFfn, stream);
             }
             if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
-            h3_mod_gate_add_bf16_kernel<<<div_up_u32(static_cast<size_t>(cm) * (kHidden / 8u), 256u), 256u, 0, stream>>>(
-                xs, sc.mid, sc.mod, tms, 5, cm);
+            if (legacy) {
+                h3_mod_gate_add_bf16_kernel<<<div_up_u32(static_cast<size_t>(cm) * (kHidden / 8u), 256u), 256u, 0, stream>>>(
+                    xs, sc.mid, sc.mod, tms, 5, cm);
+            } else {
+                h3_mod_gate_add_sol_kernel<<<dim3(div_up_u32(static_cast<size_t>(kHidden / 8u), 256u),
+                                                  static_cast<uint32_t>(cm)), 256u, 0, stream>>>(
+                    xs, sc.mid, sc.mod, tms, 5, cm);
+            }
         }
 
         if (slot_id >= 0) {
@@ -2044,9 +2435,15 @@ static int32_t forward_with_scratch(
 
     /* 6. FinalLayer (target video tokens are the last n_tgt rows!). */
     const size_t va = static_cast<size_t>(txt_len) + total_ref_tok;
-    h3_adaln_curve_proj_kernel<<<div_up_u32(2u * kHidden, 256u), 256u, 0, stream>>>(
-        sc.t_emb + static_cast<size_t>(t_idx_main) * kCurveDim,
-        dit->d_fada_w, dit->d_fada_b, sc.mod, 1, 2 * kHidden);
+    if (legacy) {
+        h3_adaln_curve_proj_kernel<<<div_up_u32(2u * kHidden, 256u), 256u, 0, stream>>>(
+            sc.t_emb + static_cast<size_t>(t_idx_main) * kCurveDim,
+            dit->d_fada_w, dit->d_fada_b, sc.mod, 1, 2 * kHidden);
+    } else {
+        h3_adaln_curve_proj_sol_kernel<<<dim3(div_up_u32(static_cast<size_t>(2 * kHidden), 256u), 1u), 256u, 0, stream>>>(
+            sc.t_emb + static_cast<size_t>(t_idx_main) * kCurveDim,
+            dit->d_fada_w, dit->d_fada_b, sc.mod, 2 * kHidden);
+    }
     h3_final_norm_mod_f32_kernel<<<static_cast<uint32_t>(n_tgt), kWarpsHidden * 32u, 0, stream>>>(
         sc.x + va * kHidden, dit->d_fnorm_w, sc.mod, sc.mod + kHidden, sc.vid_f32, kNormEps);
 
@@ -2086,10 +2483,22 @@ static int32_t forward_with_scratch(
             ce = cudaMemcpyAsync(sc.pdd_cw, hw, static_cast<size_t>(n_pdd) * 4u, cudaMemcpyHostToDevice, stream);
             if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
             constexpr size_t kWElems = static_cast<size_t>(kPatchDim) * kHidden;
-            h3_blend_pdd_f32_kernel<<<div_up_u32(kWElems, 256u), 256u, 0, stream>>>(
-                dit->d_vout_w, sc.pdd_cw, sc.pdd_w_eff, kWElems, first_k, stop);
-            h3_blend_pdd_f32_kernel<<<1u, 128u, 0, stream>>>(
-                dit->d_vout_b, sc.pdd_cw, sc.pdd_b_eff, kPatchDim, first_k, stop);
+            const bool pdd_vec_ok = ((kWElems & 3u) == 0u) && ((kPatchDim & 3u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(dit->d_vout_w) & 15u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(sc.pdd_w_eff) & 15u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(dit->d_vout_b) & 15u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(sc.pdd_b_eff) & 15u) == 0u);
+            if (legacy || !pdd_vec_ok) {
+                h3_blend_pdd_f32_kernel<<<div_up_u32(kWElems, 256u), 256u, 0, stream>>>(
+                    dit->d_vout_w, sc.pdd_cw, sc.pdd_w_eff, kWElems, first_k, stop);
+                h3_blend_pdd_f32_kernel<<<1u, 128u, 0, stream>>>(
+                    dit->d_vout_b, sc.pdd_cw, sc.pdd_b_eff, kPatchDim, first_k, stop);
+            } else {
+                h3_blend_pdd_f32_sol_kernel<<<div_up_u32(kWElems / 4u, 256u), 256u, 0, stream>>>(
+                    dit->d_vout_w, sc.pdd_cw, sc.pdd_w_eff, kWElems, first_k, stop);
+                h3_blend_pdd_f32_sol_kernel<<<div_up_u32(static_cast<size_t>(kPatchDim) / 4u, 256u), 256u, 0, stream>>>(
+                    dit->d_vout_b, sc.pdd_cw, sc.pdd_b_eff, static_cast<size_t>(kPatchDim), first_k, stop);
+            }
             w_head = sc.pdd_w_eff;
             b_head = sc.pdd_b_eff;
         }
@@ -2098,8 +2507,14 @@ static int32_t forward_with_scratch(
     /* Strict FP32 video_out projection [n_tgt, 5376] -> [n_tgt, 96] + bias. */
     ce = lt_f32_gemm(dit->lt, sc.vid_f32, w_head, sc.patch_f32, sc.lt_ws, n_tgt, kPatchDim, kHidden, stream);
     if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
-    h3_add_bias_f32_kernel<<<div_up_u32(static_cast<size_t>(n_tgt) * kPatchDim, 256u), 256u, 0, stream>>>(
-        sc.patch_f32, b_head, n_tgt, kPatchDim);
+    if (legacy) {
+        h3_add_bias_f32_kernel<<<div_up_u32(static_cast<size_t>(n_tgt) * kPatchDim, 256u), 256u, 0, stream>>>(
+            sc.patch_f32, b_head, n_tgt, kPatchDim);
+    } else {
+        h3_add_bias_f32_sol_kernel<<<dim3(div_up_u32(div_up_u32(static_cast<size_t>(kPatchDim), 4u), 256u),
+                                          static_cast<uint32_t>(n_tgt)), 256u, 0, stream>>>(
+            sc.patch_f32, b_head, kPatchDim);
+    }
 
     size_t out_rows_elems = 0u, out_rows_bytes = 0u;
     if (!safe_mul_size(static_cast<size_t>(n_tgt), static_cast<size_t>(kPatchDim), out_rows_elems) ||
