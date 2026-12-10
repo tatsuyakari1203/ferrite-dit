@@ -10,11 +10,21 @@
  *   - Strict guards: NULL (-1), invalid dims / ranges / alignment (-1),
  *     forbidden overlaps (-2). Exact in-place dst==src (grade) and exact
  *     out==a (algebra) are explicitly allowed.
+ *
+ * Wave FD-W31g Speed-of-Light pass: all four kernels gain a MUFU-intrinsic
+ * twin (__expf/__logf/__powf/rsqrtf + Halley cbrt + Horner/FMA gamut
+ * bisection) fed by host-precomputed per-call constants (midtone inv_peak,
+ * zone Gaussian constant, hue/luma band inverse widths, grade denom inverse,
+ * exposure gain, gamma==1 skip flags). FDIT_MASK_BANK_LEGACY=1 -- read on
+ * EVERY call, never cached -- rolls back to the untouched legacy kernels for
+ * honest same-binary ABBA benchmarking; the grade export additionally takes
+ * a zero-effect D2D copy fast path when opacity <= 0 (SoL path only).
  * ==========================================================================*/
 
 #include "fdit_mask_bank.h"
 
 #include <cuda_runtime_api.h>
+#include <stdlib.h>   /* getenv: dynamic per-call FDIT_MASK_BANK_LEGACY toggle */
 
 /* ---------------------------------------------------------------------------
  * Small shared constants / helpers (device side). Every helper below is used
@@ -102,9 +112,93 @@ __device__ __forceinline__ void fdit_oklab_to_rgb_gamut_safe_ab(float L, float A
 }
 
 /* ---------------------------------------------------------------------------
+ * FD-W31g SoL device helpers -- hardware MUFU intrinsics (__expf/__logf/
+ * __powf/rsqrtf) replace libm powf/expf/cbrtf/sqrtf in the hot paths. The
+ * legacy kernels keep the untouched libm helpers above for honest ABBA rolls.
+ * ------------------------------------------------------------------------*/
+
+/* Halley-refined cbrt seeded by __expf(__logf(x)/3): y*(y^3+2x)/(2y^3+x).
+ * ±0 maps to ±0 and NaN stays NaN (mirrors libm cbrtf semantics). */
+__device__ __forceinline__ float fdit_cbrt_sol(float x) {
+    float ax = fabsf(x);
+    if (!(ax > 0.0f)) return x;
+    float y  = __expf(__logf(ax) * (1.0f / 3.0f));
+    float y3 = y * y * y;
+    float r  = y * (y3 + 2.0f * ax) / (2.0f * y3 + ax);
+    return (x < 0.0f) ? -r : r;
+}
+
+/* sRGB decode: pow(t, 2.4) == t*t*__expf(0.4*__logf(t)) (split exponent). */
+__device__ __forceinline__ float fdit_srgb_to_linear_sol(float c) {
+    c = fdit_clamp01(c);
+    if (c <= 0.04045f) return c * (1.0f / 12.92f);
+    float t = (c + 0.055f) * (1.0f / 1.055f);
+    return t * t * __expf(0.4f * __logf(t));
+}
+
+/* linear -> sRGB: pow(c, 1/2.4) == sqrtf(c)*__expf((-1/12)*__logf(c)). */
+__device__ __forceinline__ float fdit_linear_to_srgb_sol(float c) {
+    c = fmaxf(c, 0.0f);
+    if (c <= 0.0031308f) return 12.92f * c;
+    return 1.055f * (sqrtf(c) * __expf((-1.0f / 12.0f) * __logf(c))) - 0.055f;
+}
+
+/* Linear RGB -> Ottosson Oklab with the Halley cbrt seed. */
+__device__ __forceinline__ void fdit_rgb_to_oklab_sol(float r, float g, float b,
+                                                      float* L, float* A, float* B) {
+    float l = 0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b;
+    float m = 0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b;
+    float s = 0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b;
+    float lc = fdit_cbrt_sol(l), mc = fdit_cbrt_sol(m), sc = fdit_cbrt_sol(s);
+    *L = 0.2104542553f * lc + 0.7936177850f * mc - 0.0040720468f * sc;
+    *A = 1.9779984951f * lc - 2.4285922050f * mc + 0.4505937099f * sc;
+    *B = 0.0259040371f * lc + 0.7827717662f * mc - 0.8086757660f * sc;
+}
+
+/* smoothstep with a host-precomputed inverse band width (no per-pixel fdiv). */
+__device__ __forceinline__ float fdit_smoothstep_inv_sol(float edge0, float inv_w, float x) {
+    float t = fdit_clamp01((x - edge0) * inv_w);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+/* Gamut-safe Oklab -> linear RGB from PRE-ROTATED A,B: the deterministic
+ * 32-step bisection evaluates the affine chroma coefficients once per pixel
+ * (Horner/FMA form), so every step is 3 FMAs + cubics instead of re-scaling
+ * A,B; the FP64 CPU reference mirrors this exact loop for parity. */
+__device__ __forceinline__ void fdit_oklab_to_rgb_gamut_safe_ab_sol(float L, float A, float B,
+                                                                    float* r, float* g, float* b) {
+    L = fdit_clamp01(L);
+    A = fdit_fin(A); B = fdit_fin(B);
+    const float cl = fmaf(0.3963377774f, A, 0.2158037573f * B);
+    const float cm = fmaf(-0.1055613458f, A, -0.0638541728f * B);
+    const float cs = fmaf(-0.0894841775f, A, -1.2914855480f * B);
+    float lo_t = 0.0f, hi_t = 1.0f;   /* t=lo always in gamut (neutral gray) */
+    float rr = 0.0f, gg = 0.0f, bb = 0.0f;
+    if (!fdit_oklab_to_rgb_in_gamut(L, A, B, &rr, &gg, &bb)) {
+        for (int i = 0; i < 32; ++i) {
+            float mid = 0.5f * (lo_t + hi_t);
+            float l_ = fmaf(mid, cl, L), m_ = fmaf(mid, cm, L), s_ = fmaf(mid, cs, L);
+            float l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+            float rr_ =  4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s;
+            float gg_ = -1.2684380046f * l + 2.6097574011f * m - 0.3413193963f * s;
+            float bb_ = -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s;
+            int ok = (rr_ >= 0.0f && rr_ <= 1.0f && gg_ >= 0.0f && gg_ <= 1.0f &&
+                      bb_ >= 0.0f && bb_ <= 1.0f) ? 1 : 0;
+            if (ok) lo_t = mid; else hi_t = mid;
+        }
+        float l_ = fmaf(lo_t, cl, L), m_ = fmaf(lo_t, cm, L), s_ = fmaf(lo_t, cs, L);
+        float l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+        rr =  4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s;
+        gg = -1.2684380046f * l + 2.6097574011f * m - 0.3413193963f * s;
+        bb = -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s;
+    }
+    *r = rr; *g = gg; *b = bb;
+}
+
+/* ---------------------------------------------------------------------------
  * Kernel 1: TK9 luminosity masks in perceptual OkL space.
  * ------------------------------------------------------------------------*/
-static __global__ void fdit_k_luma_mask(const float* __restrict__ src,
+static __global__ void fdit_k_luma_mask_legacy(const float* __restrict__ src,
                                         float* __restrict__ dst,
                                         int n_px, FditLumaMaskConfig cfg) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -154,7 +248,7 @@ static __global__ void fdit_k_luma_mask(const float* __restrict__ src,
  * Kernel 2: OKLCh color-range qualifier mask.
  * circular hue Gaussian * smoothstep chroma band * smoothstep luma band * strength
  * ------------------------------------------------------------------------*/
-static __global__ void fdit_k_color_qualifier(const float* __restrict__ src,
+static __global__ void fdit_k_color_qualifier_legacy(const float* __restrict__ src,
                                               float* __restrict__ dst,
                                               int n_px, FditColorQualConfig cfg) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -201,7 +295,7 @@ static __global__ void fdit_k_color_qualifier(const float* __restrict__ src,
 /* ---------------------------------------------------------------------------
  * Kernel 3: mask algebra with optional feather gamma reshape.
  * ------------------------------------------------------------------------*/
-static __global__ void fdit_k_mask_algebra(const float* a_in,
+static __global__ void fdit_k_mask_algebra_legacy(const float* a_in,
                                            const float* __restrict__ b_in_opt,
                                            float* out,
                                            int n_px, int op, float feather_gamma) {
@@ -229,7 +323,7 @@ static __global__ void fdit_k_mask_algebra(const float* a_in,
  * Kernel 4: masked per-region non-glaring color grade.
  * STRICT 0-ULP RULE: w <= 1e-7f copies exact uint32 source bits untouched.
  * ------------------------------------------------------------------------*/
-static __global__ void fdit_k_masked_grade(const float* src,
+static __global__ void fdit_k_masked_grade_legacy(const float* src,
                                            float* dst,
                                            const float* __restrict__ mask_opt,
                                            const float* __restrict__ protect_opt,
@@ -314,6 +408,231 @@ static __global__ void fdit_k_masked_grade(const float* src,
     dst[idx * 3u + 0] = fdit_fin(sr * (1.0f - w) + gr * w);
     dst[idx * 3u + 1] = fdit_fin(sg * (1.0f - w) + gg * w);
     dst[idx * 3u + 2] = fdit_fin(sb * (1.0f - w) + gb * w);
+}
+
+/* ---------------------------------------------------------------------------
+ * FD-W31g SoL kernels -- MUFU intrinsics + host-precomputed per-call constants.
+ * src/dst stay NON-restrict where exact in-place aliasing is allowed (grade
+ * dst==src, algebra out==a); scalar registers only -> 0 B stack / 0 spills.
+ * ------------------------------------------------------------------------*/
+
+/* SoL kernel 1: TK9 luminosity masks. inv_peak folds the midtone peak
+ * normalization, zone_k folds the Gaussian constant (zone_k==0 => exact 1),
+ * gamma_is_one skips the final pow entirely when gamma == 1.0f. */
+static __global__ void fdit_k_luma_mask_sol(const float* __restrict__ src,
+                                            float* __restrict__ dst,
+                                            int n_px, FditLumaMaskConfig cfg,
+                                            float inv_peak, float zone_k, int gamma_is_one) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)n_px) return;
+
+    const float* p = src + idx * 3u;
+    /* Sanitize NaN/Inf source samples before any decode/OkLab math. */
+    const float sr = fdit_fin(p[0]), sg = fdit_fin(p[1]), sb = fdit_fin(p[2]);
+    float lin_r = cfg.input_is_linear ? sr : fdit_srgb_to_linear_sol(sr);
+    float lin_g = cfg.input_is_linear ? sg : fdit_srgb_to_linear_sol(sg);
+    float lin_b = cfg.input_is_linear ? sb : fdit_srgb_to_linear_sol(sb);
+
+    float L, A, B;
+    fdit_rgb_to_oklab_sol(lin_r, lin_g, lin_b, &L, &A, &B);
+    L = fdit_clamp01(L);
+
+    float k = (float)cfg.degree;
+    float m = 0.0f;
+    switch (cfg.mode) {
+    case FDIT_LUMO_LIGHTS:                       /* L_k = pow(L, k)        */
+        m = __powf(L, k);
+        break;
+    case FDIT_LUMO_DARKS:                        /* D_k = pow(1-L, k)      */
+        m = __powf(1.0f - L, k);
+        break;
+    case FDIT_LUMO_MIDTONES: {                   /* peak-normalized to 1.0 */
+        if (cfg.degree == 1) {
+            m = 4.0f * L * (1.0f - L);           /* degenerate k==1 case   */
+        } else {
+            float base = 1.0f - __powf(L, k) - __powf(1.0f - L, k);
+            m = base * inv_peak;                 /* peak folded on host    */
+        }
+        break;
+    }
+    default: {                                   /* Gaussian zone          */
+        float dz = L - cfg.zone_center;
+        m = __expf(zone_k * dz * dz);            /* zone_k==0 => exact 1   */
+    }
+    }
+
+    dst[idx] = gamma_is_one ? fdit_clamp01(m) : __powf(fdit_clamp01(m), cfg.gamma);
+}
+
+/* SoL kernel 2: OKLCh color-range qualifier. inv_2hue_w2 folds the hue
+ * Gaussian constant; all four smoothstep bands take host-precomputed inverse
+ * widths; chroma magnitude uses a guarded MUFU rsqrt instead of sqrtf. */
+static __global__ void fdit_k_color_qualifier_sol(const float* __restrict__ src,
+                                                  float* __restrict__ dst,
+                                                  int n_px, FditColorQualConfig cfg,
+                                                  float inv_2hue_w2,
+                                                  float cs_lo, float inv_cs_w,
+                                                  float cm_lo, float inv_cm_w,
+                                                  float ls_lo, float inv_ls_w,
+                                                  float lm_lo, float inv_lm_w) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)n_px) return;
+
+    const float* p = src + idx * 3u;
+    /* Sanitize NaN/Inf source samples before any decode/OkLab math. */
+    const float sr = fdit_fin(p[0]), sg = fdit_fin(p[1]), sb = fdit_fin(p[2]);
+    float lin_r = cfg.input_is_linear ? sr : fdit_srgb_to_linear_sol(sr);
+    float lin_g = cfg.input_is_linear ? sg : fdit_srgb_to_linear_sol(sg);
+    float lin_b = cfg.input_is_linear ? sb : fdit_srgb_to_linear_sol(sb);
+
+    float L, A, B;
+    fdit_rgb_to_oklab_sol(lin_r, lin_g, lin_b, &L, &A, &B);
+
+    const float Csq = A * A + B * B;
+    const float C = (Csq > 0.0f) ? Csq * rsqrtf(Csq) : 0.0f;   /* guarded MUFU */
+    float h_deg = atan2f(B, A) * (180.0f / FDIT_PI_F);
+
+    /* circular hue distance in degrees, wrapped into [-180, 180) */
+    float dh = h_deg - cfg.hue_center_deg;
+    dh = fmodf(dh + 540.0f, 360.0f) - 180.0f;
+
+    float hue_g = __expf(inv_2hue_w2 * dh * dh);
+
+    /* cs_lo >= 0 clamp mirrors the legacy band edge (neutral gray never leaks). */
+    float chroma_band = fdit_smoothstep_inv_sol(cs_lo, inv_cs_w, C) *
+                        (1.0f - fdit_smoothstep_inv_sol(cm_lo, inv_cm_w, C));
+
+    float luma_band = fdit_smoothstep_inv_sol(ls_lo, inv_ls_w, L) *
+                      (1.0f - fdit_smoothstep_inv_sol(lm_lo, inv_lm_w, L));
+
+    dst[idx] = fdit_clamp01(hue_g * chroma_band * luma_band * cfg.strength);
+}
+
+/* SoL kernel 3: mask algebra. a_in/out stay NON-restrict (exact out==a is
+ * allowed); gamma_is_one skips the feather pow when feather_gamma == 1. */
+static __global__ void fdit_k_mask_algebra_sol(const float* a_in,
+                                               const float* __restrict__ b_in_opt,
+                                               float* out,
+                                               int n_px, int op, float feather_gamma,
+                                               int gamma_is_one) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)n_px) return;
+
+    /* Sanitize NaN/Inf mask inputs before any algebra (non-finite -> 0). */
+    float a = fdit_clamp01(fdit_fin(a_in[idx]));
+    float b = (b_in_opt != nullptr) ? fdit_clamp01(fdit_fin(b_in_opt[idx])) : 0.0f;
+    float m;
+
+    switch (op) {
+    case FDIT_MASK_OP_INTERSECT: m = a * b;                          break;
+    case FDIT_MASK_OP_SUBTRACT:  m = a * (1.0f - b);                 break;
+    case FDIT_MASK_OP_UNION:     m = 1.0f - (1.0f - a) * (1.0f - b); break;
+    case FDIT_MASK_OP_INVERT:    m = 1.0f - a;                       break;
+    case FDIT_MASK_OP_MIN:       m = fminf(a, b);                    break;
+    default:                     m = fmaxf(a, b);                    break;  /* MAX */
+    }
+
+    out[idx] = gamma_is_one ? fdit_clamp01(m) : __powf(fdit_clamp01(m), feather_gamma);
+}
+
+/* SoL kernel 4: masked per-region non-glaring color grade. All per-call
+ * constants are host-folded: inv_denom (toe denominator), exp_gain (exposure),
+ * inv_024_sq (toe Gaussian), ceil_rng/inv_ceil_rng (anti-glare ceiling),
+ * inv_taper_w (chroma taper band). src/dst stay NON-restrict for exact
+ * in-place dst==src; the STRICT 0-ULP bit-copy passthrough is unchanged. */
+static __global__ void fdit_k_masked_grade_sol(const float* src,
+                                               float* dst,
+                                               const float* __restrict__ mask_opt,
+                                               const float* __restrict__ protect_opt,
+                                               int n_px, FditMaskedGradeConfig cfg,
+                                               float hue_cos, float hue_sin,
+                                               float inv_denom, float exp_gain,
+                                               float inv_024_sq, float ceil_rng,
+                                               float inv_ceil_rng, float inv_taper_w) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)n_px) return;
+
+    /* Effective weight (NaN/Inf mask weights sanitize to neutral) ---------- */
+    float mw = (mask_opt != nullptr) ? fdit_clamp01(fdit_fin(mask_opt[idx])) : 1.0f;
+    float pw = (protect_opt != nullptr) ? fdit_clamp01(fdit_fin(protect_opt[idx])) : 0.0f;
+    float w = mw * (1.0f - pw) * cfg.opacity;
+
+    const float* p = src + idx * 3u;
+
+    /* 0-ULP passthrough: exact bit copy outside the graded region ----------
+     * In-place dst==src already holds those exact bits -- skip the store. */
+    if (!(w > 1e-7f)) {
+        if (dst != src) {
+            dst[idx * 3u + 0] = __uint_as_float(__float_as_uint(p[0]));
+            dst[idx * 3u + 1] = __uint_as_float(__float_as_uint(p[1]));
+            dst[idx * 3u + 2] = __uint_as_float(__float_as_uint(p[2]));
+        }
+        return;
+    }
+
+    /* Decode to linear RGB (sanitized: NaN/Inf samples become black) -------- */
+    const float sr = fdit_fin(p[0]), sg = fdit_fin(p[1]), sb = fdit_fin(p[2]);
+    float lr = cfg.input_is_linear ? sr : fdit_srgb_to_linear_sol(sr);
+    float lg = cfg.input_is_linear ? sg : fdit_srgb_to_linear_sol(sg);
+    float lb = cfg.input_is_linear ? sb : fdit_srgb_to_linear_sol(sb);
+
+    float L, A, B;
+    fdit_rgb_to_oklab_sol(lr, lg, lb, &L, &A, &B);
+    L = fdit_clamp01(L);
+
+    const float Csq = A * A + B * B;
+    float C = (Csq > 0.0f) ? Csq * rsqrtf(Csq) : 0.0f;   /* guarded MUFU */
+
+    /* Hue rotation via host-hoisted cos/sin angle addition on the unit chroma. */
+    const float chs  = hue_cos, shs = hue_sin;
+    const float invC = (Csq > 1e-24f) ? rsqrtf(Csq) : 0.0f;   /* C > 1e-12 guard */
+    const float ux   = A * invC, uy = B * invC;   /* unit chroma direction   */
+
+    /* Toe-clearance anti-veil (denominator folded into inv_denom on host). --- */
+    L = fdit_clamp01((L - cfg.shadow_toe_clear * __expf(inv_024_sq * L * L)) * inv_denom);
+
+    /* L-only exposure + contrast around pivot (exp_gain folded on host). ----- */
+    L = fdit_clamp01(cfg.pivot + (L * exp_gain - cfg.pivot) * cfg.contrast);
+
+    /* Smooth hyperbolic anti-glare highlight ceiling ------------------------- */
+    if (L > cfg.highlight_knee) {
+        L = cfg.highlight_knee + ceil_rng *
+            tanhf((L - cfg.highlight_knee) * inv_ceil_rng);
+    }
+
+    /* Chroma gain + dielectric pearl highlight chroma taper ------------------ */
+    C *= cfg.chroma_gain * (1.0f - cfg.hi_chroma_taper *
+         fdit_smoothstep_inv_sol(cfg.highlight_knee, inv_taper_w, L));
+
+    /* Subtractive H-K density darkening -------------------------------------- */
+    float e_L = 4.0f * L * (1.0f - L) * fdit_smoothstep_inv_sol(0.12f, 6.25f, L);
+    L = fdit_clamp01(L - cfg.subtractive_density * e_L * __powf(C, 1.35f));
+
+    /* Apply hoisted hue rotation + gamut-safe Oklab -> linear RGB ------------- */
+    const float Arot = C * (ux * chs - uy * shs);
+    const float Brot = C * (ux * shs + uy * chs);
+    float gr, gg, gb;
+    fdit_oklab_to_rgb_gamut_safe_ab_sol(L, Arot, Brot, &gr, &gg, &gb);
+
+    /* Encode back to sRGB when requested -------------------------------------- */
+    if (!cfg.input_is_linear) {
+        gr = fdit_linear_to_srgb_sol(gr);
+        gg = fdit_linear_to_srgb_sol(gg);
+        gb = fdit_linear_to_srgb_sol(gb);
+    }
+
+    /* Blend with SANITIZED source samples; final outputs sanitized finite. ---- */
+    dst[idx * 3u + 0] = fdit_fin(sr * (1.0f - w) + gr * w);
+    dst[idx * 3u + 1] = fdit_fin(sg * (1.0f - w) + gg * w);
+    dst[idx * 3u + 2] = fdit_fin(sb * (1.0f - w) + gb * w);
+}
+
+/* Dynamic per-call env opt-out: FDIT_MASK_BANK_LEGACY == "1" runs the untouched
+ * legacy kernels verbatim (honest same-binary ABBA benchmarking). Read on EVERY
+ * call -- never cached. */
+static int fdit_bank_legacy(void) {
+    const char* e = getenv("FDIT_MASK_BANK_LEGACY");
+    return (e != nullptr && e[0] == '1' && e[1] == '\0') ? 1 : 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -441,7 +760,23 @@ FDIT_API int32_t fdit_luma_mask_f32(const float* d_rgb_hwc, float* d_out_mask_hw
     dim3 grid;
     if (!fdit_grid_for(n_px, &grid)) return FDIT_STATUS_INVALID_ARG;
 
-    fdit_k_luma_mask<<<grid, dim3(256u, 1u, 1u), 0, stream>>>(d_rgb_hwc, d_out_mask_hw, (int)n_px, *cfg);
+    if (fdit_bank_legacy()) {
+        fdit_k_luma_mask_legacy<<<grid, dim3(256u, 1u, 1u), 0, stream>>>(d_rgb_hwc, d_out_mask_hw, (int)n_px, *cfg);
+        return fdit_last_error_ok();
+    }
+
+    /* FD-W31g SoL: host-precompute per-call constants -- midtone peak inverse,
+     * zone Gaussian constant and the gamma==1 pow-skip flag -- so the kernel
+     * runs MUFU __powf/__expf only (no per-pixel libm powf/expf/fdiv). */
+    const float k        = (float)cfg->degree;
+    const float inv_peak = (cfg->mode == FDIT_LUMO_MIDTONES && cfg->degree != 1)
+                         ? 1.0f / (1.0f - powf(2.0f, 1.0f - k)) : 0.0f;
+    const float zone_k   = (cfg->mode == FDIT_LUMO_ZONE && cfg->zone_width > 1e-6f)
+                         ? -0.5f / (cfg->zone_width * cfg->zone_width) : 0.0f;
+    const int   gamma_is_one = (cfg->gamma == 1.0f) ? 1 : 0;
+
+    fdit_k_luma_mask_sol<<<grid, dim3(256u, 1u, 1u), 0, stream>>>(
+        d_rgb_hwc, d_out_mask_hw, (int)n_px, *cfg, inv_peak, zone_k, gamma_is_one);
     return fdit_last_error_ok();
 }
 
@@ -479,7 +814,29 @@ FDIT_API int32_t fdit_color_qualifier_mask_f32(const float* d_rgb_hwc, float* d_
     dim3 grid;
     if (!fdit_grid_for(n_px, &grid)) return FDIT_STATUS_INVALID_ARG;
 
-    fdit_k_color_qualifier<<<grid, dim3(256u, 1u, 1u), 0, stream>>>(d_rgb_hwc, d_out_mask_hw, (int)n_px, *cfg);
+    if (fdit_bank_legacy()) {
+        fdit_k_color_qualifier_legacy<<<grid, dim3(256u, 1u, 1u), 0, stream>>>(d_rgb_hwc, d_out_mask_hw, (int)n_px, *cfg);
+        return fdit_last_error_ok();
+    }
+
+    /* FD-W31g SoL: host-precompute the hue Gaussian constant and every band's
+     * inverse width so the kernel runs MUFU __expf + guarded rsqrt only. */
+    const float cs_lo = fmaxf(cfg->chroma_min - cfg->chroma_softness, 0.0f);
+    const float cs_hi = cfg->chroma_min + cfg->chroma_softness;
+    const float cm_lo = cfg->chroma_max - cfg->chroma_softness;
+    const float ls_lo = cfg->luma_min - cfg->luma_softness;
+    const float lm_lo = cfg->luma_max - cfg->luma_softness;
+    const float inv_2hue_w2 = -0.5f / (cfg->hue_width_deg * cfg->hue_width_deg);
+    const float inv_cs_w = 1.0f / (cs_hi - cs_lo);   /* > 0: softness >= 0.005 */
+    const float inv_cm_w = 1.0f / (2.0f * cfg->chroma_softness);
+    const float inv_ls_w = 1.0f / (2.0f * cfg->luma_softness);
+    const float inv_lm_w = 1.0f / (2.0f * cfg->luma_softness);
+
+    fdit_k_color_qualifier_sol<<<grid, dim3(256u, 1u, 1u), 0, stream>>>(
+        d_rgb_hwc, d_out_mask_hw, (int)n_px, *cfg,
+        inv_2hue_w2,
+        cs_lo, inv_cs_w, cm_lo, inv_cm_w,
+        ls_lo, inv_ls_w, lm_lo, inv_lm_w);
     return fdit_last_error_ok();
 }
 
@@ -518,8 +875,16 @@ FDIT_API int32_t fdit_mask_algebra_f32(const float* d_mask_a_hw, const float* d_
     dim3 grid;
     if (!fdit_grid_for(n_px, &grid)) return FDIT_STATUS_INVALID_ARG;
 
-    fdit_k_mask_algebra<<<grid, dim3(256u, 1u, 1u), 0, stream>>>(
-        d_mask_a_hw, d_mask_b_hw_opt, d_out_mask_hw, (int)n_px, (int)op, feather_gamma);
+    if (fdit_bank_legacy()) {
+        fdit_k_mask_algebra_legacy<<<grid, dim3(256u, 1u, 1u), 0, stream>>>(
+            d_mask_a_hw, d_mask_b_hw_opt, d_out_mask_hw, (int)n_px, (int)op, feather_gamma);
+        return fdit_last_error_ok();
+    }
+
+    const int gamma_is_one = (feather_gamma == 1.0f) ? 1 : 0;   /* pow-skip flag */
+    fdit_k_mask_algebra_sol<<<grid, dim3(256u, 1u, 1u), 0, stream>>>(
+        d_mask_a_hw, d_mask_b_hw_opt, d_out_mask_hw, (int)n_px, (int)op, feather_gamma,
+        gamma_is_one);
     return fdit_last_error_ok();
 }
 
@@ -588,8 +953,40 @@ FDIT_API int32_t fdit_masked_grade_rgb_f32(const float* d_src_rgb_hwc, float* d_
     const float hue_cos  = cosf(hs);
     const float hue_sin  = sinf(hs);
 
-    fdit_k_masked_grade<<<grid, dim3(256u, 1u, 1u), 0, stream>>>(
+    if (fdit_bank_legacy()) {
+        fdit_k_masked_grade_legacy<<<grid, dim3(256u, 1u, 1u), 0, stream>>>(
+            d_src_rgb_hwc, d_dst_rgb_hwc, d_mask_hw_opt, d_protect_hw_opt, (int)n_px, *cfg,
+            hue_cos, hue_sin);
+        return fdit_last_error_ok();
+    }
+
+    /* Zero-effect fast path: opacity <= 0 makes w == 0 everywhere, so the exact
+     * uint32 source bits pass through untouched -> plain D2D copy. SoL path
+     * only, so ABBA benchmarks compare honestly against the legacy kernel.
+     * In-place dst==src already holds the exact bits -- skip the copy entirely. */
+    if (cfg->opacity <= 0.0f) {
+        if (d_dst_rgb_hwc != d_src_rgb_hwc) {
+            cudaMemcpyAsync(d_dst_rgb_hwc, d_src_rgb_hwc, rgb_bytes,
+                            cudaMemcpyDeviceToDevice, stream);
+        }
+        return fdit_last_error_ok();
+    }
+
+    /* FD-W31g SoL: host-precompute per-call constants -- toe denominator
+     * inverse, exposure gain, toe Gaussian constant and the ceiling/taper band
+     * inverses -- so the kernel runs MUFU __expf/__powf/rsqrtf only. */
+    const float toe        = cfg->shadow_toe_clear;
+    const float inv_024_sq = -1.0f / (0.24f * 0.24f);
+    const float denom      = fmaxf(1.0f - toe * expf(inv_024_sq), 0.5f);
+    const float inv_denom  = 1.0f / denom;
+    const float exp_gain   = powf(2.0f, cfg->exposure_ev * 0.33f);
+    const float ceil_rng   = cfg->highlight_ceiling - cfg->highlight_knee;  /* > 0 validated */
+    const float inv_ceil_rng = 1.0f / fmaxf(ceil_rng, 1e-4f);
+    const float inv_taper_w  = 1.0f / ceil_rng;
+
+    fdit_k_masked_grade_sol<<<grid, dim3(256u, 1u, 1u), 0, stream>>>(
         d_src_rgb_hwc, d_dst_rgb_hwc, d_mask_hw_opt, d_protect_hw_opt, (int)n_px, *cfg,
-        hue_cos, hue_sin);
+        hue_cos, hue_sin,
+        inv_denom, exp_gain, inv_024_sq, ceil_rng, inv_ceil_rng, inv_taper_w);
     return fdit_last_error_ok();
 }
