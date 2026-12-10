@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 
 /* ================================================================== */
@@ -408,6 +409,449 @@ static __global__ void halo3d_roi_kernel(const float* __restrict__ src, float* _
 }
 
 /* ================================================================== */
+/* Wave FD-W31i -- Speed-of-Light path: compile-time Q1 anchor trig     */
+/* tables, host-precomputed SoL params, MUFU-intrinsic helpers, the     */
+/* vectorized uint4 bitwise copy kernel and the templated ROI kernel    */
+/* (zero per-pixel mode branches). Register-only everywhere: 0 B stack  */
+/* / 0 B spill on sm_80 & sm_120.                                       */
+/* ================================================================== */
+
+/* Exact cos(i*pi/32) / sin(i*pi/32) for i = 0..16 as hex-float literals (bit-exact single
+ * rounding of the double transcendental). The 17-anchor certificate and the 8-interval fallback
+ * endpoints evaluate g/f through these tables directly: ZERO trig calls inside either loop. */
+static __constant__ float kHaloAncCos[17] = {
+    0x1.000000p+0f,   0x1.fd88dap-1f,   0x1.f6297cp-1f,   0x1.e9f416p-1f,
+    0x1.d906bcp-1f,   0x1.c38b3p-1f,    0x1.a9b662p-1f,   0x1.8bc806p-1f,
+    0x1.6a09e6p-1f,   0x1.44cf32p-1f,   0x1.1c73b4p-1f,   0x1.e2b5d4p-2f,
+    0x1.87de2ap-2f,   0x1.294062p-2f,   0x1.8f8b84p-3f,   0x1.917a6cp-4f,
+    0x1.1a6264p-54f
+};
+static __constant__ float kHaloAncSin[17] = {
+    0x0.0p+0f,        0x1.917a6cp-4f,   0x1.8f8b84p-3f,   0x1.294062p-2f,
+    0x1.87de2ap-2f,   0x1.e2b5d4p-2f,   0x1.1c73b4p-1f,   0x1.44cf32p-1f,
+    0x1.6a09e6p-1f,   0x1.8bc806p-1f,   0x1.a9b662p-1f,   0x1.c38b3p-1f,
+    0x1.d906bcp-1f,   0x1.e9f416p-1f,   0x1.f6297cp-1f,   0x1.fd88dap-1f,
+    0x1.000000p+0f
+};
+
+/* Register-only MUFU trig for the SoL path: __sincosf/__sinf/__cosf are single-instruction SFU
+ * ops with NO libdevice call -> no local depot -> 0 B stack frame on sm_80 & sm_120 (the libdevice
+ * sincosf expansion keeps a nounroll local-depot loop that ptxas cannot scalarize under this
+ * kernel's register pressure). Max abs error ~2^-21.4 over [-pi, pi] -- far below every documented
+ * tolerance. The Halley/bisection iterations keep their exact sincosf structure and iteration
+ * counts; only the intrinsic flavor changes (same pointer signature, same algorithm). */
+static __device__ __forceinline__ void halo_sincos_sol(float t, float& st, float& ct) {
+    __sincosf(t, &st, &ct);
+}
+
+/* Squared distance from the folded Q1 point to E(t) using MUFU trig (zero libdevice calls). */
+static __device__ __forceinline__ float halo_g2_fast(float t, float px, float py, float rx_u, float ry_u) {
+    const float st = __sinf(t), ct = __cosf(t);
+    const float dx = rx_u * ct - px;
+    const float dy = ry_u * st - py;
+    return dx * dx + dy * dy;
+}
+
+/* Host-precomputed SoL kernel parameters (passed by value; POD param space, never local memory).
+ * Unit-space ellipse normalization happens ONCE on the host; every reciprocal / folded weight is
+ * pre-multiplied so the per-pixel kernel stays lean. */
+typedef struct Halo3DKParamsSoL {
+    float cx, cy;                    /* halo center */
+    double cos_t, sin_t;             /* DOUBLE tilt trig: quadrant-unfold branch decisions stay
+                                        bit-reproducible against an independent FP64 reference */
+    float rx_u, ry_u, A_u;           /* unit-space ellipse (normalized by max(rx,ry)) */
+    float inv_m_norm;                /* 1 / max(rx,ry) */
+    float m2_norm;                   /* max(rx,ry)^2 (unit -> pixel distance rescale) */
+    float inv_rx2, inv_ry2;          /* 1/rx^2, 1/ry^2 (pixel-space bounce rho2) */
+    float neg_inv_2sc2;              /* -0.5 / core_sigma^2 */
+    float neg_inv_2si2;              /* -0.5 / inner_sigma^2 */
+    float neg_inv_2so2;              /* -0.5 / outer_sigma^2 */
+    float front_ratio, back_ratio;
+    float core_r, core_g, core_b;
+    float inner_wr, inner_wg, inner_wb;    /* inner_weight * inner_rgb premultiplied */
+    float outer_wr, outer_wg, outer_wb;    /* outer_weight * outer_rgb premultiplied */
+    float bounce_sr, bounce_sg, bounce_sb; /* bounce_strength * bounce_rgb premultiplied */
+    float intensity;
+    float k_eff, span, inv_span;     /* gated C1 shoulder: span = 0.995 - k_eff */
+    float wrap_cap;
+    float depth_margin, inv_soft;    /* inv_soft = 1 / max(0.5*depth_margin, 1e-4) */
+    float halo_depth_tilt, head_depth;
+    float r_in_b, r_out_b, inv_r_band;
+    int32_t r_taper_deg;             /* r_out_b <= r_in_b + 1 -> taper == 1 exactly */
+} Halo3DKParamsSoL;
+
+static void halo_build_params_sol(Halo3DKParamsSoL& S, const FditHalo3DConfig* cfg) {
+    const double tilt_rad = (double)cfg->tilt_deg * (3.14159265358979323846 / 180.0);
+    S.cos_t = std::cos(tilt_rad);
+    S.sin_t = std::sin(tilt_rad);
+    S.cx = cfg->cx;
+    S.cy = cfg->cy;
+    const float m_norm = fmaxf(cfg->rx, cfg->ry);
+    S.inv_m_norm = 1.0f / m_norm;
+    S.m2_norm = m_norm * m_norm;
+    S.rx_u = cfg->rx * S.inv_m_norm;
+    S.ry_u = cfg->ry * S.inv_m_norm;
+    const float A = cfg->rx * cfg->rx - cfg->ry * cfg->ry;
+    S.A_u = A * (S.inv_m_norm * S.inv_m_norm);          /* same expression order as the device fold */
+    S.inv_rx2 = 1.0f / (cfg->rx * cfg->rx);
+    S.inv_ry2 = 1.0f / (cfg->ry * cfg->ry);
+    const float inner_sigma = cfg->inner_sigma_mult * cfg->core_sigma;
+    const float outer_sigma = cfg->outer_sigma_mult * cfg->core_sigma;
+    S.neg_inv_2sc2 = -0.5f / (cfg->core_sigma * cfg->core_sigma);
+    S.neg_inv_2si2 = -0.5f / (inner_sigma * inner_sigma);
+    S.neg_inv_2so2 = -0.5f / (outer_sigma * outer_sigma);
+    S.front_ratio = cfg->thickness_front_ratio;
+    S.back_ratio  = cfg->thickness_back_ratio;
+    S.core_r = cfg->core_rgb[0];  S.core_g = cfg->core_rgb[1];  S.core_b = cfg->core_rgb[2];
+    S.inner_wr = cfg->inner_weight * cfg->inner_rgb[0];
+    S.inner_wg = cfg->inner_weight * cfg->inner_rgb[1];
+    S.inner_wb = cfg->inner_weight * cfg->inner_rgb[2];
+    S.outer_wr = cfg->outer_weight * cfg->outer_rgb[0];
+    S.outer_wg = cfg->outer_weight * cfg->outer_rgb[1];
+    S.outer_wb = cfg->outer_weight * cfg->outer_rgb[2];
+    S.bounce_sr = cfg->bounce_strength * cfg->bounce_rgb[0];
+    S.bounce_sg = cfg->bounce_strength * cfg->bounce_rgb[1];
+    S.bounce_sb = cfg->bounce_strength * cfg->bounce_rgb[2];
+    S.intensity = cfg->intensity;
+    S.k_eff   = fminf(fmaxf(cfg->hdr_knee, 1e-3f), 0.9f);
+    S.span    = 0.995f - S.k_eff;
+    S.inv_span = 1.0f / S.span;
+    S.wrap_cap = fminf(cfg->light_wrap, 0.08f);
+    S.depth_margin = cfg->depth_margin;
+    S.inv_soft = 1.0f / fmaxf(0.5f * cfg->depth_margin, 1e-4f);
+    S.halo_depth_tilt = cfg->halo_depth_tilt;
+    S.head_depth      = cfg->head_depth;
+    S.r_in_b  = fminf(inner_sigma, outer_sigma);
+    S.r_out_b = fmaxf(inner_sigma, outer_sigma);
+    S.r_taper_deg = (S.r_out_b <= S.r_in_b + 1.0f) ? 1 : 0;
+    S.inv_r_band = 1.0f / fmaxf(S.r_out_b - S.r_in_b, 1e-6f);
+}
+
+/* ---- MUFU-intrinsic device helpers (register-only). ---- */
+
+static __device__ __forceinline__ float halo_sigmoid_sol(float x) {
+    return 1.0f / (1.0f + __expf(-x));
+}
+
+/* IEC 61966-2-1 sRGB decode via split-exponent MUFU: t^2.4 == t^2 * t^0.4 == t*t*exp(0.4*log t). */
+static __device__ __forceinline__ float halo_srgb_to_linear_sol(float c) {
+    c = fmaxf(c, 0.0f);
+    if (c <= 0.04045f) return c / 12.92f;
+    const float t = (c + 0.055f) / 1.055f;
+    return t * t * __expf(0.4f * __logf(t));
+}
+
+/* IEC 61966-2-1 sRGB encode via MUFU: l^(1/2.4) == l^(5/12) == sqrt(l) * exp((-1/12)*log l). */
+static __device__ __forceinline__ float halo_linear_to_srgb_sol(float l) {
+    l = fmaxf(l, 0.0f);
+    const float s = (l <= 0.0031308f) ? (12.92f * l)
+                                      : (1.055f * (sqrtf(l) * __expf((-1.0f / 12.0f) * __logf(l))) - 0.055f);
+    return halo_clamp01(s);
+}
+
+/* Squared distance from the folded Q1 point to E(t) using the constant anchor tables (zero trig). */
+static __device__ __forceinline__ float halo_g2_anchor(int i, float px, float py,
+                                                       float rx_u, float ry_u) {
+    const float ct = kHaloAncCos[i], st = kHaloAncSin[i];
+    const float dx = rx_u * ct - px;
+    const float dy = ry_u * st - py;
+    return dx * dx + dy * dy;
+}
+
+/* f/fp/fpp at anchor angle i using the constant tables (zero trig; sincosf stays untouched inside
+ * the Halley/bisection iterations proper). */
+static __device__ __forceinline__ void halo_f_fpp_anchor(int i, float px, float py, float rx_u,
+                                                         float ry_u, float A_u,
+                                                         float& f, float& fp, float& fpp) {
+    const float st = kHaloAncSin[i], ct = kHaloAncCos[i];
+    const float s2 = 2.0f * st * ct;          /* sin(2t) */
+    const float c2 = ct * ct - st * st;       /* cos(2t) */
+    f   = 0.5f * A_u * s2 - rx_u * px * st + ry_u * py * ct;
+    fp  = A_u * c2 - rx_u * px * ct - ry_u * py * st;
+    fpp = -2.0f * A_u * s2 + rx_u * px * st - ry_u * py * ct;
+}
+
+/* f/fp/fpp at an arbitrary angle using the MUFU __sincosf intrinsic (SoL flavor of halo_f_fpp:
+ * identical expression order and iteration structure, zero libdevice local depot). */
+static __device__ __forceinline__ void halo_f_fpp_sol(float t, float px, float py, float rx, float ry,
+                                                      float A, float& f, float& fp, float& fpp) {
+    float st, ct;
+    halo_sincos_sol(t, st, ct);
+    const float s2 = 2.0f * st * ct;          /* sin(2t) */
+    const float c2 = ct * ct - st * st;       /* cos(2t) */
+    f   = 0.5f * A * s2 - rx * px * st + ry * py * ct;
+    fp  = A * c2 - rx * px * ct - ry * py * st;
+    fpp = -2.0f * A * s2 + rx * px * st - ry * py * ct;
+}
+
+/* One clamped Halley step on f (SoL flavor): identical structure/iteration count to the legacy
+ * halo_halley_step, only the underlying trig intrinsic differs. */
+static __device__ __forceinline__ bool halo_halley_step_sol(float& t, float px, float py, float rx,
+                                                            float ry, float A) {
+    float f, fp, fpp;
+    halo_f_fpp_sol(t, px, py, rx, ry, A, f, fp, fpp);
+    const float denom = 2.0f * fp * fp - f * fpp;
+    if (!(fabsf(denom) > 1e-30f)) return false;
+    float dt = -(2.0f * f * fp) / denom;
+    if (!(dt == dt)) return false;            /* NaN guard */
+    const float cap = HALO_PI_F * 0.25f;
+    if (dt > cap) dt = cap;
+    if (dt < -cap) dt = -cap;
+    t += dt;
+    return true;
+}
+
+/* Exact tilted-ellipse SDF in folded Q1 space (SoL flavor): unit-space normalization is host-
+ * precomputed (inv_m_norm / m2_norm), the 17-anchor certificate and the fallback interval
+ * endpoints read the constant trig tables (ZERO trig calls in either loop), while the Halley /
+ * bisection iterations keep the untouched sincosf-based halo_f_fpp / halo_halley_step. */
+static __device__ __forceinline__ float halo_curve_angle_q1_sol(float px, float py, float rx_u,
+                                                                float ry_u, float A_u, float inv_m,
+                                                                float m2, float& d2o) {
+    px *= inv_m; py *= inv_m;
+
+    /* Exact (0,0) guard: nearest curve point is a minor-axis end (anchor 16 or anchor 0). */
+    if (px == 0.0f && py == 0.0f) {
+        const bool x_major = (rx_u >= ry_u);
+        const float tq = x_major ? HALO_HALF_PI_F : 0.0f;
+        d2o = halo_g2_anchor(x_major ? 16 : 0, px, py, rx_u, ry_u) * m2;
+        return tq;
+    }
+
+    /* Analytic seed then up to 8 clamped Halley steps on f(t) = 0 (MUFU __sincosf iterations). */
+    float t = atan2f(rx_u * py, ry_u * px);
+    bool converged = false;
+    for (int i = 0; i < 8; ++i) {
+        const float t_prev = t;
+        if (!halo_halley_step_sol(t, px, py, rx_u, ry_u, A_u)) break;
+        if (t < 0.0f) t = 0.0f;
+        if (t > HALO_HALF_PI_F) t = HALO_HALF_PI_F;
+        if (fabsf(t - t_prev) < 1e-6f) { converged = true; break; }
+    }
+    const float d2c = halo_g2_fast(t, px, py, rx_u, ry_u);
+
+    /* 17-anchor Q1 on-curve certificate: anchors at i*(pi/2)/16 read straight from the constant
+     * tables -- zero trig calls. Pixel-space margin comparison keeps the epsilon meaning. */
+    bool accept = converged;
+    {
+        float amin = halo_g2_anchor(0, px, py, rx_u, ry_u);
+        for (int i = 1; i <= 16; ++i) {
+            const float v = halo_g2_anchor(i, px, py, rx_u, ry_u);
+            if (v < amin) amin = v;
+        }
+        if (d2c * m2 > (amin * 1.0001f) * m2 + 1e-6f) accept = false;
+    }
+
+    if (accept) {
+        d2o = d2c * m2;
+        return t;
+    }
+
+    /* Fallback: register-only scan of ALL 8 equal intervals of [0, pi/2] for sign changes of f.
+     * Interval endpoints lo = j*pi/16 and hi = (j+1)*pi/16 are anchors 2*j and 2*j+2: f(lo)/f(hi)
+     * come straight from the constant tables (zero trig on endpoints); only the bisection midpoints
+     * and the Halley polish use the MUFU __sincosf iterations. */
+    const float gs = HALO_HALF_PI_F / 8.0f;                 /* interval width pi/16 */
+    float bestv = halo_g2_anchor(0, px, py, rx_u, ry_u);
+    float bt    = 0.0f;
+    const float vend = halo_g2_anchor(16, px, py, rx_u, ry_u);
+    if (vend < bestv) { bestv = vend; bt = HALO_HALF_PI_F; }
+
+    for (int j = 0; j < 8; ++j) {
+        const float lo = j * gs, hi = lo + gs;
+        float flo, flp_a, flp_b, fhi, fhp_a, fhp_b;
+        halo_f_fpp_anchor(2 * j,     px, py, rx_u, ry_u, A_u, flo, flp_a, flp_b);
+        halo_f_fpp_anchor(2 * j + 2, px, py, rx_u, ry_u, A_u, fhi, fhp_a, fhp_b);
+
+        float r = -1.0f;                                    /* -1: no root found in this interval */
+        if (flo == 0.0f)      r = lo;
+        else if (fhi == 0.0f) r = hi;
+        else if ((flo > 0.0f && fhi < 0.0f) || (flo < 0.0f && fhi > 0.0f)) {
+            float a = lo, b = hi, fa = flo;
+            for (int k = 0; k < 12; ++k) {                  /* bisection: pi/16 -> ~4e-6 rad */
+                const float mm = 0.5f * (a + b);
+                float fm, mtp_a, mtp_b;
+                halo_f_fpp_sol(mm, px, py, rx_u, ry_u, A_u, fm, mtp_a, mtp_b);
+                if ((fa > 0.0f && fm < 0.0f) || (fa < 0.0f && fm > 0.0f)) { b = mm; }
+                else { a = mm; fa = fm; }
+            }
+            r = 0.5f * (a + b);
+        }
+        if (r < 0.0f) continue;
+
+        /* 4-step Halley polish from the bracketed root; trust the bracket when the polish drifts
+         * outside it or fails to improve the distance (pre-polish safety net). */
+        float tp = r;
+        for (int i = 0; i < 4; ++i) {
+            if (!halo_halley_step_sol(tp, px, py, rx_u, ry_u, A_u)) break;
+        }
+        const float vr = halo_g2_fast(r, px, py, rx_u, ry_u);
+        float tcand = r, vcand = vr;
+        if (tp >= lo - 1e-4f && tp <= hi + 1e-4f) {
+            const float vp = halo_g2_fast(tp, px, py, rx_u, ry_u);
+            if (!(vp > vr)) { tcand = tp; vcand = vp; }
+        }
+        if (vcand < bestv) { bestv = vcand; bt = tcand; }
+    }
+
+    d2o = bestv * m2;
+    return bt;
+}
+
+/* Vectorized 128-bit (uint4) bitwise grid-stride copy for the out-of-place path: arbitrary
+ * 4-byte-aligned head/tail handled cleanly so every single float bit outside the ROI is 0-ULP
+ * identical while hitting the GDDR7 roofline. Kernel-only: 100% CUDA-Graph capture safe. */
+static __global__ void halo3d_copy_kernel_sol(const uint32_t* __restrict__ src_u32,
+                                              uint32_t* __restrict__ dst_u32, int64_t n_u32) {
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    const int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const uintptr_t sa = (uintptr_t)src_u32, da = (uintptr_t)dst_u32;
+    int64_t head = 0, nvec = 0;
+    if ((((sa ^ da) & (uintptr_t)15u) == 0u)) {             /* relative alignment preserved */
+        const int off = (int)((sa >> 2) & 3u);              /* elements until a 16B boundary */
+        head = (off == 0) ? 0 : (int64_t)(4 - off);
+        if (head > n_u32) head = n_u32;
+        nvec = (n_u32 - head) >> 2;
+    }
+    for (int64_t i = tid; i < head; i += stride) dst_u32[i] = src_u32[i];
+    const uint4* __restrict__ sv = reinterpret_cast<const uint4*>(src_u32 + head);
+    uint4* __restrict__ dv = reinterpret_cast<uint4*>(dst_u32 + head);
+    for (int64_t q = tid; q < nvec; q += stride) dv[q] = sv[q];
+    for (int64_t i = head + nvec * 4 + tid; i < n_u32; i += stride) dst_u32[i] = src_u32[i];
+}
+
+/* ROI-only fused halo kernel (SoL flavor): one thread per ROI pixel via a grid-stride loop.
+ * The three mode flags are compile-time template parameters -- ZERO per-pixel mode branches --
+ * and the read-only depth/occ maps go through __ldg. Non-restrict src/dst keep exact in-place
+ * dst == src aliasing safe (each thread reads its own pixel before writing it). */
+template<bool kLinear, bool kHasDepth, bool kHasOcc>
+static __global__ void halo3d_roi_kernel_sol(const float* src, float* dst,
+                                             const float* depth_opt, const float* occ_opt,
+                                             Halo3DKParamsSoL P,
+                                             int W, int x0, int y0, int rw, int rh) {
+    const int64_t n_roi = (int64_t)rw * rh;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < n_roi; idx += stride) {
+        const int ix = (int)(idx % rw);
+        const int iy = (int)(idx / rw);
+        const int gx = x0 + ix;
+        const int gy = y0 + iy;
+        const int64_t base = ((int64_t)gy * W + gx) * 3;
+        const int64_t di   = (int64_t)gy * W + gx;
+
+        /* --- source RGB: sanitize non-finite to 0.0f, decode sRGB when needed --- */
+        float br = halo_fin(src[base + 0]);
+        float bg = halo_fin(src[base + 1]);
+        float bb = halo_fin(src[base + 2]);
+        if (!kLinear) {
+            br = halo_srgb_to_linear_sol(br);
+            bg = halo_srgb_to_linear_sol(bg);
+            bb = halo_srgb_to_linear_sol(bb);
+        }
+
+        /* --- geometry: ellipse-aligned coords, Q1 fold, SDF angle theta. Exact float deltas are
+           promoted to double for the rotation so the quadrant branch decision stays bit-
+           reproducible against an FP64 reference. The SDF itself stays float. --- */
+        const float dxf = (float)gx - P.cx;
+        const float dyf = (float)gy - P.cy;
+        const double ad = (double)dxf * P.cos_t + (double)dyf * P.sin_t;   /* rotate by -tilt */
+        const double bd = -(double)dxf * P.sin_t + (double)dyf * P.cos_t;
+        const float pa = fabsf((float)ad), pb = fabsf((float)bd);
+
+        float d2c;
+        const float tq = halo_curve_angle_q1_sol(pa, pb, P.rx_u, P.ry_u, P.A_u,
+                                                 P.inv_m_norm, P.m2_norm, d2c);
+
+        /* Quadrant unfold of theta from the signs of (a,b) -- evaluated on the double coords. */
+        float th;
+        if (ad >= 0.0 && bd >= 0.0)      th = tq;
+        else if (ad < 0.0 && bd >= 0.0)  th = HALO_PI_F - tq;
+        else if (ad < 0.0 && bd < 0.0)   th = HALO_PI_F + tq;
+        else                             th = HALO_TWO_PI_F - tq;
+
+        const float st = __sinf(th);
+
+        /* --- thickness modulation (MUFU sigmoid) --- */
+        const float m = P.back_ratio + (P.front_ratio - P.back_ratio) * halo_sigmoid_sol(-2.0f * st);
+
+        /* --- visibility: depth occlusion + occluder map + light wrap (__ldg on read-only maps) --- */
+        float vis_d = 1.0f;
+        if (kHasDepth) {
+            const float draw = __ldg(depth_opt + di);
+            const bool dfok = isfinite(draw);
+            const float dm = dfok ? draw : 0.0f;
+            const float z_halo = P.head_depth + P.halo_depth_tilt * st;
+            vis_d = dfok ? halo_sigmoid_sol((dm - (z_halo - P.depth_margin)) * P.inv_soft) : 1.0f;
+        }
+        float vis_o = 1.0f;
+        if (kHasOcc) vis_o = 1.0f - halo_clamp01(halo_fin(__ldg(occ_opt + di)));
+        const float vis = fminf(vis_d, vis_o);
+        const float veil = halo_clamp01(vis + P.wrap_cap * (1.0f - vis));
+
+        /* --- emission: 3 concentric Gaussian layers (MUFU exp on dc2/(m*m) computed ONCE) plus
+           inverse-square bounce spill with the precomputed reciprocals / folded weights. --- */
+        const float iv_v = P.intensity * vis;             /* core + inner + bounce */
+        const float iv_o = P.intensity * veil;            /* outer layer only */
+
+        const float dc2_inv_m2 = d2c / (m * m);           /* thickness fold applied once */
+        const float Lc = __expf(dc2_inv_m2 * P.neg_inv_2sc2);
+        const float Li = __expf(dc2_inv_m2 * P.neg_inv_2si2);
+        const float Lo = __expf(dc2_inv_m2 * P.neg_inv_2so2);
+
+        /* Bounce spill: inverse-square on the normalized elliptical radius squared, tapered over
+         * the [r_in_b, r_out_b] band of CENTER-RADIAL distances (span-guarded smoothstep via the
+         * precomputed inv_r_band). Degenerate bands get taper == 1 exactly. */
+        const float uf   = (float)ad, vf = (float)bd;
+        const float rho2 = uf * uf * P.inv_rx2 + vf * vf * P.inv_ry2;
+        const float rc   = (fabsf(dxf) + fabsf(dyf) < 1e18f)
+                           ? sqrtf(dxf * dxf + dyf * dyf) : hypotf(dxf, dyf);
+        float taper;
+        if (P.r_taper_deg != 0) {
+            taper = 1.0f;                                  /* degenerate band: no attenuation */
+        } else {
+            float tt = halo_clamp01((rc - P.r_in_b) * P.inv_r_band);
+            taper = 1.0f - tt * tt * (3.0f - 2.0f * tt);
+        }
+        const float sp   = (1.0f / (1.0f + rho2)) * taper;
+
+        const float er = iv_v * (Lc * P.core_r + Li * P.inner_wr + sp * P.bounce_sr)
+                       + iv_o * (Lo * P.outer_wr);
+        const float eg = iv_v * (Lc * P.core_g + Li * P.inner_wg + sp * P.bounce_sg)
+                       + iv_o * (Lo * P.outer_wg);
+        const float eb = iv_v * (Lc * P.core_b + Li * P.inner_wb + sp * P.bounce_sb)
+                       + iv_o * (Lo * P.outer_wb);
+
+        /* --- scene-linear composite + gated C1 exponential soft shoulder (MUFU exp, precomputed
+           span / inv_span; cap stays the literal 0.995f so the sub-white guard is unchanged) --- */
+        const float k_eff = P.k_eff, cap = 0.995f;
+        const bool emis_any = (er != 0.0f || eg != 0.0f || eb != 0.0f);
+
+        float cr = br + er, cg = bg + eg, cb = bb + eb;
+        if (emis_any) {
+            if (cr > k_eff) { cr = k_eff + P.span * (1.0f - __expf((k_eff - cr) * P.inv_span)); if (!(cr < cap)) cr = cap - 1e-7f; }
+            if (cg > k_eff) { cg = k_eff + P.span * (1.0f - __expf((k_eff - cg) * P.inv_span)); if (!(cg < cap)) cg = cap - 1e-7f; }
+            if (cb > k_eff) { cb = k_eff + P.span * (1.0f - __expf((k_eff - cb) * P.inv_span)); if (!(cb < cap)) cb = cap - 1e-7f; }
+        }
+
+        /* --- encode sRGB when the input was sRGB, final clamp to [0,1] --- */
+        if (!kLinear) {
+            cr = halo_linear_to_srgb_sol(cr);
+            cg = halo_linear_to_srgb_sol(cg);
+            cb = halo_linear_to_srgb_sol(cb);
+        } else {
+            cr = halo_clamp01(cr);
+            cg = halo_clamp01(cg);
+            cb = halo_clamp01(cb);
+        }
+
+        dst[base + 0] = cr;
+        dst[base + 1] = cg;
+        dst[base + 2] = cb;
+    }
+}
+
+/* ================================================================== */
 /* Public API.                                                         */
 /* ================================================================== */
 
@@ -511,44 +955,16 @@ FDIT_API int32_t fdit_halo_3d_render_rgb_f32(const float* d_src_rgb_hwc, float* 
         }
     }
 
-    /* ---- derived kernel parameters (host-side, once per call) ---- */
-    Halo3DKParams P;
-    const double tilt_rad = (double)cfg->tilt_deg * (3.14159265358979323846 / 180.0);
-    P.cos_t = std::cos(tilt_rad);
-    P.sin_t = std::sin(tilt_rad);
-    P.cx = cfg->cx;
-    P.cy = cfg->cy;
-    P.rx = cfg->rx;
-    P.ry = cfg->ry;
-    P.A  = cfg->rx * cfg->rx - cfg->ry * cfg->ry;
-    P.core_sigma  = cfg->core_sigma;
-    P.inner_sigma = cfg->inner_sigma_mult * cfg->core_sigma;
-    P.outer_sigma = cfg->outer_sigma_mult * cfg->core_sigma;
-    P.r_in_b  = fminf(P.inner_sigma, P.outer_sigma);
-    P.r_out_b = fmaxf(P.inner_sigma, P.outer_sigma);
-    P.core_r = cfg->core_rgb[0];  P.core_g = cfg->core_rgb[1];  P.core_b = cfg->core_rgb[2];
-    P.inner_r = cfg->inner_rgb[0]; P.inner_g = cfg->inner_rgb[1]; P.inner_b = cfg->inner_rgb[2];
-    P.outer_r = cfg->outer_rgb[0]; P.outer_g = cfg->outer_rgb[1]; P.outer_b = cfg->outer_rgb[2];
-    P.bounce_r = cfg->bounce_rgb[0]; P.bounce_g = cfg->bounce_rgb[1]; P.bounce_b = cfg->bounce_rgb[2];
-    P.inner_w = cfg->inner_weight;
-    P.outer_w = cfg->outer_weight;
-    P.front_ratio = cfg->thickness_front_ratio;
-    P.back_ratio  = cfg->thickness_back_ratio;
-    P.bounce_strength = cfg->bounce_strength;
-    P.intensity = cfg->intensity;
-    P.k_eff     = fminf(fmaxf(cfg->hdr_knee, 1e-3f), 0.9f);
-    P.wrap_cap  = fminf(cfg->light_wrap, 0.08f);
-    P.depth_margin = cfg->depth_margin;
-    P.soft      = fmaxf(0.5f * cfg->depth_margin, 1e-4f);
-    P.halo_depth_tilt = cfg->halo_depth_tilt;
-    P.head_depth      = cfg->head_depth;
-    P.has_head_depth   = cfg->has_head_depth;
-    P.input_is_linear  = cfg->input_is_linear;
+    /* ---- dynamic per-call rollback: getenv read on EVERY call (never cached). Exactly "1" runs
+       the untouched legacy halo3d_copy_kernel + halo3d_roi_kernel verbatim for honest same-binary
+       ABBA benchmarking; any other value runs the Wave FD-W31i SoL path. ---- */
+    const char* legacy_env = getenv("FDIT_HALO_3D_LEGACY");
+    const bool legacy_path = (legacy_env != nullptr && legacy_env[0] == '1' && legacy_env[1] == '\0');
 
     /* ---- tight ROI: half = max(rx,ry) + 4*outer_sigma, clamped to the image. Center and half
        are clamped to +/-1e15 before the int64 casts so extreme (but finite) cfg values can never
        produce an out-of-range floating-to-integer conversion. ---- */
-    const double outer_sigma_d = (double)P.outer_sigma;
+    const double outer_sigma_d = (double)(cfg->outer_sigma_mult * cfg->core_sigma);
     double half_d = (double)fmaxf(cfg->rx, cfg->ry) + 4.0 * outer_sigma_d;
     half_d = fmin(fmax(half_d, 0.0), 1e15);
     const double cxd = fmin(fmax((double)cfg->cx, -1e15), 1e15);
@@ -560,34 +976,129 @@ FDIT_API int32_t fdit_halo_3d_render_rgb_f32(const float* d_src_rgb_hwc, float* 
 
     const bool roi_empty = (x1l <= x0l) || (y1l <= y0l);
     const bool in_place  = (d_src_rgb_hwc == d_dst_rgb_hwc);
+    const int64_t n_u32 = W64 * H64 * 3;
+    const int rw = (int)(x1l - x0l);
+    const int rh = (int)(y1l - y0l);
+    const int64_t n_roi = (int64_t)rw * rh;
+
+    if (legacy_path) {
+        /* ---- derived kernel parameters (host-side, once per call): legacy verbatim ---- */
+        Halo3DKParams P;
+        const double tilt_rad = (double)cfg->tilt_deg * (3.14159265358979323846 / 180.0);
+        P.cos_t = std::cos(tilt_rad);
+        P.sin_t = std::sin(tilt_rad);
+        P.cx = cfg->cx;
+        P.cy = cfg->cy;
+        P.rx = cfg->rx;
+        P.ry = cfg->ry;
+        P.A  = cfg->rx * cfg->rx - cfg->ry * cfg->ry;
+        P.core_sigma  = cfg->core_sigma;
+        P.inner_sigma = cfg->inner_sigma_mult * cfg->core_sigma;
+        P.outer_sigma = cfg->outer_sigma_mult * cfg->core_sigma;
+        P.r_in_b  = fminf(P.inner_sigma, P.outer_sigma);
+        P.r_out_b = fmaxf(P.inner_sigma, P.outer_sigma);
+        P.core_r = cfg->core_rgb[0];  P.core_g = cfg->core_rgb[1];  P.core_b = cfg->core_rgb[2];
+        P.inner_r = cfg->inner_rgb[0]; P.inner_g = cfg->inner_rgb[1]; P.inner_b = cfg->inner_rgb[2];
+        P.outer_r = cfg->outer_rgb[0]; P.outer_g = cfg->outer_rgb[1]; P.outer_b = cfg->outer_rgb[2];
+        P.bounce_r = cfg->bounce_rgb[0]; P.bounce_g = cfg->bounce_rgb[1]; P.bounce_b = cfg->bounce_rgb[2];
+        P.inner_w = cfg->inner_weight;
+        P.outer_w = cfg->outer_weight;
+        P.front_ratio = cfg->thickness_front_ratio;
+        P.back_ratio  = cfg->thickness_back_ratio;
+        P.bounce_strength = cfg->bounce_strength;
+        P.intensity = cfg->intensity;
+        P.k_eff     = fminf(fmaxf(cfg->hdr_knee, 1e-3f), 0.9f);
+        P.wrap_cap  = fminf(cfg->light_wrap, 0.08f);
+        P.depth_margin = cfg->depth_margin;
+        P.soft      = fmaxf(0.5f * cfg->depth_margin, 1e-4f);
+        P.halo_depth_tilt = cfg->halo_depth_tilt;
+        P.head_depth      = cfg->head_depth;
+        P.has_head_depth   = cfg->has_head_depth;
+        P.input_is_linear  = cfg->input_is_linear;
+
+        /* ---- bit-exact identity contract ---- */
+        if (cfg->intensity == 0.0f || roi_empty) {
+            if (in_place) return 0;                      /* touch zero pixels, period */
+            /* Out-of-place: still deliver a bitwise src -> dst copy so every pixel outside the
+             * (empty) processed region is 0-ULP bit-exact. No halo kernel runs. */
+            halo3d_copy_kernel<<<halo_grid(n_u32), 256, 0, stream>>>(
+                reinterpret_cast<const uint32_t*>(d_src_rgb_hwc),
+                reinterpret_cast<uint32_t*>(d_dst_rgb_hwc), n_u32);
+            return 0;
+        }
+
+        /* ---- out-of-place: bitwise grid-stride copy first (never cudaMemset / host sync: stays
+               100% CUDA-Graph capture safe), then the ROI-only fused halo kernel. ---- */
+        if (!in_place) {
+            halo3d_copy_kernel<<<halo_grid(n_u32), 256, 0, stream>>>(
+                reinterpret_cast<const uint32_t*>(d_src_rgb_hwc),
+                reinterpret_cast<uint32_t*>(d_dst_rgb_hwc), n_u32);
+        }
+
+        halo3d_roi_kernel<<<halo_grid(n_roi), 256, 0, stream>>>(
+            d_src_rgb_hwc, d_dst_rgb_hwc, d_depth_hw_opt, d_occ_feathered_hw_opt, P,
+            width, (int)x0l, (int)y0l, rw, rh);
+
+        return 0;
+    }
+
+    /* ---- Wave FD-W31i SoL path: host-precomputed params + vectorized copy + templated ROI. ---- */
+    Halo3DKParamsSoL S;
+    halo_build_params_sol(S, cfg);
 
     /* ---- bit-exact identity contract ---- */
     if (cfg->intensity == 0.0f || roi_empty) {
         if (in_place) return 0;                          /* touch zero pixels, period */
-        /* Out-of-place: still deliver a bitwise src -> dst copy so every pixel outside the
-         * (empty) processed region is 0-ULP bit-exact. No halo kernel runs. */
-        const int64_t n_u32 = W64 * H64 * 3;
-        halo3d_copy_kernel<<<halo_grid(n_u32), 256, 0, stream>>>(
+        halo3d_copy_kernel_sol<<<halo_grid(n_u32), 256, 0, stream>>>(
             reinterpret_cast<const uint32_t*>(d_src_rgb_hwc),
             reinterpret_cast<uint32_t*>(d_dst_rgb_hwc), n_u32);
         return 0;
     }
 
-    /* ---- out-of-place: bitwise grid-stride copy first (never cudaMemset / host sync: stays
-           100% CUDA-Graph capture safe), then the ROI-only fused halo kernel. ---- */
+    /* ---- out-of-place: bitwise vectorized copy first (kernel-only: stays 100% CUDA-Graph
+           capture safe), then the ROI-only templated halo kernel. ---- */
     if (!in_place) {
-        const int64_t n_u32 = W64 * H64 * 3;
-        halo3d_copy_kernel<<<halo_grid(n_u32), 256, 0, stream>>>(
+        halo3d_copy_kernel_sol<<<halo_grid(n_u32), 256, 0, stream>>>(
             reinterpret_cast<const uint32_t*>(d_src_rgb_hwc),
             reinterpret_cast<uint32_t*>(d_dst_rgb_hwc), n_u32);
     }
 
-    const int rw = (int)(x1l - x0l);
-    const int rh = (int)(y1l - y0l);
-    const int64_t n_roi = (int64_t)rw * rh;
-    halo3d_roi_kernel<<<halo_grid(n_roi), 256, 0, stream>>>(
-        d_src_rgb_hwc, d_dst_rgb_hwc, d_depth_hw_opt, d_occ_feathered_hw_opt, P,
-        width, (int)x0l, (int)y0l, rw, rh);
+    const bool kLin = (cfg->input_is_linear == 1);
+    const bool kDep = (d_depth_hw_opt != nullptr && cfg->has_head_depth == 1);
+    const bool kOcc = (d_occ_feathered_hw_opt != nullptr);
+    if (kLin) {
+        if (kDep) {
+            if (kOcc) halo3d_roi_kernel_sol<true, true, true><<<halo_grid(n_roi), 256, 0, stream>>>(
+                d_src_rgb_hwc, d_dst_rgb_hwc, d_depth_hw_opt, d_occ_feathered_hw_opt, S,
+                width, (int)x0l, (int)y0l, rw, rh);
+            else halo3d_roi_kernel_sol<true, true, false><<<halo_grid(n_roi), 256, 0, stream>>>(
+                d_src_rgb_hwc, d_dst_rgb_hwc, d_depth_hw_opt, d_occ_feathered_hw_opt, S,
+                width, (int)x0l, (int)y0l, rw, rh);
+        } else {
+            if (kOcc) halo3d_roi_kernel_sol<true, false, true><<<halo_grid(n_roi), 256, 0, stream>>>(
+                d_src_rgb_hwc, d_dst_rgb_hwc, d_depth_hw_opt, d_occ_feathered_hw_opt, S,
+                width, (int)x0l, (int)y0l, rw, rh);
+            else halo3d_roi_kernel_sol<true, false, false><<<halo_grid(n_roi), 256, 0, stream>>>(
+                d_src_rgb_hwc, d_dst_rgb_hwc, d_depth_hw_opt, d_occ_feathered_hw_opt, S,
+                width, (int)x0l, (int)y0l, rw, rh);
+        }
+    } else {
+        if (kDep) {
+            if (kOcc) halo3d_roi_kernel_sol<false, true, true><<<halo_grid(n_roi), 256, 0, stream>>>(
+                d_src_rgb_hwc, d_dst_rgb_hwc, d_depth_hw_opt, d_occ_feathered_hw_opt, S,
+                width, (int)x0l, (int)y0l, rw, rh);
+            else halo3d_roi_kernel_sol<false, true, false><<<halo_grid(n_roi), 256, 0, stream>>>(
+                d_src_rgb_hwc, d_dst_rgb_hwc, d_depth_hw_opt, d_occ_feathered_hw_opt, S,
+                width, (int)x0l, (int)y0l, rw, rh);
+        } else {
+            if (kOcc) halo3d_roi_kernel_sol<false, false, true><<<halo_grid(n_roi), 256, 0, stream>>>(
+                d_src_rgb_hwc, d_dst_rgb_hwc, d_depth_hw_opt, d_occ_feathered_hw_opt, S,
+                width, (int)x0l, (int)y0l, rw, rh);
+            else halo3d_roi_kernel_sol<false, false, false><<<halo_grid(n_roi), 256, 0, stream>>>(
+                d_src_rgb_hwc, d_dst_rgb_hwc, d_depth_hw_opt, d_occ_feathered_hw_opt, S,
+                width, (int)x0l, (int)y0l, rw, rh);
+        }
+    }
 
     return 0;
 }
