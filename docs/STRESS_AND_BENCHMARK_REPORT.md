@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W30h Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `816d097`)
+
+4-Kernel O(1) Q23+tile32 26MP Optical Sculpt & 5-Plane Compact Scratch Pool (replaces the legacy optical-sculpt ladder with 4 O(1) kernels + a compact 5-plane scratch pool, runtime per-call `FDIT_OPTICAL_SCULPT_LEGACY=1` opt-out) — verified against CPU FP64 golden parity (`1.94e-6..6.46e-6`):
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30h (`816d097`) | 4-Kernel O(1) Q23+tile32 26MP Optical Sculpt & 5-Plane Compact Scratch Pool (`cuda/src/fdit_optical_sculpt.cu`, `cuda/tests/test_optical_sculpt_sol.cpp`) | Fused dual-plane in-place Q23 `uint32` warp prefix scan pair `fd_os_k_hl_src_sol` & `fd_os_k_boxh_ab_sol` (`[2,624 B]` SMEM, 2 barriers) + 32x64 SMEM Q23 `uint2` slide-tile pair `fd_os_k_boxv_varab_sol` & `fd_os_k_boxv_final_sol` (`256 thr = 32x8`, 8 rows/thr O(1) slide, <=32 KiB SMEM, `mean_a`/`mean_b` in registers, inline V7 reconstruct); compact 5-plane scratch pool **-396.8 MiB / -44.4%** peak VRAM @ 26MP (`892.8 -> 496.0 MiB`); header untouched, exact **2/2** `FDIT_API` exports, **385/385** `libferrite_dit.so`, **0 B** stack/spills on `sm_80` & `sm_120` |
+
+Final state: Public C ABI unchanged by this wave — exact **385/385** `FDIT_API` exports; live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification: `cuda/tests/test_optical_sculpt_sol.cpp`: **881/881** PASS + existing golden regression `cuda/tests/test_optical_sculpt.cpp`: **87/87** PASS (CPU FP64 golden parity `1.94e-6..6.46e-6`, CUDA Graph capture/replay PASS, **0 B** VRAM leak across 3 cycles); interleaved ABBA: `2048x2048` R=16 **1.313 -> 1.029 ms** (**1.276×**), `4160x6240` (26MP) R=16 **8.162 -> 6.234 ms** (**1.309×**, golden bench **6.224 ms**), R=32 **12.140 -> 6.401 ms** (**1.897×**, O(1) radius invariance).
+
+---
+
 ## Wave FD-W30g Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `7396643`)
 
 4.36× BlazeFaceFullRange Trunk Fusion + Resolution- & Pointer-Independent Full-Trunk CUDA Graph + Pinned Host Readback (replaces the eager BlazeFaceFullRange trunk launch ladder with static specialized 0-bit-diff trunk kernels + a resolution- and pointer-independent full-trunk CUDA Graph + pinned host readback, runtime per-call toggles `FDIT_FACE_ROI_LEGACY=1` / `FDIT_FACE_ROI_GRAPH_OFF=1`) — verified with **0 differing bits**:
