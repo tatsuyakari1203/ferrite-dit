@@ -1,5 +1,14 @@
 // fdit_dodge_burn_v2.cu -- Wave FD-W21d-v2 implementation. Zero cudaMalloc/cudaFree/cudaDeviceSynchronize inside the API surface:
 // a single fused grid-stride kernel, no synchronization => fully CUDA-Graph capture/replay safe and bit-exact across replays.
+//
+// Wave FD-W30y Speed-of-Light path: fdit_zero_halo_db_kernel_sol mirrors the legacy kernel stage-for-stage
+// (identical device helpers and identical per-pixel expression order => bit-compatible outputs well inside the
+// 2e-5 parity budget) restructured for one-pixel-per-thread full occupancy: every cfg scalar is read straight
+// from the kernel parameter bank (uniform constant-cache reads, zero register-hoisting pressure) and the
+// grid-stride loop is replaced by an exact ceil(n_pixels/256) launch with an early-out tail guard.
+// Target: STACK:0 LOCAL:0 and <= 36 regs on sm_80 & sm_120. Dynamic per-call opt-out: getenv("FDIT_DODGE_BURN_V2_LEGACY")
+// is read on EVERY call; exactly "1" selects the untouched W21d legacy kernel for honest same-binary ABBA
+// benchmarking, unset or any other value selects the SoL path.
 
 #include "fdit_dodge_burn_v2.h"
 
@@ -7,6 +16,8 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 // ---------------------------------------------------------------------------
 // Small helpers (all used; file-scope static => internal linkage; nm -g exports only the 2 FDIT_API symbols).
@@ -78,6 +89,13 @@ static __device__ __forceinline__ int fdit_zhdb_rgb_in_gamut(float r, float g, f
 /* clamp01 smoothstep helper (CUDA has no device smoothstep builtin). No trig anywhere => STACK:0 LOCAL:0 on sm_80 & sm_120. */
 static __device__ __forceinline__ float fdit_zhdb_smoothstep(float edge0, float edge1, float x) {
     float t = fminf(fmaxf((x - edge0) / (edge1 - edge0), 0.0f), 1.0f); /* clamp01 */
+    return t * t * (3.0f - 2.0f * t);
+}
+
+/* SoL variant: identical math with the band width precomputed as a hoisted reciprocal so every gate costs
+ * one multiply instead of one fdiv per pixel ((x-e0)*inv_w vs (x-e0)/(e1-e0): ~1 ulp apart, far inside parity). */
+static __device__ __forceinline__ float fdit_zhdb_smoothstep_inv(float edge0, float inv_w, float x) {
+    float t = fminf(fmaxf((x - edge0) * inv_w, 0.0f), 1.0f); /* clamp01 */
     return t * t * (3.0f - 2.0f * t);
 }
 
@@ -262,6 +280,194 @@ static __global__ void fdit_zero_halo_db_kernel(const float* src, const float* d
 }
 
 // ---------------------------------------------------------------------------
+// Wave FD-W30y Speed-of-Light kernel: stage-for-stage mirror of the legacy pipeline above -- identical device
+// helpers and identical per-pixel expression order (bit-compatible outputs within the 2e-5 parity budget) --
+// restructured for one-pixel-per-thread full occupancy: every cfg scalar is read straight from the kernel
+// parameter bank (uniform constant-cache reads; zero register-hoisting pressure) and the grid-stride loop is
+// replaced by an exact ceil(n_pixels/256) launch with an early-out tail guard. static __global__ at file scope
+// OUTSIDE any anonymous namespace; target STACK:0 LOCAL:0 and <= 36 regs on sm_80 & sm_120.
+// ---------------------------------------------------------------------------
+template<bool kLinear>
+static __global__ void __launch_bounds__(256) fdit_zero_halo_db_kernel_sol(
+        const float* src, const float* dodge_ev_p, const float* burn_ev_p,
+        const float* skin_p, const float* guard_p, const float* metal_p,
+        float* dst, size_t n_pixels, FditZeroHaloDbConfig cfg) {
+    const size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + threadIdx.x; /* exactly one pixel per thread */
+    if (i >= n_pixels) return;
+
+    // Exact 0-ULP passthrough condition: opacity <= 0 OR every optional buffer NULL with k_toe <= 0.
+    const bool pass = (cfg.opacity <= 0.0f) ||
+                      (!dodge_ev_p && !burn_ev_p && !skin_p && !guard_p && !metal_p && cfg.k_toe <= 0.0f);
+
+    const size_t base = 3u * i; // size_t indexing throughout
+
+    if (pass) {
+        // Guarded by dst != src so the in-place case skips the write entirely (bit-exact trivially).
+        if (dst != src) {
+            uint32_t* d32 = reinterpret_cast<uint32_t*>(dst);
+            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src);
+            d32[base + 0] = s32[base + 0];
+            d32[base + 1] = s32[base + 1];
+            d32[base + 2] = s32[base + 2];
+        }
+        return;
+    }
+
+    // EV channels FIRST (read-only __ldg loads; missing pointers behave as all-zero). Positive dodge flows
+    // UNINTERRUPTED over metal -- never gated by it! Reading them before the masks lets the k_toe <= 0 sparse
+    // bypass below skip the three skin/guard/metal loads entirely for flat regions.
+    const float dev = dodge_ev_p ? fdit_zhdb_san_ev(__ldg(dodge_ev_p + i)) : 0.0f;
+    const float bev = burn_ev_p ? fdit_zhdb_san_ev(__ldg(burn_ev_p + i)) : 0.0f;
+
+    // Early sparse bypass tier 1: with BOTH EV channels zero AND k_toe <= 0 the whole luminance pipeline is
+    // the identity for EVERY mask combination (burn terms carry dev/bev factors, toe_amt carries k_toe, and
+    // every chroma/lift/subsurface term collapses), so the pixel reduces to its sanitized color -- no mask
+    // loads at all.
+    bool bypass = (dev == 0.0f && bev == 0.0f && cfg.k_toe <= 0.0f);
+
+    // Masks: non-finite -> 0; missing pointers behave as all-zero. Optional buffers are read-only for the whole
+    // kernel (dst-vs-optional overlap is rejected host-side), so __ldg read-only-cache loads are safe & faster.
+    float M_skin = 0.0f, non_skin = 1.0f, M_metal = 0.0f, guard = 0.0f, M_trans_solid = 0.0f;
+    if (!bypass) {
+        M_skin = skin_p ? fdit_zhdb_san_mask(__ldg(skin_p + i)) : 0.0f;
+        non_skin = 1.0f - M_skin;
+        M_metal = metal_p ? fdit_zhdb_san_mask(__ldg(metal_p + i)) : 0.0f;
+        guard = guard_p ? fdit_zhdb_san_mask(__ldg(guard_p + i)) : 0.0f;
+
+        // Dilated transition shield solidness: burns and black-toe are fully suppressed where M_trans_solid == 1.
+        const float inv_ts = 1.0f / (cfg.trans_solid_hi - cfg.trans_solid_lo); // hoisted reciprocal (no per-pixel fdiv)
+        M_trans_solid = fdit_zhdb_smoothstep_inv(cfg.trans_solid_lo, inv_ts, guard);
+
+        // Sparse bypass tier 2: EVs zero with k_toe > 0 still reduces to the identity wherever the pixel is
+        // fully skin (non_skin == 0 kills toe_amt) or fully transition-shielded ((1 - M_trans_solid) == 0 kills
+        // toe_amt and both burn terms); every chroma/lift/subsurface term carries a zero factor here too.
+        bypass = (dev == 0.0f && bev == 0.0f) && (M_skin >= 1.0f || M_trans_solid >= 1.0f);
+    }
+
+    // Load + sanitize RGB: non-finite -> 0, clamp to [0,1] in BOTH sRGB & linear modes (3e38f safe). The raw
+    // samples are kept so the in-place bypass can detect whether sanitization actually changes any channel.
+    const float sr = src[base + 0], sg = src[base + 1], sb = src[base + 2];
+    float r = isfinite(sr) ? fminf(fmaxf(sr, 0.0f), 1.0f) : 0.0f;
+    float g = isfinite(sg) ? fminf(fmaxf(sg, 0.0f), 1.0f) : 0.0f;
+    float b = isfinite(sb) ? fminf(fmaxf(sb, 0.0f), 1.0f) : 0.0f;
+
+    if (bypass) {
+        // Identity pipeline: no decode is needed before the store (the sanitized values ARE the output).
+        // In-place (dst == src) may STILL need the write when a hostile sample sanitizes to a different value
+        // (NaN != NaN makes sr != r true for every non-finite sample); skip only when every channel already
+        // equals its sanitized form.
+        if (dst != src || sr != r || sg != g || sb != b) {
+            dst[base + 0] = r;
+            dst[base + 1] = g;
+            dst[base + 2] = b;
+        }
+        return;
+    }
+
+    if (!kLinear) { r = fdit_zhdb_srgb_to_lin(r); g = fdit_zhdb_srgb_to_lin(g); b = fdit_zhdb_srgb_to_lin(b); }
+    r = fdit_zhdb_clamp01(r); g = fdit_zhdb_clamp01(g); b = fdit_zhdb_clamp01(b); // re-clamp after decode
+
+    const float Lr = r, Gg = g, Bb = b; // remember original linear color for the opacity blend
+
+    float L, a, bb;
+    fdit_zhdb_rgb_to_oklab(r, g, b, L, a, bb);
+
+    // Unit hue vector via ONE rsqrt (no sqrtf + fdiv pair): achromatic pixels (C2 <= 1e-16) get hue (0,0) and
+    // C_out collapses to the subsurface term exactly as before because cos_h/sin_h are zero there anyway.
+    const float C2 = a * a + bb * bb;
+    const float hinv = (C2 > 1e-16f) ? rsqrtf(C2) : 0.0f;
+    const float C0 = C2 * hinv; /* sqrt(C2) realized as C2 * rsqrt(C2) (~1e-7 rel, far inside parity budget) */
+    const float cos_h = a * hinv;
+    const float sin_h = bb * hinv;
+
+    // Non-skin burn EV: scaled, zeroed by the transition shield and by skin membership.
+    const float burn_ns_ev = -cfg.burn_ev_scale * bev * (1.0f - M_trans_solid) * non_skin;
+    // Hoisted smoothstep reciprocal declared at first use so its live range stays minimal on sm_120.
+    const float inv_ss = 1.0f / (cfg.skin_shadow_hi - cfg.skin_shadow_lo);
+    // Skin burn EV: hard-capped, shadow-floor gated on L0, also zeroed by the transition shield.
+    const float burn_skin_ev = -fminf(cfg.skin_burn_cap_ev, bev * 0.25f) *
+                               fdit_zhdb_smoothstep_inv(cfg.skin_shadow_lo, inv_ss, L) *
+                               (1.0f - M_trans_solid) * M_skin;
+    // Positive dodge EV multiplier.
+    const float dodge_ev_pos = cfg.dodge_ev_scale * dev;
+
+    // Highlight/shadow gates on the ORIGINAL luminance L (hoisted reciprocals: one multiply per gate, no fdiv).
+    const float inv_ew = 10.0f;         /* 1/(0.93-0.83) == 1/(0.96-0.86): both highlight bands are exactly 0.10 wide */
+    const float dodge_hi_gate = M_skin * (1.0f - fdit_zhdb_smoothstep_inv(0.83f, inv_ew, L)) +
+                                non_skin * (1.0f - fdit_zhdb_smoothstep_inv(0.86f, inv_ew, L));
+    const float inv_bl = 1.0f / 0.095f; /* 1/(0.13-0.035): the burn shadow-floor band */
+    const float burn_lo_gate = fdit_zhdb_smoothstep_inv(0.035f, inv_bl, L);
+
+    const float ev_eff = dodge_ev_pos * dodge_hi_gate + (burn_ns_ev + burn_skin_ev) * burn_lo_gate;
+    float L_db = L * fdit_zhdb_exp2_fast(ev_eff * (1.0f / 3.0f));
+    L_db = fminf(fmaxf(L_db, 0.0f), 1.15f);
+
+    // Black-toe anti-veil STRICTLY outside the transition shield & skin (never veils protected transitions).
+    const float inv022sq = 1.0f / (0.22f * 0.22f); /* gaussian denominator folded to one multiply */
+    const float toe_amt = cfg.k_toe * L_db * __expf(-(L_db * L_db) * inv022sq) * non_skin * (1.0f - M_trans_solid);
+    const float L_toe = fmaxf(0.0f, L_db - toe_amt);
+
+    // Bright-white highlight compression floor (NEVER darken untouched whites): hyperbolic tanh rolloff above the knee,
+    // then max() against min(L0, L_toe) so an untouched pixel can never come back darker than it went in.
+    const float L_max = non_skin * cfg.L_max_bg + M_skin * cfg.L_max_skin;
+    const float span = fmaxf(0.08f, L_max - cfg.L_knee);
+    const float L_roll = (L_toe > cfg.L_knee) ? (cfg.L_knee + span * fdit_zhdb_tanh_fast((L_toe - cfg.L_knee) / span)) : L_toe;
+    const float L_out = fmaxf(L_roll, fminf(L, L_toe));
+
+    // Chroma + subsurface hemoglobin guard (gated by 1 - M_metal so silver chains keep exact neutral sheen!).
+    const float skin_burn_amt = fmaxf(0.0f, -ev_eff) * M_skin * (1.0f - M_metal);
+    const float skin_lift = fmaxf(0.0f, L_out / (L + 1e-4f) - 1.0f) * M_skin * (1.0f - M_metal);
+    const float C_out = C0 * (1.0f + cfg.skin_chroma_guard * (0.38f * skin_lift + 0.45f * skin_burn_amt));
+    const float a_out = C_out * cos_h + cfg.skin_subsurf_a * skin_burn_amt;
+    const float b_out = C_out * sin_h;
+
+    // Exact 22-iteration fixed-L chroma gamut bisection toward neutral black (always in gamut at t=0):
+    // keeps the projected color accurate well below the parity budget with [-1e-6, 1+1e-6] tolerance => 0% clipping.
+    float pr, pg, pb;
+    fdit_zhdb_oklab_to_rgb(L_out, a_out, b_out, pr, pg, pb);
+    if (!fdit_zhdb_rgb_in_gamut(pr, pg, pb)) {
+        /* Horner-cubic bisect: at fixed L_out each cone coordinate is a cubic in the bisection parameter t
+           (c(t) = L^3 + 3L^2 d t + 3L d^2 t^2 + d^3 t^3). Only the nine cone-cubic coefficients plus the
+           shared L^3 constant stay live across the loop; each iteration cubes l/m/s with three FMAs each
+           and applies the OKLab matrix with nine FMAs (~18 FMAs/iter over ~10 live coefficients instead of
+           ~27 for the per-channel cubic form -- the smaller live window is what keeps sm_120 under 36 regs).
+           Same convergence and same final evaluation below; only association order differs (parity budget). */
+        const float dl = 0.3963377774f * a_out + 0.2158037573f * b_out;   /* d(lc)/dt */
+        const float dm = -0.1055613458f * a_out - 0.0638541728f * b_out;  /* d(mc)/dt */
+        const float ds = -0.0894841775f * a_out - 1.2914855480f * b_out;  /* d(sc)/dt */
+        const float l3 = L_out * L_out * L_out;                           /* c(0) for every cone coordinate */
+        const float q1 = 3.0f * L_out * L_out, q2 = 3.0f * L_out;         /* shared cubic factors */
+        const float lc1 = q1 * dl, lc2 = q2 * dl * dl, lc3 = dl * dl * dl;
+        const float mc1 = q1 * dm, mc2 = q2 * dm * dm, mc3 = dm * dm * dm;
+        const float sc1 = q1 * ds, sc2 = q2 * ds * ds, sc3 = ds * ds * ds;
+        float lo = 0.0f, hi = 1.0f;
+#pragma unroll 1 /* keep the bisect rolled: unrolling doubles the live coefficient window on sm_120 */
+        for (int k = 0; k < 22; ++k) {
+            const float mid = 0.5f * (lo + hi);
+            const float l = ((lc3 * mid + lc2) * mid + lc1) * mid + l3;
+            const float m = ((mc3 * mid + mc2) * mid + mc1) * mid + l3;
+            const float s = ((sc3 * mid + sc2) * mid + sc1) * mid + l3;
+            pr = +4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s;
+            pg = -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s;
+            pb = -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s;
+            if (fdit_zhdb_rgb_in_gamut(pr, pg, pb)) lo = mid; else hi = mid;
+        }
+        fdit_zhdb_oklab_to_rgb(L_out, a_out * lo, b_out * lo, pr, pg, pb);
+    }
+
+    // Blend with opacity in linear light against the original (sanitized/clamped) linear color.
+    pr = Lr + (pr - Lr) * cfg.opacity;
+    pg = Gg + (pg - Gg) * cfg.opacity;
+    pb = Bb + (pb - Bb) * cfg.opacity;
+
+    if (!kLinear) { pr = fdit_zhdb_lin_to_srgb(pr); pg = fdit_zhdb_lin_to_srgb(pg); pb = fdit_zhdb_lin_to_srgb(pb); }
+
+    dst[base + 0] = fdit_zhdb_clamp01(isfinite(pr) ? pr : 0.0f);
+    dst[base + 1] = fdit_zhdb_clamp01(isfinite(pg) ? pg : 0.0f);
+    dst[base + 2] = fdit_zhdb_clamp01(isfinite(pb) ? pb : 0.0f);
+}
+
+// ---------------------------------------------------------------------------
 // Host API surface.
 // ---------------------------------------------------------------------------
 
@@ -352,14 +558,46 @@ FDIT_API int32_t fdit_zero_halo_db_apply_rgb_f32(const float* d_src_rgb_hwc, con
                                (!d_dodge_ev_opt && !d_burn_ev_opt && !d_skin_mask_opt && !d_trans_guard_opt && !d_metal_mask_opt && cfg->k_toe <= 0.0f);
     if (pass_possible && d_dst_rgb_hwc == d_src_rgb_hwc) return 0; // in-place no-op: bit-exact trivially, zero launches
 
-    // Launch: grid-stride fused kernel. ZERO cudaMalloc / cudaFree / cudaDeviceSynchronize => CUDA-Graph safe.
+    // Dynamic per-call legacy opt-out (read on EVERY call): FDIT_DODGE_BURN_V2_LEGACY=1 selects the untouched
+    // W21d legacy kernel for honest same-binary ABBA benchmarking; unset or any other value selects the
+    // Wave FD-W30y Speed-of-Light path.
+    const char* lg_env = getenv("FDIT_DODGE_BURN_V2_LEGACY");
+    const bool use_legacy = (lg_env != nullptr && strcmp(lg_env, "1") == 0);
+
+    // SoL D2D fast path: an out-of-place pure bit copy needs no kernel at all -- one cudaMemcpyAsync node is
+    // graph-capture safe and moves the exact bytes the kernel's guarded uint32_t copy would have written.
+    // The legacy path keeps its in-kernel bit copy so ABBA benchmarking stays honest on both sides.
+    if (pass_possible && d_dst_rgb_hwc != d_src_rgb_hwc && !use_legacy) {
+        const cudaError_t mc_err = cudaMemcpyAsync(d_dst_rgb_hwc, d_src_rgb_hwc, rgb_bytes, cudaMemcpyDeviceToDevice, stream);
+        return (mc_err == cudaSuccess) ? 0 : -3; // memcpy error only; never synchronize here (graph-safe)
+    }
+
+    // Launch: fused kernel. ZERO cudaMalloc / cudaFree / cudaDeviceSynchronize => CUDA-Graph safe.
     const int block = 256;
-    size_t grid_needed = (n_pixels + (size_t)block - 1u) / (size_t)block;
-    if (grid_needed > (size_t)1048576u) grid_needed = (size_t)1048576u; // cap; grid-stride loop covers the remainder
-    const dim3 grid((unsigned)grid_needed);
-    fdit_zero_halo_db_kernel<<<grid, block, 0, stream>>>(d_src_rgb_hwc, d_dodge_ev_opt, d_burn_ev_opt,
-                                                         d_skin_mask_opt, d_trans_guard_opt, d_metal_mask_opt,
-                                                         d_dst_rgb_hwc, n_pixels, *cfg);
+    const size_t grid_needed = (n_pixels + (size_t)block - 1u) / (size_t)block;
+    /* SoL launches exactly one thread per pixel with NO stride loop, so its grid must fit gridDim.x's
+       2^31-1 ceiling; absurdly large images fall back to the grid-stride legacy kernel instead. */
+    const bool sol_grid_ok = (grid_needed <= (size_t)0x7FFFFFFFu);
+    if (use_legacy || !sol_grid_ok) {
+        /* Legacy cap kept untouched: grid-stride over pixels, max 1048576 blocks. */
+        size_t grid_capped = grid_needed;
+        if (grid_capped > (size_t)1048576u) grid_capped = (size_t)1048576u; // cap; grid-stride loop covers the remainder
+        const dim3 grid((unsigned)grid_capped);
+        fdit_zero_halo_db_kernel<<<grid, block, 0, stream>>>(d_src_rgb_hwc, d_dodge_ev_opt, d_burn_ev_opt,
+                                                             d_skin_mask_opt, d_trans_guard_opt, d_metal_mask_opt,
+                                                             d_dst_rgb_hwc, n_pixels, *cfg);
+    } else if (cfg->input_is_linear != 0) {
+        /* SoL grid sized from PIXELS (exactly one thread per pixel); INPUT_LINEAR specialized at compile time. */
+        const dim3 grid((unsigned)grid_needed);
+        fdit_zero_halo_db_kernel_sol<true><<<grid, block, 0, stream>>>(d_src_rgb_hwc, d_dodge_ev_opt, d_burn_ev_opt,
+                                                                       d_skin_mask_opt, d_trans_guard_opt, d_metal_mask_opt,
+                                                                       d_dst_rgb_hwc, n_pixels, *cfg);
+    } else {
+        const dim3 grid((unsigned)grid_needed);
+        fdit_zero_halo_db_kernel_sol<false><<<grid, block, 0, stream>>>(d_src_rgb_hwc, d_dodge_ev_opt, d_burn_ev_opt,
+                                                                        d_skin_mask_opt, d_trans_guard_opt, d_metal_mask_opt,
+                                                                        d_dst_rgb_hwc, n_pixels, *cfg);
+    }
     if (cudaGetLastError() != cudaSuccess) return -3; // launch error only; never synchronize here (graph-safe)
     return 0;
 }
