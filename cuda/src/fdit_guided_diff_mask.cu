@@ -5,6 +5,7 @@
 #include "fdit_guided_diff_mask.h"
 
 #include <cmath>
+#include <cstdlib>
 
 namespace {
 
@@ -417,6 +418,482 @@ __global__ static void k_gdm_finalize(const float* __restrict__ base_rgb,
 }
 
 /* ------------------------------------------------------------------ */
+/* SoL path kernels (active unless FDIT_GUIDED_DIFF_MASK_LEGACY == "1") */
+/* ------------------------------------------------------------------ */
+
+/* Modular quantization scales + tile geometry shared by the SoL kernels and
+ * their launchers. Q25 tuples stay in [0, 2^25] so any clamped window of at
+ * most 2r+1 <= 65 terms sums below 2^31 (uint32 wrap is exact for window
+ * differences); Q28 int64 tuples keep |a|,|b| windows far below 2^63. */
+constexpr float kGdmQ25Scale = 33554432.0f;  /* 2^25 */
+constexpr float kGdmQ28Scale = 268435456.0f; /* 2^28 */
+constexpr int kGdmH4Tile = 256;     /* TJ output columns per horizontal tile */
+constexpr int kGdmH4Threads = 160;  /* chunk-2 lanes cover TJ/2 + r slack (<=320 staged) */
+constexpr int kGdmStripW = 256;     /* column-strip width for vertical slides */
+constexpr int kGdmStripSeg = 512;   /* rows per vertical segment strip */
+
+__device__ static inline uint32_t gdm_uint4_comp(const uint4 v, const int c) {
+    return (c == 0) ? v.x : ((c == 1) ? v.y : ((c == 2) ? v.z : v.w));
+}
+
+/* In-tile modular prefix Q(i) = sum of staged elements [0..i] for channel c:
+ * cross-warp base from warp totals + warp-local exclusive chunk prefix +
+ * the raw chunk tuple partials. Modular uint32 wrap is exact because every
+ * queried difference fits in uint32. */
+__device__ static inline uint32_t gdm_q_prefix_u32(const uint4* __restrict__ q,
+                                                   const uint32_t* __restrict__ earr,
+                                                   const uint32_t* __restrict__ wsum,
+                                                   const int i, const int c, const int nc) {
+    const int t = i >> 1;
+    uint32_t base = 0u;
+    for (int wp = 0; wp < (t >> 5); ++wp) base += wsum[wp * nc + c];
+    const uint4 q0 = q[t << 1];
+    uint32_t part = gdm_uint4_comp(q0, c);
+    if (i & 1) part += gdm_uint4_comp(q[(t << 1) | 1], c);
+    return base + earr[t * nc + c] + part;
+}
+
+__device__ static inline long long gdm_ll2_comp(const longlong2 v, const int c) {
+    return (c == 0) ? v.x : v.y;
+}
+
+/* int64 twin of gdm_q_prefix_u32 for the Q28 a/b horizontal stage. */
+__device__ static inline long long gdm_q_prefix_i64(const longlong2* __restrict__ q,
+                                                    const long long* __restrict__ earr,
+                                                    const long long* __restrict__ wsum,
+                                                    const int i, const int c, const int nc) {
+    const int t = i >> 1;
+    long long base = 0;
+    for (int wp = 0; wp < (t >> 5); ++wp) base += wsum[wp * nc + c];
+    const longlong2 q0 = q[t << 1];
+    long long part = gdm_ll2_comp(q0, c);
+    if (i & 1) part += gdm_ll2_comp(q[(t << 1) | 1], c);
+    return base + earr[t * nc + c] + part;
+}
+
+/* SMEM-tiled edge-stopped dilation H pass (SoL): coalesced staging of the
+ * guide+p row segment once per block tile; op order identical to the legacy
+ * kernel (bit-exact). r <= 12 -> staged width <= 32+2r <= 56 floats/plane. */
+__global__ static void k_gdm_dilate_h_sol(const float* __restrict__ guide,
+                                          const float* __restrict__ p_in,
+                                          float* __restrict__ p_tmp,
+                                          const int W, const int H, const int r) {
+    constexpr int TX = 32, TY = 8;
+    extern __shared__ float smem[]; /* [TY][SW] guide plane then [TY][SW] p plane */
+    const int SW = ((TX + 2 * r) < W) ? (TX + 2 * r) : W;
+    float* __restrict__ sg = smem;
+    float* __restrict__ sp = smem + TY * SW;
+    const int x0 = blockIdx.x * TX;
+    int col_lo = x0 - r; if (col_lo < 0) col_lo = 0;
+    int col_hi = x0 + TX - 1 + r; if (col_hi > W - 1) col_hi = W - 1;
+    const int rw = col_hi - col_lo + 1;
+    const int tid = threadIdx.y * TX + threadIdx.x;
+    const int nty = (H + TY - 1) / TY;
+    for (int tyb = blockIdx.y; tyb < nty; tyb += gridDim.y) {
+        const int y0 = tyb * TY;
+        for (int e = tid; e < TY * rw; e += TX * TY) {
+            const int rr = e / rw;
+            const int cc = e - rr * rw;
+            const int y = y0 + rr;
+            if (y < H) {
+                const int64_t g = static_cast<int64_t>(y) * W + col_lo + cc;
+                sg[rr * SW + cc] = guide[g];
+                sp[rr * SW + cc] = p_in[g];
+            }
+        }
+        __syncthreads();
+        const int x = x0 + threadIdx.x;
+        const int y = y0 + threadIdx.y;
+        if (x < W && y < H) {
+            const float cur = sg[threadIdx.y * SW + (x - col_lo)];
+            float best = 0.0f; /* p >= 0 everywhere and k=0 gives weight exp(0)=1 */
+            for (int k = -r; k <= r; ++k) {
+                int xx = x + k;
+                if (xx < 0) xx = 0; else if (xx > W - 1) xx = W - 1;
+                const int jl = threadIdx.y * SW + (xx - col_lo);
+                const float d = (sg[jl] - cur) / 0.08f;
+                const float w = __expf(-(d * d));
+                best = fmaxf(best, sp[jl] * w);
+            }
+            p_tmp[static_cast<int64_t>(y) * W + x] = best;
+        }
+        if (tyb + gridDim.y < nty) __syncthreads(); /* SMEM reuse guard */
+    }
+}
+
+/* SMEM-tiled edge-stopped dilation V pass (SoL): coalesced staging of the
+ * guide+hp column strip once per block tile; op order identical to the legacy
+ * kernel (bit-exact). Writes pp in place: reads come from the tmp plane. */
+__global__ static void k_gdm_dilate_v_sol(const float* __restrict__ guide,
+                                          const float* __restrict__ hp_in,
+                                          float* __restrict__ p_out,
+                                          const int W, const int H, const int r) {
+    constexpr int TX = 32, TY = 8;
+    extern __shared__ float smem[]; /* [SH][TX] guide plane then [SH][TX] hp plane */
+    const int SH = ((TY + 2 * r) < H) ? (TY + 2 * r) : H;
+    float* __restrict__ sg = smem;
+    float* __restrict__ shp = smem + SH * TX;
+    const int x0 = blockIdx.x * TX;
+    const int cw = ((x0 + TX) < W) ? TX : (W - x0); /* real columns in tile */
+    const int tid = threadIdx.y * TX + threadIdx.x;
+    const int nty = (H + TY - 1) / TY;
+    for (int tyb = blockIdx.y; tyb < nty; tyb += gridDim.y) {
+        const int y0 = tyb * TY;
+        int row_lo = y0 - r; if (row_lo < 0) row_lo = 0;
+        int row_hi = y0 + TY - 1 + r; if (row_hi > H - 1) row_hi = H - 1;
+        const int rh = row_hi - row_lo + 1;
+        for (int e = tid; e < rh * cw; e += TX * TY) {
+            const int rr = e / cw;
+            const int cc = e - rr * cw;
+            const int64_t g = static_cast<int64_t>(row_lo + rr) * W + x0 + cc;
+            sg[rr * TX + cc] = guide[g];
+            shp[rr * TX + cc] = hp_in[g];
+        }
+        __syncthreads();
+        const int x = x0 + threadIdx.x;
+        const int y = y0 + threadIdx.y;
+        if (x < W && y < H) {
+            const float cur = sg[(y - row_lo) * TX + threadIdx.x];
+            float best = 0.0f;
+            for (int k = -r; k <= r; ++k) {
+                int yy = y + k;
+                if (yy < 0) yy = 0; else if (yy > H - 1) yy = H - 1;
+                const int jl = (yy - row_lo) * TX + threadIdx.x;
+                const float d = (sg[jl] - cur) / 0.08f;
+                const float w = __expf(-(d * d));
+                best = fmaxf(best, shp[jl] * w);
+            }
+            p_out[static_cast<int64_t>(y) * W + x] = best; /* in-place into pp is safe: reads come from tmp */
+        }
+        if (tyb + gridDim.y < nty) __syncthreads(); /* SMEM reuse guard */
+    }
+}
+
+/* SoL horizontal guided-filter stage: ONE single global read of I and p per
+ * element, staged as modular uint32 Q25 tuples (I, p, I*I, I*p), then ONE
+ * single-pass chunk-2 block warp prefix scan over the TJ=256-wide tile halo
+ * strip (e0=2*tid, e1=e0+1; ex = lane ? shfl_up(w,1) : 0). Exact clamped-
+ * window means are prefix differences Q(h)-Q(l-1) scaled by pure FP32
+ * inv_cnt_q25. Writes planes 2..5. Two syncs per tile in the common case. */
+__global__ static void k_gdm_h4_sol(const float* __restrict__ sI,
+                                    const float* __restrict__ sP,
+                                    float* __restrict__ dst_I,
+                                    float* __restrict__ dst_P,
+                                    float* __restrict__ dst_II,
+                                    float* __restrict__ dst_Ip,
+                                    const int W, const int H, const int r, const int SW) {
+    constexpr int TJ = kGdmH4Tile;     /* 256 */
+    constexpr int NT = kGdmH4Threads;  /* 160 == 5 full warps */
+    constexpr int NC = 4;              /* channels: I, p, I*I, I*p */
+    extern __shared__ char smem_raw[];
+    uint4* __restrict__ q = reinterpret_cast<uint4*>(smem_raw); /* SW staged tuples */
+    uint32_t* __restrict__ earr = reinterpret_cast<uint32_t*>(smem_raw + static_cast<size_t>(SW) * 16u);
+    uint32_t* __restrict__ wsum = earr + NT * NC;               /* 5 warps * NC warp totals */
+    const int nchunks = (W + TJ - 1) / TJ;
+    const int64_t units = static_cast<int64_t>(H) * nchunks;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int64_t u = blockIdx.x; u < units; u += gridDim.x) {
+        const int row = static_cast<int>(u / nchunks);
+        const int chunk = static_cast<int>(u - static_cast<int64_t>(row) * nchunks);
+        const int x_lo = chunk * TJ;
+        const int x_hi_out = ((x_lo + TJ) < W) ? (x_lo + TJ) : W; /* exclusive */
+        int col_lo = x_lo - r; if (col_lo < 0) col_lo = 0;
+        int col_hi = x_hi_out - 1 + r; if (col_hi > W - 1) col_hi = W - 1;
+        const int rw = col_hi - col_lo + 1;   /* <= TJ + 2r <= 320 */
+        const int off = x_lo - col_lo;        /* first output staged index */
+        const int nout = x_hi_out - x_lo;
+
+        /* stage quantized tuples once (single global read of I and p) */
+        for (int e = tid; e < rw; e += NT) {
+            const int64_t gidx = static_cast<int64_t>(row) * W + col_lo + e;
+            const float vI = sI[gidx];
+            const float vP = sP[gidx];
+            q[e] = make_uint4(__float2uint_rn(vI * kGdmQ25Scale),
+                              __float2uint_rn(vP * kGdmQ25Scale),
+                              __float2uint_rn(vI * vI * kGdmQ25Scale),
+                              __float2uint_rn(vI * vP * kGdmQ25Scale));
+        }
+        __syncthreads(); /* sync 1: staging complete */
+
+        /* chunk-2 local sums + warp inclusive scan (modular uint32 wrap) */
+        const int e0 = 2 * tid, e1 = e0 + 1;
+        uint32_t v0[NC], v1[NC], excl[NC];
+        {
+            const uint4 a0 = (e0 < rw) ? q[e0] : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 a1 = (e1 < rw) ? q[e1] : make_uint4(0u, 0u, 0u, 0u);
+            v0[0] = a0.x; v0[1] = a0.y; v0[2] = a0.z; v0[3] = a0.w;
+            v1[0] = a1.x; v1[1] = a1.y; v1[2] = a1.z; v1[3] = a1.w;
+        }
+        #pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            uint32_t w = v0[c] + v1[c]; /* modular chunk sum */
+            #pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const uint32_t up = __shfl_up_sync(0xffffffffu, w, o);
+                if (lane >= o) w += up; /* modular */
+            }
+            const uint32_t up1 = __shfl_up_sync(0xffffffffu, w, 1); /* hoisted: all lanes converge */
+            excl[c] = lane ? up1 : 0u; /* warp-local exclusive */
+            if (lane == 31) wsum[warp * NC + c] = w;                 /* warp total */
+        }
+        #pragma unroll
+        for (int c = 0; c < NC; ++c) earr[tid * NC + c] = excl[c];
+        __syncthreads(); /* sync 2: warp totals + exclusive prefixes visible */
+
+        /* exact clamped-window means from prefix differences (pure FP32 scale) */
+        for (int ei = 0; ei < 2; ++ei) {
+            const int e = e0 + ei;
+            if (e < off || e >= off + nout) continue;
+            const int x = col_lo + e;
+            int lo_g = x - r; if (lo_g < 0) lo_g = 0;
+            int hi_g = x + r; if (hi_g > W - 1) hi_g = W - 1;
+            const int l = lo_g - col_lo; /* >= 0 */
+            const int h = hi_g - col_lo; /* <= rw-1 */
+            const float inv = 1.0f / (static_cast<float>(hi_g - lo_g + 1) * kGdmQ25Scale);
+            const int64_t oidx = static_cast<int64_t>(row) * W + x;
+            float sums[NC];
+            #pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const uint32_t qh = gdm_q_prefix_u32(q, earr, wsum, h, c, NC);
+                const uint32_t ql = (l > 0) ? gdm_q_prefix_u32(q, earr, wsum, l - 1, c, NC) : 0u;
+                sums[c] = static_cast<float>(qh - ql); /* modular diff fits exactly */
+            }
+            dst_I[oidx]  = sums[0] * inv;
+            dst_P[oidx]  = sums[1] * inv;
+            dst_II[oidx] = sums[2] * inv;
+            dst_Ip[oidx] = sums[3] * inv;
+        }
+        if (u + gridDim.x < units) __syncthreads(); /* SMEM reuse guard on extra laps */
+    }
+}
+
+/* SoL vertical stage FUSING the V4 box pass and k_gdm_coeffs: 0-SMEM
+ * kGdmStripW-wide column strips slide four modular uint32 Q25 clamped-window
+ * sums over planes 2..5 (add entering row only if < H, sub leaving row only
+ * if >= 0, divide by the exact clamped count), compute a,b in registers and
+ * store directly into planes 1 and 6 — ZERO separate coeffs launch. Row
+ * segments via gridDim.y keep the strip parallel at 26MP. */
+__global__ static void k_gdm_vab_sol(const float* __restrict__ mI,
+                                     const float* __restrict__ mP,
+                                     const float* __restrict__ mII,
+                                     const float* __restrict__ mIp,
+                                     float* __restrict__ out_a,
+                                     float* __restrict__ out_b,
+                                     const int W, const int H, const int r,
+                                     const float guided_eps, const int nsegs) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x; /* blockDim.x == kGdmStripW */
+    if (x >= W) return;
+    for (int seg = blockIdx.y; seg < nsegs; seg += gridDim.y) {
+        const int y_lo = seg * kGdmStripSeg;
+        int y_hi = y_lo + kGdmStripSeg; if (y_hi > H) y_hi = H;
+        uint32_t sI = 0u, sP = 0u, sII = 0u, sIp = 0u;
+        {
+            int y0 = y_lo - r; if (y0 < 0) y0 = 0;
+            int y1 = y_lo + r; if (y1 > H - 1) y1 = H - 1;
+            for (int y = y0; y <= y1; ++y) {
+                const int64_t t = static_cast<int64_t>(y) * W + x;
+                sI  += __float2uint_rn(mI[t]  * kGdmQ25Scale);
+                sP  += __float2uint_rn(mP[t]  * kGdmQ25Scale);
+                sII += __float2uint_rn(mII[t] * kGdmQ25Scale);
+                sIp += __float2uint_rn(mIp[t] * kGdmQ25Scale);
+            }
+        }
+        for (int y = y_lo; y < y_hi; ++y) {
+            int y0 = y - r; if (y0 < 0) y0 = 0;
+            int y1 = y + r; if (y1 > H - 1) y1 = H - 1;
+            const float inv = 1.0f / (static_cast<float>(y1 - y0 + 1) * kGdmQ25Scale);
+            const float MI  = static_cast<float>(sI)  * inv;
+            const float MP  = static_cast<float>(sP)  * inv;
+            const float MII = static_cast<float>(sII) * inv;
+            const float MIP = static_cast<float>(sIp) * inv;
+            const float var = fmaxf(MII - MI * MI, 0.0f);
+            const float cov = MIP - MI * MP;
+            const float a = cov / (var + guided_eps);
+            const float b = MP - a * MI;
+            const int64_t t = static_cast<int64_t>(y) * W + x;
+            out_a[t] = a;
+            out_b[t] = b;
+            if (y + 1 < y_hi) {
+                const int ye = y + 1 + r; /* entering row for y+1 */
+                if (ye < H) {
+                    const int64_t te = static_cast<int64_t>(ye) * W + x;
+                    sI  += __float2uint_rn(mI[te]  * kGdmQ25Scale);
+                    sP  += __float2uint_rn(mP[te]  * kGdmQ25Scale);
+                    sII += __float2uint_rn(mII[te] * kGdmQ25Scale);
+                    sIp += __float2uint_rn(mIp[te] * kGdmQ25Scale);
+                }
+                const int yl = y - r; /* leaving row for y+1 */
+                if (yl >= 0) {
+                    const int64_t tl = static_cast<int64_t>(yl) * W + x;
+                    sI  -= __float2uint_rn(mI[tl]  * kGdmQ25Scale);
+                    sP  -= __float2uint_rn(mP[tl]  * kGdmQ25Scale);
+                    sII -= __float2uint_rn(mII[tl] * kGdmQ25Scale);
+                    sIp -= __float2uint_rn(mIp[tl] * kGdmQ25Scale);
+                }
+            }
+        }
+    }
+}
+
+/* SoL horizontal apply-coefficients stage: reads planes 1 and 6 (a,b), stages
+ * them as modular int64 Q28 tuples, runs ONE single-pass chunk-2 block warp
+ * prefix scan over the TJ=256-wide tile halo strip (e0=2*tid, e1=e0+1;
+ * ex = lane ? shfl_up(w,1) : 0) and writes the exact clamped-window means
+ * H(a),H(b) into planes 2 and 3 with pure FP32 inv_cnt_q28 scaling. */
+__global__ static void k_gdm_h2_sol(const float* __restrict__ src_a,
+                                    const float* __restrict__ src_b,
+                                    float* __restrict__ dst_Ha,
+                                    float* __restrict__ dst_Hb,
+                                    const int W, const int H, const int r, const int SW) {
+    constexpr int TJ = kGdmH4Tile;     /* 256 */
+    constexpr int NT = kGdmH4Threads;  /* 160 == 5 full warps */
+    constexpr int NC = 2;              /* channels: a, b */
+    extern __shared__ char smem_raw[];
+    longlong2* __restrict__ q = reinterpret_cast<longlong2*>(smem_raw); /* SW staged tuples */
+    long long* __restrict__ earr = reinterpret_cast<long long*>(smem_raw + static_cast<size_t>(SW) * 16u);
+    long long* __restrict__ wsum = earr + NT * NC;                      /* 5 warps * NC warp totals */
+    const int nchunks = (W + TJ - 1) / TJ;
+    const int64_t units = static_cast<int64_t>(H) * nchunks;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int64_t u = blockIdx.x; u < units; u += gridDim.x) {
+        const int row = static_cast<int>(u / nchunks);
+        const int chunk = static_cast<int>(u - static_cast<int64_t>(row) * nchunks);
+        const int x_lo = chunk * TJ;
+        const int x_hi_out = ((x_lo + TJ) < W) ? (x_lo + TJ) : W; /* exclusive */
+        int col_lo = x_lo - r; if (col_lo < 0) col_lo = 0;
+        int col_hi = x_hi_out - 1 + r; if (col_hi > W - 1) col_hi = W - 1;
+        const int rw = col_hi - col_lo + 1;   /* <= TJ + 2r <= 320 */
+        const int off = x_lo - col_lo;        /* first output staged index */
+        const int nout = x_hi_out - x_lo;
+
+        /* stage quantized tuples once (single global read of a and b) */
+        for (int e = tid; e < rw; e += NT) {
+            const int64_t gidx = static_cast<int64_t>(row) * W + col_lo + e;
+            q[e] = make_longlong2(__float2ll_rn(src_a[gidx] * kGdmQ28Scale),
+                                  __float2ll_rn(src_b[gidx] * kGdmQ28Scale));
+        }
+        __syncthreads(); /* sync 1: staging complete */
+
+        /* chunk-2 local sums + warp inclusive scan (modular int64 wrap) */
+        const int e0 = 2 * tid, e1 = e0 + 1;
+        long long v0[NC], v1[NC], excl[NC];
+        {
+            const longlong2 a0 = (e0 < rw) ? q[e0] : make_longlong2(0, 0);
+            const longlong2 a1 = (e1 < rw) ? q[e1] : make_longlong2(0, 0);
+            v0[0] = a0.x; v0[1] = a0.y;
+            v1[0] = a1.x; v1[1] = a1.y;
+        }
+        #pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            long long w = v0[c] + v1[c]; /* modular chunk sum */
+            #pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const long long up = __shfl_up_sync(0xffffffffu, w, o);
+                if (lane >= o) w += up; /* modular */
+            }
+            const long long up1 = __shfl_up_sync(0xffffffffu, w, 1); /* hoisted: all lanes converge */
+            excl[c] = lane ? up1 : 0LL; /* warp-local exclusive */
+            if (lane == 31) wsum[warp * NC + c] = w;                  /* warp total */
+        }
+        #pragma unroll
+        for (int c = 0; c < NC; ++c) earr[tid * NC + c] = excl[c];
+        __syncthreads(); /* sync 2: warp totals + exclusive prefixes visible */
+
+        /* exact clamped-window means from prefix differences (pure FP32 scale) */
+        for (int ei = 0; ei < 2; ++ei) {
+            const int e = e0 + ei;
+            if (e < off || e >= off + nout) continue;
+            const int x = col_lo + e;
+            int lo_g = x - r; if (lo_g < 0) lo_g = 0;
+            int hi_g = x + r; if (hi_g > W - 1) hi_g = W - 1;
+            const int l = lo_g - col_lo; /* >= 0 */
+            const int h = hi_g - col_lo; /* <= rw-1 */
+            const float inv = 1.0f / (static_cast<float>(hi_g - lo_g + 1) * kGdmQ28Scale);
+            const int64_t oidx = static_cast<int64_t>(row) * W + x;
+            long long sa = gdm_q_prefix_i64(q, earr, wsum, h, 0, NC);
+            long long sb = gdm_q_prefix_i64(q, earr, wsum, h, 1, NC);
+            if (l > 0) {
+                sa -= gdm_q_prefix_i64(q, earr, wsum, l - 1, 0, NC);
+                sb -= gdm_q_prefix_i64(q, earr, wsum, l - 1, 1, NC);
+            }
+            dst_Ha[oidx] = static_cast<float>(sa) * inv;
+            dst_Hb[oidx] = static_cast<float>(sb) * inv;
+        }
+        if (u + gridDim.x < units) __syncthreads(); /* SMEM reuse guard on extra laps */
+    }
+}
+
+/* SoL finalize FUSING the V2 box pass and k_gdm_finalize: 0-SMEM
+ * kGdmStripW-wide column strips slide two modular int64 Q28 clamped-window
+ * sums over planes 2 and 3 (H(a),H(b)) with pure FP32 scaling, read the
+ * guide L straight from plane 0 (NO base_rgb re-read, NO sRGB/cbrt redo),
+ * apply optional envelope/protect/noise-floor fail-closed logic and write
+ * d_out_mask_hw. Row segments via gridDim.y keep the strip parallel. */
+__global__ static void k_gdm_v2_finalize_sol(const float* __restrict__ Ha,
+                                             const float* __restrict__ Hb,
+                                             const float* __restrict__ pI,
+                                             const float* __restrict__ env_opt,
+                                             const float* __restrict__ prot_opt,
+                                             float* __restrict__ out_mask,
+                                             const float protect_thresh,
+                                             const float noise_floor,
+                                             const int W, const int H, const int r,
+                                             const int nsegs) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x; /* blockDim.x == kGdmStripW */
+    if (x >= W) return;
+    for (int seg = blockIdx.y; seg < nsegs; seg += gridDim.y) {
+        const int y_lo = seg * kGdmStripSeg;
+        int y_hi = y_lo + kGdmStripSeg; if (y_hi > H) y_hi = H;
+        long long sA = 0, sB = 0;
+        {
+            int y0 = y_lo - r; if (y0 < 0) y0 = 0;
+            int y1 = y_lo + r; if (y1 > H - 1) y1 = H - 1;
+            for (int y = y0; y <= y1; ++y) {
+                const int64_t t = static_cast<int64_t>(y) * W + x;
+                sA += __float2ll_rn(Ha[t] * kGdmQ28Scale);
+                sB += __float2ll_rn(Hb[t] * kGdmQ28Scale);
+            }
+        }
+        for (int y = y_lo; y < y_hi; ++y) {
+            int y0 = y - r; if (y0 < 0) y0 = 0;
+            int y1 = y + r; if (y1 > H - 1) y1 = H - 1;
+            const float inv = 1.0f / (static_cast<float>(y1 - y0 + 1) * kGdmQ28Scale);
+            const float ma = static_cast<float>(sA) * inv;
+            const float mb = static_cast<float>(sB) * inv;
+            const int64_t t = static_cast<int64_t>(y) * W + x;
+            const float L = pI[t]; /* guide kept alive in plane 0 — no base re-read */
+            float q = gdm_clamp01(ma * L + mb);
+            if (env_opt != nullptr) q *= gdm_clamp01(env_opt[t]);
+            if (prot_opt != nullptr) {
+                const float p_w = gdm_clamp01(prot_opt[t]);
+                if (p_w >= protect_thresh) q = 0.0f; /* fail-closed protect lock */
+                else q *= (1.0f - p_w);
+            }
+            if (q < noise_floor) q = 0.0f; /* fail-closed noise floor */
+            out_mask[t] = q;
+            if (y + 1 < y_hi) {
+                const int ye = y + 1 + r; /* entering row for y+1 */
+                if (ye < H) {
+                    const int64_t te = static_cast<int64_t>(ye) * W + x;
+                    sA += __float2ll_rn(Ha[te] * kGdmQ28Scale);
+                    sB += __float2ll_rn(Hb[te] * kGdmQ28Scale);
+                }
+                const int yl = y - r; /* leaving row for y+1 */
+                if (yl >= 0) {
+                    const int64_t tl = static_cast<int64_t>(yl) * W + x;
+                    sA -= __float2ll_rn(Ha[tl] * kGdmQ28Scale);
+                    sB -= __float2ll_rn(Hb[tl] * kGdmQ28Scale);
+                }
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* C ABI exports                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -515,76 +992,89 @@ static void gdm_launch_box_v_batch(const GdmBoxJob* jobs, int njobs,
     k_gdm_box_v_batch<<<vgrid, dim3(TX, 8), smem_v, stream>>>(j0, j1, j2, j3, njobs, W, H, r);
 }
 
-} /* namespace */
+/* ---- SoL launchers ---- */
 
-FDIT_API int32_t fdit_guided_diff_mask_f32(const float* d_base_rgb_hwc,
-                                           const float* d_edit_rgb_hwc,
-                                           const float* d_envelope_hw_opt,
-                                           const float* d_protect_hw_opt,
-                                           float* d_out_mask_hw,
-                                           float* d_workspace_f32,
-                                           size_t workspace_bytes,
-                                           int32_t width,
-                                           int32_t height,
-                                           const FditGuidedDiffMaskConfig* cfg,
-                                           cudaStream_t stream) {
-    /* ---- -1: required pointers ---- */
-    if (d_base_rgb_hwc == nullptr || d_edit_rgb_hwc == nullptr || d_out_mask_hw == nullptr ||
-        cfg == nullptr) {
-        return -1;
-    }
+static void gdm_launch_dilate_sol(const float* guide, const float* p_in,
+                                  float* tmp, float* p_out,
+                                  int W, int H, int r, cudaStream_t stream) {
+    constexpr int TX = 32, TY = 8;
+    const dim3 dgrid(static_cast<unsigned>((W + TX - 1) / TX),
+                     static_cast<unsigned>(((H + TY - 1) / TY) < 65535 ? ((H + TY - 1) / TY) : 65535));
+    const int SW = ((TX + 2 * r) < W) ? (TX + 2 * r) : W;
+    const size_t smem_h = 2u * TY * SW * sizeof(float);
+    k_gdm_dilate_h_sol<<<dgrid, dim3(TX, TY), smem_h, stream>>>(guide, p_in, tmp, W, H, r);
+    const int SH = ((TY + 2 * r) < H) ? (TY + 2 * r) : H;
+    const size_t smem_v = 2u * SH * TX * sizeof(float);
+    k_gdm_dilate_v_sol<<<dgrid, dim3(TX, TY), smem_v, stream>>>(guide, tmp, p_out, W, H, r);
+}
 
-    /* ---- -2: dimensions & overflow ---- */
-    if (width <= 0 || height <= 0) return -2;
-    const int64_t n = static_cast<int64_t>(width) * height;
-    if (static_cast<double>(n) > kGdmMaxPixels) return -2;
+static void gdm_launch_h4_sol(const float* sI, const float* sP,
+                              float* dst_I, float* dst_P, float* dst_II, float* dst_Ip,
+                              int W, int H, int r, cudaStream_t stream) {
+    constexpr int TJ = kGdmH4Tile;
+    constexpr int NT = kGdmH4Threads;
+    const int nchunks = (W + TJ - 1) / TJ;
+    const int64_t units = static_cast<int64_t>(H) * nchunks;
+    int blocks = static_cast<int>(units < static_cast<int64_t>(1 << 20)
+                                       ? units : static_cast<int64_t>(1 << 20));
+    if (blocks < 1) blocks = 1; /* grid-stride loop covers any excess */
+    const int SW = ((TJ + 2 * r) < W) ? (TJ + 2 * r) : W;
+    const size_t smem = static_cast<size_t>(SW) * 16u + static_cast<size_t>(NT) * 4u * 4u
+                      + 5u * 4u * 4u;
+    k_gdm_h4_sol<<<blocks, NT, smem, stream>>>(sI, sP, dst_I, dst_P, dst_II, dst_Ip,
+                                               W, H, r, SW);
+}
 
-    /* ---- -2: config finiteness & ranges ---- */
-    if (gdm_validate_cfg(cfg) != 0) return -2;
+static void gdm_launch_vab_sol(const float* mI, const float* mP,
+                               const float* mII, const float* mIp,
+                               float* out_a, float* out_b,
+                               int W, int H, int r, float guided_eps,
+                               cudaStream_t stream) {
+    const int nsegs = (H + kGdmStripSeg - 1) / kGdmStripSeg;
+    dim3 grid(static_cast<unsigned>((W + kGdmStripW - 1) / kGdmStripW),
+              static_cast<unsigned>(nsegs < 65535 ? nsegs : 65535));
+    k_gdm_vab_sol<<<grid, kGdmStripW, 0, stream>>>(mI, mP, mII, mIp, out_a, out_b,
+                                                   W, H, r, guided_eps, nsegs);
+}
 
-    /* ---- -2: misaligned device pointers ---- */
-    if (gdm_misaligned(d_base_rgb_hwc) || gdm_misaligned(d_edit_rgb_hwc) ||
-        gdm_misaligned(d_out_mask_hw) || gdm_misaligned(d_workspace_f32) ||
-        (d_envelope_hw_opt != nullptr && gdm_misaligned(d_envelope_hw_opt)) ||
-        (d_protect_hw_opt != nullptr && gdm_misaligned(d_protect_hw_opt))) {
-        return -2;
-    }
+static void gdm_launch_h2_sol(const float* src_a, const float* src_b,
+                              float* dst_Ha, float* dst_Hb,
+                              int W, int H, int r, cudaStream_t stream) {
+    constexpr int TJ = kGdmH4Tile;
+    constexpr int NT = kGdmH4Threads;
+    const int nchunks = (W + TJ - 1) / TJ;
+    const int64_t units = static_cast<int64_t>(H) * nchunks;
+    int blocks = static_cast<int>(units < static_cast<int64_t>(1 << 20)
+                                       ? units : static_cast<int64_t>(1 << 20));
+    if (blocks < 1) blocks = 1; /* grid-stride loop covers any excess */
+    const int SW = ((TJ + 2 * r) < W) ? (TJ + 2 * r) : W;
+    const size_t smem = static_cast<size_t>(SW) * 16u + static_cast<size_t>(NT) * 2u * 8u
+                      + 5u * 2u * 8u;
+    k_gdm_h2_sol<<<blocks, NT, smem, stream>>>(src_a, src_b, dst_Ha, dst_Hb, W, H, r, SW);
+}
 
-    /* ---- -2: workspace presence & size ---- */
-    const size_t required = fdit_guided_diff_mask_workspace_bytes(width, height);
-    if (d_workspace_f32 == nullptr || workspace_bytes < required) return -2;
+static void gdm_launch_v2fin_sol(const float* Ha, const float* Hb,
+                                 const float* pI,
+                                 const float* env_opt, const float* prot_opt,
+                                 float* out_mask,
+                                 float protect_thresh, float noise_floor,
+                                 int W, int H, int r, cudaStream_t stream) {
+    const int nsegs = (H + kGdmStripSeg - 1) / kGdmStripSeg;
+    dim3 grid(static_cast<unsigned>((W + kGdmStripW - 1) / kGdmStripW),
+              static_cast<unsigned>(nsegs < 65535 ? nsegs : 65535));
+    k_gdm_v2_finalize_sol<<<grid, kGdmStripW, 0, stream>>>(Ha, Hb, pI, env_opt, prot_opt,
+                                                           out_mask, protect_thresh,
+                                                           noise_floor, W, H, r, nsegs);
+}
 
-    /* ---- -2: output must not overlap any input or the workspace ---- */
-    const size_t rgb_bytes = static_cast<size_t>(n) * 3u * sizeof(float);
-    const size_t plane_bytes = static_cast<size_t>(n) * sizeof(float);
-    if (gdm_ranges_overlap(d_out_mask_hw, plane_bytes, d_base_rgb_hwc, rgb_bytes) ||
-        gdm_ranges_overlap(d_out_mask_hw, plane_bytes, d_edit_rgb_hwc, rgb_bytes) ||
-        (d_envelope_hw_opt != nullptr &&
-         gdm_ranges_overlap(d_out_mask_hw, plane_bytes, d_envelope_hw_opt, plane_bytes)) ||
-        (d_protect_hw_opt != nullptr &&
-         gdm_ranges_overlap(d_out_mask_hw, plane_bytes, d_protect_hw_opt, plane_bytes)) ||
-        gdm_ranges_overlap(d_out_mask_hw, plane_bytes, d_workspace_f32, required)) {
-        return -2;
-    }
-
-    /* ---- -2: workspace must not overlap any input plane either ---- */
-    if (gdm_ranges_overlap(d_workspace_f32, required, d_base_rgb_hwc, rgb_bytes) ||
-        gdm_ranges_overlap(d_workspace_f32, required, d_edit_rgb_hwc, rgb_bytes) ||
-        (d_envelope_hw_opt != nullptr &&
-         gdm_ranges_overlap(d_workspace_f32, required, d_envelope_hw_opt, plane_bytes)) ||
-        (d_protect_hw_opt != nullptr &&
-         gdm_ranges_overlap(d_workspace_f32, required, d_protect_hw_opt, plane_bytes))) {
-        return -2;
-    }
-
-    /* ---- workspace plane layout (7 planes): I, p, mean_I, mean_p, mean_II,
-     * mean_Ip, tmp. The fused H4/V4/H2/V2 schedule keeps every stage's
-     * read/write pointer sets pairwise disjoint across the 7 planes PLUS
-     * d_out_mask_hw used as transient scratch: finalize fully overwrites
-     * d_out_mask_hw at the end and recomputes the guide L from the base RGB
-     * (bit-identical op order to Pass 1), freeing the raw I/p planes for the
-     * fused means. Overlap validation above guarantees out never aliases any
-     * input or workspace plane. ---- */
+/* Verbatim legacy schedule (FD-W17f fused box pipeline): plane layout I/p/
+ * mean_I/mean_p/mean_II/mean_Ip/tmp with d_out_mask_hw as transient scratch
+ * and finalize recomputing the guide L from base RGB. */
+static int gdm_run_legacy(const float* d_base_rgb_hwc, const float* d_edit_rgb_hwc,
+                          const float* d_envelope_hw_opt, const float* d_protect_hw_opt,
+                          float* d_out_mask_hw, float* d_workspace_f32,
+                          const int64_t n, const int width, const int height,
+                          const FditGuidedDiffMaskConfig* cfg, cudaStream_t stream) {
     float* pI = d_workspace_f32;        /* raw L -> later mean_I (V4 output) */
     float* pp = pI + n;                 /* raw p -> later mean_p (V4 output) */
     float* pmI = pp + n;                /* h(I)   -> later mean_a (V2 output) */
@@ -664,4 +1154,143 @@ FDIT_API int32_t fdit_guided_diff_mask_f32(const float* d_base_rgb_hwc,
 
     if (cudaGetLastError() != cudaSuccess) return -3;
     return 0;
+}
+
+/* SoL schedule: exact 7 caller workspace planes (pI=0 kept ALIVE as the guide
+ * L through finalize — no base_rgb re-read, no sRGB/cbrt redo; pp=1 later
+ * hosts a; p2..p5 host the four horizontal means then H(a)/H(b); p6 hosts the
+ * dilation scratch then b). ZERO extra VRAM, ZERO cudaMalloc, CUDA-Graph safe,
+ * d_out_mask_hw NEVER used as scratch. Per-stage read/write sets are pairwise
+ * disjoint: dilate{0,1}->6 / dilate{0,6}->1 / h4{0,1}->2..5 / vab{2..5}->1,6 /
+ * h2{1,6}->2,3 / v2fin{0,2,3}->out. */
+static int gdm_run_sol(const float* d_base_rgb_hwc, const float* d_edit_rgb_hwc,
+                       const float* d_envelope_hw_opt, const float* d_protect_hw_opt,
+                       float* d_out_mask_hw, float* d_workspace_f32,
+                       const int64_t n, const int width, const int height,
+                       const FditGuidedDiffMaskConfig* cfg, cudaStream_t stream) {
+    float* pI = d_workspace_f32;         /* OKLab L — ALIVE through finalize */
+    float* pp = pI + n;                  /* raw p -> later a (vab output) */
+    float* pH_a = pp + n;                /* H(a) final / transient mean_I */
+    float* pH_b = pH_a + n;              /* H(b) final / transient mean_p */
+    float* pII = pH_b + n;               /* mean_II */
+    float* pIp = pII + n;                /* mean_Ip */
+    float* ptmp = pIp + n;               /* dilation scratch -> later b (vab output) */
+
+    const int blocks = static_cast<int>(gdm_grid_blocks(n));
+
+    /* Pass 1: OKLab deltaE -> smoothstep -> optional envelope (shared kernel;
+     * plane 0 keeps the guide L alive for finalize). */
+    k_gdm_oklab_diff<<<blocks, 256, 0, stream>>>(d_base_rgb_hwc, d_edit_rgb_hwc,
+                                                 d_envelope_hw_opt, pI, pp, width, height,
+                                                 cfg->input_is_linear, cfg->de_low, cfg->de_high);
+
+    /* Pass 2: optional SMEM-tiled edge-stopped dilation (bit-exact vs legacy;
+     * tmp plane hosts the H-pass output, V pass writes pp in place). */
+    if (cfg->dilate_radius > 0) {
+        gdm_launch_dilate_sol(pI /*guide*/, pp /*p_in*/, ptmp /*tmp*/, pp /*p_out in-place*/,
+                              width, height, cfg->dilate_radius, stream);
+    }
+
+    /* Pass 3a: ONE single-load chunk-2 prefix-scan H stage producing all four
+     * horizontal means into planes 2..5. */
+    gdm_launch_h4_sol(pI /*I*/, pp /*p*/, pH_a /*mean_I*/, pH_b /*mean_p*/,
+                      pII /*mean_II*/, pIp /*mean_Ip*/,
+                      width, height, cfg->guided_radius, stream);
+
+    /* Pass 3b: fused V4 box + coeffs — slides Q25 sums over planes 2..5 and
+     * stores a,b directly into planes 1 and 6 (ZERO separate coeffs launch). */
+    gdm_launch_vab_sol(pH_a, pH_b, pII, pIp, pp /*a*/, ptmp /*b*/,
+                       width, height, cfg->guided_radius, cfg->guided_eps, stream);
+
+    /* Pass 4a: ONE single-load chunk-2 int64 Q28 prefix-scan H stage writing
+     * clamped-window means H(a),H(b) into planes 2 and 3. */
+    gdm_launch_h2_sol(pp /*a*/, ptmp /*b*/, pH_a /*H(a)*/, pH_b /*H(b)*/,
+                      width, height, cfg->guided_radius, stream);
+
+    /* Pass 4b: fused V2 box + finalize — slides int64 Q28 sums over planes
+     * 2 and 3, reads the guide L from plane 0 (no base_rgb re-read) and
+     * writes d_out_mask_hw with fail-closed protect lock & noise floor. */
+    gdm_launch_v2fin_sol(pH_a /*H(a)*/, pH_b /*H(b)*/, pI /*guide L*/,
+                         d_envelope_hw_opt, d_protect_hw_opt, d_out_mask_hw,
+                         cfg->protect_thresh, cfg->noise_floor,
+                         width, height, cfg->guided_radius, stream);
+
+    if (cudaGetLastError() != cudaSuccess) return -3;
+    return 0;
+}
+
+} /* namespace */
+
+FDIT_API int32_t fdit_guided_diff_mask_f32(const float* d_base_rgb_hwc,
+                                           const float* d_edit_rgb_hwc,
+                                           const float* d_envelope_hw_opt,
+                                           const float* d_protect_hw_opt,
+                                           float* d_out_mask_hw,
+                                           float* d_workspace_f32,
+                                           size_t workspace_bytes,
+                                           int32_t width,
+                                           int32_t height,
+                                           const FditGuidedDiffMaskConfig* cfg,
+                                           cudaStream_t stream) {
+    /* ---- -1: required pointers ---- */
+    if (d_base_rgb_hwc == nullptr || d_edit_rgb_hwc == nullptr || d_out_mask_hw == nullptr ||
+        cfg == nullptr) {
+        return -1;
+    }
+
+    /* ---- -2: dimensions & overflow ---- */
+    if (width <= 0 || height <= 0) return -2;
+    const int64_t n = static_cast<int64_t>(width) * height;
+    if (static_cast<double>(n) > kGdmMaxPixels) return -2;
+
+    /* ---- -2: config finiteness & ranges ---- */
+    if (gdm_validate_cfg(cfg) != 0) return -2;
+
+    /* ---- -2: misaligned device pointers ---- */
+    if (gdm_misaligned(d_base_rgb_hwc) || gdm_misaligned(d_edit_rgb_hwc) ||
+        gdm_misaligned(d_out_mask_hw) || gdm_misaligned(d_workspace_f32) ||
+        (d_envelope_hw_opt != nullptr && gdm_misaligned(d_envelope_hw_opt)) ||
+        (d_protect_hw_opt != nullptr && gdm_misaligned(d_protect_hw_opt))) {
+        return -2;
+    }
+
+    /* ---- -2: workspace presence & size ---- */
+    const size_t required = fdit_guided_diff_mask_workspace_bytes(width, height);
+    if (d_workspace_f32 == nullptr || workspace_bytes < required) return -2;
+
+    /* ---- -2: output must not overlap any input or the workspace ---- */
+    const size_t rgb_bytes = static_cast<size_t>(n) * 3u * sizeof(float);
+    const size_t plane_bytes = static_cast<size_t>(n) * sizeof(float);
+    if (gdm_ranges_overlap(d_out_mask_hw, plane_bytes, d_base_rgb_hwc, rgb_bytes) ||
+        gdm_ranges_overlap(d_out_mask_hw, plane_bytes, d_edit_rgb_hwc, rgb_bytes) ||
+        (d_envelope_hw_opt != nullptr &&
+         gdm_ranges_overlap(d_out_mask_hw, plane_bytes, d_envelope_hw_opt, plane_bytes)) ||
+        (d_protect_hw_opt != nullptr &&
+         gdm_ranges_overlap(d_out_mask_hw, plane_bytes, d_protect_hw_opt, plane_bytes)) ||
+        gdm_ranges_overlap(d_out_mask_hw, plane_bytes, d_workspace_f32, required)) {
+        return -2;
+    }
+
+    /* ---- -2: workspace must not overlap any input plane either ---- */
+    if (gdm_ranges_overlap(d_workspace_f32, required, d_base_rgb_hwc, rgb_bytes) ||
+        gdm_ranges_overlap(d_workspace_f32, required, d_edit_rgb_hwc, rgb_bytes) ||
+        (d_envelope_hw_opt != nullptr &&
+         gdm_ranges_overlap(d_workspace_f32, required, d_envelope_hw_opt, plane_bytes)) ||
+        (d_protect_hw_opt != nullptr &&
+         gdm_ranges_overlap(d_workspace_f32, required, d_protect_hw_opt, plane_bytes))) {
+        return -2;
+    }
+
+    /* ---- runtime toggle: FDIT_GUIDED_DIFF_MASK_LEGACY == "1" runs the
+     * verbatim legacy path on EVERY call (never cached); anything else (or
+     * unset) takes the SoL default path. ---- */
+    const char* legacy_env = std::getenv("FDIT_GUIDED_DIFF_MASK_LEGACY");
+    const bool legacy = (legacy_env != nullptr && legacy_env[0] == '1');
+    return legacy
+        ? gdm_run_legacy(d_base_rgb_hwc, d_edit_rgb_hwc, d_envelope_hw_opt,
+                         d_protect_hw_opt, d_out_mask_hw, d_workspace_f32, n,
+                         width, height, cfg, stream)
+        : gdm_run_sol(d_base_rgb_hwc, d_edit_rgb_hwc, d_envelope_hw_opt,
+                      d_protect_hw_opt, d_out_mask_hw, d_workspace_f32, n,
+                      width, height, cfg, stream);
 }
