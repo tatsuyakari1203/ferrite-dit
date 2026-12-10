@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (385/385, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (388/388, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -62,7 +62,7 @@ fn ffi_source() -> String {
 }
 
 #[test]
-fn all_385_fdit_api_exports_are_bound_in_ffi_rs() {
+fn all_388_fdit_api_exports_are_bound_in_ffi_rs() {
     let dir = include_dir();
     let src = ffi_source();
     let mut total = 0usize;
@@ -87,17 +87,17 @@ fn all_385_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 385,
-        "expected exactly 385 FDIT_API fdit_* declarations across headers"
+        total, 388,
+        "expected exactly 388 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
 }
 
-/// FD-Q21-W7: every one of the 385 header-declared `FDIT_API` symbols must ALSO resolve live
+/// FD-Q21-W7: every one of the 388 header-declared `FDIT_API` symbols must ALSO resolve live
 /// against the built `libferrite_dit.so` (skips cleanly when the shared library is absent at
 /// every candidate path, e.g. on CI without a CUDA build).
 #[test]
-fn all_385_fdit_api_exports_resolve_live_against_shared_library() {
+fn all_388_fdit_api_exports_resolve_live_against_shared_library() {
     let dir = include_dir();
     let mut names: Vec<String> = Vec::new();
     for entry in fs::read_dir(&dir).expect("read cuda/include") {
@@ -111,8 +111,8 @@ fn all_385_fdit_api_exports_resolve_live_against_shared_library() {
     }
     assert_eq!(
         names.len(),
-        385,
-        "header scan must find exactly 385 exports"
+        388,
+        "header scan must find exactly 388 exports"
     );
 
     let candidates = [
@@ -612,10 +612,11 @@ fn wave_w16a_halo_3d_symbols_bound_with_zero_missing_and_zero_stale() {
 
 #[test]
 fn wave_w19_w24_q21_all_new_symbols_bound_exactly_once() {
-    // Waves FD-W19..W24 + FD-Q21 + FD-W25e + FD-W25g: every `FDIT_API fdit_*` declaration in the 29
+    // Waves FD-W19..W24 + FD-Q21 + FD-W25e + FD-W25g + FD-W31f: every `FDIT_API fdit_*` declaration in the 30
     // newly-wired headers (incl. the FD-Q21-W5d fdit_qwen21_tokenizer.h group, the
-    // FD-W25e fdit_skin_blotch_v8.h / fdit_roi_chain_lock.h pair, and the FD-W25g
-    // fdit_lens_match.h pair) plus the fdit_halo_3d.h
+    // FD-W25e fdit_skin_blotch_v8.h / fdit_roi_chain_lock.h pair, the FD-W25g
+    // fdit_lens_match.h pair, and the FD-W31f fdit_u8_f32_bridge.h trio)
+    // plus the fdit_halo_3d.h
     // cranial-axis extension must appear as a `b"name\0"` needle in src/ffi.rs exactly once
     // (no missing, no stale/duplicate bindings).
     let src = ffi_source();
@@ -642,6 +643,7 @@ fn wave_w19_w24_q21_all_new_symbols_bound_exactly_once() {
         "fdit_skin_harmonize.h",
         "fdit_skin_retouch.h",
         "fdit_tone_curve.h",
+        "fdit_u8_f32_bridge.h",
         "fdit_white_balance.h",
         "fdit_qwen21_vae.h",
         "fdit_qwen21_dit.h",
@@ -666,11 +668,12 @@ fn wave_w19_w24_q21_all_new_symbols_bound_exactly_once() {
         }
     }
     assert_eq!(
-        checked, 88,
-        "expected exactly 88 FDIT_API declarations across the Wave-19..24 + FD-Q21 + FD-W25e + \
-         FD-W25g headers (incl. the FD-Q21-W7 fdit_qwen21_pipeline_run_batch_f32 export, the five \
-         Wave FD-W25e fdit_skin_blotch_v8_* / fdit_roi_chain_lock_* exports, and the two \
-         Wave FD-W25g fdit_lens_match_* exports)"
+        checked, 91,
+        "expected exactly 91 FDIT_API declarations across the Wave-19..24 + FD-Q21 + FD-W25e + \
+         FD-W25g + FD-W31f headers (incl. the FD-Q21-W7 fdit_qwen21_pipeline_run_batch_f32 export, \
+         the five Wave FD-W25e fdit_skin_blotch_v8_* / fdit_roi_chain_lock_* exports, the two \
+         Wave FD-W25g fdit_lens_match_* exports, and the three Wave FD-W31f \
+         fdit_u8_to_f32_div255 / fdit_f32_to_u8_rint_clip / fdit_u8_mask_gt0_to_f32 exports)"
     );
 }
 

@@ -6192,6 +6192,10 @@ pub struct PhotoColorOpticsSymbols {
         *const FditLensMatchConfig,
         CudaStream,
     ) -> i32,
+    // fdit_u8_f32_bridge.h (Wave FD-W31f)
+    pub u8_to_f32_div255: unsafe extern "C" fn(*const u8, *mut f32, u64, CudaStream) -> i32,
+    pub f32_to_u8_rint_clip: unsafe extern "C" fn(*const f32, *mut u8, u64, CudaStream) -> i32,
+    pub u8_mask_gt0_to_f32: unsafe extern "C" fn(*const u8, *mut f32, u64, CudaStream) -> i32,
 }
 
 unsafe fn probe_photo_color_optics(lib: &Library) -> Option<PhotoColorOpticsSymbols> {
@@ -6269,6 +6273,9 @@ unsafe fn probe_photo_color_optics(lib: &Library) -> Option<PhotoColorOpticsSymb
             roi_protect_mask_f32: load_sym(lib, b"fdit_roi_protect_mask_f32\0")?,
             lens_match_default_config: load_sym(lib, b"fdit_lens_match_default_config\0")?,
             lens_match_apply_rgb_f32: load_sym(lib, b"fdit_lens_match_apply_rgb_f32\0")?,
+            u8_to_f32_div255: load_sym(lib, b"fdit_u8_to_f32_div255\0")?,
+            f32_to_u8_rint_clip: load_sym(lib, b"fdit_f32_to_u8_rint_clip\0")?,
+            u8_mask_gt0_to_f32: load_sym(lib, b"fdit_u8_mask_gt0_to_f32\0")?,
         })
     }
 }

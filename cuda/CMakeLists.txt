@@ -70,6 +70,7 @@ add_library(ferrite_dit SHARED
   src/fdit_normal_masks.cu
   src/fdit_optical_sculpt.cu
   src/fdit_lens_match.cu
+  src/fdit_u8_f32_bridge.cu
   src/fdit_roi_chain_lock.cu
   src/fdit_skin_blotch_v8.cu
   src/fdit_output_sharpen.cu
@@ -342,6 +343,8 @@ fdit_add_cuda_test(test_qwen21_fun_ctrl    tests/test_qwen21_fun_ctrl.cpp)
 fdit_add_cuda_test(test_qwen3vl_te         tests/test_qwen3vl_te.cpp)
 fdit_add_cuda_test(test_qwen21_pipeline    tests/test_qwen21_pipeline.cpp)
 fdit_add_cuda_test(test_qwen21_tokenizer   tests/test_qwen21_tokenizer.cpp)
+# Wave FD-W31f zero-workspace CUDA-Graph-safe uint8 <-> float32 bridge test.
+fdit_add_cuda_test(test_u8_f32_bridge      tests/test_u8_f32_bridge.cpp)
 # Mirror the tokenizer unit test at the top level of the build tree so runtime gates can
 # execute <build>/test_qwen21_tokenizer directly; libferrite_dit.so is mirrored there too,
 # so BUILD_RPATH "$ORIGIN" keeps resolving the shared library (FD-Q21-W5d).
@@ -363,7 +366,7 @@ if(UNIX)
     test_local_tonemap test_normal_masks test_optical_sculpt test_output_sharpen
     test_skin_harmonize test_skin_retouch test_tone_curve test_white_balance
     test_qwen21_vae test_qwen21_dit test_qwen21_fun_ctrl test_qwen3vl_te
-    test_qwen21_pipeline test_qwen21_tokenizer)
+    test_qwen21_pipeline test_qwen21_tokenizer test_u8_f32_bridge)
   set_target_properties(${FDIT_TEST_TARGETS} PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()
 
