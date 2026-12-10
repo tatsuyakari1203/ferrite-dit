@@ -328,6 +328,9 @@ pub struct RecipeImportRequest {
 pub enum ExportFormat {
     Png8,
     Jpg95,
+    /// Maximum-quality HQ JPEG at quality 100 (Wave FD-S2).
+    #[serde(rename = "jpg100")]
+    Jpg100,
     Exr16,
     RecipeJson,
 }
@@ -982,6 +985,13 @@ impl StudioService {
             });
         };
 
+        // Resolve the selected model's architecture for native branch routing (Wave FD-S2).
+        let model_arch = st
+            .models
+            .iter()
+            .find(|m| m.id == recipe.model)
+            .map_or_else(String::new, |m| m.arch.clone());
+
         let ServiceState {
             engine,
             gpu_session,
@@ -1018,6 +1028,104 @@ impl StudioService {
                 Some(tokenizer),
                 seq,
             );
+        }
+
+        // ---- Qwen-Image-2.1 routing: native FD-Q21 zero-Python E2E pipeline (Wave FD-S2) --------
+        if recipe.model == "qwen-image-2.1" || model_arch == "qwen21" {
+            // Smart VRAM auto-eviction: free every resident FLUX / Z-Image / MoGe2 / BEN3 handle so
+            // the Qwen-Image-2.1 stack never co-resides on 12-16 GB GPUs.
+            gpu_session.unload_all(engine);
+            // Fail closed when any required Qwen-Image-2.1 asset is unregistered / unresolvable.
+            let vae_path = aux_paths
+                .resolve_qwen21_vae()
+                .ok_or_else(|| ServiceError::MissingAsset("qwen-image-2.1 VAE checkpoint".to_string()))?;
+            let te_path = aux_paths
+                .resolve_qwen21_te()
+                .ok_or_else(|| {
+                    ServiceError::MissingAsset("qwen-image-2.1 text encoder checkpoint".to_string())
+                })?;
+            let tokenizer_dir = aux_paths.resolve_qwen21_tokenizer().ok_or_else(|| {
+                ServiceError::MissingAsset("qwen-image-2.1 tokenizer directory".to_string())
+            })?;
+            let fun_ctrl_path = aux_paths.resolve_qwen21_fun_ctrl();
+            let ctrl_strength = f32::from(fun_ctrl_path.is_some());
+            let paths = Qwen21ModelPaths {
+                dit: std::path::PathBuf::from(&dit_path),
+                te: std::path::PathBuf::from(&te_path),
+                vae: std::path::PathBuf::from(&vae_path),
+                lora: None,
+                fun_ctrl: fun_ctrl_path.map(std::path::PathBuf::from),
+                tokenizer_dir: std::path::PathBuf::from(&tokenizer_dir),
+            };
+            // Pipeline dims must be non-zero multiples of 16; round down defensively.
+            let width = (recipe.width / 16) * 16;
+            let height = (recipe.height / 16) * 16;
+            if width == 0 || height == 0 {
+                return Err(ServiceError::InvalidRequest(
+                    "qwen-image-2.1 output dims must be at least 16x16".into(),
+                ));
+            }
+            let params = Qwen21RunParams {
+                width,
+                height,
+                num_steps: i32::try_from(recipe.steps.clamp(1, 100))
+                    .map_err(|_| ServiceError::InvalidRequest("steps overflow".to_string()))?,
+                out_channels: 3,
+                cfg_scale: 1.0,
+                shift: 3.0,
+                lora_strength: 0.0,
+                ctrl_strength,
+                seed: recipe.seed,
+                use_prefix_cache: false,
+                vae_tile_size_px: 0,
+                is_turbo: true,
+            };
+            let uncond_opt = (!recipe.negative_prompt.is_empty())
+                .then_some(recipe.negative_prompt.as_str());
+            let started = Instant::now();
+            let linear = run_qwen21_pipeline_rgb_f32(
+                engine,
+                &paths,
+                &params,
+                &recipe.prompt,
+                uncond_opt,
+                &[],
+                None,
+            )
+            .map_err(ServiceError::Engine)?;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let rgb8 = shot_store::f32_linear_to_srgb_rgb8(&linear, width, height)
+                .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+            let sha256 = crate::shot_store::sha256_hex(&rgb8);
+            let preview_png_b64 = pipeline::preview_png_b64(&rgb8, width, height)?;
+            let shot = StoredShot::new(
+                shot_id.clone(),
+                width,
+                height,
+                Some(linear.clone()),
+                rgb8.clone(),
+                recipe.clone(),
+                pipeline::now_unix_ms(),
+            );
+            shot_store.insert(shot);
+            return Ok(GenerateResponse {
+                id: shot_id,
+                engine_mode: caps.engine_mode,
+                prompt_cache_hit: false,
+                elapsed_ms: Some(elapsed_ms),
+                te_elapsed_ms: None,
+                recipe,
+                darkroom,
+                prompt_cache: prompt_cache.stats(),
+                message: format!(
+                    "Live CUDA Qwen-Image-2.1 pipeline complete in {:.1} ms.",
+                    elapsed_ms
+                ),
+                preview_png_b64: Some(preview_png_b64),
+                width: Some(width),
+                height: Some(height),
+                sha256: Some(sha256),
+            })
         }
 
         // ---- Z-Image Turbo routing: native fdit_zimage S3-DiT branch (Wave FD-W7b) -------------
@@ -1261,7 +1369,7 @@ impl StudioService {
         };
 
         match req.format {
-            ExportFormat::Png8 | ExportFormat::Jpg95 => {
+            ExportFormat::Png8 | ExportFormat::Jpg95 | ExportFormat::Jpg100 => {
                 let Some(shot) = shot else {
                     return Ok(finish(
                         false,
@@ -1285,14 +1393,14 @@ impl StudioService {
                 } else {
                     shot.preview_rgb8.clone()
                 };
-                if req.format == ExportFormat::Jpg95 {
-                    // Real JPEG at quality 95 (not the image crate's default 75). The maximum-quality
-                    // HQ Q=100 path lives in `shot_store::encode_jpeg_rgb8_quality` (FD-S2 will wire
-                    // an `ExportFormat::Jpg100` variant together with the ferrite-server match arm).
+                if req.format == ExportFormat::Jpg95 || req.format == ExportFormat::Jpg100 {
+                    // Real JPEG at quality 95 (not the image crate's default 75); `Jpg100` is the
+                    // maximum-quality HQ Q=100 path (Wave FD-S2).
                     use image::codecs::jpeg::JpegEncoder;
+                    let quality = if req.format == ExportFormat::Jpg100 { 100 } else { 95 };
                     let file = std::fs::File::create(Path::new(&req.out_path))
                         .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
-                    let mut enc = JpegEncoder::new_with_quality(file, 95);
+                    let mut enc = JpegEncoder::new_with_quality(file, quality);
                     enc.encode(
                         &rgb8,
                         shot.width,
@@ -1552,6 +1660,7 @@ impl StudioService {
             shot_store,
             models,
             aux_paths,
+            gpu_session,
             ..
         } = &mut *st;
         // Only the dedicated SeedVR2 preset checkpoint is accepted (no any-model fallback).
@@ -1560,6 +1669,9 @@ impl StudioService {
             .find(|m| m.id == "seedvr2-7b-sharp")
             .and_then(|m| m.local_path.as_deref());
         let vae_path = aux_paths.seedvr2_vae_path.as_deref();
+        // Smart VRAM auto-eviction: free every resident FLUX / Z-Image / MoGe2 / BEN3 handle so the
+        // standalone SeedVR2 C ABI pipeline never co-resides on 12-16 GB GPUs.
+        gpu_session.unload_all(engine);
         pipeline::upscale_seedvr2(engine, shot_store, req, dit_path, vae_path, seq)
     }
 
@@ -1576,6 +1688,7 @@ impl StudioService {
             shot_store,
             models,
             aux_paths,
+            gpu_session,
             ..
         } = &mut *st;
         // Only the dedicated SeedVR2 preset checkpoint is accepted (no any-model fallback).
@@ -1584,6 +1697,9 @@ impl StudioService {
             .find(|m| m.id == "seedvr2-7b-sharp")
             .and_then(|m| m.local_path.as_deref());
         let vae_path = aux_paths.seedvr2_vae_path.as_deref();
+        // Smart VRAM auto-eviction: free every resident FLUX / Z-Image / MoGe2 / BEN3 handle so the
+        // standalone SeedVR2 C ABI pipeline never co-resides on 12-16 GB GPUs.
+        gpu_session.unload_all(engine);
         pipeline::upscale_seedvr2_opt(engine, shot_store, req, dit_path, vae_path, seq)
     }
 
@@ -1602,6 +1718,7 @@ impl StudioService {
             models,
             aux_paths,
             tokenizer,
+            gpu_session,
             ..
         } = &mut *st;
         let dit_path = models
@@ -1610,6 +1727,8 @@ impl StudioService {
             .and_then(|m| m.local_path.as_deref());
         let vae_path = aux_paths.minimax_vae_path.as_deref();
         let te_path = aux_paths.resolve_te();
+        // Smart VRAM auto-eviction: free every resident handle before the standalone H3 C ABI run.
+        gpu_session.unload_all(engine);
         pipeline::generate_minimax_h3(
             engine,
             shot_store,
@@ -1771,16 +1890,16 @@ impl StudioService {
         self.import_photo_bytes(&bytes, &filename)
     }
 
-    /// Render a stored shot through the full Pro Color Grade chain (optional Darkroom pre-pass in
-    /// linear space) into encoded preview bytes + live 256-bin histogram + stage trace. Offline engine
-    /// falls back to the honest pure-CPU approximation marked [`EngineMode::Offline`].
-    pub fn render_pro_grade_bytes(
+    /// Core Pro Color Grade render pass shared by [`StudioService::render_pro_grade_bytes`] and
+    /// [`StudioService::render_pro_grade_to_file`]: grades the stored shot's raw linear RGB (optional
+    /// Darkroom pre-pass) and returns graded sRGB u8 pixels plus full telemetry. Offline engine falls
+    /// back to the honest pure-CPU approximation marked [`EngineMode::Offline`].
+    fn render_pro_grade_core(
         &self,
         shot_id: &str,
         grade: &ProColorGrade,
         darkroom: Option<&DarkroomPreviewRequest>,
-        format: PreviewFormat,
-    ) -> Result<ProGradeRenderResponse, ServiceError> {
+    ) -> Result<ProGradeCoreOutput, ServiceError> {
         grade.validate()?;
         let mut st = self.state.lock().expect("studio state poisoned");
         let shot = st
@@ -1860,7 +1979,29 @@ impl StudioService {
         let rgb8 = shot_store::f32_linear_to_srgb_rgb8(&graded_linear, shot.width, shot.height)
             .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
         let histogram = crate::color_grade::compute_rgb_histogram(&rgb8);
-        let bytes = encode_preview(&rgb8, shot.width, shot.height, format)?;
+        Ok(ProGradeCoreOutput {
+            rgb8,
+            width: shot.width,
+            height: shot.height,
+            elapsed_ms,
+            engine_mode,
+            histogram,
+            stages_run,
+        })
+    }
+
+    /// Render a stored shot through the full Pro Color Grade chain (optional Darkroom pre-pass in
+    /// linear space) into encoded preview bytes + live 256-bin histogram + stage trace. Offline engine
+    /// falls back to the honest pure-CPU approximation marked [`EngineMode::Offline`].
+    pub fn render_pro_grade_bytes(
+        &self,
+        shot_id: &str,
+        grade: &ProColorGrade,
+        darkroom: Option<&DarkroomPreviewRequest>,
+        format: PreviewFormat,
+    ) -> Result<ProGradeRenderResponse, ServiceError> {
+        let core = self.render_pro_grade_core(shot_id, grade, darkroom)?;
+        let bytes = encode_preview(&core.rgb8, core.width, core.height, format)?;
         let content_type = match format {
             PreviewFormat::Png => "image/png",
             PreviewFormat::Jpeg => "image/jpeg",
@@ -1869,12 +2010,61 @@ impl StudioService {
         Ok(ProGradeRenderResponse {
             bytes,
             content_type,
-            width: shot.width,
-            height: shot.height,
-            elapsed_ms,
-            engine_mode,
-            histogram,
-            stages_run,
+            width: core.width,
+            height: core.height,
+            elapsed_ms: core.elapsed_ms,
+            engine_mode: core.engine_mode,
+            histogram: core.histogram,
+            stages_run: core.stages_run,
+        })
+    }
+
+    /// Wave FD-S2 batch-export helper: render a stored shot through the full Pro Color Grade chain and
+    /// write the encoded image to `out_path` in the requested [`ExportFormat`] (PNG / JPEG Q95 / JPEG
+    /// Q100). Returns the same telemetry payload as [`render_pro_grade_bytes`]. Fail-closed on invalid
+    /// grades / missing shots — never panics.
+    pub fn render_pro_grade_to_file(
+        &self,
+        shot_id: &str,
+        grade: &ProColorGrade,
+        darkroom: Option<&DarkroomPreviewRequest>,
+        format: ExportFormat,
+        out_path: &Path,
+    ) -> Result<ProGradeRenderResponse, ServiceError> {
+        let core = self.render_pro_grade_core(shot_id, grade, darkroom)?;
+        let (bytes, content_type) = match format {
+            ExportFormat::Png8 => (
+                encode_preview(&core.rgb8, core.width, core.height, PreviewFormat::Png)?,
+                "image/png",
+            ),
+            ExportFormat::Jpg95 => (
+                shot_store::encode_jpeg_rgb8(&core.rgb8, core.width, core.height, 95)
+                    .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?,
+                "image/jpeg",
+            ),
+            ExportFormat::Jpg100 => (
+                shot_store::encode_jpeg_rgb8_quality(&core.rgb8, core.width, core.height, 100)
+                    .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?,
+                "image/jpeg",
+            ),
+            ExportFormat::Exr16 | ExportFormat::RecipeJson => {
+                return Err(ServiceError::InvalidRequest(format!(
+                    "batch export format {format:?} is not an image format"
+                )))
+            }
+        };
+        std::fs::write(out_path, &bytes).map_err(|e| {
+            ServiceError::InvalidRequest(format!("write {}: {e}", out_path.display()))
+        })?;
+        Ok(ProGradeRenderResponse {
+            bytes,
+            content_type,
+            width: core.width,
+            height: core.height,
+            elapsed_ms: core.elapsed_ms,
+            engine_mode: core.engine_mode,
+            histogram: core.histogram,
+            stages_run: core.stages_run,
         })
     }
 
@@ -1992,6 +2182,17 @@ impl StudioService {
             models: st.models.clone(),
         })
     }
+}
+
+/// Graded sRGB pixels + telemetry produced by [`StudioService::render_pro_grade_core`].
+struct ProGradeCoreOutput {
+    rgb8: Vec<u8>,
+    width: u32,
+    height: u32,
+    elapsed_ms: f64,
+    engine_mode: EngineMode,
+    histogram: crate::color_grade::RgbHistogram256,
+    stages_run: Vec<String>,
 }
 
 /// Build a [`DarkroomParamsDto`] for a recipe (used by the MiniMax H3 response path).

@@ -26,9 +26,10 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use ferrite_studio_core::pipeline::{
-    Ben3MattingRequest, DepthBokehRequest, DepthEstimateRequest, SeedVr2UpscaleOptRequest,
-    depth_stats, normalize_depth_to_rgb8,
+    AuxPathsPatch, Ben3MattingRequest, DepthBokehRequest, DepthEstimateRequest,
+    SeedVr2UpscaleOptRequest, depth_stats, normalize_depth_to_rgb8,
 };
+use ferrite_studio_core::color_grade::{ProColorGrade, compute_rgb_histogram};
 use ferrite_studio_core::shot_store::{
     decode_image_rgb8, encode_jpeg_rgb8, encode_png_rgb8, encode_webp_rgb8,
 };
@@ -192,6 +193,16 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/darkroom/render", post(darkroom_render))
         .route("/v1/shots", get(list_shots))
         .route("/v1/shots/{id}/image", get(shot_image))
+        // Wave FD-S2: photo import + live histogram + Pro Color Grade + auto balance + model scan
+        // + aux paths + batch export
+        .route("/v1/shots/import", post(shots_import))
+        .route("/v1/shots/{id}/histogram", get(shot_histogram))
+        .route("/v1/darkroom/grade", post(darkroom_grade))
+        .route("/v1/darkroom/grade-json", post(darkroom_grade_json))
+        .route("/v1/darkroom/auto-balance", post(darkroom_auto_balance))
+        .route("/v1/models/scan", post(models_scan))
+        .route("/v1/models/aux", get(models_aux_get).post(models_aux_post))
+        .route("/v1/batch/export", post(batch_export))
         // Wave FD-W10c2: MoGe-2 metric depth estimate + physical optical bokeh
         .route("/v1/depth/estimate", post(depth_estimate))
         .route("/v1/depth/bokeh", post(depth_bokeh))
@@ -221,6 +232,15 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/recipe/export", post(recipe_export))
         .route("/api/recipe/import", post(recipe_import))
         .route("/api/export", post(export_image_api))
+        // Wave FD-S2 /api/* aliases for the new Studio Server v2 surface.
+        .route("/api/shots/import", post(shots_import))
+        .route("/api/shots/{id}/histogram", get(shot_histogram))
+        .route("/api/darkroom/grade", post(darkroom_grade))
+        .route("/api/darkroom/grade-json", post(darkroom_grade_json))
+        .route("/api/darkroom/auto-balance", post(darkroom_auto_balance))
+        .route("/api/models/scan", post(models_scan))
+        .route("/api/models/aux", get(models_aux_get).post(models_aux_post))
+        .route("/api/batch/export", post(batch_export))
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&state),
             require_auth,
@@ -252,6 +272,8 @@ fn cors_layer_config(state: &Arc<ServerState>) -> tower_http::cors::CorsLayer {
         // Browsers must be able to read these on cross-origin GETs (darkroom timing + downloads).
         .expose_headers([
             axum::http::HeaderName::from_static("x-darkroom-ms"),
+            axum::http::HeaderName::from_static("x-engine-mode"),
+            axum::http::HeaderName::from_static("x-stages-run"),
             axum::http::HeaderName::from_static("content-disposition"),
         ]);
     if config.cors_origins.is_empty() {
@@ -1892,6 +1914,331 @@ async fn shot_image(
 }
 
 // ---------------------------------------------------------------------------
+// Wave FD-S2: photo import / Pro Color Grade / auto balance / histogram / scan / aux / batch export
+// ---------------------------------------------------------------------------
+
+/// Map a Pro Color Grade [`ServiceError`] onto HTTP semantics: client mistakes are 400s, a missing
+/// shot / asset is 404, an offline engine is an honest 503.
+fn map_grade_error(e: ServiceError) -> ApiError {
+    match e {
+        ServiceError::InvalidRequest(m) => ApiError::BadRequest(m),
+        ServiceError::Recipe(e) => ApiError::BadRequest(e.to_string()),
+        ServiceError::MissingAsset(m) => ApiError::NotFound(m),
+        ServiceError::Engine(m) => ApiError::ServiceUnavailable(m),
+        other => ApiError::Internal(other.to_string()),
+    }
+}
+
+/// Lowercase wire form of an [`EngineMode`](ferrite_studio_core::ffi::EngineMode) for the
+/// `X-Engine-Mode` response header.
+fn engine_mode_header(mode: ferrite_studio_core::ffi::EngineMode) -> &'static str {
+    match mode {
+        ferrite_studio_core::ffi::EngineMode::Cuda => "cuda",
+        ferrite_studio_core::ffi::EngineMode::Offline => "offline",
+    }
+}
+
+/// `POST /v1/shots/import`: multipart `file` upload OR JSON `{ "path": ... }` (traversal-guarded).
+async fn shots_import(
+    State(state): State<Arc<ServerState>>,
+    req: Request<axum::body::Body>,
+) -> ApiResult<Json<ferrite_studio_core::raw_import::ImportPhotoResponse>> {
+    let st = Arc::clone(&state);
+    let (parts, body) = req.into_parts();
+    let content_type = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if content_type.starts_with("multipart/form-data") {
+        let mut mp = <Multipart as FromRequest<()>>::from_request(
+            Request::from_parts(parts, body),
+            &(),
+        )
+        .await
+        .map_err(|e| ApiError::BadRequest(e.body_text()))?;
+        let mut found: Option<(String, Vec<u8>)> = None;
+        while let Some(field) = mp
+            .next_field()
+            .await
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?
+        {
+            if field.name() == Some("file") {
+                let filename = field.file_name().unwrap_or("upload.bin").to_string();
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| ApiError::BadRequest(e.to_string()))?
+                    .to_vec();
+                found = Some((filename, bytes));
+            }
+        }
+        let (filename, bytes) =
+            found.ok_or_else(|| ApiError::BadRequest("missing multipart field 'file'".into()))?;
+        let resp = tokio::task::spawn_blocking(move || {
+            st.service.import_photo_bytes(&bytes, &filename)
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?
+        .map_err(map_grade_error)?;
+        Ok(Json(resp))
+    } else {
+        let raw = axum::body::to_bytes(body, st.config.max_upload_bytes)
+            .await
+            .map_err(|_| ApiError::PayloadTooLarge)?;
+        let value: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|e| ApiError::BadRequest(format!("invalid JSON body: {e}")))?;
+        let path = value
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                ApiError::BadRequest("JSON import requires a 'path' string".to_string())
+            })?;
+        reject_parent_dir("path", path)?;
+        let file_path = PathBuf::from(path);
+        let resp = tokio::task::spawn_blocking(move || st.service.import_photo_path(&file_path))
+            .await
+            .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?
+            .map_err(map_grade_error)?;
+        Ok(Json(resp))
+    }
+}
+
+/// `POST /v1/darkroom/grade` / `POST /v1/darkroom/grade-json` body.
+#[derive(Deserialize)]
+struct DarkroomGradeBody {
+    shot_id: String,
+    grade: ProColorGrade,
+    #[serde(default)]
+    darkroom: Option<DarkroomPreviewRequest>,
+    #[serde(default)]
+    format: Option<PreviewFormat>,
+}
+
+/// Run the full Pro Color Grade render pass for a grade body on a blocking worker. The body is
+/// parsed from raw JSON so ANY malformed payload (including non-finite grade values) fails closed
+/// with a 400 instead of an extractor rejection.
+async fn run_grade_render(
+    state: &Arc<ServerState>,
+    raw: serde_json::Value,
+) -> Result<ferrite_studio_core::color_grade::ProGradeRenderResponse, ApiError> {
+    let body: DarkroomGradeBody = serde_json::from_value(raw)
+        .map_err(|e| ApiError::BadRequest(format!("invalid grade body: {e}")))?;
+    let format = body.format.unwrap_or(PreviewFormat::Png);
+    let st = Arc::clone(state);
+    let shot_id = body.shot_id.clone();
+    let grade = body.grade;
+    let darkroom = body.darkroom;
+    tokio::task::spawn_blocking(move || {
+        st.service
+            .render_pro_grade_bytes(&shot_id, &grade, darkroom.as_ref(), format)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?
+    .map_err(map_grade_error)
+}
+
+/// `POST /v1/darkroom/grade`: full Pro Color Grade render to binary image + telemetry headers.
+async fn darkroom_grade(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<serde_json::Value>,
+) -> ApiResult<Response> {
+    let resp = run_grade_render(&state, body).await?;
+    let stages_run = resp.stages_run.join(",");
+    Ok((
+        [(header::CONTENT_TYPE, resp.content_type)],
+        [
+            ("X-Darkroom-Ms", format!("{:.3}", resp.elapsed_ms)),
+            ("X-Engine-Mode", engine_mode_header(resp.engine_mode).to_string()),
+            ("X-Stages-Run", stages_run),
+        ],
+        resp.bytes,
+    )
+        .into_response())
+}
+
+/// `POST /v1/darkroom/grade-json`: same Pro Color Grade render as JSON with base64 image payload.
+async fn darkroom_grade_json(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let resp = run_grade_render(&state, body).await?;
+    use base64::Engine as _;
+    let image_b64 = base64::engine::general_purpose::STANDARD.encode(&resp.bytes);
+    Ok(Json(serde_json::json!({
+        "content_type": resp.content_type,
+        "width": resp.width,
+        "height": resp.height,
+        "elapsed_ms": resp.elapsed_ms,
+        "engine_mode": resp.engine_mode,
+        "histogram": resp.histogram,
+        "stages_run": resp.stages_run,
+        "image_b64": image_b64,
+    })))
+}
+
+/// `POST /v1/darkroom/auto-balance`: 1-click GPU Auto Balance solve (honest 503 when offline).
+#[derive(Deserialize)]
+struct AutoBalanceBody {
+    shot_id: String,
+}
+
+async fn darkroom_auto_balance(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<AutoBalanceBody>,
+) -> ApiResult<Json<ferrite_studio_core::color_grade::AutoBalanceResult>> {
+    let st = Arc::clone(&state);
+    let shot_id = body.shot_id.clone();
+    let resp = tokio::task::spawn_blocking(move || st.service.auto_balance_shot(&shot_id))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?
+        .map_err(map_depth_error)?;
+    Ok(Json(resp))
+}
+
+/// `GET /v1/shots/{id}/histogram`: live 256-bin RGB histogram of a stored shot (404 when missing).
+async fn shot_histogram(
+    State(state): State<Arc<ServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<ferrite_studio_core::color_grade::RgbHistogram256>> {
+    let st = Arc::clone(&state);
+    let hist = tokio::task::spawn_blocking(move || {
+        let shot = st.service.get_shot(&id).ok_or_else(|| ApiError::NotFound(id.clone()))?;
+        Ok::<_, ApiError>(compute_rgb_histogram(&shot.preview_rgb8))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(Json(hist))
+}
+
+/// `POST /v1/models/scan`: bounded model-directory auto-scan with traversal guard.
+#[derive(Deserialize)]
+struct ModelsScanBody {
+    dir: String,
+}
+
+async fn models_scan(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<ModelsScanBody>,
+) -> ApiResult<Json<ferrite_studio_core::ScanModelsResponse>> {
+    reject_parent_dir("dir", &body.dir)?;
+    let dir = PathBuf::from(&body.dir);
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || st.service.scan_models_dir(&dir))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?
+        .map_err(map_grade_error)?;
+    Ok(Json(resp))
+}
+
+/// `GET /v1/models/aux`: snapshot of the registered auxiliary asset paths.
+async fn models_aux_get(
+    State(state): State<Arc<ServerState>>,
+) -> ApiResult<Json<ferrite_studio_core::pipeline::AuxPaths>> {
+    let st = Arc::clone(&state);
+    let paths = tokio::task::spawn_blocking(move || st.service.aux_paths())
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+    Ok(Json(paths))
+}
+
+/// `POST /v1/models/aux`: patch the auxiliary asset paths; returns the merged [`AuxPaths`].
+async fn models_aux_post(
+    State(state): State<Arc<ServerState>>,
+    Json(patch): Json<AuxPathsPatch>,
+) -> ApiResult<Json<ferrite_studio_core::pipeline::AuxPaths>> {
+    let st = Arc::clone(&state);
+    let paths = tokio::task::spawn_blocking(move || st.service.register_aux_paths(patch))
+        .await
+        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?;
+    Ok(Json(paths))
+}
+
+/// Maximum number of items accepted by one `POST /v1/batch/export` call.
+pub const BATCH_EXPORT_MAX_ITEMS: usize = 256;
+
+/// One batch-export job: grade + encode a stored shot into `out_path`.
+#[derive(Deserialize)]
+struct BatchExportItem {
+    shot_id: String,
+    out_path: String,
+    format: ExportFormat,
+    #[serde(default)]
+    grade: ProColorGrade,
+    #[serde(default)]
+    darkroom: Option<DarkroomPreviewRequest>,
+}
+
+#[derive(Deserialize)]
+struct BatchExportBody {
+    items: Vec<BatchExportItem>,
+}
+
+/// `POST /v1/batch/export`: export up to 256 graded shots cleanly; per-item failures are reported,
+/// never fatal for the batch.
+async fn batch_export(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<BatchExportBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if body.items.is_empty() {
+        return Err(ApiError::BadRequest("items must not be empty".into()));
+    }
+    if body.items.len() > BATCH_EXPORT_MAX_ITEMS {
+        return Err(ApiError::BadRequest(format!(
+            "items capped at {BATCH_EXPORT_MAX_ITEMS}, got {}",
+            body.items.len()
+        )));
+    }
+    for item in &body.items {
+        reject_write_traversal(&item.out_path)?;
+    }
+    let st = Arc::clone(&state);
+    let items = body.items;
+    let value = tokio::task::spawn_blocking(move || -> ApiResult<serde_json::Value> {
+        let mut results = Vec::with_capacity(items.len());
+        let mut succeeded = 0usize;
+        for item in &items {
+            match st.service.render_pro_grade_to_file(
+                &item.shot_id,
+                &item.grade,
+                item.darkroom.as_ref(),
+                item.format,
+                Path::new(&item.out_path),
+            ) {
+                Ok(r) => {
+                    succeeded += 1;
+                    results.push(serde_json::json!({
+                        "shot_id": item.shot_id,
+                        "out_path": item.out_path,
+                        "format": serde_json::to_value(item.format).ok(),
+                        "ok": true,
+                        "width": r.width,
+                        "height": r.height,
+                        "elapsed_ms": r.elapsed_ms,
+                    }));
+                }
+                Err(e) => results.push(serde_json::json!({
+                    "shot_id": item.shot_id,
+                    "out_path": item.out_path,
+                    "ok": false,
+                    "error": e.to_string(),
+                })),
+            }
+        }
+        Ok(serde_json::json!({
+            "total": items.len(),
+            "succeeded": succeeded,
+            "failed": items.len() - succeeded,
+            "results": results,
+        }))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("worker join: {e}")))??;
+    Ok(Json(value))
+}
+
+// ---------------------------------------------------------------------------
 // LoRA + export + classify + generate (sync aliases)
 // ---------------------------------------------------------------------------
 
@@ -1929,6 +2276,7 @@ fn export_mime(format: &ferrite_studio_core::ExportFormat) -> &'static str {
     match format {
         ferrite_studio_core::ExportFormat::Png8 => "image/png",
         ferrite_studio_core::ExportFormat::Jpg95 => "image/jpeg",
+        ferrite_studio_core::ExportFormat::Jpg100 => "image/jpeg",
         ferrite_studio_core::ExportFormat::Exr16 => "application/octet-stream",
         ferrite_studio_core::ExportFormat::RecipeJson => "application/json",
     }

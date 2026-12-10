@@ -187,7 +187,7 @@ async fn local_stdio_e2e() {
     assert_eq!(out[1]["result"], json!({}));
 
     let tools = out[2]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 14, "expected exactly 14 tools");
+    assert_eq!(tools.len(), 17, "expected exactly 17 tools");
     for t in tools {
         let name = t["name"].as_str().expect("tool name");
         assert!(name.starts_with("ferrite_"), "tool {name} not ferrite_*");
@@ -494,7 +494,7 @@ async fn remote_stdio_open_server() {
         json!("ferrite-server")
     );
     let tools = out[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 17);
     assert_eq!(out[2]["result"]["isError"], json!(false));
     assert_eq!(out[3]["result"]["isError"], json!(false));
     let text = out[3]["result"]["content"][0]["text"]
@@ -643,7 +643,7 @@ async fn wave_w11d_matting_ben3_tool_listed_and_validated() {
     assert_eq!(out.len(), 4, "unexpected stdout lines: {out:#?}");
 
     let tools = out[1]["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 14, "expected exactly 14 tools");
+    assert_eq!(tools.len(), 17, "expected exactly 17 tools");
     let tool = tools
         .iter()
         .find(|t| t["name"] == json!("ferrite_matting_ben3"))

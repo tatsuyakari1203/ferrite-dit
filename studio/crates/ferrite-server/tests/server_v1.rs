@@ -24,6 +24,12 @@ use ferrite_studio_core::shot_store::StoredShot;
 #[path = "w25l_v8_http_mcp.rs"]
 mod w25l_v8_http_mcp;
 
+// Wave FD-S2: the new Studio Server v2 route integration tests live in their own file; the
+// workspace-root package wires it in here because `studio/Cargo.toml` owns the single explicit
+// `[[test]]` target list.
+#[path = "w34_studio_v2_routes.rs"]
+mod w34_studio_v2_routes;
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
