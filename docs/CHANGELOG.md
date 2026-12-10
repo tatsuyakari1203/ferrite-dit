@@ -2,6 +2,14 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W31p — Speed-of-Light Edit Ops (HEAD `5af4233`)
+
+### Added
+- **FD-W31p (`5af4233`) — Speed-of-Light Edit Ops:** `cuda/src/fdit_edit_ops.cu` + `cuda/tests/test_edit_ops_sol.cpp` — adds **14** file-scope `static __global__` SoL kernels with Public C ABI unchanged (exact **12/12** `FDIT_API` / **94** total global `T` symbols, **388/388** in rebuilt `libferrite_dit.so`, dynamic per-call `FDIT_EDIT_OPS_LEGACY=1` opt-out): vectorized `uint2`->`float4` FP16<->FP32 RGB bridge & MUFU sRGB EOTF/OETF + strict 0-ULP `mask<=0` lock finalize (non-restrict in-place safe); parallel-weight SMEM-tiled separable mask dilate/Gauss & outpaint blur; fused single-pass SMEM 5-tap Burt-Adelson pyramid downsample (RGB + zero-anchored mask, zero `tmp_r0` DRAM traffic) & SMEM-cached collapse step; fused 3-step SMEM ping-pong JFA (`step=4,2,1` -> 1 launch, OOB-guarded 0-ULP exact); packed checkerboard 100%-active multigrid RBGS + warp-shuffle MUFU Halley OKLab; channel-specialized register-accumulating crop/resize (`ch=1,3,4`).
+
+### Verified
+- FD-W31p live-verified on RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2): golden `test_e1_v2_edit` **68/68** PASS (SoL & legacy); `cuda/tests/test_edit_ops_sol`: **517/517** PASS (CUDA Graph 5x poisoned replay 0-ULP, **0 B** VRAM leak); interleaved ABBA (0 regressions across all **11** configs): `feather(16,32)` 4K **3.509 -> 1.793 ms** (**1.957×**), 26MP (`6240x4160`) **10.275 -> 5.249 ms** (**1.957×**); `laplacian6` 2K **4.422 -> 3.683 ms** (**1.201×**), 4K **10.364 -> 8.822 ms** (**1.175×**); `compose_MultiBand` 4K **16.945 -> 15.207 ms** (**1.114×**), 2K **7.116 -> 6.477 ms** (**1.099×**); `compose_Poisson` 2K **6.885 -> 6.236 ms** (**1.104×**), 4K **16.392 -> 15.749 ms** (**1.041×**); `outpaint MIRROR_BLUR` **0.674 -> 0.612 ms** (**1.102×**); `outpaint HARMONIC` **1.625 -> 1.523 ms** (**1.067×**); `crop_resize` 4K->1K `ch=3` **0.145 -> 0.134 ms** (**1.084×**).
+
 ## Wave FD-W31o — Speed-of-Light Optical Latents Guided Upsample & Vectorized Fuse/x0_hat (HEAD `03d98d8`)
 
 ### Added

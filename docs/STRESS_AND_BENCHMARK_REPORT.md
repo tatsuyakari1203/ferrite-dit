@@ -258,6 +258,18 @@ Final state: Public C ABI unchanged by this wave — exact **3/3** C ABI exports
 
 ---
 
+## Wave FD-W31p Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `5af4233`)
+
+Speed-of-Light Edit Ops (adds **14** file-scope `static __global__` SoL kernels: vectorized `uint2`->`float4` FP16<->FP32 RGB bridge & MUFU sRGB EOTF/OETF + strict 0-ULP `mask<=0` lock finalize, parallel-weight SMEM-tiled separable mask dilate/Gauss & outpaint blur, fused single-pass SMEM 5-tap Burt-Adelson pyramid downsample & SMEM-cached collapse step, fused 3-step SMEM ping-pong JFA, packed checkerboard multigrid RBGS + warp-shuffle MUFU Halley OKLab, channel-specialized register-accumulating crop/resize; Public C ABI unchanged) — verified with **68/68** golden PASS (SoL & legacy) + **517/517** SoL PASS and **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W31p (`5af4233`) | Speed-of-Light Edit Ops (`cuda/src/fdit_edit_ops.cu`, `cuda/tests/test_edit_ops_sol.cpp`) | Adds **14** file-scope `static __global__` SoL kernels with Public C ABI unchanged — exact **12/12** `FDIT_API` / **94** total global `T` symbols, **388/388** in rebuilt `libferrite_dit.so`, dynamic per-call `FDIT_EDIT_OPS_LEGACY=1` opt-out: vectorized `uint2`->`float4` FP16<->FP32 RGB bridge & MUFU sRGB EOTF/OETF + strict 0-ULP `mask<=0` lock finalize (non-restrict in-place safe); parallel-weight SMEM-tiled separable mask dilate/Gauss & outpaint blur; fused single-pass SMEM 5-tap Burt-Adelson pyramid downsample (RGB + zero-anchored mask, zero `tmp_r0` DRAM traffic) & SMEM-cached collapse step; fused 3-step SMEM ping-pong JFA (`step=4,2,1` -> 1 launch, OOB-guarded 0-ULP exact); packed checkerboard 100%-active multigrid RBGS + warp-shuffle MUFU Halley OKLab; channel-specialized register-accumulating crop/resize (`ch=1,3,4`); **0 B** stack/spills on BOTH `sm_80` and `sm_120`, **0 B** VRAM leak |
+
+Final state: Public C ABI unchanged by this wave — exact **12/12** `FDIT_API` / **94** total global `T` symbols, **388/388** dynamic exports in rebuilt `libferrite_dit.so`; live RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2) verification: golden `test_e1_v2_edit` **68/68** PASS (SoL & legacy); `cuda/tests/test_edit_ops_sol`: **517/517** PASS (CUDA Graph 5x poisoned replay 0-ULP, **0 B** VRAM leak); interleaved ABBA (0 regressions across all **11** configs): `feather(16,32)` 4K **3.509 -> 1.793 ms** (**1.957×**), 26MP (`6240x4160`) **10.275 -> 5.249 ms** (**1.957×**); `laplacian6` 2K **4.422 -> 3.683 ms** (**1.201×**), 4K **10.364 -> 8.822 ms** (**1.175×**); `compose_MultiBand` 4K **16.945 -> 15.207 ms** (**1.114×**), 2K **7.116 -> 6.477 ms** (**1.099×**); `compose_Poisson` 2K **6.885 -> 6.236 ms** (**1.104×**), 4K **16.392 -> 15.749 ms** (**1.041×**); `outpaint MIRROR_BLUR` **0.674 -> 0.612 ms** (**1.102×**); `outpaint HARMONIC` **1.625 -> 1.523 ms** (**1.067×**); `crop_resize` 4K->1K `ch=3` **0.145 -> 0.134 ms** (**1.084×**).
+
+---
+
 ## Wave FD-W31o Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `03d98d8`)
 
 Speed-of-Light Optical Latents Guided Upsample & Vectorized Fuse/x0_hat (fuses the 15-launch ConceptAttention guided filter upsample into **4** pure-FP32 SoL kernels with zero device FP64 bypassing Blackwell 1/64-rate FP64 + O(1)-per-pixel running-sum vertical strips with exact hostile-value fallback + host-adaptive `strip_h` + `blockDim(64,1)` for full SM saturation across **512..4K**, plus aligned `float4`/`uint2` vectorized kernels for `fdit_concept_fuse_face_masks_f32` and `fdit_fk_x0_hat_f32` (FP32 + BF16), Public C ABI unchanged) — verified with **1,120/1,120** golden PASS (SoL & legacy) + **649/649** SoL PASS and **0 B** VRAM leak:
