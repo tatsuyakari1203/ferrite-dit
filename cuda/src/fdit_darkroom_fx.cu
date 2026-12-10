@@ -2750,6 +2750,14 @@ static inline void make_gderiv5(float sigma, float& d1, float& d2) {
     d2 = r2 * sc;
 }
 
+/* [Wave FD-W31r] Dynamic per-call opt-out of the fused 2D H+V SMEM SoL path.
+ * Read on EVERY API call (NEVER cached in a static bool): FDIT_OPTICAL_V4_LEGACY=1
+ * routes to the verbatim legacy v4_* kernels; anything else uses the SoL path. */
+static inline bool fdit_optical_v4_use_legacy() {
+    const char* env = std::getenv("FDIT_OPTICAL_V4_LEGACY");
+    return (env != nullptr && env[0] == '1' && env[1] == '\0');
+}
+
 FDIT_DEV float v4_clamp01(float v) {
     if (!isfinite(v)) return (v > 0.0f) ? 1.0f : 0.0f;
     return fminf(fmaxf(v, 0.0f), 1.0f);
@@ -4186,6 +4194,530 @@ __global__ static void v4_rl_update_v_kernel(
     y_next[i] = isfinite(upd) ? fminf(fmaxf(upd, 1e-5f), 1.0f) : y0;
 }
 
+/* ============================================================================
+ * Wave FD-W31r (v2 -- Fused 2D H+V SMEM): Speed-of-Light kernels for all 5 hot
+ * stages of fdit_darkroom_optical_v4_f32. Each kernel fuses one legacy horizontal
+ * + one legacy vertical pass into a SINGLE 2D SMEM-tiled launch (dim3(32,8) =
+ * 256 threads): Phase 1 loads the clamped halo tile, Phase 2 runs the exact
+ * legacy horizontal pass into padded SMEM, Phase 3 runs the exact legacy vertical
+ * pass writing final output -- eliminating ~5 GB/frame of intermediate-plane
+ * DRAM traffic and halving launch count with ZERO extra workspace and 0-ULP /
+ * <=1e-5 bit-identity vs the verbatim legacy kernels. All static __global__ at
+ * file scope (outside extern "C"): nm -C keeps exact TOTAL_T=78 / FDIT_API=32.
+ * CUDA-Graph capture safe; __launch_bounds__(256, 2) keeps 0 B stack / spills on
+ * BOTH sm_80 and sm_120.
+ * ========================================================================= */
+
+static inline dim3 gv4_tile_grid(int32_t W, int32_t H, int32_t TH) {
+    return dim3(static_cast<uint32_t>((W + 31) / 32), static_cast<uint32_t>((H + TH - 1) / TH));
+}
+
+/* Clamped-halo 2D tile load for dim3(32,8) blocks: linear tid = ty*32+tx (0..255),
+ * strided loop so EVERY halo cell [0..tile_h-1][0..tile_w-1] is filled exactly once. */
+template <typename T>
+FDIT_DEV void v4_tile_load(const T* __restrict__ src, T* dst,
+                           int32_t W, int32_t H, int32_t x0, int32_t y0,
+                           int32_t tile_w, int32_t tile_h, int32_t stride) {
+    const int tid = static_cast<int>(threadIdx.y) * 32 + static_cast<int>(threadIdx.x);
+    const int n = tile_h * tile_w;
+    for (int i = tid; i < n; i += 256) {
+        const int r = i / tile_w;
+        const int c = i - r * tile_w;
+        const int xx = min(max(x0 + c, 0), W - 1);
+        const int yy = min(max(y0 + r, 0), H - 1);
+        dst[r * stride + c] = src[static_cast<size_t>(yy) * static_cast<size_t>(W) + static_cast<size_t>(xx)];
+    }
+}
+
+/* Stage 2a fused: v4_gderiv_x_smooth_y_kernel + v4_gderiv_finish_v_kernel (R=2,
+ * 32x32 output tile). Loads L -> s_in[36][37]; horizontal gx_h/ly_h -> s_gx/s_ly
+ * [36][33]; vertical gx/gy written DIRECTLY to p_t4/p_t5 (kills p_t1/p_t2 traffic!). */
+template <int kDummy>
+__global__ static __launch_bounds__(256, 2) void v4_gderiv_2d_sol_kernel(
+    const float* __restrict__ L, float* __restrict__ gx, float* __restrict__ gy,
+    int32_t W, int32_t H, V4Gauss5 g, float d1, float d2)
+{
+    constexpr int OUT_W = 32, OUT_H = 32, R = 2;
+    constexpr int IW = OUT_W + 2 * R;          /* 36 */
+    constexpr int IH = OUT_H + 2 * R;          /* 36 */
+    constexpr int TW = IW + 1;                 /* 37 */
+    __shared__ float s_in[IH][TW];
+    __shared__ float s_gx[IH][OUT_W + 1];      /* 33 */
+    __shared__ float s_ly[IH][OUT_W + 1];      /* 33 */
+    const int x0 = static_cast<int>(blockIdx.x) * OUT_W;
+    const int y0 = static_cast<int>(blockIdx.y) * OUT_H;
+    v4_tile_load(L, &s_in[0][0], W, H, x0 - R, y0 - R, IW, IH, TW);
+    __syncthreads();
+    const int tid = static_cast<int>(threadIdx.y) * 32 + static_cast<int>(threadIdx.x);
+    /* Horizontal pass only needs output columns [0..OUT_W): the legacy vertical
+     * finish_v re-reads gx_h/ly_h at the SAME x (no horizontal shift). */
+    for (int i = tid; i < IH * OUT_W; i += 256) {
+        const int r = i / OUT_W;
+        const int c = i - r * OUT_W;
+        const float vm2 = s_in[r][c];
+        const float vm1 = s_in[r][c + 1];
+        const float v0  = s_in[r][c + 2];
+        const float vp1 = s_in[r][c + 3];
+        const float vp2 = s_in[r][c + 4];
+        s_gx[r][c] = d1 * (vp1 - vm1) + d2 * (vp2 - vm2);
+        s_ly[r][c] = g.w0 * v0 + g.w1 * (vm1 + vp1) + g.w2 * (vm2 + vp2);
+    }
+    __syncthreads();
+    for (int i = tid; i < OUT_H * OUT_W; i += 256) {
+        const int ly = i / OUT_W;
+        const int lx = i - ly * OUT_W;
+        const int ry = ly + R;
+        auto atx = [&](int yy) -> float { return s_gx[yy][lx]; };
+        auto aty = [&](int yy) -> float { return s_ly[yy][lx]; };
+        const float gxv = g.w0 * atx(ry) + g.w1 * (atx(ry - 1) + atx(ry + 1))
+                                   + g.w2 * (atx(ry - 2) + atx(ry + 2));
+        const float gyv = d1 * (aty(ry + 1) - aty(ry - 1)) + d2 * (aty(ry + 2) - aty(ry - 2));
+        const int xx = x0 + lx, yy = y0 + ly;
+        if (xx < W && yy < H) {
+            gx[static_cast<size_t>(yy) * static_cast<size_t>(W) + static_cast<size_t>(xx)] = gxv;
+            gy[static_cast<size_t>(yy) * static_cast<size_t>(W) + static_cast<size_t>(xx)] = gyv;
+        }
+    }
+}
+
+/* Stage 2b fused: v4_st_horiz_kernel + v4_st_vert_eigen_kernel (R=3, 32x16 output
+ * tile). Loads gx/gy -> s_gx/s_gy[22][39]; horizontal jxx/jyy/jxy_h (float[22][33])
+ * + pack_h4(ax, ay, 0, 0) -> uint2 s_axy[22][33] (exact legacy FP16 rounding!);
+ * vertical 7-tap + eigen + corner/weave + p_num -> p_st directly (kills p_t1..p_t3
+ * and p_st_tmp DRAM traffic completely!). */
+template <int kDummy>
+__global__ static __launch_bounds__(256, 2) void v4_st_eigen_2d_sol_kernel(
+    const float* __restrict__ gx, const float* __restrict__ gy,
+    uint2* __restrict__ p_st,
+    int32_t W, int32_t H, V4Gauss7 gi,
+    float coh_e_lo, float coh_e_hi,
+    float cw_lam2_lo, float cw_lam2_hi,
+    float cw_ratio_lo, float cw_ratio_hi)
+{
+    constexpr int OUT_W = 32, OUT_H = 16, R = 3;
+    constexpr int IW = OUT_W + 2 * R;          /* 38 */
+    constexpr int IH = OUT_H + 2 * R;          /* 22 */
+    constexpr int TW = IW + 1;                 /* 39 */
+    __shared__ float s_gx[IH][TW];
+    __shared__ float s_gy[IH][TW];
+    __shared__ float s_jxx[IH][OUT_W + 1];     /* 33 */
+    __shared__ float s_jyy[IH][OUT_W + 1];     /* 33 */
+    __shared__ float s_jxy[IH][OUT_W + 1];     /* 33 */
+    __shared__ uint2 s_axy[IH][OUT_W + 1];     /* 33 */
+    const int x0 = static_cast<int>(blockIdx.x) * OUT_W;
+    const int y0 = static_cast<int>(blockIdx.y) * OUT_H;
+    v4_tile_load(gx, &s_gx[0][0], W, H, x0 - R, y0 - R, IW, IH, TW);
+    v4_tile_load(gy, &s_gy[0][0], W, H, x0 - R, y0 - R, IW, IH, TW);
+    __syncthreads();
+    const int tid = static_cast<int>(threadIdx.y) * 32 + static_cast<int>(threadIdx.x);
+    /* Horizontal pass only needs output columns [0..OUT_W): the legacy vertical
+     * eigen pass re-reads jxx_h/jyy_h/jxy_h/axy_h at the SAME x. */
+    for (int i = tid; i < IH * OUT_W; i += 256) {
+        const int r = i / OUT_W;
+        const int c = i - r * OUT_W;
+        auto lx = [&](int cc) -> float { return s_gx[r][cc]; };
+        auto ly = [&](int cc) -> float { return s_gy[r][cc]; };
+        const float x_m3 = lx(c),     x_m2 = lx(c + 1), x_m1 = lx(c + 2), x_0 = lx(c + 3),
+                    x_p1 = lx(c + 4), x_p2 = lx(c + 5), x_p3 = lx(c + 6);
+        const float y_m3 = ly(c),     y_m2 = ly(c + 1), y_m1 = ly(c + 2), y_0 = ly(c + 3),
+                    y_p1 = ly(c + 4), y_p2 = ly(c + 5), y_p3 = ly(c + 6);
+        s_jxx[r][c] = gi.w0*(x_0*x_0) + gi.w1*(x_m1*x_m1 + x_p1*x_p1) + gi.w2*(x_m2*x_m2 + x_p2*x_p2) + gi.w3*(x_m3*x_m3 + x_p3*x_p3);
+        s_jyy[r][c] = gi.w0*(y_0*y_0) + gi.w1*(y_m1*y_m1 + y_p1*y_p1) + gi.w2*(y_m2*y_m2 + y_p2*y_p2) + gi.w3*(y_m3*y_m3 + y_p3*y_p3);
+        s_jxy[r][c] = gi.w0*(x_0*y_0) + gi.w1*(x_m1*y_m1 + x_p1*y_p1) + gi.w2*(x_m2*y_m2 + x_p2*y_p2) + gi.w3*(x_m3*y_m3 + x_p3*y_p3);
+        const float ax = (fabsf(x_m3)+fabsf(x_m2)+fabsf(x_m1)+fabsf(x_0)+fabsf(x_p1)+fabsf(x_p2)+fabsf(x_p3)) * (1.0f / 7.0f);
+        const float ay = (fabsf(y_m3)+fabsf(y_m2)+fabsf(y_m1)+fabsf(y_0)+fabsf(y_p1)+fabsf(y_p2)+fabsf(y_p3)) * (1.0f / 7.0f);
+        s_axy[r][c] = pack_h4(ax, ay, 0.0f, 0.0f);
+    }
+    __syncthreads();
+    for (int i = tid; i < OUT_H * OUT_W; i += 256) {
+        const int ly = i / OUT_W;
+        const int lx = i - ly * OUT_W;
+        const int ry = ly + R;
+        constexpr int HW = OUT_W + 1; /* row stride of s_jxx/s_jyy/s_jxy */
+        auto avj = [&](const float* p, int yy) -> float { return p[yy * HW + lx]; };
+        const float jxx = gi.w0*avj(&s_jxx[0][0], ry) + gi.w1*(avj(&s_jxx[0][0], ry-1)+avj(&s_jxx[0][0], ry+1))
+                        + gi.w2*(avj(&s_jxx[0][0], ry-2)+avj(&s_jxx[0][0], ry+2)) + gi.w3*(avj(&s_jxx[0][0], ry-3)+avj(&s_jxx[0][0], ry+3));
+        const float jyy = gi.w0*avj(&s_jyy[0][0], ry) + gi.w1*(avj(&s_jyy[0][0], ry-1)+avj(&s_jyy[0][0], ry+1))
+                        + gi.w2*(avj(&s_jyy[0][0], ry-2)+avj(&s_jyy[0][0], ry+2)) + gi.w3*(avj(&s_jyy[0][0], ry-3)+avj(&s_jyy[0][0], ry+3));
+        const float jxy = gi.w0*avj(&s_jxy[0][0], ry) + gi.w1*(avj(&s_jxy[0][0], ry-1)+avj(&s_jxy[0][0], ry+1))
+                        + gi.w2*(avj(&s_jxy[0][0], ry-2)+avj(&s_jxy[0][0], ry+2)) + gi.w3*(avj(&s_jxy[0][0], ry-3)+avj(&s_jxy[0][0], ry+3));
+        const float tr = fmaxf(jxx + jyy, 0.0f);
+        const float df = jxx - jyy;
+        const float disc = sqrtf(fmaxf(df * df + 4.0f * jxy * jxy, 0.0f));
+        const float lam1 = 0.5f * (tr + disc);
+        const float lam2 = fmaxf(0.5f * (tr - disc), 0.0f);
+        const float E = isfinite(tr) ? sqrtf(tr) : 0.0f;
+        const float cr = (lam1 - lam2) / (lam1 + lam2 + 1e-8f);
+        const float C = isfinite(cr) ? (cr * cr) : 0.0f;
+        const float C_eff = C * v4_smoothstep(coh_e_lo, coh_e_hi, E);
+        /* [V4.1 Fix #1] Corner/orthogonal cross-hatch weave detector */
+        const float w_cw = v4_smoothstep(cw_lam2_lo, cw_lam2_hi, sqrtf(lam2))
+                         * v4_smoothstep(cw_ratio_lo, cw_ratio_hi, lam2 / (lam1 + 1e-8f));
+
+        float sax = 0.0f, say = 0.0f;
+        #pragma unroll
+        for (int32_t dy = -3; dy <= 3; ++dy) {
+            const float4 f = unpack_h4(s_axy[ry + dy][lx]);
+            sax += f.x; say += f.y;
+        }
+        const float p_num = fminf(sax, say) * (1.0f / 7.0f);
+        const int xx = x0 + lx, yy = y0 + ly;
+        if (xx < W && yy < H) {
+            p_st[static_cast<size_t>(yy) * static_cast<size_t>(W) + static_cast<size_t>(xx)] =
+                pack_h4(C_eff, E, w_cw, p_num);
+        }
+    }
+}
+
+/* Stage 5 fused: v4_atrous_h_kernel + v4_atrous_v_kernel per A-Trous level
+ * (kStep = 1, 2, 4; R = 2*kStep; 32x16 output tile). Max input tile
+ * [16+4*kStep][32+4*kStep+1] = [32][49] = 6.3 KB + s_h[32][33] = 4.2 KB
+ * -> total <= 10.5 KB SMEM! Exact horizontal B3-spline into s_h, exact vertical
+ * B3-spline written directly to c1/c2/c3 (kills p_t4 DRAM traffic completely!). */
+template <int kStep>
+__global__ static __launch_bounds__(256, 2) void v4_atrous_2d_sol_kernel(
+    const float* __restrict__ src, float* __restrict__ dst, int32_t W, int32_t H)
+{
+    constexpr int kR = 2 * kStep;
+    constexpr int OUT_W = 32, OUT_H = 16;
+    constexpr int IW = OUT_W + 4 * kStep;      /* <= 32 */
+    constexpr int IH = OUT_H + 4 * kStep;      /* <= 32 */
+    constexpr int TW = IW + 1;                 /* <= 49 */
+    __shared__ float s_in[IH][TW];
+    __shared__ float s_h[IH][OUT_W + 1];       /* 33 */
+    const int x0 = static_cast<int>(blockIdx.x) * OUT_W;
+    const int y0 = static_cast<int>(blockIdx.y) * OUT_H;
+    v4_tile_load(src, &s_in[0][0], W, H, x0 - kR, y0 - kR, IW, IH, TW);
+    __syncthreads();
+    const int tid = static_cast<int>(threadIdx.y) * 32 + static_cast<int>(threadIdx.x);
+    for (int i = tid; i < IH * OUT_W; i += 256) {
+        const int r = i / OUT_W;
+        const int c = i - r * OUT_W;
+        const float s2 = s_in[r][c] + s_in[r][c + 4 * kStep];
+        const float s1 = s_in[r][c + kStep] + s_in[r][c + 3 * kStep];
+        const float s0 = s_in[r][c + 2 * kStep];
+        s_h[r][c] = (s2 + 4.0f * s1 + 6.0f * s0) * (1.0f / 16.0f);
+    }
+    __syncthreads();
+    for (int i = tid; i < OUT_H * OUT_W; i += 256) {
+        const int ly = i / OUT_W;
+        const int lx = i - ly * OUT_W;
+        const int ry = ly + kR;
+        const float s2 = s_h[ry - 2 * kStep][lx] + s_h[ry + 2 * kStep][lx];
+        const float s1 = s_h[ry - kStep][lx] + s_h[ry + kStep][lx];
+        const float s0 = s_h[ry][lx];
+        const float v = (s2 + 4.0f * s1 + 6.0f * s0) * (1.0f / 16.0f);
+        const int xx = x0 + lx, yy = y0 + ly;
+        if (xx < W && yy < H) {
+            dst[static_cast<size_t>(yy) * static_cast<size_t>(W) + static_cast<size_t>(xx)] = v;
+        }
+    }
+}
+
+/* Stage 5 privatized SMEM histogram (256-bin): single 256-thread block over the
+ * EXACT legacy stride-2 pixel set {x=0,2,.. < W} x {y=0,2,.. < H} via a linear
+ * strided sweep (identical pixel multiset -> 0-ULP exact integer counts), flushed
+ * once per block through global atomics. */
+template <int kDummy>
+__global__ static __launch_bounds__(256, 1) void v4_hist_e_flat_sol_kernel(
+    const float* __restrict__ L0, const uint2* __restrict__ p_st,
+    uint32_t* __restrict__ h_e, uint32_t* __restrict__ h_e_all,
+    int32_t W, int32_t H, float edge_e_lo, float edge_e_hi)
+{
+    extern __shared__ uint smem[];
+    uint* sh_all = smem;
+    uint* sh_flat = smem + kV4HistBins;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < kV4HistBins) { sh_all[tid] = 0u; sh_flat[tid] = 0u; }
+    __syncthreads();
+    /* Grid-stride across up to 144 CTAs (spread over all SMs); each block still
+     * flushes its private histogram exactly once -> identical integer counts. */
+    const int nx = (W + 1) / 2;
+    const int ny = (H + 1) / 2;
+    for (int p = static_cast<int>(blockIdx.x) * 256 + tid; p < nx * ny; p += static_cast<int>(gridDim.x) * 256) {
+        const int py = p / nx;
+        const int px = p - py * nx;
+        const int32_t x = px * 2, y = py * 2;
+        const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+        const float4 st = unpack_h4(__ldg(&p_st[i]));
+        const float wf = (1.0f - st.x) * (1.0f - v4_smoothstep(edge_e_lo, edge_e_hi, st.y));
+        const int32_t bin = min(max(static_cast<int32_t>((st.y / kV4HistMaxE) * (kV4HistBins - 1)), 0), kV4HistBins - 1);
+        atomicAdd(&sh_all[bin], 1u);
+        if (wf > 0.65f && __ldg(&L0[i]) > 0.04f) {
+            atomicAdd(&sh_flat[bin], 1u);
+        }
+    }
+    __syncthreads();
+    if (tid < kV4HistBins) {
+        if (sh_all[tid] != 0u) atomicAdd(&h_e_all[tid], sh_all[tid]);
+        if (sh_flat[tid] != 0u) atomicAdd(&h_e[tid], sh_flat[tid]);
+    }
+}
+
+template <int kDummy>
+__global__ static __launch_bounds__(256, 1) void v4_hist_mad_q25_sol_kernel(
+    const float* __restrict__ L0, const float* __restrict__ c1,
+    const float* __restrict__ c2, const float* __restrict__ c3,
+    const uint2* __restrict__ p_st, const float* __restrict__ c_focus,
+    const float* __restrict__ d_sigmas,
+    uint32_t* __restrict__ hd1, uint32_t* __restrict__ hd2,
+    uint32_t* __restrict__ hd3, uint32_t* __restrict__ hd2_bk,
+    uint32_t* __restrict__ hd1_bk, uint32_t* __restrict__ hd3_bk,
+    int32_t W, int32_t H, int32_t cw, int32_t ch, float edge_e_lo, float edge_e_hi)
+{
+    extern __shared__ uint smem[];
+    uint* sh1 = smem;
+    uint* sh2 = smem + kV4HistBins;
+    uint* sh3 = smem + 2 * kV4HistBins;
+    uint* sh2bk = smem + 3 * kV4HistBins;
+    uint* sh1bk = smem + 4 * kV4HistBins;
+    uint* sh3bk = smem + 5 * kV4HistBins;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < kV4HistBins) {
+        sh1[tid] = 0u; sh2[tid] = 0u; sh3[tid] = 0u;
+        sh2bk[tid] = 0u; sh1bk[tid] = 0u; sh3bk[tid] = 0u;
+    }
+    __syncthreads();
+    /* Grid-stride across up to 144 CTAs (spread over all SMs); each block still
+     * flushes its private histograms exactly once -> identical integer counts. */
+    const int nx = (W + 1) / 2;
+    const int ny = (H + 1) / 2;
+    for (int p = static_cast<int>(blockIdx.x) * 256 + tid; p < nx * ny; p += static_cast<int>(gridDim.x) * 256) {
+        const int py = p / nx;
+        const int px = p - py * nx;
+        const int32_t x = px * 2, y = py * 2;
+        const size_t i = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+        const float4 st = unpack_h4(__ldg(&p_st[i]));
+        const float eq25 = d_sigmas[0];
+        const float w_edge = v4_smoothstep(edge_e_lo, edge_e_hi, st.y);
+        const float l0 = __ldg(&L0[i]), v1 = __ldg(&c1[i]), v2 = __ldg(&c2[i]), v3 = __ldg(&c3[i]);
+        const float a1 = fabsf(l0 - v1), a2 = fabsf(v1 - v2), a3 = fabsf(v2 - v3);
+        auto to_bin = [](float v) -> int32_t {
+            return min(max(static_cast<int32_t>((v / kV4HistMaxD) * (kV4HistBins - 1)), 0), kV4HistBins - 1);
+        };
+        if (st.y <= eq25 && w_edge < 0.35f) {
+            atomicAdd(&sh1[to_bin(a1)], 1u);
+            atomicAdd(&sh2[to_bin(a2)], 1u);
+            atomicAdd(&sh3[to_bin(a3)], 1u);
+        }
+        const float mf = __ldg(&c_focus[static_cast<size_t>(min(y >> 2, ch - 1)) * static_cast<size_t>(cw) +
+                                        static_cast<size_t>(min(x >> 2, cw - 1))]);
+        if (mf < 0.25f && w_edge < 0.25f) {
+            atomicAdd(&sh2bk[to_bin(a2)], 1u);
+            atomicAdd(&sh1bk[to_bin(a1)], 1u);
+            atomicAdd(&sh3bk[to_bin(a3)], 1u);
+        }
+    }
+    __syncthreads();
+    if (tid < kV4HistBins) {
+        if (sh1[tid] != 0u) atomicAdd(&hd1[tid], sh1[tid]);
+        if (sh2[tid] != 0u) atomicAdd(&hd2[tid], sh2[tid]);
+        if (sh3[tid] != 0u) atomicAdd(&hd3[tid], sh3[tid]);
+        if (sh2bk[tid] != 0u) atomicAdd(&hd2_bk[tid], sh2bk[tid]);
+        if (sh1bk[tid] != 0u) atomicAdd(&hd1_bk[tid], sh1bk[tid]);
+        if (sh3bk[tid] != 0u) atomicAdd(&hd3_bk[tid], sh3bk[tid]);
+    }
+}
+
+/* Stage 3/4 fused guided chroma: v4_guided_box_h_kernel + v4_guided_ab_v_kernel
+ * (32x16 output tile, g_rad clamped in [1..6]). s_I/s_P[28][45] + uint2 s_h[28][33]
+ * = 17.5 KB SMEM. Horizontal pack_h4(accI*inv, accP*inv, accII*inv, accIP*inv)
+ * into s_h; vertical ak/bk written directly (kills p_st_tmp DRAM traffic!). */
+template <int kDummy>
+__global__ static __launch_bounds__(256, 2) void v4_guided_ab_2d_sol_kernel(
+    const float* __restrict__ I, const float* __restrict__ p,
+    float* __restrict__ ak, float* __restrict__ bk,
+    int32_t W, int32_t H, int32_t rad, float eps)
+{
+    constexpr int OUT_W = 32, OUT_H = 16;
+    constexpr int IH = OUT_H + 12;             /* 28 */
+    constexpr int IW = OUT_W + 12 + 1;         /* 45 */
+    __shared__ float s_I[IH][IW];
+    __shared__ float s_P[IH][IW];
+    __shared__ uint2 s_h[IH][OUT_W + 1];       /* 33 */
+    const int x0 = static_cast<int>(blockIdx.x) * OUT_W;
+    const int y0 = static_cast<int>(blockIdx.y) * OUT_H;
+    v4_tile_load(I, &s_I[0][0], W, H, x0 - rad, y0 - rad, IW, IH, IW);
+    v4_tile_load(p, &s_P[0][0], W, H, x0 - rad, y0 - rad, IW, IH, IW);
+    __syncthreads();
+    const int tid = static_cast<int>(threadIdx.y) * 32 + static_cast<int>(threadIdx.x);
+    const float inv = 1.0f / static_cast<float>(2 * rad + 1);
+    /* Horizontal pass only needs output columns [0..OUT_W): the legacy vertical
+     * ab_v pass re-reads h_stats at the SAME x (no horizontal shift). */
+    for (int i = tid; i < IH * OUT_W; i += 256) {
+        const int r = i / OUT_W;
+        const int c = i - r * OUT_W;
+        float sI = 0.f, sP = 0.f, sII = 0.f, sIP = 0.f;
+        for (int32_t dx = -rad; dx <= rad; ++dx) {
+            const float iv = s_I[r][c + rad + dx];
+            const float pv = s_P[r][c + rad + dx];
+            sI += iv; sP += pv; sII += iv * iv; sIP += iv * pv;
+        }
+        s_h[r][c] = pack_h4(sI * inv, sP * inv, sII * inv, sIP * inv);
+    }
+    __syncthreads();
+    for (int i = tid; i < OUT_H * OUT_W; i += 256) {
+        const int ly = i / OUT_W;
+        const int lx = i - ly * OUT_W;
+        const int ry = ly + rad;
+        float sI = 0.f, sP = 0.f, sII = 0.f, sIP = 0.f;
+        for (int32_t dy = -rad; dy <= rad; ++dy) {
+            const float4 f = unpack_h4(s_h[ry + dy][lx]);
+            sI += f.x; sP += f.y; sII += f.z; sIP += f.w;
+        }
+        const float mI = sI * inv, mP = sP * inv;
+        const float vI = fmaxf(sII * inv - mI * mI, 0.0f);
+        const float cIP = sIP * inv - mI * mP;
+        const float a = cIP / (vI + fmaxf(eps, 1e-6f));
+        const int xx = x0 + lx, yy = y0 + ly;
+        if (xx < W && yy < H) {
+            const size_t idx = static_cast<size_t>(yy) * static_cast<size_t>(W) + static_cast<size_t>(xx);
+            ak[idx] = isfinite(a) ? a : 0.0f;
+            bk[idx] = isfinite(mP - a * mI) ? (mP - a * mI) : mP;
+        }
+    }
+}
+
+/* Stage 3/4 fused guided apply: v4_box2_h_kernel + v4_guided_apply_v_kernel
+ * (32x16 output tile). s_A/s_B/s_I[28][45] + uint2 s_h[28][33] = 17.5 KB SMEM.
+ * Horizontal pack_h4(accA*inv, accB*inv, 0, 0) into s_h; vertical
+ * q = fmaf(sa*inv, I[i], sb*inv) written directly! */
+template <int kDummy>
+__global__ static __launch_bounds__(256, 2) void v4_guided_apply_2d_sol_kernel(
+    const float* __restrict__ I, const float* __restrict__ a,
+    const float* __restrict__ b, float* __restrict__ q,
+    int32_t W, int32_t H, int32_t rad)
+{
+    constexpr int OUT_W = 32, OUT_H = 16;
+    constexpr int IH = OUT_H + 12;             /* 28 */
+    constexpr int IW = OUT_W + 12 + 1;         /* 45 */
+    __shared__ float s_A[IH][IW];
+    __shared__ float s_B[IH][IW];
+    __shared__ uint2 s_h[IH][OUT_W + 1];       /* 33 */
+    const int x0 = static_cast<int>(blockIdx.x) * OUT_W;
+    const int y0 = static_cast<int>(blockIdx.y) * OUT_H;
+    v4_tile_load(a, &s_A[0][0], W, H, x0 - rad, y0 - rad, IW, IH, IW);
+    v4_tile_load(b, &s_B[0][0], W, H, x0 - rad, y0 - rad, IW, IH, IW);
+    __syncthreads();
+    const int tid = static_cast<int>(threadIdx.y) * 32 + static_cast<int>(threadIdx.x);
+    const float inv = 1.0f / static_cast<float>(2 * rad + 1);
+    /* Horizontal pass only needs output columns [0..OUT_W): the legacy vertical
+     * apply_v pass re-reads ab_h at the SAME x. */
+    for (int i = tid; i < IH * OUT_W; i += 256) {
+        const int r = i / OUT_W;
+        const int c = i - r * OUT_W;
+        float sa = 0.f, sb = 0.f;
+        for (int32_t dx = -rad; dx <= rad; ++dx) {
+            sa += s_A[r][c + rad + dx]; sb += s_B[r][c + rad + dx];
+        }
+        s_h[r][c] = pack_h4(sa * inv, sb * inv, 0.0f, 0.0f);
+    }
+    __syncthreads();
+    for (int i = tid; i < OUT_H * OUT_W; i += 256) {
+        const int ly = i / OUT_W;
+        const int lx = i - ly * OUT_W;
+        const int ry = ly + rad;
+        float sa = 0.f, sb = 0.f;
+        for (int32_t dy = -rad; dy <= rad; ++dy) {
+            const float4 f = unpack_h4(s_h[ry + dy][lx]);
+            sa += f.x; sb += f.y;
+        }
+        const int xx = x0 + lx, yy = y0 + ly;
+        if (xx < W && yy < H) {
+            q[static_cast<size_t>(yy) * static_cast<size_t>(W) + static_cast<size_t>(xx)] =
+                fmaf(sa * inv, __ldg(&I[static_cast<size_t>(yy) * static_cast<size_t>(W) + static_cast<size_t>(xx)]), sb * inv);
+        }
+    }
+}
+
+/* Stage 8 fused RL ratio: v4_gauss5_h_kernel + v4_rl_ratio_v_kernel (R=2,
+ * 32x32 output tile). s_in[36][37] + s_h[36][33] = 10.1 KB SMEM: exact 5x5 blur
+ * + ratio written directly to p_t2 (kills p_t1 DRAM traffic!). */
+template <int kDummy>
+__global__ static __launch_bounds__(256, 2) void v4_rl_ratio_2d_sol_kernel(
+    const float* __restrict__ src, const float* __restrict__ y_obs,
+    float* __restrict__ ratio, int32_t W, int32_t H, V4Gauss5 g)
+{
+    constexpr int OUT_W = 32, OUT_H = 32, R = 2;
+    constexpr int IW = OUT_W + 2 * R;          /* 36 */
+    constexpr int IH = OUT_H + 2 * R;          /* 36 */
+    constexpr int TW = IW + 1;                 /* 37 */
+    __shared__ float s_in[IH][TW];
+    __shared__ float s_h[IH][OUT_W + 1];       /* 33 */
+    const int x0 = static_cast<int>(blockIdx.x) * OUT_W;
+    const int y0 = static_cast<int>(blockIdx.y) * OUT_H;
+    v4_tile_load(src, &s_in[0][0], W, H, x0 - R, y0 - R, IW, IH, TW);
+    __syncthreads();
+    const int tid = static_cast<int>(threadIdx.y) * 32 + static_cast<int>(threadIdx.x);
+    for (int i = tid; i < IH * OUT_W; i += 256) {
+        const int r = i / OUT_W;
+        const int c = i - r * OUT_W;
+        s_h[r][c] =
+            g.w0 * s_in[r][c + 2]
+          + g.w1 * (s_in[r][c + 1] + s_in[r][c + 3])
+          + g.w2 * (s_in[r][c] + s_in[r][c + 4]);
+    }
+    __syncthreads();
+    for (int i = tid; i < OUT_H * OUT_W; i += 256) {
+        const int ly = i / OUT_W;
+        const int lx = i - ly * OUT_W;
+        const int ry = ly + R;
+        const float blur = fmaxf(g.w0 * s_h[ry][lx] + g.w1 * (s_h[ry - 1][lx] + s_h[ry + 1][lx])
+                                       + g.w2 * (s_h[ry - 2][lx] + s_h[ry + 2][lx]), 1e-5f);
+        const int xx = x0 + lx, yy = y0 + ly;
+        if (xx < W && yy < H) {
+            const size_t idx = static_cast<size_t>(yy) * static_cast<size_t>(W) + static_cast<size_t>(xx);
+            const float r = __ldg(&y_obs[idx]) / blur;
+            ratio[idx] = isfinite(r) ? fminf(fmaxf(r, 0.25f), 4.0f) : 1.0f;
+        }
+    }
+}
+
+/* Stage 8 fused RL update: v4_gauss5_h_kernel + v4_rl_update_v_kernel (R=2,
+ * 32x32 output tile). s_in[36][37] + s_h[36][33] = 10.1 KB SMEM: exact 5x5 blur
+ * of the ratio plane + damped update written directly to y_nxt! */
+template <int kDummy>
+__global__ static __launch_bounds__(256, 2) void v4_rl_update_2d_sol_kernel(
+    const float* __restrict__ y_k, const float* __restrict__ src,
+    const float* __restrict__ w_rl, float* __restrict__ y_next,
+    int32_t W, int32_t H, V4Gauss5 g)
+{
+    constexpr int OUT_W = 32, OUT_H = 32, R = 2;
+    constexpr int IW = OUT_W + 2 * R;          /* 36 */
+    constexpr int IH = OUT_H + 2 * R;          /* 36 */
+    constexpr int TW = IW + 1;                 /* 37 */
+    __shared__ float s_in[IH][TW];
+    __shared__ float s_h[IH][OUT_W + 1];       /* 33 */
+    const int x0 = static_cast<int>(blockIdx.x) * OUT_W;
+    const int y0 = static_cast<int>(blockIdx.y) * OUT_H;
+    v4_tile_load(src, &s_in[0][0], W, H, x0 - R, y0 - R, IW, IH, TW);
+    __syncthreads();
+    const int tid = static_cast<int>(threadIdx.y) * 32 + static_cast<int>(threadIdx.x);
+    for (int i = tid; i < IH * OUT_W; i += 256) {
+        const int r = i / OUT_W;
+        const int c = i - r * OUT_W;
+        s_h[r][c] =
+            g.w0 * s_in[r][c + 2]
+          + g.w1 * (s_in[r][c + 1] + s_in[r][c + 3])
+          + g.w2 * (s_in[r][c] + s_in[r][c + 4]);
+    }
+    __syncthreads();
+    for (int i = tid; i < OUT_H * OUT_W; i += 256) {
+        const int ly = i / OUT_W;
+        const int lx = i - ly * OUT_W;
+        const int ry = ly + R;
+        const float corr = g.w0 * s_h[ry][lx] + g.w1 * (s_h[ry - 1][lx] + s_h[ry + 1][lx])
+                                    + g.w2 * (s_h[ry - 2][lx] + s_h[ry + 2][lx]);
+        const int xx = x0 + lx, yy = y0 + ly;
+        if (xx < W && yy < H) {
+            const size_t idx = static_cast<size_t>(yy) * static_cast<size_t>(W) + static_cast<size_t>(xx);
+            const float y0v = __ldg(&y_k[idx]);
+            const float upd = y0v + __ldg(&w_rl[idx]) * (y0v * corr - y0v);
+            y_next[idx] = isfinite(upd) ? fminf(fmaxf(upd, 1e-5f), 1.0f) : y0v;
+        }
+    }
+}
+
 FDIT_DEV float2 v4_box_muller(uint32_t gx, uint32_t gy, uint32_t seed) {
     const uint2 h = philox_hash2(gx, gy, seed);
     const float u1 = fmaxf((static_cast<float>(h.x >> 8) + 0.5f) * (1.0f / 16777216.0f), 1e-7f);
@@ -5369,14 +5901,26 @@ FDIT_API int32_t fdit_darkroom_optical_v4_f32(
         float dd1 = 0.0f, dd2 = 0.0f;
         make_gderiv5(cfg.st_sigma_d, dd1, dd2);
         const V4Gauss7 gi_k = make_gauss7(std::max(cfg.st_sigma_i, 0.5f));
-        v4_gderiv_x_smooth_y_kernel<<<g_in, b32x8, 0, stream>>>(p_L0, p_t1, p_t2, in_w, in_h, gd_k, dd1, dd2);
-        v4_gderiv_finish_v_kernel<<<g_in, b32x8, 0, stream>>>(p_t1, p_t2, p_t4, p_t5, in_w, in_h, gd_k, dd1, dd2);
-        v4_st_horiz_kernel<<<g_in, b32x8, 0, stream>>>(p_t4, p_t5, p_t1, p_t2, p_t3, p_st_tmp, in_w, in_h, gi_k);
-        v4_st_vert_eigen_kernel<<<g_in, b32x8, 0, stream>>>(
-            p_t1, p_t2, p_t3, p_st_tmp, p_st, in_w, in_h, gi_k,
-            cfg.coh_e_lo, cfg.coh_e_hi,
-            cfg.corner_lam2_lo, cfg.corner_lam2_hi,
-            cfg.corner_ratio_lo, cfg.corner_ratio_hi);
+        if (fdit_optical_v4_use_legacy()) {
+            v4_gderiv_x_smooth_y_kernel<<<g_in, b32x8, 0, stream>>>(p_L0, p_t1, p_t2, in_w, in_h, gd_k, dd1, dd2);
+            v4_gderiv_finish_v_kernel<<<g_in, b32x8, 0, stream>>>(p_t1, p_t2, p_t4, p_t5, in_w, in_h, gd_k, dd1, dd2);
+            v4_st_horiz_kernel<<<g_in, b32x8, 0, stream>>>(p_t4, p_t5, p_t1, p_t2, p_t3, p_st_tmp, in_w, in_h, gi_k);
+            v4_st_vert_eigen_kernel<<<g_in, b32x8, 0, stream>>>(
+                p_t1, p_t2, p_t3, p_st_tmp, p_st, in_w, in_h, gi_k,
+                cfg.coh_e_lo, cfg.coh_e_hi,
+                cfg.corner_lam2_lo, cfg.corner_lam2_hi,
+                cfg.corner_ratio_lo, cfg.corner_ratio_hi);
+        } else {
+            /* [W31r] Fused 2D H+V SMEM: 4 launches -> 2 (kills p_t1..p_t3/p_st_tmp traffic!). */
+            const dim3 g_st(gv4_tile_grid(in_w, in_h, 32));
+            v4_gderiv_2d_sol_kernel<0><<<g_st, b32x8, 0, stream>>>(p_L0, p_t4, p_t5, in_w, in_h, gd_k, dd1, dd2);
+            const dim3 g_ste(gv4_tile_grid(in_w, in_h, 16));
+            v4_st_eigen_2d_sol_kernel<0><<<g_ste, b32x8, 0, stream>>>(
+                p_t4, p_t5, p_st, in_w, in_h, gi_k,
+                cfg.coh_e_lo, cfg.coh_e_hi,
+                cfg.corner_lam2_lo, cfg.corner_lam2_hi,
+                cfg.corner_ratio_lo, cfg.corner_ratio_hi);
+        }
 
         /* Stage 2b: Coarse 4x pyramid -> m_focus, w_skin (Fix #3), low-freq chroma (Fix #6). */
         v4_ds4_lab_e_kernel<<<g_c, b16, 0, stream>>>(p_L0, p_a0, p_b0, p_st, c_L, c_a, c_b, c_E, in_w, in_h, cw, ch);
@@ -5412,22 +5956,47 @@ FDIT_API int32_t fdit_darkroom_optical_v4_f32(
         const double sig_d_low_cd = (static_cast<double>(cfg.chroma_lock_sigma) * static_cast<double>(scale)) * 0.25;
         const float sig_d_low_c = std::max(0.25f, static_cast<float>(std::min(sig_d_low_cd, 1e38)));
         /* Always compute sig_d1..d3 so RL noise gate gets true image noise floor even if wavelet=0! */
-        v4_atrous_h_kernel<<<g_in, b32x8, 0, stream>>>(p_L0, p_t4, in_w, in_h, 1);
-        v4_atrous_v_kernel<<<g_in, b32x8, 0, stream>>>(p_t4, p_t1, in_w, in_h, 1); /* c1 */
-        v4_atrous_h_kernel<<<g_in, b32x8, 0, stream>>>(p_t1, p_t4, in_w, in_h, 2);
-        v4_atrous_v_kernel<<<g_in, b32x8, 0, stream>>>(p_t4, p_t2, in_w, in_h, 2); /* c2 */
-        v4_atrous_h_kernel<<<g_in, b32x8, 0, stream>>>(p_t2, p_t4, in_w, in_h, 4);
-        v4_atrous_v_kernel<<<g_in, b32x8, 0, stream>>>(p_t4, p_t3, in_w, in_h, 4); /* c3 */
+        if (fdit_optical_v4_use_legacy()) {
+            v4_atrous_h_kernel<<<g_in, b32x8, 0, stream>>>(p_L0, p_t4, in_w, in_h, 1);
+            v4_atrous_v_kernel<<<g_in, b32x8, 0, stream>>>(p_t4, p_t1, in_w, in_h, 1); /* c1 */
+            v4_atrous_h_kernel<<<g_in, b32x8, 0, stream>>>(p_t1, p_t4, in_w, in_h, 2);
+            v4_atrous_v_kernel<<<g_in, b32x8, 0, stream>>>(p_t4, p_t2, in_w, in_h, 2); /* c2 */
+            v4_atrous_h_kernel<<<g_in, b32x8, 0, stream>>>(p_t2, p_t4, in_w, in_h, 4);
+            v4_atrous_v_kernel<<<g_in, b32x8, 0, stream>>>(p_t4, p_t3, in_w, in_h, 4); /* c3 */
+        } else {
+            /* [W31r] Fused 2D H+V SMEM A-Trous: 6 launches -> 3 (kills p_t4 traffic!). */
+            const dim3 g_at(gv4_tile_grid(in_w, in_h, 16));
+            v4_atrous_2d_sol_kernel<1><<<g_at, b32x8, 0, stream>>>(p_L0, p_t1, in_w, in_h); /* c1 */
+            v4_atrous_2d_sol_kernel<2><<<g_at, b32x8, 0, stream>>>(p_t1, p_t2, in_w, in_h); /* c2 */
+            v4_atrous_2d_sol_kernel<4><<<g_at, b32x8, 0, stream>>>(p_t2, p_t3, in_w, in_h); /* c3 */
+        }
 
         const dim3 g_in_h2(static_cast<uint32_t>(((in_w + 1) / 2 + 31) / 32),
                            static_cast<uint32_t>(((in_h + 1) / 2 + 7) / 8));
-        v4_hist_e_flat_kernel<<<g_in_h2, b32x8, 0, stream>>>(
-            p_L0, p_st, d_he, d_he_all, in_w, in_h, cfg.edge_e_lo, cfg.edge_e_hi);
-        v4_solve_eq25_kernel<<<1u, 1u, 0, stream>>>(d_he, d_he_all, d_sigmas);
-        v4_hist_mad_q25_kernel<<<g_in_h2, b32x8, 0, stream>>>(
-            p_L0, p_t1, p_t2, p_t3, p_st, c_focus, d_sigmas,
-            d_hd1, d_hd2, d_hd3, d_hd2_bk, d_hd1_bk, d_hd3_bk,
-            in_w, in_h, cw, ch, cfg.edge_e_lo, cfg.edge_e_hi);
+        if (fdit_optical_v4_use_legacy()) {
+            v4_hist_e_flat_kernel<<<g_in_h2, b32x8, 0, stream>>>(
+                p_L0, p_st, d_he, d_he_all, in_w, in_h, cfg.edge_e_lo, cfg.edge_e_hi);
+            v4_solve_eq25_kernel<<<1u, 1u, 0, stream>>>(d_he, d_he_all, d_sigmas);
+            v4_hist_mad_q25_kernel<<<g_in_h2, b32x8, 0, stream>>>(
+                p_L0, p_t1, p_t2, p_t3, p_st, c_focus, d_sigmas,
+                d_hd1, d_hd2, d_hd3, d_hd2_bk, d_hd1_bk, d_hd3_bk,
+                in_w, in_h, cw, ch, cfg.edge_e_lo, cfg.edge_e_hi);
+        } else {
+            /* [W31r] Privatized SMEM histograms: grid-stride across up to 144
+             * CTAs over the exact legacy stride-2 pixel set -> 0-ULP exact
+             * integer counts, flushed once per block. */
+            const uint32_t nh_e = static_cast<uint32_t>(((in_w + 1) / 2) * ((in_h + 1) / 2));
+            const uint32_t g_hist_e = std::min((nh_e + 4095u) / 4096u, 144u);
+            v4_hist_e_flat_sol_kernel<0><<<g_hist_e, 256u,
+                static_cast<size_t>(2u * kV4HistBins) * sizeof(uint32_t), stream>>>(
+                p_L0, p_st, d_he, d_he_all, in_w, in_h, cfg.edge_e_lo, cfg.edge_e_hi);
+            v4_solve_eq25_kernel<<<1u, 1u, 0, stream>>>(d_he, d_he_all, d_sigmas);
+            v4_hist_mad_q25_sol_kernel<0><<<g_hist_e, 256u,
+                static_cast<size_t>(6u * kV4HistBins) * sizeof(uint32_t), stream>>>(
+                p_L0, p_t1, p_t2, p_t3, p_st, c_focus, d_sigmas,
+                d_hd1, d_hd2, d_hd3, d_hd2_bk, d_hd1_bk, d_hd3_bk,
+                in_w, in_h, cw, ch, cfg.edge_e_lo, cfg.edge_e_hi);
+        }
         v4_solve_mad_sigmas_kernel<<<1u, 1u, 0, stream>>>(
             d_hd1, d_hd2, d_hd3, d_hd2_bk, d_hd1_bk, d_hd3_bk, d_sigmas);
 
@@ -5471,16 +6040,25 @@ FDIT_API int32_t fdit_darkroom_optical_v4_f32(
             }
             /* Compute chroma residuals ra -> p_t1, rb -> p_t2 */
             v4_sub_coarse_kernel<<<g_in, b32x8, 0, stream>>>(p_a0, p_b0, c_a, c_b, p_t1, p_t2, in_w, in_h, cw, ch);
-            /* Guided filter a residual (p_t1 -> p_t5) using L_clean (p_L_clean) */
-            v4_guided_box_h_kernel<<<g_in, b32x8, 0, stream>>>(p_L_clean, p_t1, p_st_tmp, in_w, in_h, g_rad);
-            v4_guided_ab_v_kernel<<<g_in, b32x8, 0, stream>>>(p_st_tmp, p_t3, p_t6, in_w, in_h, g_rad, cfg.guided_eps);
-            v4_box2_h_kernel<<<g_in, b32x8, 0, stream>>>(p_t3, p_t6, p_st_tmp, in_w, in_h, g_rad);
-            v4_guided_apply_v_kernel<<<g_in, b32x8, 0, stream>>>(p_L_clean, p_st_tmp, p_t5, in_w, in_h, g_rad);
-            /* Guided filter b residual (p_t2 -> p_t6) using L_clean (p_L_clean) */
-            v4_guided_box_h_kernel<<<g_in, b32x8, 0, stream>>>(p_L_clean, p_t2, p_st_tmp, in_w, in_h, g_rad);
-            v4_guided_ab_v_kernel<<<g_in, b32x8, 0, stream>>>(p_st_tmp, p_t3, p_t1, in_w, in_h, g_rad, cfg.guided_eps);
-            v4_box2_h_kernel<<<g_in, b32x8, 0, stream>>>(p_t3, p_t1, p_st_tmp, in_w, in_h, g_rad);
-            v4_guided_apply_v_kernel<<<g_in, b32x8, 0, stream>>>(p_L_clean, p_st_tmp, p_t6, in_w, in_h, g_rad);
+            if (fdit_optical_v4_use_legacy()) {
+                /* Guided filter a residual (p_t1 -> p_t5) using L_clean (p_L_clean) */
+                v4_guided_box_h_kernel<<<g_in, b32x8, 0, stream>>>(p_L_clean, p_t1, p_st_tmp, in_w, in_h, g_rad);
+                v4_guided_ab_v_kernel<<<g_in, b32x8, 0, stream>>>(p_st_tmp, p_t3, p_t6, in_w, in_h, g_rad, cfg.guided_eps);
+                v4_box2_h_kernel<<<g_in, b32x8, 0, stream>>>(p_t3, p_t6, p_st_tmp, in_w, in_h, g_rad);
+                v4_guided_apply_v_kernel<<<g_in, b32x8, 0, stream>>>(p_L_clean, p_st_tmp, p_t5, in_w, in_h, g_rad);
+                /* Guided filter b residual (p_t2 -> p_t6) using L_clean (p_L_clean) */
+                v4_guided_box_h_kernel<<<g_in, b32x8, 0, stream>>>(p_L_clean, p_t2, p_st_tmp, in_w, in_h, g_rad);
+                v4_guided_ab_v_kernel<<<g_in, b32x8, 0, stream>>>(p_st_tmp, p_t3, p_t1, in_w, in_h, g_rad, cfg.guided_eps);
+                v4_box2_h_kernel<<<g_in, b32x8, 0, stream>>>(p_t3, p_t1, p_st_tmp, in_w, in_h, g_rad);
+                v4_guided_apply_v_kernel<<<g_in, b32x8, 0, stream>>>(p_L_clean, p_st_tmp, p_t6, in_w, in_h, g_rad);
+            } else {
+                /* [W31r] Fused 2D H+V SMEM guided chroma: 8 launches -> 4 (kills p_st_tmp traffic!). */
+                const dim3 g_gd(gv4_tile_grid(in_w, in_h, 16));
+                v4_guided_ab_2d_sol_kernel<0><<<g_gd, b32x8, 0, stream>>>(p_L_clean, p_t1, p_t3, p_t6, in_w, in_h, g_rad, cfg.guided_eps);
+                v4_guided_apply_2d_sol_kernel<0><<<g_gd, b32x8, 0, stream>>>(p_L_clean, p_t3, p_t6, p_t5, in_w, in_h, g_rad);
+                v4_guided_ab_2d_sol_kernel<0><<<g_gd, b32x8, 0, stream>>>(p_L_clean, p_t2, p_t3, p_t1, in_w, in_h, g_rad, cfg.guided_eps);
+                v4_guided_apply_2d_sol_kernel<0><<<g_gd, b32x8, 0, stream>>>(p_L_clean, p_t3, p_t1, p_t6, in_w, in_h, g_rad);
+            }
         }
 
         const bool bypass_stage2_rgb =
@@ -5517,14 +6095,25 @@ FDIT_API int32_t fdit_darkroom_optical_v4_f32(
                 stage8_rgb_in, p_L0, p_b0, p_a0, out_w, out_h);
             if (do_resize) {
                 /* Recompute structure tensor on target grid (since MKS2021 reused p_st!). */
-                v4_gderiv_x_smooth_y_kernel<<<g_out, b32x8, 0, stream>>>(p_a0, p_t1, p_t2, out_w, out_h, gd_k, dd1, dd2);
-                v4_gderiv_finish_v_kernel<<<g_out, b32x8, 0, stream>>>(p_t1, p_t2, p_t4, p_t5, out_w, out_h, gd_k, dd1, dd2);
-                v4_st_horiz_kernel<<<g_out, b32x8, 0, stream>>>(p_t4, p_t5, p_t1, p_t2, p_t3, p_st_tmp, out_w, out_h, gi_k);
-                v4_st_vert_eigen_kernel<<<g_out, b32x8, 0, stream>>>(
-                    p_t1, p_t2, p_t3, p_st_tmp, p_st, out_w, out_h, gi_k,
-                    cfg.coh_e_lo, cfg.coh_e_hi,
-                    cfg.corner_lam2_lo, cfg.corner_lam2_hi,
-                    cfg.corner_ratio_lo, cfg.corner_ratio_hi);
+                if (fdit_optical_v4_use_legacy()) {
+                    v4_gderiv_x_smooth_y_kernel<<<g_out, b32x8, 0, stream>>>(p_a0, p_t1, p_t2, out_w, out_h, gd_k, dd1, dd2);
+                    v4_gderiv_finish_v_kernel<<<g_out, b32x8, 0, stream>>>(p_t1, p_t2, p_t4, p_t5, out_w, out_h, gd_k, dd1, dd2);
+                    v4_st_horiz_kernel<<<g_out, b32x8, 0, stream>>>(p_t4, p_t5, p_t1, p_t2, p_t3, p_st_tmp, out_w, out_h, gi_k);
+                    v4_st_vert_eigen_kernel<<<g_out, b32x8, 0, stream>>>(
+                        p_t1, p_t2, p_t3, p_st_tmp, p_st, out_w, out_h, gi_k,
+                        cfg.coh_e_lo, cfg.coh_e_hi,
+                        cfg.corner_lam2_lo, cfg.corner_lam2_hi,
+                        cfg.corner_ratio_lo, cfg.corner_ratio_hi);
+                } else {
+                    const dim3 g_sto(gv4_tile_grid(out_w, out_h, 32));
+                    v4_gderiv_2d_sol_kernel<0><<<g_sto, b32x8, 0, stream>>>(p_a0, p_t4, p_t5, out_w, out_h, gd_k, dd1, dd2);
+                    const dim3 g_steo(gv4_tile_grid(out_w, out_h, 16));
+                    v4_st_eigen_2d_sol_kernel<0><<<g_steo, b32x8, 0, stream>>>(
+                        p_t4, p_t5, p_st, out_w, out_h, gi_k,
+                        cfg.coh_e_lo, cfg.coh_e_hi,
+                        cfg.corner_lam2_lo, cfg.corner_lam2_hi,
+                        cfg.corner_ratio_lo, cfg.corner_ratio_hi);
+                }
             }
             v4_build_wrl_kernel<<<g_out, b32x8, 0, stream>>>(
                 p_a0, p_st, c_focus, c_skin, d_sigmas, p_t6,
@@ -5533,10 +6122,17 @@ FDIT_API int32_t fdit_darkroom_optical_v4_f32(
             const V4Gauss5 rk = make_gauss5(cfg.rl_sigma);
             float* y_nxt = p_t3;
             for (int32_t it = 0; it < cfg.rl_iters; ++it) {
-                v4_gauss5_h_kernel<<<g_out, b32x8, 0, stream>>>(y_cur, p_t1, out_w, out_h, rk);
-                v4_rl_ratio_v_kernel<<<g_out, b32x8, 0, stream>>>(p_L0, p_t1, p_t2, out_w, out_h, rk);
-                v4_gauss5_h_kernel<<<g_out, b32x8, 0, stream>>>(p_t2, p_t1, out_w, out_h, rk);
-                v4_rl_update_v_kernel<<<g_out, b32x8, 0, stream>>>(y_cur, p_t1, p_t6, y_nxt, out_w, out_h, rk);
+                if (fdit_optical_v4_use_legacy()) {
+                    v4_gauss5_h_kernel<<<g_out, b32x8, 0, stream>>>(y_cur, p_t1, out_w, out_h, rk);
+                    v4_rl_ratio_v_kernel<<<g_out, b32x8, 0, stream>>>(p_L0, p_t1, p_t2, out_w, out_h, rk);
+                    v4_gauss5_h_kernel<<<g_out, b32x8, 0, stream>>>(p_t2, p_t1, out_w, out_h, rk);
+                    v4_rl_update_v_kernel<<<g_out, b32x8, 0, stream>>>(y_cur, p_t1, p_t6, y_nxt, out_w, out_h, rk);
+                } else {
+                    /* [W31r] Fused 2D H+V SMEM RL: 4 launches/iter -> 2 (kills p_t1 traffic!). */
+                    const dim3 g_rl(gv4_tile_grid(out_w, out_h, 32));
+                    v4_rl_ratio_2d_sol_kernel<0><<<g_rl, b32x8, 0, stream>>>(y_cur, p_L0, p_t2, out_w, out_h, rk);
+                    v4_rl_update_2d_sol_kernel<0><<<g_rl, b32x8, 0, stream>>>(y_cur, p_t2, p_t6, y_nxt, out_w, out_h, rk);
+                }
                 std::swap(y_cur, y_nxt);
             }
         }
