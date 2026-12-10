@@ -414,24 +414,24 @@ static __global__ void qv_k_sgemm(const float* __restrict__ A, int lda, bool opA
  * AND 16B-aligned for LDS.128 reads). dst points at As[buf][0][0] / Bs[buf][0][0]; element
  * (kk, col) lives at dst[kk*STRIDE + col]. Scalar fallbacks are coalesced along the contiguous
  * global-memory axis (!opA/opB: consecutive threads -> consecutive k; opA/opB: consecutive m/n). */
-template <bool opA>
+template <bool opA, int StrA>
 static __device__ __forceinline__ void qv_fill_as(float* __restrict__ dst, const float* __restrict__ A,
                                                   int lda, int bm, int k0, int M, int K, bool vecA, int t) {
     if (vecA) {
         if (!opA) { /* row-major [M,K]: one float4 along k per thread; 64 rows x 4 f4/row = 256 f4 */
             const int mm = t >> 2, kf = (t & 3) << 2;
             const float4 v = *reinterpret_cast<const float4*>(A + (size_t)(bm + mm) * lda + k0 + kf);
-            dst[(kf + 0) * 68 + mm] = v.x;
-            dst[(kf + 1) * 68 + mm] = v.y;
-            dst[(kf + 2) * 68 + mm] = v.z;
-            dst[(kf + 3) * 68 + mm] = v.w;
+            dst[(kf + 0) * StrA + mm] = v.x;
+            dst[(kf + 1) * StrA + mm] = v.y;
+            dst[(kf + 2) * StrA + mm] = v.z;
+            dst[(kf + 3) * StrA + mm] = v.w;
         } else { /* [K,M]: one float4 along m per thread; 16 rows x 16 f4/row = 256 f4 */
             const int kk = t >> 4, mf = (t & 15) << 2;
             const float4 v = *reinterpret_cast<const float4*>(A + (size_t)(k0 + kk) * lda + bm + mf);
-            dst[kk * 68 + mf + 0] = v.x;
-            dst[kk * 68 + mf + 1] = v.y;
-            dst[kk * 68 + mf + 2] = v.z;
-            dst[kk * 68 + mf + 3] = v.w;
+            dst[kk * StrA + mf + 0] = v.x;
+            dst[kk * StrA + mf + 1] = v.y;
+            dst[kk * StrA + mf + 2] = v.z;
+            dst[kk * StrA + mf + 3] = v.w;
         }
     } else {
         for (int i = t; i < 1024; i += 256) {
@@ -440,12 +440,12 @@ static __device__ __forceinline__ void qv_fill_as(float* __restrict__ dst, const
             const int m = bm + mm, k = k0 + kk;
             float v = 0.0f;
             if (m < M && k < K) v = opA ? A[(size_t)k * lda + m] : A[(size_t)m * lda + k];
-            dst[kk * 68 + mm] = v;
+            dst[kk * StrA + mm] = v;
         }
     }
 }
 
-template <bool opB>
+template <bool opB, int StrB>
 static __device__ __forceinline__ void qv_fill_bs(float* __restrict__ dst, const float* __restrict__ B,
                                                   int ldb, int bn, int k0, int N, int K, bool vecB, int t) {
     if (vecB) {
@@ -454,20 +454,20 @@ static __device__ __forceinline__ void qv_fill_bs(float* __restrict__ dst, const
             for (int rep = 0; rep < 2; ++rep) {
                 const int kk = rep * 8 + (t >> 5), nf = (t & 31) << 2;
                 const float4 v = *reinterpret_cast<const float4*>(B + (size_t)(k0 + kk) * ldb + bn + nf);
-                dst[kk * 132 + nf + 0] = v.x;
-                dst[kk * 132 + nf + 1] = v.y;
-                dst[kk * 132 + nf + 2] = v.z;
-                dst[kk * 132 + nf + 3] = v.w;
+                dst[kk * StrB + nf + 0] = v.x;
+                dst[kk * StrB + nf + 1] = v.y;
+                dst[kk * StrB + nf + 2] = v.z;
+                dst[kk * StrB + nf + 3] = v.w;
             }
         } else { /* [N,K]: two float4 along k per thread; 128 cols x 4 f4/col = 512 f4 */
             #pragma unroll
             for (int rep = 0; rep < 2; ++rep) {
                 const int nn = rep * 64 + (t >> 2), kf = (t & 3) << 2;
                 const float4 v = *reinterpret_cast<const float4*>(B + (size_t)(bn + nn) * ldb + k0 + kf);
-                dst[(kf + 0) * 132 + nn] = v.x;
-                dst[(kf + 1) * 132 + nn] = v.y;
-                dst[(kf + 2) * 132 + nn] = v.z;
-                dst[(kf + 3) * 132 + nn] = v.w;
+                dst[(kf + 0) * StrB + nn] = v.x;
+                dst[(kf + 1) * StrB + nn] = v.y;
+                dst[(kf + 2) * StrB + nn] = v.z;
+                dst[(kf + 3) * StrB + nn] = v.w;
             }
         }
     } else {
@@ -477,7 +477,7 @@ static __device__ __forceinline__ void qv_fill_bs(float* __restrict__ dst, const
             const int n2 = bn + nn, k2 = k0 + kk;
             float v = 0.0f;
             if (n2 < N && k2 < K) v = opB ? B[(size_t)n2 * ldb + k2] : B[(size_t)k2 * ldb + n2];
-            dst[kk * 132 + nn] = v;
+            dst[kk * StrB + nn] = v;
         }
     }
 }
@@ -509,15 +509,15 @@ qv_sgemm_64x128_sol_kernel(const float* __restrict__ A, int lda,
         for (int q = 0; q < 8; ++q) acc[r][q] = 0.0f;
 
     int buf = 0;
-    qv_fill_as<opA>(&As[0][0][0], A, lda, bm, 0, M, K, vecA && inA_m && (K >= 16), t);
-    qv_fill_bs<opB>(&Bs[0][0][0], B, ldb, bn, 0, N, K, vecB && inB_n && (K >= 16), t);
+    qv_fill_as<opA, 68>(&As[0][0][0], A, lda, bm, 0, M, K, vecA && inA_m && (K >= 16), t);
+    qv_fill_bs<opB, 132>(&Bs[0][0][0], B, ldb, bn, 0, N, K, vecB && inB_n && (K >= 16), t);
     __syncthreads();
     for (int k0 = 0; k0 < K; k0 += 16) {
         const int nxt = buf ^ 1;
         const int kn = k0 + 16;
         if (kn < K) {
-            qv_fill_as<opA>(&As[nxt][0][0], A, lda, bm, kn, M, K, vecA && inA_m && (kn + 16 <= K), t);
-            qv_fill_bs<opB>(&Bs[nxt][0][0], B, ldb, bn, kn, N, K, vecB && inB_n && (kn + 16 <= K), t);
+            qv_fill_as<opA, 68>(&As[nxt][0][0], A, lda, bm, kn, M, K, vecA && inA_m && (kn + 16 <= K), t);
+            qv_fill_bs<opB, 132>(&Bs[nxt][0][0], B, ldb, bn, kn, N, K, vecB && inB_n && (kn + 16 <= K), t);
         }
         #pragma unroll
         for (int kk = 0; kk < 16; ++kk) {
@@ -616,6 +616,188 @@ qv_sgemm_32x64_sol_kernel(const float* __restrict__ A, int lda,
             }
         }
     }
+}
+
+/* ========================= FD-W31t Pure-PTX TF32 Tensor-Core SGEMM ========================= */
+
+/* float -> TF32 bits via PTX cvt.rna.tf32.f32 (round-to-nearest-away, 10-bit mantissa). The result
+ * is a .b32 register holding the exact operand encoding mma.sync.aligned.m16n8k8.row.col.
+ * f32.tf32.tf32.f32 consumes (PTX ISA sec. 9.7.14.5). sm_80+ only. */
+__device__ __forceinline__ uint32_t qv_tf32_bits(float f) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(f));
+    return r;
+}
+
+/* Primary SoL TF32 Tensor-Core SGEMM: C[m,n] = alpha*sum_k opA(A)[m,k]*opB(B)[k,n] (+ bias[m])
+ * (+ resid[m*ldc+n]). 64x128 output tile, 256 threads = 8 warps in a 2x4 arrangement; each warp
+ * owns a 32x32 output tile = 2x4 m16n8 MMA tiles = 2*4*4 = 32 FP32 accumulators (~64-80 regs,
+ * 0 B spills on sm_80 AND sm_120 via __launch_bounds__(256, 2)). Double-buffered SMEM
+ * As[2][16][68] + Bs[2][16][132] (12.8 KB/buffer, bank-conflict-free strides 68/132) filled by the
+ * proven qv_fill_as/qv_fill_bs float4/scalar helpers; operands are converted to TF32 bits with
+ * cvt.rna.tf32.f32 at fragment-load time. Fragment mapping (m16n8k8.row.col, PTX ISA 9.7.14.5):
+ * groupID = lane>>2, tid_in_grp = lane&3; A: a0=(g,t4) a1=(g+8,t4) a2=(g,t4+4) a3=(g+8,t4+4);
+ * B (col-major 8x8 == row-major B[k,n]): b0=(k=t4,n=g) b1=(k=t4+4,n=g); D: c0=(g,2*t4)
+ * c1=(g,2*t4+1) c2=(g+8,2*t4) c3=(g+8,2*t4+1). resid may equal Cc (qv_attn/qv_rb in-place
+ * residual, read-before-write per element) — hence NO __restrict__ on Cc/resid. */
+template <bool opA, bool opB>
+static __global__ void __launch_bounds__(256, 2)
+qv_sgemm_tf32_sol_kernel(const float* __restrict__ A, int lda,
+                         const float* __restrict__ B, int ldb,
+                         int M, int N, int K, float alpha,
+                         float* Cc, int ldc,
+                         const float* __restrict__ bias, const float* resid,
+                         bool vecA, bool vecB) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    /* Strides 72 / 136 (= stride mod 32 == {8, 8}): every warp's fragment load reads the same
+     * column group across 8 distinct banks -> zero bank conflicts on both sm_80 and sm_120. */
+    __shared__ __align__(16) float As[2][16][72];
+    __shared__ __align__(16) float Bs[2][16][136];
+    const int bm = blockIdx.y * 64, bn = blockIdx.x * 128;
+    const int t = threadIdx.x;
+    const int warp_id = t >> 5;                 /* 0..7  */
+    const int lane = t & 31;                    /* 0..31 */
+    const int group = lane >> 2;                /* groupID   0..7 */
+    const int t4 = lane & 3;                    /* tid_in_grp 0..3 */
+    const int warp_m = (warp_id >> 2) * 32;     /* 0 or 32 */
+    const int warp_n = (warp_id & 3) * 32;      /* 0, 32, 64 or 96 */
+    const bool inA_m = (bm + 64 <= M);
+    const bool inB_n = (bn + 128 <= N);
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
+        }
+
+    int buf = 0;
+    qv_fill_as<opA, 72>(&As[0][0][0], A, lda, bm, 0, M, K, vecA && inA_m && (K >= 16), t);
+    qv_fill_bs<opB, 136>(&Bs[0][0][0], B, ldb, bn, 0, N, K, vecB && inB_n && (K >= 16), t);
+    __syncthreads();
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        const int nxt = buf ^ 1;
+        const int kn = k0 + 16;
+        if (kn < K) {
+            qv_fill_as<opA, 72>(&As[nxt][0][0], A, lda, bm, kn, M, K, vecA && inA_m && (kn + 16 <= K), t);
+            qv_fill_bs<opB, 136>(&Bs[nxt][0][0], B, ldb, bn, kn, N, K, vecB && inB_n && (kn + 16 <= K), t);
+        }
+        #pragma unroll
+        for (int kk = 0; kk < 16; kk += 8) {
+            /* Hoist this warp's TF32 fragments out of the mi/ni loop so each of the 8 mma ops
+             * reuses them: af[2][4] for the two m16 A-tiles, bf[4][2] for the four n8 B-tiles. */
+            uint32_t af[2][4], bf[4][2];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int row0 = warp_m + mi * 16;
+                af[mi][0] = qv_tf32_bits(As[buf][kk + t4    ][row0 + group    ]);
+                af[mi][1] = qv_tf32_bits(As[buf][kk + t4    ][row0 + group + 8]);
+                af[mi][2] = qv_tf32_bits(As[buf][kk + t4 + 4][row0 + group    ]);
+                af[mi][3] = qv_tf32_bits(As[buf][kk + t4 + 4][row0 + group + 8]);
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int col0 = warp_n + ni * 8;
+                bf[ni][0] = qv_tf32_bits(Bs[buf][kk + t4    ][col0 + group]);
+                bf[ni][1] = qv_tf32_bits(Bs[buf][kk + t4 + 4][col0 + group]);
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    float d0 = acc[mi][ni][0], d1 = acc[mi][ni][1];
+                    float d2 = acc[mi][ni][2], d3 = acc[mi][ni][3];
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                        : "r"(af[mi][0]), "r"(af[mi][1]), "r"(af[mi][2]), "r"(af[mi][3]),
+                          "r"(bf[ni][0]), "r"(bf[ni][1]));
+                    acc[mi][ni][0] = d0; acc[mi][ni][1] = d1;
+                    acc[mi][ni][2] = d2; acc[mi][ni][3] = d3;
+                }
+            }
+        }
+        __syncthreads();
+        buf = nxt;
+    }
+
+    /* Fused epilogue: lane owns (row0+group, col0+t4*2..+1) and the +8-row twin. Bounds-checked so
+     * guard rows/cols beyond M/N are never written. NO __restrict__ on Cc/resid (resid == Cc). */
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int row0 = bm + warp_m + mi * 16;          /* GLOBAL row base */
+            const int col0 = bn + warp_n + ni * 8 + t4 * 2;  /* GLOBAL col base */
+            const int rA = row0 + group, rB = row0 + group + 8;
+            if (rA < M && col0 < N) {
+                const size_t baseA = static_cast<size_t>(rA) * ldc;
+                const float bv = bias ? bias[rA] : 0.0f;
+                float v = alpha * acc[mi][ni][0] + bv;
+                if (resid) v += resid[baseA + col0];
+                Cc[baseA + col0] = v;
+                if (col0 + 1 < N) {
+                    v = alpha * acc[mi][ni][1] + bv;
+                    if (resid) v += resid[baseA + col0 + 1];
+                    Cc[baseA + col0 + 1] = v;
+                }
+            }
+            if (rB < M && col0 < N) {
+                const size_t baseB = static_cast<size_t>(rB) * ldc;
+                const float bv = bias ? bias[rB] : 0.0f;
+                float v = alpha * acc[mi][ni][2] + bv;
+                if (resid) v += resid[baseB + col0];
+                Cc[baseB + col0] = v;
+                if (col0 + 1 < N) {
+                    v = alpha * acc[mi][ni][3] + bv;
+                    if (resid) v += resid[baseB + col0 + 1];
+                    Cc[baseB + col0 + 1] = v;
+                }
+            }
+        }
+    }
+#else
+    /* FP32 CUDA-core fallback for sm < 80: same 64x128 output tile and the same 256-thread block;
+     * each thread reduces one SMEM row strip of 32 columns over the BK=16 tiles (single-buffered). */
+    __shared__ float As[16][72], Bs[16][136];
+    const int bm = blockIdx.y * 64, bn = blockIdx.x * 128;
+    const int t = threadIdx.x;
+    const bool inA_m = (bm + 64 <= M);
+    const bool inB_n = (bn + 128 <= N);
+    float acc[32];
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) acc[j] = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        qv_fill_as<opA, 72>(&As[0][0], A, lda, bm, k0, M, K, vecA && inA_m && (k0 + 16 <= K), t);
+        qv_fill_bs<opB, 136>(&Bs[0][0], B, ldb, bn, k0, N, K, vecB && inB_n && (k0 + 16 <= K), t);
+        __syncthreads();
+        const int r = t >> 2;             /* 0..63: SMEM row this thread reduces */
+        const int c0 = (t & 3) * 32;      /* 0, 32, 64 or 96: column strip start */
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float a = As[kk][r];
+            #pragma unroll
+            for (int j = 0; j < 32; ++j) acc[j] += a * Bs[kk][c0 + j];
+        }
+        __syncthreads();
+    }
+    const int m = bm + (t >> 2);
+    if (m < M) {
+        const float bv = bias ? bias[m] : 0.0f;
+        const size_t base = static_cast<size_t>(m) * ldc;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int n2 = bn + ((t & 3) * 32) + j;
+            if (n2 < N) {
+                float v = alpha * acc[j] + bv;
+                if (resid) v += resid[base + n2];
+                Cc[base + n2] = v;
+            }
+        }
+    }
+#endif
 }
 
 /* Pixel-coalesced RMS norm (+ optional fused SiLU). HW>=512: one thread per pixel, zero SMEM,
@@ -873,6 +1055,14 @@ static inline bool qv_use_legacy() {
     return (e != nullptr) && (std::strcmp(e, "1") == 0);
 }
 
+/* Dynamic per-call FP32 opt-out: FDIT_QWEN21_VAE_FP32 == "1" selects the exact 23-bit FP32 SoL
+ * SGEMM kernels instead of the default TF32 Tensor-Core path. NEVER cached in a static bool —
+ * re-read every call so graph capture/replay and mixed runs agree. */
+static inline bool qv_use_fp32() {
+    const char* e = std::getenv("FDIT_QWEN21_VAE_FP32");
+    return (e != nullptr) && (std::strcmp(e, "1") == 0);
+}
+
 /* SoL RMS launcher: fused SiLU when requested; HW>=512 one-thread-per-pixel, else 2D block form. */
 static int qv_rms_sol(const float* x, const float* gamma, int C, int HW, float* y, bool fuse_silu,
                       cudaStream_t st) {
@@ -890,8 +1080,12 @@ static int qv_rms_sol(const float* x, const float* gamma, int C, int HW, float* 
     return FDIT_QV_OK;
 }
 
-/* SoL SGEMM dispatcher with fused bias/resid epilogue: primary 128x128 tile when M>=64 && N>=64,
- * small-tile 32x64 fallback otherwise. vecA/vecB enable float4 SMEM-fill global loads on interior
+/* SoL SGEMM dispatcher with fused bias/resid epilogue and three-way dynamic per-call dispatch
+ * (NEVER cached in a static bool): legacy callers never reach here (they gate on qv_use_legacy);
+ * FDIT_QWEN21_VAE_FP32 == "1" keeps the exact 23-bit FP32 FD-W31s kernels (primary 64x128 tile
+ * when M>=64 && N>=64, small-tile 32x64 fallback otherwise); otherwise the default Pure-PTX TF32
+ * Tensor-Core kernel takes over for M>=16 && N>=16 && K>=8 (tiny M<16 like decoder.head.2 M=4
+ * falls back to the 32x64 FP32 tile). vecA/vecB enable float4 SMEM-fill global loads on interior
  * aligned tiles; scalar tails handle arbitrary M/N/K. */
 static int qv_gemm_sol(const float* A, int lda, bool opA, const float* B, int ldb, bool opB,
                        int M, int N, int K, float alpha, float* Cc, int ldc,
@@ -900,6 +1094,18 @@ static int qv_gemm_sol(const float* A, int lda, bool opA, const float* B, int ld
     const bool vb_al = ((reinterpret_cast<uintptr_t>(B) & 15u) == 0u) && ((ldb % 4) == 0);
     const bool vecA = opA ? va_al : (va_al && ((K % 4) == 0));
     const bool vecB = opB ? (vb_al && ((K % 4) == 0)) : (vb_al && ((N % 4) == 0));
+    if (!qv_use_fp32() && M >= 16 && N >= 16 && K >= 8) {
+        const dim3 grid((unsigned)((N + 127) / 128), (unsigned)((M + 63) / 64));
+        if (!opA) {
+            if (!opB) qv_sgemm_tf32_sol_kernel<false, false><<<grid, 256, 0, st>>>(A, lda, B, ldb, M, N, K, alpha, Cc, ldc, bias, resid, vecA, vecB);
+            else      qv_sgemm_tf32_sol_kernel<false, true ><<<grid, 256, 0, st>>>(A, lda, B, ldb, M, N, K, alpha, Cc, ldc, bias, resid, vecA, vecB);
+        } else {
+            if (!opB) qv_sgemm_tf32_sol_kernel<true , false><<<grid, 256, 0, st>>>(A, lda, B, ldb, M, N, K, alpha, Cc, ldc, bias, resid, vecA, vecB);
+            else      qv_sgemm_tf32_sol_kernel<true , true ><<<grid, 256, 0, st>>>(A, lda, B, ldb, M, N, K, alpha, Cc, ldc, bias, resid, vecA, vecB);
+        }
+        QV_OK_(cudaGetLastError());
+        return FDIT_QV_OK;
+    }
     if (M >= 64 && N >= 64) {
         const dim3 grid((unsigned)((N + 127) / 128), (unsigned)((M + 63) / 64));
         if (!opA) {
