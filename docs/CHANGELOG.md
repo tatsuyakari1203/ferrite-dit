@@ -2,6 +2,22 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W32c — SeedVR2 0-ULP Bit-Exact Multi-Threaded Mitchell-Netravali Resize Speed-of-Light (HEAD `7223987`)
+
+### Added
+- **FD-W32c (`7223987`) — SeedVR2 0-ULP Bit-Exact Multi-Threaded Mitchell-Netravali Resize Speed-of-Light:** `cuda/src/fdit_seedvr2.cu` + `cuda/tests/test_seedvr2_resize_sol.cpp` — adds `svr2_resize_sol` with exception-safe parallel row-stripe runner (up to **8** `std::thread`s, inline fallback `< 32,768 px`) and uninitialized `std::unique_ptr<float[]>` tmp staging (eliminates multi-tens-of-MB zero-fill memset) across identity, horizontal, and vertical separable Mitchell-Netravali passes preserving exact legacy evaluation order -> **0-ULP** uint32 bit-identical; dynamic per-call `FDIT_SVR2_RESIZE_LEGACY=1` opt-out; compiled `sm_80`+`sm_120`: **0** warnings, **0 B** spills, exact **16/16** exports (**388/388** total `libferrite_dit.so`).
+
+### Verified
+- FD-W32c live-verified on RTX 5060 Ti: `test_seedvr2_resize_sol` **63/63** PASS (**0-ULP** bit-exact across all modes/shapes; ABBA 1080p->4K upscale **202.023 -> 46.318 ms = 4.362×**, 4K->1080p downscale **119.161 -> 27.820 ms = 4.283×**, 4K identity **8.491 -> 7.222 ms = 1.176×**); golden `test_seedvr2 --unit` PASS (SoL & LEGACY=1).
+
+## Wave FD-W32b — SeedVR2 VAE Pure-PTX FP16 Split-D FlashAttention-2 (D=512) & Cached cuBLASLt Plans (HEAD `8acba37`)
+
+### Added
+- **FD-W32b (`8acba37`) — SeedVR2 VAE Pure-PTX FP16 Split-D FlashAttention-2 (D=512) & Cached cuBLASLt Plans:** `cuda/src/fdit_seedvr2_vae.cu` + `cuda/tests/test_seedvr2_vae_sol.cpp` — adds internal static `__global__` SoL kernel `svr2_vae_attn_fa2_sol_kernel` (Pure-PTX FP16 `mma.sync.aligned.m16n8k16` Tensor-Core Split-D FlashAttention-2 for mid-block single-head Attention(512), `Br=16xBc=16`, 4 warps x 128 cols, **39,680 B** static SMEM < 48 KB with zero opt-in, **152 regs** sm_80 / **158 regs** sm_120, **0 B** spills, exact `sm<80` scalar fallback); skips allocating `attn_s`/`attn_p`/`attn_o`/`attn_rm`/`attn_rs` in `VaeScratch::alloc` on SoL path (**-2.63 MB** scratch VRAM); caches cuBLASLt GEMM plans (desc+layouts+algo keyed on `(m,n,k,trans_b,out_f32)`) in `FditSeedVr2Vae` with clean destroy before `cublasLtDestroy`; dynamic per-call `FDIT_SVR2_VAE_LEGACY=1` opt-out; compiled `sm_80`+`sm_120`: **0** warnings, **0 B** spills, exact **6/6** exports (**388/388** total `libferrite_dit.so`).
+
+### Verified
+- FD-W32b live-verified on RTX 5060 Ti: `test_seedvr2_vae_sol` **17/17** PASS (encode 128x128 & 256x256 cos=**1.000000** rel_l2=**4.85e-4–5.89e-4**; decode lat 16x16 & 32x32 cos=**0.999994–0.999995** rel_l2=**3.21e-3–3.35e-3**; scratch **69.93 -> 67.31 MB** (**-2.63 MB**); **0 B** VRAM leak x3; **0-bit-diff** determinism; ABBA lat 48x48 **55.004 -> 54.894 ms**); golden `test_seedvr2 --unit` PASS (SoL & LEGACY=1).
+
 ## Wave FD-W31z — AlphaAnything mid_stage NHWC-direct Pure-PTX FP16 Tensor-Core FlashAttention-2 (HEAD `56adce3`)
 
 ### Added
