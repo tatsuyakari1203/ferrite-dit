@@ -2,6 +2,14 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W30m — 2-Kernel O(1) Cascaded Double-Box Halation & -80% VRAM Pool 26MP Lens Optics (HEAD `a861dc9`)
+
+### Added
+- **FD-W30m (`a861dc9`) — 2-Kernel O(1) Cascaded Double-Box Halation & -80% VRAM Pool 26MP Lens Optics:** `cuda/src/fdit_lens_optics.cu` + `cuda/tests/test_lens_optics_sol.cpp` — collapses the legacy 7-launch halation chain in `fdit_lens_optics_apply_f32` into 2 O(1) kernels by exploiting exact matrix associativity `V_R(H_R(V_R(H_R(x)))) == V_R(V_R(H_R(H_R(x)))))` (exact for all W,H>=1 and R in [1..32] including replicate boundaries; exact ABI preserved, exact **2/2** C exports, dynamic per-call `FDIT_LENS_OPTICS_LEGACY=1` opt-out): `fd_lo_h2_spec_sol` fuses prep + specular + double horizontal box blur via TJ=512 Q25 `uint32` Hillis-Steele warp prefix scans (**4.9 KiB** static SMEM, emits s3 only when CA or dst==src needs it, skipping G/B decode when s3==NULL); `fd_lo_v2_main_sol` fuses double vertical O(1) +1/-1 slide (32x32 tile, <=32 KiB dynamic SMEM) + main pixel math (CA/vignette/halation/mask/sRGB); compact scratch pool with atexit cleanup cutting VRAM by **-80.8%** for !CA out-of-place (**94.0 MiB** vs **490.0 MiB** legacy @ 26MP), **-20%** for CA/in-place, **0 B** warm 3-cycle VRAM leak.
+
+### Verified
+- FD-W30m live-verified on RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2): **0 B** local stack spills on BOTH `sm_80` and `sm_120`, `libferrite_dit.so` rebuilt at exact **385/385** C exports; `cuda/tests/test_lens_optics.cpp`: PASS (26MP vignette+CA **1.64 ms**, halation worst **3.92 ms**); `cuda/tests/test_lens_optics_sol.cpp`: **1,238/1,238** PASS (FP64 parity worst **3.596e-7**, legacy parity worst **2.384e-7**, **0 B** warm 3-cycle VRAM leak); interleaved ABBA @ `6240x4160` (26MP): halation R=6 out-of-place **7.168 -> 2.921 ms** (**2.45×**), halation R=16 + CA in-place **8.132 -> 3.860 ms** (**2.11×**), halation R=32 out-of-place **9.999 -> 3.078 ms** (**3.25×**, O(1) radius invariance).
+
 ## Wave FD-W30j — Speed-of-Light O(1) Prefix Scans, u32 Q16 Veil & -50% VRAM Pool 26MP Dehaze+Clarity (HEAD `ea2c07b`)
 
 ### Added
