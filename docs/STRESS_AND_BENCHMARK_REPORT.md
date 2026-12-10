@@ -282,6 +282,30 @@ Final state: Public C ABI unchanged by this wave — exact **388/388** dynamic e
 
 ---
 
+## Wave FD-W32i Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `074e1de`)
+
+MiniMax-H3 DiT 0-BIT-DIFF Fused Gate-Add+RMSNorm+AdaLN+FWHT256+INT8 & 2D Vectorized SoL Kernels (internal static `__global__` SoL kernels: `h3_mod_gate_add_rmsnorm_adaln_convrot_quant_i8_sol_kernel`, `h3_mod_gate_add_sol_kernel`, `h3_adaln_curve_proj_sol_kernel`, `h3_swiglu_bf16_sol_kernel`, `h3_add_bias_{bf16,f32_to_bf16,f32}_sol_kernel`, `h3_blend_pdd_f32_sol_kernel`; exact **13/13** C ABI exports, dynamic per-call `FDIT_H3_DIT_LEGACY=1` opt-out) — verified with `test_minimax_h3_sol` ALL PASS and exact **0-BIT-DIFF**:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W32i (`074e1de`) | MiniMax-H3 DiT 0-BIT-DIFF Fused Gate-Add+RMSNorm+AdaLN+FWHT256+INT8 & 2D Vectorized SoL Kernels (`cuda/src/fdit_minimax_h3.cu`, `cuda/tests/test_minimax_h3_sol.cpp`) | Adds 7 internal static `__global__` 0-BIT-DIFF SoL kernels: `h3_mod_gate_add_rmsnorm_adaln_convrot_quant_i8_sol_kernel` (36 regs sm_80 / 40 regs sm_120, 88 B SMEM, 672 threads, fuses Step-5e MSA gated residual slot 2 with Step-5f MLP RMSNorm+AdaLN+FWHT-256+INT8 quant slots 3,4 using exact register-side BF16 round-trip, eliminating 32 launches and 32 full `[cm, 5376]` BF16 DRAM reads per step), `h3_mod_gate_add_sol_kernel` (28/31 regs), `h3_adaln_curve_proj_sol_kernel` (24/24 regs, uint4 8xFP16 weights), `h3_swiglu_bf16_sol_kernel` (32/31 regs, uint4), `h3_add_bias_{bf16,f32_to_bf16,f32}_sol_kernel` (37-38 regs, 2D grids killing all 64-bit `idx/D` and `idx%D` divisions), and `h3_blend_pdd_f32_sol_kernel` (48 regs, float4 vectorized PDD head blending); dynamic per-call `FDIT_H3_DIT_LEGACY=1` opt-out; compiled `sm_80`+`sm_120`: **0** warnings, **0 B** spills, exact **13/13** exports (**388/388** total `libferrite_dit.so`) |
+
+Final state: Public C ABI unchanged by this wave — exact **13/13** C ABI exports, **388/388** dynamic exports in rebuilt `libferrite_dit.so`; live RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2) verification on real 32-layer W4A8 checkpoint: `test_minimax_h3_sol` ALL PASS with EXACT **0-BIT-DIFF** (`diff_bits=0`, `cos=1.000000`, `rel_l2=0.000e+00`, 0 NaNs) across `refine_text`, multi-chunk `SAGE-INT8` & `FA2` (`mlp_chunk=128`), and 1-shot production `SAGE-INT8` (`mlp_chunk=2048`); **0-bit-diff** determinism; **0 B** VRAM leak across 3 full create/refine/forward/destroy cycles; palindromic ABBA (1-shot `SAGE-INT8`): lat 32x32 **136.750 -> 136.370 ms**, lat 64x64 **422.734 -> 421.223 ms** (**-1.51 ms**).
+
+---
+
+## Wave FD-W32h Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `4774c51`)
+
+FLUX.2/3 VAE P5 STAGE0_V4 Despike & TPDF U8 Quantizer Speed-of-Light (26MP) (internal static `__global__` SoL kernels: `p5_rgb_to_oklab_planar_sol_kernel`, `p5_oklab_med3_impulse_sol_kernel`, `p5_oklab_med5_to_rgb_sol_kernel`, `p5_quantize_tpdf_sol_kernel` + scalar fallback; exact **18/18** C ABI exports, unchanged `fdit_vae_despike_ws_bytes` ABI, dynamic per-call `FDIT_VAE_P5_LEGACY=1` opt-out) — verified with `test_vae_p5_despike_quant_sol` **1605/1605** PASS and golden `test_optical_v4` **114/114** PASS:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W32h (`4774c51`) | FLUX.2/3 VAE P5 STAGE0_V4 Despike & TPDF U8 Quantizer Speed-of-Light (26MP) (`cuda/src/fdit_flux2_vae.cu`, `cuda/tests/test_vae_p5_despike_quant_sol.cpp`) | Adds 5 internal static `__global__` SoL kernels (exact **18/18** exports, **388/388** total `libferrite_dit.so`, unchanged `fdit_vae_despike_ws_bytes` ABI, 100% CUDA-Graph capture safe, dynamic per-call `FDIT_VAE_P5_LEGACY=1` opt-out; compiled `sm_80`+`sm_120`: **0** warnings, **0 B** spills): `p5_rgb_to_oklab_planar_sol_kernel` (32/33 regs, 4-px coalesced 3xfloat4 RGB -> float4 L/a/b with SFU+Halley cbrt and EX2/LG2 sRGB), `p5_oklab_med3_impulse_sol_kernel` (40/37 regs, 4084 B SMEM, 32x8 tile with 1-px clamped halo SMEM and CTA-reduced `d_cnt` atomicAdd), `p5_oklab_med5_to_rgb_sol_kernel` (32/34 regs, 6532 B SMEM, fuses 2x `p5_med5_horiz` + `p5_oklab_med5_vert_apply` + `p5_oklab_planar_to_rgb` into ONE 32x8 SMEM-tiled kernel cutting STAGE0_V4 from **7 -> 4** launches and eliminating **624 MB** intermediate DRAM traffic at 26MP), and `p5_quantize_tpdf_sol_kernel` / scalar fallback (28/29 and 20/21 regs, 4-px 3xfloat4 -> 3xuint32 coalesced RGB U8 packing at **411 GB/s = 92%** GDDR7 peak) |
+
+Final state: Public C ABI unchanged by this wave — exact **18/18** C ABI exports, **388/388** dynamic exports in rebuilt `libferrite_dit.so`; live RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2) verification: `test_vae_p5_despike_quant_sol` **1605/1605** PASS (odd/aligned, in-place/out-of-place, sRGB/linear, all 3 dither modes, **0-bit-diff** NONE/PHILOX sRGB, CUDA-Graph 3x poisoned replay, **0-bit-diff** determinism, **0 B** VRAM leak x3); 26MP (6240x4160) palindromic ABBA: STAGE0_V4 sRGB **8.919 -> 6.340 ms** (**1.41x**), linear **8.931 -> 6.300 ms** (**1.42x**), quant TPDF **0.960-0.971 -> 0.950-0.960 ms**; golden `test_optical_v4` **114/114** PASS (SoL & LEGACY=1).
+
+---
+
 ## Wave FD-W32g Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `73c882e`)
 
 FLUX.3 SMEM-Tiled BF16 Transpose & 2D Masked Euler Speed-of-Light (internal static `__global__` SoL kernels: `transpose_2d_bf16_sol_kernel` + `euler_step_masked_sol_kernel`; exact **13/13** C ABI exports, dynamic per-call `FDIT_FLUX3_OPS_LEGACY=1` opt-out) — verified with `test_flux3_transpose_euler_sol` **987/987** PASS and exact **0-BIT-DIFF**:
