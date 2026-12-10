@@ -258,6 +258,30 @@ Final state: Public C ABI unchanged by this wave — exact **3/3** C ABI exports
 
 ---
 
+## Wave FD-W30n Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `e1cd922`)
+
+2-Kernel O(1) Cascaded Speed-of-Light Frequency Separation (collapses the legacy 6 launches by exploiting exact replicate-padded separable box associativity `V_Rv(H_Rv(V_Rp(H_Rp))) == V_Rv(V_Rp(H_Rv(H_Rp)))`, exact ABI preserved with exact **3/3** C exports and exact `4*n` caller workspace, dynamic per-call `FDIT_FREQ_SEP_LEGACY=1` opt-out) — verified with **1,373/1,373** PASS and **0 B** warm 3-cycle VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30n (`e1cd922`) | 2-Kernel O(1) Cascaded Speed-of-Light Frequency Separation (`cuda/src/fdit_freq_sep.cu`, `cuda/tests/test_freq_sep_sol.cpp`) | Exploits exact replicate-padded separable box associativity `V_Rv(H_Rv(V_Rp(H_Rp))) == V_Rv(V_Rp(H_Rv(H_Rp)))` collapsing the legacy 6 launches into 2 O(1) kernels: `fd_fs_h_cascade_sol` TJ=512 chunk-3 Q25 `uint32` Hillis-Steele warp prefix scans (**4.7 KiB** static SMEM) fusing sanitize + H_Rp + H_Rv; `fd_fs_v_cascade_recon_sol` (32x32 tile, <=32 KiB dynamic SMEM) O(1) +1/-1 vertical Pass-1 slide fusing V_Rp + V_Rv + reconstruction; exact ABI preserved — exact **3/3** C exports, exact `4*n` caller workspace (**0 B** extra VRAM, **ZERO** `cudaMalloc`, **100%** CUDA-Graph capture/replay bit-exact), exact 0-ULP opacity==0.0f fast path, **385/385** `libferrite_dit.so`, **0 B** stack/spills on `sm_80` & `sm_120` |
+
+Final state: Public C ABI unchanged by this wave — exact **3/3** C ABI exports, **385/385** dynamic exports in rebuilt `libferrite_dit.so`; live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification: **0 B** stack/spills on BOTH `sm_80` and `sm_120`; `cuda/tests/test_freq_sep.cpp`: PASS (golden, **4.446 ms** @ 26MP, **0 B** VRAM delta); `cuda/tests/test_freq_sep_sol.cpp`: **1,373/1,373** PASS (**352 combos**, worst **2.29e-6** vs FP64 ref, **1.31e-5** vs legacy, CUDA-Graph memcmp==0, **0 B** warm 3-cycle VRAM leak); interleaved ABBA @ `6240x4160` (26MP): Rp=3 Rv=16 out-of-place **6.868 -> 4.832 ms** (**1.42×**), skin+prot in-place **6.881 -> 4.823 ms** (**1.43×**), Rp=8 Rv=32 out-of-place **8.027 -> 5.881 ms** (**1.37×**).
+
+---
+
+## Wave FD-W30o Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `3f0c4a1`)
+
+2-Kernel Fused Joint-Bilateral + Inline Pore-Box Speed-of-Light Skin Retouch & -50% VRAM Pool (collapses the legacy 3 launches into 2 kernels eliminating `fd_sr_box_v_kernel` and the `Dbox` plane, exact ABI preserved with exact **2/2** C exports, dynamic per-call `FDIT_SKIN_RETOUCH_LEGACY=1` opt-out) — verified with **1,595/1,595** PASS and **0 B** warm 3-cycle VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30o (`3f0c4a1`) | 2-Kernel Fused Joint-Bilateral + Inline Pore-Box Speed-of-Light Skin Retouch & -50% VRAM Pool (`cuda/src/fdit_skin_retouch.cu`, `cuda/tests/test_skin_retouch_sol.cpp`) | Collapses the legacy 3 launches into 2 kernels eliminating `fd_sr_box_v_kernel` and the `Dbox` plane: `fd_sr_h_sol` stages r|g|b + precomputed Rec.709 luma sl[cols] in ~4.7 KiB dynamic SMEM with d=0 unrolled + symmetric (-d,+d) pairs sharing wsp[R+d], SFU exp2f/log2f range weights & gamma decode; `fd_sr_bilat_v_fused_sol` (32x32 tiles, 4 rows/thread, <=32.9 KiB SMEM) with early w<=0 skip before ALL bilateral/pore work, inline __ldg pore-box V accumulation + blend + shine suppression + SFU gamma encode; compact alloc-once scratch pool with std::atexit cleanup cutting VRAM by **-50.3%** for do_box=0 (**586 vs 1,180 MiB** @ 26MP), **-25.3%** / **-298 MiB** for do_box=1 (**882 vs 1,180 MiB**), **0 B** warm 3-cycle leak; exact ABI preserved — exact **2/2** C exports, **385/385** `libferrite_dit.so`, **0 B** stack/spills on `sm_80` & `sm_120` |
+
+Final state: Public C ABI unchanged by this wave — exact **2/2** C ABI exports, **385/385** dynamic exports in rebuilt `libferrite_dit.so`; live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification: **0 B** stack/spills on BOTH `sm_80` and `sm_120`; `cuda/tests/test_skin_retouch.cpp`: PASS (golden, worst **7.08 ms** @ 26MP, T8 pore **1.646** / blotch **0.135**); `cuda/tests/test_skin_retouch_sol.cpp`: **1,595/1,595** PASS (special-value worst **4.06e-7** vs FP64 ref, **4.94e-7** vs legacy, **0 B** warm leak); interleaved ABBA @ `6240x4160` (26MP): default R=6 pr=2 unmasked **8.171 -> 6.556 ms** (**1.246×**), default with 25% skin_mask **7.859 -> 6.329 ms** (**1.242×**), heavy R=16 pr=4 unmasked **8.843 -> 7.454 ms** (**1.186×**).
+
+---
+
 ## Wave FD-W30m Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `a861dc9`)
 
 2-Kernel O(1) Cascaded Double-Box Halation & -80% VRAM Pool 26MP Lens Optics (collapses the legacy 7-launch halation chain in `fdit_lens_optics_apply_f32` into 2 O(1) kernels exploiting exact matrix associativity `V_R(H_R(V_R(H_R(x)))) == V_R(V_R(H_R(H_R(x)))))`, exact ABI preserved with exact **2/2** C exports, runtime per-call `FDIT_LENS_OPTICS_LEGACY=1` opt-out) — verified with **1,238/1,238** PASS and **0 B** warm 3-cycle VRAM leak:
