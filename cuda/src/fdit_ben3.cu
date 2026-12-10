@@ -87,6 +87,35 @@ struct GemmPlan {
     bool is_bf16 = false;   /* FD-W26p: plan built for CUDA_R_16BF A/B operands (FP32 accumulate + FP32 out) */
 };
 
+/* FD-W30b: fixed-key identity of ONE captured Stage-1A trunk CUDA Graph. Every field that
+ * can change the captured launch ladder OR any baked-in device pointer is part of the key,
+ * so a stale exec can NEVER be replayed against a different configuration. */
+struct Ben3GraphKey {
+    int w = 0;
+    int hgt = 0;
+    int srgb = 0;
+    uint32_t mode_bits = 0;            /* ALL BEN3 runtime/handle toggles affecting Stage-1A launches */
+    const float* d_rgb_hwc = nullptr;  /* baked-in input pointer (kernel arg at capture time) */
+    uint64_t scratch_gen = 0;          /* handle scratch generation at capture time */
+    size_t plans_count = 0;            /* h->plans.size() at capture time */
+    size_t cplans_count = 0;           /* h->cplans.size() at capture time */
+};
+
+/* FD-W30b: one fixed LRU slot of the Stage-1A trunk graph cache. */
+struct Ben3GraphEntry {
+    Ben3GraphKey key{};
+    cudaGraphExec_t exec = nullptr;
+    uint64_t clock = 0;
+    bool used = false;
+};
+
+static inline bool ben3_gkey_eq(const Ben3GraphKey& a, const Ben3GraphKey& b) {
+    return a.w == b.w && a.hgt == b.hgt && a.srgb == b.srgb &&
+           a.mode_bits == b.mode_bits && a.d_rgb_hwc == b.d_rgb_hwc &&
+           a.scratch_gen == b.scratch_gen && a.plans_count == b.plans_count &&
+           a.cplans_count == b.cplans_count;
+}
+
 struct FditBen3 {
     cublasLtHandle_t lt = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
@@ -112,6 +141,15 @@ struct FditBen3 {
     void* slots[S_COUNT] = {nullptr};
     size_t slot_cap[S_COUNT] = {};
 
+    /* ---- FD-W30b: Zero-Bubble Stage-1A trunk CUDA Graph capture/replay state ---- */
+    uint64_t scratch_gen = 0;          /* bumped inside ensure() on EVERY slot reallocation: invalidates every captured graph key */
+    Ben3GraphEntry graph_cache[4];     /* fixed 4-slot LRU cache: Ben3GraphKey -> cudaGraphExec_t */
+    uint64_t graph_clock = 0;          /* monotonic LRU clock for graph_cache entries */
+    uint32_t warmed_mode_bits = 0;     /* mode_bits of the last DIRECTly-warmed Stage-1A run */
+    bool warmed_valid = false;         /* true once Stage-1A has run directly for warmed_mode_bits */
+    cudaStream_t graph_stream = nullptr;   /* lazy cudaStreamNonBlocking capture/replay stream (st == nullptr path) */
+    cudaEvent_t graph_ev = nullptr;        /* lazy cudaEventDisableTiming chain event (st <-> graph_stream) */
+
     ~FditBen3() { destroy_impl(); }
 
     void* ensure(int idx, size_t bytes) {
@@ -121,6 +159,7 @@ struct FditBen3 {
         void* p = nullptr;
         if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
         slots[idx] = p; slot_cap[idx] = bytes;
+        ++scratch_gen;   /* FD-W30b: every reallocation invalidates every captured graph key */
         return p;
     }
 
@@ -140,6 +179,18 @@ struct FditBen3 {
             if (pl.op) cublasLtMatmulDescDestroy(pl.op);
         }
         cplans.clear(); plans.clear(); w.clear(); w3x3_bf16.clear();
+        /* FD-W30b: every captured Stage-1A trunk graph exec destroyed + the lazy stream/event
+         * destroyed here and the warm-up flag / LRU clocks reset (0 B VRAM/host leak). */
+        for (int i = 0; i < 4; ++i) {
+            if (graph_cache[i].exec != nullptr) { cudaGraphExecDestroy(graph_cache[i].exec); graph_cache[i].exec = nullptr; }
+            graph_cache[i].used = false;
+            graph_cache[i].key = Ben3GraphKey{};
+            graph_cache[i].clock = 0;
+        }
+        graph_clock = 0;
+        warmed_valid = false; warmed_mode_bits = 0;
+        if (graph_ev) { cudaEventDestroy(graph_ev); graph_ev = nullptr; }
+        if (graph_stream) { cudaStreamDestroy(graph_stream); graph_stream = nullptr; }
         if (pref) { cublasLtMatmulPreferenceDestroy(pref); pref = nullptr; }
         if (lt_ws) { cudaFree(lt_ws); lt_ws = nullptr; lt_ws_bytes = 0; }
         if (lt)    { cublasLtDestroy(lt); lt = nullptr; }
@@ -2107,6 +2158,14 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
                       float* d_alpha_out, int* best_opt) {
     const size_t npx = (size_t)w * (size_t)hgt;
 
+    /* FD-W30b guard: when the CALLER is capturing st, every internal lazy allocation /
+     * event record below would poison the outer capture -- refuse cleanly instead. */
+    if (st != nullptr) {
+        cudaStreamCaptureStatus cap_st0 = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap_st0) == cudaSuccess && cap_st0 != cudaStreamCaptureStatusNone)
+            return FDIT_BEN3_ERR_CUDA;
+    }
+
     /* FD-W28h gate: when live the fused k_pre_im2col_bf16 writes the BF16 patch-embed
      * activation straight from d_rgb_hwc so S_IMG (12.6 MB) and S_PATCHES (12.6 MB) are
      * NEVER allocated (~24 MiB peak scratch VRAM saved). The gate is RE-validated below
@@ -2222,8 +2281,35 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
         if (!qb || !kb || !vb || !ob) return FDIT_BEN3_ERR_OOM;
     }
 
+    /* ---- FD-W30b hoist: EVERY scratch slot / pinned buffer the Stage-1A trunk AND the
+     * mask-head tail touch is allocated BEFORE launch_trunk is defined, so a graph cache
+     * hit (which SKIPS launch_trunk entirely) still sees non-null P1 / pinned logits /
+     * ev_cls -- ZERO cudaMalloc can ever happen inside stream capture or replay. ---- */
+    float* P4 = (float*)h->ensure(S_P4, (size_t)256 * 64 * 64 * sizeof(float));
+    float* P3 = (float*)h->ensure(S_P3, (size_t)256 * 128 * 128 * sizeof(float));
+    float* P2 = (float*)h->ensure(S_P2, (size_t)256 * 256 * 256 * sizeof(float));
+    float* P1 = (float*)h->ensure(S_P1, (size_t)256 * 512 * 512 * (w28j ? sizeof(__nv_bfloat16) : sizeof(float)));
+    if (!P4 || !P3 || !P2 || !P1) return FDIT_BEN3_ERR_OOM;
+    float* vec = (float*)h->ensure(S_VEC, (size_t)384 * sizeof(float));
+    if (!vec) return FDIT_BEN3_ERR_OOM;
+    float* hcls = vec + 256;
+    float* logits = vec + 320;
+    int best_sel = 0;
+    if (w28h) {
+        if (!h->h_logits_pinned) {
+            if (cudaHostAlloc(reinterpret_cast<void**>(&h->h_logits_pinned), 4 * sizeof(float), cudaHostAllocDefault) != cudaSuccess)
+                return FDIT_BEN3_ERR_OOM;
+        }
+        if (!h->ev_cls) {
+            if (cudaEventCreateWithFlags(&h->ev_cls, cudaEventDisableTiming) != cudaSuccess) return FDIT_BEN3_ERR_OOM;
+        }
+    }
+
+    /* ---- FD-W30b: the ENTIRE Stage-1A trunk as ONE capturable lambda (run_st everywhere;
+     * local x_cur / x_alt ping-pong buffers exactly as the ungraphed ladder). ---- */
+    auto launch_trunk = [&](cudaStream_t run_st) -> int {
+        int rc;
     /* ---- Preprocessing + patch embed + prefix tokens ---- */
-    int rc;
     if (w28h) {
         /* FD-W28h pillar 3: ONE fused preprocess+im2col kernel writes the BF16 patch-embed
          * activation straight from d_rgb_hwc (exact k_pre bilinear resize + sRGB/ImageNet
@@ -2236,15 +2322,15 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
         void* args_pi[] = {(void*)&d_rgb_hwc, (void*)&w_arg, (void*)&hgt_arg, (void*)&srgb_arg, (void*)&patchb};
         int blocks_pi = (int)((static_cast<size_t>(kP) * kD + 255) / 256);
         if (blocks_pi > 65535) blocks_pi = 65535;                   /* grid-stride loop covers the rest */
-        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_pre_im2col_bf16), dim3((unsigned)blocks_pi), dim3(256), args_pi, 0, st);
-        rc = gemm_bias_precast_bf16(h, st, xa + (size_t)5 * kD, patchb, pw, pb, kP, kD, kD);
+        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_pre_im2col_bf16), dim3((unsigned)blocks_pi), dim3(256), args_pi, 0, run_st);
+        rc = gemm_bias_precast_bf16(h, run_st, xa + (size_t)5 * kD, patchb, pw, pb, kP, kD, kD);
     } else {
-        k_pre<<<((size_t)3 * kImg * kImg + 255) / 256, 256, 0, st>>>(d_rgb_hwc, w, hgt, img, srgb);
-        k_im2col<<<((size_t)kP * kD + 255) / 256, 256, 0, st>>>(img, patches);
-        rc = gemm_bias(h, st, xa + (size_t)5 * kD, patches, pw, pb, kP, kD, kD);
+        k_pre<<<((size_t)3 * kImg * kImg + 255) / 256, 256, 0, run_st>>>(d_rgb_hwc, w, hgt, img, srgb);
+        k_im2col<<<((size_t)kP * kD + 255) / 256, 256, 0, run_st>>>(img, patches);
+        rc = gemm_bias(h, run_st, xa + (size_t)5 * kD, patches, pw, pb, kP, kD, kD);
     }
     if (rc != FDIT_BEN3_OK) return rc;
-    k_init_x<<<((size_t)5 * kD + 255) / 256, 256, 0, st>>>(xa, cls, reg);
+    k_init_x<<<((size_t)5 * kD + 255) / 256, 256, 0, run_st>>>(xa, cls, reg);
 
     /* ---- DINOv3 ViT-B/16 encoder: layers 0..10 ONLY (layer.11 & norm never run) ---- */
     static const int tap_at[4] = {1, 4, 7, 10};   /* hidden_states [2,5,8,11] taps */
@@ -2267,7 +2353,7 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
             const float* n1b0 = h->w.at((p0 + "norm1.bias").c_str());
             int t_arg0 = kT;
             void* args0[] = {(void*)&x_cur, (void*)&n1w0, (void*)&n1b0, (void*)&actb, (void*)&t_arg0};
-            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ln_to_bf16), dim3(kT), dim3(128), args0, 0, st);
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ln_to_bf16), dim3(kT), dim3(128), args0, 0, run_st);
         }
         for (int l = 0; l < kLayersRun; ++l) {
             const std::string p = "encoder.layer." + std::to_string(l) + ".";
@@ -2293,17 +2379,17 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
              * l >= 1 by the fused step-10 k_resid_scale_ln_bf16 of layer l-1. */
             if (!w28g) {
                 void* args[] = {(void*)&x_cur, (void*)&n1w, (void*)&n1b, (void*)&actb, (void*)&t_arg};
-                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ln_to_bf16), dim3(kT), dim3(128), args, 0, st);
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ln_to_bf16), dim3(kT), dim3(128), args, 0, run_st);
             }
             /* 2. fused QKV GEMM [4101,768]x[768,2304] into upb (S_UP reuse). */
-            rc = gemm_bias_precast_bf16(h, st, upb, actb, qkvw, qkvb, kT, kD, 3 * kD);   if (rc) return rc;
+            rc = gemm_bias_precast_bf16(h, run_st, upb, actb, qkvw, qkvb, kT, kD, 3 * kD);   if (rc) return rc;
             if (attn_bf16_io) {
                 /* 3. split Q/K/V + exact 2D RoPE on patch tokens in ONE pass,
                  * writing HEAD-MAJOR [kHeads,T,kHd] BF16 straight from FP32. */
                 {
                     void* args[] = {(void*)&upb, (void*)&qb_b, (void*)&kb_b, (void*)&vb_b,
                                     (void*)&rcos, (void*)&rsin, (void*)&t_arg};
-                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_qkv_split_rope_bf16), dim3(kT), dim3(384), args, 0, st);
+                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_qkv_split_rope_bf16), dim3(kT), dim3(384), args, 0, run_st);
                 }
                 /* 4. BF16-IO FlashAttention-2: head-major BF16 Q/K/V in, token-major
                  * BF16 O written DIRECTLY into actb (S_O never allocated).
@@ -2317,51 +2403,51 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
                     const void* args[] = {&qb_b, &kb_b, &vb_b, &actb, &t_arg2};
                     if (!ben3_w28k_off()) {
                         (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn_bf16_io_bc64), dim3((kT + 127) / 128, kHeads), dim3(256),
-                                               const_cast<void**>(args), 0, st);
+                                               const_cast<void**>(args), 0, run_st);
                     } else {
                         (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn_bf16_io), dim3((kT + 63) / 64, kHeads), dim3(128),
-                                               const_cast<void**>(args), 0, st);
+                                               const_cast<void**>(args), 0, run_st);
                     }
                 }
                 /* 5. precast BF16 o_proj: actb IS already the BF16 activation --
                  * the last 11 FP32->BF16 activation casts are gone. */
-                rc = gemm_bias_precast_bf16(h, st, ln, actb, ow_, ob_b, kT, kD, kD);       if (rc) return rc;
+                rc = gemm_bias_precast_bf16(h, run_st, ln, actb, ow_, ob_b, kT, kD, kD);       if (rc) return rc;
             } else {
                 /* 3. split Q/K/V + exact 2D RoPE on patch tokens in ONE pass. */
                 {
                     void* args[] = {(void*)&upb, (void*)&qb, (void*)&kb, (void*)&vb,
                                     (void*)&rcos, (void*)&rsin, (void*)&t_arg};
-                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_qkv_split_rope), dim3(kT), dim3(384), args, 0, st);
+                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_qkv_split_rope), dim3(kT), dim3(384), args, 0, run_st);
                 }
                 /* 4. BF16 FlashAttention-2 -> ob (unchanged kernel). */
                 {
                     int t_arg2 = kT;
                     const void* args[] = {&qb, &kb, &vb, &ob, &t_arg2};
                     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_attn_bf16), dim3((kT + 63) / 64, kHeads), dim3(128),
-                                           const_cast<void**>(args), 0, st);
+                                           const_cast<void**>(args), 0, run_st);
                 }
                 /* 5. o_proj (gemm_bias casts ob into S_ACT_BF16 internally; actb is
                  * dead here -- its qkv input was consumed by step 3). */
-                rc = gemm_bias(h, st, ln, ob, ow_, ob_b, kT, kD, kD);                      if (rc) return rc;
+                rc = gemm_bias(h, run_st, ln, ob, ow_, ob_b, kT, kD, kD);                      if (rc) return rc;
             }
             /* 6. fused residual-add + layer-scale + LayerNorm -> x_alt AND actb. */
             {
                 void* args[] = {(void*)&x_cur, (void*)&ln, (void*)&lam1,
                                 (void*)&n2w, (void*)&n2b, (void*)&x_alt, (void*)&actb, (void*)&t_arg};
-                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resid_scale_ln_bf16), dim3(kT), dim3(128), args, 0, st);
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resid_scale_ln_bf16), dim3(kT), dim3(128), args, 0, run_st);
             }
             /* 7. up_proj precast BF16 GEMM [4101,768]x[768,3072] into upb. */
-            rc = gemm_bias_precast_bf16(h, st, upb, actb, upw, upb_b, kT, kD, kMlp);       if (rc) return rc;
+            rc = gemm_bias_precast_bf16(h, run_st, upb, actb, upw, upb_b, kT, kD, kMlp);       if (rc) return rc;
             /* 8. exact erf GELU with direct BF16 rounding upb -> actb. */
             {
                 size_t n_gelu = (size_t)kT * kMlp;
                 int blocks_gelu = (int)((n_gelu + 255) / 256);
                 if (blocks_gelu > 65535) blocks_gelu = 65535;          /* grid-stride loop covers the rest */
                 void* args[] = {(void*)&upb, (void*)&actb, (void*)&n_gelu};
-                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_gelu_to_bf16), dim3(blocks_gelu), dim3(256), args, 0, st);
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_gelu_to_bf16), dim3(blocks_gelu), dim3(256), args, 0, run_st);
             }
             /* 9. down_proj precast BF16 GEMM [4101,3072]x[3072,768] into ln. */
-            rc = gemm_bias_precast_bf16(h, st, ln, actb, dnw, dnb, kT, kMlp, kD);          if (rc) return rc;
+            rc = gemm_bias_precast_bf16(h, run_st, ln, actb, dnw, dnb, kT, kMlp, kD);          if (rc) return rc;
             /* 10. residual add: x_cur = x_alt + mlp_out * lam2.
              * FD-W28g pillar 1: when the fusion pack is live AND another layer follows,
              * the EXISTING k_resid_scale_ln_bf16 runs here INSTEAD of plain k_resid_scale:
@@ -2375,16 +2461,16 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
                 const float* nn1b = h->w.at((pn + "norm1.bias").c_str());
                 void* args[] = {(void*)&x_alt, (void*)&ln, (void*)&lam2,
                                 (void*)&nn1w, (void*)&nn1b, (void*)&x_cur, (void*)&actb, (void*)&t_arg};
-                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resid_scale_ln_bf16), dim3(kT), dim3(128), args, 0, st);
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resid_scale_ln_bf16), dim3(kT), dim3(128), args, 0, run_st);
             } else {
                 size_t n_res = (size_t)kT * kD;
                 int blocks_res = (int)((n_res + 255) / 256);
-                k_resid_scale<<<blocks_res, 256, 0, st>>>(x_alt, ln, lam2, x_cur, n_res);
+                k_resid_scale<<<blocks_res, 256, 0, run_st>>>(x_alt, ln, lam2, x_cur, n_res);
             }
             /* 11. existing tap copy (hidden_states [2,5,8,11] taps). */
             for (int ti = 0; ti < 4; ++ti) {
                 if (l == tap_at[ti]) {
-                    k_tap_copy<<<((size_t)kP * kD + 255) / 256, 256, 0, st>>>(x_cur, taps[ti]);
+                    k_tap_copy<<<((size_t)kP * kD + 255) / 256, 256, 0, run_st>>>(x_cur, taps[ti]);
                 }
             }
         }
@@ -2409,15 +2495,15 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
         const float* dnb = h->w.at((p + "mlp.down_proj.bias").c_str());
         const float* lam2 = h->w.at((p + "layer_scale2.lambda1").c_str());
 
-        k_ln<<<kT, 128, 0, st>>>(x_cur, n1w, n1b, ln, kT);
-        rc = gemm_bias(h, st, qb, ln, qw, qb_b, kT, kD, kD);            if (rc) return rc;
-        rc = gemm_bias(h, st, kb, ln, kw_, zeros, kT, kD, kD);          if (rc) return rc;   /* NO k bias */
-        rc = gemm_bias(h, st, vb, ln, vw, vb_b, kT, kD, kD);            if (rc) return rc;
+        k_ln<<<kT, 128, 0, run_st>>>(x_cur, n1w, n1b, ln, kT);
+        rc = gemm_bias(h, run_st, qb, ln, qw, qb_b, kT, kD, kD);            if (rc) return rc;
+        rc = gemm_bias(h, run_st, kb, ln, kw_, zeros, kT, kD, kD);          if (rc) return rc;   /* NO k bias */
+        rc = gemm_bias(h, run_st, vb, ln, vw, vb_b, kT, kD, kD);            if (rc) return rc;
         {
             size_t tot = (size_t)kT * kHeads * 32;
             int blocks = (int)((tot + 255) / 256);
-            k_rope<<<blocks, 256, 0, st>>>(qb, rcos, rsin, kT);         /* patch tokens [5..T) ONLY */
-            k_rope<<<blocks, 256, 0, st>>>(kb, rcos, rsin, kT);
+            k_rope<<<blocks, 256, 0, run_st>>>(qb, rcos, rsin, kT);         /* patch tokens [5..T) ONLY */
+            k_rope<<<blocks, 256, 0, run_st>>>(kb, rcos, rsin, kT);
         }
         {   /* FD-W26i/W26q: exclusive cudaLaunchKernel bridge (Br = 64 rows x 12 heads).
              * FD-W26q: BF16 m16n8k16 Tensor-Core kernel when h->use_bf16 is true (half the
@@ -2427,33 +2513,33 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
             const void* fn = h->use_bf16 ? reinterpret_cast<const void*>(k_attn_bf16)
                                          : reinterpret_cast<const void*>(k_attn);
             (void)cudaLaunchKernel(fn, dim3((kT + 63) / 64, kHeads), dim3(128),
-                                   const_cast<void**>(args), 0, st);
+                                   const_cast<void**>(args), 0, run_st);
         }
-        rc = gemm_bias(h, st, ln, ob, ow_, ob_b, kT, kD, kD);           if (rc) return rc;   /* o_out -> ln (free) */
+        rc = gemm_bias(h, run_st, ln, ob, ow_, ob_b, kT, kD, kD);           if (rc) return rc;   /* o_out -> ln (free) */
         {
             size_t n = (size_t)kT * kD;
             int blocks = (int)((n + 255) / 256);
-            k_resid_scale<<<blocks, 256, 0, st>>>(x_cur, ln, lam1, x_alt, n);   /* x_alt = x + attn*lam1 */
+            k_resid_scale<<<blocks, 256, 0, run_st>>>(x_cur, ln, lam1, x_alt, n);   /* x_alt = x + attn*lam1 */
         }
         /* MLP half (residual base is the attention output in x_alt). */
-        k_ln<<<kT, 128, 0, st>>>(x_alt, n2w, n2b, ln, kT);
-        rc = gemm_bias(h, st, upb, ln, upw, upb_b, kT, kD, kMlp);       if (rc) return rc;
+        k_ln<<<kT, 128, 0, run_st>>>(x_alt, n2w, n2b, ln, kT);
+        rc = gemm_bias(h, run_st, upb, ln, upw, upb_b, kT, kD, kMlp);       if (rc) return rc;
         {
             size_t n = (size_t)kT * kMlp;
             int blocks = (int)((n + 255) / 256);
-            k_gelu<<<blocks, 256, 0, st>>>(upb, n);                     /* exact erf GELU */
+            k_gelu<<<blocks, 256, 0, run_st>>>(upb, n);                     /* exact erf GELU */
         }
-        rc = gemm_bias(h, st, ln, upb, dnw, dnb, kT, kMlp, kD);         if (rc) return rc;   /* mlp_out -> ln */
+        rc = gemm_bias(h, run_st, ln, upb, dnw, dnb, kT, kMlp, kD);         if (rc) return rc;   /* mlp_out -> ln */
         {
             size_t n = (size_t)kT * kD;
             int blocks = (int)((n + 255) / 256);
-            k_resid_scale<<<blocks, 256, 0, st>>>(x_alt, ln, lam2, x_cur, n);   /* x_cur = attn_out + mlp*lam2 */
+            k_resid_scale<<<blocks, 256, 0, run_st>>>(x_alt, ln, lam2, x_cur, n);   /* x_cur = attn_out + mlp*lam2 */
         }
         /* NO swap here: x_cur already holds the full layer-l output. The old swap made every next
          * layer read the stale attention-only buffer in x_alt and discarded each MLP residual. */
         for (int ti = 0; ti < 4; ++ti) {
             if (l == tap_at[ti]) {
-                k_tap_copy<<<((size_t)kP * kD + 255) / 256, 256, 0, st>>>(x_cur, taps[ti]);
+                k_tap_copy<<<((size_t)kP * kD + 255) / 256, 256, 0, run_st>>>(x_cur, taps[ti]);
             }
         }
     }
@@ -2475,11 +2561,11 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
 
     for (int i = 0; i < 4; ++i) {
         const std::string pj = "seg_head.projects." + std::to_string(i) + ".";
-        rc = gemm_bias(h, st, ptok, taps[i], h->w.at((pj + "weight").c_str()),
+        rc = gemm_bias(h, run_st, ptok, taps[i], h->w.at((pj + "weight").c_str()),
                        h->w.at((pj + "bias").c_str()), kP, kD, oc[i]);
         if (rc) return rc;
         if (i == 2) {   /* Identity resize */
-            k_tokens_to_nchw<<<((size_t)1024 * 64 * 64 + 255) / 256, 256, 0, st>>>(ptok, F[2], 1024, 64, 64);
+            k_tokens_to_nchw<<<((size_t)1024 * 64 * 64 + 255) / 256, 256, 0, run_st>>>(ptok, F[2], 1024, 64, 64);
             continue;
         }
         if (h->use_fast_decoder && i <= 1) {
@@ -2506,56 +2592,45 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
                 if (!ptokb) return FDIT_BEN3_ERR_OOM;
                 int blocksb = (int)((npt + 255) / 256);
                 if (blocksb > 65535) blocksb = 65535;          /* grid-stride loop covers the rest */
-                k_f32_to_bf16<<<blocksb, 256, 0, st>>>(ptok, ptokb, npt);
-                rc = gemm_nobias_bf16(h, st, col, w_bf16_of(h, h->w.at(wname)), ptokb,
+                k_f32_to_bf16<<<blocksb, 256, 0, run_st>>>(ptok, ptokb, npt);
+                rc = gemm_nobias_bf16(h, run_st, col, w_bf16_of(h, h->w.at(wname)), ptokb,
                                       N, Ci, kP, N, /*transA=*/1);
             } else {
-                rc = gemm_nobias(h, st, col, h->w.at(wname), ptok, N, Ci, kP, N, /*transA=*/1);
+                rc = gemm_nobias(h, run_st, col, h->w.at(wname), ptok, N, Ci, kP, N, /*transA=*/1);
             }
             if (rc) return rc;
             const size_t nout = (size_t)oc[i] * featS[i] * featS[i];
-            k_tokens_pixel_shuffle_bias<<<((nout + 255) / 256), 256, 0, st>>>(
+            k_tokens_pixel_shuffle_bias<<<((nout + 255) / 256), 256, 0, run_st>>>(
                 col, h->w.at(bname), F[i], oc[i], 64, 64, S);
             continue;
         }
-        k_tokens_to_nchw<<<((size_t)oc[i] * 64 * 64 + 255) / 256, 256, 0, st>>>(ptok, tmpn, oc[i], 64, 64);
+        k_tokens_to_nchw<<<((size_t)oc[i] * 64 * 64 + 255) / 256, 256, 0, run_st>>>(ptok, tmpn, oc[i], 64, 64);
         if (i == 0) {
-            rc = launch_convt(h, st, tmpn, h->w.at("seg_head.resize_layers.0.weight#g"), h->w.at("seg_head.resize_layers.0.bias"),
+            rc = launch_convt(h, run_st, tmpn, h->w.at("seg_head.resize_layers.0.weight#g"), h->w.at("seg_head.resize_layers.0.bias"),
                               F[0], 256, 64, 64, 256, 256, 256, 4, 4, 0);            if (rc) return rc;
         } else if (i == 1) {
-            rc = launch_convt(h, st, tmpn, h->w.at("seg_head.resize_layers.1.weight#g"), h->w.at("seg_head.resize_layers.1.bias"),
+            rc = launch_convt(h, run_st, tmpn, h->w.at("seg_head.resize_layers.1.weight#g"), h->w.at("seg_head.resize_layers.1.bias"),
                               F[1], 512, 64, 64, 512, 128, 128, 2, 2, 0);            if (rc) return rc;
         } else {
-            rc = launch_conv(h, st, tmpn, h->w.at("seg_head.resize_layers.3.weight"), h->w.at("seg_head.resize_layers.3.bias"),
+            rc = launch_conv(h, run_st, tmpn, h->w.at("seg_head.resize_layers.3.weight"), h->w.at("seg_head.resize_layers.3.bias"),
                              F[3], 1024, 64, 64, 1024, 32, 32, 3, 2, 1, 0, 0);      if (rc) return rc;
         }
     }
     for (int i = 0; i < 4; ++i) {
-        rc = launch_conv(h, st, F[i], h->w.at(("seg_head.scratch.layer" + std::to_string(i + 1) + "_rn.weight").c_str()),
+        rc = launch_conv(h, run_st, F[i], h->w.at(("seg_head.scratch.layer" + std::to_string(i + 1) + "_rn.weight").c_str()),
                          zeros /*bias=false*/, LR[i], rn_ci[i], featS[i], featS[i], 256, featS[i], featS[i], 3, 1, 1, 0, 0);
         if (rc) return rc;
     }
 
-    float* P4 = (float*)h->ensure(S_P4, (size_t)256 * 64 * 64 * sizeof(float));
-    float* P3 = (float*)h->ensure(S_P3, (size_t)256 * 128 * 128 * sizeof(float));
-    float* P2 = (float*)h->ensure(S_P2, (size_t)256 * 256 * 256 * sizeof(float));
-    float* P1 = (float*)h->ensure(S_P1, (size_t)256 * 512 * 512 * (w28j ? sizeof(__nv_bfloat16) : sizeof(float)));
-    if (!P4 || !P3 || !P2 || !P1) return FDIT_BEN3_ERR_OOM;
-
-    rc = ffb(h, st, LR[3], nullptr,   4, 32,   64, P4); if (rc) return rc;   /* size=layer_3_rn shape */
-    rc = ffb(h, st, P4,    LR[2],     3, 64,   128, P3); if (rc) return rc;
-    rc = ffb(h, st, P3,    LR[1],     2, 128,  256, P2); if (rc) return rc;
+    rc = ffb(h, run_st, LR[3], nullptr,   4, 32,   64, P4); if (rc) return rc;   /* size=layer_3_rn shape */
+    rc = ffb(h, run_st, P4,    LR[2],     3, 64,   128, P3); if (rc) return rc;
+    rc = ffb(h, run_st, P3,    LR[1],     2, 128,  256, P2); if (rc) return rc;
     /* FD-W28h: refinenet1 skips its separate out_conv bias pass because the fused
      * k_bias_and_avgpool_vec4 below adds refinenet1.out_conv.bias to P1 EXACTLY ONCE
      * (only when the zero-bubble pack is live; otherwise the bias stays in ffb). */
-    rc = ffb(h, st, P2,    LR[0],     1, 256,   0, P1, /*skip_out_bias=*/w28h, /*out_bf16=*/w28j); if (rc) return rc;   /* scale_factor=2 -> 512^2 */
+    rc = ffb(h, run_st, P2,    LR[0],     1, 256,   0, P1, /*skip_out_bias=*/w28h, /*out_bf16=*/w28j); if (rc) return rc;   /* scale_factor=2 -> 512^2 */
 
     /* ---- classifier_head: AvgPool -> Linear(256->64)+ReLU -> Linear(64->3) -> argmax ---- */
-    float* vec = (float*)h->ensure(S_VEC, (size_t)384 * sizeof(float));
-    if (!vec) return FDIT_BEN3_ERR_OOM;
-    float* hcls = vec + 256;
-    float* logits = vec + 320;
-    int best = 0;
     if (w28h) {
         /* FD-W28h pillar 1: fused bias+avgpool (kills the separate 268 MB P1 read pass and
          * vectorizes the bias add to 128-bit float4) + ONE single-block FP32 classifier head
@@ -2566,10 +2641,10 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
         int c_arg = 256, sdst_arg = 512 * 512;
         if (w28j) {   /* FD-W28j: raw-BF16 S_P1 -- fused in-place BF16 bias add + avgpool */
             void* args_ap[] = {(void*)&P1, (void*)&oc_bias, (void*)&vec, (void*)&c_arg, (void*)&sdst_arg};
-            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_bias_and_avgpool_bf16_vec4), dim3(256), dim3(256), args_ap, 0, st);
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_bias_and_avgpool_bf16_vec4), dim3(256), dim3(256), args_ap, 0, run_st);
         } else {
             void* args_ap[] = {(void*)&P1, (void*)&oc_bias, (void*)&vec, (void*)&c_arg, (void*)&sdst_arg};
-            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_bias_and_avgpool_vec4), dim3(256), dim3(256), args_ap, 0, st);
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_bias_and_avgpool_vec4), dim3(256), dim3(256), args_ap, 0, run_st);
         }
 
         const float* w1 = h->w.at("seg_head.classifier_head.2.weight");
@@ -2577,22 +2652,153 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
         const float* w2 = h->w.at("seg_head.classifier_head.4.weight");
         const float* b2 = h->w.at("seg_head.classifier_head.4.bias");
         void* args_ch[] = {(void*)&vec, (void*)&w1, (void*)&b1, (void*)&w2, (void*)&b2, (void*)&logits};
-        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_classifier_head_3), dim3(1), dim3(64), args_ch, 0, st);
+        (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_classifier_head_3), dim3(1), dim3(64), args_ch, 0, run_st);
 
-        if (!h->h_logits_pinned) {
-            if (cudaHostAlloc(reinterpret_cast<void**>(&h->h_logits_pinned), 4 * sizeof(float), cudaHostAllocDefault) != cudaSuccess)
-                return FDIT_BEN3_ERR_OOM;
-        }
-        if (!h->ev_cls) {
-            if (cudaEventCreateWithFlags(&h->ev_cls, cudaEventDisableTiming) != cudaSuccess) return FDIT_BEN3_ERR_OOM;
-        }
-        cudaMemcpyAsync(h->h_logits_pinned, logits, 3 * sizeof(float), cudaMemcpyDeviceToHost, st);
-        cudaEventRecord(h->ev_cls, st);
+        cudaMemcpyAsync(h->h_logits_pinned, logits, 3 * sizeof(float), cudaMemcpyDeviceToHost, run_st);
 
-        /* The three heavy mask-head trunk layers do NOT depend on `best`: enqueue them
+
+    } else {
+        k_avgpool<<<256, 256, 0, run_st>>>(P1, vec, 256, 512);
+        rc = gemm_bias(h, run_st, hcls, vec,
+                       h->w.at("seg_head.classifier_head.2.weight"), h->w.at("seg_head.classifier_head.2.bias"),
+                       1, 256, 64);
+        if (rc) return rc;
+        k_relu_inplace<<<1, 64, 0, run_st>>>(hcls, 64);
+        rc = gemm_bias(h, run_st, logits, hcls,
+                       h->w.at("seg_head.classifier_head.4.weight"), h->w.at("seg_head.classifier_head.4.bias"),
+                       1, 64, 3);
+        if (rc) return rc;
+        float lg[3];
+        cudaMemcpyAsync(lg, logits, sizeof(lg), cudaMemcpyDeviceToHost, run_st);
+        cudaStreamSynchronize(run_st);
+        best_sel = 0;
+        for (int i = 1; i < 3; ++i) if (lg[i] > lg[best_sel]) best_sel = i;   /* torch argmax: first max wins */
+    }
+        return FDIT_BEN3_OK;
+    };
+
+    /* ---- FD-W30b: Zero-Bubble Stage-1A trunk CUDA Graph capture/replay ---- */
+    const char* g_off_env = std::getenv("FDIT_BEN3_GRAPH_OFF");
+    bool use_graph = w28h && !(g_off_env && g_off_env[0] == '1');
+    if (st != nullptr) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap_st) != cudaSuccess) cap_st = cudaStreamCaptureStatusNone;
+        if (cap_st != cudaStreamCaptureStatusNone) use_graph = false;   /* caller owns the capture */
+    }
+
+    uint32_t mode_bits = 0;   /* ALL BEN3 runtime/handle toggles affecting Stage-1A trunk launches */
+    {
+        auto set_bit = [&](int b, bool v) { if (v) mode_bits |= (1u << b); };
+        set_bit(0, h->use_tf32);
+        set_bit(1, h->use_bf16);
+        set_bit(2, h->use_fast_decoder);
+        set_bit(3, fused_vit);
+        set_bit(4, attn_bf16_io);
+        set_bit(5, h->use_fast_decoder && h->use_bf16 && !ben3_w28g_off());   /* w28g */
+        set_bit(6, w28h);
+        set_bit(7, w28i);
+        set_bit(8, w28j);
+        set_bit(9, ben3_conv3x3_legacy());
+        set_bit(10, ben3_conv3x3_co64_off());
+        set_bit(11, ben3_convt4_ps_legacy());
+        set_bit(12, ben3_w28k_off());
+    }
+
+    cudaStream_t exec_st = st;
+    bool graph_chained = false;   /* exec_st != st: chain exec_st -> st at the very end */
+    if (st == nullptr && use_graph) {
+        if (!h->graph_stream && cudaStreamCreateWithFlags(&h->graph_stream, cudaStreamNonBlocking) != cudaSuccess)
+            h->graph_stream = nullptr;
+        if (!h->graph_ev && cudaEventCreateWithFlags(&h->graph_ev, cudaEventDisableTiming) != cudaSuccess)
+            h->graph_ev = nullptr;
+        if (h->graph_stream && h->graph_ev) {
+            exec_st = h->graph_stream;
+            graph_chained = true;
+            (void)cudaEventRecord(h->graph_ev, st);              /* st == nullptr: legacy default stream */
+            (void)cudaStreamWaitEvent(exec_st, h->graph_ev, 0);  /* chain st -> graph_stream */
+        } else {
+            use_graph = false;                                   /* lazy creation failed: direct path */
+        }
+    }
+
+    int rc = FDIT_BEN3_OK;
+    if (use_graph && h->warmed_valid && h->warmed_mode_bits == mode_bits) {
+        Ben3GraphKey gkey{};      /* scratch_gen sampled HERE (post warm-up): every slot is stable now */
+        gkey.w = w; gkey.hgt = hgt; gkey.srgb = srgb;
+        gkey.mode_bits = mode_bits;
+        gkey.d_rgb_hwc = d_rgb_hwc;
+        gkey.scratch_gen = h->scratch_gen;
+        gkey.plans_count = h->plans.size();
+        gkey.cplans_count = h->cplans.size();
+        int hit = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (h->graph_cache[i].used && h->graph_cache[i].exec != nullptr &&
+                ben3_gkey_eq(h->graph_cache[i].key, gkey)) { hit = i; break; }
+        }
+        if (hit >= 0) {                       /* WARM REPLAY: pure cudaGraphLaunch, zero re-launches */
+            h->graph_cache[hit].clock = ++h->graph_clock;
+            if (cudaGraphLaunch(h->graph_cache[hit].exec, exec_st) != cudaSuccess) rc = FDIT_BEN3_ERR_CUDA;
+        } else {                              /* MISS: capture on a fully-warmed stream */
+            cudaGraph_t raw_g = nullptr;
+            cudaGraphExec_t new_exec = nullptr;
+            bool captured = false;
+            if (cudaStreamBeginCapture(exec_st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                const int rcc = launch_trunk(exec_st);
+                const cudaError_t end_e = cudaStreamEndCapture(exec_st, &raw_g);
+                if (rcc == FDIT_BEN3_OK && end_e == cudaSuccess && raw_g != nullptr &&
+                    cudaGraphInstantiate(&new_exec, raw_g, 0) == cudaSuccess && new_exec != nullptr) {
+                    captured = true;
+                }
+                if (raw_g != nullptr) { cudaGraphDestroy(raw_g); raw_g = nullptr; }
+                if (captured) {
+                    int slot = -1; uint64_t minc = ~0ull;
+                    for (int i = 0; i < 4; ++i) {                 /* LRU evict when full */
+                        if (!h->graph_cache[i].used) { slot = i; break; }
+                        if (h->graph_cache[i].clock < minc) { minc = h->graph_cache[i].clock; slot = i; }
+                    }
+                    if (slot < 0) slot = 0;                       /* unreachable with 4 fixed slots */
+                    if (h->graph_cache[slot].exec != nullptr) cudaGraphExecDestroy(h->graph_cache[slot].exec);
+                    h->graph_cache[slot].exec = new_exec;
+                    h->graph_cache[slot].key = gkey;
+                    h->graph_cache[slot].used = true;
+                    h->graph_cache[slot].clock = ++h->graph_clock;
+                    if (cudaGraphLaunch(new_exec, exec_st) != cudaSuccess) {
+                        /* launch failed: drop the fresh entry and fall back to direct Stage-1A */
+                        if (h->graph_cache[slot].exec == new_exec) {
+                            h->graph_cache[slot].exec = nullptr; h->graph_cache[slot].used = false;
+                        }
+                        cudaGraphExecDestroy(new_exec);
+                        (void)cudaGetLastError();   /* FD-W30b: clear before the direct fallback */
+                        rc = launch_trunk(exec_st);
+                    }
+                } else {
+                    if (new_exec != nullptr) { cudaGraphExecDestroy(new_exec); new_exec = nullptr; }
+                    (void)cudaGetLastError();       /* FD-W30b: clear before the direct fallback */
+                    rc = launch_trunk(exec_st);                   /* capture/instantiate failed: direct fallback */
+                }
+            } else {
+                (void)cudaGetLastError();           /* FD-W30b: clear before the direct fallback */
+                rc = launch_trunk(exec_st);                       /* BeginCapture failed: direct fallback */
+            }
+        }
+    } else {
+        /* FIRST call for this mode_bits (or graphs off): run Stage-1A DIRECTLY so EVERY
+         * ensure() scratch slot AND EVERY plans/cplans cuBLASLt plan is warm BEFORE any
+         * capture ever runs -- ZERO cudaMalloc and ZERO heuristic queries inside capture. */
+        rc = launch_trunk(exec_st);
+        if (use_graph && rc == FDIT_BEN3_OK) { h->warmed_valid = true; h->warmed_mode_bits = mode_bits; }
+    }
+    if (rc != FDIT_BEN3_OK) return rc;
+
+    /* ---- FD-W30b zero-bubble overlap: ev_cls marks the pinned-logits D2H landing and the
+     * three best-independent mask-head trunk layers enqueue behind it on exec_st -- the
+     * host-side argmax wait stays covered by ~14.7 ms of GPU work exactly as ungraphed. ---- */
+    if (w28h) {
+        (void)cudaEventRecord(h->ev_cls, exec_st);
+        /* The three heavy mask-head trunk layers do NOT depend on `best_sel`: enqueue them
          * IMMEDIATELY so ~14.7 ms of GPU work covers the host-side logits wait. */
         if (w28i) {
-            /* FD-W28i: raw BF16 scratch for the three best-independent trunk layers --
+            /* FD-W28i: raw BF16 scratch for the three best_sel-independent trunk layers --
              * S_OC1 / S_UPS / S_MH2 each halve to sizeof(__nv_bfloat16) and every
              * intermediate truncates to BF16 exactly where the FP32 ladder truncated it
              * inside the next kernel's staging load (-805.3 MB DRAM per frame). */
@@ -2613,11 +2819,11 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
                     const __nv_bfloat16* p1b = (const __nv_bfloat16*)P1;
                     void* args_a[] = {(void*)&p1b, (void*)&w_oc1, (void*)&b_oc1, (void*)&oc1b_t,
                                       (void*)&Ci_a, (void*)&Hh_a, (void*)&Ww_a, (void*)&Co_a, (void*)&ri_a, (void*)&ro_a};
-                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co64_bf16_io), grid_a, dim3(256), args_a, 0, st);
+                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co64_bf16_io), grid_a, dim3(256), args_a, 0, exec_st);
                 } else {
                     void* args_a[] = {(void*)&P1, (void*)&w_oc1, (void*)&b_oc1, (void*)&oc1b_t,
                                       (void*)&Ci_a, (void*)&Hh_a, (void*)&Ww_a, (void*)&Co_a, (void*)&ri_a, (void*)&ro_a};
-                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co64_f32_to_bf16), grid_a, dim3(256), args_a, 0, st);
+                    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co64_f32_to_bf16), grid_a, dim3(256), args_a, 0, exec_st);
                 }
             }
             {   /* upsample_2x.0: S_OC1 BF16 -> S_UPS BF16 pixel-shuffle ConvT4 */
@@ -2625,51 +2831,36 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
                 dim3 grid_a((unsigned)((Co_a + 15) / 16), (unsigned)((Ww_a + 15) / 16), (unsigned)((Hh_a + 7) / 8));
                 void* args_a[] = {(void*)&oc1b_t, (void*)&w_up0, (void*)&b_up0, (void*)&upsb_t,
                                   (void*)&Ci_a, (void*)&Hh_a, (void*)&Ww_a, (void*)&Co_a, (void*)&ro_a};
-                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_convt4_ps_bf16_co64_bf16io), grid_a, dim3(256), args_a, 0, st);
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_convt4_ps_bf16_co64_bf16io), grid_a, dim3(256), args_a, 0, exec_st);
             }
             {   /* upsample_2x.2: S_UPS BF16 -> S_MH2 BF16 */
                 int Ci_a = 64, Hh_a = 1024, Ww_a = 1024, Co_a = 64, ri_a = 0, ro_a = 1;
                 dim3 grid_a((unsigned)((Co_a + 63) / 64), (unsigned)((Ww_a + 15) / 16), (unsigned)((Hh_a + 7) / 8));
                 void* args_a[] = {(void*)&upsb_t, (void*)&w_up2, (void*)&b_up2, (void*)&mh2b_t,
                                   (void*)&Ci_a, (void*)&Hh_a, (void*)&Ww_a, (void*)&Co_a, (void*)&ri_a, (void*)&ro_a};
-                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co64_bf16_io), grid_a, dim3(256), args_a, 0, st);
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co64_bf16_io), grid_a, dim3(256), args_a, 0, exec_st);
             }
         } else {
             float* oc1b_t = (float*)h->ensure(S_OC1, (size_t)128 * 512 * 512 * sizeof(float));
             float* upsb_t = (float*)h->ensure(S_UPS, (size_t)64 * 1024 * 1024 * sizeof(float));
             float* mh2b_t = (float*)h->ensure(S_MH2, (size_t)64 * 1024 * 1024 * sizeof(float));
             if (!oc1b_t || !upsb_t || !mh2b_t) return FDIT_BEN3_ERR_OOM;
-            rc = launch_conv(h, st, P1, h->w.at("seg_head.mask_head.output_conv1.weight"), h->w.at("seg_head.mask_head.output_conv1.bias"),
+            rc = launch_conv(h, exec_st, P1, h->w.at("seg_head.mask_head.output_conv1.weight"), h->w.at("seg_head.mask_head.output_conv1.bias"),
                              oc1b_t, 256, 512, 512, 128, 512, 512, 3, 1, 1, 0, 0);            if (rc) return rc;
-            rc = convt4_pixel_shuffle(h, st, oc1b_t, h->w.at("seg_head.mask_head.upsample_2x.0.weight#4p"),
+            rc = convt4_pixel_shuffle(h, exec_st, oc1b_t, h->w.at("seg_head.mask_head.upsample_2x.0.weight#4p"),
                                       h->w.at("seg_head.mask_head.upsample_2x.0.bias"), upsb_t,
                                       /*Ci=*/128, /*Hh=*/512, /*Ww=*/512, /*Co=*/64);          if (rc) return rc;
-            rc = launch_conv(h, st, upsb_t, h->w.at("seg_head.mask_head.upsample_2x.2.weight"), h->w.at("seg_head.mask_head.upsample_2x.2.bias"),
+            rc = launch_conv(h, exec_st, upsb_t, h->w.at("seg_head.mask_head.upsample_2x.2.weight"), h->w.at("seg_head.mask_head.upsample_2x.2.bias"),
                              mh2b_t, 64, 1024, 1024, 64, 1024, 1024, 3, 1, 1, 0, /*relu_out=*/1); if (rc) return rc;
         }
 
         /* By now the pinned logits have ALREADY landed on host behind ~14.7 ms of GPU
          * work -- ZERO GPU bubble. torch argmax: first max wins. */
         (void)cudaEventSynchronize(h->ev_cls);
-        best = 0;
-        for (int i = 1; i < 3; ++i) if (h->h_logits_pinned[i] > h->h_logits_pinned[best]) best = i;
-    } else {
-        k_avgpool<<<256, 256, 0, st>>>(P1, vec, 256, 512);
-        rc = gemm_bias(h, st, hcls, vec,
-                       h->w.at("seg_head.classifier_head.2.weight"), h->w.at("seg_head.classifier_head.2.bias"),
-                       1, 256, 64);
-        if (rc) return rc;
-        k_relu_inplace<<<1, 64, 0, st>>>(hcls, 64);
-        rc = gemm_bias(h, st, logits, hcls,
-                       h->w.at("seg_head.classifier_head.4.weight"), h->w.at("seg_head.classifier_head.4.bias"),
-                       1, 64, 3);
-        if (rc) return rc;
-        float lg[3];
-        cudaMemcpyAsync(lg, logits, sizeof(lg), cudaMemcpyDeviceToHost, st);
-        cudaStreamSynchronize(st);
-        best = 0;
-        for (int i = 1; i < 3; ++i) if (lg[i] > lg[best]) best = i;   /* torch argmax: first max wins */
+        best_sel = 0;
+        for (int i = 1; i < 3; ++i) if (h->h_logits_pinned[i] > h->h_logits_pinned[best_sel]) best_sel = i;
     }
+    const int best = best_sel;
     if (best_opt) *best_opt = best;
 
     /* ---- mask_head(path_1): best hypothesis only (identical to full-head select) ---- */
@@ -2690,19 +2881,19 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
          * ALREADY ran above (overlapped behind the pinned-logits wait into the SAME
          * S_OC1/S_UPS/S_MH2 slots) -- re-running them here doubled the trunk (+14.7 ms).
          * The legacy path keeps the original unconditional ladder. */
-        rc = launch_conv(h, st, P1, h->w.at("seg_head.mask_head.output_conv1.weight"), h->w.at("seg_head.mask_head.output_conv1.bias"),
+        rc = launch_conv(h, exec_st, P1, h->w.at("seg_head.mask_head.output_conv1.weight"), h->w.at("seg_head.mask_head.output_conv1.bias"),
                          oc1b, 256, 512, 512, 128, 512, 512, 3, 1, 1, 0, 0);           if (rc) return rc;
         if (h->use_fast_decoder) {   /* FD-W26n Opt C: single-3x3 gather + pixel-shuffle ConvT4x4 s2 p1,
                                       * bias+ReLU fused into k_pixel_shuffle_2x2_bias_relu. */
-            rc = convt4_pixel_shuffle(h, st, oc1b, h->w.at("seg_head.mask_head.upsample_2x.0.weight#4p"),
+            rc = convt4_pixel_shuffle(h, exec_st, oc1b, h->w.at("seg_head.mask_head.upsample_2x.0.weight#4p"),
                                       h->w.at("seg_head.mask_head.upsample_2x.0.bias"), upsb,
                                       /*Ci=*/128, /*Hh=*/512, /*Ww=*/512, /*Co=*/64);   if (rc) return rc;
         } else {                   /* exact pre-W26n legacy ConvT path + standalone ReLU pass */
-            rc = launch_convt(h, st, oc1b, h->w.at("seg_head.mask_head.upsample_2x.0.weight#g"), h->w.at("seg_head.mask_head.upsample_2x.0.bias"),
+            rc = launch_convt(h, exec_st, oc1b, h->w.at("seg_head.mask_head.upsample_2x.0.weight#g"), h->w.at("seg_head.mask_head.upsample_2x.0.bias"),
                               upsb, 128, 512, 512, 64, 1024, 1024, 4, 2, 1);           if (rc) return rc;
-            k_relu_inplace<<<((size_t)64 * 1024 * 1024 + 255) / 256, 256, 0, st>>>(upsb, (size_t)64 * 1024 * 1024);
+            k_relu_inplace<<<((size_t)64 * 1024 * 1024 + 255) / 256, 256, 0, exec_st>>>(upsb, (size_t)64 * 1024 * 1024);
         }
-        rc = launch_conv(h, st, upsb, h->w.at("seg_head.mask_head.upsample_2x.2.weight"), h->w.at("seg_head.mask_head.upsample_2x.2.bias"),
+        rc = launch_conv(h, exec_st, upsb, h->w.at("seg_head.mask_head.upsample_2x.2.weight"), h->w.at("seg_head.mask_head.upsample_2x.2.bias"),
                          mh2b, 64, 1024, 1024, 64, 1024, 1024, 3, 1, 1, 0, /*relu_out=*/1); if (rc) return rc;   /* FD-W26n Opt D: fused ReLU */
     }
     if (w28i) {
@@ -2718,7 +2909,7 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
             dim3 grid_a((unsigned)((Co_a + 31) / 32), (unsigned)((Ww_a + 15) / 16), (unsigned)((Hh_a + 15) / 16));
             void* args_a[] = {(void*)&mh2b_b, (void*)&w_mh0, (void*)&b_mh0, (void*)&mh3b_b,
                               (void*)&Ci_a, (void*)&Hh_a, (void*)&Ww_a, (void*)&Co_a, (void*)&ri_a, (void*)&ro_a};
-            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co32_fast_bf16io), grid_a, dim3(256), args_a, 0, st);
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ben3_conv3x3_bf16_co32_fast_bf16io), grid_a, dim3(256), args_a, 0, exec_st);
         }
         {   /* mask_heads.{best}.2: S_MH3 BF16 -> alphb FP32 sigmoid */
             const float* w_mh2 = h->w.at((mh + "2.weight").c_str());
@@ -2727,10 +2918,10 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
             int blocks_sig = (int)((static_cast<size_t>(kImg) * kImg + 255) / 256);
             if (blocks_sig > 65535) blocks_sig = 65535;                /* grid-stride loop covers the rest */
             void* args_b[] = {(void*)&mh3b_b, (void*)&w_mh2, (void*)&b_mh2, (void*)&alphb, (void*)&Sdst_arg};
-            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv1x1_c32_to_1_sigmoid_bf16), dim3((unsigned)blocks_sig), dim3(256), args_b, 0, st);
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv1x1_c32_to_1_sigmoid_bf16), dim3((unsigned)blocks_sig), dim3(256), args_b, 0, exec_st);
         }
     } else {
-        rc = launch_conv(h, st, mh2b, h->w.at((mh + "0.weight").c_str()), h->w.at((mh + "0.bias").c_str()),
+        rc = launch_conv(h, exec_st, mh2b, h->w.at((mh + "0.weight").c_str()), h->w.at((mh + "0.bias").c_str()),
                          mh3b, 64, 1024, 1024, 32, 1024, 1024, 3, 1, 1, 0, /*relu_out=*/1); if (rc) return rc;   /* FD-W26n Opt D: fused ReLU */
         if (h->use_fast_decoder && h->use_bf16 && !ben3_w28g_off()) {
             /* FD-W28g pillar 3: fused Conv1x1(32 -> 1) + sigmoid for mask_heads.{best}.2 in
@@ -2742,19 +2933,23 @@ static int infer_core(FditBen3* h, cudaStream_t st, const float* d_rgb_hwc, int 
             int blocks_sig = (int)((static_cast<size_t>(kImg) * kImg + 255) / 256);
             if (blocks_sig > 65535) blocks_sig = 65535;                    /* grid-stride loop covers the rest */
             void* args[] = {(void*)&mh3b, (void*)&w2, (void*)&b2, (void*)&alphb, (void*)&Sdst_arg};
-            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv1x1_c32_to_1_sigmoid), dim3((unsigned)blocks_sig), dim3(256), args, 0, st);
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv1x1_c32_to_1_sigmoid), dim3((unsigned)blocks_sig), dim3(256), args, 0, exec_st);
         } else {
-            rc = launch_conv(h, st, mh3b, h->w.at((mh + "2.weight").c_str()), h->w.at((mh + "2.bias").c_str()),
+            rc = launch_conv(h, exec_st, mh3b, h->w.at((mh + "2.weight").c_str()), h->w.at((mh + "2.bias").c_str()),
                              alphb, 32, 1024, 1024, 1, 1024, 1024, 1, 1, 0, 0, 0);            if (rc) return rc;
-            k_sigmoid<<<((size_t)kImg * kImg + 255) / 256, 256, 0, st>>>(alphb, (size_t)kImg * kImg);
+            k_sigmoid<<<((size_t)kImg * kImg + 255) / 256, 256, 0, exec_st>>>(alphb, (size_t)kImg * kImg);
         }
     }
     /* interpolate to (patch_h*16, patch_w*16) == (1024,1024): identity at fixed size. */
 
     if (w == kImg && hgt == kImg) {
-        cudaMemcpyAsync(d_alpha_out, alphb, npx * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(d_alpha_out, alphb, npx * sizeof(float), cudaMemcpyDeviceToDevice, exec_st);
     } else {
-        k_alpha_resize<<<((size_t)npx + 255) / 256, 256, 0, st>>>(alphb, d_alpha_out, w, hgt);
+        k_alpha_resize<<<((size_t)npx + 255) / 256, 256, 0, exec_st>>>(alphb, d_alpha_out, w, hgt);
+    }
+    if (graph_chained) {   /* FD-W30b: chain exec_st -> st (st == nullptr: legacy default stream) */
+        (void)cudaEventRecord(h->graph_ev, exec_st);
+        (void)cudaStreamWaitEvent(st, h->graph_ev, 0);
     }
     return FDIT_BEN3_OK;
 }
@@ -6262,8 +6457,8 @@ void ben3_w28j_add3_vec4_launch(const float* a, const float* b, const float* c, 
 /* ------------------------------------------------------------------ */
 
 FDIT_API int fdit_ben3_create(const char* safetensors_path, FditBen3** out) {
+    if (out != nullptr) *out = nullptr;   /* FD-W30b: zero *out BEFORE any early ERR_ARG return */
     if (!safetensors_path || !safetensors_path[0] || !out) return FDIT_BEN3_ERR_ARG;
-    *out = nullptr;
     FditBen3* h = new (std::nothrow) FditBen3();
     if (!h) return FDIT_BEN3_ERR_OOM;
     /* TF32/BF16 Tensor-Core cuBLASLt GEMMs on SM>=80 (Ampere+), decided once per handle before any
