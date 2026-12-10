@@ -12,6 +12,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <cstring>
 
@@ -407,6 +408,453 @@ static __global__ void qv_k_sgemm(const float* __restrict__ A, int lda, bool opA
     }
 }
 
+/* ========================= FD-W31s Speed-of-Light kernels ========================= */
+
+/* Double-buffered tile-fill helpers for the 64x128 SGEMM (SMEM row strides 68 / 132 = bank-safe
+ * AND 16B-aligned for LDS.128 reads). dst points at As[buf][0][0] / Bs[buf][0][0]; element
+ * (kk, col) lives at dst[kk*STRIDE + col]. Scalar fallbacks are coalesced along the contiguous
+ * global-memory axis (!opA/opB: consecutive threads -> consecutive k; opA/opB: consecutive m/n). */
+template <bool opA>
+static __device__ __forceinline__ void qv_fill_as(float* __restrict__ dst, const float* __restrict__ A,
+                                                  int lda, int bm, int k0, int M, int K, bool vecA, int t) {
+    if (vecA) {
+        if (!opA) { /* row-major [M,K]: one float4 along k per thread; 64 rows x 4 f4/row = 256 f4 */
+            const int mm = t >> 2, kf = (t & 3) << 2;
+            const float4 v = *reinterpret_cast<const float4*>(A + (size_t)(bm + mm) * lda + k0 + kf);
+            dst[(kf + 0) * 68 + mm] = v.x;
+            dst[(kf + 1) * 68 + mm] = v.y;
+            dst[(kf + 2) * 68 + mm] = v.z;
+            dst[(kf + 3) * 68 + mm] = v.w;
+        } else { /* [K,M]: one float4 along m per thread; 16 rows x 16 f4/row = 256 f4 */
+            const int kk = t >> 4, mf = (t & 15) << 2;
+            const float4 v = *reinterpret_cast<const float4*>(A + (size_t)(k0 + kk) * lda + bm + mf);
+            dst[kk * 68 + mf + 0] = v.x;
+            dst[kk * 68 + mf + 1] = v.y;
+            dst[kk * 68 + mf + 2] = v.z;
+            dst[kk * 68 + mf + 3] = v.w;
+        }
+    } else {
+        for (int i = t; i < 1024; i += 256) {
+            const int mm = opA ? (i & 63) : (i >> 4);
+            const int kk = opA ? (i >> 6) : (i & 15);
+            const int m = bm + mm, k = k0 + kk;
+            float v = 0.0f;
+            if (m < M && k < K) v = opA ? A[(size_t)k * lda + m] : A[(size_t)m * lda + k];
+            dst[kk * 68 + mm] = v;
+        }
+    }
+}
+
+template <bool opB>
+static __device__ __forceinline__ void qv_fill_bs(float* __restrict__ dst, const float* __restrict__ B,
+                                                  int ldb, int bn, int k0, int N, int K, bool vecB, int t) {
+    if (vecB) {
+        if (!opB) { /* row-major [K,N]: two float4 along n per thread; 16 rows x 32 f4/row = 512 f4 */
+            #pragma unroll
+            for (int rep = 0; rep < 2; ++rep) {
+                const int kk = rep * 8 + (t >> 5), nf = (t & 31) << 2;
+                const float4 v = *reinterpret_cast<const float4*>(B + (size_t)(k0 + kk) * ldb + bn + nf);
+                dst[kk * 132 + nf + 0] = v.x;
+                dst[kk * 132 + nf + 1] = v.y;
+                dst[kk * 132 + nf + 2] = v.z;
+                dst[kk * 132 + nf + 3] = v.w;
+            }
+        } else { /* [N,K]: two float4 along k per thread; 128 cols x 4 f4/col = 512 f4 */
+            #pragma unroll
+            for (int rep = 0; rep < 2; ++rep) {
+                const int nn = rep * 64 + (t >> 2), kf = (t & 3) << 2;
+                const float4 v = *reinterpret_cast<const float4*>(B + (size_t)(bn + nn) * ldb + k0 + kf);
+                dst[(kf + 0) * 132 + nn] = v.x;
+                dst[(kf + 1) * 132 + nn] = v.y;
+                dst[(kf + 2) * 132 + nn] = v.z;
+                dst[(kf + 3) * 132 + nn] = v.w;
+            }
+        }
+    } else {
+        for (int i = t; i < 2048; i += 256) {
+            const int nn = opB ? (i >> 4) : (i & 127);
+            const int kk = opB ? (i & 15) : (i >> 7);
+            const int n2 = bn + nn, k2 = k0 + kk;
+            float v = 0.0f;
+            if (n2 < N && k2 < K) v = opB ? B[(size_t)n2 * ldb + k2] : B[(size_t)k2 * ldb + n2];
+            dst[kk * 132 + nn] = v;
+        }
+    }
+}
+
+/* Primary SoL SGEMM: C[m,n] = alpha*sum_k opA(A)[m,k]*opB(B)[k,n] (+ bias[m]) (+ resid[m*ldc+n]).
+ * 256 threads (16x16), 4x8 register-blocked outer products (32 accumulators, ~68 regs), BK=16
+ * double-buffered SMEM As[2][16][68] + Bs[2][16][132] with LDS.128 tile reads. resid may equal
+ * Cc (read-before-write per element) as long as Cc is disjoint from A/B — hence NO __restrict__
+ * on Cc/resid. */
+template <bool opA, bool opB>
+static __global__ void __launch_bounds__(256, 2)
+qv_sgemm_64x128_sol_kernel(const float* __restrict__ A, int lda,
+                           const float* __restrict__ B, int ldb,
+                           int M, int N, int K, float alpha,
+                           float* Cc, int ldc,
+                           const float* __restrict__ bias, const float* resid,
+                           bool vecA, bool vecB) {
+    __shared__ __align__(16) float As[2][16][68];
+    __shared__ __align__(16) float Bs[2][16][132];
+    const int bm = blockIdx.y * 64, bn = blockIdx.x * 128;
+    const int t = threadIdx.x;
+    const int tx = t & 15, ty = t >> 4;
+    const bool inA_m = (bm + 64 <= M);
+    const bool inB_n = (bn + 128 <= N);
+    float acc[4][8];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r)
+        #pragma unroll
+        for (int q = 0; q < 8; ++q) acc[r][q] = 0.0f;
+
+    int buf = 0;
+    qv_fill_as<opA>(&As[0][0][0], A, lda, bm, 0, M, K, vecA && inA_m && (K >= 16), t);
+    qv_fill_bs<opB>(&Bs[0][0][0], B, ldb, bn, 0, N, K, vecB && inB_n && (K >= 16), t);
+    __syncthreads();
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        const int nxt = buf ^ 1;
+        const int kn = k0 + 16;
+        if (kn < K) {
+            qv_fill_as<opA>(&As[nxt][0][0], A, lda, bm, kn, M, K, vecA && inA_m && (kn + 16 <= K), t);
+            qv_fill_bs<opB>(&Bs[nxt][0][0], B, ldb, bn, kn, N, K, vecB && inB_n && (kn + 16 <= K), t);
+        }
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            float ra[4], rb[8];
+            const float4 a4 = *reinterpret_cast<const float4*>(&As[buf][kk][ty * 4]);
+            ra[0] = a4.x; ra[1] = a4.y; ra[2] = a4.z; ra[3] = a4.w;
+            const float4 b0 = *reinterpret_cast<const float4*>(&Bs[buf][kk][tx * 8]);
+            const float4 b1 = *reinterpret_cast<const float4*>(&Bs[buf][kk][tx * 8 + 4]);
+            rb[0] = b0.x; rb[1] = b0.y; rb[2] = b0.z; rb[3] = b0.w;
+            rb[4] = b1.x; rb[5] = b1.y; rb[6] = b1.z; rb[7] = b1.w;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+                #pragma unroll
+                for (int q = 0; q < 8; ++q) acc[r][q] += ra[r] * rb[q];
+        }
+        __syncthreads();
+        buf = nxt;
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int m = bm + ty * 4 + r;
+        if (m >= M) continue;
+        const float bv = bias ? bias[m] : 0.0f;
+        #pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int n2 = bn + tx * 8 + q;
+            if (n2 < N) {
+                float v = alpha * acc[r][q] + bv;
+                if (resid) v += resid[(size_t)m * ldc + n2];
+                Cc[(size_t)m * ldc + n2] = v;
+            }
+        }
+    }
+}
+
+/* Small-tile SoL SGEMM fallback (M < 64 || N < 64): 128 threads (8x16), 4x4 thread tile, BK=16,
+ * bank-padded single-buffered SMEM As[16][36] + Bs[16][68]; identical fused bias/resid epilogue. */
+template <bool opA, bool opB>
+static __global__ void __launch_bounds__(128, 4)
+qv_sgemm_32x64_sol_kernel(const float* __restrict__ A, int lda,
+                          const float* __restrict__ B, int ldb,
+                          int M, int N, int K, float alpha,
+                          float* Cc, int ldc,
+                          const float* __restrict__ bias, const float* resid) {
+    __shared__ float As[16][36], Bs[16][68];
+    const int bm = blockIdx.y * 32, bn = blockIdx.x * 64;
+    const int t = threadIdx.x;
+    const int tx = t & 15, ty = t >> 4;
+    float acc[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r)
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) acc[r][q] = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        for (int i = t; i < 512; i += 128) {
+            const int mm = i >> 4, kk = i & 15;
+            const int m = bm + mm, k = k0 + kk;
+            float v = 0.0f;
+            if (m < M && k < K) v = opA ? A[(size_t)k * lda + m] : A[(size_t)m * lda + k];
+            As[kk][mm] = v;
+        }
+        for (int i = t; i < 1024; i += 128) {
+            const int nn = i >> 4, kk = i & 15;
+            const int n2 = bn + nn, k2 = k0 + kk;
+            float v = 0.0f;
+            if (n2 < N && k2 < K) v = opB ? B[(size_t)n2 * ldb + k2] : B[(size_t)k2 * ldb + n2];
+            Bs[kk][nn] = v;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            float ra[4], rb[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) ra[r] = As[kk][ty * 4 + r];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) rb[q] = Bs[kk][tx * 4 + q];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) acc[r][q] += ra[r] * rb[q];
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int m = bm + ty * 4 + r;
+        if (m >= M) continue;
+        const float bv = bias ? bias[m] : 0.0f;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int n2 = bn + tx * 4 + q;
+            if (n2 < N) {
+                float v = alpha * acc[r][q] + bv;
+                if (resid) v += resid[(size_t)m * ldc + n2];
+                Cc[(size_t)m * ldc + n2] = v;
+            }
+        }
+    }
+}
+
+/* Pixel-coalesced RMS norm (+ optional fused SiLU). HW>=512: one thread per pixel, zero SMEM,
+ * zero __syncthreads. HW<512: (32 pixels x 8 channel-warps) block with smem[8][33] cross-warp
+ * reduction — still 100% coalesced across p with 8x channel parallelism. */
+template <bool FUSE_SILU>
+static __global__ void qv_rms_sol_kernel(const float* __restrict__ x, const float* __restrict__ gamma,
+                                         int C, int HW, float* __restrict__ y) {
+    if (HW >= 512) {
+        const int p = blockIdx.x * blockDim.x + threadIdx.x;
+        if (p >= HW) return;
+        float acc = 0.0f;
+        for (int c = 0; c < C; ++c) { const float v = x[(size_t)c * HW + p]; acc += v * v; }
+        const float factor = sqrtf((float)C) / fmaxf(sqrtf(acc), 1e-12f);
+        for (int c = 0; c < C; ++c) {
+            float val = x[(size_t)c * HW + p] * factor * gamma[c];
+            if (FUSE_SILU) val = val / (1.0f + expf(-val));
+            y[(size_t)c * HW + p] = val;
+        }
+    } else {
+        __shared__ float smem[8][33];
+        const int p = blockIdx.x * 32 + threadIdx.x;
+        const int wid = threadIdx.y;
+        float acc = 0.0f;
+        if (p < HW)
+            for (int c = wid; c < C; c += 8) { const float v = x[(size_t)c * HW + p]; acc += v * v; }
+        smem[wid][threadIdx.x] = acc;
+        __syncthreads();
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += smem[w][threadIdx.x];
+        const float factor = sqrtf((float)C) / fmaxf(sqrtf(total), 1e-12f);
+        if (p < HW)
+            for (int c = wid; c < C; c += 8) {
+                float val = x[(size_t)c * HW + p] * factor * gamma[c];
+                if (FUSE_SILU) val = val / (1.0f + expf(-val));
+                y[(size_t)c * HW + p] = val;
+            }
+    }
+}
+
+/* Coalesced 2D stencil im2col: grid (ceil(cnt/256), Cin); each thread computes (oy,ox) ONCE and
+ * writes all 9 taps contiguously across the warp. */
+static __global__ void qv_im2col_3x3_sol_kernel(const float* __restrict__ x, int Cin, int H, int W,
+                                                int padT, int padL, int stride, int OW,
+                                                int p0, int cnt, float* __restrict__ col) {
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    const int cin = blockIdx.y;
+    if (p >= cnt || cin >= Cin) return;
+    const int g = p0 + p, oy = g / OW, ox = g % OW;
+    const size_t base = ((size_t)cin * 9u) * (size_t)cnt + (size_t)p;
+    #pragma unroll
+    for (int kh = 0; kh < 3; ++kh)
+        #pragma unroll
+        for (int kw = 0; kw < 3; ++kw) {
+            const int iy = oy * stride + kh - padT, ix = ox * stride + kw - padL;
+            float v = 0.0f;
+            if ((unsigned)iy < (unsigned)H && (unsigned)ix < (unsigned)W)
+                v = x[((size_t)cin * H + iy) * W + ix];
+            col[base + (size_t)(kh * 3 + kw) * (size_t)cnt] = v;
+        }
+}
+
+/* Nearest-exact 2x upsampled source im2col (U[Y,X]=x[Y>>1,X>>1], taps pad=1 on the 2x grid). */
+static __global__ void qv_im2col_upnearest_sol_kernel(const float* __restrict__ x, int Cin, int h, int w,
+                                                      int OW, int p0, int cnt, float* __restrict__ col) {
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    const int cin = blockIdx.y;
+    if (p >= cnt || cin >= Cin) return;
+    const int g = p0 + p, oy = g / OW, ox = g % OW;
+    const size_t base = ((size_t)cin * 9u) * (size_t)cnt + (size_t)p;
+    #pragma unroll
+    for (int kh = 0; kh < 3; ++kh)
+        #pragma unroll
+        for (int kw = 0; kw < 3; ++kw) {
+            const int iy = oy + kh - 1, ix = ox + kw - 1;
+            float v = 0.0f;
+            if ((unsigned)iy < (unsigned)(2 * h) && (unsigned)ix < (unsigned)(2 * w))
+                v = x[((size_t)cin * h + (iy >> 1)) * w + (ix >> 1)];
+            col[base + (size_t)(kh * 3 + kw) * (size_t)cnt] = v;
+        }
+}
+
+/* Warp-shuffle row softmax: one block per row (grid capped at 65535), 256 threads,
+ * __shfl_xor_sync warp reduction + 8-float SMEM cross-warp reduction. */
+static __global__ void qv_softmax_rows_sol_kernel(float* __restrict__ S, int Mrows, int Ncols) {
+    __shared__ float red[8];
+    const int t = threadIdx.x, lane = t & 31, wid = t >> 5;
+    for (int q = blockIdx.x; q < Mrows; q += gridDim.x) {
+        float* row = S + (size_t)q * Ncols;
+        float m = -3.402823466e+38f;
+        for (int k = t; k < Ncols; k += blockDim.x) m = fmaxf(m, row[k]);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (lane == 0) red[wid] = m;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? red[lane] : -3.402823466e+38f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+            if (lane == 0) red[0] = v;
+        }
+        __syncthreads();
+        m = red[0];
+        __syncthreads();
+        float sum = 0.0f;
+        for (int k = t; k < Ncols; k += blockDim.x) { const float e = expf(row[k] - m); row[k] = e; sum += e; }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        if (lane == 0) red[wid] = sum;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? red[lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) red[0] = v;
+        }
+        __syncthreads();
+        const float inv = 1.0f / red[0];
+        __syncthreads();
+        for (int k = t; k < Ncols; k += blockDim.x) row[k] *= inv;
+    }
+}
+
+/* Tile-bounded blend accumulate: launches ONLY over the active tile (C*ah*aw) instead of the
+ * entire global (C*GW*GH) grid. src CHW [C,ah,aw]; identical linear-ramp weights to legacy. */
+static __global__ void qv_blend_accum_sol_kernel(const float* __restrict__ src, float* __restrict__ accV,
+                                                 float* __restrict__ accW, int C, int GW, int GH,
+                                                 int ax0, int ay0, int aw, int ah, int O) {
+    const size_t n = (size_t)C * (size_t)ah * (size_t)aw;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (size_t)gridDim.x * blockDim.x) {
+        const int lx = (int)(i % (size_t)aw), ly = (int)((i / (size_t)aw) % (size_t)ah);
+        const int c = (int)(i / ((size_t)ah * (size_t)aw));
+        const int x = ax0 + lx, y = ay0 + ly;
+        float wx = 1.0f, wy = 1.0f;
+        if (O > 0) {
+            if (ax0 > 0 && x < ax0 + O) wx = (float)(x - ax0) / (float)O;
+            else if (ax0 + aw < GW && x >= ax0 + aw - O) wx = (float)(ax0 + aw - x) / (float)O;
+            if (ay0 > 0 && y < ay0 + O) wy = (float)(y - ay0) / (float)O;
+            else if (ay0 + ah < GH && y >= ay0 + ah - O) wy = (float)(ay0 + ah - y) / (float)O;
+            if (wx < 0.0f) wx = 0.0f; if (wx > 1.0f) wx = 1.0f;
+            if (wy < 0.0f) wy = 0.0f; if (wy > 1.0f) wy = 1.0f;
+        }
+        const float wgt = wx * wy;
+        const size_t gi = (size_t)y * GW + x;
+        accV[(size_t)c * GW * GH + gi] += wgt * src[i];
+        if (c == 0) accW[gi] += wgt; /* single writer per pixel per tile — no race */
+    }
+}
+
+/* float4-coalesced a += b over n/4 chunks (caller guarantees n%4==0 and 16B alignment). */
+static __global__ void qv_k_add_sol(float* __restrict__ a, const float* __restrict__ b, size_t n4) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n4;
+         i += (size_t)gridDim.x * blockDim.x) {
+        float4 va = reinterpret_cast<float4*>(a)[i];
+        const float4 vb = reinterpret_cast<const float4*>(b)[i];
+        va.x += vb.x; va.y += vb.y; va.z += vb.z; va.w += vb.w;
+        reinterpret_cast<float4*>(a)[i] = va;
+    }
+}
+
+/* AvgDown3D parity trap @ T=1, f_t=1,f_s=2 — 2D coalesced over output pixels. */
+static __global__ void qv_k_avgdown_t1s2_sol(const float* __restrict__ x, int C, int H, int W,
+                                             float* __restrict__ y) {
+    const int OH = H / 2, OW = W / 2;
+    const int ox = blockIdx.x * blockDim.x + threadIdx.x, oy = blockIdx.y * blockDim.y + threadIdx.y;
+    const int c = blockIdx.z;
+    if (ox >= OW || oy >= OH || c >= C) return;
+    const float* xp = x + (size_t)c * H * W;
+    const float s = xp[(2 * oy) * W + 2 * ox] + xp[(2 * oy) * W + 2 * ox + 1]
+                  + xp[(2 * oy + 1) * W + 2 * ox] + xp[(2 * oy + 1) * W + 2 * ox + 1];
+    y[(size_t)c * OH * OW + (size_t)oy * OW + ox] = 0.25f * s;
+}
+
+/* AvgDown3D parity trap @ T=1, f_t=2,f_s=2 — grid.z spans the 2*C output channel groups. */
+static __global__ void qv_k_avgdown_t2s2_sol(const float* __restrict__ x, int C, int H, int W,
+                                             float* __restrict__ y) {
+    const int OH = H / 2, OW = W / 2;
+    const int ox = blockIdx.x * blockDim.x + threadIdx.x, oy = blockIdx.y * blockDim.y + threadIdx.y;
+    const int o = blockIdx.z;
+    if (ox >= OW || oy >= OH || o >= 2 * C) return;
+    const size_t oi = (size_t)o * OH * OW + (size_t)oy * OW + ox;
+    if (o & 1) {
+        const float* xp = x + (size_t)(o >> 1) * H * W;
+        const float s = xp[(2 * oy) * W + 2 * ox] + xp[(2 * oy) * W + 2 * ox + 1]
+                      + xp[(2 * oy + 1) * W + 2 * ox] + xp[(2 * oy + 1) * W + 2 * ox + 1];
+        y[oi] = 0.25f * s;
+    } else {
+        y[oi] = 0.0f; /* zero padded-frame group mean — exact parity trap */
+    }
+}
+
+/* DupUp3D @ T=1 first_chunk=True — one thread per input pixel writes its fs x fs outputs. */
+static __global__ void qv_k_dupup_sol(const float* __restrict__ x, int h, int w, int Cout, int ft, int fs,
+                                      int R, float* __restrict__ y) {
+    const int px = blockIdx.x * blockDim.x + threadIdx.x, py = blockIdx.y * blockDim.y + threadIdx.y;
+    const int o = blockIdx.z;
+    if (px >= w || py >= h || o >= Cout) return;
+    const int OH = h * fs, OW = w * fs;
+    const int jbase = ((o * ft + (ft - 1)) * fs) * fs;
+    #pragma unroll
+    for (int fsy = 0; fsy < 2; ++fsy)
+        #pragma unroll
+        for (int fsx = 0; fsx < 2; ++fsx) {
+            const int c = (jbase + fsy * fs + fsx) / R;
+            y[(size_t)o * OH * OW + (size_t)(py * fs + fsy) * OW + (px * fs + fsx)] =
+                x[((size_t)c * h + py) * w + px];
+        }
+}
+
+/* HWC [H,W,cin] -> CHW [4,H,W] with 2x-1 denorm; one thread per pixel writes all 4 planes. */
+static __global__ void qv_k_hwc_to_chw_sol(const float* __restrict__ hwc, int cin, int H, int W,
+                                           float* __restrict__ chw) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const float* hp = hwc + ((size_t)y * W + x) * cin;
+    const size_t HW = (size_t)H * W, base = (size_t)y * W + x;
+    #pragma unroll
+    for (int oc = 0; oc < 4; ++oc) {
+        float v;
+        if (oc < 3) v = 2.0f * hp[oc] - 1.0f;
+        else v = (cin == 3) ? 1.0f : (2.0f * hp[3] - 1.0f);
+        chw[(size_t)oc * HW + base] = v;
+    }
+}
+
+/* Raw decoder CHW [C,H,W] -> HWC [H,W,C] with (x+1)*0.5 clamp; coalesced reads per channel plane. */
+static __global__ void qv_k_finalize_chw_hwc_sol(const float* __restrict__ chw, float* __restrict__ dst,
+                                                 int C, int H, int W) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const size_t p = (size_t)y * W + x, HW = (size_t)H * W;
+    for (int c = 0; c < C; ++c) {
+        const float v = chw[(size_t)c * HW + p];
+        dst[p * C + c] = fminf(fmaxf(0.5f * (v + 1.0f), 0.0f), 1.0f);
+    }
+}
+
 /* ------------------------------------------------------------- launchers -- */
 
 static inline int qv_grid_for(size_t n) {
@@ -417,6 +865,63 @@ static inline int qv_grid_for(size_t n) {
 
 #define QV_OK_(expr) do { const cudaError_t e_ = (expr); if (e_ != cudaSuccess) return FDIT_QV_ERR_CUDA; } while (0)
 #define QV_RC_(expr) do { const int r_ = (expr); if (r_ != FDIT_QV_OK) return r_; } while (0)
+
+/* Dynamic per-call legacy opt-out: FDIT_QWEN21_VAE_LEGACY == "1" selects the legacy kernel path.
+ * NEVER cached in a static bool — re-read every call so graph capture/replay and mixed runs agree. */
+static inline bool qv_use_legacy() {
+    const char* e = std::getenv("FDIT_QWEN21_VAE_LEGACY");
+    return (e != nullptr) && (std::strcmp(e, "1") == 0);
+}
+
+/* SoL RMS launcher: fused SiLU when requested; HW>=512 one-thread-per-pixel, else 2D block form. */
+static int qv_rms_sol(const float* x, const float* gamma, int C, int HW, float* y, bool fuse_silu,
+                      cudaStream_t st) {
+    if (HW >= 512) {
+        const unsigned g = (unsigned)((HW + 255u) / 256u);
+        if (fuse_silu) qv_rms_sol_kernel<true><<<g, 256, 0, st>>>(x, gamma, C, HW, y);
+        else           qv_rms_sol_kernel<false><<<g, 256, 0, st>>>(x, gamma, C, HW, y);
+    } else {
+        const dim3 blk(32, 8);
+        const unsigned g = (unsigned)((HW + 31u) / 32u);
+        if (fuse_silu) qv_rms_sol_kernel<true><<<g, blk, 0, st>>>(x, gamma, C, HW, y);
+        else           qv_rms_sol_kernel<false><<<g, blk, 0, st>>>(x, gamma, C, HW, y);
+    }
+    QV_OK_(cudaGetLastError());
+    return FDIT_QV_OK;
+}
+
+/* SoL SGEMM dispatcher with fused bias/resid epilogue: primary 128x128 tile when M>=64 && N>=64,
+ * small-tile 32x64 fallback otherwise. vecA/vecB enable float4 SMEM-fill global loads on interior
+ * aligned tiles; scalar tails handle arbitrary M/N/K. */
+static int qv_gemm_sol(const float* A, int lda, bool opA, const float* B, int ldb, bool opB,
+                       int M, int N, int K, float alpha, float* Cc, int ldc,
+                       const float* bias, const float* resid, cudaStream_t st) {
+    const bool va_al = ((reinterpret_cast<uintptr_t>(A) & 15u) == 0u) && ((lda % 4) == 0);
+    const bool vb_al = ((reinterpret_cast<uintptr_t>(B) & 15u) == 0u) && ((ldb % 4) == 0);
+    const bool vecA = opA ? va_al : (va_al && ((K % 4) == 0));
+    const bool vecB = opB ? (vb_al && ((K % 4) == 0)) : (vb_al && ((N % 4) == 0));
+    if (M >= 64 && N >= 64) {
+        const dim3 grid((unsigned)((N + 127) / 128), (unsigned)((M + 63) / 64));
+        if (!opA) {
+            if (!opB) qv_sgemm_64x128_sol_kernel<false, false><<<grid, 256, 0, st>>>(A, lda, B, ldb, M, N, K, alpha, Cc, ldc, bias, resid, vecA, vecB);
+            else      qv_sgemm_64x128_sol_kernel<false, true ><<<grid, 256, 0, st>>>(A, lda, B, ldb, M, N, K, alpha, Cc, ldc, bias, resid, vecA, vecB);
+        } else {
+            if (!opB) qv_sgemm_64x128_sol_kernel<true , false><<<grid, 256, 0, st>>>(A, lda, B, ldb, M, N, K, alpha, Cc, ldc, bias, resid, vecA, vecB);
+            else      qv_sgemm_64x128_sol_kernel<true , true ><<<grid, 256, 0, st>>>(A, lda, B, ldb, M, N, K, alpha, Cc, ldc, bias, resid, vecA, vecB);
+        }
+    } else {
+        const dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 31) / 32));
+        if (!opA) {
+            if (!opB) qv_sgemm_32x64_sol_kernel<false, false><<<grid, 128, 0, st>>>(A, lda, B, ldb, M, N, K, alpha, Cc, ldc, bias, resid);
+            else      qv_sgemm_32x64_sol_kernel<false, true ><<<grid, 128, 0, st>>>(A, lda, B, ldb, M, N, K, alpha, Cc, ldc, bias, resid);
+        } else {
+            if (!opB) qv_sgemm_32x64_sol_kernel<true , false><<<grid, 128, 0, st>>>(A, lda, B, ldb, M, N, K, alpha, Cc, ldc, bias, resid);
+            else      qv_sgemm_32x64_sol_kernel<true , true ><<<grid, 128, 0, st>>>(A, lda, B, ldb, M, N, K, alpha, Cc, ldc, bias, resid);
+        }
+    }
+    QV_OK_(cudaGetLastError());
+    return FDIT_QV_OK;
+}
 
 static int qv_rms(const float* x, const float* gamma, int C, int HW, float* y, cudaStream_t st) {
     /* grid-stride kernel; launch grid capped at min(#blocks, 65535) via qv_grid_for */
@@ -433,7 +938,13 @@ static int qv_silu(float* p, size_t n, cudaStream_t st) {
 }
 
 static int qv_add(float* a, const float* b, size_t n, cudaStream_t st) {
-    qv_k_add<<<qv_grid_for(n), 256, 0, st>>>(a, b, n);
+    if (!qv_use_legacy() && (n % 4u) == 0u &&
+        ((reinterpret_cast<uintptr_t>(a) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(b) & 15u) == 0u)) {
+        qv_k_add_sol<<<qv_grid_for(n / 4u), 256, 0, st>>>(a, b, n / 4u);
+    } else {
+        qv_k_add<<<qv_grid_for(n), 256, 0, st>>>(a, b, n);
+    }
     QV_OK_(cudaGetLastError());
     return FDIT_QV_OK;
 }
@@ -453,10 +964,12 @@ static int qv_gemm(const float* A, int lda, bool opA, const float* B, int ldb, b
 }
 
 /* Chunked im2col + SGEMM conv. mode 0=same-res k3 pad1 s1; 1=stride-2 bottom/right zero taps;
- * 2=nearest-exact 2x source then k3 pad1 s1. */
+ * 2=nearest-exact 2x source then k3 pad1 s1. SoL path fuses bias into every chunk GEMM (zero
+ * qv_k_bias launches) and optionally fuses resid_add[m*NP+n] (resid must be disjoint from A/B;
+ * resid==y is safe as long as y is disjoint from A/B). Legacy path keeps the separate bias pass. */
 static int qv_conv3(const float* x, int Cin, int hh, int ww, const float* Wmat,
                     const float* bias, float* y, int Cout, int mode, float* col, size_t cap,
-                    cudaStream_t st) {
+                    const float* resid_add, cudaStream_t st) {
     const int K = Cin * 9;
     int OH = hh, OW = ww;
     if (mode == 1) { OH = hh / 2; OW = ww / 2; }
@@ -466,29 +979,54 @@ static int qv_conv3(const float* x, int Cin, int hh, int ww, const float* Wmat,
     size_t chunk = cap / (size_t)K;
     if (chunk < 1u) chunk = 1u;
     if (chunk > (size_t)NP) chunk = (size_t)NP;
+    /* Align the chunk to 16 floats when it stays a strict sub-tile so the GEMM sees a 16-aligned
+     * ldb == cnt on every full chunk (enables the float4 vecB SMEM-fill path on the SoL SGEMM). */
+    if (chunk >= 16u && chunk < (size_t)NP) chunk &= ~(size_t)15u;
+    const bool legacy = qv_use_legacy();
     for (int p0 = 0; p0 < NP; p0 += (int)chunk) {
         const int cnt = (chunk < (size_t)(NP - p0)) ? (int)chunk : (NP - p0);
-        if (mode == 2) {
-            qv_k_im2col_upnearest<<<qv_grid_for((size_t)K * (size_t)cnt), 256, 0, st>>>(x, Cin, hh, ww, OW, p0, cnt, col);
+        if (!legacy) {
+            const dim3 g((unsigned)((cnt + 255) / 256), (unsigned)Cin);
+            if (mode == 2) {
+                qv_im2col_upnearest_sol_kernel<<<g, 256, 0, st>>>(x, Cin, hh, ww, OW, p0, cnt, col);
+            } else {
+                const int pd = (mode == 1) ? 0 : 1;
+                const int strd = (mode == 1) ? 2 : 1;
+                qv_im2col_3x3_sol_kernel<<<g, 256, 0, st>>>(x, Cin, hh, ww, pd, pd, strd, OW,
+                                                            p0, cnt, col);
+            }
+            QV_OK_(cudaGetLastError());
+            QV_RC_(qv_gemm_sol(Wmat, K, false, col, cnt, false, Cout, cnt, K, 1.0f, y + p0, NP,
+                               bias, resid_add ? (resid_add + p0) : nullptr, st));
         } else {
-            const int pd = (mode == 1) ? 0 : 1;
-            const int strd = (mode == 1) ? 2 : 1;
-            qv_k_im2col<<<qv_grid_for((size_t)K * (size_t)cnt), 256, 0, st>>>(x, Cin, hh, ww, 3, 3,
-                                                                              pd, pd, strd, OW, p0, cnt, col);
+            if (mode == 2) {
+                qv_k_im2col_upnearest<<<qv_grid_for((size_t)K * (size_t)cnt), 256, 0, st>>>(x, Cin, hh, ww, OW, p0, cnt, col);
+            } else {
+                const int pd = (mode == 1) ? 0 : 1;
+                const int strd = (mode == 1) ? 2 : 1;
+                qv_k_im2col<<<qv_grid_for((size_t)K * (size_t)cnt), 256, 0, st>>>(x, Cin, hh, ww, 3, 3,
+                                                                                  pd, pd, strd, OW, p0, cnt, col);
+            }
+            QV_OK_(cudaGetLastError());
+            QV_RC_(qv_gemm(Wmat, K, false, col, cnt, false, Cout, cnt, K, 1.0f, y + p0, NP, st));
         }
-        QV_OK_(cudaGetLastError());
-        QV_RC_(qv_gemm(Wmat, K, false, col, cnt, false, Cout, cnt, K, 1.0f, y + p0, NP, st));
     }
-    if (bias) QV_RC_(qv_bias(y, bias, Cout, NP, st));
+    if (legacy && bias) QV_RC_(qv_bias(y, bias, Cout, NP, st));
     return FDIT_QV_OK;
 }
 
-/* k=1 conv straight through SGEMM (no im2col): y[oc,p] = sum_c W[oc,c]*x[c,p] + b[oc]. */
+/* k=1 conv straight through SGEMM (no im2col): y[oc,p] = sum_c W[oc,c]*x[c,p] + b[oc]
+ * (+ resid_add[oc*NP+p] on the SoL path; resid must be disjoint from A/B). */
 static int qv_conv1(const float* x, int Cin, int NP, const float* Wmat, const float* bias,
-                    float* y, int Cout, cudaStream_t st) {
+                    float* y, int Cout, const float* resid_add, cudaStream_t st) {
     if (!x || !Wmat || !y || NP <= 0 || Cin <= 0 || Cout <= 0) return FDIT_QV_ERR_ARG;
-    QV_RC_(qv_gemm(Wmat, Cin, false, x, NP, false, Cout, NP, Cin, 1.0f, y, NP, st));
-    if (bias) QV_RC_(qv_bias(y, bias, Cout, NP, st));
+    if (!qv_use_legacy()) {
+        QV_RC_(qv_gemm_sol(Wmat, Cin, false, x, NP, false, Cout, NP, Cin, 1.0f, y, NP,
+                           bias, resid_add, st));
+    } else {
+        QV_RC_(qv_gemm(Wmat, Cin, false, x, NP, false, Cout, NP, Cin, 1.0f, y, NP, st));
+        if (bias) QV_RC_(qv_bias(y, bias, Cout, NP, st));
+    }
     return FDIT_QV_OK;
 }
 
@@ -632,12 +1170,31 @@ static int qv_attn(FditQwen21Vae* c, const char* pfx, int C, int NP, float* x, f
     const float* wproj = W(".proj.weight");
     const float* bproj = W(".proj.bias");
     if (!g || !wqkv || !bqkv || !wproj || !bproj) return FDIT_QV_ERR_FORMAT;
+    const float scale = 1.0f / sqrtf((float)C);
+    if (!qv_use_legacy()) {
+        /* SoL path: RMS (no SiLU), to_qkv with fused bqkv bias, warp-shuffle softmax,
+         * and proj with fused bproj bias + residual written DIRECTLY into x (resid==Cc). */
+        QV_RC_(qv_rms_sol(x, g, C, NP, normed, false, st));
+        QV_RC_(qv_gemm_sol(wqkv, C, false, normed, NP, false, 3 * C, NP, C, 1.0f,
+                           qkv, NP, bqkv, nullptr, st));
+        const float* q = qkv;
+        const float* k = qkv + (size_t)C * NP;
+        const float* v = qkv + (size_t)C * NP * 2u;
+        QV_RC_(qv_gemm_sol(q, NP, true, k, NP, false, NP, NP, C, scale,
+                           S, NP, nullptr, nullptr, st));
+        qv_softmax_rows_sol_kernel<<<(unsigned)std::min<size_t>((size_t)NP, 65535u), 256, 0, st>>>(S, NP, NP);
+        QV_OK_(cudaGetLastError());
+        QV_RC_(qv_gemm_sol(v, NP, false, S, NP, true, C, NP, NP, 1.0f,
+                           ao, NP, nullptr, nullptr, st));
+        QV_RC_(qv_gemm_sol(wproj, C, false, ao, NP, false, C, NP, C, 1.0f,
+                           x /*Cc*/, NP /*ldc*/, bproj /*bias*/, x /*resid==Cc*/, st));
+        return FDIT_QV_OK;
+    }
     QV_RC_(qv_rms(x, g, C, NP, normed, st));
     QV_RC_(qv_gemm(wqkv, C, false, normed, NP, false, 3 * C, NP, C, 1.0f, qkv, NP, st));
     /* qkv.bias is stored as one contiguous [3C] vector (q|k|v blocks), so a single per-row bias
      * pass over the [3C,NP] buffer (y[i] += b[i/NP]) applies it exactly to all three blocks. */
     QV_RC_(qv_bias(qkv, bqkv, 3 * C, NP, st));
-    const float scale = 1.0f / sqrtf((float)C);
     const float* q = qkv;
     const float* k = qkv + (size_t)C * NP;
     const float* v = qkv + (size_t)C * NP * 2u;
@@ -677,18 +1234,38 @@ static int qv_rb(FditQwen21Vae* c, const char* pfx, const float* xin, int Cin, f
     const float* b2 = W("residual.6.bias");
     if (!g1 || !w1 || !b1 || !g2 || !w2 || !b2) return FDIT_QV_ERR_FORMAT;
     const int HWp = h * w;
+    if (!qv_use_legacy()) {
+        /* SoL flow: RMS+SiLU fused -> conv(residual.2) with fused bias -> RMS+SiLU fused ->
+         * conv(residual.6) with fused bias AND fused residual add writing directly into dst.
+         * Cin==Cout: resid=xin==dst (read-before-write per element; disjoint from A/B).
+         * Cin!=Cout: shortcut conv1 writes dst first, then conv6 fuses resid=dst on top. */
+        QV_RC_(qv_rms_sol(xin, g1, Cin, HWp, normed, true, st));
+        QV_RC_(qv_conv3(normed, Cin, h, w, w1, b1, t1, Cout, 0, col, cap, nullptr, st));
+        QV_RC_(qv_rms_sol(t1, g2, Cout, HWp, normed, true, st));
+        if (Cin != Cout) {
+            const float* sw = W("shortcut.weight"); /* [Cout,Cin] row-major == CausalConv3d k=1 weight */
+            const float* sb = W("shortcut.bias");
+            if (!sw || !sb) return FDIT_QV_ERR_FORMAT;
+            QV_RC_(qv_conv1(xin, Cin, HWp, sw, sb, dst, Cout, nullptr, st));
+            QV_RC_(qv_conv3(normed, Cout, h, w, w2, b2, dst, Cout, 0, col, cap, dst, st));
+        } else {
+            QV_RC_(qv_conv3(normed, Cout, h, w, w2, b2, dst, Cout, 0, col, cap,
+                            const_cast<float*>(xin), st));
+        }
+        return FDIT_QV_OK;
+    }
     /* exact ResidualBlock flow: RMS -> SiLU -> conv(residual.2) -> RMS -> SiLU -> conv(residual.6) */
     QV_RC_(qv_rms(xin, g1, Cin, HWp, normed, st));
     QV_RC_(qv_silu(normed, (size_t)Cin * HWp, st));
-    QV_RC_(qv_conv3(normed, Cin, h, w, w1, b1, t1, Cout, 0, col, cap, st));
+    QV_RC_(qv_conv3(normed, Cin, h, w, w1, b1, t1, Cout, 0, col, cap, nullptr, st));
     QV_RC_(qv_rms(t1, g2, Cout, HWp, normed, st));
     QV_RC_(qv_silu(normed, (size_t)Cout * HWp, st));
-    QV_RC_(qv_conv3(normed, Cout, h, w, w2, b2, t2, Cout, 0, col, cap, st));
+    QV_RC_(qv_conv3(normed, Cout, h, w, w2, b2, t2, Cout, 0, col, cap, nullptr, st));
     if (Cin != Cout) {
         const float* sw = W("shortcut.weight"); /* [Cout,Cin] row-major == CausalConv3d k=1 weight */
         const float* sb = W("shortcut.bias");
         if (!sw || !sb) return FDIT_QV_ERR_FORMAT;
-        QV_RC_(qv_conv1(xin, Cin, HWp, sw, sb, dst, Cout, st));
+        QV_RC_(qv_conv1(xin, Cin, HWp, sw, sb, dst, Cout, nullptr, st));
         QV_RC_(qv_add(dst, t2, (size_t)Cout * HWp, st));
     } else {
         QV_RC_(qv_add(const_cast<float*>(xin), t2, (size_t)Cout * HWp, st));
@@ -773,7 +1350,8 @@ static int qv_enc_core(FditQwen21Vae* c, const float* chw_in, float* lat, int h,
 
     /* conv_in: 4 -> 96 @ full res */
     QV_RC_(qv_conv3(chw_in, 4, ch0, cw0, qv_w(c, "encoder.conv1.weight"),
-                    qv_w(c, "encoder.conv1.bias"), A, 96, 0, COL, kQvColCapF32, st));
+                    qv_w(c, "encoder.conv1.bias"), A, 96, 0, COL, kQvColCapF32,
+                    nullptr /*resid*/, st));
     float* bufs[2] = {A, B};
     int idx = 0;
     float* cur = A;
@@ -795,7 +1373,14 @@ static int qv_enc_core(FditQwen21Vae* c, const float* chw_in, float* lat, int h,
             const size_t skn = (sg.ft == 2) ? (size_t)(2 * curC) * (ch / 2) * (cw / 2)
                                             : (size_t)curC * (ch / 2) * (cw / 2);
             if (skn > (size_t)24u * (size_t)ch0 * cw0) return FDIT_QV_ERR_ARG;
-            if (sg.ft == 2) {
+            if (!qv_use_legacy()) {
+                const dim3 blk(32, 8);
+                const int OH = ch / 2, OW = cw / 2;
+                const dim3 g((unsigned)((OW + 31) / 32), (unsigned)((OH + 7) / 8),
+                             (unsigned)((sg.ft == 2) ? 2 * curC : curC));
+                if (sg.ft == 2) qv_k_avgdown_t2s2_sol<<<g, blk, 0, st>>>(cur, curC, ch, cw, SK);
+                else            qv_k_avgdown_t1s2_sol<<<g, blk, 0, st>>>(cur, curC, ch, cw, SK);
+            } else if (sg.ft == 2) {
                 qv_k_avgdown_t2s2<<<qv_grid_for(skn), 256, 0, st>>>(cur, curC, ch, cw, SK);
             } else {
                 qv_k_avgdown_t1s2<<<qv_grid_for(skn), 256, 0, st>>>(cur, curC, ch, cw, SK);
@@ -821,11 +1406,13 @@ static int qv_enc_core(FditQwen21Vae* c, const float* chw_in, float* lat, int h,
             /* Ping-pong destination so the stride-2 conv never reads/writes the same buffer
              * (in-place im2col would corrupt the source taps). */
             float* dst_r = (i & 1) ? SKB : SK2;
+            const bool legacy_rs = qv_use_legacy();
             QV_RC_(qv_conv3(cur, curC, ch, cw, qv_w(c, (std::string(rfx) + ".weight").c_str()),
                             qv_w(c, (std::string(rfx) + ".bias").c_str()), dst_r, sg.cout, 1,
-                            COL, kQvColCapF32, st));
+                            COL, kQvColCapF32,
+                            legacy_rs ? nullptr : SK /*fused AvgDown shortcut add*/, st));
             const size_t on = (size_t)sg.cout * (ch / 2) * (cw / 2);
-            QV_RC_(qv_add(dst_r, SK, on, st));
+            if (legacy_rs) QV_RC_(qv_add(dst_r, SK, on, st));
             cur = dst_r;
             ch /= 2;
             cw /= 2;
@@ -843,12 +1430,17 @@ static int qv_enc_core(FditQwen21Vae* c, const float* chw_in, float* lat, int h,
                  lh,
                  lw,
                  st));
-    QV_RC_(qv_rms(cur, qv_w(c, "encoder.head.0.gamma"), 768, NP, NORM, st));
-    QV_RC_(qv_silu(NORM, (size_t)768 * NP, st));
+    if (!qv_use_legacy()) {
+        QV_RC_(qv_rms_sol(cur, qv_w(c, "encoder.head.0.gamma"), 768, NP, NORM, true /*fuse SiLU*/, st));
+    } else {
+        QV_RC_(qv_rms(cur, qv_w(c, "encoder.head.0.gamma"), 768, NP, NORM, st));
+        QV_RC_(qv_silu(NORM, (size_t)768 * NP, st));
+    }
     QV_RC_(qv_conv3(NORM, 768, lh, lw, qv_w(c, "encoder.head.2.weight"),
-                    qv_w(c, "encoder.head.2.bias"), H1, 128, 0, COL, kQvColCapF32, st));
+                    qv_w(c, "encoder.head.2.bias"), H1, 128, 0, COL, kQvColCapF32,
+                    nullptr /*resid*/, st));
     QV_RC_(qv_conv1(H1, 128, NP, qv_w(c, "conv1.weight"),
-                    qv_w(c, "conv1.bias"), H2, 128, st));
+                    qv_w(c, "conv1.bias"), H2, 128, nullptr /*resid*/, st));
     qv_k_head_out<<<qv_grid_for((size_t)64u * NP), 256, 0, st>>>(
         H2, lat, c->d_lmean, c->d_lstd, NP,
         (c->cfg.normalize_latents != 0) ? 1 : 0);
@@ -898,9 +1490,10 @@ static int qv_dec_core(FditQwen21Vae* c, const float* lat_user,
 
     /* conv2 (root key) 1x1 64->64 ; decoder.conv_in k3 pad1 64->1152 @ latent res */
     QV_RC_(qv_conv1(L, 64, N, qv_w(c, "conv2.weight"),
-                    qv_w(c, "conv2.bias"), CI, 64, st));
+                    qv_w(c, "conv2.bias"), CI, 64, nullptr /*resid*/, st));
     QV_RC_(qv_conv3(CI, 64, lh_tile, lw_tile, qv_w(c, "decoder.conv1.weight"),
-                    qv_w(c, "decoder.conv1.bias"), A, 1152, 0, COL, kQvColCapF32, st));
+                    qv_w(c, "decoder.conv1.bias"), A, 1152, 0, COL, kQvColCapF32,
+                    nullptr /*resid*/, st));
 
     float* bufs[2] = {A, B};
     int idx = 0;
@@ -927,8 +1520,15 @@ static int qv_dec_core(FditQwen21Vae* c, const float* lat_user,
             const int R = dg.cout * dg.ft * 4 / dg.cin;
             const size_t skn = (size_t)dg.cout * (2 * ch) * (2 * cw);
             if (skn > SZM || R <= 0) return FDIT_QV_ERR_ARG;
-            qv_k_dupup<<<qv_grid_for((size_t)dg.cout * ch * cw), 256, 0, st>>>(
-                cur, ch, cw, dg.cout, dg.ft, 2, R, SK);
+            if (!qv_use_legacy()) {
+                const dim3 blk(32, 8);
+                const dim3 g((unsigned)((cw + 31) / 32), (unsigned)((ch + 7) / 8),
+                             (unsigned)dg.cout);
+                qv_k_dupup_sol<<<g, blk, 0, st>>>(cur, ch, cw, dg.cout, dg.ft, 2, R, SK);
+            } else {
+                qv_k_dupup<<<qv_grid_for((size_t)dg.cout * ch * cw), 256, 0, st>>>(
+                    cur, ch, cw, dg.cout, dg.ft, 2, R, SK);
+            }
             QV_OK_(cudaGetLastError());
         }
         for (int b = 0; b < dg.nres; ++b) {
@@ -948,11 +1548,13 @@ static int qv_dec_core(FditQwen21Vae* c, const float* lat_user,
             /* Ping-pong destination so the nearest-exact-2x conv never reads/writes the same
              * buffer (in-place im2col would corrupt the source taps). */
             float* dst_r = (i & 1) ? SKB : SK2;
+            const bool legacy_rs = qv_use_legacy();
             QV_RC_(qv_conv3(cur, curC, ch, cw, qv_w(c, (std::string(rfx) + ".weight").c_str()),
                             qv_w(c, (std::string(rfx) + ".bias").c_str()), dst_r, dg.cout, 2,
-                            COL, kQvColCapF32, st));
+                            COL, kQvColCapF32,
+                            legacy_rs ? nullptr : SK /*fused DupUp shortcut add*/, st));
             const size_t on = (size_t)dg.cout * (2 * ch) * (2 * cw);
-            QV_RC_(qv_add(dst_r, SK, on, st));
+            if (legacy_rs) QV_RC_(qv_add(dst_r, SK, on, st));
             cur = dst_r;
             ch *= 2;
             cw *= 2;
@@ -962,10 +1564,16 @@ static int qv_dec_core(FditQwen21Vae* c, const float* lat_user,
 
     /* head: RMS_norm -> SiLU -> Conv3x3 144->4 @ final res */
     const int FNP = ch * cw;
-    QV_RC_(qv_rms(cur, qv_w(c, "decoder.head.0.gamma"), 144, FNP, NORM, st));
-    QV_RC_(qv_silu(NORM, (size_t)144 * FNP, st));
+    if (!qv_use_legacy()) {
+        QV_RC_(qv_rms_sol(cur, qv_w(c, "decoder.head.0.gamma"), 144, FNP, NORM,
+                          true /*fuse SiLU*/, st));
+    } else {
+        QV_RC_(qv_rms(cur, qv_w(c, "decoder.head.0.gamma"), 144, FNP, NORM, st));
+        QV_RC_(qv_silu(NORM, (size_t)144 * FNP, st));
+    }
     QV_RC_(qv_conv3(NORM, 144, ch, cw, qv_w(c, "decoder.head.2.weight"),
-                    qv_w(c, "decoder.head.2.bias"), HD, 4, 0, COL, kQvColCapF32, st));
+                    qv_w(c, "decoder.head.2.bias"), HD, 4, 0, COL, kQvColCapF32,
+                    nullptr /*resid*/, st));
     c->arena_used = bk.used;
     *raw_out = HD;
     return FDIT_QV_OK;
@@ -1112,8 +1720,14 @@ static int qv_run_encode(FditQwen21Vae* c, const float* img_hwc_dev, int width, 
         float* CI = qv_take(bk, 4u * (size_t)height * width);
         if (!CI) return FDIT_QV_ERR_OOM;
         c->arena_used = bk.used;
-        qv_k_hwc_to_chw<<<qv_grid_for(4u * (size_t)height * width), 256, 0, st>>>(
-            img_hwc_dev, channels, height, width, CI);
+        if (!qv_use_legacy()) {
+            const dim3 blk(32, 8);
+            const dim3 g((unsigned)((width + 31) / 32), (unsigned)((height + 7) / 8));
+            qv_k_hwc_to_chw_sol<<<g, blk, 0, st>>>(img_hwc_dev, channels, height, width, CI);
+        } else {
+            qv_k_hwc_to_chw<<<qv_grid_for(4u * (size_t)height * width), 256, 0, st>>>(
+                img_hwc_dev, channels, height, width, CI);
+        }
         QV_OK_(cudaGetLastError());
         return qv_enc_core(c, CI, out_latent, height, width, st);
     }
@@ -1145,8 +1759,14 @@ static int qv_run_encode(FditQwen21Vae* c, const float* img_hwc_dev, int width, 
             QV_OK_(cudaGetLastError());
             const int rc = qv_enc_core(c, CI, lat_t, th, tw, st);
             if (rc != FDIT_QV_OK) return rc;
-            qv_k_blend_accum<<<qv_grid_for(64u * (size_t)GW * GH), 256, 0, st>>>(
-                lat_t, accV, accW, 64, GW, GH, x0 / 16, y0 / 16, tw / 16, th / 16, Ov / 16);
+            if (!qv_use_legacy()) {
+                const size_t bn = 64u * (size_t)(tw / 16) * (size_t)(th / 16);
+                qv_blend_accum_sol_kernel<<<qv_grid_for(bn), 256, 0, st>>>(
+                    lat_t, accV, accW, 64, GW, GH, x0 / 16, y0 / 16, tw / 16, th / 16, Ov / 16);
+            } else {
+                qv_k_blend_accum<<<qv_grid_for(64u * (size_t)GW * GH), 256, 0, st>>>(
+                    lat_t, accV, accW, 64, GW, GH, x0 / 16, y0 / 16, tw / 16, th / 16, Ov / 16);
+            }
             QV_OK_(cudaGetLastError());
         }
     }
@@ -1181,8 +1801,15 @@ static int qv_run_decode(FditQwen21Vae* c, const float* latent_64chw_dev, int h_
                                    &raw, st);
         if (rc != FDIT_QV_OK) return rc;
         const int H = h_lat * 16, W = w_lat * 16;
-        qv_k_finalize_chw_hwc<<<qv_grid_for((size_t)out_channels * H * W), 256, 0, st>>>(
-            raw, out_img_hwc_dev, out_channels, H, W);
+        if (!qv_use_legacy()) {
+            const dim3 blk(32, 8);
+            const dim3 g((unsigned)((W + 31) / 32), (unsigned)((H + 7) / 8));
+            qv_k_finalize_chw_hwc_sol<<<g, blk, 0, st>>>(raw, out_img_hwc_dev,
+                                                         out_channels, H, W);
+        } else {
+            qv_k_finalize_chw_hwc<<<qv_grid_for((size_t)out_channels * H * W), 256, 0, st>>>(
+                raw, out_img_hwc_dev, out_channels, H, W);
+        }
         QV_OK_(cudaGetLastError());
         return FDIT_QV_OK;
     }
@@ -1212,8 +1839,14 @@ static int qv_run_decode(FditQwen21Vae* c, const float* latent_64chw_dev, int h_
             const int rc = qv_dec_core(c, latent_64chw_dev, true, w_lat, h_lat,
                                        x0 / 16, y0 / 16, twi / 16, thi / 16, &raw, st);
             if (rc != FDIT_QV_OK) return rc;
-            qv_k_blend_accum<<<qv_grid_for(4u * (size_t)H * W), 256, 0, st>>>(
-                raw, accV, accW, 4, W, H, x0, y0, twi, thi, Ov);
+            if (!qv_use_legacy()) {
+                const size_t bn = 4u * (size_t)twi * (size_t)thi;
+                qv_blend_accum_sol_kernel<<<qv_grid_for(bn), 256, 0, st>>>(
+                    raw, accV, accW, 4, W, H, x0, y0, twi, thi, Ov);
+            } else {
+                qv_k_blend_accum<<<qv_grid_for(4u * (size_t)H * W), 256, 0, st>>>(
+                    raw, accV, accW, 4, W, H, x0, y0, twi, thi, Ov);
+            }
             QV_OK_(cudaGetLastError());
         }
     }
