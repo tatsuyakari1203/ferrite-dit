@@ -1,8 +1,14 @@
 import {
   AssetMeta,
+  AuxPaths,
+  AuxPathsPatch,
+  AutoBalanceResult,
+  BatchExportItem,
+  BatchExportResponse,
   BeautyPreset,
   ClassifiedFile,
   ColorFixMode,
+  DarkroomGradeJsonResponse,
   DarkroomParamsDto,
   DarkroomSliders,
   DEFAULT_MODELS,
@@ -12,12 +18,17 @@ import {
   FerriteRecipe,
   FilmStock,
   GenerateResponse,
+  ImportPhotoResponse,
   JobEvent,
   JobRecord,
+  LocalServerInfo,
   LoraDryRunResponse,
   LoraFoldResponse,
   ModelDescriptor,
   OpticalPreset,
+  ProColorGrade,
+  RgbHistogram256,
+  ScanModelsResponse,
   ServerConnectionConfig,
   ServerHealthV1,
   VramInfo,
@@ -1046,6 +1057,7 @@ export async function exportRemoteImageApi(req: {
   const extByFormat: Record<ExportFormat, string> = {
     png8: 'png',
     jpg95: 'jpg',
+    jpg100: 'jpg',
     exr16: 'exr',
     recipe_json: 'json',
   };
@@ -1095,4 +1107,111 @@ export async function exportRemoteImageApi(req: {
     ok: true,
     message: 'Export complete.',
   };
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-S4 — Studio Server v2 darkroom surface: photo/RAW import, live histogram,
+// Pro Color Grade render, GPU Auto Balance, model folder auto-scan, aux paths,
+// batch export, and the Tauri embedded loopback server bootstrap.
+// All endpoints route through the active ServerConnectionConfig (the embedded
+// loopback server in desktop mode) with Bearer auth attached automatically.
+// ---------------------------------------------------------------------------
+
+/** `POST /v1/shots/import` — multipart `file` upload of a photo / camera RAW container. */
+export async function importPhotoFileApi(file: File): Promise<ImportPhotoResponse> {
+  const form = new FormData();
+  form.append('file', file, file.name);
+  const res = await fetch(`${resolveBaseUrl()}/v1/shots/import`, {
+    method: 'POST',
+    headers: { ...authHeaders() },
+    body: form,
+  });
+  if (!res.ok) throw await httpError(res);
+  return (await res.json()) as ImportPhotoResponse;
+}
+
+/** `POST /v1/shots/import` — JSON `{ path }` variant (traversal-guarded server-side). */
+export async function importPhotoPathApi(path: string): Promise<ImportPhotoResponse> {
+  return httpJson<ImportPhotoResponse>('POST', '/v1/shots/import', { path }, null);
+}
+
+/** `GET /v1/shots/{id}/histogram` — live 256-bin RGB + luma histogram of a stored shot. */
+export async function fetchShotHistogramApi(shotId: string): Promise<RgbHistogram256> {
+  return httpJson<RgbHistogram256>(
+    'GET',
+    `/v1/shots/${encodeURIComponent(shotId)}/histogram`,
+    undefined,
+    PROBE_TIMEOUT_MS * 2,
+  );
+}
+
+/** `POST /v1/darkroom/grade-json` — full Pro Color Grade render as base64 JSON + telemetry. */
+export async function darkroomGradeJsonApi(
+  shotId: string,
+  grade: ProColorGrade,
+): Promise<DarkroomGradeJsonResponse> {
+  return httpJson<DarkroomGradeJsonResponse>(
+    'POST',
+    '/v1/darkroom/grade-json',
+    { shot_id: shotId, grade },
+    null,
+  );
+}
+
+/** `POST /v1/darkroom/auto-balance` — 1-click GPU Auto Balance solve (honest errors when offline). */
+export async function autoBalanceApi(shotId: string): Promise<AutoBalanceResult> {
+  return httpJson<AutoBalanceResult>('POST', '/v1/darkroom/auto-balance', { shot_id: shotId }, null);
+}
+
+/** `POST /v1/models/scan` — bounded model-directory auto-scan with traversal guard. */
+export async function scanModelsApi(dir: string): Promise<ScanModelsResponse> {
+  return httpJson<ScanModelsResponse>('POST', '/v1/models/scan', { dir }, null);
+}
+
+/** `GET /v1/models/aux` — snapshot of the registered auxiliary asset paths. */
+export async function getAuxPathsApi(): Promise<AuxPaths> {
+  return httpJson<AuxPaths>('GET', '/v1/models/aux', undefined, PROBE_TIMEOUT_MS * 2);
+}
+
+/** `POST /v1/models/aux` — patch auxiliary asset paths; returns the merged AuxPaths. */
+export async function patchAuxPathsApi(patch: AuxPathsPatch): Promise<AuxPaths> {
+  return httpJson<AuxPaths>('POST', '/v1/models/aux', patch, null);
+}
+
+/** `POST /v1/batch/export` — export up to 256 graded shots; per-item failures never fatal. */
+export async function batchExportApi(items: BatchExportItem[]): Promise<BatchExportResponse> {
+  return httpJson<BatchExportResponse>('POST', '/v1/batch/export', { items }, null);
+}
+
+/** Tauri IPC `get_local_server_info` — embedded loopback server info (null outside desktop). */
+export async function getLocalServerInfoApi(): Promise<LocalServerInfo | null> {
+  const tauri = getTauri();
+  if (!tauri?.core) return null;
+  try {
+    return await tauri.core.invoke<LocalServerInfo>('get_local_server_info');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Wave FD-S4 — automatic Tauri embedded loopback server bootstrap: when running inside the
+ * desktop shell, query `get_local_server_info` and activate the embedded `127.0.0.1` URL +
+ * per-launch Bearer token as the active server connection so every `/v1/*` call shares the exact
+ * engine state. Returns the info when the embedded server is ready, else null.
+ */
+export async function bootstrapEmbeddedServer(): Promise<LocalServerInfo | null> {
+  if (!isTauriDesktop()) return null;
+  const info = await getLocalServerInfoApi();
+  if (!info || !info.ready) return null;
+  const cfg = getActiveServerConfig();
+  if (cfg.mode !== 'local' || cfg.url !== info.url || cfg.apiKey !== info.token) {
+    setActiveServerConfig({
+      mode: 'local',
+      url: info.url,
+      apiKey: info.token,
+      label: 'Embedded Loopback',
+    });
+  }
+  return info;
 }

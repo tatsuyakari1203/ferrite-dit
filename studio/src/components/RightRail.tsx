@@ -14,17 +14,21 @@ import {
   GuidanceMode,
   isDistilledFourStep,
   MattingSettings,
+  ModelDescriptor,
   NoiseColorMode,
   OPTICAL_PRESETS,
   OpticalPreset,
   OUTPAINT_PAD_OPTIONS,
   OutpaintPadMode,
+  ProColorGrade,
   SAMPLER_OPTIONS,
   SamplerKind,
   SCHEDULER_OPTIONS,
   SchedulerKind,
   VramMode,
 } from '../types';
+import { ModelScannerPanel } from './ModelScannerPanel';
+import { ProDarkroomPanel } from './ProDarkroomPanel';
 
 interface RightRailProps {
   recipe: FerriteRecipe;
@@ -60,6 +64,13 @@ interface RightRailProps {
   /** Overlay drawer state for <= 1024px layouts. */
   drawerOpen?: boolean;
   onCloseDrawer?: () => void;
+  /** Wave FD-S4 — Pro Color Grading Darkroom + model folder scanner wiring. */
+  proGrade?: ProColorGrade;
+  onProGradeChange?: (grade: ProColorGrade) => void;
+  darkroomShotId?: string | null;
+  darkroomCanRender?: boolean;
+  onToast?: (msg: string) => void;
+  onModelsScanned?: (models: ModelDescriptor[]) => void;
 }
 
 const EXPAND_RATIOS = [
@@ -106,6 +117,12 @@ export function RightRail({
   onUpscaleSettingsChange,
   drawerOpen = false,
   onCloseDrawer,
+  proGrade,
+  onProGradeChange,
+  darkroomShotId = null,
+  darkroomCanRender = false,
+  onToast,
+  onModelsScanned,
 }: RightRailProps) {
   const [trayOpen, setTrayOpen] = useState(false);
 
@@ -120,6 +137,8 @@ export function RightRail({
   }, [drawerOpen, onCloseDrawer]);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [mattingOpen, setMattingOpen] = useState(false);
+  const [proDarkroomOpen, setProDarkroomOpen] = useState(false);
+  const [modelsPathsOpen, setModelsPathsOpen] = useState(false);
 
   const showTrayExpanded =
     recipe.mode === 'edit_ref' || trayOpen || recipe.refs.length > 0 || recipe.loras.length > 0;
@@ -681,6 +700,55 @@ export function RightRail({
           >
             {isUpscaling ? 'Upscaling…' : 'Upscale Current Image'}
           </button>
+        </section>
+      )}
+
+      {/* 5c. Wave FD-S4 — Pro Color Grading Darkroom accordion */}
+      {proGrade && onProGradeChange && (
+        <section className="rail-section">
+          <button
+            type="button"
+            className="rail-accordion-head"
+            onClick={() => setProDarkroomOpen((v) => !v)}
+            aria-expanded={proDarkroomOpen}
+          >
+            <span className="rail-title">Pro Darkroom Grade</span>
+            <span className="rail-chevron">{proDarkroomOpen ? '−' : '+'}</span>
+          </button>
+          {proDarkroomOpen && (
+            <div className="rail-body">
+              <ProDarkroomPanel
+                shotId={darkroomShotId}
+                canRender={darkroomCanRender}
+                grade={proGrade}
+                onGradeChange={onProGradeChange}
+                onToast={onToast ?? (() => {})}
+              />
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* 5d. Wave FD-S4 — Model Folder Auto-Scanner + Aux Paths accordion */}
+      {onToast && (
+        <section className="rail-section">
+          <button
+            type="button"
+            className="rail-accordion-head"
+            onClick={() => setModelsPathsOpen((v) => !v)}
+            aria-expanded={modelsPathsOpen}
+          >
+            <span className="rail-title">Models &amp; Paths</span>
+            <span className="rail-chevron">{modelsPathsOpen ? '−' : '+'}</span>
+          </button>
+          {modelsPathsOpen && (
+            <div className="rail-body">
+              <ModelScannerPanel
+                onToast={onToast}
+                onModelsScanned={onModelsScanned ?? (() => {})}
+              />
+            </div>
+          )}
         </section>
       )}
 

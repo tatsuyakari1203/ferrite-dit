@@ -86,13 +86,13 @@ export function buildDarkroomCssFilter(
 }
 
 /**
- * Render the currently viewed image with Darkroom preview grading to PNG or JPG 95% blob
- * for local browser/offline image export when viewing a dropped reference photograph.
+ * Render the currently viewed image with Darkroom preview grading to PNG, JPG 95% or JPG 100%
+ * blob for local browser/offline image export when viewing a dropped reference photograph.
  */
 export async function renderGradedImageBlob(
   imgUrl: string,
   cssFilter: string,
-  format: 'png8' | 'jpg95',
+  format: 'png8' | 'jpg95' | 'jpg100',
 ): Promise<Blob> {
   const img = new Image();
   img.crossOrigin = 'anonymous';
@@ -111,7 +111,7 @@ export async function renderGradedImageBlob(
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
   const mime = format === 'png8' ? 'image/png' : 'image/jpeg';
-  const quality = format === 'jpg95' ? 0.95 : undefined;
+  const quality = format === 'jpg95' ? 0.95 : format === 'jpg100' ? 1.0 : undefined;
   return new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(
       (b) => (b ? resolve(b) : reject(new Error('Canvas encoding returned empty blob'))),

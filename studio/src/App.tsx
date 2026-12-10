@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   attachLibraryApi,
+  batchExportApi,
+  bootstrapEmbeddedServer,
   cancelJobApi,
   classifyFileClient,
   classifyFilesApi,
@@ -37,7 +39,9 @@ import { TopBar } from './components/TopBar';
 import { applyThemeToDocument, formatVramSummary, loadTheme, saveTheme } from './serverStore';
 import { buildDarkroomCssFilter, renderGradedImageBlob } from './darkroomCanvas';
 import {
+  batchExportExt,
   ColorFixMode,
+  createDefaultProGrade,
   createDefaultRecipe,
   DEFAULT_MODELS,
   EngineCapabilities,
@@ -48,6 +52,7 @@ import {
   JobEvent,
   JobRecord,
   ModelDescriptor,
+  ProColorGrade,
   ServerConnectionConfig,
   ServerHealthV1,
   StudioMode,
@@ -105,6 +110,11 @@ export function App() {
   const [gpuGradedUrl, setGpuGradedUrl] = useState<string | null>(null);
   const [darkroomMs, setDarkroomMs] = useState<number | null>(null);
 
+  // Wave FD-S4 — Pro Color Grading Darkroom state + grade clipboard + batch export busy flag.
+  const [proGrade, setProGrade] = useState<ProColorGrade>(() => createDefaultProGrade());
+  const [gradeClipboard, setGradeClipboard] = useState<ProColorGrade | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+
   // Lifted 4K–8K Upscale settings shared between App (primary button routing) and RightRail.
   const [upscaleSettings, setUpscaleSettings] = useState<{
     width: number;
@@ -149,6 +159,9 @@ export function App() {
   }, [recipe]);
 
   const online = capabilities.engine_mode === 'cuda';
+  // Wave FD-S4 — the Pro Darkroom renders through the server surface (embedded loopback or remote),
+  // so any reachable health endpoint counts as render-capable even when the local engine is offline.
+  const serverReachable = online || health !== null;
 
   // Persist + reflect the active theme on <html data-theme="...">.
   useEffect(() => {
@@ -457,6 +470,17 @@ export function App() {
   useEffect(() => {
     refreshJobs();
   }, [refreshJobs]);
+
+  // Wave FD-S4 — automatic Tauri embedded loopback server bootstrap: activate the embedded
+  // 127.0.0.1 URL + per-launch Bearer token so every /v1/* call shares the desktop engine state.
+  useEffect(() => {
+    void bootstrapEmbeddedServer().then((info) => {
+      if (!info) return;
+      setServerCfg(getActiveServerConfig());
+      refreshHealth();
+      refreshJobs();
+    });
+  }, [refreshHealth, refreshJobs]);
 
   const handleCancelJob = useCallback((id: string) => {
     void cancelJobApi(id)
@@ -1012,7 +1036,7 @@ export function App() {
         });
         if (res.blob) {
           triggerDownload(
-            res.filename ?? `${stem}.${format === 'exr16' ? 'exr' : format === 'jpg95' ? 'jpg' : 'png'}`,
+            res.filename ?? `${stem}.${format === 'exr16' ? 'exr' : format === 'jpg95' || format === 'jpg100' ? 'jpg' : 'png'}`,
             res.blob,
             res.blob.type || 'application/octet-stream',
           );
@@ -1050,6 +1074,52 @@ export function App() {
     } catch (err) {
       showToast(`Export failed: ${(err as Error).message}`);
     }
+  };
+
+  // Wave FD-S4 — Batch export every server-backed shot through POST /v1/batch/export.
+  const handleBatchExport = async (format: ExportFormat) => {
+    const targets = shots.filter((s) => s.shotId);
+    if (targets.length === 0) {
+      showToast('Batch export requires server-backed shots.');
+      return;
+    }
+    setBatchBusy(true);
+    try {
+      const ext = batchExportExt(format);
+      const items = targets.map((s, i) => ({
+        shot_id: s.shotId as string,
+        out_path: `ferrite_batch_${String(i + 1).padStart(3, '0')}_s${s.recipe.seed}.${ext}`,
+        format,
+        grade: s.grade ?? proGrade,
+      }));
+      const res = await batchExportApi(items);
+      showToast(
+        `Batch export complete — ${res.succeeded}/${res.total} succeeded${res.failed > 0 ? `, ${res.failed} failed` : ''}.`,
+      );
+    } catch (err) {
+      showToast(`Batch export failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleCopyGrade = () => {
+    const active = shots.find((s) => s.id === activeShotId) ?? null;
+    setGradeClipboard(active?.grade ?? proGrade);
+    showToast('Pro Color Grade copied to clipboard.');
+  };
+
+  const handlePasteGrade = (shot: HistoryShot) => {
+    if (!gradeClipboard) return;
+    setShots((prev) => prev.map((s) => (s.id === shot.id ? { ...s, grade: gradeClipboard } : s)));
+    setProGrade(gradeClipboard);
+    showToast('Pro Color Grade pasted onto the active shot.');
+  };
+
+  const handleSyncGradeAll = () => {
+    if (!gradeClipboard) return;
+    setShots((prev) => prev.map((s) => (s.shotId ? { ...s, grade: gradeClipboard } : s)));
+    showToast('Pro Color Grade synced across all server-backed shots.');
   };
 
   const handleLoraDryRun = async () => {
@@ -1189,6 +1259,12 @@ export function App() {
                 }));
                 showToast(`Pinned ${shot.sourceLabel} as Edit & Ref input`);
               }}
+              gradeClipboard={gradeClipboard}
+              onCopyGrade={handleCopyGrade}
+              onPasteGrade={handlePasteGrade}
+              onSyncGradeAll={handleSyncGradeAll}
+              onBatchExport={(fmt) => void handleBatchExport(fmt)}
+              batchExporting={batchBusy}
             />
 
             <PromptBar
@@ -1265,6 +1341,12 @@ export function App() {
           onUpscaleSettingsChange={(patch) => setUpscaleSettings((prev) => ({ ...prev, ...patch }))}
           drawerOpen={controlsOpen}
           onCloseDrawer={() => setControlsOpen(false)}
+          proGrade={proGrade}
+          onProGradeChange={setProGrade}
+          darkroomShotId={serverShotId}
+          darkroomCanRender={serverReachable}
+          onToast={showToast}
+          onModelsScanned={(list) => setModels(list)}
         />
       </main>
 

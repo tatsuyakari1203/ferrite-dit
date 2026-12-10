@@ -47,7 +47,7 @@ export interface MattingSettings {
 
 export type EngineMode = 'cuda' | 'offline';
 
-export type ExportFormat = 'png8' | 'jpg95' | 'exr16' | 'recipe_json';
+export type ExportFormat = 'png8' | 'jpg95' | 'jpg100' | 'exr16' | 'recipe_json';
 
 export type RefKind = 'image' | 'fdit_kv';
 
@@ -259,6 +259,8 @@ export interface HistoryShot {
   note: string;
   shotId?: string | null;
   assetSha256?: string | null;
+  /** Wave FD-S4 — per-shot Pro Color Grade applied via Copy/Paste/Sync Grade. */
+  grade?: ProColorGrade | null;
 }
 
 export interface ResolutionPreset {
@@ -370,6 +372,7 @@ export const DEFAULT_MODELS: ModelDescriptor[] = [
   { id: 'dev-32b', label: 'Dev 32B', license: 'FLUX.2 Non-Commercial', default_quant: 'w4a8', default_steps: 20, default_width: 1024, default_height: 1024, min_recommended_px: null, arch: 'flux2', supports_kv_ref: true, local_path: null, registered: false },
   { id: 'seedvr2-7b-sharp', label: 'SeedVR2 7B-sharp', license: 'Apache-2.0', default_quant: 'convrot_int8', default_steps: 1, default_width: 1024, default_height: 1024, min_recommended_px: null, arch: 'seedvr2', supports_kv_ref: false, local_path: null, registered: false },
   { id: 'minimax-h3', label: 'MiniMax H3 · 4 MP', license: 'Community', default_quant: 'w4a8', default_steps: 6, default_width: 2048, default_height: 2048, min_recommended_px: MINIMAX_H3_MIN_PIXELS, arch: 'h3', supports_kv_ref: false, local_path: null, registered: false },
+  { id: 'qwen-image-2.1', label: 'Qwen-Image 2.1 · Apache-2.0', license: 'Apache-2.0', default_quant: 'bf16', default_steps: 20, default_width: 1024, default_height: 1024, min_recommended_px: null, arch: 'qwen21', supports_kv_ref: true, local_path: null, registered: false },
 ];
 
 export function createDefaultRecipe(): FerriteRecipe {
@@ -517,4 +520,310 @@ export interface UpscaleSettings {
   target_height: number;
   color_fix: ColorFixMode;
   seed: number;
+}
+
+// ---------------------------------------------------------------------------
+// Wave FD-S4 — Pro 18-Stage GPU Color Grading Darkroom protocol types.
+// Field names mirror ferrite-studio-core::color_grade::ProColorGrade / RgbHistogram256 /
+// AutoBalanceResult, raw_import::ImportPhotoResponse, pipeline::{AuxPaths,AuxPathsPatch},
+// ScanModelsResponse and ferrite-server embedded::LocalServerInfo EXACTLY.
+// ---------------------------------------------------------------------------
+
+/** One tone-curve knot `[x, y]` with x,y in [0,1] (serde `[f32; 2]`). */
+export type CurveKnot = [number, number];
+
+export type CurveChannel = 'curve_master' | 'curve_red' | 'curve_green' | 'curve_blue';
+
+/** Full pro darkroom grade — exact identity default via `createDefaultProGrade()`. */
+export interface ProColorGrade {
+  // ---- White Balance ----
+  wb_enabled: boolean;
+  src_kelvin: number;
+  dst_kelvin: number;
+  tint_duv: number;
+  wb_preserve_luma: number;
+  wb_opacity: number;
+  // ---- Exposure & Light ----
+  exposure_ev: number;
+  contrast: number;
+  saturation: number;
+  highlight_compress: number;
+  shadow_lift: number;
+  dehaze_strength: number;
+  clarity_strength: number;
+  local_shadow_recover: number;
+  local_highlight_recover: number;
+  local_detail_boost: number;
+  // ---- Tone Curve (Master / R / G / B) ----
+  curve_enabled: boolean;
+  curve_master: CurveKnot[];
+  curve_red: CurveKnot[];
+  curve_green: CurveKnot[];
+  curve_blue: CurveKnot[];
+  curve_preserve_chroma: boolean;
+  curve_opacity: number;
+  // ---- 8-Band OKLCh HSL Selective ----
+  hsl_enabled: boolean;
+  hsl_hue_shift_deg: number[];
+  hsl_chroma_scale: number[];
+  hsl_luma_shift: number[];
+  hsl_opacity: number;
+  // ---- 3-Way Color Wheels (ASC-CDL + Split Tone) ----
+  wheels_enabled: boolean;
+  slope: number[];
+  offset: number[];
+  power: number[];
+  shadow_tint: [number, number];
+  mid_tint: [number, number];
+  high_tint: [number, number];
+  split_balance: number;
+  wheels_opacity: number;
+  // ---- Color Match (Reference Shot) ----
+  color_match_ref_shot_id: string | null;
+  color_match_luma: number;
+  color_match_chroma: number;
+  color_match_contrast: number;
+  color_match_opacity: number;
+  // ---- Editorial & Crystal Grade ----
+  crystal_strength: number;
+  editorial_strength: number;
+  // ---- Portrait, Sculpt & Optics ----
+  optical_sculpt_preset: string | null;
+  optical_sculpt_opacity: number;
+  freq_sep_smooth: number;
+  freq_sep_clarity: number;
+  skin_retouch_smooth: number;
+  skin_retouch_shine: number;
+  skin_blotch_preset: string | null;
+  skin_blotch_opacity: number;
+  lens_match_preset: string | null;
+  lens_match_opacity: number;
+  vignette_amount: number;
+  ca_red_cyan: number;
+  ca_blue_yellow: number;
+  halation_strength: number;
+  sharpen_micro: number;
+  sharpen_macro: number;
+  grain_amount: number;
+  grain_size_px: number;
+}
+
+/** Exact identity / no-op grade matching Rust `ProColorGrade::default()`. */
+export function createDefaultProGrade(): ProColorGrade {
+  return {
+    wb_enabled: false,
+    src_kelvin: 6500,
+    dst_kelvin: 6500,
+    tint_duv: 0,
+    wb_preserve_luma: 1,
+    wb_opacity: 1,
+    exposure_ev: 0,
+    contrast: 1,
+    saturation: 1,
+    highlight_compress: 0,
+    shadow_lift: 0,
+    dehaze_strength: 0,
+    clarity_strength: 0,
+    local_shadow_recover: 0,
+    local_highlight_recover: 0,
+    local_detail_boost: 0,
+    curve_enabled: false,
+    curve_master: [],
+    curve_red: [],
+    curve_green: [],
+    curve_blue: [],
+    curve_preserve_chroma: false,
+    curve_opacity: 1,
+    hsl_enabled: false,
+    hsl_hue_shift_deg: [0, 0, 0, 0, 0, 0, 0, 0],
+    hsl_chroma_scale: [1, 1, 1, 1, 1, 1, 1, 1],
+    hsl_luma_shift: [0, 0, 0, 0, 0, 0, 0, 0],
+    hsl_opacity: 1,
+    wheels_enabled: false,
+    slope: [1, 1, 1],
+    offset: [0, 0, 0],
+    power: [1, 1, 1],
+    shadow_tint: [0, 0],
+    mid_tint: [0, 0],
+    high_tint: [0, 0],
+    split_balance: 0,
+    wheels_opacity: 1,
+    color_match_ref_shot_id: null,
+    color_match_luma: 0.8,
+    color_match_chroma: 0.85,
+    color_match_contrast: 0.7,
+    color_match_opacity: 0,
+    crystal_strength: 0,
+    editorial_strength: 0,
+    optical_sculpt_preset: null,
+    optical_sculpt_opacity: 0,
+    freq_sep_smooth: 0,
+    freq_sep_clarity: 0,
+    skin_retouch_smooth: 0,
+    skin_retouch_shine: 0,
+    skin_blotch_preset: null,
+    skin_blotch_opacity: 0,
+    lens_match_preset: null,
+    lens_match_opacity: 0,
+    vignette_amount: 0,
+    ca_red_cyan: 0,
+    ca_blue_yellow: 0,
+    halation_strength: 0,
+    sharpen_micro: 0,
+    sharpen_macro: 0,
+    grain_amount: 0,
+    grain_size_px: 1.4,
+  };
+}
+
+/** Live 256-bin per-channel + Rec.709 luma histogram with clipping statistics. */
+export interface RgbHistogram256 {
+  r: number[];
+  g: number[];
+  b: number[];
+  luma: number[];
+  mean_luma: number;
+  clipped_black_pct: number;
+  clipped_white_pct: number;
+}
+
+/** Result of the GPU Auto Balance solver (`fdit_auto_balance_solve_f32`). */
+export interface AutoBalanceResult {
+  wb_gain: number[];
+  exposure_scale: number;
+  exposure_ev_suggested: number;
+  measured_p05: number;
+  measured_p50: number;
+  measured_p95_skin: number;
+  valid_pixels: number;
+  skin_pixels: number;
+  elapsed_ms: number;
+}
+
+/** Metadata DTO for one successful photo / RAW import (`POST /v1/shots/import`). */
+export interface ImportPhotoResponse {
+  shot_id: string;
+  filename: string;
+  width: number;
+  height: number;
+  import_mode: string;
+  sha256: string;
+  histogram: RgbHistogram256;
+}
+
+/** One discovered model asset from the bounded directory auto-scanner. */
+export interface ScannedModelAsset {
+  path: string;
+  kind: string;
+}
+
+/** Result of `POST /v1/models/scan` (depth <= 3, max 4096 files). */
+export interface ScanModelsResponse {
+  scanned_files: number;
+  truncated: boolean;
+  assets: ScannedModelAsset[];
+  models: ModelDescriptor[];
+}
+
+/** Snapshot of registered auxiliary asset paths (`GET /v1/models/aux`). */
+export interface AuxPaths {
+  vae_path: string | null;
+  te_path: string | null;
+  seedvr2_vae_path: string | null;
+  minimax_vae_path: string | null;
+  zimage_vae_path: string | null;
+  moge2_path: string | null;
+  ben3_path: string | null;
+  qwen21_te_path: string | null;
+  qwen21_vae_path: string | null;
+  qwen21_tokenizer_path: string | null;
+  qwen21_fun_ctrl_path: string | null;
+}
+
+/** Partial patch applied on top of live AuxPaths (`POST /v1/models/aux`). */
+export interface AuxPathsPatch {
+  vae_path?: string | null;
+  te_path?: string | null;
+  seedvr2_vae_path?: string | null;
+  minimax_vae_path?: string | null;
+  zimage_vae_path?: string | null;
+  moge2_path?: string | null;
+  ben3_path?: string | null;
+  qwen21_te_path?: string | null;
+  qwen21_vae_path?: string | null;
+  qwen21_tokenizer_path?: string | null;
+  qwen21_fun_ctrl_path?: string | null;
+}
+
+/** Tauri embedded loopback server info (`get_local_server_info` IPC command). */
+export interface LocalServerInfo {
+  url: string;
+  port: number;
+  token: string;
+  ready: boolean;
+}
+
+/** One batch-export job item (`POST /v1/batch/export`, capped at 256 items). */
+export interface BatchExportItem {
+  shot_id: string;
+  out_path: string;
+  format: ExportFormat;
+  grade?: ProColorGrade;
+}
+
+export interface BatchExportResultItem {
+  shot_id: string;
+  out_path: string;
+  format?: ExportFormat;
+  ok: boolean;
+  width?: number;
+  height?: number;
+  elapsed_ms?: number;
+  error?: string;
+}
+
+export interface BatchExportResponse {
+  total: number;
+  succeeded: number;
+  failed: number;
+  results: BatchExportResultItem[];
+}
+
+/** JSON body returned by `POST /v1/darkroom/grade-json`. */
+export interface DarkroomGradeJsonResponse {
+  content_type: string;
+  width: number;
+  height: number;
+  elapsed_ms: number;
+  engine_mode: EngineMode;
+  histogram: RgbHistogram256;
+  stages_run: string[];
+  image_b64: string;
+}
+
+/** The eight OKLCh HSL selective bands in hue order. */
+export const HSL_BANDS: { id: number; label: string; swatch: string }[] = [
+  { id: 0, label: 'Red', swatch: '#e5484d' },
+  { id: 1, label: 'Orange', swatch: '#e58e4d' },
+  { id: 2, label: 'Yellow', swatch: '#e5c94d' },
+  { id: 3, label: 'Green', swatch: '#5dbb63' },
+  { id: 4, label: 'Cyan', swatch: '#4db9e5' },
+  { id: 5, label: 'Blue', swatch: '#4d7ae5' },
+  { id: 6, label: 'Violet', swatch: '#8a4de5' },
+  { id: 7, label: 'Magenta', swatch: '#e54dc0' },
+];
+
+/** File extension for a batch-export format. */
+export function batchExportExt(format: ExportFormat): string {
+  switch (format) {
+    case 'png8':
+      return 'png';
+    case 'jpg95':
+    case 'jpg100':
+      return 'jpg';
+    case 'exr16':
+      return 'exr';
+    case 'recipe_json':
+      return 'json';
+  }
 }

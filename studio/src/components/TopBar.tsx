@@ -306,6 +306,18 @@ export function TopBar({
                 disabled={!hasImage}
                 onClick={() => {
                   setExportOpen(false);
+                  onExport('jpg100');
+                }}
+              >
+                <span>JPEG 100%</span>
+                <span className="popover-meta">Maximum-quality photo</span>
+              </button>
+              <button
+                type="button"
+                className="popover-item"
+                disabled={!hasImage}
+                onClick={() => {
+                  setExportOpen(false);
                   onExport('exr16');
                 }}
               >
