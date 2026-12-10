@@ -15,6 +15,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <atomic>
 #include <cmath>
@@ -1632,6 +1633,105 @@ __global__ void transpose_2d_bf16_kernel(const __nv_bfloat16* __restrict__ in, _
 
 } /* namespace */
 
+/* ===========================================================================================
+ * Wave FD-W32g — Speed-of-Light SMEM-tiled 2D BF16 transpose & channel-batched masked Euler step.
+ *
+ * Dynamic per-call toggle: FDIT_FLUX3_OPS_LEGACY=1 -> legacy kernels, anything else -> SoL kernels.
+ * Deliberately NOT cached (zero static state) so tests can flip the mode in-process between calls. */
+static inline bool flux3_ops_use_legacy() {
+    const char* e = std::getenv("FDIT_FLUX3_OPS_LEGACY");
+    return (e != nullptr && e[0] == '1' && e[1] == '\0');
+}
+
+/* SoL transpose: 32x32 tile, blockDim (32,8), padded SMEM stride 33 -> zero 32-way bank conflicts,
+ * 100% coalesced global reads/writes, raw uint16_t bit copy (NaN/subnormal BF16 round-trips exactly).
+ * 0-BIT-DIFF vs transpose_2d_bf16_kernel for every shape (incl. non-multiples of 32 and primes). */
+static __global__ void __launch_bounds__(256) transpose_2d_bf16_sol_kernel(
+    const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int32_t rows, int32_t cols)
+{
+    __shared__ uint16_t sm[32][33];
+    const int32_t x = blockIdx.x * 32 + threadIdx.x;
+    const int32_t y0 = blockIdx.y * 32 + threadIdx.y;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int32_t y = y0 + k * 8;
+        if (x < cols && y < rows) sm[threadIdx.y + k * 8][threadIdx.x] = in[static_cast<int64_t>(y) * cols + x];
+    }
+    __syncthreads();
+    const int32_t ox = blockIdx.y * 32 + threadIdx.x;
+    const int32_t oy0 = blockIdx.x * 32 + threadIdx.y;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int32_t oy = oy0 + k * 8;
+        if (ox < rows && oy < cols) out[static_cast<int64_t>(oy) * rows + ox] = sm[threadIdx.x][threadIdx.y + k * 8];
+    }
+}
+
+/* SoL masked Euler step: 2D grid, each thread owns pixel p and an 8-channel slice [c0, c1).
+ * Zero 64-bit i % hw modulo; diff_mask/detail_mask/lock condition evaluated ONCE per pixel for all
+ * channels; identical FP32 FMA expressions as euler_step_masked_kernel -> EXACT 0-BIT-DIFF across
+ * locked, active, fractional, NaN-mask and detail-blend paths. */
+static __global__ void __launch_bounds__(256) euler_step_masked_sol_kernel(
+    float* __restrict__ x_f32,
+    const __nv_bfloat16* __restrict__ vel,
+    const __nv_bfloat16* __restrict__ vel_detail,
+    const float* __restrict__ detail_mask,
+    const __nv_bfloat16* __restrict__ x_src,
+    const __nv_bfloat16* __restrict__ noise,
+    const float* __restrict__ diff_mask,
+    __nv_bfloat16* __restrict__ x_next,
+    float dt,
+    float next_sigma,
+    int32_t channels,
+    int32_t hw)
+{
+    const int32_t p = blockIdx.x * 256 + threadIdx.x;
+    if (p >= hw) return;
+    const int32_t c0 = blockIdx.y * 8;
+    const int32_t c1 = min(c0 + 8, channels);
+    const float w_src = 1.0f - next_sigma;
+    /* [FM-36] Soft fractional activation mirrors euler_step_masked_kernel byte-for-byte. */
+    const float step_span = fmaxf(-dt, 0.0f);
+    const float cur_sigma = next_sigma + step_span;
+    bool locked = false;
+    float active = 1.0f;
+    if (diff_mask != nullptr && x_src != nullptr) {
+        const float m = diff_mask[p];
+        if (!isfinite(m) || m <= 0.0f || next_sigma >= m) {
+            locked = true;
+        } else if (m < cur_sigma && step_span > 1e-6f) {
+            active = fminf(fmaxf((m - next_sigma) / step_span, 0.0f), 1.0f);
+        }
+    }
+    const bool has_detail = (vel_detail != nullptr && detail_mask != nullptr);
+    const float dm = has_detail ? fminf(fmaxf(detail_mask[p], 0.0f), 1.0f) : 0.0f;
+    for (int32_t c = c0; c < c1; ++c) {
+        const int64_t i = static_cast<int64_t>(c) * hw + p;
+        if (locked) {
+            const float xs = __bfloat162float(x_src[i]);
+            const float ns = (noise != nullptr && next_sigma > 0.0f) ? __bfloat162float(noise[i]) : 0.0f;
+            const float xv_lock = fmaf(next_sigma, ns, w_src * xs);
+            x_f32[i] = xv_lock;
+            if (x_next != nullptr) x_next[i] = __float2bfloat16_rn(xv_lock);
+            continue;
+        }
+        float v = __bfloat162float(vel[i]);
+        if (has_detail) {
+            const float vd = __bfloat162float(vel_detail[i]);
+            v = fmaf(dm, vd - v, v);
+        }
+        float xv = fmaf(dt, v, x_f32[i]);
+        if (active < 1.0f) {
+            const float xs = __bfloat162float(x_src[i]);
+            const float ns = (noise != nullptr && next_sigma > 0.0f) ? __bfloat162float(noise[i]) : 0.0f;
+            const float x_ref = fmaf(next_sigma, ns, w_src * xs);
+            xv = fmaf(active, xv - x_ref, x_ref);
+        }
+        x_f32[i] = xv;
+        if (x_next != nullptr) x_next[i] = __float2bfloat16_rn(xv);
+    }
+}
+
 /* K-21c-4: hidden C++ helper (NOT part of the 50 FDIT_API fdit_* exports): fused
  * gated_residual_add + AdaLN for the BF16 path (Step 0 / FDIT_NVFP4_1PASS=0 / FLUX.2). */
 namespace fdit_detail {
@@ -2554,9 +2654,15 @@ FDIT_API cudaError_t fdit_fbc_delta_l1_bf16(
 
 FDIT_API cudaError_t fdit_transpose_2d_bf16(const void* in_bf16, void* out_bf16, int32_t rows, int32_t cols, cudaStream_t stream) {
     if (!in_bf16 || !out_bf16 || rows <= 0 || cols <= 0 || in_bf16 == out_bf16) return cudaErrorInvalidValue;
-    int64_t total = static_cast<int64_t>(rows) * cols;
-    transpose_2d_bf16_kernel<<<static_cast<uint32_t>((total + 255) / 256), 256, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(in_bf16), static_cast<__nv_bfloat16*>(out_bf16), rows, cols);
+    if (flux3_ops_use_legacy()) {
+        int64_t total = static_cast<int64_t>(rows) * cols;
+        transpose_2d_bf16_kernel<<<static_cast<uint32_t>((total + 255) / 256), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(in_bf16), static_cast<__nv_bfloat16*>(out_bf16), rows, cols);
+    } else {
+        const dim3 grid(static_cast<uint32_t>((cols + 31) / 32), static_cast<uint32_t>((rows + 31) / 32));
+        transpose_2d_bf16_sol_kernel<<<grid, dim3(32, 8), 0, stream>>>(
+            static_cast<const uint16_t*>(in_bf16), static_cast<uint16_t*>(out_bf16), rows, cols);
+    }
     return cudaGetLastError();
 }
 
@@ -2741,19 +2847,33 @@ FDIT_API int fdit_euler_step_masked_f32_bf16(
         return fdit_euler_step_f32_bf16(
             x_f32, vel_bf16, x_next_bf16, dt, static_cast<int64_t>(channels) * hw, stream);
     }
-    const int64_t total = static_cast<int64_t>(channels) * hw;
-    int64_t grid = (total + 255) / 256;
-    if (grid > 65535) grid = 65535;
-    euler_step_masked_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
-        x_f32,
-        static_cast<const __nv_bfloat16*>(vel_bf16),
-        static_cast<const __nv_bfloat16*>(vel_detail_bf16),
-        detail_mask_f32,
-        static_cast<const __nv_bfloat16*>(x_src_bf16),
-        static_cast<const __nv_bfloat16*>(noise_bf16),
-        diff_mask_f32,
-        static_cast<__nv_bfloat16*>(x_next_bf16),
-        dt, next_sigma, total, hw);
+    if (flux3_ops_use_legacy()) {
+        const int64_t total = static_cast<int64_t>(channels) * hw;
+        int64_t grid = (total + 255) / 256;
+        if (grid > 65535) grid = 65535;
+        euler_step_masked_kernel<<<static_cast<uint32_t>(grid), 256, 0, stream>>>(
+            x_f32,
+            static_cast<const __nv_bfloat16*>(vel_bf16),
+            static_cast<const __nv_bfloat16*>(vel_detail_bf16),
+            detail_mask_f32,
+            static_cast<const __nv_bfloat16*>(x_src_bf16),
+            static_cast<const __nv_bfloat16*>(noise_bf16),
+            diff_mask_f32,
+            static_cast<__nv_bfloat16*>(x_next_bf16),
+            dt, next_sigma, total, hw);
+    } else {
+        const dim3 grid(static_cast<uint32_t>((hw + 255) / 256), static_cast<uint32_t>((channels + 7) / 8));
+        euler_step_masked_sol_kernel<<<grid, 256, 0, stream>>>(
+            x_f32,
+            static_cast<const __nv_bfloat16*>(vel_bf16),
+            static_cast<const __nv_bfloat16*>(vel_detail_bf16),
+            detail_mask_f32,
+            static_cast<const __nv_bfloat16*>(x_src_bf16),
+            static_cast<const __nv_bfloat16*>(noise_bf16),
+            diff_mask_f32,
+            static_cast<__nv_bfloat16*>(x_next_bf16),
+            dt, next_sigma, channels, hw);
+    }
     return static_cast<int>(cudaGetLastError());
 }
 
