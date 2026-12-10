@@ -291,6 +291,14 @@ static inline bool q21_attn_use_legacy() {
     return e != nullptr && std::strcmp(e, "1") == 0;
 }
 
+/* FD-W32e dynamic per-call opt-out (NEVER cached): FDIT_Q21_DIT_OPS_LEGACY=1 restores the legacy
+ * scalar elementwise/norm/RoPE kernels and the 3x QKV quant path verbatim. Read on EVERY
+ * forward_impl call; fully independent of FDIT_Q21_DIT_ATTN_LEGACY above. */
+static inline bool q21_ops_use_legacy() {
+    const char* e = std::getenv("FDIT_Q21_DIT_OPS_LEGACY");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+}
+
 /* PTX cvt.rn.bf16x2.f32: low 16 bits <- lo, high 16 bits <- hi (ben3_pack_bf16x2 parity). */
 static __device__ __forceinline__ uint32_t q21_pack_bf16x2(float lo, float hi) {
     uint32_t r;
@@ -961,6 +969,367 @@ static __global__ void q21_concat_qkv(const __nv_bfloat16* __restrict__ q, const
     qkv[i] = src[n * static_cast<long>(kDim) + c];
 }
 
+/* ==================== FD-W32e Speed-of-Light fused uint4 elementwise/norm/RoPE kernels ====================
+ * All __global__ kernels below are file-scope `static` OUTSIDE any anonymous namespace so nm -g
+ * keeps the exact 6/6 fdit_qwen21_dit_* exports. Shared uint4 (8x BF16) bit-cast helpers unpack
+ * lanes via bitshifts + register-local arrays (never pointer arithmetic on struct members), and
+ * q21_block_sum2_256 reduces an (s1, s2) pair across a 256-thread block in ONE barrier. */
+
+/* Bit-cast one BF16 halfword (low 16 bits of a uint32) to F32. */
+static __device__ __forceinline__ float q21_u16_to_f(uint32_t h) {
+    return __uint_as_float((h & 0xFFFFu) << 16);
+}
+
+/* Round-to-nearest-even f32 -> bf16 halfword bits (low 16 bits). */
+static __device__ __forceinline__ uint32_t q21_f_to_u16(float f) {
+    return static_cast<uint32_t>(__bfloat16_as_ushort(f2bf(f)));
+}
+
+/* Unpack a uint4 (8 packed BF16) into 8 F32 registers via bitshifts only. */
+static __device__ __forceinline__ void q21_u4_to_f8(const uint4& v, float* __restrict__ out8) {
+    const uint32_t w[4] = { v.x, v.y, v.z, v.w };
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        out8[2 * i]     = q21_u16_to_f(w[i]);
+        out8[2 * i + 1] = q21_u16_to_f(w[i] >> 16);
+    }
+}
+
+/* Pack 8 F32 registers into one uint4 of round-to-nearest-even BF16 halfwords. */
+static __device__ __forceinline__ uint4 q21_f8_to_u4(const float* __restrict__ in8) {
+    uint32_t w[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t lo = q21_f_to_u16(in8[2 * i]);
+        const uint32_t hi = q21_f_to_u16(in8[2 * i + 1]);
+        w[i] = lo | (hi << 16);
+    }
+    return make_uint4(w[0], w[1], w[2], w[3]);
+}
+
+/* Unpack a uint2 (4 packed BF16) into 4 F32 registers via bitshifts only. */
+static __device__ __forceinline__ void q21_u2_to_f4(const uint2& v, float* __restrict__ out4) {
+    const uint32_t w[2] = { v.x, v.y };
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        out4[2 * i]     = q21_u16_to_f(w[i]);
+        out4[2 * i + 1] = q21_u16_to_f(w[i] >> 16);
+    }
+}
+
+/* Pack 4 F32 registers into one uint2 of round-to-nearest-even BF16 halfwords. */
+static __device__ __forceinline__ uint2 q21_f4_to_u2(float f0, float f1, float f2, float f3) {
+    const uint32_t lo0 = q21_f_to_u16(f0), hi0 = q21_f_to_u16(f1);
+    const uint32_t lo1 = q21_f_to_u16(f2), hi1 = q21_f_to_u16(f3);
+    return make_uint2(lo0 | (hi0 << 16), lo1 | (hi1 << 16));
+}
+
+/* Reduce (s1, s2) across a blockDim.x == 256 block in ONE barrier: warp butterfly first, lane-0
+ * writes the 8 partial pairs to SMEM, single __syncthreads, then every thread sums the 8 pairs
+ * locally from registers. */
+static __device__ __forceinline__ void q21_block_sum2_256(float& s1, float& s2) {
+    __shared__ float redS[8], redQ[8];
+    const int tid = threadIdx.x;
+    for (int off = 16; off > 0; off >>= 1) {
+        s1 += __shfl_xor_sync(0xffffffffu, s1, off);
+        s2 += __shfl_xor_sync(0xffffffffu, s2, off);
+    }
+    if ((tid & 31) == 0) { redS[tid >> 5] = s1; redQ[tid >> 5] = s2; }
+    __syncthreads();
+    float a = 0.0f, b = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) { a += redS[w]; b += redQ[w]; }
+    s1 = a; s2 = b;
+}
+
+/* FD-W32e (a): 1-pass register-cached uint4 ZeroCenteredRMSNorm. D=4096 -> D8=512 uint4 rows,
+ * blockDim.x=256 with TWO uint4 per thread held in registers => exactly ONE DRAM read of x;
+ * output multiplies by inv * (w + 1.0f) exactly like legacy q21_zcrmsnorm. */
+static __global__ void q21_zcrmsnorm_u4_sol_kernel(const __nv_bfloat16* __restrict__ x,
+                                                   const __nv_bfloat16* __restrict__ w,
+                                                   __nv_bfloat16* __restrict__ y, int D) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;                       /* blockDim.x == 256 */
+    const int D8 = D >> 3;                             /* 512 for D = 4096 */
+    const uint4* xr = reinterpret_cast<const uint4*>(x + static_cast<long>(row) * D);
+    const uint4* wr = reinterpret_cast<const uint4*>(w);
+    uint4* yr = reinterpret_cast<uint4*>(y + static_cast<long>(row) * D);
+    uint4 xv[2];
+    float xf[2][8];
+    float acc = 0.0f;
+    #pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int i = tid + u * 256;
+        if (i < D8) {
+            xv[u] = xr[i];
+            q21_u4_to_f8(xv[u], xf[u]);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) acc = fmaf(xf[u][j], xf[u][j], acc);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) xf[u][j] = 0.0f;
+        }
+    }
+    float s1 = 0.0f;
+    q21_block_sum2_256(s1, acc);                       /* s1 unused: sum-of-squares only */
+    const float inv = rsqrtf(acc / static_cast<float>(D) + kEps);
+    #pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int i = tid + u * 256;
+        if (i < D8) {
+            float wf[8], of[8];
+            q21_u4_to_f8(wr[i], wf);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) of[j] = xf[u][j] * inv * (wf[j] + 1.0f);
+            yr[i] = q21_f8_to_u4(of);
+        }
+    }
+}
+
+/* FD-W32e (b): 1-pass register-cached uint4 non-affine LayerNorm *(1+scale). Same geometry as
+ * (a): D8=512, blockDim.x=256, two uint4 per thread in registers, ONE barrier (s1, s2) reduction.
+ * var = fmaxf(totalQ/D - mean*mean, 0), inv = rsqrtf(var + kEps); handles both the shared-scale
+ * output head and the grp = ((row + row_base) < prefix_thresh) ? 1 : 0 modulation-row split. */
+static __global__ void q21_ln_mod_u4_sol_kernel(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ y,
+                                                const __nv_bfloat16* __restrict__ scale_base, int prefix_thresh,
+                                                int row_base, int field_off,
+                                                int shared_scale, const __nv_bfloat16* __restrict__ single_scale, int D) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;                       /* blockDim.x == 256 */
+    const int D8 = D >> 3;
+    const uint4* xr = reinterpret_cast<const uint4*>(x + static_cast<long>(row) * D);
+    uint4* yr = reinterpret_cast<uint4*>(y + static_cast<long>(row) * D);
+    uint4 xv[2];
+    float xf[2][8];
+    float s1 = 0.0f, s2 = 0.0f;
+    #pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int i = tid + u * 256;
+        if (i < D8) {
+            xv[u] = xr[i];
+            q21_u4_to_f8(xv[u], xf[u]);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) { s1 += xf[u][j]; s2 = fmaf(xf[u][j], xf[u][j], s2); }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) xf[u][j] = 0.0f;
+        }
+    }
+    q21_block_sum2_256(s1, s2);
+    const float mean = s1 / static_cast<float>(D);
+    float var = s2 / static_cast<float>(D) - mean * mean;
+    var = fmaxf(var, 0.0f);
+    const float inv = rsqrtf(var + kEps);
+    const int grp = shared_scale ? 0 : (((row + row_base) < prefix_thresh) ? 1 : 0);
+    const uint4* sr = shared_scale
+        ? reinterpret_cast<const uint4*>(single_scale)
+        : reinterpret_cast<const uint4*>(scale_base + static_cast<long>(grp) * kModRowStride + field_off);
+    #pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int i = tid + u * 256;
+        if (i < D8) {
+            float sv[8], of[8];
+            q21_u4_to_f8(sr[i], sv);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) of[j] = (xf[u][j] - mean) * inv * (1.0f + sv[j]);
+            yr[i] = q21_f8_to_u4(of);
+        }
+    }
+}
+
+/* FD-W32e (c): FUSED residual gate + LayerNorm. xw[row] += tanh(gate) * out[row] AND the 1-pass
+ * register-cached uint4 LayerNorm *(1+scale) writing BOTH the updated xw[row] AND d_ln[row] in a
+ * single kernel (replaces legacy q21_residual_gate + q21_ln_mod pairs). CRITICAL: the new xw value
+ * is rounded to BF16 (f2bf -> bf2f) BEFORE accumulating s1/s2 and normalizing so the intermediate
+ * BF16 rounding matches the legacy two-kernel sequence bit-for-bit. */
+static __global__ void q21_residual_gate_ln_mod_u4_sol_kernel(__nv_bfloat16* __restrict__ xw,
+                                                              const __nv_bfloat16* __restrict__ out,
+                                                              const __nv_bfloat16* __restrict__ mod,
+                                                              __nv_bfloat16* __restrict__ ln_out,
+                                                              int prefix_thresh, int row_base, int field_off, int D) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;                       /* blockDim.x == 256 */
+    const int D8 = D >> 3;
+    const int grp = ((row + row_base) < prefix_thresh) ? 1 : 0;
+    uint4* xwr = reinterpret_cast<uint4*>(xw + static_cast<long>(row) * D);
+    const uint4* outr = reinterpret_cast<const uint4*>(out + static_cast<long>(row) * D);
+    const uint4* modr = reinterpret_cast<const uint4*>(mod + static_cast<long>(grp) * kModRowStride + field_off);
+    uint4* lnr = reinterpret_cast<uint4*>(ln_out + static_cast<long>(row) * D);
+    float rn[2][8];                                    /* BF16-rounded residual-stream values */
+    float s1 = 0.0f, s2 = 0.0f;
+    #pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int i = tid + u * 256;
+        if (i < D8) {
+            float xv[8], ov[8], gv[8];
+            q21_u4_to_f8(xwr[i], xv);
+            q21_u4_to_f8(outr[i], ov);
+            q21_u4_to_f8(modr[i], gv);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float xn = xv[j] + tanhf(gv[j]) * ov[j];
+                rn[u][j] = bf2f(f2bf(xn));               /* match legacy intermediate BF16 rounding */
+                s1 += rn[u][j];
+                s2 = fmaf(rn[u][j], rn[u][j], s2);
+            }
+            xwr[i] = q21_f8_to_u4(rn[u]);                /* stored bits == f2bf(xn) exactly */
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) rn[u][j] = 0.0f;
+        }
+    }
+    q21_block_sum2_256(s1, s2);
+    const float mean = s1 / static_cast<float>(D);
+    float var = s2 / static_cast<float>(D) - mean * mean;
+    var = fmaxf(var, 0.0f);
+    const float inv = rsqrtf(var + kEps);
+    const uint4* scaler = reinterpret_cast<const uint4*>(mod + static_cast<long>(grp) * kModRowStride + field_off + kDim);
+    #pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int i = tid + u * 256;
+        if (i < D8) {
+            float sv[8], of[8];
+            q21_u4_to_f8(scaler[i], sv);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) of[j] = (rn[u][j] - mean) * inv * (1.0f + sv[j]);
+            lnr[i] = q21_f8_to_u4(of);
+        }
+    }
+}
+
+/* FD-W32e (d): FUSED warp-per-head in-register uint2 QK-RMSNorm(128, kEps) + 3D RoPE.
+ * grid = dim3(M, (kHeads + 3) / 4), blockDim = 128 -> 4 warps = 4 heads per CTA, ZERO SMEM and
+ * ZERO __syncthreads(). Lane l owns 4 contiguous dims col = l*4 (two adjacent RoPE pairs
+ * pA = 2l, pB = 2l+1) and loads the cos/sin float2 ONCE, reusing it for both Q and K. Each lane
+ * rounds its normalized values to BF16 before rotating so the intermediate rounding matches the
+ * legacy q21_rmsnorm_heads + q21_rope_apply sequence bit-for-bit. */
+static __global__ void q21_qknorm_rope_warp_sol_kernel(__nv_bfloat16* __restrict__ q,
+                                                       __nv_bfloat16* __restrict__ k,
+                                                       const __nv_bfloat16* __restrict__ wq,
+                                                       const __nv_bfloat16* __restrict__ wk,
+                                                       const float* __restrict__ cosp,
+                                                       const float* __restrict__ sinp, int M) {
+    const int tok = blockIdx.x;
+    if (tok >= M) return;
+    const int warp = threadIdx.x >> 5;                 /* 0..3: one warp per head */
+    const int head = static_cast<int>(blockIdx.y) * 4 + warp;
+    if (head >= kHeads) return;
+    const int lane = threadIdx.x & 31;
+    const int col = lane * 4;
+    const long tbase_off = static_cast<long>(tok) * (kHeads * kHeadDim) + head * kHeadDim + col;
+    const long rope_base = static_cast<long>(tok) * kRopePairs + lane * 2;   /* pairs pA = 2l, pB = 2l+1 */
+    const float2 c2c = __ldg(reinterpret_cast<const float2*>(cosp + rope_base));
+    const float2 c2s = __ldg(reinterpret_cast<const float2*>(sinp + rope_base));
+    const uint2* qw = reinterpret_cast<const uint2*>(wq + col);
+    const uint2* kw = reinterpret_cast<const uint2*>(wk + col);
+    uint2* qp = reinterpret_cast<uint2*>(q + tbase_off);
+    uint2* kp = reinterpret_cast<uint2*>(k + tbase_off);
+    /* ---- Q: load uint2, warp-butterfly sum_sq, scale by inv * wq, round to BF16, rotate ---- */
+    {
+        const uint2 v = qp[0];
+        float r[4];
+        q21_u2_to_f4(v, r);
+        float acc = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc = fmaf(r[j], r[j], acc);
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+        const float inv = rsqrtf(acc / static_cast<float>(kHeadDim) + kEps);
+        float wf[4];
+        q21_u2_to_f4(qw[0], wf);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) r[j] = bf2f(f2bf(r[j] * inv * wf[j]));
+        const float a0 = r[0] * c2c.x - r[1] * c2s.x;
+        const float a1 = r[0] * c2s.x + r[1] * c2c.x;
+        const float b0 = r[2] * c2c.y - r[3] * c2s.y;
+        const float b1 = r[2] * c2s.y + r[3] * c2c.y;
+        qp[0] = q21_f4_to_u2(a0, a1, b0, b1);
+    }
+    /* ---- K: identical pipeline with the K weight row ---- */
+    {
+        const uint2 v = kp[0];
+        float r[4];
+        q21_u2_to_f4(v, r);
+        float acc = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc = fmaf(r[j], r[j], acc);
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+        const float inv = rsqrtf(acc / static_cast<float>(kHeadDim) + kEps);
+        float wf[4];
+        q21_u2_to_f4(kw[0], wf);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) r[j] = bf2f(f2bf(r[j] * inv * wf[j]));
+        const float a0 = r[0] * c2c.x - r[1] * c2s.x;
+        const float a1 = r[0] * c2s.x + r[1] * c2c.x;
+        const float b0 = r[2] * c2c.y - r[3] * c2s.y;
+        const float b1 = r[2] * c2s.y + r[3] * c2c.y;
+        kp[0] = q21_f4_to_u2(a0, a1, b0, b1);
+    }
+}
+
+/* FD-W32e (e): 2D-grid uint4 residual gate x[row] += tanh(gate) * out[row].
+ * dim3((D8+255)/256, M) x blockDim=256 => row comes from blockIdx.y: ZERO 64-bit / D division. */
+static __global__ void q21_residual_gate_u4_sol_kernel(__nv_bfloat16* __restrict__ x,
+                                                       const __nv_bfloat16* __restrict__ out,
+                                                       const __nv_bfloat16* __restrict__ mod,
+                                                       int prefix_thresh, int row_base, int field_off,
+                                                       int M, int D) {
+    const int row = static_cast<int>(blockIdx.y);
+    if (row >= M) return;
+    const int D8 = D >> 3;
+    const int ci = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;   /* uint4 column */
+    if (ci >= D8) return;
+    const int grp = ((row + row_base) < prefix_thresh) ? 1 : 0;
+    uint4* xr = reinterpret_cast<uint4*>(x + static_cast<long>(row) * D + ci * 8);
+    const uint4* outr = reinterpret_cast<const uint4*>(out + static_cast<long>(row) * D + ci * 8);
+    const uint4* modr = reinterpret_cast<const uint4*>(mod + static_cast<long>(grp) * kModRowStride + field_off + ci * 8);
+    float xv[8], ov[8], gv[8];
+    q21_u4_to_f8(xr[0], xv);
+    q21_u4_to_f8(outr[0], ov);
+    q21_u4_to_f8(modr[0], gv);
+    float of[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) of[j] = xv[j] + tanhf(gv[j]) * ov[j];
+    xr[0] = q21_f8_to_u4(of);
+}
+
+/* FD-W32e (f): 2D-grid uint4 [q | k | v] -> interleaved-per-token [N][3*4096] concat.
+ * dim3((D8+255)/256, M) x blockDim=256 => ZERO 64-bit division; element offsets are added BEFORE
+ * the uint4 cast (never ptr + elem_off on the cast pointer). */
+static __global__ void q21_concat_qkv_u4_sol_kernel(const __nv_bfloat16* __restrict__ q,
+                                                    const __nv_bfloat16* __restrict__ k,
+                                                    const __nv_bfloat16* __restrict__ v,
+                                                    __nv_bfloat16* __restrict__ qkv, int M, int D) {
+    const int row = static_cast<int>(blockIdx.y);
+    if (row >= M) return;
+    const int D8 = D >> 3;
+    const int ci = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;   /* uint4 column */
+    if (ci >= D8) return;
+    const __nv_bfloat16* srcs[3] = { q, k, v };
+    #pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const uint4 g = reinterpret_cast<const uint4*>(srcs[j] + static_cast<long>(row) * D)[ci];
+        reinterpret_cast<uint4*>(qkv + static_cast<long>(row) * (3L * D) + j * D)[ci] = g;
+    }
+}
+
+/* FD-W32e (g): uint4-vectorized in-place GELU-tanh over n elements (requires n % 8 == 0).
+ * One uint4 (8 BF16) per thread; identical tanh polynomial to legacy q21_gelu_tanh. */
+static __global__ void q21_gelu_tanh_u4_sol_kernel(__nv_bfloat16* __restrict__ x, long n) {
+    const long n8 = n >> 3;
+    const long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;   /* uint4 index */
+    if (i >= n8) return;
+    uint4* xr = reinterpret_cast<uint4*>(x);
+    float v[8];
+    q21_u4_to_f8(xr[i], v);
+    float o[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float inner = 0.7978845608028654f * (v[j] + 0.044715f * v[j] * v[j] * v[j]);
+        o[j] = 0.5f * v[j] * (1.0f + tanhf(inner));
+    }
+    xr[i] = q21_f8_to_u4(o);
+}
+
 /* ------------------- FD-Q21-W5c hook scratch kernels (static linkage, OUTSIDE any anonymous namespace) ------------------- */
 
 /* BF16 [n] -> F32 [n] (residual-stream snapshot for the hook contract). */
@@ -1623,6 +1992,10 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
      * hit path offsets every local row by prefix_len before the group comparison. */
     const int grp_base = use_hit ? static_cast<int>(L.prefix_len) : 0;
     __nv_bfloat16* xw = use_hit ? z->d_x_tmp : z->d_x;
+    /* FD-W32e: dynamic per-call opt-out for the SoL elementwise/norm/RoPE/QKV-dedup path.
+     * Read on EVERY forward_impl call (zero caching): FDIT_Q21_DIT_OPS_LEGACY=1 restores the
+     * legacy scalar kernels verbatim. Independent of FDIT_Q21_DIT_ATTN_LEGACY. */
+    const bool ops_legacy = q21_ops_use_legacy();
 
     /* ---- sequence assembly (full/miss pass only; cache-hit reuses cached prefix KV) ---- */
     if (!use_hit) {
@@ -1636,11 +2009,19 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
                 const long n = static_cast<long>(in->txt_len) * kDim;
                 q21_cast_f32_bf16<<<(n + 255) / 256, 256, 0, s>>>(in->txt_bf16_or_f32_dev, z->d_ctx, n);
             }
-            q21_zcrmsnorm<<<in->txt_len, 256, 0, s>>>(z->d_ctx, z->txt_norm_w, z->d_x_tmp, kDim);
+            if (!ops_legacy) {
+                q21_zcrmsnorm_u4_sol_kernel<<<in->txt_len, 256, 0, s>>>(z->d_ctx, z->txt_norm_w, z->d_x_tmp, kDim);
+            } else {
+                q21_zcrmsnorm<<<in->txt_len, 256, 0, s>>>(z->d_ctx, z->txt_norm_w, z->d_x_tmp, kDim);
+            }
             cudaError_t e = lin_bf(z, z->txt_in_layer, z->d_x_tmp, z->d_attn, in->txt_len, s);
             if (e != cudaSuccess) return map_cuda(e);
             const long tn = static_cast<long>(in->txt_len) * kDim;
-            q21_gelu_tanh<<<(tn + 255) / 256, 256, 0, s>>>(z->d_attn, tn);
+            if (!ops_legacy) {
+                q21_gelu_tanh_u4_sol_kernel<<<static_cast<unsigned>((tn / 8 + 255) / 256), 256, 0, s>>>(z->d_attn, tn);
+            } else {
+                q21_gelu_tanh<<<(tn + 255) / 256, 256, 0, s>>>(z->d_attn, tn);
+            }
             e = lin_bf(z, z->txt_out_layer, z->d_attn, z->d_q, in->txt_len, s);
             if (e != cudaSuccess) return map_cuda(e);
             for (const auto& sg : L.segs) {
@@ -1758,16 +2139,39 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
 
     /* ---- 32 transformer blocks ---- */
     for (int b = 0; b < kLayers; ++b) {
-        q21_ln_mod<<<M, 256, 0, s>>>(xw, z->d_ln, z->d_mod, grp_thresh, grp_base, 0, 0, nullptr, kDim);
-        e = lin_i8(z, z->blk[b][0], z->d_ln, z->d_q, M, s); if (e != cudaSuccess) return map_cuda(e);
-        e = lin_i8(z, z->blk[b][1], z->d_ln, z->d_k, M, s); if (e != cudaSuccess) return map_cuda(e);
-        e = lin_i8(z, z->blk[b][2], z->d_ln, z->d_v, M, s); if (e != cudaSuccess) return map_cuda(e);
-        q21_rmsnorm_heads<<<static_cast<int>(M * kHeads), 32, 0, s>>>(z->d_q, z->norm_q[b], static_cast<int>(M));
-        q21_rmsnorm_heads<<<static_cast<int>(M * kHeads), 32, 0, s>>>(z->d_k, z->norm_k[b], static_cast<int>(M));
-        const long rope_off = use_hit ? static_cast<long>(L.prefix_len) : 0L;
-        const long rope_total = M * kHeads * kRopePairs;
-        q21_rope_apply<<<(rope_total + 255) / 256, 256, 0, s>>>(z->d_q, z->d_k,
-                z->d_rope_cos + rope_off * kRopePairs, z->d_rope_sin + rope_off * kRopePairs, rope_total);
+        if (!ops_legacy) {
+            q21_ln_mod_u4_sol_kernel<<<M, 256, 0, s>>>(xw, z->d_ln, z->d_mod, grp_thresh, grp_base, 0, 0, nullptr, kDim);
+        } else {
+            q21_ln_mod<<<M, 256, 0, s>>>(xw, z->d_ln, z->d_mod, grp_thresh, grp_base, 0, 0, nullptr, kDim);
+        }
+        if (!ops_legacy) {
+            /* QKV 3x -> 1x prequant deduplication: ONE full-sequence FWHT-256 + INT8 quant pass
+             * (lin_i8 on to_q) feeds all three projections via lin_i8_prequant — bit-exact since
+             * identical input produces identical d_qx/d_sx; eliminates 64 redundant quant passes. */
+            e = lin_i8(z, z->blk[b][0], z->d_ln, z->d_q, M, s); if (e != cudaSuccess) return map_cuda(e);
+            e = lin_i8_prequant(z, z->blk[b][1], z->d_k, M, s); if (e != cudaSuccess) return map_cuda(e);
+            e = lin_i8_prequant(z, z->blk[b][2], z->d_v, M, s); if (e != cudaSuccess) return map_cuda(e);
+        } else {
+            e = lin_i8(z, z->blk[b][0], z->d_ln, z->d_q, M, s); if (e != cudaSuccess) return map_cuda(e);
+            e = lin_i8(z, z->blk[b][1], z->d_ln, z->d_k, M, s); if (e != cudaSuccess) return map_cuda(e);
+            e = lin_i8(z, z->blk[b][2], z->d_ln, z->d_v, M, s); if (e != cudaSuccess) return map_cuda(e);
+        }
+        if (!ops_legacy) {
+            /* FUSED warp-per-head QK-RMSNorm + 3D RoPE in one launch (replaces the two
+             * q21_rmsnorm_heads launches plus q21_rope_apply). */
+            const long rope_off_f = use_hit ? static_cast<long>(L.prefix_len) : 0L;
+            q21_qknorm_rope_warp_sol_kernel<<<dim3(static_cast<int>(M), (kHeads + 3) / 4), 128, 0, s>>>(
+                z->d_q, z->d_k, z->norm_q[b], z->norm_k[b],
+                z->d_rope_cos + rope_off_f * kRopePairs, z->d_rope_sin + rope_off_f * kRopePairs,
+                static_cast<int>(M));
+        } else {
+            q21_rmsnorm_heads<<<static_cast<int>(M * kHeads), 32, 0, s>>>(z->d_q, z->norm_q[b], static_cast<int>(M));
+            q21_rmsnorm_heads<<<static_cast<int>(M * kHeads), 32, 0, s>>>(z->d_k, z->norm_k[b], static_cast<int>(M));
+            const long rope_off = use_hit ? static_cast<long>(L.prefix_len) : 0L;
+            const long rope_total = M * kHeads * kRopePairs;
+            q21_rope_apply<<<(rope_total + 255) / 256, 256, 0, s>>>(z->d_q, z->d_k,
+                    z->d_rope_cos + rope_off * kRopePairs, z->d_rope_sin + rope_off * kRopePairs, rope_total);
+        }
         if (use_hit) {
             const __nv_bfloat16* kc = z->d_kcache + static_cast<long>(b) * z->cache_cap * kDim;
             const __nv_bfloat16* vc = z->d_vcache + static_cast<long>(b) * z->cache_cap * kDim;
@@ -1787,7 +2191,12 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
              * prefix rows to stay causal against). With any prefix present we fall through to
              * the segment-masked q21_attn_causal path so causality and HIT==MISS hold exactly. */
             const long tot = M * 3L * kDim;
-            q21_concat_qkv<<<(tot + 255) / 256, 256, 0, s>>>(z->d_q, z->d_k, z->d_v, z->d_qkv, tot);
+            if (!ops_legacy) {
+                q21_concat_qkv_u4_sol_kernel<<<dim3(static_cast<unsigned>((kDim / 8 + 255) / 256), static_cast<unsigned>(M)), 256, 0, s>>>(
+                    z->d_q, z->d_k, z->d_v, z->d_qkv, static_cast<int>(M), kDim);
+            } else {
+                q21_concat_qkv<<<(tot + 255) / 256, 256, 0, s>>>(z->d_q, z->d_k, z->d_v, z->d_qkv, tot);
+            }
             const size_t ws_need = fdit_sage_attn_workspace_bytes(static_cast<int32_t>(M), kHeads, 0);
             if (z->sage_ws_bytes < ws_need) {
                 cudaFree(z->d_sage_ws); z->d_sage_ws = nullptr; z->sage_ws_bytes = 0;
@@ -1833,21 +2242,34 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
             }
         }
         e = lin_i8(z, z->blk[b][3], z->d_attn, z->d_act, M, s); if (e != cudaSuccess) return map_cuda(e);
-        q21_residual_gate<<<(M * kDim + 255) / 256, 256, 0, s>>>(xw, z->d_act, z->d_mod,
-                                                                  grp_thresh, grp_base, kDim,
-                                                                  static_cast<int>(M), kDim);
-        q21_ln_mod<<<M, 256, 0, s>>>(xw, z->d_ln, z->d_mod, grp_thresh, grp_base,
-                                     2 * kDim, 0, nullptr, kDim);
+        if (!ops_legacy) {
+            /* FUSED residual gate + LayerNorm in ONE kernel: updates xw AND d_ln together with
+             * the legacy intermediate BF16 rounding preserved bit-for-bit. */
+            q21_residual_gate_ln_mod_u4_sol_kernel<<<M, 256, 0, s>>>(xw, z->d_act, z->d_mod, z->d_ln,
+                                                                     grp_thresh, grp_base, kDim, kDim);
+        } else {
+            q21_residual_gate<<<(M * kDim + 255) / 256, 256, 0, s>>>(xw, z->d_act, z->d_mod,
+                                                                      grp_thresh, grp_base, kDim,
+                                                                      static_cast<int>(M), kDim);
+            q21_ln_mod<<<M, 256, 0, s>>>(xw, z->d_ln, z->d_mod, grp_thresh, grp_base,
+                                         2 * kDim, 0, nullptr, kDim);
+        }
         e = lin_i8(z, z->blk[b][4], z->d_ln, z->d_gu, M, s); if (e != cudaSuccess) return map_cuda(e);
         /* Fused SwiGLU -> Regular FWHT-256 ConvRot -> rowwise INT8 quant (exported primitive),
          * then a direct chunked IMMA GEMM on the pre-quantized activations for img_mlp.out. */
         e = fdit_swiglu_convrot_quant_i8_bf16(z->d_gu, z->d_qx, z->d_sx, static_cast<int32_t>(M), kMlpH, s);
         if (e != cudaSuccess) return map_cuda(e);
         e = lin_i8_prequant(z, z->blk[b][5], z->d_attn, M, s); if (e != cudaSuccess) return map_cuda(e);
-        q21_residual_gate<<<(M * kDim + 255) / 256, 256, 0, s>>>(xw, z->d_attn, z->d_mod,
-                                                                  grp_thresh, grp_base,
-                                                                  3 * kDim,
-                                                                  static_cast<int>(M), kDim);
+        if (!ops_legacy) {
+            q21_residual_gate_u4_sol_kernel<<<dim3(static_cast<unsigned>((kDim / 8 + 255) / 256), static_cast<unsigned>(M)), 256, 0, s>>>(
+                xw, z->d_attn, z->d_mod, grp_thresh, grp_base, 3 * kDim,
+                static_cast<int>(M), kDim);
+        } else {
+            q21_residual_gate<<<(M * kDim + 255) / 256, 256, 0, s>>>(xw, z->d_attn, z->d_mod,
+                                                                      grp_thresh, grp_base,
+                                                                      3 * kDim,
+                                                                      static_cast<int>(M), kDim);
+        }
 
         /* ---- FD-Q21-W5c: per-EVEN-block FunControlNet residual injection ----
          * Snapshot xw -> d_hook_x_inout (F32), let the hook add residuals in place, then convert
@@ -1876,9 +2298,15 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
     e = lin_bf(z, z->norm_out_lin, z->d_temb_silu, z->d_nrm_out_scale, 1, s);
     if (e != cudaSuccess) return map_cuda(e);
     const __nv_bfloat16* tgt = use_hit ? z->d_x_tmp : xw + static_cast<long>(L.prefix_len) * kDim;
-    q21_ln_mod<<<static_cast<int>(hw), 256, 0, s>>>(tgt, z->d_ln, nullptr,
-                                                     0 /*thresh*/, 0 /*row_base*/, 0 /*field_off*/, 1 /*shared*/,
-                                                     z->d_nrm_out_scale, kDim);
+    if (!ops_legacy) {
+        q21_ln_mod_u4_sol_kernel<<<static_cast<int>(hw), 256, 0, s>>>(tgt, z->d_ln, nullptr,
+                                                                      0 /*thresh*/, 0 /*row_base*/, 0 /*field_off*/, 1 /*shared*/, 
+                                                                      z->d_nrm_out_scale, kDim);
+    } else {
+        q21_ln_mod<<<static_cast<int>(hw), 256, 0, s>>>(tgt, z->d_ln, nullptr,
+                                                         0 /*thresh*/, 0 /*row_base*/, 0 /*field_off*/, 1 /*shared*/,
+                                                         z->d_nrm_out_scale, kDim);
+    }
     e = lin_bf(z, z->proj_out, z->d_ln, z->d_proj_t, hw, s);
     if (e != cudaSuccess) return map_cuda(e);
     q21_transpose_chw<<<(hw * 64 + 255) / 256, 256, 0, s>>>(z->d_proj_t, out_vel,
