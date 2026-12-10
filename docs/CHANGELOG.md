@@ -2,6 +2,14 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W31q — Speed-of-Light Samplers: FC-Edit Chain & Guidance / vel_to_x0 (HEAD `16efee4`)
+
+### Added
+- **FD-W31q (`16efee4`) — Speed-of-Light Samplers: FC-Edit Chain & Guidance / vel_to_x0:** `cuda/src/fdit_samplers.cu` + `cuda/tests/test_samplers_sol.cpp` — adds file-scope `static __global__` SoL kernels with Public C ABI unchanged (exact **29** `FDIT_API` exports / **55** total global `T` symbols, **388/388** in rebuilt `libferrite_dit.so`, zero ABI or scratch changes, dynamic per-call `FDIT_SAMPLERS_LEGACY=1` opt-out): pure-FP32 `fcedit_prep_sol_kernel`, 4-row shared-trig symmetry-folded `fcedit_row_dct_sol_kernel`, fused coalesced bank-conflict-free tiled `fcedit_col_dct_wiener_idct_sol_kernel<32|16>` (row-warp `__shfl_sync` trig broadcast, overflow-free FP32 log-ratio Wiener + exact FP64 underflow boundary), single-pass FP32 `fcedit_gate_update_sol_kernel` (near-collinear cancellation guard); flat 40-reg `__launch_bounds__(256, 6)` FP32-chunked->FP64 `gd_cfg_zero_reduce1_sol_kernel` & `gd_apg_reduce1_sol_kernel<true>` (NaN-safe `!(fabsf(...) <= 1e16f)` guard, zero `__ldg` on mutable `mom`), 24-reg `gd_apg_apply_sol_kernel<true>` (skips `vu` load when momentum active), and 2-elem `uint32_t` `__bfloat1622float2` BF16 `smp_vel_to_x0_sol_kernel` — **0 B** stack/spills on BOTH `sm_80` and `sm_120`.
+
+### Verified
+- FD-W31q live-verified on RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2): all **4** golden suites PASS (SoL & Legacy) — `test_fcedit` **4,216/4,216** (**0.159 vs 0.397 ms** = **2.50×**), `test_samplers` **21,400/21,400**, `test_decflow` **200/200**, `test_e1v2c_lanpaint` **1,032/1,032**; `cuda/tests/test_samplers_sol`: **6,313,700/6,313,700** PASS (CUDA Graph 5x poisoned replay 0-ULP, **0 B** VRAM leak across 3 cycles); interleaved ABBA (0 regressions across all **8** configs): fcedit 16x64x64 **0.3926 -> 0.1586 ms** (**2.476×**), 32x128x128 **2.8119 -> 1.1163 ms** (**2.519×**), 16x256x256 **5.6429 -> 2.3922 ms** (**2.359×**); apg (mom) 16M **1.3375 -> 1.3084 ms** (**1.022×**), apg (no-mom) 16M **1.1015 -> 1.1012 ms** (**1.000×**); cfg_zero* 16M **0.8838 -> 0.8861 ms** (**0.997×**, 361 GB/s roofline); vel_to_x0 BF16 16M **0.4305 -> 0.4255 ms** (**1.012×**), vel_to_x0 FP32 16M **0.5085 -> 0.5086 ms** (**1.000×**, 378 GB/s roofline).
+
 ## Wave FD-W31p — Speed-of-Light Edit Ops (HEAD `5af4233`)
 
 ### Added
