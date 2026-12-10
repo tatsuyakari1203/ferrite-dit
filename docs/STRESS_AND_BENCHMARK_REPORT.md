@@ -258,6 +258,30 @@ Final state: Public C ABI unchanged by this wave — exact **3/3** C ABI exports
 
 ---
 
+## Wave FD-W31v Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `c1c6591`)
+
+Qwen3-VL Text Encoder Pure-PTX BF16 Tensor-Core GEMM + FlashAttention-2 (internal static `__global__` SoL kernels: pure-PTX BF16 `mma.sync.aligned.m16n8k16` GEMM `qv_gemm_bf16_64x128_sol_kernel` + small-M `qv_gemm_bf16_16x128_sol_kernel`, and FlashAttention-2 `qv_attn_fa2_sol_kernel` for both `D=128` LLM GQA and `D=72` ViT bidirectional attention; exact **5/5** C ABI exports, dynamic per-call `FDIT_QWEN3VL_TE_LEGACY=1` opt-out) — verified with golden `test_qwen3vl_te` PASS (SoL & Legacy) + `test_qwen3vl_te_sol` ALL PASS and **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W31v (`c1c6591`) | Qwen3-VL Text Encoder Pure-PTX BF16 Tensor-Core GEMM + FlashAttention-2 (`cuda/src/fdit_qwen3vl_te.cu`, `cuda/tests/test_qwen3vl_te_sol.cpp`) | Pure-PTX BF16 `mma.sync.aligned.m16n8k16` GEMM `qv_gemm_bf16_64x128_sol_kernel` + small-M `qv_gemm_bf16_16x128_sol_kernel`, and FlashAttention-2 `qv_attn_fa2_sol_kernel` for both `D=128` LLM GQA and `D=72` ViT bidirectional attention; exact **5/5** C ABI exports (**388/388** total `libferrite_dit.so`), dynamic per-call `FDIT_QWEN3VL_TE_LEGACY=1` opt-out; **0 B** spills on BOTH `sm_80` and `sm_120`, `sm<80` scalar fallback |
+
+Final state: Public C ABI unchanged by this wave — exact **5/5** C ABI exports, **388/388** dynamic exports in rebuilt `libferrite_dit.so`; live RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2) verification with Qwen3-VL-8B INT8-ConvRot: golden `test_qwen3vl_te` PASS (SoL & Legacy); `test_qwen3vl_te_sol` ALL PASS (`text S=16` cos=**0.999947**, `text S=128` cos=**0.999985**, `vision+text keep=0` cos=**0.999958**, `keep=1` 63-layer cos=**0.996893**, **0 B** VRAM leak x3); interleaved ABBA `text S=128` **1981.8 -> 1175.8 ms** (**1.685×**) incl. 8.8 GB H2D streaming, `vision 128x128 + text` **1528.1 -> 1355.5 ms** (**1.127×**), `vision 256x256 + text` **2052.5 -> 1361.1 ms** (**1.508×**; **+5.6 ms** vs **+524.4 ms** legacy).
+
+---
+
+## Wave FD-W31w Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `6eb38dc`)
+
+Qwen-Image-2.1 FunControlNet Pure-PTX TF32 Tensor-Core FlashAttention-2 & Fused Control Path (internal static `__global__` SoL kernels: pure-PTX TF32 `mma.sync.aligned.m16n8k8` FlashAttention-2 `k_attention_tf32_fa2_sol`, TF32 `control_img_in` `k_gemm_bias_tf32_sol` + small-M, 1-pass SMEM LayerNorm+modulate `k_ln_modulate_sol`, and `float4` elementwise `k_swiglu_sol` / `k_gate_tanh_add_sol` / `k_scaled_add_sol`; exact **6/6** C ABI exports, dynamic per-call `FDIT_QWEN21_FUN_CTRL_LEGACY=1` opt-out) — verified with golden `test_qwen21_fun_ctrl` **13,005/13,005** PASS (SoL & Legacy) + `test_qwen21_fun_ctrl_sol` **588/588** PASS and **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W31w (`6eb38dc`) | Qwen-Image-2.1 FunControlNet Pure-PTX TF32 Tensor-Core FlashAttention-2 & Fused Control Path (`cuda/src/fdit_qwen21_fun_ctrl.cu`, `cuda/tests/test_qwen21_fun_ctrl_sol.cpp`) | Pure-PTX TF32 `mma.sync.aligned.m16n8k8` FlashAttention-2 `k_attention_tf32_fa2_sol` (eliminating the 32-head sequential loop & `O(T^2)` `scores_row` DRAM storm), TF32 `control_img_in` (`k_gemm_bias_tf32_sol` + small-M variant), 1-pass SMEM LayerNorm+modulate (`k_ln_modulate_sol`), and `float4` elementwise (`k_swiglu_sol`, `k_gate_tanh_add_sol`, `k_scaled_add_sol`); exact **6/6** C ABI exports (**388/388** total `libferrite_dit.so`), dynamic per-call `FDIT_QWEN21_FUN_CTRL_LEGACY=1` opt-out; **0 B** spills on BOTH `sm_80` and `sm_120`, `sm<80` fallback |
+
+Final state: Public C ABI unchanged by this wave — exact **6/6** C ABI exports, **388/388** dynamic exports in rebuilt `libferrite_dit.so`; live RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2) verification with Qwen-Image-2.1 FunControlNet Union INT8-ConvRot: golden `test_qwen21_fun_ctrl` **13,005/13,005** PASS (SoL & Legacy); `test_qwen21_fun_ctrl_sol` **588/588** PASS (single-block cos=**0.9999973–0.9999995**, 16-block cos=**0.9999540–0.9999889**, prefix-mutation invariance 0-bit-diff, **0 B** VRAM leak x3); interleaved ABBA across 16 blocks: `T=256` streaming **567.0 -> 553.3 ms** (**1.025×**), `T=1024` streaming **908.5 -> 701.3 ms** (**1.295×**), `T=1024` resident **379.5 -> 172.5 ms** (**2.200×**), `T=2048` resident **1184.5 -> 449.0 ms** (**2.638×**).
+
+---
+
 ## Wave FD-W31t Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `c8a4219`)
 
 Qwen-Image-2.1 64-Ch 16x RGBA WanVAE Pure-PTX TF32 Tensor-Core SGEMM (internal static `__global__` `qv_sgemm_tf32_sol_kernel<opA,opB>` via inline-PTX `cvt.rna.tf32.f32` + `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32`, 64x128 tile, 256 threads / 8 warps, bank-conflict-free double-buffered `As[2][16][72]` + `Bs[2][16][136]`, safe `Cc==resid` aliasing; exact **5-symbol** C ABI preserved, dynamic per-call `FDIT_QWEN21_VAE_FP32=1` opt-out alongside `FDIT_QWEN21_VAE_LEGACY=1`) — verified with golden `test_qwen21_vae` **5/5** PASS + `test_qwen21_vae_sol` **6/6** PASS under FP32=1 + `test_qwen21_vae_tf32` **6/6** PASS and **0 B** VRAM leak:
