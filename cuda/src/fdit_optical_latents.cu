@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <new>
 #include <vector>
@@ -1359,6 +1360,580 @@ __global__ void concept_fuse_face_masks_kernel(
 
 } /* anonymous namespace */
 
+/* ============================================================================
+ * Wave FD-W31o — Speed-of-Light fused paths (file-scope static => ZERO extra
+ * global T symbols; TOTAL GLOBAL T stays EXACTLY 55, FDIT_API stays EXACTLY 12).
+ * Dynamic per-call rollback: FDIT_OPTICAL_LATENTS_LEGACY=1 routes the three
+ * affected APIs to the verbatim legacy kernels for honest interleaved ABBA.
+ * ==========================================================================*/
+
+static bool ol_use_legacy() {
+    const char* v = std::getenv("FDIT_OPTICAL_LATENTS_LEGACY");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+/* Inclusive prefix scan of 4 PURE-FP32 channels over 256 threads -> exclusive-shifted
+ * [257] SMEM arrays (s[k] = sum of v[0..k-1]). ZERO double on device (Blackwell sm_120
+ * FP64 is 1/64-rate). Hostile |v| > 32 tiles are handled by the caller via direct SMEM
+ * window sums instead of this scan. */
+static __device__ __forceinline__ void sol_scan4(
+    float* __restrict__ sI, float* __restrict__ sp,
+    float* __restrict__ sII, float* __restrict__ sIp,
+    float vI, float vp, float vII, float vIp, int tid)
+{
+    __shared__ float wtot[4][8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const float tI  = __shfl_up_sync(0xFFFFFFFFu, vI,  off);
+        const float tp  = __shfl_up_sync(0xFFFFFFFFu, vp,  off);
+        const float tII = __shfl_up_sync(0xFFFFFFFFu, vII, off);
+        const float tIp = __shfl_up_sync(0xFFFFFFFFu, vIp, off);
+        if (lane >= off) { vI += tI; vp += tp; vII += tII; vIp += tIp; }
+    }
+    if (lane == 31) { wtot[0][warp] = vI; wtot[1][warp] = vp; wtot[2][warp] = vII; wtot[3][warp] = vIp; }
+    __syncthreads();
+    if (warp == 0 && lane < 8) {
+        float aI = wtot[0][lane], ap = wtot[1][lane], aII = wtot[2][lane], aIp = wtot[3][lane];
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const float tI  = __shfl_up_sync(0x000000FFu, aI,  off);
+            const float tp  = __shfl_up_sync(0x000000FFu, ap,  off);
+            const float tII = __shfl_up_sync(0x000000FFu, aII, off);
+            const float tIp = __shfl_up_sync(0x000000FFu, aIp, off);
+            if (lane >= off) { aI += tI; ap += tp; aII += tII; aIp += tIp; }
+        }
+        wtot[0][lane] = aI; wtot[1][lane] = ap; wtot[2][lane] = aII; wtot[3][lane] = aIp;
+    }
+    __syncthreads();
+    const float oI  = (warp > 0) ? wtot[0][warp - 1] : 0.0f;
+    const float op  = (warp > 0) ? wtot[1][warp - 1] : 0.0f;
+    const float oII = (warp > 0) ? wtot[2][warp - 1] : 0.0f;
+    const float oIp = (warp > 0) ? wtot[3][warp - 1] : 0.0f;
+    sI[tid + 1]  = vI + oI;
+    sp[tid + 1]  = vp + op;
+    sII[tid + 1] = vII + oII;
+    sIp[tid + 1] = vIp + oIp;
+    if (tid == 0) { sI[0] = 0.0f; sp[0] = 0.0f; sII[0] = 0.0f; sIp[0] = 0.0f; }
+    __syncthreads(); /* caller reads cross-warp sI/sp/sII/sIp slots -> no RAW race */
+}
+
+/* Same scan for the 2-channel (a, b) horizontal pass (pure FP32). */
+static __device__ __forceinline__ void sol_scan2(
+    float* __restrict__ sa, float* __restrict__ sb,
+    float va, float vb, int tid)
+{
+    __shared__ float wtot[2][8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const float ta = __shfl_up_sync(0xFFFFFFFFu, va, off);
+        const float tb = __shfl_up_sync(0xFFFFFFFFu, vb, off);
+        if (lane >= off) { va += ta; vb += tb; }
+    }
+    if (lane == 31) { wtot[0][warp] = va; wtot[1][warp] = vb; }
+    __syncthreads();
+    if (warp == 0 && lane < 8) {
+        float aa = wtot[0][lane], ab = wtot[1][lane];
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const float ta = __shfl_up_sync(0x000000FFu, aa, off);
+            const float tb = __shfl_up_sync(0x000000FFu, ab, off);
+            if (lane >= off) { aa += ta; ab += tb; }
+        }
+        wtot[0][lane] = aa; wtot[1][lane] = ab;
+    }
+    __syncthreads();
+    const float oa = (warp > 0) ? wtot[0][warp - 1] : 0.0f;
+    const float ob = (warp > 0) ? wtot[1][warp - 1] : 0.0f;
+    sa[tid + 1] = va + oa;
+    sb[tid + 1] = vb + ob;
+    if (tid == 0) { sa[0] = 0.0f; sb[0] = 0.0f; }
+    __syncthreads(); /* caller reads cross-warp sa/sb slots -> no RAW race */
+}
+
+/* SoL Kernel 1: guided_prep_Ip_kernel + 4 horizontal box blurs (5 launches -> 1).
+ * grid dim3((ow+127)/128, oh), block dim3(256,1). CTA covers TILE_W=128 output cols
+ * on row y with haloed window [x0-rad .. x0+127+rad], L = 128+2*rad <= 256 (1-to-1 tid).
+ * Writes full-res luminance plane I_out plus the 4 horizontally-blurred moments. */
+static __global__ void guided_prep_h4_sol_kernel(
+    const float* __restrict__ low_m, int32_t lw, int32_t lh,
+    const float* __restrict__ rgb, int32_t ow, int32_t oh, int32_t rad,
+    float* __restrict__ I_out, float* __restrict__ hI, float* __restrict__ hp,
+    float* __restrict__ hII, float* __restrict__ hIp)
+{
+    const int32_t y   = static_cast<int32_t>(blockIdx.y);
+    const int32_t x0  = static_cast<int32_t>(blockIdx.x) * 128;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t L   = 128 + 2 * rad;              /* <= 256 since rad <= kMaxGuidedRad */
+    const int32_t xx  = x0 - rad + tid;
+
+    /* Row-invariant vertical bilinear coordinates (identical math to guided_prep_Ip_kernel). */
+    const float   fy   = (static_cast<float>(y) + 0.5f) *
+                         (static_cast<float>(lh) / static_cast<float>(oh)) - 0.5f;
+    const int32_t yfi  = static_cast<int32_t>(floorf(fy));
+    const float   ty   = fy - static_cast<float>(yfi);
+    const int32_t iy0  = max(0, min(lh - 1, yfi));
+    const int32_t iy1  = max(0, min(lh - 1, yfi + 1));
+    const float   sx   = static_cast<float>(lw) / static_cast<float>(ow);
+
+    float vI = 0.0f, vp = 0.0f, vII = 0.0f, vIp = 0.0f;
+    if (tid < L && xx >= 0 && xx < ow) {
+        const int64_t o = (static_cast<int64_t>(y) * ow + xx) * 3LL;
+        const float lum = finite_or_zero(0.2126f * finite_or_zero(rgb[o])
+                                       + 0.7152f * finite_or_zero(rgb[o + 1])
+                                       + 0.0722f * finite_or_zero(rgb[o + 2]));
+        const float   fx   = (static_cast<float>(xx) + 0.5f) * sx - 0.5f;
+        const int32_t xfi  = static_cast<int32_t>(floorf(fx));
+        const float   tx   = fx - static_cast<float>(xfi);
+        const int32_t ix0  = max(0, min(lw - 1, xfi));
+        const int32_t ix1  = max(0, min(lw - 1, xfi + 1));
+        const float m00 = clamp01_safe(low_m[static_cast<int64_t>(iy0) * lw + ix0]);
+        const float m10 = clamp01_safe(low_m[static_cast<int64_t>(iy0) * lw + ix1]);
+        const float m01 = clamp01_safe(low_m[static_cast<int64_t>(iy1) * lw + ix0]);
+        const float m11 = clamp01_safe(low_m[static_cast<int64_t>(iy1) * lw + ix1]);
+        const float p = (1.0f - ty) * ((1.0f - tx) * m00 + tx * m10)
+                      +         ty  * ((1.0f - tx) * m01 + tx * m11);
+        if (xx >= x0 && xx < x0 + 128 && xx < ow) {
+            I_out[static_cast<int64_t>(y) * ow + xx] = lum;
+        }
+        vI = lum; vp = p; vII = lum * lum; vIp = lum * p;
+    }
+
+    __shared__ float sI[257], sp[257], sII[257], sIp[257];   /* 4,144 B + 128 B warp totals */
+    /* Hostile guard: ANY pixel with |v| > 32 in the tile -> prefix-scan cancellation could
+     * exceed the 2e-5 parity budget on pure FP32; fall back to direct SMEM window sums. */
+    const bool hostile4 = __syncthreads_or(
+        fabsf(vI) > 32.0f || fabsf(vp) > 32.0f || fabsf(vII) > 32.0f || fabsf(vIp) > 32.0f);
+    if (!hostile4) {
+        sol_scan4(sI, sp, sII, sIp, vI, vp, vII, vIp, tid);
+        if (tid < 128) {
+            const int32_t x = x0 + tid;
+            if (x < ow) {
+                const int32_t lo = max(0, x - rad);
+                const int32_t hi = min(ow - 1, x + rad);
+                const int32_t l_lo = lo - (x0 - rad);   /* strictly in [0, L-1] */
+                const int32_t l_hi = hi - (x0 - rad);
+                const float cnt = static_cast<float>(hi - lo + 1);
+                const int64_t idx = static_cast<int64_t>(y) * ow + x;
+                hI[idx]  = (sI[l_hi + 1]  - sI[l_lo])  / cnt;   /* exact FP32 div parity vs legacy */
+                hp[idx]  = (sp[l_hi + 1]  - sp[l_lo])  / cnt;
+                hII[idx] = (sII[l_hi + 1] - sII[l_lo]) / cnt;
+                hIp[idx] = (sIp[l_hi + 1] - sIp[l_lo]) / cnt;
+            }
+        }
+    } else {
+        /* Hostile tile: raw values straight into SMEM, each output col sums its exact
+         * clamped window directly (no prefix cancellation). */
+        __shared__ float rI[256], rp[256], rII[256], rIp[256];
+        if (tid < L) { rI[tid] = vI; rp[tid] = vp; rII[tid] = vII; rIp[tid] = vIp; }
+        __syncthreads();
+        if (tid < 128) {
+            const int32_t x = x0 + tid;
+            if (x < ow) {
+                const int32_t lo = max(0, x - rad);
+                const int32_t hi = min(ow - 1, x + rad);
+                const int32_t l_lo = lo - (x0 - rad);
+                const int32_t l_hi = hi - (x0 - rad);
+                float aI = 0.0f, ap = 0.0f, aII = 0.0f, aIp = 0.0f;
+                for (int32_t k = l_lo; k <= l_hi; ++k) { aI += rI[k]; ap += rp[k]; aII += rII[k]; aIp += rIp[k]; }
+                const float cnt = static_cast<float>(hi - lo + 1);
+                const int64_t idx = static_cast<int64_t>(y) * ow + x;
+                hI[idx]  = aI / cnt;   /* exact FP32 div parity vs legacy */
+                hp[idx]  = ap / cnt;
+                hII[idx] = aII / cnt;
+                hIp[idx] = aIp / cnt;
+            }
+        }
+    }
+}
+
+/* SoL Kernel 2: 4 vertical box blurs + guided_ab_kernel (5 launches -> 1).
+ * grid dim3((ow+63)/64, ceil(oh/strip_h)), block dim3(64,1). Each thread owns one
+ * column over a host-chosen STRIP_H-row strip (32 for small/low-radius images to fill
+ * all SMs with more CTAs; 128 otherwise) with 4 PURE-FP32 running sums; whenever a row
+ * with |val| > 32 enters/leaves the window the column window is re-summed exactly
+ * (zero drift on hostile inputs, zero double on device). */
+static __global__ void guided_v4_ab_sol_kernel(
+    const float* __restrict__ hI, const float* __restrict__ hp,
+    const float* __restrict__ hII, const float* __restrict__ hIp,
+    float* __restrict__ a_out, float* __restrict__ b_out,
+    int32_t ow, int32_t oh, int32_t rad, float eps, int32_t strip_h)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * 64 + static_cast<int32_t>(threadIdx.x);
+    if (x >= ow) return;
+    const int32_t y0    = static_cast<int32_t>(blockIdx.y) * strip_h;
+    const int32_t y_end = min(oh, y0 + strip_h);
+
+    float sI = 0.0f, sp = 0.0f, sII = 0.0f, sIp = 0.0f;
+    int32_t lo = max(0, y0 - rad);
+    int32_t hi = min(oh - 1, y0 + rad);
+    bool resum = false;
+    for (int32_t yy = lo; yy <= hi; ++yy) {
+        const int64_t r = static_cast<int64_t>(yy) * ow + x;
+        const float qI = hI[r], qp = hp[r], qII = hII[r], qIp = hIp[r];
+        if (fabsf(qI) > 32.0f || fabsf(qp) > 32.0f || fabsf(qII) > 32.0f || fabsf(qIp) > 32.0f) resum = true;
+        sI += qI; sp += qp; sII += qII; sIp += qIp;
+    }
+    for (int32_t y = y0; y < y_end; ++y) {
+        if (y > y0) {
+            const int32_t lo2 = max(0, y - rad);
+            const int32_t hi2 = min(oh - 1, y + rad);
+            while (hi < hi2) {
+                ++hi;
+                const int64_t r = static_cast<int64_t>(hi) * ow + x;
+                const float qI = hI[r], qp = hp[r], qII = hII[r], qIp = hIp[r];
+                if (fabsf(qI) > 32.0f || fabsf(qp) > 32.0f || fabsf(qII) > 32.0f || fabsf(qIp) > 32.0f) resum = true;
+                sI += qI; sp += qp; sII += qII; sIp += qIp;
+            }
+            while (lo < lo2) {
+                const int64_t r = static_cast<int64_t>(lo) * ow + x;
+                const float qI = hI[r], qp = hp[r], qII = hII[r], qIp = hIp[r];
+                if (fabsf(qI) > 32.0f || fabsf(qp) > 32.0f || fabsf(qII) > 32.0f || fabsf(qIp) > 32.0f) resum = true;
+                sI -= qI; sp -= qp; sII -= qII; sIp -= qIp;
+                ++lo;
+            }
+            if (resum) { /* exact re-sum of the current window kills all drift */
+                sI = 0.0f; sp = 0.0f; sII = 0.0f; sIp = 0.0f;
+                for (int32_t yy = lo; yy <= hi; ++yy) {
+                    const int64_t r = static_cast<int64_t>(yy) * ow + x;
+                    sI += hI[r]; sp += hp[r]; sII += hII[r]; sIp += hIp[r];
+                }
+                resum = false;
+            }
+        }
+        const float cnt = static_cast<float>(hi - lo + 1);   /* exact FP32 div parity vs legacy */
+        const float mi   = sI / cnt;
+        const float m_p  = sp / cnt;
+        const float mII  = sII / cnt;
+        const float mIp  = sIp / cnt;
+        const float var_i  = fmaxf(mII - mi * mi, 0.0f);
+        const float cov_ip = mIp - mi * m_p;
+        const float a = finite_or_zero(cov_ip / (var_i + eps));
+        const float b = finite_or_zero(m_p - a * mi);
+        const int64_t idx = static_cast<int64_t>(y) * ow + x;
+        a_out[idx] = a;
+        b_out[idx] = b;
+    }
+}
+
+/* SoL Kernel 3: 2 horizontal box blurs of (a, b) (2 launches -> 1). */
+static __global__ void guided_h2_ab_sol_kernel(
+    const float* __restrict__ a_in, const float* __restrict__ b_in,
+    float* __restrict__ ha, float* __restrict__ hb,
+    int32_t ow, int32_t oh, int32_t rad)
+{
+    const int32_t y   = static_cast<int32_t>(blockIdx.y);
+    const int32_t x0  = static_cast<int32_t>(blockIdx.x) * 128;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t L   = 128 + 2 * rad;
+    const int32_t xx  = x0 - rad + tid;
+
+    float va = 0.0f, vb = 0.0f;
+    if (tid < L && xx >= 0 && xx < ow) {
+        const int64_t idx = static_cast<int64_t>(y) * ow + xx;
+        va = a_in[idx];
+        vb = b_in[idx];
+    }
+
+    __shared__ float sa[257], sb[257];   /* 2,072 B + 64 B warp totals */
+    /* Hostile guard: ANY pixel with |v| > 32 in the tile -> direct SMEM window sums. */
+    const bool hostile2 = __syncthreads_or(fabsf(va) > 32.0f || fabsf(vb) > 32.0f);
+    if (!hostile2) {
+        sol_scan2(sa, sb, va, vb, tid);
+        if (tid < 128) {
+            const int32_t x = x0 + tid;
+            if (x < ow) {
+                const int32_t lo = max(0, x - rad);
+                const int32_t hi = min(ow - 1, x + rad);
+                const int32_t l_lo = lo - (x0 - rad);
+                const int32_t l_hi = hi - (x0 - rad);
+                const float cnt = static_cast<float>(hi - lo + 1);
+                const int64_t idx = static_cast<int64_t>(y) * ow + x;
+                ha[idx] = (sa[l_hi + 1] - sa[l_lo]) / cnt;   /* exact FP32 div parity vs legacy */
+                hb[idx] = (sb[l_hi + 1] - sb[l_lo]) / cnt;
+            }
+        }
+    } else {
+        __shared__ float ra[256], rb[256];
+        if (tid < L) { ra[tid] = va; rb[tid] = vb; }
+        __syncthreads();
+        if (tid < 128) {
+            const int32_t x = x0 + tid;
+            if (x < ow) {
+                const int32_t lo = max(0, x - rad);
+                const int32_t hi = min(ow - 1, x + rad);
+                const int32_t l_lo = lo - (x0 - rad);
+                const int32_t l_hi = hi - (x0 - rad);
+                float aa = 0.0f, ab = 0.0f;
+                for (int32_t k = l_lo; k <= l_hi; ++k) { aa += ra[k]; ab += rb[k]; }
+                const float cnt = static_cast<float>(hi - lo + 1);
+                const int64_t idx = static_cast<int64_t>(y) * ow + x;
+                ha[idx] = aa / cnt;   /* exact FP32 div parity vs legacy */
+                hb[idx] = ab / cnt;
+            }
+        }
+    }
+}
+
+/* SoL Kernel 4: 2 vertical box blurs + guided_apply_kernel (3 launches -> 1),
+ * fusing clamp01(fma(ma, I, mb)) directly in registers. Same host-chosen strip_h as
+ * kernel 2 (grid dim3((ow+63)/64, ceil(oh/strip_h)), block dim3(64,1)). */
+static __global__ void guided_v2_apply_sol_kernel(
+    const float* __restrict__ ha, const float* __restrict__ hb,
+    const float* __restrict__ I_in, float* __restrict__ out_m,
+    int32_t ow, int32_t oh, int32_t rad, int32_t strip_h)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * 64 + static_cast<int32_t>(threadIdx.x);
+    if (x >= ow) return;
+    const int32_t y0    = static_cast<int32_t>(blockIdx.y) * strip_h;
+    const int32_t y_end = min(oh, y0 + strip_h);
+
+    float sa = 0.0f, sb = 0.0f;
+    int32_t lo = max(0, y0 - rad);
+    int32_t hi = min(oh - 1, y0 + rad);
+    bool resum = false;
+    for (int32_t yy = lo; yy <= hi; ++yy) {
+        const int64_t r = static_cast<int64_t>(yy) * ow + x;
+        const float qa = ha[r], qb = hb[r];
+        if (fabsf(qa) > 32.0f || fabsf(qb) > 32.0f) resum = true;
+        sa += qa; sb += qb;
+    }
+    for (int32_t y = y0; y < y_end; ++y) {
+        if (y > y0) {
+            const int32_t lo2 = max(0, y - rad);
+            const int32_t hi2 = min(oh - 1, y + rad);
+            while (hi < hi2) {
+                ++hi;
+                const int64_t r = static_cast<int64_t>(hi) * ow + x;
+                const float qa = ha[r], qb = hb[r];
+                if (fabsf(qa) > 32.0f || fabsf(qb) > 32.0f) resum = true;
+                sa += qa; sb += qb;
+            }
+            while (lo < lo2) {
+                const int64_t r = static_cast<int64_t>(lo) * ow + x;
+                const float qa = ha[r], qb = hb[r];
+                if (fabsf(qa) > 32.0f || fabsf(qb) > 32.0f) resum = true;
+                sa -= qa; sb -= qb;
+                ++lo;
+            }
+            if (resum) { /* exact re-sum of the current window kills all drift */
+                sa = 0.0f; sb = 0.0f;
+                for (int32_t yy = lo; yy <= hi; ++yy) {
+                    const int64_t r = static_cast<int64_t>(yy) * ow + x;
+                    sa += ha[r]; sb += hb[r];
+                }
+                resum = false;
+            }
+        }
+        const float cnt = static_cast<float>(hi - lo + 1);   /* exact FP32 div parity vs legacy */
+        const float ma = sa / cnt;
+        const float mb = sb / cnt;
+        const int64_t idx = static_cast<int64_t>(y) * ow + x;
+        out_m[idx] = clamp01_safe(fmaf(ma, I_in[idx], mb));
+    }
+}
+
+/* SoL vectorized mask fusion: PURE float4 fast path (host checks 16B alignment on every
+ * non-null pointer and launches a grid sized for ceil(n_px/4) quads; NO in-kernel branch).
+ * Scalar tail kernel handles i in [4*floor(n_px/4), n_px); scalar fallback kernel when any
+ * pointer is only 4-byte aligned. Exact 0-ULP parity with legacy. */
+static __global__ void concept_fuse_face_masks_sol_kernel(
+    const float* face_skin,
+    const float* face_eyes,
+    const float* concept_face,
+    const float* concept_hair_eyes,
+    float* out_skin,
+    float* out_eyes_hair,
+    int64_t n_vec, float cw)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t q = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; q < n_vec; q += stride) {
+        const int64_t i = q << 2;
+        const float4 fs4 = face_skin         ? *reinterpret_cast<const float4*>(face_skin + i)
+                                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 fe4 = face_eyes         ? *reinterpret_cast<const float4*>(face_eyes + i)
+                                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 cf4 = concept_face      ? *reinterpret_cast<const float4*>(concept_face + i)
+                                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 ch4 = concept_hair_eyes ? *reinterpret_cast<const float4*>(concept_hair_eyes + i)
+                                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 os4, oe4;
+            os4.x = clamp01_safe(fmaxf(clamp01_safe(fs4.x), cw * clamp01_safe(cf4.x) * (1.0f - clamp01_safe(fe4.x))));
+            os4.y = clamp01_safe(fmaxf(clamp01_safe(fs4.y), cw * clamp01_safe(cf4.y) * (1.0f - clamp01_safe(fe4.y))));
+            os4.z = clamp01_safe(fmaxf(clamp01_safe(fs4.z), cw * clamp01_safe(cf4.z) * (1.0f - clamp01_safe(fe4.z))));
+            os4.w = clamp01_safe(fmaxf(clamp01_safe(fs4.w), cw * clamp01_safe(cf4.w) * (1.0f - clamp01_safe(fe4.w))));
+            oe4.x = clamp01_safe(fmaxf(clamp01_safe(fe4.x), clamp01_safe(ch4.x)));
+            oe4.y = clamp01_safe(fmaxf(clamp01_safe(fe4.y), clamp01_safe(ch4.y)));
+            oe4.z = clamp01_safe(fmaxf(clamp01_safe(fe4.z), clamp01_safe(ch4.z)));
+            oe4.w = clamp01_safe(fmaxf(clamp01_safe(fe4.w), clamp01_safe(ch4.w)));
+        if (out_skin)      *reinterpret_cast<float4*>(out_skin + i)      = os4;
+        if (out_eyes_hair) *reinterpret_cast<float4*>(out_eyes_hair + i) = oe4;
+    }
+}
+
+/* Scalar tail for the fused vector path: elements [4*n_vec, n_px). */
+static __global__ void concept_fuse_face_masks_sol_tail_kernel(
+    const float* face_skin,
+    const float* face_eyes,
+    const float* concept_face,
+    const float* concept_hair_eyes,
+    float* out_skin,
+    float* out_eyes_hair,
+    int64_t tail_start, int64_t n_px, float cw)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = tail_start + static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n_px; i += stride) {
+        const float fs = face_skin         ? clamp01_safe(face_skin[i])         : 0.0f;
+        const float fe = face_eyes         ? clamp01_safe(face_eyes[i])         : 0.0f;
+        const float cf = concept_face      ? clamp01_safe(concept_face[i])      : 0.0f;
+        const float ch = concept_hair_eyes ? clamp01_safe(concept_hair_eyes[i]) : 0.0f;
+        if (out_skin)      out_skin[i]      = clamp01_safe(fmaxf(fs, cw * cf * (1.0f - fe)));
+        if (out_eyes_hair) out_eyes_hair[i] = clamp01_safe(fmaxf(fe, ch));
+    }
+}
+
+/* Full scalar fallback when any pointer is only 4-byte aligned. */
+static __global__ void concept_fuse_face_masks_sol_scalar_kernel(
+    const float* face_skin,
+    const float* face_eyes,
+    const float* concept_face,
+    const float* concept_hair_eyes,
+    float* out_skin,
+    float* out_eyes_hair,
+    int64_t n_px, float cw)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n_px; i += stride) {
+        const float fs = face_skin         ? clamp01_safe(face_skin[i])         : 0.0f;
+        const float fe = face_eyes         ? clamp01_safe(face_eyes[i])         : 0.0f;
+        const float cf = concept_face      ? clamp01_safe(concept_face[i])      : 0.0f;
+        const float ch = concept_hair_eyes ? clamp01_safe(concept_hair_eyes[i]) : 0.0f;
+        if (out_skin)      out_skin[i]      = clamp01_safe(fmaxf(fs, cw * cf * (1.0f - fe)));
+        if (out_eyes_hair) out_eyes_hair[i] = clamp01_safe(fmaxf(fe, ch));
+    }
+}
+
+/* SoL x0_hat FP32 velocity: PURE float4 fast path (host checks 16B alignment on all three
+ * pointers and launches a grid sized for ceil(n/4) quads; NO in-kernel branch).
+ * NB: z_t/out_x0 may alias exactly (in-place) -> NO __restrict__ on those two. */
+static __global__ void fk_x0_hat_sol_f32_kernel(
+    const float* z_t,
+    const float* __restrict__ vel,
+    float sigma_t,
+    float* out_x0,
+    int64_t n_vec)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t q = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; q < n_vec; q += stride) {
+        const int64_t i = q << 2;
+        const float4 z4 = *reinterpret_cast<const float4*>(z_t + i);
+        const float4 v4 = *reinterpret_cast<const float4*>(vel + i);
+        float4 o4;
+        o4.x = finite_or_zero(fmaf(-sigma_t, finite_or_zero(v4.x), finite_or_zero(z4.x)));
+        o4.y = finite_or_zero(fmaf(-sigma_t, finite_or_zero(v4.y), finite_or_zero(z4.y)));
+        o4.z = finite_or_zero(fmaf(-sigma_t, finite_or_zero(v4.z), finite_or_zero(z4.z)));
+        o4.w = finite_or_zero(fmaf(-sigma_t, finite_or_zero(v4.w), finite_or_zero(z4.w)));
+        *reinterpret_cast<float4*>(out_x0 + i) = o4;
+    }
+}
+
+/* Scalar tail for the FP32 vector path: elements [4*n_vec, n). */
+static __global__ void fk_x0_hat_sol_f32_tail_kernel(
+    const float* z_t,
+    const float* __restrict__ vel,
+    float sigma_t,
+    float* out_x0,
+    int64_t tail_start, int64_t n)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = tail_start + static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += stride) {
+        out_x0[i] = finite_or_zero(fmaf(-sigma_t, finite_or_zero(vel[i]), finite_or_zero(z_t[i])));
+    }
+}
+
+/* Full scalar fallback when any pointer is only 4-byte aligned. */
+static __global__ void fk_x0_hat_sol_f32_scalar_kernel(
+    const float* z_t,
+    const float* __restrict__ vel,
+    float sigma_t,
+    float* out_x0,
+    int64_t n)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        out_x0[i] = finite_or_zero(fmaf(-sigma_t, finite_or_zero(vel[i]), finite_or_zero(z_t[i])));
+    }
+}
+
+/* SoL x0_hat BF16 velocity: uint2 (2x packed BF16 pairs -> __bfloat1622float2 -> 4x F32)
+ * + float4 fast path; host checks alignment (z/out 16B, vel 8B for the uint2 load).
+ * Pure branch-free vector kernel; separate tail + scalar fallback kernels. */
+static __device__ __forceinline__ float sol_bf16_bits_to_f32(uint16_t x) {
+    __nv_bfloat16_raw br;
+    br.x = x;
+    const float v = __bfloat162float(__nv_bfloat16(br));
+    return isfinite(v) ? v : 0.0f;
+}
+
+static __global__ void fk_x0_hat_sol_bf16_kernel(
+    const float* z_t,
+    const uint16_t* __restrict__ vel,
+    float sigma_t,
+    float* out_x0,
+    int64_t n_vec)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t q = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; q < n_vec; q += stride) {
+        const int64_t i = q << 2;
+        const float4 z4 = *reinterpret_cast<const float4*>(z_t + i);
+        /* One uint2 carries elements [i..i+3] as two packed BF16 pairs (low half first
+         * on little-endian); __bfloat1622float2 expands each pair to 2x F32 in one op. */
+        const uint2 u2 = *reinterpret_cast<const uint2*>(vel + i);
+        const float2 va = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u2.x));
+        const float2 vb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u2.y));
+        float4 o4;
+        o4.x = finite_or_zero(fmaf(-sigma_t, finite_or_zero(va.x), finite_or_zero(z4.x)));
+        o4.y = finite_or_zero(fmaf(-sigma_t, finite_or_zero(va.y), finite_or_zero(z4.y)));
+        o4.z = finite_or_zero(fmaf(-sigma_t, finite_or_zero(vb.x), finite_or_zero(z4.z)));
+        o4.w = finite_or_zero(fmaf(-sigma_t, finite_or_zero(vb.y), finite_or_zero(z4.w)));
+        *reinterpret_cast<float4*>(out_x0 + i) = o4;
+    }
+}
+
+/* Scalar tail for the BF16 vector path: elements [4*n_vec, n). */
+static __global__ void fk_x0_hat_sol_bf16_tail_kernel(
+    const float* z_t,
+    const uint16_t* __restrict__ vel,
+    float sigma_t,
+    float* out_x0,
+    int64_t tail_start, int64_t n)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = tail_start + static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += stride) {
+        out_x0[i] = finite_or_zero(fmaf(-sigma_t, sol_bf16_bits_to_f32(vel[i]), finite_or_zero(z_t[i])));
+    }
+}
+
+/* Full scalar fallback when any pointer fails the alignment guard. */
+static __global__ void fk_x0_hat_sol_bf16_scalar_kernel(
+    const float* z_t,
+    const uint16_t* __restrict__ vel,
+    float sigma_t,
+    float* out_x0,
+    int64_t n)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        out_x0[i] = finite_or_zero(fmaf(-sigma_t, sol_bf16_bits_to_f32(vel[i]), finite_or_zero(z_t[i])));
+    }
+}
+
 extern "C" {
 
 FDIT_API void fdit_fk_default_config(FditFkConfig* out_cfg) {
@@ -1407,7 +1982,41 @@ FDIT_API int32_t fdit_fk_x0_hat_f32(
         !(vel_is_f32 && static_cast<const void*>(out_x0_f32) == vel_ptr)) return -2;
     try {
         const uint32_t g = static_cast<uint32_t>(std::min<int64_t>((n + 255LL) / 256LL, 65535LL));
-        if (vel_is_f32 != 0) {
+        if (!ol_use_legacy()) {
+            /* Host-side 16B alignment check -> branch-free vector kernel on a grid sized
+             * for ceil(n/4) quads (+ tiny tail kernel), or pure scalar fallback.
+             * n < 4 has zero quads -> gv would be 0 (invalid launch): use scalar path. */
+            const bool vec_ok = is_aligned(z_t_f32, 16u) && is_aligned(out_x0_f32, 16u) &&
+                                is_aligned(vel_ptr, vel_is_f32 ? 16u : 8u);
+            if (vec_ok && n >= 4) {
+                const int64_t n_vec = n >> 2;
+                const uint32_t gv = static_cast<uint32_t>(std::min<int64_t>((n_vec + 255LL) / 256LL, 65535LL));
+                if (vel_is_f32 != 0) {
+                    fk_x0_hat_sol_f32_kernel<<<gv, 256, 0, stream>>>(
+                        z_t_f32, static_cast<const float*>(vel_ptr), sigma_t, out_x0_f32, n_vec);
+                } else {
+                    fk_x0_hat_sol_bf16_kernel<<<gv, 256, 0, stream>>>(
+                        z_t_f32, static_cast<const uint16_t*>(vel_ptr), sigma_t, out_x0_f32, n_vec);
+                }
+                if ((n_vec << 2) < n) {
+                    if (vel_is_f32 != 0) {
+                        fk_x0_hat_sol_f32_tail_kernel<<<1, 32, 0, stream>>>(
+                            z_t_f32, static_cast<const float*>(vel_ptr), sigma_t, out_x0_f32,
+                            n_vec << 2, n);
+                    } else {
+                        fk_x0_hat_sol_bf16_tail_kernel<<<1, 32, 0, stream>>>(
+                            z_t_f32, static_cast<const uint16_t*>(vel_ptr), sigma_t, out_x0_f32,
+                            n_vec << 2, n);
+                    }
+                }
+            } else if (vel_is_f32 != 0) {
+                fk_x0_hat_sol_f32_scalar_kernel<<<g, 256, 0, stream>>>(
+                    z_t_f32, static_cast<const float*>(vel_ptr), sigma_t, out_x0_f32, n);
+            } else {
+                fk_x0_hat_sol_bf16_scalar_kernel<<<g, 256, 0, stream>>>(
+                    z_t_f32, static_cast<const uint16_t*>(vel_ptr), sigma_t, out_x0_f32, n);
+            }
+        } else if (vel_is_f32 != 0) {
             fk_x0_hat_kernel<true><<<g, 256, 0, stream>>>(z_t_f32, vel_ptr, sigma_t, out_x0_f32, n);
         } else {
             fk_x0_hat_kernel<false><<<g, 256, 0, stream>>>(z_t_f32, vel_ptr, sigma_t, out_x0_f32, n);
@@ -1984,22 +2593,44 @@ FDIT_API int32_t fdit_concept_guided_upsample_f32(
         const int64_t n_px = static_cast<int64_t>(out_w) * out_h;
         const uint32_t g1 = static_cast<uint32_t>(std::min<int64_t>((n_px + 255LL) / 256LL, 65535LL));
 
-        auto box_blur = [&](const float* src, float* dst) {
-            guided_box_sep_kernel<false><<<g2, b2, 0, stream>>>(src, ftmp, out_w, out_h, rad);
-            guided_box_sep_kernel<true><<<g2, b2, 0, stream>>>(ftmp, dst, out_w, out_h, rad);
-        };
+        if (ol_use_legacy()) {
+            auto box_blur = [&](const float* src, float* dst) {
+                guided_box_sep_kernel<false><<<g2, b2, 0, stream>>>(src, ftmp, out_w, out_h, rad);
+                guided_box_sep_kernel<true><<<g2, b2, 0, stream>>>(ftmp, dst, out_w, out_h, rad);
+            };
 
-        /* Use fa/fb briefly to store raw I*I and I*p before computing linear coeffs (a, b). */
-        guided_prep_Ip_kernel<<<g2, b2, 0, stream>>>(
-            low_mask_f32, low_w, low_h, guide_rgb_f32, out_w, out_h, fI, fp, fa, fb);
-        box_blur(fI, fmI);
-        box_blur(fp, fmp);
-        box_blur(fa, fmII);
-        box_blur(fb, fmIp);
-        guided_ab_kernel<<<g1, 256, 0, stream>>>(fmI, fmp, fmII, fmIp, fa, fb, n_px, e_eff);
-        box_blur(fa, fmI);  /* mean_a */
-        box_blur(fb, fmp);  /* mean_b */
-        guided_apply_kernel<<<g1, 256, 0, stream>>>(fmI, fmp, fI, out_mask_f32, n_px);
+            /* Use fa/fb briefly to store raw I*I and I*p before computing linear coeffs (a, b). */
+            guided_prep_Ip_kernel<<<g2, b2, 0, stream>>>(
+                low_mask_f32, low_w, low_h, guide_rgb_f32, out_w, out_h, fI, fp, fa, fb);
+            box_blur(fI, fmI);
+            box_blur(fp, fmp);
+            box_blur(fa, fmII);
+            box_blur(fb, fmIp);
+            guided_ab_kernel<<<g1, 256, 0, stream>>>(fmI, fmp, fmII, fmIp, fa, fb, n_px, e_eff);
+            box_blur(fa, fmI);  /* mean_a */
+            box_blur(fb, fmp);  /* mean_b */
+            guided_apply_kernel<<<g1, 256, 0, stream>>>(fmI, fmp, fI, out_mask_f32, n_px);
+        } else {
+            /* Speed-of-Light: 15 launches -> 4 O(1) radius-invariant fused kernels on the
+             * EXACT same gp scratch layout (zero ABI / scratch size change). */
+            const dim3 g_tile(static_cast<uint32_t>((out_w + 127) / 128),
+                              static_cast<uint32_t>(out_h));
+            /* Small/low-radius images get short 32-row strips so the vertical kernels
+             * launch enough CTAs to fill every SM (e.g. 512x512 r=16: 8x16=128 CTAs
+             * instead of 4x4=16); large/high-radius images keep 128-row strips. */
+            const int32_t strip_h = (out_h <= 1024 && rad <= 24) ? 32 : 128;
+            const dim3 g_strip(static_cast<uint32_t>((out_w + 63) / 64),
+                               static_cast<uint32_t>((out_h + strip_h - 1) / strip_h));
+            guided_prep_h4_sol_kernel<<<g_tile, dim3(256, 1), 0, stream>>>(
+                low_mask_f32, low_w, low_h, guide_rgb_f32, out_w, out_h, rad,
+                fI, fmI, fmp, fmII, fmIp);
+            guided_v4_ab_sol_kernel<<<g_strip, dim3(64, 1), 0, stream>>>(
+                fmI, fmp, fmII, fmIp, fa, fb, out_w, out_h, rad, e_eff, strip_h);
+            guided_h2_ab_sol_kernel<<<g_tile, dim3(256, 1), 0, stream>>>(
+                fa, fb, fmI, fmp, out_w, out_h, rad);
+            guided_v2_apply_sol_kernel<<<g_strip, dim3(64, 1), 0, stream>>>(
+                fmI, fmp, fI, out_mask_f32, out_w, out_h, rad, strip_h);
+        }
 
         cudaError_t el = cudaGetLastError();
         if (own_ws) {
@@ -2054,9 +2685,35 @@ FDIT_API int32_t fdit_concept_fuse_face_masks_f32(
                          ? std::min(concept_weight, 4.0f) : 0.70f;
     try {
         const uint32_t g = static_cast<uint32_t>(std::min<int64_t>((n_px + 255LL) / 256LL, 65535LL));
-        concept_fuse_face_masks_kernel<<<g, 256, 0, stream>>>(
-            face_skin_opt_f32, face_eyes_opt_f32, concept_face_opt_f32, concept_hair_eyes_opt_f32,
-            out_skin_opt_f32, out_eyes_hair_opt_f32, n_px, cw);
+        if (!ol_use_legacy()) {
+            /* Host-side 16B alignment check on EVERY non-null pointer -> branch-free
+             * float4 vector kernel on a grid sized for ceil(n_px/4) quads (+ tiny tail
+             * kernel), or pure scalar fallback when any pointer is only 4-byte aligned.
+             * n_px < 4 has zero quads -> gv would be 0 (invalid launch): use scalar path. */
+            const bool vec_ok = is_aligned(face_skin_opt_f32, 16u) && is_aligned(face_eyes_opt_f32, 16u) &&
+                                is_aligned(concept_face_opt_f32, 16u) && is_aligned(concept_hair_eyes_opt_f32, 16u) &&
+                                is_aligned(out_skin_opt_f32, 16u) && is_aligned(out_eyes_hair_opt_f32, 16u);
+            if (vec_ok && n_px >= 4) {
+                const int64_t n_vec = n_px >> 2;
+                const uint32_t gv = static_cast<uint32_t>(std::min<int64_t>((n_vec + 255LL) / 256LL, 65535LL));
+                concept_fuse_face_masks_sol_kernel<<<gv, 256, 0, stream>>>(
+                    face_skin_opt_f32, face_eyes_opt_f32, concept_face_opt_f32, concept_hair_eyes_opt_f32,
+                    out_skin_opt_f32, out_eyes_hair_opt_f32, n_vec, cw);
+                if ((n_vec << 2) < n_px) {
+                    concept_fuse_face_masks_sol_tail_kernel<<<1, 32, 0, stream>>>(
+                        face_skin_opt_f32, face_eyes_opt_f32, concept_face_opt_f32, concept_hair_eyes_opt_f32,
+                        out_skin_opt_f32, out_eyes_hair_opt_f32, n_vec << 2, n_px, cw);
+                }
+            } else {
+                concept_fuse_face_masks_sol_scalar_kernel<<<g, 256, 0, stream>>>(
+                    face_skin_opt_f32, face_eyes_opt_f32, concept_face_opt_f32, concept_hair_eyes_opt_f32,
+                    out_skin_opt_f32, out_eyes_hair_opt_f32, n_px, cw);
+            }
+        } else {
+            concept_fuse_face_masks_kernel<<<g, 256, 0, stream>>>(
+                face_skin_opt_f32, face_eyes_opt_f32, concept_face_opt_f32, concept_hair_eyes_opt_f32,
+                out_skin_opt_f32, out_eyes_hair_opt_f32, n_px, cw);
+        }
         return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
     } catch (...) {
         return -99;
