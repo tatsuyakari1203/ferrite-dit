@@ -55,6 +55,13 @@ constexpr int32_t kMaxImgDim = 32768;
 constexpr int32_t kMaxLatDim = 4096;
 constexpr int32_t kMaxConvKt = 16;
 
+/* Dynamic per-call opt-out (ZERO caching!): FDIT_SVR2_VAE_LEGACY=1 selects the
+ * legacy tiled online-softmax cuBLASLt attention path; read on EVERY call. */
+static bool svr2_vae_use_legacy() {
+    const char* e = getenv("FDIT_SVR2_VAE_LEGACY");
+    return (e != nullptr && e[0] == '1' && e[1] == '\0');
+}
+
 static inline bool mul_u64_checked(uint64_t a, uint64_t b, uint64_t& out) {
     if (a != 0u && b > UINT64_MAX / a) return false;
     out = a * b;
@@ -579,13 +586,306 @@ __global__ static void svr2_vae_attn_norm_out_kernel(
 }
 
 /* ============================================================================
- * cuBLASLt FP16 Tensor Core GEMM helper (FP32 accumulate, cached heuristic)
+ * Speed-of-Light Pure-PTX FP16 Tensor-Core Split-D FlashAttention-2 (D=512).
+ * Br=16 query rows per CTA (grid = (n+15)/16), Bc=16 key cols per KV tile,
+ * 4 warps = 128 threads, Split-D across warps: warp w owns columns
+ * [w*128 .. (w+1)*128) of D=512. Static SMEM = 39,680 B < 48 KB (zero opt-in).
+ * ============================================================================ */
+
+__device__ __forceinline__ uint32_t vae_pack_h2(__half lo, __half hi) {
+    const __half2 h = __halves2half2(lo, hi);
+    uint32_t u = 0u;
+    memcpy(&u, &h, sizeof(u));
+    return u;
+}
+
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void vae_mma_m16n8k16_f32f16(
+    float& c0, float& c1, float& c2, float& c3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
+
+static __global__ void __launch_bounds__(128, 2) svr2_vae_attn_fa2_sol_kernel(
+    const __half* __restrict__ q,
+    const __half* __restrict__ k,
+    const __half* __restrict__ v,
+    __half* __restrict__ o,
+    int32_t n)
+{
+    __shared__ __align__(16) __half sQ[4][16][136];   /* 17,408 B (8-half pad for uint4 loads) */
+    __shared__ __align__(16) __half sKV[4][16][136];  /* 17,408 B (K during Q@K^T, V during P@V) */
+    __shared__ float sRed[4][16][16];                 /*  4,096 B (4-warp FP32 partial scores) */
+    __shared__ __half sP[16][24];                     /*    768 B (FP16 probability tile) */
+
+    const int32_t tid  = static_cast<int32_t>(threadIdx.x); /* 0..127 */
+    const int32_t warp = tid >> 5;                          /* 0..3 (Split-D owner) */
+    const int32_t lane = tid & 31;
+    const int32_t g    = lane >> 2;                         /* 0..7 row group */
+    const int32_t t4   = lane & 3;                          /* 0..3 col quad */
+    const int32_t q0   = static_cast<int32_t>(blockIdx.x) * 16;
+
+    /* Load Q[q0..q0+15, warp*128 .. +128] into sQ[warp] via uint4 (zero OOB gr >= n). */
+    #pragma unroll
+    for (int32_t j = 0; j < 8; ++j) {
+        const int32_t i  = lane + j * 32;
+        const int32_t r  = i >> 4;
+        const int32_t c8 = i & 15;
+        const int32_t gr = q0 + r;
+        uint4 z;
+        z.x = z.y = z.z = z.w = 0u;
+        if (gr < n) {
+            z = *reinterpret_cast<const uint4*>(q + static_cast<size_t>(gr) * 512u + warp * 128 + c8 * 8);
+        }
+        *reinterpret_cast<uint4*>(&sQ[warp][r][c8 * 8]) = z;
+    }
+
+    /* Online softmax state per lane (rows g and g+8). */
+    float m0 = -1e30f, m1 = -1e30f, l0 = 0.0f, l1 = 0.0f;
+    float o_acc[16][4]; /* 16 n-tiles of 8 cols = the 128 cols owned by warp w */
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        o_acc[dt][0] = 0.0f; o_acc[dt][1] = 0.0f; o_acc[dt][2] = 0.0f; o_acc[dt][3] = 0.0f;
+    }
+
+    const float scale_log2 = rsqrtf(512.0f) * 1.4426950408889634f;
+
+    for (int32_t k0 = 0; k0 < n; k0 += 16) {
+        /* 1. Load K[k0..k0+15, warp*128 .. +128] into sKV[warp] via uint4 (zero OOB kr >= n). */
+        #pragma unroll
+        for (int32_t j = 0; j < 8; ++j) {
+            const int32_t i  = lane + j * 32;
+            const int32_t r  = i >> 4;
+            const int32_t c8 = i & 15;
+            const int32_t kr = k0 + r;
+            uint4 z;
+            z.x = z.y = z.z = z.w = 0u;
+            if (kr < n) {
+                z = *reinterpret_cast<const uint4*>(k + static_cast<size_t>(kr) * 512u + warp * 128 + c8 * 8);
+            }
+            *reinterpret_cast<uint4*>(&sKV[warp][r][c8 * 8]) = z;
+        }
+        __syncthreads();
+
+        /* 2. Partial S_w = Q_w @ K_w^T: 16x16 = 2 n-tiles of 8 cols, 8 k-steps of 16 over 128. */
+        float s_part[2][4];
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            s_part[nt][0] = 0.0f; s_part[nt][1] = 0.0f; s_part[nt][2] = 0.0f; s_part[nt][3] = 0.0f;
+        }
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int32_t kb = ks * 16;
+#if __CUDA_ARCH__ >= 800
+            const uint32_t a0 = vae_pack_h2(sQ[warp][g][kb + 2 * t4],         sQ[warp][g][kb + 2 * t4 + 1]);
+            const uint32_t a1 = vae_pack_h2(sQ[warp][g + 8][kb + 2 * t4],     sQ[warp][g + 8][kb + 2 * t4 + 1]);
+            const uint32_t a2 = vae_pack_h2(sQ[warp][g][kb + 8 + 2 * t4],     sQ[warp][g][kb + 8 + 2 * t4 + 1]);
+            const uint32_t a3 = vae_pack_h2(sQ[warp][g + 8][kb + 8 + 2 * t4], sQ[warp][g + 8][kb + 8 + 2 * t4 + 1]);
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const uint32_t b0 = vae_pack_h2(sKV[warp][nt * 8 + g][kb + 2 * t4],         sKV[warp][nt * 8 + g][kb + 2 * t4 + 1]);
+                const uint32_t b1 = vae_pack_h2(sKV[warp][nt * 8 + g][kb + 8 + 2 * t4],     sKV[warp][nt * 8 + g][kb + 8 + 2 * t4 + 1]);
+                vae_mma_m16n8k16_f32f16(s_part[nt][0], s_part[nt][1], s_part[nt][2], s_part[nt][3],
+                                        a0, a1, a2, a3, b0, b1);
+            }
+#else
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int32_t c = nt * 8 + 2 * t4 + j;
+                    float acc_g = 0.0f, acc_g8 = 0.0f;
+                    #pragma unroll
+                    for (int kk = 0; kk < 16; ++kk) {
+                        const float kv = __half2float(sKV[warp][c][kb + kk]);
+                        acc_g  += __half2float(sQ[warp][g][kb + kk])     * kv;
+                        acc_g8 += __half2float(sQ[warp][g + 8][kb + kk]) * kv;
+                    }
+                    s_part[nt][j]     += acc_g;
+                    s_part[nt][j + 2] += acc_g8;
+                }
+            }
+#endif
+        }
+        /* Write warp w's partial scores to sRed[w][row][col]. */
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            sRed[warp][g][nt * 8 + 2 * t4]         = s_part[nt][0];
+            sRed[warp][g][nt * 8 + 2 * t4 + 1]     = s_part[nt][1];
+            sRed[warp][g + 8][nt * 8 + 2 * t4]     = s_part[nt][2];
+            sRed[warp][g + 8][nt * 8 + 2 * t4 + 1] = s_part[nt][3];
+        }
+        __syncthreads();
+
+        /* 3. ALL 4 warps sum sRed[0..3], scale to log2 domain, mask kc >= n, online softmax. */
+        float s_g[2][2], s_g8[2][2];
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int32_t c   = nt * 8 + 2 * t4 + j;
+                const int32_t kc0 = k0 + c;
+                float sg = 0.0f, sg8 = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    sg  += sRed[w][g][c];
+                    sg8 += sRed[w][g + 8][c];
+                }
+                sg  = (kc0 < n) ? (sg * scale_log2)  : -1e30f;
+                sg8 = (kc0 < n) ? (sg8 * scale_log2) : -1e30f;
+                s_g[nt][j]  = sg;
+                s_g8[nt][j] = sg8;
+            }
+        }
+
+        /* Chained 4-lane butterfly max (save shfl to const local before fmaxf!). */
+        float mx0 = fmaxf(fmaxf(s_g[0][0], s_g[0][1]), fmaxf(s_g[1][0], s_g[1][1]));
+        float mx1 = fmaxf(fmaxf(s_g8[0][0], s_g8[0][1]), fmaxf(s_g8[1][0], s_g8[1][1]));
+        const float mx0a = __shfl_xor_sync(0xffffffffu, mx0, 1);
+        mx0 = fmaxf(mx0, mx0a);
+        const float mx0b = __shfl_xor_sync(0xffffffffu, mx0, 2);
+        mx0 = fmaxf(mx0, mx0b);
+        const float mx1a = __shfl_xor_sync(0xffffffffu, mx1, 1);
+        mx1 = fmaxf(mx1, mx1a);
+        const float mx1b = __shfl_xor_sync(0xffffffffu, mx1, 2);
+        mx1 = fmaxf(mx1, mx1b);
+
+        const float m_new0 = fmaxf(m0, mx0);
+        const float m_new1 = fmaxf(m1, mx1);
+        const bool dead0 = (m_new0 <= -1e29f);
+        const bool dead1 = (m_new1 <= -1e29f);
+        const float a0r = dead0 ? 1.0f : exp2f(m0 - m_new0);
+        const float a1r = dead1 ? 1.0f : exp2f(m1 - m_new1);
+
+        #pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            o_acc[dt][0] *= a0r; o_acc[dt][1] *= a0r; /* row g   */
+            o_acc[dt][2] *= a1r; o_acc[dt][3] *= a1r; /* row g+8 */
+        }
+
+        float p_g[2][2], p_g8[2][2];
+        float p_sum0 = 0.0f, p_sum1 = 0.0f;
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                p_g[nt][j]  = dead0 ? 0.0f : exp2f(s_g[nt][j]  - m_new0);
+                p_g8[nt][j] = dead1 ? 0.0f : exp2f(s_g8[nt][j] - m_new1);
+                p_sum0 += p_g[nt][j];
+                p_sum1 += p_g8[nt][j];
+            }
+        }
+        /* Chained 4-lane butterfly sum. */
+        const float ps0a = __shfl_xor_sync(0xffffffffu, p_sum0, 1);
+        p_sum0 += ps0a;
+        const float ps0b = __shfl_xor_sync(0xffffffffu, p_sum0, 2);
+        p_sum0 += ps0b;
+        const float ps1a = __shfl_xor_sync(0xffffffffu, p_sum1, 1);
+        p_sum1 += ps1a;
+        const float ps1b = __shfl_xor_sync(0xffffffffu, p_sum1, 2);
+        p_sum1 += ps1b;
+
+        l0 = fmaf(l0, a0r, p_sum0);
+        l1 = fmaf(l1, a1r, p_sum1);
+        m0 = m_new0;
+        m1 = m_new1;
+
+        /* ONLY warp==0 writes the FP16 probability tile. */
+        if (warp == 0) {
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                sP[g][nt * 8 + 2 * t4]         = __float2half_rn(p_g[nt][0]);
+                sP[g][nt * 8 + 2 * t4 + 1]     = __float2half_rn(p_g[nt][1]);
+                sP[g + 8][nt * 8 + 2 * t4]     = __float2half_rn(p_g8[nt][0]);
+                sP[g + 8][nt * 8 + 2 * t4 + 1] = __float2half_rn(p_g8[nt][1]);
+            }
+        }
+        __syncthreads();
+
+        /* 4. Load V[k0..k0+15, warp*128 .. +128] into sKV[warp] via uint4 (zero OOB kr >= n). */
+        #pragma unroll
+        for (int32_t j = 0; j < 8; ++j) {
+            const int32_t i  = lane + j * 32;
+            const int32_t r  = i >> 4;
+            const int32_t c8 = i & 15;
+            const int32_t kr = k0 + r;
+            uint4 z;
+            z.x = z.y = z.z = z.w = 0u;
+            if (kr < n) {
+                z = *reinterpret_cast<const uint4*>(v + static_cast<size_t>(kr) * 512u + warp * 128 + c8 * 8);
+            }
+            *reinterpret_cast<uint4*>(&sKV[warp][r][c8 * 8]) = z;
+        }
+        __syncthreads();
+
+        /* 5. O_w += P @ V_w: 1 k-step of 16, 16 dt-tiles of 8 cols. */
+#if __CUDA_ARCH__ >= 800
+        const uint32_t pa0 = vae_pack_h2(sP[g][2 * t4],         sP[g][2 * t4 + 1]);
+        const uint32_t pa1 = vae_pack_h2(sP[g + 8][2 * t4],     sP[g + 8][2 * t4 + 1]);
+        const uint32_t pa2 = vae_pack_h2(sP[g][2 * t4 + 8],     sP[g][2 * t4 + 9]);
+        const uint32_t pa3 = vae_pack_h2(sP[g + 8][2 * t4 + 8], sP[g + 8][2 * t4 + 9]);
+        #pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            const uint32_t b0 = vae_pack_h2(sKV[warp][2 * t4][dt * 8 + g],         sKV[warp][2 * t4 + 1][dt * 8 + g]);
+            const uint32_t b1 = vae_pack_h2(sKV[warp][2 * t4 + 8][dt * 8 + g],     sKV[warp][2 * t4 + 9][dt * 8 + g]);
+            vae_mma_m16n8k16_f32f16(o_acc[dt][0], o_acc[dt][1], o_acc[dt][2], o_acc[dt][3],
+                                    pa0, pa1, pa2, pa3, b0, b1);
+        }
+#else
+        #pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int32_t c = dt * 8 + 2 * t4 + j;
+                float acc_g = 0.0f, acc_g8 = 0.0f;
+                #pragma unroll
+                for (int kk = 0; kk < 16; ++kk) {
+                    const float vv = __half2float(sKV[warp][kk][c]);
+                    acc_g  += __half2float(sP[g][kk])     * vv;
+                    acc_g8 += __half2float(sP[g + 8][kk]) * vv;
+                }
+                o_acc[dt][j]     += acc_g;
+                o_acc[dt][j + 2] += acc_g8;
+            }
+        }
+#endif
+        __syncthreads();
+    }
+
+    /* Finalize: normalize by row sum and store FP16 (saturating) output. */
+    const float inv0 = (l0 > 0.0f && isfinite(l0)) ? (1.0f / fmaxf(l0, 1e-12f)) : 0.0f;
+    const float inv1 = (l1 > 0.0f && isfinite(l1)) ? (1.0f / fmaxf(l1, 1e-12f)) : 0.0f;
+    const int32_t ra = q0 + g;
+    const int32_t rb = q0 + g + 8;
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        const int32_t cbase = warp * 128 + dt * 8 + 2 * t4;
+        if (ra < n) {
+            o[static_cast<size_t>(ra) * 512u + cbase]       = vae_f32_to_f16_sat(o_acc[dt][0] * inv0);
+            o[static_cast<size_t>(ra) * 512u + cbase + 1]   = vae_f32_to_f16_sat(o_acc[dt][1] * inv0);
+        }
+        if (rb < n) {
+            o[static_cast<size_t>(rb) * 512u + cbase]       = vae_f32_to_f16_sat(o_acc[dt][2] * inv1);
+            o[static_cast<size_t>(rb) * 512u + cbase + 1]   = vae_f32_to_f16_sat(o_acc[dt][3] * inv1);
+        }
+    }
+}
+
+/* ============================================================================
+ * cuBLASLt FP16 Tensor Core GEMM helper (FP32 accumulate, CACHED GEMM PLANS)
  * ============================================================================ */
 
 struct LtGemmKey {
-    int32_t m, n, k, out_f32;
+    int32_t m, n, k, trans_b, out_f32;
     bool operator==(const LtGemmKey& o) const {
-        return m == o.m && n == o.n && k == o.k && out_f32 == o.out_f32;
+        return m == o.m && n == o.n && k == o.k && trans_b == o.trans_b && out_f32 == o.out_f32;
     }
 };
 struct LtGemmKeyHash {
@@ -593,15 +893,34 @@ struct LtGemmKeyHash {
         size_t h = static_cast<size_t>(g.m) * 2654435761u;
         h ^= static_cast<size_t>(g.n) * 2246822519u + 0x9e3779b9u + (h << 6) + (h >> 2);
         h ^= static_cast<size_t>(g.k) * 3266489917u + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(g.trans_b) * 0x85EBCA6Bu + 0x9e3779b9u + (h << 6) + (h >> 2);
         h ^= static_cast<size_t>(g.out_f32);
         return h;
+    }
+};
+
+/* Cached cuBLASLt GEMM plan: matmul desc + A/B/C layouts + selected algo.
+ * Destroyed cleanly in ~FditSeedVr2Vae() -> zero host leaks! */
+struct LtGemmPlan {
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t la = nullptr;
+    cublasLtMatrixLayout_t lb = nullptr;
+    cublasLtMatrixLayout_t lc = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    bool has_algo = false;
+    void destroy() {
+        if (lc)     { cublasLtMatrixLayoutDestroy(lc);     lc = nullptr; }
+        if (lb)     { cublasLtMatrixLayoutDestroy(lb);     lb = nullptr; }
+        if (la)     { cublasLtMatrixLayoutDestroy(la);     la = nullptr; }
+        if (desc)   { cublasLtMatmulDescDestroy(desc);    desc = nullptr; }
+        has_algo = false;
     }
 };
 
 /* Computes row-major C[M, N] = alpha * A[M, K] @ B[N, K]^T + beta * C[M, N] (A,B = F16; C = F16 or F32). */
 static cudaError_t lt_gemm_f16_tn(
     cublasLtHandle_t lt,
-    std::unordered_map<LtGemmKey, cublasLtMatmulAlgo_t, LtGemmKeyHash>& cache,
+    std::unordered_map<LtGemmKey, LtGemmPlan, LtGemmKeyHash>& plan_cache,
     void* ws,
     size_t ws_bytes,
     const __half* a_mk,
@@ -616,51 +935,47 @@ static cudaError_t lt_gemm_f16_tn(
     float beta,
     cudaStream_t stream)
 {
-    cublasLtMatmulDesc_t desc = nullptr;
-    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
-    cublasOperation_t op_a = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
-    cublasOperation_t op_b = CUBLAS_OP_N;
-    cudaDataType_t c_type = out_f32 ? CUDA_R_32F : CUDA_R_16F;
+    const LtGemmKey key{m, n, k, trans_b ? 1 : 0, out_f32 ? 1 : 0};
+    auto it = plan_cache.find(key);
+    if (it == plan_cache.end()) {
+        LtGemmPlan plan;
+        cublasOperation_t op_a = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
+        cublasOperation_t op_b = CUBLAS_OP_N;
+        cudaDataType_t c_type = out_f32 ? CUDA_R_32F : CUDA_R_16F;
 
-    cublasStatus_t st = cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a));
-    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b));
-    if (st == CUBLAS_STATUS_SUCCESS) {
-        if (trans_b) st = cublasLtMatrixLayoutCreate(&la, CUDA_R_16F, k, n, k);
-        else         st = cublasLtMatrixLayoutCreate(&la, CUDA_R_16F, n, k, n);
-    }
-    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&lb, CUDA_R_16F, k, m, k);
-    if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&lc, c_type, n, m, n);
-
-    if (st == CUBLAS_STATUS_SUCCESS) {
-        LtGemmKey key{m, n, k, (out_f32 ? 1 : 0) | (trans_b ? 0 : 2)};
-        auto it = cache.find(key);
-        cublasLtMatmulAlgo_t algo{};
-        bool found = (it != cache.end());
-        if (found) {
-            algo = it->second;
-        } else {
+        cublasStatus_t st = cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a));
+        if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b));
+        if (st == CUBLAS_STATUS_SUCCESS) {
+            if (trans_b) st = cublasLtMatrixLayoutCreate(&plan.la, CUDA_R_16F, k, n, k);
+            else         st = cublasLtMatrixLayoutCreate(&plan.la, CUDA_R_16F, n, k, n);
+        }
+        if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&plan.lb, CUDA_R_16F, k, m, k);
+        if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&plan.lc, c_type, n, m, n);
+        if (st == CUBLAS_STATUS_SUCCESS && plan.desc && plan.la && plan.lb && plan.lc) {
             cublasLtMatmulPreference_t pref = nullptr;
             if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
                 (void)cublasLtMatmulPreferenceSetAttribute(
                     pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
                 cublasLtMatmulHeuristicResult_t hr{};
                 int n_ret = 0;
-                if (cublasLtMatmulAlgoGetHeuristic(lt, desc, la, lb, lc, lc, pref, 1, &hr, &n_ret) == CUBLAS_STATUS_SUCCESS && n_ret > 0) {
-                    algo = hr.algo;
-                    found = true;
-                    cache.emplace(key, algo);
+                if (cublasLtMatmulAlgoGetHeuristic(lt, plan.desc, plan.la, plan.lb, plan.lc, plan.lc, pref, 1, &hr, &n_ret) == CUBLAS_STATUS_SUCCESS && n_ret > 0) {
+                    plan.algo = hr.algo;
+                    plan.has_algo = true;
                 }
                 cublasLtMatmulPreferenceDestroy(pref);
             }
         }
-        st = cublasLtMatmul(lt, desc, &alpha, b_nk, la, a_mk, lb, &beta, c_mn, lc, c_mn, lc,
-                            found ? &algo : nullptr, ws, ws_bytes, stream);
+        if (!plan.desc || !plan.la || !plan.lb || !plan.lc) {
+            plan.destroy();
+            return cudaErrorUnknown;
+        }
+        it = plan_cache.emplace(key, plan).first;
     }
-    if (lc) cublasLtMatrixLayoutDestroy(lc);
-    if (lb) cublasLtMatrixLayoutDestroy(lb);
-    if (la) cublasLtMatrixLayoutDestroy(la);
-    if (desc) cublasLtMatmulDescDestroy(desc);
+    const LtGemmPlan& plan = it->second;
+    cublasStatus_t st = cublasLtMatmul(lt, plan.desc, &alpha, b_nk, plan.la, a_mk, plan.lb, &beta,
+                                       c_mn, plan.lc, c_mn, plan.lc,
+                                       plan.has_algo ? &plan.algo : nullptr, ws, ws_bytes, stream);
     return (st == CUBLAS_STATUS_SUCCESS) ? cudaSuccess : cudaErrorUnknown;
 }
 
@@ -1065,7 +1380,7 @@ struct VaeScratch {
     float*  attn_rm = nullptr;
     float*  attn_rs = nullptr;
 
-    int32_t alloc(size_t feat_bytes, size_t im2col_cap, size_t io_f32_bytes) {
+    int32_t alloc(size_t feat_bytes, size_t im2col_cap, size_t io_f32_bytes, bool need_legacy_attn) {
         free_all();
         size_t off = 0u;
         size_t oa = off; off += align_up(feat_bytes);
@@ -1076,11 +1391,14 @@ struct VaeScratch {
         size_t ov = off; off += align_up(kNumGroups * sizeof(float));
         size_t oio = off; off += align_up(io_f32_bytes);
         size_t ows = off; off += align_up(kLtWsBytes);
-        size_t oas = off; off += align_up(static_cast<size_t>(kAttnTile) * kAttnTile * sizeof(float));
-        size_t oap = off; off += align_up(static_cast<size_t>(kAttnTile) * kAttnTile * sizeof(__half));
-        size_t oao = off; off += align_up(static_cast<size_t>(kAttnTile) * 512u * sizeof(float));
-        size_t oarm = off; off += align_up(static_cast<size_t>(kAttnTile) * sizeof(float));
-        size_t oars = off; off += align_up(static_cast<size_t>(kAttnTile) * sizeof(float));
+        size_t oas = off, oap = off, oao = off, oarm = off, oars = off;
+        if (need_legacy_attn) {
+            oas = off; off += align_up(static_cast<size_t>(kAttnTile) * kAttnTile * sizeof(float));
+            oap = off; off += align_up(static_cast<size_t>(kAttnTile) * kAttnTile * sizeof(__half));
+            oao = off; off += align_up(static_cast<size_t>(kAttnTile) * 512u * sizeof(float));
+            oarm = off; off += align_up(static_cast<size_t>(kAttnTile) * sizeof(float));
+            oars = off; off += align_up(static_cast<size_t>(kAttnTile) * sizeof(float));
+        }
 
         cudaError_t ce = cudaMalloc(&buf, off);
         if (ce != cudaSuccess) { buf = nullptr; bytes = 0u; return FDIT_SVR2_ERR_OOM; }
@@ -1095,11 +1413,19 @@ struct VaeScratch {
         gn_inv = reinterpret_cast<float*>(base + ov);
         io_f32 = reinterpret_cast<float*>(base + oio);
         lt_ws = base + ows;
-        attn_s = reinterpret_cast<float*>(base + oas);
-        attn_p = reinterpret_cast<__half*>(base + oap);
-        attn_o = reinterpret_cast<float*>(base + oao);
-        attn_rm = reinterpret_cast<float*>(base + oarm);
-        attn_rs = reinterpret_cast<float*>(base + oars);
+        if (need_legacy_attn) {
+            attn_s = reinterpret_cast<float*>(base + oas);
+            attn_p = reinterpret_cast<__half*>(base + oap);
+            attn_o = reinterpret_cast<float*>(base + oao);
+            attn_rm = reinterpret_cast<float*>(base + oarm);
+            attn_rs = reinterpret_cast<float*>(base + oars);
+        } else {
+            attn_s = nullptr;
+            attn_p = nullptr;
+            attn_o = nullptr;
+            attn_rm = nullptr;
+            attn_rs = nullptr;
+        }
         return FDIT_SVR2_OK;
     }
 
@@ -1142,10 +1468,15 @@ static std::vector<std::pair<int32_t, int32_t>> make_tile_axis(int32_t dim, int3
 
 struct FditSeedVr2Vae {
     cublasLtHandle_t lt = nullptr;
-    std::unordered_map<LtGemmKey, cublasLtMatmulAlgo_t, LtGemmKeyHash> algo_cache;
+    std::unordered_map<LtGemmKey, LtGemmPlan, LtGemmKeyHash> plan_cache;
     EncoderWeights enc;
     DecoderWeights dec;
     FditSeedVr2VaeStats stats{};
+
+    ~FditSeedVr2Vae() {
+        for (auto& kv : plan_cache) kv.second.destroy();
+        plan_cache.clear();
+    }
 
     cudaError_t run_gn(const __half* x, __half* y, const GnWeights& gn,
                        int32_t h, int32_t w, bool silu, VaeScratch& sc, cudaStream_t stm) {
@@ -1166,7 +1497,7 @@ struct FditSeedVr2Vae {
                             const __half* res, int64_t hw, VaeScratch& sc, cudaStream_t stm) {
         if (hw <= 0 || hw > static_cast<int64_t>(INT32_MAX)) return cudaErrorInvalidValue;
         cudaError_t ce = lt_gemm_f16_tn(
-            lt, algo_cache, sc.lt_ws, kLtWsBytes, x, cw.w, y,
+            lt, plan_cache, sc.lt_ws, kLtWsBytes, x, cw.w, y,
             static_cast<int32_t>(hw), cw.cout_pad, cw.k_pad, true, false, 1.0f, 0.0f, stm);
         if (ce != cudaSuccess) return ce;
         const int64_t total4 = hw * static_cast<int64_t>(cw.cout_pad >> 2);
@@ -1205,7 +1536,7 @@ struct FditSeedVr2Vae {
             const size_t row_off = static_cast<size_t>(y0) * w_out;
             __half* y_slab = y + row_off * cw.cout_pad;
             cudaError_t ce = lt_gemm_f16_tn(
-                lt, algo_cache, sc.lt_ws, kLtWsBytes, sc.im2col, cw.w, y_slab,
+                lt, plan_cache, sc.lt_ws, kLtWsBytes, sc.im2col, cw.w, y_slab,
                 static_cast<int32_t>(m), cw.cout_pad, cw.k_pad, true, false, 1.0f, 0.0f, stm);
             if (ce != cudaSuccess) return ce;
             if (out_f32_unpacked != nullptr) {
@@ -1279,32 +1610,38 @@ struct FditSeedVr2Vae {
         if (ce == cudaSuccess) ce = run_conv1x1(tmp1, v_ptr, aw.to_v, nullptr, n, sc, stm);
 
         const float scale = 1.0f / sqrtf(512.0f);
-        for (int32_t q0 = 0; q0 < n && ce == cudaSuccess; q0 += kAttnTile) {
-            const int32_t bq = std::min(kAttnTile, n - q0);
-            const __half* qt = q_ptr + static_cast<size_t>(q0) * 512u;
-            for (int32_t k0 = 0; k0 < n && ce == cudaSuccess; k0 += kAttnTile) {
-                const int32_t bk = std::min(kAttnTile, n - k0);
-                const __half* kt = k_ptr + static_cast<size_t>(k0) * 512u;
-                const __half* vt = v_ptr + static_cast<size_t>(k0) * 512u;
-                /* S[bq, bk] = scale * Q[bq, 512] @ K[bk, 512]^T (FP32) */
-                ce = lt_gemm_f16_tn(lt, algo_cache, sc.lt_ws, kLtWsBytes, qt, kt, sc.attn_s,
-                                    bq, bk, 512, true, true, scale, 0.0f, stm);
-                if (ce != cudaSuccess) break;
-                const int32_t is_first = (k0 == 0) ? 1 : 0;
-                svr2_vae_attn_online_softmax_kernel<<<static_cast<uint32_t>(bq), 256, 0, stm>>>(
-                    sc.attn_s, sc.attn_p, sc.attn_rm, sc.attn_rs, sc.attn_o, bk, is_first);
-                ce = cudaGetLastError();
-                if (ce != cudaSuccess) break;
-                /* O_acc[bq, 512] = P[bq, bk] @ V[bk, 512] + (is_first ? 0 : 1) * O_acc */
-                ce = lt_gemm_f16_tn(lt, algo_cache, sc.lt_ws, kLtWsBytes, sc.attn_p, vt, sc.attn_o,
-                                    bq, 512, bk, false, true, 1.0f, is_first ? 0.0f : 1.0f, stm);
+        if (svr2_vae_use_legacy()) {
+            for (int32_t q0 = 0; q0 < n && ce == cudaSuccess; q0 += kAttnTile) {
+                const int32_t bq = std::min(kAttnTile, n - q0);
+                const __half* qt = q_ptr + static_cast<size_t>(q0) * 512u;
+                for (int32_t k0 = 0; k0 < n && ce == cudaSuccess; k0 += kAttnTile) {
+                    const int32_t bk = std::min(kAttnTile, n - k0);
+                    const __half* kt = k_ptr + static_cast<size_t>(k0) * 512u;
+                    const __half* vt = v_ptr + static_cast<size_t>(k0) * 512u;
+                    /* S[bq, bk] = scale * Q[bq, 512] @ K[bk, 512]^T (FP32) */
+                    ce = lt_gemm_f16_tn(lt, plan_cache, sc.lt_ws, kLtWsBytes, qt, kt, sc.attn_s,
+                                        bq, bk, 512, true, true, scale, 0.0f, stm);
+                    if (ce != cudaSuccess) break;
+                    const int32_t is_first = (k0 == 0) ? 1 : 0;
+                    svr2_vae_attn_online_softmax_kernel<<<static_cast<uint32_t>(bq), 256, 0, stm>>>(
+                        sc.attn_s, sc.attn_p, sc.attn_rm, sc.attn_rs, sc.attn_o, bk, is_first);
+                    ce = cudaGetLastError();
+                    if (ce != cudaSuccess) break;
+                    /* O_acc[bq, 512] = P[bq, bk] @ V[bk, 512] + (is_first ? 0 : 1) * O_acc */
+                    ce = lt_gemm_f16_tn(lt, plan_cache, sc.lt_ws, kLtWsBytes, sc.attn_p, vt, sc.attn_o,
+                                        bq, 512, bk, false, true, 1.0f, is_first ? 0.0f : 1.0f, stm);
+                }
+                if (ce == cudaSuccess) {
+                    __half* ot = tmp1 + static_cast<size_t>(q0) * 512u;
+                    svr2_vae_attn_norm_out_kernel<<<div_up_u32(static_cast<int64_t>(bq) * 512, 256), 256, 0, stm>>>(
+                        sc.attn_o, sc.attn_rs, ot, bq);
+                    ce = cudaGetLastError();
+                }
             }
-            if (ce == cudaSuccess) {
-                __half* ot = tmp1 + static_cast<size_t>(q0) * 512u;
-                svr2_vae_attn_norm_out_kernel<<<div_up_u32(static_cast<int64_t>(bq) * 512, 256), 256, 0, stm>>>(
-                    sc.attn_o, sc.attn_rs, ot, bq);
-                ce = cudaGetLastError();
-            }
+        } else {
+            /* Speed-of-Light Pure-PTX FP16 Tensor-Core Split-D FlashAttention-2 (D=512). */
+            svr2_vae_attn_fa2_sol_kernel<<<div_up_u32(n, 16), 128, 0, stm>>>(q_ptr, k_ptr, v_ptr, tmp1, n);
+            ce = cudaGetLastError();
         }
         if (temp_alloc) {
             (void)cudaStreamSynchronize(stm);
@@ -1376,7 +1713,7 @@ struct FditSeedVr2Vae {
                 const auto& us = dec.up_samp[i];
                 const int64_t hw_cur = static_cast<int64_t>(h) * w;
                 /* 1x1 upscale_conv (t=0 sliced): [h*w, C] -> [h*w, 4*C] */
-                ce = lt_gemm_f16_tn(lt, algo_cache, sc.lt_ws, kLtWsBytes, x, us.upscale_conv.w, t1,
+                ce = lt_gemm_f16_tn(lt, plan_cache, sc.lt_ws, kLtWsBytes, x, us.upscale_conv.w, t1,
                                     static_cast<int32_t>(hw_cur), us.upscale_conv.cout, us.upscale_conv.cin,
                                     true, false, 1.0f, 0.0f, stm);
                 if (ce != cudaSuccess) break;
@@ -1503,7 +1840,7 @@ FDIT_API int32_t fdit_seedvr2_vae_encode_f32(
         static_cast<size_t>(max_th / 8) * (max_tw / 8) * 32u * sizeof(float));
 
     VaeScratch sc;
-    int32_t rc = sc.alloc(feat_bytes, im2col_cap, io_bytes);
+    int32_t rc = sc.alloc(feat_bytes, im2col_cap, io_bytes, svr2_vae_use_legacy());
     if (rc != FDIT_SVR2_OK) return rc;
     vae->stats.peak_scratch_vram_bytes = std::max(vae->stats.peak_scratch_vram_bytes, sc.bytes);
 
@@ -1644,7 +1981,7 @@ FDIT_API int32_t fdit_seedvr2_vae_decode_stream(
         static_cast<size_t>(max_lh * 8) * (max_lw * 8) * 3u * sizeof(float));
 
     VaeScratch sc;
-    int32_t rc = sc.alloc(feat_bytes, im2col_cap, io_bytes);
+    int32_t rc = sc.alloc(feat_bytes, im2col_cap, io_bytes, svr2_vae_use_legacy());
     if (rc != FDIT_SVR2_OK) return rc;
     vae->stats.peak_scratch_vram_bytes = std::max(vae->stats.peak_scratch_vram_bytes, sc.bytes);
 
@@ -1843,6 +2180,8 @@ FDIT_API void fdit_seedvr2_vae_destroy(FditSeedVr2Vae* vae) {
     if (!vae) return;
     if (vae->enc.arena) { cudaFree(vae->enc.arena); vae->enc.arena = nullptr; }
     if (vae->dec.arena) { cudaFree(vae->dec.arena); vae->dec.arena = nullptr; }
+    for (auto& kv : vae->plan_cache) kv.second.destroy(); /* zero host leaks BEFORE lt destroy */
+    vae->plan_cache.clear();
     if (vae->lt) { cublasLtDestroy(vae->lt); vae->lt = nullptr; }
     delete vae;
 }
