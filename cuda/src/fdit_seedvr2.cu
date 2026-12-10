@@ -45,6 +45,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -85,6 +86,13 @@ static inline float clamp11_safe(float v) {
     if (!std::isfinite(v)) return 0.0f;
     if (v <= -1.0f) return -1.0f;
     return (v >= 1.0f) ? 1.0f : v;
+}
+
+/* FD-W32a dynamic per-call opt-out: reads the env on EVERY color_fix call so the
+ * untouched legacy kernels / CPU ADAIN / CPU LAB paths stay selectable at runtime. */
+static inline bool svr2_colorfix_use_legacy() {
+    const char* e = getenv("FDIT_SVR2_COLORFIX_LEGACY");
+    return (e != nullptr && e[0] == '1' && e[1] == '\0');
 }
 
 struct SyncOnErr {
@@ -772,6 +780,147 @@ __global__ static void svr2_wavelet_reconstruct_kernel(
 }
 
 /* ============================================================================
+ * FD-W32a Speed-of-Light color-fix kernels (ALL static __global__, internal linkage).
+ *
+ * The 5-level a-trous [0.25, 0.5, 0.25] filter is EXACTLY linear, so
+ *   content - F(content) + F(style) == content + F(style - content):
+ * one float4 sub kernel builds the difference strip once, ONE fused SMEM 2D
+ * a-trous H+V kernel runs each of the 5 levels (half the filter chains of the
+ * legacy separable pair), and the final level fuses the clamped reconstruction
+ * epilogue -- svr2_wavelet_reconstruct_kernel is never launched on the SoL path.
+ * ==========================================================================*/
+
+static __device__ __forceinline__ float svr2_clamp01_dev(float v) {
+    if (!isfinite(v) || v <= 0.0f) return 0.0f;
+    return (v >= 1.0f) ? 1.0f : v;
+}
+
+/* Fused 2D SMEM a-trous H+V blur for any radius <= 16: cooperatively loads the
+ * (BH + 2r) x (BW + 2r) tile with exact clamped border replication, runs the
+ * horizontal [0.25, 0.5, 0.25] pass into sHor, then the vertical pass writing
+ * rows [out_y0, out_y0 + out_nr) only.
+ * SMEM: sTile[40][64] = 10,240 B + sHor[40][32] = 5,120 B = 15.36 KB total. */
+__global__ static void svr2_wavelet_2d_sol_kernel(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    int32_t h,
+    int32_t w,
+    int32_t radius,
+    int32_t out_y0,
+    int32_t out_nr)
+{
+    constexpr int32_t BW = 32;
+    constexpr int32_t BH = 8;
+    constexpr int32_t KR = 16; /* max supported radius */
+    __shared__ float sTile[BH + 2 * KR][BW + 2 * KR]; /* 40 x 64 = 10,240 B */
+    __shared__ float sHor [BH + 2 * KR][BW];          /* 40 x 32 =  5,120 B */
+
+    const int32_t bx = static_cast<int32_t>(blockIdx.x);
+    const int32_t by = static_cast<int32_t>(blockIdx.y);
+    const int32_t tid = static_cast<int32_t>(threadIdx.y) * BW + threadIdx.x; /* 0..255 */
+
+    const int32_t oy  = out_y0 + by * BH;   /* first output row of this block */
+    const int32_t th  = BH + 2 * radius;    /* tile rows used */
+    const int32_t tw  = BW + 2 * radius;    /* tile cols used */
+    const int32_t ty0 = oy - radius;        /* first tile row (unclamped) */
+    const int32_t tx0 = bx * BW - radius;   /* first tile col (unclamped) */
+
+    /* Cooperative clamped tile load: exact [0, h-1] / [0, w-1] border replication. */
+    for (int32_t t = tid; t < th * tw; t += 256) {
+        const int32_t tr = t / tw;
+        const int32_t tc = t - tr * tw;
+        int32_t sy = ty0 + tr; sy = (sy < 0) ? 0 : ((sy >= h) ? (h - 1) : sy);
+        int32_t sx = tx0 + tc; sx = (sx < 0) ? 0 : ((sx >= w) ? (w - 1) : sx);
+        sTile[tr][tc] = src[static_cast<size_t>(sy) * w + sx];
+    }
+    __syncthreads();
+
+    /* Horizontal [0.25, 0.5, 0.25] for all th rows x BW cols. */
+    for (int32_t t = tid; t < th * BW; t += 256) {
+        const int32_t tr = t >> 5;
+        const int32_t tc = t & 31;
+        sHor[tr][tc] = 0.25f * sTile[tr][tc]
+                     + 0.50f * sTile[tr][tc + radius]
+                     + 0.25f * sTile[tr][tc + 2 * radius];
+    }
+    __syncthreads();
+
+    /* Vertical pass + optional fused reconstruction epilogue (1 thread / output pixel). */
+    const int32_t oy_l = tid >> 5; /* 0..7 */
+    const int32_t ox_l = tid & 31; /* 0..31 */
+    const int32_t y = oy + oy_l;
+    const int32_t x = bx * BW + ox_l;
+    if (y < out_y0 + out_nr && x < w) {
+        dst[static_cast<size_t>(y) * w + x] = 0.25f * sHor[oy_l][ox_l]
+                                            + 0.50f * sHor[oy_l + radius][ox_l]
+                                            + 0.25f * sHor[oy_l + 2 * radius][ox_l];
+    }
+}
+
+/* sRGB[0,1] -> D65 CIELAB on GPU: EXACT host rgb01_to_lab constants & branches. */
+__global__ static void svr2_rgb01_to_lab_sol_kernel(
+    const float* __restrict__ r_in,
+    const float* __restrict__ g_in,
+    const float* __restrict__ b_in,
+    float* __restrict__ L_out,
+    float* __restrict__ a_out,
+    float* __restrict__ b_out,
+    size_t n)
+{
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float r = svr2_clamp01_dev((r_in[i] + 1.0f) * 0.5f);
+        const float g = svr2_clamp01_dev((g_in[i] + 1.0f) * 0.5f);
+        const float b = svr2_clamp01_dev((b_in[i] + 1.0f) * 0.5f);
+        const float rl = (r > 0.04045f) ? powf((r + 0.055f) / 1.055f, 2.4f) : (r / 12.92f);
+        const float gl = (g > 0.04045f) ? powf((g + 0.055f) / 1.055f, 2.4f) : (g / 12.92f);
+        const float bl = (b > 0.04045f) ? powf((b + 0.055f) / 1.055f, 2.4f) : (b / 12.92f);
+        const float x = (0.4124564f * rl + 0.3575761f * gl + 0.1804375f * bl) / kD65X;
+        const float y = (0.2126729f * rl + 0.7151522f * gl + 0.0721750f * bl);
+        const float z = (0.0193339f * rl + 0.1191920f * gl + 0.9503041f * bl) / kD65Z;
+        constexpr float eps3 = kLabDelta * kLabDelta * kLabDelta;
+        const float fx = (x > eps3) ? cbrtf(x) : ((kLabKappa * x + 16.0f) / 116.0f);
+        const float fy = (y > eps3) ? cbrtf(y) : ((kLabKappa * y + 16.0f) / 116.0f);
+        const float fz = (z > eps3) ? cbrtf(z) : ((kLabKappa * z + 16.0f) / 116.0f);
+        L_out[i] = 116.0f * fy - 16.0f;
+        a_out[i] = 500.0f * (fx - fy);
+        b_out[i] = 200.0f * (fy - fz);
+    }
+}
+
+/* D65 CIELAB -> sRGB[0,1] -> [-1,1] on GPU: EXACT host lab_to_rgb01 constants. */
+__global__ static void svr2_lab_to_rgb01_sol_kernel(
+    const float* __restrict__ L_in,
+    const float* __restrict__ a_in,
+    const float* __restrict__ b_in,
+    float* __restrict__ r_out,
+    float* __restrict__ g_out,
+    float* __restrict__ b_out,
+    size_t n)
+{
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float L = L_in[i], a = a_in[i], lb = b_in[i];
+        const float fy = (L + 16.0f) / 116.0f;
+        const float fx = a / 500.0f + fy;
+        const float fz = fy - lb / 200.0f;
+        const float x = ((fx > kLabDelta) ? (fx * fx * fx) : ((116.0f * fx - 16.0f) / kLabKappa)) * kD65X;
+        const float y = ((fy > kLabDelta) ? (fy * fy * fy) : ((116.0f * fy - 16.0f) / kLabKappa));
+        const float z = ((fz > kLabDelta) ? (fz * fz * fz) : ((116.0f * fz - 16.0f) / kLabKappa)) * kD65Z;
+        const float rl =  3.2404542f * x - 1.5371385f * y - 0.4985314f * z;
+        const float gl = -0.9692660f * x + 1.8760108f * y + 0.0415560f * z;
+        const float bl =  0.0556434f * x - 0.2040259f * y + 1.0572252f * z;
+        auto enc = [](float c) -> float {
+            const float s = (c > 0.0031308f) ? (1.055f * powf(fmaxf(0.0f, c), 1.0f / 2.4f) - 0.055f) : (12.92f * c);
+            return fminf(1.0f, fmaxf(0.0f, s));
+        };
+        r_out[i] = enc(rl) * 2.0f - 1.0f;
+        g_out[i] = enc(gl) * 2.0f - 1.0f;
+        b_out[i] = enc(bl) * 2.0f - 1.0f;
+    }
+}
+
+/* ============================================================================
  * Window Scheduling (exact comfy/ldm/seedvr/model.py:114-167)
  * ============================================================================ */
 
@@ -1244,6 +1393,138 @@ static int32_t run_wavelet_gpu(
     return (ce == cudaSuccess) ? FDIT_SVR2_OK : FDIT_SVR2_ERR_CUDA;
 }
 
+/* FD-W32a Speed-of-Light strip-wise GPU wavelet: the exact linearity identity
+ * content - F(content) + F(style) == content + F(style - content) lets the HOST
+ * build each strip's diff = style - content once (handling in_place_multi top
+ * halo_prev rows), so ONLY the diff crosses PCIe (-33% vs shipping content+style)
+ * into a TWO-buffer pool [d_a | d_b] (-33% VRAM vs the legacy four allocations).
+ * Five fused SMEM 2D a-trous levels ping-pong a->b->a->b->a leaving F(diff) in d_b
+ * core rows; the D2H ships only those core rows and the host applies
+ * op = clamp11_safe(content + F(diff)) -- no sub kernel, no reconstruct launch.
+ * In-place multi-strip halo safety (halo_prev/halo_next) is preserved exactly. */
+static int32_t run_wavelet_gpu_sol(
+    const float* content_nchw,
+    const float* style_nchw,
+    int32_t H,
+    int32_t W,
+    float* out_nchw,
+    cudaStream_t stream)
+{
+    const int32_t max_safe_r = std::max(1, std::min(H, W) / 8);
+    int32_t radii[kWaveletLevels];
+    int32_t halo = 0;
+    for (int i = 0; i < kWaveletLevels; ++i) {
+        radii[i] = std::min(1 << i, max_safe_r);
+        halo += radii[i];
+    }
+    const size_t plane = static_cast<size_t>(H) * W;
+    /* Keep strip buffer <= ~16 MiB per plane (3 planes pooled = 48 MiB max!) and grd.y <= 65535. */
+    const int32_t grid_y_cap = std::max(1, 65535 * 8 - 2 * halo);
+    int32_t max_strip_rows = std::max(64, static_cast<int32_t>((4u * 1024u * 1024u) / std::max(1, W)));
+    if (max_strip_rows > grid_y_cap) max_strip_rows = grid_y_cap;
+    const int32_t strip_core = std::min(H, max_strip_rows);
+    const int32_t max_sh = std::min(H, strip_core + 2 * halo);
+    const size_t buf_elems = static_cast<size_t>(max_sh) * W;
+    const size_t pad_elems = (buf_elems + 3u) & ~static_cast<size_t>(3); /* float4-aligned pool offsets */
+
+    /* For in-place multi-strip mode (out == content), preserve unmodified bottom `halo` rows
+     * before D2H overwrites them so the next strip's top halo stays exact! */
+    const bool in_place_multi = (out_nchw == content_nchw) && (H > strip_core) && (halo > 0);
+    std::vector<float> halo_prev, halo_next;
+    if (in_place_multi) {
+        const size_t halo_elems = static_cast<size_t>(halo) * static_cast<size_t>(W);
+        halo_prev.resize(halo_elems);
+        halo_next.resize(halo_elems);
+    }
+
+    /* Single pooled allocation: [d_a | d_b] -- one cudaMalloc, two strip buffers only! */
+    float* pool = nullptr;
+    if (cudaMalloc(&pool, pad_elems * 2u * sizeof(float)) != cudaSuccess) return FDIT_SVR2_ERR_OOM;
+    float* d_a = pool;
+    float* d_b = pool + pad_elems;
+
+    /* One uninitialized host staging buffer reused for BOTH the H2D diff strip and the
+     * D2H F(diff) core rows across every channel & strip: zero per-strip malloc /
+     * zero-fill overhead (buf_elems >= s_elems always). */
+    std::unique_ptr<float[]> diff(new float[buf_elems]);
+
+    cudaError_t ce = cudaSuccess;
+    for (int32_t ch = 0; ch < 3 && ce == cudaSuccess; ++ch) {
+        const float* cp = content_nchw + ch * plane;
+        const float* sp = style_nchw   + ch * plane;
+        float*       op = out_nchw     + ch * plane;
+
+        for (int32_t y0 = 0; y0 < H && ce == cudaSuccess; y0 += strip_core) {
+            const int32_t y1 = std::min(H, y0 + strip_core);
+            const int32_t sy0 = std::max(0, y0 - halo);
+            const int32_t sy1 = std::min(H, y1 + halo);
+            const int32_t sh = sy1 - sy0;
+            const size_t s_elems = static_cast<size_t>(sh) * W;
+
+            /* Host-side strip diff = style - content (exact linearity identity);
+             * in_place_multi splices the saved top halo_prev rows before they are
+             * overwritten by the upcoming host epilogue into op. */
+            const int32_t top_n = y0 - sy0;
+            const float* spb = sp + static_cast<size_t>(sy0) * W;
+            const float* cpb = cp + static_cast<size_t>(sy0) * W;
+            float* diffp = diff.get();
+            if (in_place_multi && top_n > 0) {
+                /* Top halo rows: content comes from halo_prev (unmodified), style is intact. */
+                const size_t split = static_cast<size_t>(top_n) * W;
+                for (size_t i = 0; i < split; ++i) diffp[i] = spb[i] - halo_prev[i];
+                for (size_t i = split; i < s_elems; ++i) diffp[i] = spb[i] - cpb[i];
+            } else {
+                for (size_t i = 0; i < s_elems; ++i) diffp[i] = spb[i] - cpb[i];
+            }
+
+            if (in_place_multi && y1 < H) {
+                /* strip_core >= 64 > max(halo)=31, so [y1 - halo, y1) lies inside unmodified [y0, y1). */
+                const int32_t save_n = std::min(halo, y1 - y0);
+                memcpy(halo_next.data(), cp + static_cast<size_t>(y1 - save_n) * W,
+                       static_cast<size_t>(save_n) * W * sizeof(float));
+            }
+
+            /* ONLY the diff strip crosses PCIe (-33% vs content+style). */
+            ce = cudaMemcpyAsync(d_a, diffp, s_elems * sizeof(float), cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) break;
+
+            /* 5 fused 2D a-trous levels; parity ping-pong a->b->a->b->a leaves F(diff)
+             * in d_b. Levels 0..3 blur the full strip; level 4 covers ONLY the core
+             * rows [y0 - sy0, y1 - sy0). */
+            for (int lv = 0; lv < kWaveletLevels && ce == cudaSuccess; ++lv) {
+                float* srcb = (lv & 1) ? d_b : d_a;
+                float* dstb = (lv & 1) ? d_a : d_b;
+                const bool last = (lv == kWaveletLevels - 1);
+                const int32_t out_y0 = last ? (y0 - sy0) : 0;
+                const int32_t out_nr = last ? (y1 - y0) : sh;
+                const dim3 grd(static_cast<uint32_t>((W + 31) / 32), static_cast<uint32_t>((out_nr + 7) / 8));
+                svr2_wavelet_2d_sol_kernel<<<grd, dim3(32, 8), 0, stream>>>(
+                    srcb, dstb, sh, W, radii[lv], out_y0, out_nr);
+                ce = cudaGetLastError();
+            }
+            if (ce != cudaSuccess) break;
+
+            /* D2H only the core rows of F(diff) from d_b, then host-side clamped epilogue. */
+            const size_t core_off = static_cast<size_t>(y0 - sy0) * W;
+            const size_t core_n   = static_cast<size_t>(y1 - y0) * W;
+            ce = cudaMemcpyAsync(diffp, d_b + core_off, core_n * sizeof(float), cudaMemcpyDeviceToHost, stream);
+            if (ce != cudaSuccess) break;
+            ce = cudaStreamSynchronize(stream); /* drain before the host reads diffp */
+            if (ce != cudaSuccess) break;
+            {
+                const float* cptr = cp + static_cast<size_t>(y0) * W;
+                float* optr = op + static_cast<size_t>(y0) * W;
+                for (size_t i = 0; i < core_n; ++i) optr[i] = clamp11_safe(cptr[i] + diffp[i]);
+            }
+            if (in_place_multi) halo_prev.swap(halo_next); /* stream already drained above */
+        }
+    }
+    const cudaError_t sync_ce = cudaStreamSynchronize(stream);
+    if (ce == cudaSuccess) ce = sync_ce;
+    cudaFree(pool);
+    return (ce == cudaSuccess) ? FDIT_SVR2_OK : FDIT_SVR2_ERR_CUDA;
+}
+
 static inline void rgb01_to_lab(float r, float g, float b, float& L, float& a, float& lb) {
     const float rl = (r > 0.04045f) ? powf((r + 0.055f) / 1.055f, 2.4f) : (r / 12.92f);
     const float gl = (g > 0.04045f) ? powf((g + 0.055f) / 1.055f, 2.4f) : (g / 12.92f);
@@ -1275,6 +1556,185 @@ static inline void lab_to_rgb01(float L, float a, float lb, float& r, float& g, 
         return std::min(1.0f, std::max(0.0f, s));
     };
     r = enc(rl); g = enc(gl); b = enc(bl);
+}
+
+/* FD-W32a Speed-of-Light AdaIN: the single-pass E[X^2]-E[X]^2 GPU stats suffered
+ * catastrophic cancellation on huge-magnitude inputs (3e38f sanitize) AND were
+ * PCIe-bound at 4MP, so the SoL path runs the EXACT legacy two-pass FP64 math
+ * (mean, then sum((x-cm)^2), eps=1e-5 -> bit-exact scale/shift, non-finite x
+ * sanitized to 0.0f before scale+shift) on THREE concurrent std::thread channels
+ * writing disjoint out slices: 0 B VRAM, 0 PCIe, exception-safe join-before-rethrow. */
+static int32_t run_adain_cpu_sol(
+    const float* content_nchw,
+    const float* style_nchw,
+    int32_t H,
+    int32_t W,
+    float* out_nchw,
+    cudaStream_t stream)
+{
+    (void)stream; /* pure CPU path: no device traffic at all */
+    constexpr double eps = 1e-5;
+    const size_t plane = static_cast<size_t>(H) * static_cast<size_t>(W);
+
+    std::vector<std::thread> th;
+    std::vector<std::exception_ptr> errs(3);
+    auto chan = [&](int32_t ch) {
+        try {
+            const float* cp = content_nchw + static_cast<size_t>(ch) * plane;
+            const float* sp = style_nchw   + static_cast<size_t>(ch) * plane;
+            float*       op = out_nchw     + static_cast<size_t>(ch) * plane;
+            double cm = 0.0, sm = 0.0;
+            for (size_t i = 0; i < plane; ++i) {
+                const float cv_f = cp[i];
+                const float sv_f = sp[i];
+                cm += std::isfinite(cv_f) ? static_cast<double>(cv_f) : 0.0;
+                sm += std::isfinite(sv_f) ? static_cast<double>(sv_f) : 0.0;
+            }
+            cm /= static_cast<double>(plane);
+            sm /= static_cast<double>(plane);
+            if (!std::isfinite(cm)) cm = 0.0;
+            if (!std::isfinite(sm)) sm = 0.0;
+            double cv = 0.0, sv = 0.0;
+            for (size_t i = 0; i < plane; ++i) {
+                const float cv_f = cp[i];
+                const float sv_f = sp[i];
+                const double dc = (std::isfinite(cv_f) ? static_cast<double>(cv_f) : 0.0) - cm;
+                const double ds = (std::isfinite(sv_f) ? static_cast<double>(sv_f) : 0.0) - sm;
+                cv += dc * dc;
+                sv += ds * ds;
+            }
+            const double cvar = (std::isfinite(cv) && cv >= 0.0) ? (cv / static_cast<double>(plane)) : 0.0;
+            const double svar = (std::isfinite(sv) && sv >= 0.0) ? (sv / static_cast<double>(plane)) : 0.0;
+            const double cstd = sqrt(cvar + eps);
+            const double sstd = sqrt(svar + eps);
+            const double ratio = (std::isfinite(cstd) && std::isfinite(sstd) && cstd > 0.0) ? (sstd / cstd) : 1.0;
+            const float scale = std::isfinite(ratio) ? static_cast<float>(ratio) : 1.0f;
+            const double sh_d = sm - cm * ratio;
+            const float shift = std::isfinite(sh_d) ? static_cast<float>(sh_d) : 0.0f;
+            for (size_t i = 0; i < plane; ++i) {
+                const float x = std::isfinite(cp[i]) ? cp[i] : 0.0f;
+                op[i] = clamp11_safe(x * scale + shift);
+            }
+        } catch (...) { errs[ch] = std::current_exception(); }
+    };
+    try {
+        th.emplace_back(chan, 0);
+        th.emplace_back(chan, 1);
+        th.emplace_back(chan, 2);
+    } catch (...) {
+        for (auto& t : th) if (t.joinable()) t.join();
+        throw;
+    }
+    for (auto& t : th) t.join();
+    for (const auto& e : errs) if (e) std::rethrow_exception(e);
+    return FDIT_SVR2_OK;
+}
+
+/* Run the 2-or-3 independent histogram-match channels concurrently with std::thread.
+ * Exception-safe: every worker stores its exception_ptr into a pre-sized slot and ALL
+ * threads join before any rethrow, so std::terminate can NEVER trigger (even if a
+ * thread constructor itself throws bad_alloc). */
+static void svr2_histogram_match_parallel(
+    std::vector<float>& ca, const std::vector<float>& sa,
+    std::vector<float>& cb, const std::vector<float>& sb,
+    std::vector<float>& cL, const std::vector<float>& sL,
+    size_t plane, float lw)
+{
+    std::vector<std::thread> th;
+    std::vector<std::exception_ptr> errs(3);
+    try {
+        th.emplace_back([&]() {
+            try { histogram_match_channel_inplace(ca.data(), sa.data(), plane, 0.0f); }
+            catch (...) { errs[0] = std::current_exception(); }
+        });
+        th.emplace_back([&]() {
+            try { histogram_match_channel_inplace(cb.data(), sb.data(), plane, 0.0f); }
+            catch (...) { errs[1] = std::current_exception(); }
+        });
+        if (lw < 1.0f) {
+            th.emplace_back([&]() {
+                try { histogram_match_channel_inplace(cL.data(), sL.data(), plane, lw); }
+                catch (...) { errs[2] = std::current_exception(); }
+            });
+        }
+    } catch (...) {
+        for (auto& t : th) if (t.joinable()) t.join();
+        throw;
+    }
+    for (auto& t : th) t.join();
+    for (const auto& e : errs) if (e) std::rethrow_exception(e);
+}
+
+/* FD-W32a Speed-of-Light hybrid GPU + parallel-CPU LAB color fix:
+ * Step 1 SoL wavelet -> Step 2 GPU sRGB<->D65 CIELAB -> Step 3 concurrent CPU
+ * quantile histogram match on a/b(+L) -> Step 4 GPU CIELAB->sRGB epilogue. */
+static int32_t run_lab_colorfix_gpu_sol(
+    const float* content_nchw,
+    const float* style_nchw,
+    int32_t H,
+    int32_t W,
+    float lw,
+    float* out_nchw,
+    cudaStream_t stream)
+{
+    const size_t plane = static_cast<size_t>(H) * static_cast<size_t>(W);
+    const size_t trip_bytes = 3u * plane * sizeof(float);
+
+    /* Step 1: SoL wavelet reconstruction into the host wav buffer. */
+    std::vector<float> wav(3u * plane);
+    int32_t rc = run_wavelet_gpu_sol(content_nchw, style_nchw, H, W, wav.data(), stream);
+    if (rc != FDIT_SVR2_OK) return rc;
+
+    /* Pooled device memory (ONE cudaMalloc): [style->out | wav | lab_c | lab_s]. */
+    float* pool = nullptr;
+    if (cudaMalloc(&pool, 12u * plane * sizeof(float)) != cudaSuccess) return FDIT_SVR2_ERR_OOM;
+    struct Svr2LabPoolFree { float* p; cudaStream_t s; ~Svr2LabPoolFree() { cudaStreamSynchronize(s); cudaFree(p); } } pf{pool, stream};
+    float* d_style = pool;              /* step-2 style input, reused as step-4 out buffer */
+    float* d_wav   = pool + 3u * plane; /* step-1 wavelet result */
+    float* d_lc    = pool + 6u * plane; /* content L/a/b */
+    float* d_ls    = pool + 9u * plane; /* style L/a/b */
+
+    cudaError_t ce = cudaMemcpyAsync(d_style, style_nchw, trip_bytes, cudaMemcpyHostToDevice, stream);
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(d_wav, wav.data(), trip_bytes, cudaMemcpyHostToDevice, stream);
+    if (ce != cudaSuccess) return FDIT_SVR2_ERR_CUDA;
+
+    /* Step 2: sRGB -> D65 CIELAB on GPU for BOTH the wavelet result and the style. */
+    const dim3 grd(static_cast<uint32_t>((plane + 255u) / 256u));
+    svr2_rgb01_to_lab_sol_kernel<<<grd, 256, 0, stream>>>(
+        d_wav, d_wav + plane, d_wav + 2u * plane, d_lc, d_lc + plane, d_lc + 2u * plane, plane);
+    svr2_rgb01_to_lab_sol_kernel<<<grd, 256, 0, stream>>>(
+        d_style, d_style + plane, d_style + 2u * plane, d_ls, d_ls + plane, d_ls + 2u * plane, plane);
+    ce = cudaGetLastError();
+    if (ce != cudaSuccess) return FDIT_SVR2_ERR_CUDA;
+
+    /* D2H the six LAB planes for CPU quantile histogram matching. */
+    std::vector<float> cL(plane), ca(plane), cb(plane), sL(plane), sa(plane), sb(plane);
+    ce = cudaMemcpyAsync(cL.data(), d_lc, plane * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(ca.data(), d_lc + plane, plane * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(cb.data(), d_lc + 2u * plane, plane * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(sL.data(), d_ls, plane * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(sa.data(), d_ls + plane, plane * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(sb.data(), d_ls + 2u * plane, plane * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+    if (ce != cudaSuccess) return FDIT_SVR2_ERR_CUDA;
+
+    /* Step 3: concurrent quantile histogram match on a, b (+ L when lw < 1). */
+    svr2_histogram_match_parallel(ca, sa, cb, sb, cL, sL, plane, lw);
+
+    /* H2D the matched channels back into the d_lc slots (same-stream ordering makes
+     * the sync below redundant: the step-4 kernel cannot start before these copies). */
+    ce = cudaMemcpyAsync(d_lc, cL.data(), plane * sizeof(float), cudaMemcpyHostToDevice, stream);
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(d_lc + plane, ca.data(), plane * sizeof(float), cudaMemcpyHostToDevice, stream);
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(d_lc + 2u * plane, cb.data(), plane * sizeof(float), cudaMemcpyHostToDevice, stream);
+    if (ce != cudaSuccess) return FDIT_SVR2_ERR_CUDA;
+
+    /* Step 4: D65 CIELAB -> sRGB -> [-1,1] on GPU straight into the out buffer. */
+    svr2_lab_to_rgb01_sol_kernel<<<grd, 256, 0, stream>>>(
+        d_lc, d_lc + plane, d_lc + 2u * plane, d_style, d_style + plane, d_style + 2u * plane, plane);
+    ce = cudaGetLastError();
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(out_nchw, d_style, trip_bytes, cudaMemcpyDeviceToHost, stream);
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+    return (ce == cudaSuccess) ? FDIT_SVR2_OK : FDIT_SVR2_ERR_CUDA;
 }
 
 /* Clamped Mitchell-Netravali (B=1/3, C=1/3) separable resize (RGB8 HWC -> NCHW FP32 [0,1])
@@ -2634,11 +3094,21 @@ FDIT_API int32_t fdit_seedvr2_color_fix_f32(
     }
     if (!style_nchw_f32_host) return FDIT_SVR2_ERR_ARG;
 
+    /* FD-W32a dynamic per-call opt-out: legacy kernels / CPU ADAIN / CPU LAB stay
+     * fully intact behind FDIT_SVR2_COLORFIX_LEGACY=1; default is the SoL path. */
+    const bool use_legacy = svr2_colorfix_use_legacy();
+
     if (method == FDIT_SVR2_COLOR_WAVELET) {
+        if (!use_legacy) {
+            return run_wavelet_gpu_sol(content_nchw_f32_host, style_nchw_f32_host, height, width, out_nchw_f32_host, stream);
+        }
         return run_wavelet_gpu(content_nchw_f32_host, style_nchw_f32_host, height, width, out_nchw_f32_host, stream);
     }
 
     if (method == FDIT_SVR2_COLOR_ADAIN) {
+        if (!use_legacy) {
+            return run_adain_cpu_sol(content_nchw_f32_host, style_nchw_f32_host, height, width, out_nchw_f32_host, stream);
+        }
         constexpr double eps = 1e-5;
         for (int32_t ch = 0; ch < 3; ++ch) {
             const float* cp = content_nchw_f32_host + ch * plane;
@@ -2683,6 +3153,9 @@ FDIT_API int32_t fdit_seedvr2_color_fix_f32(
     if (method == FDIT_SVR2_COLOR_LAB) {
         if (!std::isfinite(lab_lum_weight)) return FDIT_SVR2_ERR_ARG;
         const float lw = (lab_lum_weight < 0.0f) ? 0.8f : std::min(1.0f, lab_lum_weight);
+        if (!use_legacy) {
+            return run_lab_colorfix_gpu_sol(content_nchw_f32_host, style_nchw_f32_host, height, width, lw, out_nchw_f32_host, stream);
+        }
         /* Step 1: exact wavelet_reconstruction first! */
         std::vector<float> wav(3u * plane);
         int32_t rc = run_wavelet_gpu(content_nchw_f32_host, style_nchw_f32_host, height, width, wav.data(), stream);
