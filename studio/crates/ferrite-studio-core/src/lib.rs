@@ -7,11 +7,13 @@
 #![deny(clippy::all)]
 
 pub mod cuda_rt;
+pub mod color_grade;
 pub mod ffi;
 pub mod lens_match;
 pub mod pipeline;
 pub mod prompt_cache;
 pub mod qwen21_sculpt;
+pub mod raw_import;
 pub mod recipe;
 pub mod server;
 pub mod shot_store;
@@ -27,12 +29,14 @@ use thiserror::Error;
 
 use crate::cuda_rt::{VramInfo, global_cuda_runtime};
 use crate::ffi::{DynamicEngine, EngineCapabilities, EngineMode, FditLoraFoldOptions, FfiError};
-use crate::pipeline::{AuxPaths, GpuSession, LoadedModelsSummary};
+use crate::color_grade::{AutoBalanceResult, ProColorGrade, ProGradeRenderResponse};
+use crate::pipeline::{AuxPaths, AuxPathsPatch, GpuSession, LoadedModelsSummary};
 use crate::prompt_cache::{DEFAULT_PROMPT_CACHE_BYTES, PromptCacheStats, PromptEmbeddingCache};
 use crate::recipe::{
     BeautyPreset, ClassifiedFile, DarkroomSliders, FerriteRecipe, FilmStock, MINIMAX_H3_MIN_PIXELS,
     OpticalPreset, RecipeError, classify_dropped_file, default_pop_strength,
 };
+use crate::raw_import::ImportPhotoResponse;
 use crate::shot_store::{ShotStore, StoredShot};
 use crate::tokenizer::{PromptTemplate, TokenizerBridge, TokenizerMode};
 
@@ -387,6 +391,129 @@ pub struct ShotStoreStats {
     pub max_bytes: usize,
 }
 
+/// One classified asset discovered by [`StudioService::scan_models_dir`] (Wave FD-S1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScannedModelAsset {
+    pub path: String,
+    /// Asset kind: `dit` / `vae` / `text_encoder` / `tokenizer` / `moge2` / `ben3` /
+    /// `seedvr2` / `seedvr2_vae` / `qwen21_dit` / `qwen21_vae` / `qwen21_te` / `qwen21_fun_ctrl`.
+    pub kind: String,
+}
+
+/// Result of a bounded model-directory auto-scan (depth <= 3, max 4096 files).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanModelsResponse {
+    pub scanned_files: usize,
+    /// `true` when the 4096-file cap truncated the walk.
+    pub truncated: bool,
+    pub assets: Vec<ScannedModelAsset>,
+    /// Full model catalog AFTER auto-registration of every discovered asset.
+    pub models: Vec<ModelDescriptor>,
+}
+
+/// Classify one candidate model file by filename heuristics (`None` => not a model asset).
+fn classify_model_asset(path: &Path) -> Option<(&'static str, Option<&'static str>)> {
+    let name = crate::recipe::portable_file_name(&path.to_string_lossy()).to_lowercase();
+    let is_json = name.ends_with(".json");
+    if !(name.ends_with(".safetensors")
+        || name.ends_with(".gguf")
+        || name.ends_with(".bin")
+        || is_json)
+    {
+        return None;
+    }
+    // Only tokenizer JSON files are assets — `config.json` / `model_index.json` etc. are not.
+    if is_json && !name.contains("tokenizer") {
+        return None;
+    }
+    if name.contains("tokenizer") {
+        Some(("tokenizer", None))
+    } else if name.contains("ben3") {
+        Some(("ben3", None))
+    } else if name.contains("moge") {
+        Some(("moge2", None))
+    } else if name.contains("seedvr2") {
+        Some((
+            if name.contains("vae") { "seedvr2_vae" } else { "seedvr2" },
+            Some("seedvr2-7b-sharp"),
+        ))
+    } else if name.contains("fun_ctrl")
+        || name.contains("fun_controlnet")
+        || name.contains("qwen21")
+        || name.contains("qwen_image_2_1")
+        || name.contains("qwen_image_2.1")
+        || name.contains("qwen-image-2.1")
+    {
+        Some((
+            if name.contains("vae") {
+                "qwen21_vae"
+            } else if name.contains("text_encoder") || name.contains("_te") {
+                "qwen21_te"
+            } else if name.contains("fun_ctrl") || name.contains("fun_controlnet") {
+                "qwen21_fun_ctrl"
+            } else {
+                "qwen21_dit"
+            },
+            Some("qwen-image-2.1"),
+        ))
+    } else if name.contains("text_encoder") || name.contains("_te.") || name.starts_with("te_") || name.contains("qwen3") {
+        Some(("text_encoder", None))
+    } else if name.contains("vae") {
+        // Branch-specific VAE checkpoints register onto their dedicated AuxPaths slots.
+        Some((
+            if name.contains("zimage") || name.contains("z_image") {
+                "zimage_vae"
+            } else if name.contains("minimax") {
+                "minimax_vae"
+            } else {
+                "vae"
+            },
+            None,
+        ))
+    } else {
+        // Built-in DiT filenames map onto their catalog presets; anything else is a custom DiT.
+        Some((
+            "dit",
+            if name.contains("flux3") {
+                Some("flux3-klein-sd")
+            } else if name.contains("flux2") || name.contains("klein") {
+                Some("flux2-klein-9b")
+            } else if name.contains("z_image") || name.contains("zimage") {
+                Some("z-image-turbo")
+            } else if name.contains("minimax") {
+                Some("minimax-h3")
+            } else {
+                None
+            },
+        ))
+    }
+}
+
+/// Register (or update) a scanned model checkpoint against the live catalog — mirrors
+/// [`StudioService::register_model_path`] but operates on an already-locked [`ServiceState`].
+fn register_scanned_model(models: &mut Vec<ModelDescriptor>, id: &str, path: String) {
+    if let Some(m) = models.iter_mut().find(|m| m.id == id) {
+        m.local_path = Some(path);
+        m.registered = true;
+    } else {
+        let name = crate::recipe::portable_file_name(&path).to_string();
+        models.push(ModelDescriptor {
+            id: id.to_string(),
+            label: name,
+            license: "Local".into(),
+            default_quant: "auto".into(),
+            default_steps: 4,
+            default_width: 1024,
+            default_height: 1024,
+            min_recommended_px: None,
+            arch: "flux2".into(),
+            supports_kv_ref: true,
+            local_path: Some(path),
+            registered: true,
+        });
+    }
+}
+
 struct ServiceState {
     /// Lazily-loaded C handles; MUST be declared BEFORE `engine` so `Drop` frees every handle
     /// through still-live library symbols (zero use-after-`dlclose`).
@@ -506,6 +633,20 @@ fn builtin_models() -> Vec<ModelDescriptor> {
             min_recommended_px: Some(MINIMAX_H3_MIN_PIXELS),
             arch: "h3".into(),
             supports_kv_ref: false,
+            local_path: None,
+            registered: false,
+        },
+        ModelDescriptor {
+            id: "qwen-image-2.1".into(),
+            label: "Qwen-Image 2.1 · Apache-2.0".into(),
+            license: "Apache-2.0".into(),
+            default_quant: "bf16".into(),
+            default_steps: 20,
+            default_width: 1024,
+            default_height: 1024,
+            min_recommended_px: None,
+            arch: "qwen21".into(),
+            supports_kv_ref: true,
             local_path: None,
             registered: false,
         },
@@ -1145,7 +1286,9 @@ impl StudioService {
                     shot.preview_rgb8.clone()
                 };
                 if req.format == ExportFormat::Jpg95 {
-                    // Real JPEG at quality 95 (not the image crate's default 75).
+                    // Real JPEG at quality 95 (not the image crate's default 75). The maximum-quality
+                    // HQ Q=100 path lives in `shot_store::encode_jpeg_rgb8_quality` (FD-S2 will wire
+                    // an `ExportFormat::Jpg100` variant together with the ferrite-server match arm).
                     use image::codecs::jpeg::JpegEncoder;
                     let file = std::fs::File::create(Path::new(&req.out_path))
                         .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
@@ -1563,6 +1706,292 @@ impl StudioService {
         } = &mut *st;
         pipeline::run_ben3_matting(engine, gpu_session, aux_paths, &req)
     }
+
+    /// Snapshot of the currently registered auxiliary asset paths (Wave FD-S1).
+    pub fn aux_paths(&self) -> AuxPaths {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.aux_paths.clone()
+    }
+
+    /// Register/override auxiliary asset paths from a partial patch; returns the merged [`AuxPaths`].
+    pub fn register_aux_paths(&self, patch: AuxPathsPatch) -> AuxPaths {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        patch.apply_to(&mut st.aux_paths);
+        st.aux_paths.clone()
+    }
+
+    /// Import photo bytes (PNG / JPEG / WebP / camera RAW) as a pre-darkroom [`StoredShot`] carrying
+    /// raw linear RGB so live GPU Darkroom + Pro Color Grade work immediately on ANY imported photo.
+    pub fn import_photo_bytes(
+        &self,
+        bytes: &[u8],
+        filename: &str,
+    ) -> Result<ImportPhotoResponse, ServiceError> {
+        let (width, height, rgb8, linear, import_mode) =
+            crate::raw_import::decode_photo_or_raw_bytes(bytes, filename)?;
+        let mut st = self.state.lock().expect("studio state poisoned");
+        st.seq_counter += 1;
+        let sha256 = shot_store::sha256_hex(&rgb8);
+        let shot_id = format!("import-{:04}-{}", st.seq_counter, &sha256[..8]);
+        let shot = StoredShot::new(
+            shot_id.clone(),
+            width,
+            height,
+            Some(linear),
+            rgb8.clone(),
+            FerriteRecipe::default(),
+            pipeline::now_unix_ms(),
+        );
+        st.shot_store.insert(shot);
+        Ok(ImportPhotoResponse {
+            shot_id,
+            filename: filename.to_string(),
+            width,
+            height,
+            import_mode,
+            sha256,
+            histogram: crate::color_grade::compute_rgb_histogram(&rgb8),
+        })
+    }
+
+    /// Import a photo / camera RAW file from disk (reads bytes, then [`import_photo_bytes`]).
+    pub fn import_photo_path(&self, path: &Path) -> Result<ImportPhotoResponse, ServiceError> {
+        let bytes = std::fs::read(path).map_err(|e| {
+            ServiceError::MissingAsset(format!("photo import {}: {e}", path.display()))
+        })?;
+        let filename = path
+            .file_name()
+            .map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+        self.import_photo_bytes(&bytes, &filename)
+    }
+
+    /// Render a stored shot through the full Pro Color Grade chain (optional Darkroom pre-pass in
+    /// linear space) into encoded preview bytes + live 256-bin histogram + stage trace. Offline engine
+    /// falls back to the honest pure-CPU approximation marked [`EngineMode::Offline`].
+    pub fn render_pro_grade_bytes(
+        &self,
+        shot_id: &str,
+        grade: &ProColorGrade,
+        darkroom: Option<&DarkroomPreviewRequest>,
+        format: PreviewFormat,
+    ) -> Result<ProGradeRenderResponse, ServiceError> {
+        grade.validate()?;
+        let mut st = self.state.lock().expect("studio state poisoned");
+        let shot = st
+            .shot_store
+            .get(shot_id)
+            .cloned()
+            .ok_or_else(|| ServiceError::MissingAsset(format!("shot {shot_id}")))?;
+        let raw = shot
+            .raw_linear_rgb_f32
+            .clone()
+            .ok_or_else(|| ServiceError::MissingAsset("raw linear RGB".into()))?;
+        let engine_mode = st.engine.capabilities().engine_mode;
+        let started = Instant::now();
+        let (graded_linear, stages_run) = if engine_mode == EngineMode::Cuda {
+            let base = match darkroom {
+                Some(req) => {
+                    let mut grading_recipe = shot.recipe.clone();
+                    grading_recipe.sliders = req.sliders;
+                    grading_recipe.film_stock = req.film_stock;
+                    grading_recipe.beauty_preset = req.beauty_preset;
+                    grading_recipe.optical_preset = req.optical_preset;
+                    grading_recipe.pop_strength = req.pop_strength;
+                    pipeline::apply_darkroom_linear_f32(
+                        &st.engine,
+                        &raw,
+                        shot.width,
+                        shot.height,
+                        &grading_recipe,
+                        req.lut_cube.as_deref(),
+                        true,
+                        req.lut_strength,
+                    )?
+                }
+                None => raw.clone(),
+            };
+            // Fail closed when the grade requests color match but the reference shot is absent or
+            // carries no raw linear RGB; dims travel with the buffer so the ref is measured at its
+            // OWN width/height by `color_match_measure_f32`.
+            let ref_linear = match (&grade.color_match_ref_shot_id, grade.color_match_opacity > 0.0) {
+                (Some(id), true) => {
+                    let ref_shot = st
+                        .shot_store
+                        .get(id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            ServiceError::MissingAsset(format!("color match reference shot {id}"))
+                        })?;
+                    let rgb = ref_shot.raw_linear_rgb_f32.clone().ok_or_else(|| {
+                        ServiceError::MissingAsset("color match reference raw linear RGB".into())
+                    })?;
+                    Some((rgb, ref_shot.width, ref_shot.height))
+                }
+                _ => None,
+            };
+            let ref_arg = ref_linear
+                .as_ref()
+                .map(|(rgb, w, h)| (rgb.as_slice(), *w, *h));
+            let out = crate::color_grade::apply_pro_color_grade_gpu(
+                &st.engine,
+                &base,
+                shot.width,
+                shot.height,
+                grade,
+                ref_arg,
+            )?;
+            (out.rgb_f32, out.stages_run)
+        } else {
+            let lin = crate::color_grade::apply_pro_color_grade_cpu_fallback(
+                &raw,
+                shot.width,
+                shot.height,
+                grade,
+            )?;
+            (lin, vec!["cpu_fallback".to_string()])
+        };
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let rgb8 = shot_store::f32_linear_to_srgb_rgb8(&graded_linear, shot.width, shot.height)
+            .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
+        let histogram = crate::color_grade::compute_rgb_histogram(&rgb8);
+        let bytes = encode_preview(&rgb8, shot.width, shot.height, format)?;
+        let content_type = match format {
+            PreviewFormat::Png => "image/png",
+            PreviewFormat::Jpeg => "image/jpeg",
+            PreviewFormat::Webp => "image/webp",
+        };
+        Ok(ProGradeRenderResponse {
+            bytes,
+            content_type,
+            width: shot.width,
+            height: shot.height,
+            elapsed_ms,
+            engine_mode,
+            histogram,
+            stages_run,
+        })
+    }
+
+    /// 1-click GPU Auto Balance for a stored shot's raw linear RGB. Honest typed error when the
+    /// engine is offline (never fakes a solve).
+    pub fn auto_balance_shot(&self, shot_id: &str) -> Result<AutoBalanceResult, ServiceError> {
+        let mut st = self.state.lock().expect("studio state poisoned");
+        if st.engine.capabilities().engine_mode != EngineMode::Cuda {
+            return Err(ServiceError::Engine(
+                "auto balance requires the live CUDA engine (offline mode never fakes a solve)".into(),
+            ));
+        }
+        let shot = st
+            .shot_store
+            .get(shot_id)
+            .cloned()
+            .ok_or_else(|| ServiceError::MissingAsset(format!("shot {shot_id}")))?;
+        let raw = shot
+            .raw_linear_rgb_f32
+            .ok_or_else(|| ServiceError::MissingAsset("raw linear RGB".into()))?;
+        crate::color_grade::solve_auto_balance_gpu(&st.engine, &raw, shot.width, shot.height)
+    }
+
+    /// Scan a model directory (bounded recursion depth <= 3, max 4096 files), classify discovered
+    /// DiT / VAE / TE / Tokenizer / MoGe2 / BEN3 / SeedVR2 / Qwen2.1 assets and auto-register them
+    /// onto the live catalog + [`AuxPaths`] (Wave FD-S1 Model Folder Auto-Scanner).
+    pub fn scan_models_dir(&self, dir: &Path) -> Result<ScanModelsResponse, ServiceError> {
+        if !dir.is_dir() {
+            return Err(ServiceError::MissingAsset(format!(
+                "model directory: {}",
+                dir.display()
+            )));
+        }
+        const MAX_DEPTH: usize = 3;
+        const MAX_FILES: usize = 4096;
+        let mut stack = vec![(dir.to_path_buf(), 0usize)];
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        let mut truncated = false;
+        while let Some((path, depth)) = stack.pop() {
+            let entries = match std::fs::read_dir(&path) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let child = entry.path();
+                // Recursion is bounded at depth <= 3: only DIRECTORIES below MAX_DEPTH are skipped,
+                // so files sitting exactly at depth == MAX_DEPTH are still scanned.
+                if child.is_dir() {
+                    if depth < MAX_DEPTH {
+                        stack.push((child, depth + 1));
+                    }
+                } else if files.len() >= MAX_FILES {
+                    truncated = true;
+                    break;
+                } else {
+                    files.push(child);
+                }
+            }
+            if truncated {
+                break;
+            }
+        }
+
+        let mut assets: Vec<ScannedModelAsset> = Vec::new();
+        let scanned_files = files.len();
+        let mut st = self.state.lock().expect("studio state poisoned");
+        for path in files {
+            let Some((kind, builtin_id)) = classify_model_asset(&path) else {
+                continue;
+            };
+            let path_str = path.to_string_lossy().into_owned();
+            match kind {
+                "vae" => st.aux_paths.vae_path = Some(path_str.clone()),
+                "zimage_vae" => st.aux_paths.zimage_vae_path = Some(path_str.clone()),
+                "minimax_vae" => st.aux_paths.minimax_vae_path = Some(path_str.clone()),
+                "text_encoder" => st.aux_paths.te_path = Some(path_str.clone()),
+                "tokenizer" => st.aux_paths.qwen21_tokenizer_path = Some(path_str.clone()),
+                "ben3" => st.aux_paths.ben3_path = Some(path_str.clone()),
+                "moge2" => st.aux_paths.moge2_path = Some(path_str.clone()),
+                "seedvr2_vae" => st.aux_paths.seedvr2_vae_path = Some(path_str.clone()),
+                "qwen21_vae" => st.aux_paths.qwen21_vae_path = Some(path_str.clone()),
+                "qwen21_te" => st.aux_paths.qwen21_te_path = Some(path_str.clone()),
+                "qwen21_fun_ctrl" => st.aux_paths.qwen21_fun_ctrl_path = Some(path_str.clone()),
+                "seedvr2" => register_scanned_model(
+                    &mut st.models,
+                    builtin_id.unwrap_or("seedvr2-7b-sharp"),
+                    path_str.clone(),
+                ),
+                "qwen21_dit" => register_scanned_model(
+                    &mut st.models,
+                    builtin_id.unwrap_or("qwen-image-2.1"),
+                    path_str.clone(),
+                ),
+                _ => {
+                    // Custom / built-in-mapped DiT checkpoint: prefer the mapped catalog id.
+                    let id = builtin_id.map_or_else(
+                        || {
+                            path.file_stem()
+                                .map_or_else(|| path_str.clone(), |s| s.to_string_lossy().into_owned())
+                        },
+                        String::from,
+                    );
+                    register_scanned_model(&mut st.models, &id, path_str.clone());
+                }
+            }
+            assets.push(ScannedModelAsset {
+                path: path_str,
+                kind: kind.to_string(),
+            });
+        }
+        Ok(ScanModelsResponse {
+            scanned_files,
+            truncated,
+            assets,
+            models: st.models.clone(),
+        })
+    }
 }
 
 /// Build a [`DarkroomParamsDto`] for a recipe (used by the MiniMax H3 response path).
@@ -1792,5 +2221,55 @@ mod tests {
             .expect("re-import");
         assert_eq!(loaded, recipe);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_classify_rejects_config_json_and_maps_qwen_assets() {
+        // Non-tokenizer JSON files are NOT model assets.
+        assert!(classify_model_asset(Path::new("/m/config.json")).is_none());
+        assert!(classify_model_asset(Path::new("/m/model_index.json")).is_none());
+        assert_eq!(
+            classify_model_asset(Path::new("/m/tokenizer.json")),
+            Some(("tokenizer", None))
+        );
+        // Qwen-Image-2.1 (dot form) + fun_controlnet classify into the qwen21 group.
+        assert_eq!(
+            classify_model_asset(Path::new("/m/qwen_image_2.1_dit.safetensors")),
+            Some(("qwen21_dit", Some("qwen-image-2.1")))
+        );
+        assert_eq!(
+            classify_model_asset(Path::new("/m/fun_controlnet.safetensors")),
+            Some(("qwen21_fun_ctrl", Some("qwen-image-2.1")))
+        );
+        assert_eq!(
+            classify_model_asset(Path::new("/m/qwen_image_2.1_vae.safetensors")),
+            Some(("qwen21_vae", Some("qwen-image-2.1")))
+        );
+        // Built-in DiT filenames map onto their catalog presets; branch VAEs get dedicated slots.
+        assert_eq!(
+            classify_model_asset(Path::new("/m/flux3_dit.safetensors")),
+            Some(("dit", Some("flux3-klein-sd")))
+        );
+        assert_eq!(
+            classify_model_asset(Path::new("/m/flux2_klein.safetensors")),
+            Some(("dit", Some("flux2-klein-9b")))
+        );
+        assert_eq!(
+            classify_model_asset(Path::new("/m/minimax_h3_dit.safetensors")),
+            Some(("dit", Some("minimax-h3")))
+        );
+        assert_eq!(
+            classify_model_asset(Path::new("/m/zimage_vae.safetensors")),
+            Some(("zimage_vae", None))
+        );
+        assert_eq!(
+            classify_model_asset(Path::new("/m/minimax_vae.safetensors")),
+            Some(("minimax_vae", None))
+        );
+        // Unknown safetensors stays a custom DiT with no builtin mapping.
+        assert_eq!(
+            classify_model_asset(Path::new("/m/my_custom_dit.safetensors")),
+            Some(("dit", None))
+        );
     }
 }

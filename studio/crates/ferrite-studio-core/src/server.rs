@@ -69,6 +69,9 @@ impl LocalHttpServer {
                 while !stop_clone.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _peer)) => {
+                            // `AtomicUsize::try_update` is the post-1.95 name; keep the MSRV-1.88
+                            // `fetch_update` spelling here (identical semantics).
+                            #[allow(deprecated)]
                             let acquired = active_conns
                                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                                     (cur < MAX_CONCURRENT_CONNECTIONS).then_some(cur + 1)

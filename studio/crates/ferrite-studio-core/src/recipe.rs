@@ -1110,6 +1110,15 @@ pub fn classify_dropped_file(raw_path: &str) -> ClassifiedFile {
             detail: meta,
         };
     }
+    if crate::raw_import::is_raw_extension(&file_name) {
+        return ClassifiedFile {
+            path: raw_path.to_string(),
+            file_name,
+            kind: DroppedFileKind::ImageReference,
+            confidence: "exact".into(),
+            detail: "Camera RAW photograph".into(),
+        };
+    }
     if lower.ends_with(".png")
         || lower.ends_with(".jpg")
         || lower.ends_with(".jpeg")

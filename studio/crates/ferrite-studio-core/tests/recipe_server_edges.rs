@@ -664,7 +664,7 @@ fn offline_service_health_invariants() {
 fn builtin_model_catalog_invariants() {
     let svc = offline_service();
     let models = svc.list_models();
-    assert_eq!(models.len(), 6, "six built-in model presets");
+    assert_eq!(models.len(), 7, "seven built-in model presets");
 
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
     for expected in [
@@ -674,6 +674,7 @@ fn builtin_model_catalog_invariants() {
         "dev-32b",
         "seedvr2-7b-sharp",
         "minimax-h3",
+        "qwen-image-2.1",
     ] {
         assert!(ids.contains(&expected), "missing built-in model {expected}");
     }

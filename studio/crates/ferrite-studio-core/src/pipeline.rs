@@ -83,6 +83,22 @@ pub struct AuxPaths {
     /// deserialize to `None`.
     #[serde(default)]
     pub ben3_path: Option<String>,
+    /// Qwen-Image-2.1 text encoder checkpoint (Wave FD-S1). Falls back to the
+    /// `FERRITE_DIT_QWEN21_TE` environment variable when `None`.
+    #[serde(default)]
+    pub qwen21_te_path: Option<String>,
+    /// Qwen-Image-2.1 VAE checkpoint (Wave FD-S1). Falls back to the `FERRITE_DIT_QWEN21_VAE`
+    /// environment variable when `None`.
+    #[serde(default)]
+    pub qwen21_vae_path: Option<String>,
+    /// Qwen-Image-2.1 tokenizer.json (Wave FD-S1). Falls back to the
+    /// `FERRITE_DIT_QWEN21_TOKENIZER` environment variable when `None`.
+    #[serde(default)]
+    pub qwen21_tokenizer_path: Option<String>,
+    /// Qwen-Image-2.1 fun-control checkpoint (Wave FD-S1). Falls back to the
+    /// `FERRITE_DIT_QWEN21_FUN_CTRL` environment variable when `None`.
+    #[serde(default)]
+    pub qwen21_fun_ctrl_path: Option<String>,
 }
 
 impl AuxPaths {
@@ -126,6 +142,103 @@ impl AuxPaths {
         self.ben3_path
             .clone()
             .or_else(|| std::env::var("FERRITE_BEN3_MODEL").ok())
+    }
+
+    /// Resolve the Qwen-Image-2.1 TE path from an explicit override or `FERRITE_DIT_QWEN21_TE`.
+    pub fn resolve_qwen21_te(&self) -> Option<String> {
+        self.qwen21_te_path
+            .clone()
+            .or_else(|| std::env::var("FERRITE_DIT_QWEN21_TE").ok())
+    }
+
+    /// Resolve the Qwen-Image-2.1 VAE path from an explicit override or `FERRITE_DIT_QWEN21_VAE`.
+    pub fn resolve_qwen21_vae(&self) -> Option<String> {
+        self.qwen21_vae_path
+            .clone()
+            .or_else(|| std::env::var("FERRITE_DIT_QWEN21_VAE").ok())
+    }
+
+    /// Resolve the Qwen-Image-2.1 tokenizer path from an explicit override or
+    /// `FERRITE_DIT_QWEN21_TOKENIZER`.
+    pub fn resolve_qwen21_tokenizer(&self) -> Option<String> {
+        self.qwen21_tokenizer_path
+            .clone()
+            .or_else(|| std::env::var("FERRITE_DIT_QWEN21_TOKENIZER").ok())
+    }
+
+    /// Resolve the Qwen-Image-2.1 fun-control path from an explicit override or
+    /// `FERRITE_DIT_QWEN21_FUN_CTRL`.
+    pub fn resolve_qwen21_fun_ctrl(&self) -> Option<String> {
+        self.qwen21_fun_ctrl_path
+            .clone()
+            .or_else(|| std::env::var("FERRITE_DIT_QWEN21_FUN_CTRL").ok())
+    }
+}
+
+/// Partial patch applied on top of the live [`AuxPaths`] by `StudioService::register_aux_paths`
+/// (Wave FD-S1): every `Some(..)` field overrides the current value; `None` leaves it untouched.
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+pub struct AuxPathsPatch {
+    #[serde(default)]
+    pub vae_path: Option<String>,
+    #[serde(default)]
+    pub te_path: Option<String>,
+    #[serde(default)]
+    pub seedvr2_vae_path: Option<String>,
+    #[serde(default)]
+    pub minimax_vae_path: Option<String>,
+    #[serde(default)]
+    pub zimage_vae_path: Option<String>,
+    #[serde(default)]
+    pub moge2_path: Option<String>,
+    #[serde(default)]
+    pub ben3_path: Option<String>,
+    #[serde(default)]
+    pub qwen21_te_path: Option<String>,
+    #[serde(default)]
+    pub qwen21_vae_path: Option<String>,
+    #[serde(default)]
+    pub qwen21_tokenizer_path: Option<String>,
+    #[serde(default)]
+    pub qwen21_fun_ctrl_path: Option<String>,
+}
+
+impl AuxPathsPatch {
+    /// Apply this patch onto `paths`: only `Some` fields override the live values.
+    pub fn apply_to(self, paths: &mut AuxPaths) {
+        if let Some(v) = self.vae_path {
+            paths.vae_path = Some(v);
+        }
+        if let Some(v) = self.te_path {
+            paths.te_path = Some(v);
+        }
+        if let Some(v) = self.seedvr2_vae_path {
+            paths.seedvr2_vae_path = Some(v);
+        }
+        if let Some(v) = self.minimax_vae_path {
+            paths.minimax_vae_path = Some(v);
+        }
+        if let Some(v) = self.zimage_vae_path {
+            paths.zimage_vae_path = Some(v);
+        }
+        if let Some(v) = self.moge2_path {
+            paths.moge2_path = Some(v);
+        }
+        if let Some(v) = self.ben3_path {
+            paths.ben3_path = Some(v);
+        }
+        if let Some(v) = self.qwen21_te_path {
+            paths.qwen21_te_path = Some(v);
+        }
+        if let Some(v) = self.qwen21_vae_path {
+            paths.qwen21_vae_path = Some(v);
+        }
+        if let Some(v) = self.qwen21_tokenizer_path {
+            paths.qwen21_tokenizer_path = Some(v);
+        }
+        if let Some(v) = self.qwen21_fun_ctrl_path {
+            paths.qwen21_fun_ctrl_path = Some(v);
+        }
     }
 }
 

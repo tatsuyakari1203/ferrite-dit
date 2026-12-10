@@ -270,6 +270,17 @@ pub fn encode_jpeg_rgb8(
     Ok(out)
 }
 
+/// Encode interleaved sRGB u8 pixels as JPEG at the given quality via the named HQ-quality entry
+/// point used by the Wave FD-S1 `Jpg100` maximum-quality export path.
+pub fn encode_jpeg_rgb8_quality(
+    buf: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<Vec<u8>, ShotError> {
+    encode_jpeg_rgb8(buf, width, height, quality)
+}
+
 /// Encode interleaved sRGB u8 pixels as WebP (lossless VP8L — exact roundtrip; the `image` crate
 /// ships only the lossless encoder, so no libwebp C dependency is pulled in).
 pub fn encode_webp_rgb8(buf: &[u8], width: u32, height: u32) -> Result<Vec<u8>, ShotError> {
