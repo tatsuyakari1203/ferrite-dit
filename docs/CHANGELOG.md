@@ -2,6 +2,38 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W32g — FLUX.3 SMEM-Tiled BF16 Transpose & 2D Masked Euler Speed-of-Light (HEAD `73c882e`)
+
+### Added
+- **FD-W32g (`73c882e`) — FLUX.3 SMEM-Tiled BF16 Transpose & 2D Masked Euler Speed-of-Light:** `cuda/src/fdit_flux3_ops.cu` + `cuda/tests/test_flux3_transpose_euler_sol.cpp` — adds internal static `__global__` SoL kernels `transpose_2d_bf16_sol_kernel` (32x32 tile, padded `sm[32][33]` SMEM 2112 B, raw `uint16_t` bit copy preserving NaN/subnormal/Inf payloads, 22 regs sm_80 / 26 regs sm_120, 0 B spills, 100% coalesced R/W) and `euler_step_masked_sol_kernel` (2D grid owning pixel `p` across an 8-channel slice `[c0, c1)`, zero 64-bit `i % hw` modulo, 1 mask load per 8 channels, 30 regs sm_80 / 48 regs sm_120, 0 B spills, byte-for-byte identical FP32 FMA expressions); dynamic per-call `FDIT_FLUX3_OPS_LEGACY=1` opt-out; compiled `sm_80`+`sm_120`: **0** warnings, **0 B** spills, exact **13/13** exports (**388/388** total `libferrite_dit.so`).
+
+### Verified
+- FD-W32g live-verified on RTX 5060 Ti: `test_flux3_transpose_euler_sol` **987/987** PASS (exact **0-BIT-DIFF** on 7 transpose shapes incl. primes & hostile bit patterns + 9 masked Euler configs, CUDA Graph poisoned replay, determinism, NaN hygiene, **0 B** VRAM leak x3); palindromic ABBA: transpose 4096x4096 **0.856 -> 0.178 ms** (**4.82x**), 4096x12288 **2.564 -> 0.583 ms** (**4.40x**); euler_masked 128x4096 **0.013 -> 0.011 ms** (**1.18x**), 128x16384 **0.047 -> 0.034 ms** (**1.37x**).
+
+## Wave FD-W32f — Tile-Culled Speed-of-Light Super-Ellipse Face Mask (26MP) (HEAD `0ae8edf`)
+
+### Added
+- **FD-W32f (`0ae8edf`) — Tile-Culled Speed-of-Light Super-Ellipse Face Mask (26MP):** `cuda/src/fdit_face_roi.cu` + `cuda/tests/test_face_roi_mask_sol.cpp` — adds internal static `__global__` SoL kernel `bf_mask_sol_kernel` (32x8 pixel tiles, 28 regs sm_80 / 29 regs sm_120, 1028 B SMEM, 0 B spills) backed by host-precomputed `MaskFacePrep` records (eye-line roll cos/sin once per face, conservative 1.10x rotated AABBs, global union AABB, eye/mouth cutout flags) uploaded into a single 49,152 B constant-memory union `CMaskMem` (<= 64 KiB, zero device alloc, CUDA Graph safe); Stage 0 global union-AABB early-out zeroes non-face tiles with 0 barriers (430 GB/s = 96% GDDR7 peak at 26MP count=1); Stage 1 cooperatively culls per-tile faces in SMEM; Stage 2 runs exact super-ellipse + smoothstep + cutout eval over culled faces only; dynamic per-call `FDIT_FACE_ROI_MASK_LEGACY=1` opt-out; compiled `sm_80`+`sm_120`: **0** warnings, **0 B** spills, exact **7/7** exports (**388/388** total `libferrite_dit.so`).
+
+### Verified
+- FD-W32f live-verified on RTX 5060 Ti: `test_face_roi_mask_sol` **395/395** PASS (cos>=**0.999999**, max_abs<=**1e-5**, **0-bit-diff** determinism, exact 0.0f outside AABBs, empty count=0 & NaN/degenerate guards, **0 B** VRAM leak x3); 26MP (6240x4160) palindromic ABBA: count=1 **0.751 -> 0.242 ms** (**3.10x**), count=8 **5.046 -> 0.632 ms** (**7.99x**), count=32 **20.089 -> 2.137 ms** (**9.40x**); golden `test_face_roi` **31/31** PASS (SoL & LEGACY=1) and `test_face_roi_cuda_graph` **99/99** PASS.
+
+## Wave FD-W32e — Qwen-Image-2.1 DiT Speed-of-Light QKV 3x->1x Prequant Dedup & Fused uint4/Warp Kernels (HEAD `08da306`)
+
+### Added
+- **FD-W32e (`08da306`) — Qwen-Image-2.1 DiT Speed-of-Light QKV 3x->1x Prequant Dedup & Fused uint4/Warp Kernels:** `cuda/src/fdit_qwen21_dit.cu` + `cuda/tests/test_qwen21_dit_sol.cpp` — eliminates **64** redundant full-sequence FWHT-256 + INT8 ConvRot quant launches per step via QKV 3x->1x prequant dedup (`lin_i8` on `to_q` -> `lin_i8_prequant` on `to_k` & `to_v`, **0-bit-diff**), plus 7 internal static `__global__` SoL kernels: `q21_residual_gate_ln_mod_u4_sol_kernel` (40 regs sm_120, 64 B SMEM, fused MSA residual gate + MLP LN with exact intermediate BF16 rounding), `q21_qknorm_rope_warp_sol_kernel` (26 regs, 0 B SMEM, 0 barriers, **0-bit-diff**, eliminates 64 launches/step), `q21_ln_mod_u4_sol_kernel` (38 regs, 64 B SMEM, block + output head), `q21_zcrmsnorm_u4_sol_kernel` (34 regs, 64 B SMEM), `q21_residual_gate_u4_sol_kernel` (39 regs, **0-bit-diff**), `q21_concat_qkv_u4_sol_kernel` (22 regs), and `q21_gelu_tanh_u4_sol_kernel` (40 regs, **0-bit-diff**); dynamic per-call `FDIT_Q21_DIT_OPS_LEGACY=1` opt-out (independent of `FDIT_Q21_DIT_ATTN_LEGACY`); compiled `sm_80`+`sm_120`: **0** warnings, **0 B** spills, exact **6/6** exports (**388/388** total `libferrite_dit.so`).
+
+### Verified
+- FD-W32e live-verified on RTX 5060 Ti on real 32-layer INT8-ConvRot Base & Turbo checkpoints: `test_qwen21_dit_sol` ALL PASS (Base MISS 32x32+512ref+128txt cos=**0.999728** rel_l2=**2.333e-2**, ABBA **220.306 -> 212.596 ms** (**1.04x**); Base HIT cos=**0.999728**, ABBA **138.810 -> 132.955 ms** (**1.04x**); hit-vs-miss=**0.000e+00**; **0-bit-diff** det; **0 B** VRAM leak x3; Turbo Sage 32x32 cos=**0.999289** rel_l2=**3.773e-2**, ABBA **124.381 -> 117.859 ms** (**1.06x**)); golden `test_qwen21_dit` PASS (SoL & LEGACY=1); `test_qwen21_dit_fa2` PASS with Ops SoL active (32x32 MISS 3.61x / HIT 4.48x, 64x64 MISS 9.64x / HIT 10.56x, **0 B** leak x3).
+
+## Wave FD-W32d — Z-Image S3-DiT Fused uint4 & Warp-Per-Head Speed-of-Light Kernels (HEAD `f88b278`)
+
+### Added
+- **FD-W32d (`f88b278`) — Z-Image S3-DiT Fused uint4 & Warp-Per-Head Speed-of-Light Kernels:** `cuda/src/fdit_zimage.cu` + `cuda/tests/test_zimage_sol.cpp` — adds 7 internal static `__global__` SoL kernels (`zi_rmsnorm_mod_u4_sol_kernel` 46 regs / 128 B SMEM, `zi_sandwich_rmsnorm_gate_add_u4_sol_kernel` 48 regs / 128 B SMEM with exact intermediate BF16 rounding, `zi_ln_mod_u4_sol_kernel` 54 regs / 256 B SMEM disjoint reductions, `zi_qk_headnorm_rope3d_warp_sol_kernel` 26 regs / 0 B SMEM / 0 barriers with exact intermediate BF16 rounding before RoPE, `zi_silu_mul_u4_sol_kernel` 31 regs, `zi_concat_qkv_u4_sol_kernel` 22 regs, `zi_bias_add_qkv_trio_u4_sol_kernel` 30 regs skipping null bias spans, `zi_bias_add_u4_sol_kernel` 22 regs); dynamic per-call `FDIT_ZIMAGE_LEGACY=1` opt-out; compiled `sm_80`+`sm_120`: **0** warnings, **0 B** spills, exact **8/8** exports (**388/388** total `libferrite_dit.so`).
+
+### Verified
+- FD-W32d live-verified on RTX 5060 Ti: `test_zimage_sol` **47/47** PASS (pure BF16 + FLASH_BF16 cos=**0.999975-0.999980** rel_l2=**6.30e-3-7.13e-3**; NVFP4 Schema B 25-linear + SAGE_INT8 cos=**0.9942-0.9988** rel_l2=**4.92e-2-1.08e-1**; **0-bit-diff** det; **0 B** VRAM leak x3; E2E ABBA lat 32x32 **3.337 -> 2.988 ms** (**1.117x**), 64x64 **7.694 -> 6.878 ms** (**1.119x**), 128x128 **31.724 -> 29.894 ms** (**1.061x**)); golden `test_zimage` PASS (SoL & LEGACY=1).
+
 ## Wave FD-W32c — SeedVR2 0-ULP Bit-Exact Multi-Threaded Mitchell-Netravali Resize Speed-of-Light (HEAD `7223987`)
 
 ### Added
