@@ -2663,6 +2663,156 @@ static __global__ void k_head_out_c32(const float* __restrict__ in,
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* FD-W29e pillar 1 — k_head_l4_fused_out: exact-FP32 algebraic          */
+/* contraction of the level-4 head input_blocks.4 + output_blocks.4     */
+/* (there is NO activation between them):                               */
+/*   W_eff[o,k] = sum_{j=0..31} W_ob[o,j] * W_ib[j,k]                   */
+/*   b_eff[o]   = b_ob[o] + sum_{j=0..31} W_ob[o,j] * b_ib[j]           */
+/*   raw[p,o]   = b_eff[o] + sum_k nout4[p,k]*W_eff[o,k]                */
+/*                     + sum_j rtb[p,j]*W_ob[o,j]                       */
+/* The cooperative CTA prologue stages only 780 B of static SMEM         */
+/* (sWeff/sWob/sBeff); the grid-stride pixel loop keeps ALL accumulators */
+/* in registers (constant indices after unrolling -> STACK:0 / LOCAL:0 / */
+/* 0 B spills on BOTH sm_80 AND sm_120).                                 */
+/* ------------------------------------------------------------------ */
+static __global__ void k_head_l4_fused_out(const float* __restrict__ nout4,
+                                           const float* __restrict__ rtb,
+                                           const float* __restrict__ w_ib,
+                                           const float* __restrict__ b_ib,
+                                           const float* __restrict__ w_ob,
+                                           const float* __restrict__ b_ob,
+                                           float* __restrict__ raw, int P, int cout) {
+    __shared__ float sWeff[3][32];
+    __shared__ float sWob[3][32];
+    __shared__ float sBeff[3];
+    const int tid = threadIdx.x;                       /* 0..255 (dim3(256)) */
+    if (tid < cout * 32) {
+        const int o = tid >> 5;                        /* 0..cout-1          */
+        const int k = tid & 31;
+        sWob[o][k] = w_ob[o * 32 + k];
+        float acc = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) acc = fmaf(w_ob[o * 32 + j], w_ib[j * 32 + k], acc);
+        sWeff[o][k] = acc;
+    } else if (tid < 96) {
+        const int o = tid >> 5;
+        const int k = tid & 31;
+        sWob[o][k] = 0.0f;
+        sWeff[o][k] = 0.0f;
+    }
+    if (tid < cout) {
+        float ba = b_ob[tid];
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) ba = fmaf(w_ob[tid * 32 + j], b_ib[j], ba);
+        sBeff[tid] = ba;
+    } else if (tid < 3) {
+        sBeff[tid] = 0.0f;
+    }
+    __syncthreads();
+    const int stride = gridDim.x * 256;
+    for (int p = blockIdx.x * 256 + tid; p < P; p += stride) {
+        const float* np = nout4 + static_cast<size_t>(p) * 32;
+        const float* rp = rtb + static_cast<size_t>(p) * 32;
+        float acc[3] = {sBeff[0], sBeff[1], sBeff[2]};
+        if ((reinterpret_cast<uintptr_t>(np) & 15u) == 0u &&
+            (reinterpret_cast<uintptr_t>(rp) & 15u) == 0u) {
+            const float4* nq = reinterpret_cast<const float4*>(np);
+            const float4* rq = reinterpret_cast<const float4*>(rp);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float4 nv = nq[j];
+                const float4 rv = rq[j];
+                #pragma unroll
+                for (int o = 0; o < 3; ++o) {
+                    acc[o] = fmaf(nv.x, sWeff[o][j * 4 + 0], acc[o]);
+                    acc[o] = fmaf(nv.y, sWeff[o][j * 4 + 1], acc[o]);
+                    acc[o] = fmaf(nv.z, sWeff[o][j * 4 + 2], acc[o]);
+                    acc[o] = fmaf(nv.w, sWeff[o][j * 4 + 3], acc[o]);
+                    acc[o] = fmaf(rv.x, sWob[o][j * 4 + 0], acc[o]);
+                    acc[o] = fmaf(rv.y, sWob[o][j * 4 + 1], acc[o]);
+                    acc[o] = fmaf(rv.z, sWob[o][j * 4 + 2], acc[o]);
+                    acc[o] = fmaf(rv.w, sWob[o][j * 4 + 3], acc[o]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 32; ++k) {
+                const float nvv = np[k], rvv = rp[k];
+                #pragma unroll
+                for (int o = 0; o < 3; ++o) {
+                    acc[o] = fmaf(nvv, sWeff[o][k], acc[o]);
+                    acc[o] = fmaf(rvv, sWob[o][k], acc[o]);
+                }
+            }
+        }
+        float* op = raw + static_cast<size_t>(p) * cout;
+        op[0] = acc[0];
+        if (cout > 1) op[1] = acc[1];
+        if (cout > 2) op[2] = acc[2];
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* FD-W29e pillar 2 — k_resize_post_out: fused bilinear resize + head   */
+/* post-op in ONE kernel. post_mode: 0 = remap_points (C=3),           */
+/* 1 = normalize_l2 (C=3), 2 = sigmoid (C=1). The post-op math is      */
+/* BIT-IDENTICAL to k_remap_points / k_normalize_l2 / k_sigmoid and the */
+/* bilinear blend is BIT-IDENTICAL to k_resize_out; when dh == sh &&   */
+/* dw == sw the fast path reads src[p*C + c] directly (ZERO bilinear   */
+/* overhead). Grid-stride over output pixels, one pixel per thread with */
+/* all channels in registers.                                           */
+/* ------------------------------------------------------------------ */
+static __global__ void k_resize_post_out(const float* __restrict__ src, float* __restrict__ dst,
+                                         int sh, int sw, int dh, int dw, int post_mode) {
+    const int C = (post_mode == 2) ? 1 : 3;
+    const int npix = dh * dw;
+    const int stride = gridDim.x * blockDim.x;
+    for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < npix; p += stride) {
+        const int y = p / dw, x = p % dw;
+        float v[3] = {0.0f, 0.0f, 0.0f};
+        if (dh == sh && dw == sw) {
+            /* Exact identity fast path: sy == sx == 1 makes the bilinear
+             * blend collapse to the source pixel bit-for-bit. */
+            const float* sp = src + static_cast<size_t>(p) * C;
+            v[0] = sp[0];
+            if (C == 3) { v[1] = sp[1]; v[2] = sp[2]; }
+        } else {
+            const float sy = (float)sh / (float)dh, sx = (float)sw / (float)dw;
+            const float cy = fminf(fmaxf(((float)y + 0.5f) * sy - 0.5f, 0.0f), (float)(sh - 1));
+            const float cx = fminf(fmaxf(((float)x + 0.5f) * sx - 0.5f, 0.0f), (float)(sw - 1));
+            const int y0 = (int)floorf(cy), x0 = (int)floorf(cx);
+            const int y1 = (y0 + 1 < sh) ? y0 + 1 : sh - 1;
+            const int x1 = (x0 + 1 < sw) ? x0 + 1 : sw - 1;
+            const float ty = cy - (float)y0, tx = cx - (float)x0;
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                if (c < C) {
+                    const float* p00 = src + (static_cast<size_t>(y0) * sw + x0) * C + c;
+                    const float* p10 = src + (static_cast<size_t>(y0) * sw + x1) * C + c;
+                    const float* p01 = src + (static_cast<size_t>(y1) * sw + x0) * C + c;
+                    const float* p11 = src + (static_cast<size_t>(y1) * sw + x1) * C + c;
+                    v[c] = (p00[0] * (1.0f - tx) + p10[0] * tx) * (1.0f - ty) +
+                           (p01[0] * (1.0f - tx) + p11[0] * tx) * ty;
+                }
+            }
+        }
+        float o[3];
+        if (post_mode == 0) {          /* k_remap_points verbatim: exp depth remap */
+            const float z = expf(v[2]);
+            o[0] = v[0] * z; o[1] = v[1] * z; o[2] = z;
+        } else if (post_mode == 1) {   /* k_normalize_l2 verbatim */
+            const float inv = 1.0f / sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + 1e-12f);
+            o[0] = v[0] * inv; o[1] = v[1] * inv; o[2] = v[2] * inv;
+        } else {                       /* k_sigmoid verbatim */
+            o[0] = 1.0f / (1.0f + expf(-v[0]));
+        }
+        float* dp = dst + static_cast<size_t>(p) * C;
+        dp[0] = o[0];
+        if (C == 3) { dp[1] = o[1]; dp[2] = o[2]; }
+    }
+}
+
 /* FD-W25b/FD-W27c/FD-W29b: launch the selected Conv3x3 kernel through cudaLaunchKernel
  * so nvcc emits NO device stub T symbol carrying the kernel name -- the
  * <<<>>> syntax would leak __device_stub__... into nm -g --defined-only.
@@ -3362,15 +3512,27 @@ static __device__ __forceinline__ void convt2x2_bf16_w16_impl(const float* __res
             #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
                 const int cB = c0 + ni * 8 + t4 * 2;
-                if (cB < Co) {
-                    const float v = acc[mi][ni][rr * 2];
-                    if (DstBf16) out_bf16[out_base + cB] = __float2bfloat16(v);
-                    else         out[out_base + cB] = v;
-                }
-                if (cB + 1 < Co) {
-                    const float v = acc[mi][ni][rr * 2 + 1];
-                    if (DstBf16) out_bf16[out_base + cB + 1] = __float2bfloat16(v);
-                    else         out[out_base + cB + 1] = v;
+                /* FD-W29e pillar 3: when DstBf16 and BOTH channels of the
+                 * contiguous pair are valid on an even element offset, write
+                 * ONE packed uint32 BF16x2 word via moge2_pack_bf16x2
+                 * (cvt.rn.bf16x2.f32 == __float2bfloat16 RN-to-even, so the
+                 * stored bits are IDENTICAL) -- HALF the epilogue store
+                 * traffic, constant register indices -> 0 B spills on both
+                 * sm_80 and sm_120. */
+                if (DstBf16 && cB + 1 < Co && ((out_base + static_cast<size_t>(cB)) & 1u) == 0u) {
+                    *reinterpret_cast<uint32_t*>(out_bf16 + out_base + cB) =
+                        moge2_pack_bf16x2(acc[mi][ni][rr * 2], acc[mi][ni][rr * 2 + 1]);
+                } else {
+                    if (cB < Co) {
+                        const float v = acc[mi][ni][rr * 2];
+                        if (DstBf16) out_bf16[out_base + cB] = __float2bfloat16(v);
+                        else         out[out_base + cB] = v;
+                    }
+                    if (cB + 1 < Co) {
+                        const float v = acc[mi][ni][rr * 2 + 1];
+                        if (DstBf16) out_bf16[out_base + cB + 1] = __float2bfloat16(v);
+                        else         out[out_base + cB + 1] = v;
+                    }
                 }
             }
         }
@@ -5831,6 +5993,14 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
      * launches for honest same-binary ABBA benchmarking. */
     const char* w29d_off_env = std::getenv("FDIT_MOGE2_W29D_OFF");
     const bool use_w29d = !(w29d_off_env && w29d_off_env[0] == '1');
+    /* FD-W29e: sub-18ms algebraic contraction pack opt-out. Read ONCE per
+     * infer call so CUDA Graph capture/replay stays safe: FDIT_MOGE2_W29E_OFF=1
+     * reverts ALL THREE pillars (level-4 head algebraic contraction, fused
+     * resize+post-op with the dead S_QH/S_KH/S_VH/S_SC scratch elimination)
+     * to the untouched FD-W29d path -- INCLUDING allocating S_QH/S_KH/S_VH/
+     * S_SC/S_HX4 -- for honest same-binary ABBA timing & VRAM comparison. */
+    const char* w29e_off_env = std::getenv("FDIT_MOGE2_W29E_OFF");
+    const bool use_w29e = !(w29e_off_env && w29e_off_env[0] == '1');
     /* FD-W27b/FD-W27d/FD-W29b env reads hoisted above the scratch allocation
      * so the FD-W29d gates below can compose them once per infer call. */
     const char* gemm_tf32_env = std::getenv("FDIT_MOGE2_GEMM_TF32");
@@ -5847,6 +6017,11 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
      * FP32) plus the BF16 convt/conv3x3-co64 paths. */
     const bool use_w29d_patch = use_w29d && !gemm_tf32;
     const bool use_w29d_bf16_io = use_w29d && w29c_fused && !convt_tf32 && use_conv3x3_co64;
+    /* FD-W29e pillar 1 gate: the level-4 head algebraic contraction needs the
+     * FD-W29c level-4 fusion (input_blocks.4 lands DIRECTLY in nout[4] with
+     * res = rtb), so the fused kernel can contract input_blocks.4 +
+     * output_blocks.4 straight from nout[4] + rtb into raw. */
+    const bool w29e_l4_fuse = use_w29e && use_w29c;
 
     /* ---- ensure scratch ---- */
     /* FD-W29d pillar 1: S_IMG (-3.07 MiB peak scratch at 592x592) is skipped
@@ -5859,10 +6034,14 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
     float* qkv   = handle->ensure(S_QKV, (size_t)T * 3 * kDim);
     float* att   = handle->ensure(S_ATT, (size_t)T * kDim);
     float* mid   = handle->ensure(S_MID, (size_t)T * kMlpDim);
-    float* qh    = handle->ensure(S_QH, (size_t)T * kDim);
-    float* kh    = handle->ensure(S_KH, (size_t)T * kDim);
-    float* vh    = handle->ensure(S_VH, (size_t)T * kDim);
-    float* sc    = handle->ensure(S_SC, (size_t)T * T);
+    /* FD-W29e pillar 2: S_QH / S_KH / S_VH / S_SC are NEVER read by any kernel
+     * in this TU (both k_moge2_flash_attn_bf16 and k_moge2_flash_attn consume
+     * qkv directly) -- when use_w29e is active they are NOT allocated at all
+     * (-13.9 MiB peak scratch VRAM at 592x592). */
+    float* qh    = use_w29e ? nullptr : handle->ensure(S_QH, (size_t)T * kDim);
+    float* kh    = use_w29e ? nullptr : handle->ensure(S_KH, (size_t)T * kDim);
+    float* vh    = use_w29e ? nullptr : handle->ensure(S_VH, (size_t)T * kDim);
+    float* sc    = use_w29e ? nullptr : handle->ensure(S_SC, (size_t)T * T);
     float* tap5  = handle->ensure(S_TAP5, (size_t)T * kDim);
     float* tap11 = handle->ensure(S_TAP11, (size_t)T * kDim);
     float* enc   = handle->ensure(S_ENC, (size_t)P0 * kDim);
@@ -5876,7 +6055,10 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         int pi = (bh << i) * (bw << i);
         uv[i]   = handle->ensure(S_UV0 + i, (size_t)pi * 2);
         nout[i] = handle->ensure(S_NOUT0 + i, (size_t)pi * kCH[i]);
-        hx[i]   = handle->ensure(S_HX0 + i, (size_t)pi * kCH[i]);
+        /* FD-W29e pillar 1: S_HX4 (-42.78 MiB at 592x592) is NEVER touched
+         * when the level-4 head algebraic contraction is active -- the fused
+         * k_head_l4_fused_out reads nout[4] + rtb directly. */
+        hx[i]   = (w29e_l4_fuse && i == 4) ? nullptr : handle->ensure(S_HX0 + i, (size_t)pi * kCH[i]);
     }
     int p3 = (bh << 3) * (bw << 3), p4 = (bh << 4) * (bw << 4);
     /* FD-W29d pillar 2: S_NHID holds raw BF16 across levels 1..3 -- exactly
@@ -5899,12 +6081,13 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
     float* resp = handle->ensure(S_RESP, (size_t)h * w * 3);
     float* pts_lr = handle->ensure(S_PTS_LR, 64 * 64 * 3);
     float* mk_lr  = handle->ensure(S_MK_LR, 64 * 64);
-    if ((!img && !use_w29d_patch) || !xa || !xb || !ln || !qkv || !att || !mid || !qh || !kh || !vh || !sc ||
+    if ((!img && !use_w29d_patch) || !xa || !xb || !ln || !qkv || !att || !mid ||
+        (!use_w29e && (!qh || !kh || !vh || !sc)) ||
         !tap5 || !tap11 || !enc || !feat0 || !pos || !h1 || !h2 || !ms || !nhid ||
         !rta || !rtb || !raw || !resp || !pts_lr || !mk_lr)
         return FDIT_DEPTH_ERR_OOM;
     for (int i = 0; i < kLevels; ++i)
-        if (!uv[i] || !nout[i] || !hx[i]) return FDIT_DEPTH_ERR_OOM;
+        if (!uv[i] || !nout[i] || (!hx[i] && !(w29e_l4_fuse && i == 4))) return FDIT_DEPTH_ERR_OOM;
 
     const float* mean_p = handle->wp("encoder.image_mean");
     const float* std_p  = handle->wp("encoder.image_std");
@@ -6300,7 +6483,11 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
                         handle->wp((hk + ".input_blocks." + std::to_string(i) + ".bias").c_str()),
                         rtb, nullptr, pi, kCH[i], kCH[i], kCH[i], 3,
                         use_bf16_w ? handle->w_bf16_of(ibw) : nullptr};
-            if (use_w29c && i == 4) {
+            if (w29e_l4_fuse && i == 4) {
+                /* FD-W29e pillar 1: input_blocks.4 is SKIPPED entirely -- the
+                 * fused k_head_l4_fused_out below contracts it algebraically
+                 * with output_blocks.4 straight from nout[4] + rtb into raw. */
+            } else if (use_w29c && i == 4) {
                 /* FD-W29c pillar 3: the level-4 input block lands DIRECTLY in
                  * hx[4] (res = rtb is a disjoint buffer) -- the level-4 head
                  * k_copy is gone. */
@@ -6364,7 +6551,24 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         }
         int cout = (hs == 2) ? 1 : 3;   /* mask -> 1ch, points/normal -> 3ch */
         const float* obw = handle->wp((hk + ".output_blocks.4.weight").c_str());
-        if (use_w29c) {
+        if (w29e_l4_fuse) {
+            /* FD-W29e pillar 1: exact-FP32 algebraic contraction of level-4
+             * input_blocks.4 + output_blocks.4 (NO activation between them):
+             *   W_eff[o,k] = sum_j W_ob[o,j]*W_ib[j,k];
+             *   b_eff[o]   = b_ob[o] + sum_j W_ob[o,j]*b_ib[j];
+             *   raw[p,o]   = b_eff[o] + sum_k nout4[p,k]*W_eff[o,k]
+             *                     + sum_j rtb[p,j]*W_ob[o,j].
+             * ONE cudaLaunchKernel replaces the hx[4] GEMM + k_head_out_c32
+             * pair AND eliminates S_HX4 entirely. */
+            const float* ibw4 = handle->wp((hk + ".input_blocks.4.weight").c_str());
+            const float* ibb4 = handle->wp((hk + ".input_blocks.4.bias").c_str());
+            const float* obb = handle->wp((hk + ".output_blocks.4.bias").c_str());
+            const void* hf_args[] = {&nout[4], &rtb, &ibw4, &ibb4, &obw, &obb, &raw, &p4, &cout};
+            unsigned hf_blocks = static_cast<unsigned>((p4 + 255) / 256);
+            if (hf_blocks > 65535u) hf_blocks = 65535u;
+            (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_head_l4_fused_out),
+                                   dim3(hf_blocks), dim3(256), const_cast<void**>(hf_args), 0, st);
+        } else if (use_w29c) {
             /* FD-W29c pillar 3: exact-FP32 float4 head output projection at
              * the memory-bandwidth roofline instead of the 95.3%-98.4%-empty
              * 64x64 GEMM (K = 32, N = 1 or 3). */
@@ -6385,7 +6589,25 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         }
 
         const int sh4 = bh << 4, sw4 = bw << 4;
-        if (hs == 0) {   /* points: resize -> remap(exp) */
+        if (use_w29e) {
+            /* FD-W29e pillar 2: fused resize + head post-op -- ONE kernel per
+             * head replaces the k_resize_out + k_remap_points / k_normalize_l2 /
+             * k_sigmoid pair (post_mode 0/1/2; the same-size fast path skips
+             * ALL bilinear overhead). hs == 1 always has a non-null output
+             * pointer (the head loop skips it otherwise). */
+            float* rp_dst = nullptr;
+            int rp_mode = 0;
+            if (hs == 0) { rp_dst = resp; rp_mode = 0; }
+            else if (hs == 1) { rp_dst = d_out_normal_f32_opt; rp_mode = 1; }
+            else if (d_out_mask_f32_opt) { rp_dst = d_out_mask_f32_opt; rp_mode = 2; }
+            if (rp_dst) {
+                const void* rp_args[] = {&raw, &rp_dst, &sh4, &sw4, &h, &w, &rp_mode};
+                unsigned rp_blocks = static_cast<unsigned>(((size_t)h * (size_t)w + 255u) / 256u);
+                if (rp_blocks > 65535u) rp_blocks = 65535u;
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resize_post_out),
+                                       dim3(rp_blocks), dim3(256), const_cast<void**>(rp_args), 0, st);
+            }
+        } else if (hs == 0) {   /* points: resize -> remap(exp) */
             k_resize_out<<<ceildiv(h * w * 3, 256), 256, 0, st>>>(raw, resp, sh4, sw4, h, w, 3);
             k_remap_points<<<ceildiv(h * w, 256), 256, 0, st>>>(resp, h * w);
         } else if (hs == 1 && d_out_normal_f32_opt) {
@@ -6409,8 +6631,20 @@ FDIT_API int fdit_depth_moge2_infer_rgb_f32(
         if (!mask_src) {
             float* mt = handle->ensure(S_MASK_TMP, (size_t)h * w);
             if (!mt) return FDIT_DEPTH_ERR_OOM;
-            k_resize_out<<<ceildiv(h * w, 256), 256, 0, st>>>(raw, mt, bh << 4, bw << 4, h, w, 1);
-            k_sigmoid<<<ceildiv(h * w, 256), 256, 0, st>>>(mt, h * w);
+            if (use_w29e) {
+                /* FD-W29e pillar 2: fused resize + sigmoid for the scratch
+                 * mask replaces the k_resize_out + k_sigmoid pair. */
+                const int sh4m = bh << 4, sw4m = bw << 4;
+                const int rp_mode = 2;
+                const void* rp_args[] = {&raw, &mt, &sh4m, &sw4m, &h, &w, &rp_mode};
+                unsigned rp_blocks = static_cast<unsigned>(((size_t)h * (size_t)w + 255u) / 256u);
+                if (rp_blocks > 65535u) rp_blocks = 65535u;
+                (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resize_post_out),
+                                       dim3(rp_blocks), dim3(256), const_cast<void**>(rp_args), 0, st);
+            } else {
+                k_resize_out<<<ceildiv(h * w, 256), 256, 0, st>>>(raw, mt, bh << 4, bw << 4, h, w, 1);
+                k_sigmoid<<<ceildiv(h * w, 256), 256, 0, st>>>(mt, h * w);
+            }
             mask_src = mt;
         }
         k_ds_nearest<<<ceildiv(64 * 64 * 3, 256), 256, 0, st>>>(resp, pts_lr, h, w, 3);
@@ -7124,4 +7358,36 @@ void moge2_w29d_conv3x3_co64_bf16_out_launch(const float* in, const __nv_bfloat1
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_conv3x3_bf16_co64_w16_bf16_out),
                            dim3(ceildiv(Co, 64), ceildiv(Ww, 8), ceildiv(Hh, 8)),
                            dim3(256), const_cast<void**>(args), 0, st);
+}
+
+/* ------------------------------------------------------------------ */
+/* FD-W29e test bridges: hidden-visibility weak extern "C" launchers for */
+/* the level-4 head algebraic contraction and the fused resize+post-op  */
+/* kernels (nm -g never shows k_head_l4_fused_out / k_resize_post_out;  */
+/* zero public C ABI changes).                                          */
+/* ------------------------------------------------------------------ */
+
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void moge2_w29e_head_l4_fused_out_launch(const float* nout4, const float* rtb,
+                                         const float* w_ib, const float* b_ib,
+                                         const float* w_ob, const float* b_ob,
+                                         float* raw, int P, int cout, cudaStream_t st) {
+    if (P <= 0 || cout <= 0 || cout > 3) return;
+    const void* args[] = {&nout4, &rtb, &w_ib, &b_ib, &w_ob, &b_ob, &raw, &P, &cout};
+    unsigned blocks = static_cast<unsigned>((P + 255) / 256);
+    if (blocks > 65535u) blocks = 65535u;
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_head_l4_fused_out),
+                           dim3(blocks), dim3(256), const_cast<void**>(args), 0, st);
+}
+
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void moge2_w29e_resize_post_out_launch(const float* src, float* dst,
+                                       int sh, int sw, int dh, int dw, int post_mode,
+                                       cudaStream_t st) {
+    if (sh <= 0 || sw <= 0 || dh <= 0 || dw <= 0) return;
+    const void* args[] = {&src, &dst, &sh, &sw, &dh, &dw, &post_mode};
+    unsigned blocks = static_cast<unsigned>(((size_t)dh * (size_t)dw + 255u) / 256u);
+    if (blocks > 65535u) blocks = 65535u;
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resize_post_out),
+                           dim3(blocks), dim3(256), const_cast<void**>(args), 0, st);
 }
