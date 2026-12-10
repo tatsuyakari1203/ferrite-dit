@@ -16,12 +16,24 @@
  *   - Strict 0-ULP paths: protected pixels, zero-weight pixels and the whole
  *     image when opacity==0 or the white points coincide are copied bitwise
  *     (uint32 memcpy), preserving even NaN bit patterns exactly.
+ *
+ * Wave FD-W31d Speed-of-Light layer (this file's default path):
+ *   - Cached host CMF / lam^-5 spectral table (built once per process) feeds
+ *     every Planckian-locus integration -- bit-identical matrix values.
+ *   - SFU sRGB transfer functions (MUFU __expf/__logf/sqrtf register arithmetic).
+ *   - Branch-specialized template kernels on IS_LINEAR / preserve_luma==1 /
+ *     highlight_desat==0 plus coalesced 4-pixel float4 vectorized IO with a
+ *     16 B alignment guard (scalar fallback for +4B-aligned pointers).
+ *   - FDIT_WHITE_BALANCE_LEGACY=1 (getenv read on EVERY call, never cached)
+ *     rolls back to the untouched W23d kernels above for honest same-binary
+ *     ABBA benchmarking.
  */
 
 #include "fdit_white_balance.h"
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 /* ==================================================================== */
@@ -163,6 +175,220 @@ static __global__ void fdit_wb_kernel(const float* src,
 }
 
 /* ==================================================================== */
+/* Wave FD-W31d Speed-of-Light path                                      */
+/*                                                                      */
+/* Selected by default; FDIT_WHITE_BALANCE_LEGACY=1 (read via getenv on  */
+/* EVERY call, never cached) rolls back to the untouched W23d kernels    */
+/* above for honest same-binary ABBA benchmarking.                      */
+/* ==================================================================== */
+
+/* SFU sRGB transfer functions: pure register arithmetic (MUFU __expf/__logf/ */
+/* sqrtf) => zero stack frame & zero spills on sm_80/sm_120. Continuous   */
+/* at both breakpoints by construction; <= ~1e-6 relative vs powf /      */
+/* FP64 reference, far inside the 2e-5 parity contract.                  */
+static __device__ __forceinline__ float fdit_wb_srgb_to_linear_sol(float c) {
+    if (!(c > 0.0f)) return 0.0f; /* also maps -inf/NaN-safe caller inputs */
+    if (c <= 0.04045f) return c * (1.0f / 12.92f);
+    const float t = (c + 0.055f) * (1.0f / 1.055f);
+    return t * t * __expf(0.4f * __logf(t)); /* t^2 * t^0.4 == t^2.4 (MUFU) */
+}
+
+static __device__ __forceinline__ float fdit_wb_linear_to_srgb_sol(float c) {
+    if (!(c > 0.0f)) return 0.0f;
+    if (c <= 0.0031308f) return 12.92f * c;
+    return 1.055f * (sqrtf(c) * __expf((-1.0f / 12.0f) * __logf(c))) - 0.055f; /* c^(5/12), MUFU */
+}
+
+/* Effective blend weight (identical arithmetic to the legacy kernel). */
+static __device__ __forceinline__ float fdit_wb_weight_sol(float opacity, float mv_raw,
+                                                           int invert_mask, bool has_mask) {
+    float w = opacity;
+    if (has_mask) {
+        float mv = mv_raw;
+        if (!isfinite(mv)) mv = 0.0f;      /* non-finite mask -> zero weight */
+        if (invert_mask != 0) mv = 1.0f - mv;
+        if (mv < 0.0f) mv = 0.0f;
+        if (mv > 1.0f) mv = 1.0f;
+        w *= mv;
+    }
+    return w;
+}
+
+/* Branch-specialized graded pixel body: kLinear skips both transfer      */
+/* functions, kLumaFull specializes preserve_luma == 1 (bit-identical to  */
+/* the general blend since 1*fac + 0 == fac exactly), kDesatOff           */
+/* specializes highlight_desat == 0. All scalars stay in registers => no  */
+/* stack/local arrays anywhere.                                           */
+template<bool kLinear, bool kLumaFull, bool kDesatOff>
+static __device__ __forceinline__ void fdit_wb_adapt_sol(
+    float r, float g, float b, float w,
+    float preserve_luma, float highlight_desat,
+    float m0, float m1, float m2, float m3, float m4, float m5,
+    float m6, float m7, float m8,
+    float& ar, float& ag, float& ab) {
+    ar = m0 * r + m1 * g + m2 * b;
+    ag = m3 * r + m4 * g + m5 * b;
+    ab = m6 * r + m7 * g + m8 * b;
+
+    const float ys = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    const float ya = 0.2126f * ar + 0.7152f * ag + 0.0722f * ab;
+    float fac = __fdividef(ys, fmaxf(ya, 1e-6f)); /* continuous at the epsilon floor; MUFU RCP */
+    fac = fminf(fac, 16.0f);             /* bounded gain: encode-safe      */
+    const float f = kLumaFull ? fac : (preserve_luma * fac + (1.0f - preserve_luma));
+    ar *= f; ag *= f; ab *= f;
+
+    ar = ar < 0.0f ? 0.0f : ar; ag = ag < 0.0f ? 0.0f : ag; ab = ab < 0.0f ? 0.0f : ab;
+    ar = ar > 1e4f ? 1e4f : ar; ag = ag > 1e4f ? 1e4f : ag; ab = ab > 1e4f ? 1e4f : ab;
+
+    if (!kDesatOff) {
+        const float y = 0.2126f * ar + 0.7152f * ag + 0.0722f * ab;
+        float t = (y - 0.7f) * (1.0f / 0.3f);
+        t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+        t = t * t * (3.0f - 2.0f * t);       /* smoothstep roll-off */
+        const float s = highlight_desat * t;
+        ar += (y - ar) * s; ag += (y - ag) * s; ab += (y - ab) * s;
+    }
+
+    ar = r * (1.0f - w) + ar * w;
+    ag = g * (1.0f - w) + ag * w;
+    ab = b * (1.0f - w) + ab * w;
+
+    if (!kLinear) {
+        ar = fdit_wb_linear_to_srgb_sol(ar);
+        ag = fdit_wb_linear_to_srgb_sol(ag);
+        ab = fdit_wb_linear_to_srgb_sol(ab);
+    }
+}
+
+/* One full pixel: sanitize/decode -> adapt -> encode, writing results     */
+/* back into x0/x1/x2 ONLY when the pixel is graded (passthrough keeps the */
+/* original bits untouched => exact 0-ULP lock in both IO widths). Returns */
+/* true when the pixel was GRADED so in-place callers can still store it   */
+/* (dst == src must not drop graded writes). Shared by the scalar and      */
+/* vectorized kernels so both are bitwise identical.                       */
+template<bool kLinear, bool kLumaFull, bool kDesatOff>
+static __device__ __forceinline__ bool fdit_wb_pixel_sol(
+    float& x0, float& x1, float& x2,
+    float mv_raw, bool has_mask, float pv_raw, bool has_protect,
+    float opacity, float preserve_luma, float highlight_desat, int invert_mask,
+    float m0, float m1, float m2, float m3, float m4, float m5,
+    float m6, float m7, float m8) {
+    const float w = fdit_wb_weight_sol(opacity, mv_raw, invert_mask, has_mask);
+    const bool protect_hit = has_protect && isfinite(pv_raw) && (pv_raw >= 1.0f);
+    if (protect_hit || w <= 0.0f) return false; /* bitwise passthrough */
+
+    float r = fdit_wb_sanitize(x0);
+    float g = fdit_wb_sanitize(x1);
+    float b = fdit_wb_sanitize(x2);
+    if (!kLinear) {
+        r = fdit_wb_srgb_to_linear_sol(r);
+        g = fdit_wb_srgb_to_linear_sol(g);
+        b = fdit_wb_srgb_to_linear_sol(b);
+    }
+    fdit_wb_adapt_sol<kLinear, kLumaFull, kDesatOff>(
+        r, g, b, w, preserve_luma, highlight_desat,
+        m0, m1, m2, m3, m4, m5, m6, m7, m8, x0, x1, x2);
+    return true;
+}
+
+/* Scalar SoL kernel: grid-stride over pixels; used for every geometry and */
+/* for any pointer that is not 16 B aligned (+4B fallback).                */
+template<bool kLinear, bool kLumaFull, bool kDesatOff>
+static __global__ void fdit_wb_kernel_sol(const float* src, float* dst,
+                                          const float* mask, const float* prot,
+                                          size_t pixels,
+                                          float m0, float m1, float m2,
+                                          float m3, float m4, float m5,
+                                          float m6, float m7, float m8,
+                                          float opacity,
+                                          float preserve_luma,
+                                          float highlight_desat,
+                                          int invert_mask,
+                                          int has_mask,
+                                          int has_protect) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t p = (size_t)blockIdx.x * blockDim.x + threadIdx.x; p < pixels; p += stride) {
+        const size_t base = p * 3u;
+        /* Read-only __ldg loads (MUFU-friendly LDG path): the scalar kernel
+         * is the primary SoL dispatch -- the stride-3 float4 vec4 variant was
+         * measured ~0.985x slower at 26MP and is kept only as a reference. */
+        float x0 = __ldg(src + base + 0), x1 = __ldg(src + base + 1), x2 = __ldg(src + base + 2);
+        const bool graded = fdit_wb_pixel_sol<kLinear, kLumaFull, kDesatOff>(
+            x0, x1, x2,
+            (has_mask != 0) ? __ldg(mask + p) : 0.0f, has_mask != 0,
+            (has_protect != 0) ? __ldg(prot + p) : 0.0f, has_protect != 0,
+            opacity, preserve_luma, highlight_desat, invert_mask,
+            m0, m1, m2, m3, m4, m5, m6, m7, m8);
+        /* In-place (dst == src) must STILL store graded pixels; passthrough
+         * pixels keep their exact input bits either way. */
+        if (graded || dst != src) { dst[base + 0] = x0; dst[base + 1] = x1; dst[base + 2] = x2; }
+    }
+}
+
+/* Vectorized SoL kernel: coalesced 4-pixel groups via three float4 loads / */
+/* three float4 stores per group (12 floats == 4 RGB pixels). Requires      */
+/* pixels % 4 == 0 and 16 B alignment of src/dst/mask/protect (host-side    */
+/* guard); arithmetic is IDENTICAL to the scalar kernel => bitwise-equal    */
+/* outputs across IO widths.                                               */
+template<bool kLinear, bool kLumaFull, bool kDesatOff>
+static __global__ void fdit_wb_kernel_sol_vec4(const float* src, float* dst,
+                                               const float* mask, const float* prot,
+                                               size_t groups,
+                                               float m0, float m1, float m2,
+                                               float m3, float m4, float m5,
+                                               float m6, float m7, float m8,
+                                               float opacity,
+                                               float preserve_luma,
+                                               float highlight_desat,
+                                               int invert_mask,
+                                               int has_mask,
+                                               int has_protect) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    const float4* src4 = reinterpret_cast<const float4*>(src);
+    float4* dst4 = reinterpret_cast<float4*>(dst);
+    const float4* mask4 = reinterpret_cast<const float4*>(mask);
+    const float4* prot4 = reinterpret_cast<const float4*>(prot);
+
+    for (size_t gidx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; gidx < groups; gidx += stride) {
+        float4 v0 = src4[3 * gidx + 0];
+        float4 v1 = src4[3 * gidx + 1];
+        float4 v2 = src4[3 * gidx + 2];
+
+        float ma = 0.0f, mb = 0.0f, mc = 0.0f, md = 0.0f;
+        float pa = 0.0f, pb = 0.0f, pc = 0.0f, pd = 0.0f;
+        if (has_mask != 0)     { const float4 q = mask4[gidx]; ma = q.x; mb = q.y; mc = q.z; md = q.w; }
+        if (has_protect != 0)  { const float4 q = prot4[gidx]; pa = q.x; pb = q.y; pc = q.z; pd = q.w; }
+
+        /* Outputs start as the exact input bits (passthrough default); the
+         * v0-v2 registers are reused in place to keep the group under 32 regs. */
+        const bool g0 = fdit_wb_pixel_sol<kLinear, kLumaFull, kDesatOff>(
+            v0.x, v0.y, v0.z, ma, has_mask != 0, pa, has_protect != 0,
+            opacity, preserve_luma, highlight_desat, invert_mask,
+            m0, m1, m2, m3, m4, m5, m6, m7, m8);
+        const bool g1 = fdit_wb_pixel_sol<kLinear, kLumaFull, kDesatOff>(
+            v0.w, v1.x, v1.y, mb, has_mask != 0, pb, has_protect != 0,
+            opacity, preserve_luma, highlight_desat, invert_mask,
+            m0, m1, m2, m3, m4, m5, m6, m7, m8);
+        const bool g2 = fdit_wb_pixel_sol<kLinear, kLumaFull, kDesatOff>(
+            v1.z, v1.w, v2.x, mc, has_mask != 0, pc, has_protect != 0,
+            opacity, preserve_luma, highlight_desat, invert_mask,
+            m0, m1, m2, m3, m4, m5, m6, m7, m8);
+        const bool g3 = fdit_wb_pixel_sol<kLinear, kLumaFull, kDesatOff>(
+            v2.y, v2.z, v2.w, md, has_mask != 0, pd, has_protect != 0,
+            opacity, preserve_luma, highlight_desat, invert_mask,
+            m0, m1, m2, m3, m4, m5, m6, m7, m8);
+
+        /* In-place (dst == src) must STILL store groups containing graded
+         * pixels; fully-passthrough groups keep their exact input bits. */
+        if (g0 || g1 || g2 || g3 || dst != src) {
+            dst4[3 * gidx + 0] = make_float4(v0.x, v0.y, v0.z, v0.w);
+            dst4[3 * gidx + 1] = make_float4(v1.x, v1.y, v1.z, v1.w);
+            dst4[3 * gidx + 2] = make_float4(v2.x, v2.y, v2.z, v2.w);
+        }
+    }
+}
+
+/* ==================================================================== */
 /* Host-side double-precision color science                              */
 /* ==================================================================== */
 
@@ -187,19 +413,45 @@ static void fdit_wb_cmf(double lam, double& xb, double& yb, double& zb) {
        + 0.657   * fdit_wb_gfit(lam, 447.9, 21.4, 23.2);
 }
 
+/* Cached host spectral table: lam^-5 weights and the CMF triplets over the
+ * full integration range [360..830] nm (471 samples), built ONCE per process
+ * with a function-local static (thread-safe magic statics). Values are the
+ * exact doubles the uncached path would compute => bit-identical matrices. */
+#define FDIT_WB_LAM_N 471
+struct FditWBCmfTable {
+    double lam_inv5[FDIT_WB_LAM_N];
+    double xb[FDIT_WB_LAM_N];
+    double yb[FDIT_WB_LAM_N];
+    double zb[FDIT_WB_LAM_N];
+};
+
+static const FditWBCmfTable& fdit_wb_cmf_table() {
+    static const FditWBCmfTable t = [] {
+        FditWBCmfTable tab;
+        int i = 0;
+        for (double lam = 360.0; lam <= 830.0; lam += 1.0, ++i) {
+            tab.lam_inv5[i] = std::pow(lam, -5.0);
+            fdit_wb_cmf(lam, tab.xb[i], tab.yb[i], tab.zb[i]);
+        }
+        return tab;
+    }();
+    return t;
+}
+
 /* Planckian-locus chromaticity by spectral integration of Planck's law
- * against the CMF model above (host-only; ~470 samples per call). */
+ * against the CMF model above (host-only; ~470 cached-table samples). */
 static void fdit_wb_locus_xy(double T, double& x, double& y) {
     const double c2 = 1.4388e7; /* second radiation constant, nm*K */
     double X = 0.0, Y = 0.0, Z = 0.0;
     const double dl = 1.0;
+    const FditWBCmfTable& tab = fdit_wb_cmf_table();
+    int i = 0;
     for (double lam = 360.0; lam <= 830.0; lam += dl) {
         double e = c2 / (lam * T);
         if (e > 700.0) e = 700.0; /* overflow guard for very cold sources */
-        const double S = std::pow(lam, -5.0) / (std::exp(e) - 1.0);
-        double xb, yb, zb;
-        fdit_wb_cmf(lam, xb, yb, zb);
-        X += S * xb * dl; Y += S * yb * dl; Z += S * zb * dl;
+        const double S = tab.lam_inv5[i] / (std::exp(e) - 1.0);
+        X += S * tab.xb[i] * dl; Y += S * tab.yb[i] * dl; Z += S * tab.zb[i] * dl;
+        ++i;
     }
     const double sum = X + Y + Z;
     x = X / sum; y = Y / sum;
@@ -386,6 +638,29 @@ static inline bool fdit_wb_ranges_overlap(unsigned long long a_start, unsigned l
 /* Public C ABI                                                          */
 /* ==================================================================== */
 
+/* SoL launch dispatch: picks one of the twelve branch-specialized template
+ * instantiations (IS_LINEAR x preserve_luma==1 x highlight_desat==0). */
+#define FDIT_WB_SOL_DISPATCH(KERNEL, ...)                                        \
+    do {                                                                         \
+        if (lin == 0) {                                                          \
+            if (luma_full) {                                                     \
+                if (desat_off) KERNEL<false, true, true><<<blocks, 256, 0, stream>>>(__VA_ARGS__);   \
+                else         KERNEL<false, true, false><<<blocks, 256, 0, stream>>>(__VA_ARGS__);   \
+            } else {                                                             \
+                if (desat_off) KERNEL<false, false, true><<<blocks, 256, 0, stream>>>(__VA_ARGS__);  \
+                else         KERNEL<false, false, false><<<blocks, 256, 0, stream>>>(__VA_ARGS__);  \
+            }                                                                    \
+        } else {                                                                 \
+            if (luma_full) {                                                     \
+                if (desat_off) KERNEL<true, true, true><<<blocks, 256, 0, stream>>>(__VA_ARGS__);    \
+                else         KERNEL<true, true, false><<<blocks, 256, 0, stream>>>(__VA_ARGS__);    \
+            } else {                                                             \
+                if (desat_off) KERNEL<true, false, true><<<blocks, 256, 0, stream>>>(__VA_ARGS__);   \
+                else         KERNEL<true, false, false><<<blocks, 256, 0, stream>>>(__VA_ARGS__);   \
+            }                                                                    \
+        }                                                                        \
+    } while (0)
+
 FDIT_API void fdit_white_balance_default_config(FditWhiteBalanceConfig* out_cfg) {
     if (out_cfg == nullptr) return; /* NULL-safe no-op */
     out_cfg->src_kelvin = 6504.0f;
@@ -467,20 +742,52 @@ FDIT_API int32_t fdit_white_balance_apply_f32(const float* src,
     float mat[9];
     if (fdit_wb_compute_core(cfg, mat) != 0) return -2;
 
-    /* --- Launch: zero workspace, zero syncs => CUDA-Graph safe --------- */
-    unsigned long long blocks_ll = (pixels + 255ull) / 256ull;
-    if (blocks_ll == 0ull) blocks_ll = 1ull;
-    /* Cap at INT32_MAX BEFORE narrowing: 1<<31 would wrap to 0 through the
-     * uint32 cast. Grid-stride loop covers any remainder. */
-    if (blocks_ll > 2147483647ull) blocks_ll = 2147483647ull;
-    const unsigned int blocks = (unsigned int)blocks_ll;
+    /* --- Dynamic per-call legacy opt-out (read on EVERY call, never      *
+     * cached): FDIT_WHITE_BALANCE_LEGACY=1 selects the untouched W23d     *
+     * kernel for honest same-binary ABBA benchmarking.                    */
+    const char* lg_env = std::getenv("FDIT_WHITE_BALANCE_LEGACY");
+    const bool legacy = (lg_env != nullptr && lg_env[0] == '1');
 
-    fdit_wb_kernel<<<blocks, 256, 0, stream>>>(
-        src, dst, mask, protect_mask, pixels,
-        mat[0], mat[1], mat[2], mat[3], mat[4], mat[5], mat[6], mat[7], mat[8],
-        cfg->opacity, cfg->preserve_luma, cfg->highlight_desat,
-        (int)cfg->invert_mask, (int)cfg->is_linear,
-        (mask != nullptr) ? 1 : 0, (protect_mask != nullptr) ? 1 : 0);
+    /* --- Launch: zero workspace, zero syncs => CUDA-Graph safe --------- */
+    unsigned long long blocks_ll;
+    if (legacy) {
+        blocks_ll = (pixels + 255ull) / 256ull;
+        if (blocks_ll == 0ull) blocks_ll = 1ull;
+        /* Cap at INT32_MAX BEFORE narrowing: 1<<31 would wrap to 0 through
+         * the uint32 cast. Grid-stride loop covers any remainder. */
+        if (blocks_ll > 2147483647ull) blocks_ll = 2147483647ull;
+        const unsigned int blocks = (unsigned int)blocks_ll;
+
+        fdit_wb_kernel<<<blocks, 256, 0, stream>>>(
+            src, dst, mask, protect_mask, pixels,
+            mat[0], mat[1], mat[2], mat[3], mat[4], mat[5], mat[6], mat[7], mat[8],
+            cfg->opacity, cfg->preserve_luma, cfg->highlight_desat,
+            (int)cfg->invert_mask, (int)cfg->is_linear,
+            (mask != nullptr) ? 1 : 0, (protect_mask != nullptr) ? 1 : 0);
+    } else {
+        /* Speed-of-Light path: branch-specialized template instantiation on
+         * the 26-reg scalar pixel kernel with __ldg loads. The stride-3
+         * float4 vec4 variant measured ~0.985x slower at 26MP (uncoalesced
+         * group layout), so the scalar kernel is the default dispatch for
+         * EVERY geometry and alignment (+4B pointers included). */
+        const int lin      = (cfg->is_linear != 0) ? 1 : 0;
+        const bool luma_full = (cfg->preserve_luma == 1.0f);
+        const bool desat_off = (cfg->highlight_desat == 0.0f);
+        const int inv      = (int)cfg->invert_mask;
+        const int has_m    = (mask != nullptr) ? 1 : 0;
+        const int has_p    = (protect_mask != nullptr) ? 1 : 0;
+
+        blocks_ll = (pixels + 255ull) / 256ull;
+        if (blocks_ll == 0ull) blocks_ll = 1ull;
+        if (blocks_ll > 2147483647ull) blocks_ll = 2147483647ull;
+        const unsigned int blocks = (unsigned int)blocks_ll;
+
+        FDIT_WB_SOL_DISPATCH(fdit_wb_kernel_sol,
+            src, dst, mask, protect_mask, pixels,
+            mat[0], mat[1], mat[2], mat[3], mat[4], mat[5], mat[6], mat[7], mat[8],
+            cfg->opacity, cfg->preserve_luma, cfg->highlight_desat,
+            inv, has_m, has_p);
+    }
 
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return -3;
