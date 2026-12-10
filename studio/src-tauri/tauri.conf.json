@@ -26,15 +26,15 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; img-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:*"
+      "csp": "default-src 'self'; script-src 'self'; img-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*"
     }
   },
   "bundle": {
     "active": true,
     "targets": ["nsis", "msi"],
     "category": "GraphicsAndDesign",
-    "shortDescription": "Zero-Python local CUDA darkroom for FLUX.2, FLUX.3, and SeedVR2",
-    "longDescription": "Ferrite Studio pairs a Leica/Hasselblad-inspired single-window darkroom UI with the standalone Apache-2.0 ferrite_dit CUDA runtime — zero ComfyUI nodes, zero Python.",
+    "shortDescription": "Zero-Python local CUDA darkroom for FLUX.2, FLUX.3, Qwen-Image-2.1, SeedVR2, MiniMax-H3, and Pro 18-Stage GPU Color Grading",
+    "longDescription": "Ferrite Studio pairs a Leica/Hasselblad-inspired single-window darkroom UI with the standalone Apache-2.0 ferrite_dit CUDA runtime — zero ComfyUI nodes, zero Python. Native engines cover FLUX.2, FLUX.3, Qwen-Image-2.1, SeedVR2 upscaling, and MiniMax-H3, plus the Pro 18-Stage GPU Color Grading Darkroom with live histograms and 1-click Auto Balance, backed by an embedded 127.0.0.1 loopback server with per-launch Bearer auth.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

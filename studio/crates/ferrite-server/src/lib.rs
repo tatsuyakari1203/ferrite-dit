@@ -5,6 +5,8 @@
 #![recursion_limit = "256"]
 
 pub mod assets;
+// Wave FD-S3: embedded loopback studio server for the Tauri v2 desktop shell.
+pub mod embedded;
 pub mod jobs;
 pub mod mcp;
 

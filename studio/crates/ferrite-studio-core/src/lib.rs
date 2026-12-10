@@ -684,6 +684,14 @@ impl StudioService {
         Self::with_engine(DynamicEngine::probe_auto())
     }
 
+    /// Create a service pinned to a deterministic offline [`DynamicEngine`] (never probes disk for
+    /// `ferrite_dit.dll` / `libferrite_dit.so`); used by embedded-loopback tests and headless hosts.
+    pub fn new_offline() -> Self {
+        Self::with_engine(DynamicEngine::offline(
+            "new_offline host has no ferrite_dit library",
+        ))
+    }
+
     pub fn with_engine(engine: DynamicEngine) -> Self {
         Self::with_engine_and_cache_bytes(engine, DEFAULT_PROMPT_CACHE_BYTES)
     }

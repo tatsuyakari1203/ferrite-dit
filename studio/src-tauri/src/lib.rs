@@ -1,26 +1,31 @@
 //! Thin Tauri v2 IPC wrapper delegating 100% of business logic to `ferrite-studio-core`.
 //!
-//! Optionally starts the embedded `127.0.0.1` JSON/HTTP API when `FERRITE_STUDIO_API_PORT` is set
-//! (e.g. `7865`) so external CLI tools or a thin ComfyUI bridge share the exact same engine state.
+//! Wave FD-S3: an embedded `127.0.0.1` loopback HTTP server (`ferrite_server::embedded`) starts
+//! automatically on launch — honoring `FERRITE_STUDIO_API_PORT` when set, otherwise binding an
+//! OS-assigned ephemeral port — so external CLI tools or a thin ComfyUI bridge share the exact same
+//! engine state behind a per-launch Bearer token.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use ferrite_server::embedded::{EmbeddedServerHandle, LocalServerInfo};
+use ferrite_studio_core::color_grade::{AutoBalanceResult, RgbHistogram256, compute_rgb_histogram};
 use ferrite_studio_core::ffi::EngineCapabilities;
+use ferrite_studio_core::pipeline::{AuxPaths, AuxPathsPatch};
+use ferrite_studio_core::raw_import::ImportPhotoResponse;
 use ferrite_studio_core::recipe::{ClassifiedFile, FerriteRecipe};
-use ferrite_studio_core::server::LocalHttpServer;
 use ferrite_studio_core::tokenizer::TokenizerMode;
 use ferrite_studio_core::{
     DarkroomParamsDto, DarkroomPreviewRequest, ExportImageRequest, ExportImageResponse,
     GenerateResponse, HealthResponse, LoraDryRunRequest, LoraDryRunResponse, LoraFoldRequest,
     LoraFoldResponse, ModelDescriptor, RecipeExportRequest, RecipeExportResponse,
-    RecipeImportRequest, StudioService,
+    RecipeImportRequest, ScanModelsResponse, StudioService,
 };
 use tauri::State;
 
 struct AppState {
     service: Arc<StudioService>,
-    _http_server: Mutex<Option<LocalHttpServer>>,
+    embedded_server: Mutex<Option<EmbeddedServerHandle>>,
 }
 
 #[tauri::command]
@@ -112,18 +117,76 @@ fn export_image(
     state.service.export_image(&req).map_err(|e| e.to_string())
 }
 
+// ---------------------------------------------------------------------------
+// Wave FD-S3: embedded loopback server + Studio Server v2 IPC surface
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_local_server_info(state: State<'_, AppState>) -> Result<LocalServerInfo, String> {
+    let guard = state.embedded_server.lock().map_err(|e| e.to_string())?;
+    guard
+        .as_ref()
+        .map(EmbeddedServerHandle::info)
+        .ok_or_else(|| "embedded loopback server is not running".to_string())
+}
+
+#[tauri::command]
+fn import_photo_path(state: State<'_, AppState>, path: String) -> Result<ImportPhotoResponse, String> {
+    state
+        .service
+        .import_photo_path(Path::new(&path))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn scan_models_dir(state: State<'_, AppState>, dir: String) -> Result<ScanModelsResponse, String> {
+    state.service.scan_models_dir(Path::new(&dir)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_aux_paths(state: State<'_, AppState>) -> AuxPaths {
+    state.service.aux_paths()
+}
+
+#[tauri::command]
+fn register_aux_paths(state: State<'_, AppState>, patch: AuxPathsPatch) -> AuxPaths {
+    state.service.register_aux_paths(patch)
+}
+
+#[tauri::command]
+fn auto_balance_shot(state: State<'_, AppState>, shot_id: String) -> Result<AutoBalanceResult, String> {
+    state.service.auto_balance_shot(&shot_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_shot_histogram(state: State<'_, AppState>, shot_id: String) -> Result<RgbHistogram256, String> {
+    let shot = state
+        .service
+        .get_shot(&shot_id)
+        .ok_or_else(|| format!("shot {shot_id} not found"))?;
+    Ok(compute_rgb_histogram(&shot.preview_rgb8))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let service = Arc::new(StudioService::new_auto());
-    let http_server = std::env::var("FERRITE_STUDIO_API_PORT")
+    // Always start the embedded loopback server on launch: honor FERRITE_STUDIO_API_PORT when set,
+    // otherwise bind 127.0.0.1:0 for an OS-assigned ephemeral free port.
+    let env_port = std::env::var("FERRITE_STUDIO_API_PORT")
         .ok()
-        .and_then(|s| s.parse::<u16>().ok())
-        .and_then(|port| LocalHttpServer::spawn(Arc::clone(&service), port).ok());
+        .and_then(|s| s.parse::<u16>().ok());
+    let embedded_server = match EmbeddedServerHandle::spawn(Arc::clone(&service), env_port) {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            eprintln!("ferrite studio embedded loopback server failed to start: {e}");
+            None
+        }
+    };
 
     tauri::Builder::default()
         .manage(AppState {
             service,
-            _http_server: Mutex::new(http_server),
+            embedded_server: Mutex::new(embedded_server),
         })
         .invoke_handler(tauri::generate_handler![
             get_health,
@@ -140,6 +203,13 @@ pub fn run() {
             export_recipe,
             import_recipe,
             export_image,
+            get_local_server_info,
+            import_photo_path,
+            scan_models_dir,
+            get_aux_paths,
+            register_aux_paths,
+            auto_balance_shot,
+            get_shot_histogram,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Ferrite Studio");

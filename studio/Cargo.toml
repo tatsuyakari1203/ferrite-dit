@@ -46,6 +46,11 @@ path = "crates/ferrite-server/src/main.rs"
 name = "server_v1"
 path = "crates/ferrite-server/tests/server_v1.rs"
 
+# Wave FD-S3: embedded loopback server integration tests (standalone target).
+[[test]]
+name = "w35_embedded_server"
+path = "crates/ferrite-server/tests/w35_embedded_server.rs"
+
 [dependencies]
 ferrite-studio-core = { path = "crates/ferrite-studio-core" }
 axum = { version = "0.8", features = ["ws", "multipart"] }
