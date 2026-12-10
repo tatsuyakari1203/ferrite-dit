@@ -2,6 +2,14 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W30j — Speed-of-Light O(1) Prefix Scans, u32 Q16 Veil & -50% VRAM Pool 26MP Dehaze+Clarity (HEAD `ea2c07b`)
+
+### Added
+- **FD-W30j (`ea2c07b`) — Speed-of-Light O(1) Prefix Scans, u32 Q16 Veil & -50% VRAM Pool 26MP Dehaze+Clarity:** `cuda/src/fdit_dehaze_clarity.cu` + `cuda/tests/test_dehaze_clarity_sol.cpp` — replaces the legacy dehaze+clarity ladder with Speed-of-Light O(1) kernels for `fdit_dehaze_clarity_apply_f32` (exact ABI preserved, exact **2/2** C exports, dynamic per-call `FDIT_DEHAZE_CLARITY_LEGACY=1` opt-out): overflow-proof 32-bit u32 Q16 SMEM veil histogram `fd_dc_k_sanitize_veil_sol` (**8 KiB** SMEM, zero 64-bit SMEM atomics); single-pass TJ=512 chunk-3 SoA u32/i64 warp prefix scans `fd_dc_k_h1f_sol` & `fd_dc_k_h2_sol` with hardware `__float2uint_rn`/`__float2int_rn`/`__float2ll_rn`, pure FP32 scaling, and coalesced float4 LDG.128/STG.128; `fd_dc_k_vab_sol_t32` (R<=24, dynamic-SMEM 32x48 sliding tile) & `fd_dc_k_vab_sol` (R>24) + 0-SMEM high-occupancy `fd_dc_k_recon_sol`; unified `g_dc_ws`/`g_dc_ws_cap` scratch pool with atexit cleanup cutting cold-pool 26MP VRAM delta by **-50.4%** (**688.0 MiB / 721,420,288 B** vs **1,386 MiB** legacy), **0 B** warm 3-cycle VRAM leak.
+
+### Verified
+- FD-W30j live-verified on RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2): **0 B** local stack spills on BOTH `sm_80` and `sm_120`, `libferrite_dit.so` rebuilt at exact **385/385** C exports; `cuda/tests/test_dehaze_clarity.cpp`: PASS (worst latency **11.49 ms** @ 26MP); `cuda/tests/test_dehaze_clarity_sol.cpp`: **8,425/8,425** PASS (**0 failures**, **0 B** warm 3-cycle VRAM leak); interleaved ABBA: `2048x2048` R=16 av=1 **2.240 -> 1.866 ms** (**1.200×**), `4160x6240` (26MP) R=16 av=1 **12.478 -> 11.613 ms** (**1.074×**), `4160x6240` (26MP) R=16 av=0 **12.151 -> 10.392 ms** (**1.169×**), `4160x6240` (26MP) R=48 av=1 **35.701 -> 13.152 ms** (**2.714×**, O(1) radius invariance).
+
 ## Wave FD-W30k — O(1) Modular-Q25 / i64-Q28 Fused-V4+coeffs & V2+finalize 26MP Guided Diff Mask (HEAD `6e255d9`)
 
 ### Added
