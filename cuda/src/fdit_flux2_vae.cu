@@ -8522,6 +8522,440 @@ __global__ static void p5_quantize_tpdf_kernel(
 
 } /* namespace */
 
+/* ============================================================================
+ * Wave FD-W32h Speed-of-Light P5 Despike (FDIT_DESPIKE_STAGE0_V4) & TPDF U8
+ * Quantizer. All new SoL kernels are file-scope static __global__ OUTSIDE any
+ * anonymous namespace; every legacy kernel above stays intact and reachable
+ * when FDIT_VAE_P5_LEGACY=1 (re-read via std::getenv on EVERY API call).
+ * ============================================================================ */
+
+/* ---- A. Fast SFU + Halley helpers (~1 ULP cbrt, SFU exp2/log2 sRGB) ---- */
+/* CUDA 13 ships no __exp2f device builtin; bind the SFU EX2 approx instruction
+ * so the contract formulas below read exactly as specified. */
+static __device__ __forceinline__ float p5_ex2_approx(float x) {
+    float r;
+    asm("ex2.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+static __device__ __forceinline__ float p5_cbrt_fast(float x) {
+    if (x <= 0.0f) return 0.0f;
+    const float y = p5_ex2_approx(0.3333333333f * __log2f(x));
+    const float y3 = y * y * y;
+    return y * (y3 + 2.0f * x) / (2.0f * y3 + x); /* 1 Halley iteration */
+}
+
+static __device__ __forceinline__ float p5_srgb_to_lin_fast(float c) {
+    c = p5_clamp01(c);
+    return (c <= 0.04045f) ? (c * (1.0f / 12.92f))
+                           : p5_ex2_approx(2.4f * __log2f((c + 0.055f) * (1.0f / 1.055f)));
+}
+
+static __device__ __forceinline__ float p5_lin_to_srgb_fast(float c) {
+    c = p5_clamp01(c);
+    return (c <= 0.0031308f) ? (c * 12.92f)
+                             : p5_clamp01(1.055f * p5_ex2_approx((1.0f / 2.4f) * __log2f(c)) - 0.055f);
+}
+
+static __device__ __forceinline__ float3 p5_lin_to_oklab_fast(float r, float g, float b) {
+    const float l = fmaxf(0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b, 0.0f);
+    const float m = fmaxf(0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b, 0.0f);
+    const float s = fmaxf(0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b, 0.0f);
+    const float l_ = p5_cbrt_fast(l);
+    const float m_ = p5_cbrt_fast(m);
+    const float s_ = p5_cbrt_fast(s);
+    return make_float3(
+        0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_,
+        1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_,
+        0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_);
+}
+
+/* ---- B. SoL RGB -> planar Oklab: 4 pixels/thread, 3 x float4 LDG.E.128 loads and
+ * float4 L/a/b stores when np % 4 == 0 and every pointer is 16B aligned; clean
+ * scalar tail otherwise (fast_path == 0). ---- */
+static __global__ void p5_rgb_to_oklab_planar_sol_kernel(
+    const float* __restrict__ rgb, float* __restrict__ L, float* __restrict__ a, float* __restrict__ b,
+    int32_t W, int32_t H, int32_t in_is_linear, int32_t fast_path)
+{
+    const size_t n = static_cast<size_t>(W) * static_cast<size_t>(H);
+    const size_t i4 = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4u;
+    if (fast_path != 0) {
+        if (i4 >= n) return;
+        const size_t q = i4 >> 2;
+        const float4 v0 = reinterpret_cast<const float4*>(rgb)[q * 3u + 0u];
+        const float4 v1 = reinterpret_cast<const float4*>(rgb)[q * 3u + 1u];
+        const float4 v2 = reinterpret_cast<const float4*>(rgb)[q * 3u + 2u];
+        /* 4 RGB pixels in 3 float4s: v0={R0,G0,B0,R1}, v1={G1,B1,R2,G2}, v2={B2,R3,G3,B3}. */
+        float rr[4] = {v0.x, v0.w, v1.z, v2.y};
+        float gg[4] = {v0.y, v1.x, v1.w, v2.z};
+        float bb[4] = {v0.z, v1.y, v2.x, v2.w};
+        float LL[4], AA[4], BB[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float r = p5_clamp01(rr[k]);
+            float g = p5_clamp01(gg[k]);
+            float bl = p5_clamp01(bb[k]);
+            if (!in_is_linear) {
+                r = p5_srgb_to_lin_fast(r); g = p5_srgb_to_lin_fast(g); bl = p5_srgb_to_lin_fast(bl);
+            }
+            const float3 ok = p5_lin_to_oklab_fast(r, g, bl);
+            LL[k] = ok.x; AA[k] = ok.y; BB[k] = ok.z;
+        }
+        reinterpret_cast<float4*>(L)[q] = make_float4(LL[0], LL[1], LL[2], LL[3]);
+        reinterpret_cast<float4*>(a)[q] = make_float4(AA[0], AA[1], AA[2], AA[3]);
+        reinterpret_cast<float4*>(b)[q] = make_float4(BB[0], BB[1], BB[2], BB[3]);
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const size_t i = i4 + static_cast<size_t>(k);
+            if (i >= n) return;
+            float r = p5_clamp01(rgb[i * 3u + 0u]);
+            float g = p5_clamp01(rgb[i * 3u + 1u]);
+            float bl = p5_clamp01(rgb[i * 3u + 2u]);
+            if (!in_is_linear) {
+                r = p5_srgb_to_lin_fast(r); g = p5_srgb_to_lin_fast(g); bl = p5_srgb_to_lin_fast(bl);
+            }
+            const float3 ok = p5_lin_to_oklab_fast(r, g, bl);
+            L[i] = ok.x; a[i] = ok.y; b[i] = ok.z;
+        }
+    }
+}
+
+/* ---- C. SoL 3x3 Oklab impulse despike: 32x8 pixel tiles with a 1-px clamped
+ * halo SMEM tile (s_L/s_a/s_b [10][34] = 4,080 B) and CTA-reduced d_cnt
+ * atomicAdd (ONE atomic per CTA instead of per pixel). Bit-identical to the
+ * legacy p5_oklab_med3_impulse_kernel evaluation order. ---- */
+static __global__ __launch_bounds__(256) void p5_oklab_med3_impulse_sol_kernel(
+    const float* __restrict__ Li, const float* __restrict__ ai, const float* __restrict__ bi,
+    float* __restrict__ Lo, float* __restrict__ ao, float* __restrict__ bo,
+    int32_t W, int32_t H, float thr_ab, float thr_l, float accent_tol, float lin_em_thr,
+    int32_t despike_l, unsigned long long* __restrict__ d_cnt)
+{
+    __shared__ float s_L[10][34];
+    __shared__ float s_a[10][34];
+    __shared__ float s_b[10][34];
+    __shared__ unsigned int s_hits;
+
+    const int32_t tx = static_cast<int32_t>(threadIdx.x);
+    const int32_t ty = static_cast<int32_t>(threadIdx.y);
+    const int32_t bx = static_cast<int32_t>(blockIdx.x) * 32;
+    const int32_t by = static_cast<int32_t>(blockIdx.y) * 8;
+    const int32_t tid = ty * 32 + tx;
+
+    if (tid == 0) s_hits = 0u;
+
+    /* Cooperative load of 34 * 10 = 340 clamped halo+interior elements by 256 threads (2 iterations). */
+    for (int32_t idx = tid; idx < 340; idx += 256) {
+        const int32_t ly = idx / 34;
+        const int32_t lx = idx - ly * 34;
+        const int32_t gy = min(max(by + ly - 1, 0), H - 1);
+        const int32_t gx = min(max(bx + lx - 1, 0), W - 1);
+        const size_t p = static_cast<size_t>(gy) * static_cast<size_t>(W) + static_cast<size_t>(gx);
+        s_L[ly][lx] = Li[p];
+        s_a[ly][lx] = ai[p];
+        s_b[ly][lx] = bi[p];
+    }
+    __syncthreads();
+
+    const int32_t gx = bx + tx;
+    const int32_t gy = by + ty;
+    if (gx < W && gy < H) {
+        const int32_t cx = tx + 1;
+        const int32_t cy = ty + 1;
+        const float ac = s_a[cy][cx], bc = s_b[cy][cx], lc = s_L[cy][cx];
+        const float a0 = s_a[cy - 1][cx - 1], a1 = s_a[cy - 1][cx], a2 = s_a[cy - 1][cx + 1];
+        const float a3 = s_a[cy    ][cx - 1],                      a4 = s_a[cy    ][cx + 1];
+        const float a5 = s_a[cy + 1][cx - 1], a6 = s_a[cy + 1][cx], a7 = s_a[cy + 1][cx + 1];
+        const float b0 = s_b[cy - 1][cx - 1], b1 = s_b[cy - 1][cx], b2 = s_b[cy - 1][cx + 1];
+        const float b3 = s_b[cy    ][cx - 1],                      b4 = s_b[cy    ][cx + 1];
+        const float b5 = s_b[cy + 1][cx - 1], b6 = s_b[cy + 1][cx], b7 = s_b[cy + 1][cx + 1];
+
+        /* Generalized 3x3 chroma-region guard: >= 3 similar-chroma pixels => real colored accent, skip! */
+        bool is_accent = false;
+        if (accent_tol > 0.0f) {
+            const float tol2 = accent_tol * accent_tol;
+            auto sim = [&](float av, float bv) -> int32_t {
+                const float da = av - ac, db = bv - bc;
+                return ((da * da + db * db) < tol2) ? 1 : 0;
+            };
+            const int32_t cnt = 1 + sim(a0, b0) + sim(a1, b1) + sim(a2, b2) + sim(a3, b3)
+                                  + sim(a4, b4) + sim(a5, b5) + sim(a6, b6) + sim(a7, b7);
+            if (cnt >= 3) is_accent = true;
+        }
+
+        const float ma = p5_median9(a0, a1, a2, a3, a4, a5, a6, a7, ac);
+        const float mb = p5_median9(b0, b1, b2, b3, b4, b5, b6, b7, bc);
+        bool bad = !is_accent && ((fabsf(ac - ma) > thr_ab) || (fabsf(bc - mb) > thr_ab));
+
+        /* Always catch isolated 1-2 px opposite-sign emerald firefly (dG > +0.04 && dR < -0.04 in linear). */
+        if (!bad && !is_accent && lin_em_thr > 0.0f && (ac - ma) < -0.010f) {
+            const float ml = p5_median9(
+                s_L[cy - 1][cx - 1], s_L[cy - 1][cx], s_L[cy - 1][cx + 1],
+                s_L[cy    ][cx - 1],                      s_L[cy    ][cx + 1],
+                s_L[cy + 1][cx - 1], s_L[cy + 1][cx], s_L[cy + 1][cx + 1], lc);
+            const float3 rc = p5_oklab_to_lin(lc, ac, bc);
+            const float3 rm = p5_oklab_to_lin(ml, ma, mb);
+            if ((rc.y - rm.y) > lin_em_thr && (rc.x - rm.x) < -lin_em_thr) bad = true;
+        }
+
+        ao[static_cast<size_t>(gy) * static_cast<size_t>(W) + static_cast<size_t>(gx)] = bad ? ma : ac;
+        bo[static_cast<size_t>(gy) * static_cast<size_t>(W) + static_cast<size_t>(gx)] = bad ? mb : bc;
+        if (Lo) {
+            if (bad && despike_l) {
+                const float ml = p5_median9(
+                    s_L[cy - 1][cx - 1], s_L[cy - 1][cx], s_L[cy - 1][cx + 1],
+                    s_L[cy    ][cx - 1],                      s_L[cy    ][cx + 1],
+                    s_L[cy + 1][cx - 1], s_L[cy + 1][cx], s_L[cy + 1][cx + 1], lc);
+                Lo[static_cast<size_t>(gy) * static_cast<size_t>(W) + static_cast<size_t>(gx)] =
+                    (fabsf(lc - ml) > thr_l) ? ml : lc;
+            } else {
+                Lo[static_cast<size_t>(gy) * static_cast<size_t>(W) + static_cast<size_t>(gx)] = lc;
+            }
+        }
+        if (bad && d_cnt) atomicAdd(&s_hits, 1u);
+    }
+
+    if (d_cnt) {
+        __syncthreads();
+        if (tid == 0 && s_hits > 0u) atomicAdd(d_cnt, static_cast<unsigned long long>(s_hits));
+    }
+}
+
+/* ---- D. SoL fused separable 5x5 Oklab med5 vertical apply + planar->RGB:
+ * ONE kernel replacing p5_med5_horiz x2 + p5_oklab_med5_vert_apply +
+ * p5_oklab_planar_to_rgb (eliminates 3 launches and 624 MB of intermediate
+ * DRAM traffic at 26 MP). SMEM: s_a/s_b [12][36] + s_ah/s_bh [12][32]
+ * = 6,528 B + s_hits (4 B) = 6,532 B total. Bit-identical to the legacy
+ * vert_apply evaluation order. ---- */
+static __global__ __launch_bounds__(256) void p5_oklab_med5_to_rgb_sol_kernel(
+    const float* __restrict__ L1, const float* __restrict__ a0, const float* __restrict__ b0,
+    int32_t W, int32_t H, float accent_tol, int32_t out_is_linear,
+    float* __restrict__ d_out_rgb_f32, unsigned long long* __restrict__ d_cnt)
+{
+    __shared__ float s_a[12][36];
+    __shared__ float s_b[12][36];
+    __shared__ float s_ah[12][32];
+    __shared__ float s_bh[12][32];
+    __shared__ unsigned int s_hits;
+
+    const int32_t tx = static_cast<int32_t>(threadIdx.x);
+    const int32_t ty = static_cast<int32_t>(threadIdx.y);
+    const int32_t bx = static_cast<int32_t>(blockIdx.x) * 32;
+    const int32_t by = static_cast<int32_t>(blockIdx.y) * 8;
+    const int32_t tid = ty * 32 + tx;
+
+    if (tid == 0) s_hits = 0u;
+
+    /* Step 1: cooperative load of 12 * 36 = 432 clamped halo+interior pixels of a0, b0. */
+    for (int32_t idx = tid; idx < 432; idx += 256) {
+        const int32_t ly = idx / 36;
+        const int32_t lx = idx - ly * 36;
+        const int32_t gy = min(max(by + ly - 2, 0), H - 1);
+        const int32_t gx = min(max(bx + lx - 2, 0), W - 1);
+        const size_t p = static_cast<size_t>(gy) * static_cast<size_t>(W) + static_cast<size_t>(gx);
+        s_a[ly][lx] = a0[p];
+        s_b[ly][lx] = b0[p];
+    }
+    __syncthreads();
+
+    /* Step 2: cooperative horizontal 5-tap medians (12 * 32 = 384 per plane). */
+    for (int32_t idx = tid; idx < 384; idx += 256) {
+        const int32_t r = idx >> 5;
+        const int32_t c = idx & 31;
+        s_ah[r][c] = p5_median5(s_a[r][c], s_a[r][c + 1], s_a[r][c + 2], s_a[r][c + 3], s_a[r][c + 4]);
+        s_bh[r][c] = p5_median5(s_b[r][c], s_b[r][c + 1], s_b[r][c + 2], s_b[r][c + 3], s_b[r][c + 4]);
+    }
+    __syncthreads();
+
+    /* Step 3: in-bounds threads own (gx, gy) and fuse vert-apply + planar->RGB. */
+    const int32_t gx = bx + tx;
+    const int32_t gy = by + ty;
+    if (gx < W && gy < H) {
+        const float ac = s_a[ty + 2][tx + 2];
+        const float bc = s_b[ty + 2][tx + 2];
+
+        bool is_accent = false;
+        if (accent_tol > 0.0f) {
+            const float tol2 = accent_tol * accent_tol;
+            int32_t cnt = 0;
+            #pragma unroll
+            for (int32_t dy = -1; dy <= 1; ++dy) {
+                #pragma unroll
+                for (int32_t dx = -1; dx <= 1; ++dx) {
+                    const float da = s_a[ty + 2 + dy][tx + 2 + dx] - ac;
+                    const float db = s_b[ty + 2 + dy][tx + 2 + dx] - bc;
+                    if ((da * da + db * db) < tol2) ++cnt;
+                }
+            }
+            if (cnt >= 3) is_accent = true;
+        }
+
+        const float ma5 = p5_median5(s_ah[ty    ][tx], s_ah[ty + 1][tx], s_ah[ty + 2][tx],
+                                     s_ah[ty + 3][tx], s_ah[ty + 4][tx]);
+        const float mb5 = p5_median5(s_bh[ty    ][tx], s_bh[ty + 1][tx], s_bh[ty + 2][tx],
+                                     s_bh[ty + 3][tx], s_bh[ty + 4][tx]);
+        const float da = ac - ma5;
+        const float db = bc - mb5;
+        const bool bad5 = !is_accent &&
+            (((fabsf(da) > 0.022f) && (da < -0.016f)) || (fabsf(da) > 0.032f) || (fabsf(db) > 0.032f));
+
+        if (bad5 && d_cnt) atomicAdd(&s_hits, 1u);
+
+        const size_t i = static_cast<size_t>(gy) * static_cast<size_t>(W) + static_cast<size_t>(gx);
+        const float lc = L1[i];
+        const float3 c = p5_oklab_to_lin(lc, bad5 ? ma5 : ac, bad5 ? mb5 : bc);
+        if (out_is_linear == 0) {
+            d_out_rgb_f32[i * 3u + 0u] = p5_lin_to_srgb_fast(c.x);
+            d_out_rgb_f32[i * 3u + 1u] = p5_lin_to_srgb_fast(c.y);
+            d_out_rgb_f32[i * 3u + 2u] = p5_lin_to_srgb_fast(c.z);
+        } else {
+            d_out_rgb_f32[i * 3u + 0u] = c.x;
+            d_out_rgb_f32[i * 3u + 1u] = c.y;
+            d_out_rgb_f32[i * 3u + 2u] = c.z;
+        }
+    }
+
+    if (d_cnt) {
+        __syncthreads();
+        if (tid == 0 && s_hits > 0u) atomicAdd(d_cnt, static_cast<unsigned long long>(s_hits));
+    }
+}
+
+/* ---- E. SoL TPDF U8 quantizer: exact per-pixel legacy logic with SFU-fast
+ * sRGB and __fsqrt_rn IGN inverse-CDF. Fast path packs 4 horizontal pixels
+ * per thread into 3 x float4 LDG.E.128 loads and 3 aligned STG.E.32 words. ---- */
+static __device__ __forceinline__ uint8_t p5_quant_one_sol(
+    float v, int32_t input_is_linear, uint32_t gx, uint32_t gy,
+    uint32_t seed, int32_t dither_mode, uint32_t c)
+{
+    if (input_is_linear) v = p5_lin_to_srgb_fast(v);
+    uint8_t q = 0u;
+    if (v <= 0.0f) {
+        q = 0u;
+    } else if (v >= 1.0f) {
+        q = 255u;
+    } else if (dither_mode == FDIT_DITHER_NONE) {
+        q = static_cast<uint8_t>(__float2int_rn(fminf(fmaxf(v * 255.0f, 0.0f), 255.0f)));
+    } else {
+        float t = 0.0f;
+        if (dither_mode == FDIT_DITHER_TPDF_IGN) {
+            const float fx = static_cast<float>((gx + ((seed * 13u + c * 101u) & 2047u)) & 8191u);
+            const float fy = static_cast<float>((gy + ((seed * 29u + c * 211u) & 2047u)) & 8191u);
+            const float u = p5_ign(fx, fy);
+            /* Exact inverse-CDF triangular PDF mapping from uniform IGN u in [0,1) -> [-1,+1]. */
+            const float orig = u * 2.0f - 1.0f;
+            t = copysignf(1.0f - __fsqrt_rn(fmaxf(1.0f - fabsf(orig), 0.0f)), orig);
+        } else {
+            const uint32_t cs = seed ^ ((c + 1u) * 0xA3C59AC3u);
+            const uint2 h = p5_philox2(gx, gy, cs);
+            const float u1 = static_cast<float>(h.x >> 8) * (1.0f / 16777216.0f);
+            const float u2 = static_cast<float>(h.y >> 8) * (1.0f / 16777216.0f);
+            t = u1 - u2; /* Triangular PDF in (-1, +1) LSB */
+        }
+        const float fv = floorf(v * 255.0f + 0.5f + t);
+        q = static_cast<uint8_t>(fminf(fmaxf(fv, 0.0f), 255.0f));
+    }
+    return q;
+}
+
+static __global__ __launch_bounds__(256) void p5_quantize_tpdf_sol_kernel(
+    const float* __restrict__ d_in,
+    uint8_t* __restrict__ d_out,
+    int32_t W,
+    int32_t H,
+    int32_t input_is_linear,
+    int32_t x_off,
+    int32_t y_off,
+    uint32_t seed,
+    int32_t dither_mode)
+{
+    const int32_t tx = static_cast<int32_t>(threadIdx.x);
+    const int32_t ty = static_cast<int32_t>(threadIdx.y);
+    const int32_t x0 = (static_cast<int32_t>(blockIdx.x) * 32 + tx) * 4;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * 8 + ty;
+    if (x0 >= W || y >= H) return;
+
+    const size_t p3 = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x0)) * 3u;
+    const float4 v0 = reinterpret_cast<const float4*>(d_in)[(p3 >> 2) + 0u];
+    const float4 v1 = reinterpret_cast<const float4*>(d_in)[(p3 >> 2) + 1u];
+    const float4 v2 = reinterpret_cast<const float4*>(d_in)[(p3 >> 2) + 2u];
+
+    uint8_t q[12];
+    q[0]  = p5_quant_one_sol(p5_clamp01(v0.x), input_is_linear,
+               static_cast<uint32_t>(x0 + 0) + static_cast<uint32_t>(x_off),
+               static_cast<uint32_t>(y) + static_cast<uint32_t>(y_off), seed, dither_mode, 0u);
+    q[1]  = p5_quant_one_sol(p5_clamp01(v0.y), input_is_linear,
+               static_cast<uint32_t>(x0 + 0) + static_cast<uint32_t>(x_off),
+               static_cast<uint32_t>(y) + static_cast<uint32_t>(y_off), seed, dither_mode, 1u);
+    q[2]  = p5_quant_one_sol(p5_clamp01(v0.z), input_is_linear,
+               static_cast<uint32_t>(x0 + 0) + static_cast<uint32_t>(x_off),
+               static_cast<uint32_t>(y) + static_cast<uint32_t>(y_off), seed, dither_mode, 2u);
+    q[3]  = p5_quant_one_sol(p5_clamp01(v0.w), input_is_linear,
+               static_cast<uint32_t>(x0 + 1) + static_cast<uint32_t>(x_off),
+               static_cast<uint32_t>(y) + static_cast<uint32_t>(y_off), seed, dither_mode, 0u);
+    q[4]  = p5_quant_one_sol(p5_clamp01(v1.x), input_is_linear,
+               static_cast<uint32_t>(x0 + 1) + static_cast<uint32_t>(x_off),
+               static_cast<uint32_t>(y) + static_cast<uint32_t>(y_off), seed, dither_mode, 1u);
+    q[5]  = p5_quant_one_sol(p5_clamp01(v1.y), input_is_linear,
+               static_cast<uint32_t>(x0 + 1) + static_cast<uint32_t>(x_off),
+               static_cast<uint32_t>(y) + static_cast<uint32_t>(y_off), seed, dither_mode, 2u);
+    q[6]  = p5_quant_one_sol(p5_clamp01(v1.z), input_is_linear,
+               static_cast<uint32_t>(x0 + 2) + static_cast<uint32_t>(x_off),
+               static_cast<uint32_t>(y) + static_cast<uint32_t>(y_off), seed, dither_mode, 0u);
+    q[7]  = p5_quant_one_sol(p5_clamp01(v1.w), input_is_linear,
+               static_cast<uint32_t>(x0 + 2) + static_cast<uint32_t>(x_off),
+               static_cast<uint32_t>(y) + static_cast<uint32_t>(y_off), seed, dither_mode, 1u);
+    q[8]  = p5_quant_one_sol(p5_clamp01(v2.x), input_is_linear,
+               static_cast<uint32_t>(x0 + 2) + static_cast<uint32_t>(x_off),
+               static_cast<uint32_t>(y) + static_cast<uint32_t>(y_off), seed, dither_mode, 2u);
+    q[9]  = p5_quant_one_sol(p5_clamp01(v2.y), input_is_linear,
+               static_cast<uint32_t>(x0 + 3) + static_cast<uint32_t>(x_off),
+               static_cast<uint32_t>(y) + static_cast<uint32_t>(y_off), seed, dither_mode, 0u);
+    q[10] = p5_quant_one_sol(p5_clamp01(v2.z), input_is_linear,
+               static_cast<uint32_t>(x0 + 3) + static_cast<uint32_t>(x_off),
+               static_cast<uint32_t>(y) + static_cast<uint32_t>(y_off), seed, dither_mode, 1u);
+    q[11] = p5_quant_one_sol(p5_clamp01(v2.w), input_is_linear,
+               static_cast<uint32_t>(x0 + 3) + static_cast<uint32_t>(x_off),
+               static_cast<uint32_t>(y) + static_cast<uint32_t>(y_off), seed, dither_mode, 2u);
+
+    /* Pack the 12 output bytes into 3 little-endian 32-bit words (STG.E.32 coalesced). */
+    const uint32_t w0 = static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 8) |
+                        (static_cast<uint32_t>(q[2]) << 16) | (static_cast<uint32_t>(q[3]) << 24);
+    const uint32_t w1 = static_cast<uint32_t>(q[4]) | (static_cast<uint32_t>(q[5]) << 8) |
+                        (static_cast<uint32_t>(q[6]) << 16) | (static_cast<uint32_t>(q[7]) << 24);
+    const uint32_t w2 = static_cast<uint32_t>(q[8]) | (static_cast<uint32_t>(q[9]) << 8) |
+                        (static_cast<uint32_t>(q[10]) << 16) | (static_cast<uint32_t>(q[11]) << 24);
+    reinterpret_cast<uint32_t*>(d_out)[p3 >> 2] = w0;
+    reinterpret_cast<uint32_t*>(d_out)[(p3 >> 2) + 1u] = w1;
+    reinterpret_cast<uint32_t*>(d_out)[(p3 >> 2) + 2u] = w2;
+}
+
+/* Clean scalar/per-pixel SoL fallback for odd W or unaligned pointers. */
+static __global__ __launch_bounds__(256) void p5_quantize_tpdf_scalar_sol_kernel(
+    const float* __restrict__ d_in,
+    uint8_t* __restrict__ d_out,
+    int32_t W,
+    int32_t H,
+    int32_t input_is_linear,
+    int32_t x_off,
+    int32_t y_off,
+    uint32_t seed,
+    int32_t dither_mode)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= W || y >= H) return;
+    const size_t p3 = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+    const uint32_t gx = static_cast<uint32_t>(static_cast<int64_t>(x) + static_cast<int64_t>(x_off));
+    const uint32_t gy = static_cast<uint32_t>(static_cast<int64_t>(y) + static_cast<int64_t>(y_off));
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        d_out[p3 + static_cast<size_t>(c)] = p5_quant_one_sol(
+            p5_clamp01(d_in[p3 + static_cast<size_t>(c)]), input_is_linear,
+            gx, gy, seed, dither_mode, static_cast<uint32_t>(c));
+    }
+}
+
 extern "C" {
 
 FDIT_API void fdit_vae_despike_default_config(FditVaeDespikeConfig* cfg) {
@@ -8613,6 +9047,11 @@ FDIT_API int32_t fdit_vae_despike_rgb_f32(
 
         unsigned long long* d_cnt = nullptr;
         void* owned_ws = nullptr;
+        /* Dynamic per-call rollback: FDIT_VAE_P5_LEGACY=1 selects the untouched legacy
+         * kernel chain; re-read via std::getenv on EVERY call so tests can flip
+         * SoL <-> LEGACY in-process (never cached in a static bool). */
+        const char* p5_legacy_env = std::getenv("FDIT_VAE_P5_LEGACY");
+        const bool p5_legacy = (p5_legacy_env != nullptr && strcmp(p5_legacy_env, "1") == 0);
         struct DevGuard {
             void*& ws;
             unsigned long long*& cnt;
@@ -8690,6 +9129,42 @@ FDIT_API int32_t fdit_vae_despike_rgb_f32(
             float* b1 = reinterpret_cast<float*>(base + 5u * pbytes);
             float* b2 = reinterpret_cast<float*>(base + 6u * pbytes);
 
+            if (!p5_legacy) {
+                /* Wave FD-W32h Speed-of-Light chain: SFU/Halley planar conversion,
+                 * SMEM-tiled 32x8 med3 impulse (CTA-reduced counter), and ONE fused
+                 * med5-vert-apply + planar->RGB kernel (zero intermediate DRAM). */
+                const int32_t lin = cfg.input_is_linear != 0 ? 1 : 0;
+                const int32_t planar_fast = ((np & 3u) == 0u &&
+                    ((reinterpret_cast<uintptr_t>(d_in_rgb_f32) & 15u) == 0u) &&
+                    ((reinterpret_cast<uintptr_t>(L0) & 15u) == 0u) &&
+                    ((reinterpret_cast<uintptr_t>(a0) & 15u) == 0u) &&
+                    ((reinterpret_cast<uintptr_t>(b0) & 15u) == 0u)) ? 1 : 0;
+                const dim3 gplan(static_cast<uint32_t>((np + 1023u) / 1024u));
+                p5_rgb_to_oklab_planar_sol_kernel<<<gplan, 256u, 0, stream>>>(
+                    d_in_rgb_f32, L0, a0, b0, width, height, lin, planar_fast);
+                const dim3 b3(32u, 8u);
+                const dim3 g3(static_cast<uint32_t>((width + 31) / 32),
+                              static_cast<uint32_t>((height + 7) / 8));
+                /* Pass 1: 3x3 Oklab impulse (a*, b* + conditional L*) */
+                p5_oklab_med3_impulse_sol_kernel<<<g3, b3, 0, stream>>>(
+                    L0, a0, b0, L1, a1, b1, width, height,
+                    cfg.oklab_ab_thresh, cfg.oklab_l_thresh, cfg.accent_chroma_tol,
+                    cfg.lin_emerald_thresh, 1, d_cnt);
+                /* Pass 2: 3x3 adjacent 2-px pair cleanup (thr <= 0.015) */
+                const float thr2 = std::min(cfg.oklab_ab_thresh, 0.015f);
+                p5_oklab_med3_impulse_sol_kernel<<<g3, b3, 0, stream>>>(
+                    L1, a1, b1, nullptr, a0, b0, width, height,
+                    thr2, cfg.oklab_l_thresh, cfg.accent_chroma_tol,
+                    cfg.lin_emerald_thresh, 0, d_cnt);
+                /* Pass 3: fused separable 5x5 vertical apply + planar->RGB (race-free:
+                 * reads only ws planes L1/a0/b0 written by passes 1-2). */
+                p5_oklab_med5_to_rgb_sol_kernel<<<g3, b3, 0, stream>>>(
+                    L1, a0, b0, width, height, cfg.accent_chroma_tol,
+                    cfg.input_is_linear != 0 ? 1 : 0, d_out_rgb_f32, d_cnt);
+                if (cudaGetLastError() != cudaSuccess) return FDIT_OPT_ERR_CUDA;
+                goto p5_done;
+            }
+
             const uint32_t g1d = static_cast<uint32_t>((np + 255u) / 256u);
             const dim3 b2d(16u, 16u);
             const dim3 g2d(static_cast<uint32_t>((width + 15) / 16),
@@ -8716,6 +9191,8 @@ FDIT_API int32_t fdit_vae_despike_rgb_f32(
                 L1, L0, b2, d_out_rgb_f32, width, height, cfg.input_is_linear != 0 ? 1 : 0);
             if (cudaGetLastError() != cudaSuccess) return FDIT_OPT_ERR_CUDA;
         }
+
+p5_done:
 
         if (out_replaced_count_host) {
             unsigned long long h_cnt = 0ULL;
@@ -8806,6 +9283,31 @@ FDIT_API int32_t fdit_quantize_rgb_f32_to_u8_tpdf(
         }
         if (p5_ptr_overlap(d_in_rgb_f32, in_bytes, d_out_rgb_u8, out_bytes)) {
             return FDIT_OPT_ERR_ARG;
+        }
+        /* Dynamic per-call rollback: FDIT_VAE_P5_LEGACY=1 selects the untouched legacy
+         * quantize kernel; re-read via std::getenv on EVERY call (never cached). */
+        const char* p5_legacy_env = std::getenv("FDIT_VAE_P5_LEGACY");
+        const bool p5_legacy = (p5_legacy_env != nullptr && strcmp(p5_legacy_env, "1") == 0);
+        if (!p5_legacy) {
+            const int32_t lin = input_is_linear != 0 ? 1 : 0;
+            if ((width & 3) == 0 &&
+                ((reinterpret_cast<uintptr_t>(d_in_rgb_f32) & 15u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(d_out_rgb_u8) & 3u) == 0u)) {
+                const dim3 block(32u, 8u);
+                const dim3 grid(static_cast<uint32_t>((width + 127) / 128),
+                                static_cast<uint32_t>((height + 7) / 8));
+                p5_quantize_tpdf_sol_kernel<<<grid, block, 0, stream>>>(
+                    d_in_rgb_f32, d_out_rgb_u8, width, height,
+                    lin, x_offset, y_offset, seed, dither_mode);
+            } else {
+                const dim3 block(32u, 8u);
+                const dim3 grid(static_cast<uint32_t>((width + 31) / 32),
+                                static_cast<uint32_t>((height + 7) / 8));
+                p5_quantize_tpdf_scalar_sol_kernel<<<grid, block, 0, stream>>>(
+                    d_in_rgb_f32, d_out_rgb_u8, width, height,
+                    lin, x_offset, y_offset, seed, dither_mode);
+            }
+            return (cudaGetLastError() == cudaSuccess) ? FDIT_OPT_OK : FDIT_OPT_ERR_CUDA;
         }
         const dim3 block(32u, 8u);
         const dim3 grid(static_cast<uint32_t>((width + 31) / 32),
