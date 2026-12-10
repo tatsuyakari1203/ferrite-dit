@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <algorithm>
@@ -20,6 +21,28 @@
 #include <cstdint>
 #include <new>
 #include <vector>
+
+/* ===================================================================================================================
+ * Wave FD-W31p — Speed-of-Light (SoL) optimization layer.
+ *
+ * Every SoL helper / kernel below lives at FILE SCOPE with internal (`static`) linkage so the object file keeps
+ * EXACTLY the same 94 external `T` symbols (12 FDIT_API exports + 41 legacy __global__ entries + 41 legacy
+ * __device_stub__ shims). The legacy anonymous-namespace kernels stay byte-for-byte untouched and remain the
+ * reference path selected by fdit_edit_ops_use_legacy().
+ * =========================================================================================== */
+
+/* Dynamic per-call toggle: FDIT_EDIT_OPS_LEGACY=1 -> legacy kernels, anything else -> SoL kernels.
+ * Deliberately NOT cached so tests can flip the mode in-process between calls. */
+static inline bool fdit_edit_ops_use_legacy() {
+    const char* v = std::getenv("FDIT_EDIT_OPS_LEGACY");
+    return (v != nullptr && v[0] == '1' && v[1] == '\0');
+}
+
+/* Forward declaration so run_mg_vcycles (anonymous namespace, defined earlier) can dispatch to the SoL RB-GS sweep. */
+template <int kColor>
+static __global__ void edit_mg_rbgs_sol_kernel(
+    float* __restrict__ v, const float* __restrict__ rhs, const float* __restrict__ omega,
+    const float* __restrict__ gam_h2, int32_t w, int32_t h, float sor_w);
 
 namespace {
 
@@ -1066,6 +1089,7 @@ static void run_mg_vcycles(
     int32_t pre_post_sweeps, int32_t coarse_sweeps, bool has_rhs0, cudaStream_t stream)
 {
     const dim3 b2(16, 16);
+    const bool sol = !fdit_edit_ops_use_legacy();
     for (int32_t l = 0; l + 1 < L; ++l) {
         edit_mg_restrict_omega_gam_kernel<<<grid2d(lw[l + 1], lh[l + 1]), b2, 0, stream>>>(
             om_arr[l], gam_arr ? gam_arr[l] : nullptr,
@@ -1079,8 +1103,16 @@ static void run_mg_vcycles(
             const float* rptr = (l == 0 && !has_rhs0) ? nullptr : rhs_arr[l];
             const float* gptr = gam_arr ? gam_arr[l] : nullptr;
             for (int32_t s = 0; s < pre_post_sweeps; ++s) {
-                edit_mg_rbgs_kernel<0><<<g, b2, 0, stream>>>(v_arr[l], rptr, om_arr[l], gptr, lw[l], lh[l], 1.15f);
-                edit_mg_rbgs_kernel<1><<<g, b2, 0, stream>>>(v_arr[l], rptr, om_arr[l], gptr, lw[l], lh[l], 1.15f);
+                if (sol) {
+                    const int32_t hw = (lw[l] + 1) >> 1;
+                    const dim3 gs(static_cast<uint32_t>((hw + 31) / 32), static_cast<uint32_t>((lh[l] + 7) / 8));
+                    const dim3 bs(32, 8);
+                    edit_mg_rbgs_sol_kernel<0><<<gs, bs, 0, stream>>>(v_arr[l], rptr, om_arr[l], gptr, lw[l], lh[l], 1.15f);
+                    edit_mg_rbgs_sol_kernel<1><<<gs, bs, 0, stream>>>(v_arr[l], rptr, om_arr[l], gptr, lw[l], lh[l], 1.15f);
+                } else {
+                    edit_mg_rbgs_kernel<0><<<g, b2, 0, stream>>>(v_arr[l], rptr, om_arr[l], gptr, lw[l], lh[l], 1.15f);
+                    edit_mg_rbgs_kernel<1><<<g, b2, 0, stream>>>(v_arr[l], rptr, om_arr[l], gptr, lw[l], lh[l], 1.15f);
+                }
             }
             edit_mg_residual_restrict_kernel<<<grid2d(lw[l + 1], lh[l + 1]), b2, 0, stream>>>(
                 v_arr[l], rptr, om_arr[l], gptr, om_arr[l + 1], rhs_arr[l + 1], v_arr[l + 1],
@@ -1092,8 +1124,16 @@ static void run_mg_vcycles(
         const float* rtop = (top == 0 && !has_rhs0) ? nullptr : rhs_arr[top];
         const float* gtop = gam_arr ? gam_arr[top] : nullptr;
         for (int32_t s = 0; s < coarse_sweeps; ++s) {
-            edit_mg_rbgs_kernel<0><<<gt, b2, 0, stream>>>(v_arr[top], rtop, om_arr[top], gtop, lw[top], lh[top], 1.30f);
-            edit_mg_rbgs_kernel<1><<<gt, b2, 0, stream>>>(v_arr[top], rtop, om_arr[top], gtop, lw[top], lh[top], 1.30f);
+            if (sol) {
+                const int32_t hw = (lw[top] + 1) >> 1;
+                const dim3 gs(static_cast<uint32_t>((hw + 31) / 32), static_cast<uint32_t>((lh[top] + 7) / 8));
+                const dim3 bs(32, 8);
+                edit_mg_rbgs_sol_kernel<0><<<gs, bs, 0, stream>>>(v_arr[top], rtop, om_arr[top], gtop, lw[top], lh[top], 1.30f);
+                edit_mg_rbgs_sol_kernel<1><<<gs, bs, 0, stream>>>(v_arr[top], rtop, om_arr[top], gtop, lw[top], lh[top], 1.30f);
+            } else {
+                edit_mg_rbgs_kernel<0><<<gt, b2, 0, stream>>>(v_arr[top], rtop, om_arr[top], gtop, lw[top], lh[top], 1.30f);
+                edit_mg_rbgs_kernel<1><<<gt, b2, 0, stream>>>(v_arr[top], rtop, om_arr[top], gtop, lw[top], lh[top], 1.30f);
+            }
         }
         /* Upward V-cycle leg */
         for (int32_t l = top - 1; l >= 0; --l) {
@@ -1103,8 +1143,16 @@ static void run_mg_vcycles(
             const float* rptr = (l == 0 && !has_rhs0) ? nullptr : rhs_arr[l];
             const float* gptr = gam_arr ? gam_arr[l] : nullptr;
             for (int32_t s = 0; s < pre_post_sweeps; ++s) {
-                edit_mg_rbgs_kernel<0><<<g, b2, 0, stream>>>(v_arr[l], rptr, om_arr[l], gptr, lw[l], lh[l], 1.15f);
-                edit_mg_rbgs_kernel<1><<<g, b2, 0, stream>>>(v_arr[l], rptr, om_arr[l], gptr, lw[l], lh[l], 1.15f);
+                if (sol) {
+                    const int32_t hw = (lw[l] + 1) >> 1;
+                    const dim3 gs(static_cast<uint32_t>((hw + 31) / 32), static_cast<uint32_t>((lh[l] + 7) / 8));
+                    const dim3 bs(32, 8);
+                    edit_mg_rbgs_sol_kernel<0><<<gs, bs, 0, stream>>>(v_arr[l], rptr, om_arr[l], gptr, lw[l], lh[l], 1.15f);
+                    edit_mg_rbgs_sol_kernel<1><<<gs, bs, 0, stream>>>(v_arr[l], rptr, om_arr[l], gptr, lw[l], lh[l], 1.15f);
+                } else {
+                    edit_mg_rbgs_kernel<0><<<g, b2, 0, stream>>>(v_arr[l], rptr, om_arr[l], gptr, lw[l], lh[l], 1.15f);
+                    edit_mg_rbgs_kernel<1><<<g, b2, 0, stream>>>(v_arr[l], rptr, om_arr[l], gptr, lw[l], lh[l], 1.15f);
+                }
             }
         }
     }
@@ -2555,6 +2603,1132 @@ static void compute_seam_metrics_host(
 
 } /* anonymous namespace */
 
+/* ===================================================================================================================
+ * A. MUFU math helpers (internal linkage => zero new external T symbols).
+ * =========================================================================================== */
+
+static __device__ __forceinline__ float srgb_to_lin_sol(float c) {
+    if (c <= 0.0f) return c;
+    if (c <= 0.04045f) return c * (1.0f / 12.92f);
+    if (c > 1.0f) return c; /* Preserve linear HDR > 1.0 */
+    const float t = (c + 0.055f) * (1.0f / 1.055f);
+    return (t * t) * exp2f(0.4f * __log2f(t));
+}
+
+static __device__ __forceinline__ float lin_to_srgb_sol(float c) {
+    if (c <= 0.0f) return c;
+    if (c <= 0.0031308f) return c * 12.92f;
+    if (c > 1.0f) return c;
+    return fmaf(1.055f, exp2f((1.0f / 2.4f) * __log2f(c)), -0.055f);
+}
+
+/* One Newton step on y^3 = x seeded by the MUFU log2/exp2 cube root. */
+static __device__ __forceinline__ float cbrt_sol(float x) {
+    if (!(x > 0.0f)) return 0.0f;
+    const float y = exp2f((1.0f / 3.0f) * __log2f(x));
+    const float y3 = y * y * y;
+    return y * (y3 + 2.0f * x) / (2.0f * y3 + x);
+}
+
+static __device__ __forceinline__ void oklab_to_lin_rgb_sol(
+    float L, float a, float ob, float& r, float& g, float& b)
+{
+    const float l_ = fmaxf(L + 0.3963377774f * a + 0.2158037573f * ob, 0.0f);
+    const float m_ = fmaxf(L - 0.1055613458f * a - 0.0638541728f * ob, 0.0f);
+    const float s_ = fmaxf(L - 0.0894841775f * a - 1.2914855480f * ob, 0.0f);
+    const float l = l_ * l_ * l_;
+    const float m = m_ * m_ * m_;
+    const float s = s_ * s_ * s_;
+    r = +4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s;
+    g = -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s;
+    b = -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s;
+}
+
+static __device__ __forceinline__ void lin_rgb_to_oklab_sol(
+    float r, float g, float b, float& L, float& a, float& ob)
+{
+    const float l = fmaxf(0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b, 0.0f);
+    const float m = fmaxf(0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b, 0.0f);
+    const float s = fmaxf(0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b, 0.0f);
+    const float l_ = cbrt_sol(l);
+    const float m_ = cbrt_sol(m);
+    const float s_ = cbrt_sol(s);
+    L  = 0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_;
+    a  = 1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_;
+    ob = 0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_;
+}
+
+static __device__ __forceinline__ float f16_u16_to_f32_safe(uint16_t u) {
+    __half_raw hr;
+    hr.x = u;
+    return clamp_f16_safe(__half2float(__half(hr)), 0.0f);
+}
+
+/* ===================================================================================================================
+ * B. Vectorized FP16 -> FP32 RGB bridge and FP32 -> FP16 finalize.
+ * =========================================================================================== */
+
+template <bool kToLin>
+static __global__ void edit_f16_to_f32_rgb_sol_kernel(
+    const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n_px)
+{
+    const int64_t n_el   = n_px * 3LL;
+    const int64_t n_vec  = n_el >> 2;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t tid    = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const bool vec_ok = ((reinterpret_cast<std::uintptr_t>(src) & 7u) == 0u) &&
+                        ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u);
+    if (vec_ok) {
+        for (int64_t v = tid; v < n_vec; v += stride) {
+            const uint2 q = __ldg(reinterpret_cast<const uint2*>(src) + v);
+            float4 o;
+            o.x = f16_u16_to_f32_safe(static_cast<uint16_t>(q.x & 0xFFFFu));
+            o.y = f16_u16_to_f32_safe(static_cast<uint16_t>((q.x >> 16u) & 0xFFFFu));
+            o.z = f16_u16_to_f32_safe(static_cast<uint16_t>(q.y & 0xFFFFu));
+            o.w = f16_u16_to_f32_safe(static_cast<uint16_t>((q.y >> 16u) & 0xFFFFu));
+            if (kToLin) {
+                o.x = srgb_to_lin_sol(o.x);
+                o.y = srgb_to_lin_sol(o.y);
+                o.z = srgb_to_lin_sol(o.z);
+                o.w = srgb_to_lin_sol(o.w);
+            }
+            reinterpret_cast<float4*>(dst)[v] = o;
+        }
+        const int64_t tail_base = n_vec << 2;
+        const int64_t rem = n_el - tail_base;
+        if (tid < rem) {
+            const int64_t i = tail_base + tid;
+            float v = f16_u16_to_f32_safe(src[i]);
+            if (kToLin) v = srgb_to_lin_sol(v);
+            dst[i] = v;
+        }
+        return;
+    }
+    for (int64_t i = tid; i < n_el; i += stride) {
+        float v = f16_u16_to_f32_safe(src[i]);
+        if (kToLin) v = srgb_to_lin_sol(v);
+        dst[i] = v;
+    }
+}
+
+template <bool kToSrgb>
+static __global__ void edit_pyr_finalize_f16_sol_kernel(
+    const uint16_t* base_u16,
+    const float* __restrict__ rec_f32,
+    const float* __restrict__ raw_mask,
+    uint16_t* out_u16,
+    int64_t n_px)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n_px; i += stride) {
+        const float rm = __ldg(raw_mask + i);
+        const int64_t o = i * 3LL;
+        if (!isfinite(rm) || !(rm > 0.0f)) {
+            /* STRICT 0-ULP bit-exact lock! */
+            out_u16[o + 0] = base_u16[o + 0];
+            out_u16[o + 1] = base_u16[o + 1];
+            out_u16[o + 2] = base_u16[o + 2];
+        } else {
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                const float v = __ldg(rec_f32 + o + c);
+                if (!isfinite(v)) {
+                    out_u16[o + c] = base_u16[o + c];
+                } else {
+                    out_u16[o + c] = store_f16_bits(kToSrgb ? lin_to_srgb_sol(fmaxf(v, 0.0f)) : v);
+                }
+            }
+        }
+    }
+}
+
+/* ===================================================================================================================
+ * C. SMEM weight-cached separable mask dilate / Gaussian feather + outpaint pad blur.
+ * =========================================================================================== */
+
+static __global__ void edit_mask_dilate_h_sol_kernel(
+    const float* __restrict__ in_m, float* __restrict__ out_m,
+    int32_t w, int32_t h, int32_t rad)
+{
+    __shared__ float row_s[768]; /* 256 + 2*256 (dilate_px <= 256) */
+    const int32_t x0 = static_cast<int32_t>(blockIdx.x) * 256;
+    const int32_t y  = static_cast<int32_t>(blockIdx.y);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t n_tile = 256 + 2 * rad;
+    for (int32_t i = tid; i < n_tile; i += 256) {
+        const int32_t sx = max(0, min(w - 1, x0 - rad + i));
+        row_s[i] = clamp01_safe(__ldg(in_m + static_cast<int64_t>(y) * w + sx));
+    }
+    __syncthreads();
+    const int32_t lx = tid;
+    if (x0 + lx >= w) return;
+    const int32_t c = lx + rad;
+    float mx = row_s[c];
+    for (int32_t d = 1; d <= rad; ++d) {
+        mx = fmaxf(mx, row_s[c - d]);
+        mx = fmaxf(mx, row_s[c + d]);
+        if (mx >= 1.0f) break;
+    }
+    out_m[static_cast<int64_t>(y) * w + x0 + lx] = mx;
+}
+
+static __global__ void edit_mask_dilate_v_sol_kernel(
+    const float* __restrict__ in_m, float* __restrict__ out_m,
+    int32_t w, int32_t h, int32_t rad)
+{
+    const int32_t x0 = static_cast<int32_t>(blockIdx.x) * 32;
+    const int32_t y0 = static_cast<int32_t>(blockIdx.y) * 32;
+    const int32_t tx = static_cast<int32_t>(threadIdx.x);
+    const int32_t ty = static_cast<int32_t>(threadIdx.y);
+    const int32_t tid = ty * 32 + tx;
+    if (rad <= 128) {
+        extern __shared__ float tile[]; /* 32 * (32 + 2*rad) */
+        const int32_t TR = 32 + 2 * rad;
+        for (int32_t i = tid; i < 32 * TR; i += 256) {
+            const int32_t r = i >> 5;
+            const int32_t c = i & 31;
+            const int32_t sy = max(0, min(h - 1, y0 - rad + r));
+            const int32_t sx = max(0, min(w - 1, x0 + c));
+            tile[r * 32 + c] = clamp01_safe(__ldg(in_m + static_cast<int64_t>(sy) * w + sx));
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int32_t k = 0; k < 4; ++k) {
+            const int32_t oy = ty + 8 * k;
+            const int32_t y = y0 + oy;
+            if (y >= h) continue;
+            const int32_t rc = oy + rad;
+            float mx = tile[rc * 32 + tx];
+            for (int32_t d = 1; d <= rad; ++d) {
+                mx = fmaxf(mx, tile[(rc - d) * 32 + tx]);
+                mx = fmaxf(mx, tile[(rc + d) * 32 + tx]);
+                if (mx >= 1.0f) break;
+            }
+            if (x0 + tx < w) out_m[static_cast<int64_t>(y) * w + x0 + tx] = mx;
+        }
+        return;
+    }
+    /* Clean __ldg fallback for rad > 128. */
+    #pragma unroll
+    for (int32_t k = 0; k < 4; ++k) {
+        const int32_t y = y0 + ty + 8 * k;
+        if (y >= h || x0 + tx >= w) continue;
+        float mx = 0.0f;
+        for (int32_t d = -rad; d <= rad; ++d) {
+            const int32_t sy = max(0, min(h - 1, y + d));
+            mx = fmaxf(mx, clamp01_safe(__ldg(in_m + static_cast<int64_t>(sy) * w + x0 + tx)));
+            if (mx >= 1.0f) break;
+        }
+        out_m[static_cast<int64_t>(y) * w + x0 + tx] = mx;
+    }
+}
+
+static __global__ void edit_mask_gauss_h_sol_kernel(
+    const float* __restrict__ in_m, float* __restrict__ out_m,
+    int32_t w, int32_t h, int32_t rad, float inv_2sig2)
+{
+    __shared__ float w_s[129];
+    __shared__ float inv_ws;
+    __shared__ float row_s[512]; /* 256 + 2*128 */
+    const int32_t x0 = static_cast<int32_t>(blockIdx.x) * 256;
+    const int32_t y  = static_cast<int32_t>(blockIdx.y);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    if (tid <= rad) w_s[tid] = __expf(-static_cast<float>(tid * tid) * inv_2sig2);
+    __syncthreads();
+    if (tid == 0) {
+        float s = w_s[0];
+        for (int32_t d = 1; d <= rad; ++d) s += 2.0f * w_s[d];
+        inv_ws = 1.0f / fmaxf(s, 1e-12f);
+    }
+    __syncthreads();
+    const int32_t n_tile = 256 + 2 * rad;
+    for (int32_t i = tid; i < n_tile; i += 256) {
+        const int32_t sx = max(0, min(w - 1, x0 - rad + i));
+        row_s[i] = clamp01_safe(__ldg(in_m + static_cast<int64_t>(y) * w + sx));
+    }
+    __syncthreads();
+    const int32_t lx = tid;
+    if (x0 + lx >= w) return;
+    const int32_t c = lx + rad;
+    float acc = w_s[0] * row_s[c];
+    for (int32_t d = 1; d <= rad; ++d) acc += w_s[d] * (row_s[c - d] + row_s[c + d]);
+    out_m[static_cast<int64_t>(y) * w + x0 + lx] = clamp01_safe(acc * inv_ws);
+}
+
+static __global__ void edit_mask_gauss_v_sol_kernel(
+    const float* __restrict__ in_m, float* __restrict__ out_m,
+    int32_t w, int32_t h, int32_t rad, float inv_2sig2)
+{
+    __shared__ float w_s[129];
+    __shared__ float inv_ws;
+    const int32_t x0 = static_cast<int32_t>(blockIdx.x) * 32;
+    const int32_t y0 = static_cast<int32_t>(blockIdx.y) * 32;
+    const int32_t tx = static_cast<int32_t>(threadIdx.x);
+    const int32_t ty = static_cast<int32_t>(threadIdx.y);
+    const int32_t tid = ty * 32 + tx;
+    if (tid <= rad) w_s[tid] = __expf(-static_cast<float>(tid * tid) * inv_2sig2);
+    __syncthreads();
+    if (tid == 0) {
+        float s = w_s[0];
+        for (int32_t d = 1; d <= rad; ++d) s += 2.0f * w_s[d];
+        inv_ws = 1.0f / fmaxf(s, 1e-12f);
+    }
+    __syncthreads();
+    extern __shared__ float tile[]; /* 32 * (32 + 2*rad) dynamic floats */
+    const int32_t TR = 32 + 2 * rad;
+    for (int32_t i = tid; i < 32 * TR; i += 256) {
+        const int32_t r = i >> 5;
+        const int32_t c = i & 31;
+        const int32_t sy = max(0, min(h - 1, y0 - rad + r));
+        const int32_t sx = max(0, min(w - 1, x0 + c));
+        tile[r * 32 + c] = clamp01_safe(__ldg(in_m + static_cast<int64_t>(sy) * w + sx));
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int32_t k = 0; k < 4; ++k) {
+        const int32_t oy = ty + 8 * k;
+        const int32_t y = y0 + oy;
+        if (y >= h || x0 + tx >= w) continue;
+        const int32_t rc = oy + rad;
+        float acc = w_s[0] * tile[rc * 32 + tx];
+        for (int32_t d = 1; d <= rad; ++d) acc += w_s[d] * (tile[(rc - d) * 32 + tx] + tile[(rc + d) * 32 + tx]);
+        out_m[static_cast<int64_t>(y) * w + x0 + tx] = clamp01_safe(acc * inv_ws);
+    }
+}
+
+static __global__ void edit_outpaint_blur_outside_h_sol_kernel(
+    const float* __restrict__ in_rgb, float* __restrict__ out_rgb,
+    int32_t out_w, int32_t out_h, int32_t rad, float inv_2sig2)
+{
+    __shared__ float w_s[65];
+    __shared__ float inv_ws;
+    __shared__ float tile[768]; /* planar 3 x 256 (rad <= 64 => span <= 256) */
+    const int32_t x0 = static_cast<int32_t>(blockIdx.x) * 128;
+    const int32_t y  = static_cast<int32_t>(blockIdx.y);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    if (tid <= rad) w_s[tid] = __expf(-static_cast<float>(tid * tid) * inv_2sig2);
+    __syncthreads();
+    if (tid == 0) {
+        float s = w_s[0];
+        for (int32_t d = 1; d <= rad; ++d) s += 2.0f * w_s[d];
+        inv_ws = 1.0f / fmaxf(s, 1e-12f);
+    }
+    __syncthreads();
+    const int32_t span = 128 + 2 * rad;
+    for (int32_t i = tid; i < span; i += 128) {
+        const int32_t sx = max(0, min(out_w - 1, x0 - rad + i));
+        const int64_t so = static_cast<int64_t>(y) * out_w * 3LL + sx * 3LL;
+        tile[0 * 256 + i] = __ldg(in_rgb + so + 0);
+        tile[1 * 256 + i] = __ldg(in_rgb + so + 1);
+        tile[2 * 256 + i] = __ldg(in_rgb + so + 2);
+    }
+    __syncthreads();
+    const int32_t lx = tid;
+    if (x0 + lx >= out_w) return;
+    const int32_t cc = lx + rad;
+    float r = w_s[0] * tile[0 * 256 + cc];
+    float g = w_s[0] * tile[1 * 256 + cc];
+    float b = w_s[0] * tile[2 * 256 + cc];
+    for (int32_t d = 1; d <= rad; ++d) {
+        const float gw = w_s[d];
+        r += gw * (tile[0 * 256 + cc - d] + tile[0 * 256 + cc + d]);
+        g += gw * (tile[1 * 256 + cc - d] + tile[1 * 256 + cc + d]);
+        b += gw * (tile[2 * 256 + cc - d] + tile[2 * 256 + cc + d]);
+    }
+    const int64_t doff = (static_cast<int64_t>(y) * out_w + x0 + lx) * 3LL;
+    out_rgb[doff + 0] = r * inv_ws;
+    out_rgb[doff + 1] = g * inv_ws;
+    out_rgb[doff + 2] = b * inv_ws;
+}
+
+static __global__ void edit_outpaint_blur_outside_v_sol_kernel(
+    const float* __restrict__ in_rgb, float* __restrict__ out_rgb,
+    int32_t out_w, int32_t out_h, int32_t rad, float inv_2sig2)
+{
+    __shared__ float w_s[65];
+    __shared__ float inv_ws;
+    const int32_t x0 = static_cast<int32_t>(blockIdx.x) * 16;
+    const int32_t y0 = static_cast<int32_t>(blockIdx.y) * 32;
+    const int32_t tx = static_cast<int32_t>(threadIdx.x);
+    const int32_t ty = static_cast<int32_t>(threadIdx.y);
+    const int32_t tid = ty * 16 + tx;
+    if (tid <= rad) w_s[tid] = __expf(-static_cast<float>(tid * tid) * inv_2sig2);
+    __syncthreads();
+    if (tid == 0) {
+        float s = w_s[0];
+        for (int32_t d = 1; d <= rad; ++d) s += 2.0f * w_s[d];
+        inv_ws = 1.0f / fmaxf(s, 1e-12f);
+    }
+    __syncthreads();
+    extern __shared__ float tile[]; /* planar 3 x 16 x (32 + 2*rad), rad <= 64 => <= 30,720 B */
+    const int32_t TR = 32 + 2 * rad;
+    const int32_t plane = 16 * TR;
+    for (int32_t i = tid; i < 3 * plane; i += 128) {
+        const int32_t ch = i / plane;
+        const int32_t rem = i - ch * plane;
+        const int32_t r = rem >> 4;
+        const int32_t c = rem & 15;
+        const int32_t sy = max(0, min(out_h - 1, y0 - rad + r));
+        const int32_t sx = max(0, min(out_w - 1, x0 + c));
+        tile[ch * plane + r * 16 + c] =
+            __ldg(in_rgb + (static_cast<int64_t>(sy) * out_w + sx) * 3LL + ch);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int32_t k = 0; k < 4; ++k) {
+        const int32_t oy = ty + 8 * k;
+        const int32_t y = y0 + oy;
+        if (y >= out_h || x0 + tx >= out_w) continue;
+        const int32_t rc = oy + rad;
+        float r = w_s[0] * tile[0 * plane + rc * 16 + tx];
+        float g = w_s[0] * tile[1 * plane + rc * 16 + tx];
+        float b = w_s[0] * tile[2 * plane + rc * 16 + tx];
+        for (int32_t d = 1; d <= rad; ++d) {
+            const float gw = w_s[d];
+            r += gw * (tile[0 * plane + (rc - d) * 16 + tx] + tile[0 * plane + (rc + d) * 16 + tx]);
+            g += gw * (tile[1 * plane + (rc - d) * 16 + tx] + tile[1 * plane + (rc + d) * 16 + tx]);
+            b += gw * (tile[2 * plane + (rc - d) * 16 + tx] + tile[2 * plane + (rc + d) * 16 + tx]);
+        }
+        const int64_t doff = (static_cast<int64_t>(y) * out_w + x0 + tx) * 3LL;
+        out_rgb[doff + 0] = r * inv_ws;
+        out_rgb[doff + 1] = g * inv_ws;
+        out_rgb[doff + 2] = b * inv_ws;
+    }
+}
+
+/* ===================================================================================================================
+ * D. Fused single-pass SMEM 5-tap Burt-Adelson pyramid downsample (RGB + zero-anchored mask) and collapse.
+ * =========================================================================================== */
+
+static __global__ void edit_pyr_downsample_rgb_sol_kernel(
+    const float* __restrict__ src, float* __restrict__ dst,
+    int32_t sw, int32_t sh, int32_t dw, int32_t dh)
+{
+    __shared__ float s_in[20 * 36 * 3];
+    __shared__ float s_hb[20 * 16 * 3];
+    const int32_t dx0 = static_cast<int32_t>(blockIdx.x) * 16;
+    const int32_t dy0 = static_cast<int32_t>(blockIdx.y) * 8;
+    const int32_t lx = static_cast<int32_t>(threadIdx.x);
+    const int32_t ly = static_cast<int32_t>(threadIdx.y);
+    const int32_t tid = ly * 16 + lx;
+    const int32_t colbase = dx0 * 2 - 2;
+    const int32_t rowbase = dy0 * 2 - 2;
+    if (sw >= 5 && sh >= 5 && colbase >= 0 && rowbase >= 0 &&
+        colbase + 35 <= sw - 1 && rowbase + 19 <= sh - 1) {
+        for (int32_t i = tid; i < 20 * 36; i += 128) {
+            const int32_t r = i / 36;
+            const int32_t c = i - r * 36;
+            const int64_t so = static_cast<int64_t>(rowbase + r) * sw * 3LL + (colbase + c) * 3LL;
+            s_in[(r * 36 + c) * 3 + 0] = src[so + 0];
+            s_in[(r * 36 + c) * 3 + 1] = src[so + 1];
+            s_in[(r * 36 + c) * 3 + 2] = src[so + 2];
+        }
+        __syncthreads();
+        for (int32_t i = tid; i < 20 * 16; i += 128) {
+            const int32_t r = i >> 4;
+            const int32_t j = i & 15;
+            const int32_t e = 2 * j + 2;
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                const int32_t bi = (r * 36 + e) * 3 + c;
+                s_hb[(r * 16 + j) * 3 + c] =
+                    0.0625f * (s_in[bi - 6] + s_in[bi + 6])
+                  + 0.2500f * (s_in[bi - 3] + s_in[bi + 3])
+                  + 0.3750f *  s_in[bi];
+            }
+        }
+        __syncthreads();
+        const int32_t dx = dx0 + lx, dy = dy0 + ly;
+        if (dx >= dw || dy >= dh) return;
+        const int32_t ev = 2 * ly + 2;
+        const int64_t doff = (static_cast<int64_t>(dy) * dw + dx) * 3LL;
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            const int32_t b0 = ((ev - 2) * 16 + lx) * 3 + c;
+            dst[doff + c] =
+                0.0625f * (s_hb[b0] + s_hb[b0 + 192])
+              + 0.2500f * (s_hb[b0 + 48] + s_hb[b0 + 144])
+              + 0.3750f *  s_hb[b0 + 96];
+        }
+        return;
+    }
+    /* Exact border / tiny fallback: identical reflect-101 semantics to the legacy two-kernel pair. */
+    const int32_t dx = dx0 + lx, dy = dy0 + ly;
+    if (dx >= dw || dy >= dh) return;
+    const int32_t sx = min(sw - 1, dx * 2);
+    const int32_t sy = min(sh - 1, dy * 2);
+    const int32_t xm2 = reflect101(sx - 2, sw);
+    const int32_t xm1 = reflect101(sx - 1, sw);
+    const int32_t xp1 = reflect101(sx + 1, sw);
+    const int32_t xp2 = reflect101(sx + 2, sw);
+    const int64_t doff = (static_cast<int64_t>(dy) * dw + dx) * 3LL;
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int k = -2; k <= 2; ++k) {
+            const int32_t ry = reflect101(sy + k, sh);
+            const int64_t ro = static_cast<int64_t>(ry) * sw * 3LL;
+            const float hv =
+                0.0625f * (src[ro + xm2 * 3LL + c] + src[ro + xp2 * 3LL + c])
+              + 0.2500f * (src[ro + xm1 * 3LL + c] + src[ro + xp1 * 3LL + c])
+              + 0.3750f *  src[ro + sx * 3LL + c];
+            const float wt = (k == -2 || k == 2) ? 0.0625f : ((k == -1 || k == 1) ? 0.2500f : 0.3750f);
+            acc += wt * hv;
+        }
+        dst[doff + c] = acc;
+    }
+}
+
+static __global__ void edit_pyr_downsample_f32_sol_kernel(
+    const float* __restrict__ src, float* __restrict__ dst,
+    int32_t sw, int32_t sh, int32_t dw, int32_t dh)
+{
+    __shared__ float s_in[20 * 36];
+    __shared__ float s_hb[20 * 16];
+    const int32_t dx0 = static_cast<int32_t>(blockIdx.x) * 16;
+    const int32_t dy0 = static_cast<int32_t>(blockIdx.y) * 8;
+    const int32_t lx = static_cast<int32_t>(threadIdx.x);
+    const int32_t ly = static_cast<int32_t>(threadIdx.y);
+    const int32_t tid = ly * 16 + lx;
+    const int32_t colbase = dx0 * 2 - 2;
+    const int32_t rowbase = dy0 * 2 - 2;
+    if (sw >= 5 && sh >= 5 && colbase >= 0 && rowbase >= 0 &&
+        colbase + 35 <= sw - 1 && rowbase + 19 <= sh - 1) {
+        for (int32_t i = tid; i < 20 * 36; i += 128) {
+            const int32_t r = i / 36;
+            const int32_t c = i - r * 36;
+            s_in[r * 36 + c] = src[static_cast<int64_t>(rowbase + r) * sw + (colbase + c)];
+        }
+        __syncthreads();
+        for (int32_t i = tid; i < 20 * 16; i += 128) {
+            const int32_t r = i >> 4;
+            const int32_t j = i & 15;
+            const int32_t e = 2 * j + 2;
+            const int32_t bi = r * 36 + e;
+            const float s0 = s_in[bi];
+            s_hb[i] = (!(s0 > 0.0f)) ? 0.0f
+                     : 0.0625f * (s_in[bi - 2] + s_in[bi + 2])
+                     + 0.2500f * (s_in[bi - 1] + s_in[bi + 1])
+                     + 0.3750f *  s0;
+        }
+        __syncthreads();
+        const int32_t dx = dx0 + lx, dy = dy0 + ly;
+        if (dx >= dw || dy >= dh) return;
+        const int32_t ev = 2 * ly + 2;
+        const float t0 = s_hb[ev * 16 + lx];
+        dst[static_cast<int64_t>(dy) * dw + dx] = (!(t0 > 0.0f)) ? 0.0f
+            : 0.0625f * (s_hb[(ev - 2) * 16 + lx] + s_hb[(ev + 2) * 16 + lx])
+            + 0.2500f * (s_hb[(ev - 1) * 16 + lx] + s_hb[(ev + 1) * 16 + lx])
+            + 0.3750f *  t0;
+        return;
+    }
+    const int32_t dx = dx0 + lx, dy = dy0 + ly;
+    if (dx >= dw || dy >= dh) return;
+    const int32_t sx = min(sw - 1, dx * 2);
+    const int32_t sy = min(sh - 1, dy * 2);
+    const float s0 = src[static_cast<int64_t>(sy) * sw + sx];
+    if (!(s0 > 0.0f)) {
+        dst[static_cast<int64_t>(dy) * dw + dx] = 0.0f;
+        return;
+    }
+    float acc = 0.0f;
+    #pragma unroll
+    for (int k = -2; k <= 2; ++k) {
+        const int32_t ry = reflect101(sy + k, sh);
+        const float sm = src[static_cast<int64_t>(ry) * sw + reflect101(sx - 2, sw)];
+        const float sm1 = src[static_cast<int64_t>(ry) * sw + reflect101(sx - 1, sw)];
+        const float sp1 = src[static_cast<int64_t>(ry) * sw + reflect101(sx + 1, sw)];
+        const float sp2 = src[static_cast<int64_t>(ry) * sw + reflect101(sx + 2, sw)];
+        const float c0 = src[static_cast<int64_t>(ry) * sw + sx];
+        const float hv = (!(c0 > 0.0f)) ? 0.0f
+                       : 0.0625f * (sm + sp2) + 0.2500f * (sm1 + sp1) + 0.3750f * src[static_cast<int64_t>(ry) * sw + sx];
+        const float wt = (k == -2 || k == 2) ? 0.0625f : ((k == -1 || k == 1) ? 0.2500f : 0.3750f);
+        acc += wt * hv;
+    }
+    dst[static_cast<int64_t>(dy) * dw + dx] = acc;
+}
+
+static __device__ __forceinline__ float sample_up_collapse_tile(
+    const float* __restrict__ tile, int32_t TR, int32_t TC,
+    int32_t cby, int32_t cbx, int32_t cw, int32_t ch,
+    int32_t fx, int32_t fy, int c)
+{
+    const float cx = 0.5f * static_cast<float>(fx);
+    const float cy = 0.5f * static_cast<float>(fy);
+    const int32_t x0 = static_cast<int32_t>(floorf(cx));
+    const int32_t y0 = static_cast<int32_t>(floorf(cy));
+    const float tx = cx - static_cast<float>(x0);
+    const float ty = cy - static_cast<float>(y0);
+    const int32_t ix0 = max(0, min(cw - 1, x0));
+    const int32_t ix1 = max(0, min(cw - 1, x0 + 1));
+    const int32_t iy0 = max(0, min(ch - 1, y0));
+    const int32_t iy1 = max(0, min(ch - 1, y0 + 1));
+    const int32_t tx0 = max(0, min(TC - 1, ix0 - cbx));
+    const int32_t tx1 = max(0, min(TC - 1, ix1 - cbx));
+    const int32_t ty0 = max(0, min(TR - 1, iy0 - cby));
+    const int32_t ty1 = max(0, min(TR - 1, iy1 - cby));
+    return (1.0f - ty) * ((1.0f - tx) * tile[(ty0 * TC + tx0) * 3 + c]
+                        +         tx  * tile[(ty0 * TC + tx1) * 3 + c])
+         +         ty  * ((1.0f - tx) * tile[(ty1 * TC + tx0) * 3 + c]
+                        +         tx  * tile[(ty1 * TC + tx1) * 3 + c]);
+}
+
+static __global__ void edit_pyr_collapse_step_sol_kernel(
+    const float* __restrict__ gb_f, const float* __restrict__ ge_f,
+    const float* __restrict__ gb_c, const float* __restrict__ ge_c,
+    const float* __restrict__ rec_c, const float* __restrict__ gm_f,
+    float* __restrict__ rec_f,
+    int32_t fw, int32_t fh, int32_t cw, int32_t ch)
+{
+    constexpr int32_t TR = 8;
+    constexpr int32_t TC = 12;
+    __shared__ float t_gb[TR * TC * 3];
+    __shared__ float t_ge[TR * TC * 3];
+    __shared__ float t_rc[TR * TC * 3];
+    const int32_t x0 = static_cast<int32_t>(blockIdx.x) * 16;
+    const int32_t y0 = static_cast<int32_t>(blockIdx.y) * 8;
+    const int32_t lx = static_cast<int32_t>(threadIdx.x);
+    const int32_t ly = static_cast<int32_t>(threadIdx.y);
+    const int32_t tid = ly * 16 + lx;
+    const int32_t cbx = max(0, (x0 >> 1) - 2);
+    const int32_t cby = max(0, (y0 >> 1) - 2);
+    for (int32_t i = tid; i < TR * TC; i += 128) {
+        const int32_t r = i / TC;
+        const int32_t c = i - r * TC;
+        const int32_t sy = max(0, min(ch - 1, cby + r));
+        const int32_t sx = max(0, min(cw - 1, cbx + c));
+        const int64_t so = (static_cast<int64_t>(sy) * cw + sx) * 3LL;
+        const int32_t ti = i * 3;
+        t_gb[ti + 0] = __ldg(gb_c + so + 0);
+        t_gb[ti + 1] = __ldg(gb_c + so + 1);
+        t_gb[ti + 2] = __ldg(gb_c + so + 2);
+        t_ge[ti + 0] = __ldg(ge_c + so + 0);
+        t_ge[ti + 1] = __ldg(ge_c + so + 1);
+        t_ge[ti + 2] = __ldg(ge_c + so + 2);
+        t_rc[ti + 0] = __ldg(rec_c + so + 0);
+        t_rc[ti + 1] = __ldg(rec_c + so + 1);
+        t_rc[ti + 2] = __ldg(rec_c + so + 2);
+    }
+    __syncthreads();
+    const int32_t x = x0 + lx, y = y0 + ly;
+    if (x >= fw || y >= fh) return;
+    const int64_t idx = static_cast<int64_t>(y) * fw + x;
+    const float m = clamp01_safe(__ldg(gm_f + idx));
+    const int64_t o = idx * 3LL;
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const float ub = sample_up_collapse_tile(t_gb, TR, TC, cby, cbx, cw, ch, x, y, c);
+        const float ue = sample_up_collapse_tile(t_ge, TR, TC, cby, cbx, cw, ch, x, y, c);
+        const float ur = sample_up_collapse_tile(t_rc, TR, TC, cby, cbx, cw, ch, x, y, c);
+        const float lb = __ldg(gb_f + o + c) - ub;
+        const float le = __ldg(ge_f + o + c) - ue;
+        rec_f[o + c] = ur + fmaf(m, le - lb, lb);
+    }
+}
+
+/* ===================================================================================================================
+ * E. Coalesced JFA step + fused 3-step (4, 2, 1) SMEM ping-pong JFA.
+ * =========================================================================================== */
+
+static __global__ void edit_jfa_step_sol_kernel(
+    const uint32_t* __restrict__ in_s, uint32_t* __restrict__ out_s,
+    int32_t w, int32_t h, int32_t step)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(blockDim.y) + static_cast<int32_t>(threadIdx.y);
+    if (x >= w || y >= h) return;
+    uint32_t best = __ldg(in_s + static_cast<int64_t>(y) * w + x);
+    uint32_t best_d2 = 0xFFFFFFFFu;
+    if (best != kNoSeed) {
+        const int32_t dx = x - unpack_x(best);
+        const int32_t dy = y - unpack_y(best);
+        best_d2 = static_cast<uint32_t>(dx * dx) + static_cast<uint32_t>(dy * dy);
+    }
+    #pragma unroll
+    for (int oy = -1; oy <= 1; ++oy) {
+        const int32_t ny = y + oy * step;
+        if (ny < 0 || ny >= h) continue;
+        const int64_t row = static_cast<int64_t>(ny) * w;
+        #pragma unroll
+        for (int ox = -1; ox <= 1; ++ox) {
+            if (ox == 0 && oy == 0) continue;
+            const int32_t nx = x + ox * step;
+            if (nx < 0 || nx >= w) continue;
+            const uint32_t cand = __ldg(in_s + row + nx);
+            if (cand == kNoSeed) continue;
+            const int32_t dx = x - unpack_x(cand);
+            const int32_t dy = y - unpack_y(cand);
+            const uint32_t d2 = static_cast<uint32_t>(dx * dx) + static_cast<uint32_t>(dy * dy);
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best = cand;
+            }
+        }
+    }
+    out_s[static_cast<int64_t>(y) * w + x] = best;
+}
+
+/* Tile-local JFA sweep over a fixed 30 x 46 halo buffer (OOB tile positions read as kNoSeed). */
+static __device__ __forceinline__ uint32_t jfa_tile_step(
+    const uint32_t* __restrict__ buf, int32_t r, int32_t c, int32_t step,
+    int32_t rowbase, int32_t colbase)
+{
+    const int32_t sy = rowbase + r;
+    const int32_t sx = colbase + c;
+    uint32_t best = buf[r * 46 + c];
+    uint32_t best_d2 = 0xFFFFFFFFu;
+    if (best != kNoSeed) {
+        const int32_t dx = sx - unpack_x(best);
+        const int32_t dy = sy - unpack_y(best);
+        best_d2 = static_cast<uint32_t>(dx * dx) + static_cast<uint32_t>(dy * dy);
+    }
+    #pragma unroll
+    for (int oy = -1; oy <= 1; ++oy) {
+        const int32_t nr = r + oy * step;
+        if (nr < 0 || nr >= 30) continue;
+        #pragma unroll
+        for (int ox = -1; ox <= 1; ++ox) {
+            if (ox == 0 && oy == 0) continue;
+            const int32_t nc = c + ox * step;
+            if (nc < 0 || nc >= 46) continue;
+            const uint32_t cand = buf[nr * 46 + nc];
+            if (cand == kNoSeed) continue;
+            const int32_t dx = sx - unpack_x(cand);
+            const int32_t dy = sy - unpack_y(cand);
+            const uint32_t d2 = static_cast<uint32_t>(dx * dx) + static_cast<uint32_t>(dy * dy);
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best = cand;
+            }
+        }
+    }
+    return best;
+}
+
+static __global__ void edit_jfa_step421_fused_sol_kernel(
+    const uint32_t* __restrict__ in_s, uint32_t* __restrict__ out_s,
+    int32_t w, int32_t h)
+{
+    __shared__ uint32_t s0[30 * 46];
+    __shared__ uint32_t s1[30 * 46];
+    const int32_t x0 = static_cast<int32_t>(blockIdx.x) * 32;
+    const int32_t y0 = static_cast<int32_t>(blockIdx.y) * 16;
+    const int32_t tid = static_cast<int32_t>(threadIdx.y) * 32 + static_cast<int32_t>(threadIdx.x);
+    const int32_t colbase = x0 - 7;
+    const int32_t rowbase = y0 - 7;
+    for (int32_t i = tid; i < 30 * 46; i += 256) {
+        const int32_t r = i / 46;
+        const int32_t c = i - r * 46;
+        const int32_t sy = rowbase + r;
+        const int32_t sx = colbase + c;
+        s0[i] = (sx >= 0 && sx < w && sy >= 0 && sy < h)
+                ? __ldg(in_s + static_cast<int64_t>(sy) * w + sx) : kNoSeed;
+    }
+    __syncthreads();
+    /* pass 1: step = 4 -> writes tile [4..25] x [4..41] into s1 (OOB halo cells stay kNoSeed!) */
+    for (int32_t i = tid; i < 22 * 38; i += 256) {
+        const int32_t r = (i / 38) + 4;
+        const int32_t c = (i % 38) + 4;
+        const int32_t sy = rowbase + r;
+        const int32_t sx = colbase + c;
+        s1[r * 46 + c] = (sx >= 0 && sx < w && sy >= 0 && sy < h)
+                       ? jfa_tile_step(s0, r, c, 4, rowbase, colbase) : kNoSeed;
+    }
+    __syncthreads();
+    /* pass 2: step = 2 -> writes tile [6..23] x [6..39] into s0 (OOB halo cells stay kNoSeed!) */
+    for (int32_t i = tid; i < 18 * 34; i += 256) {
+        const int32_t r = (i / 34) + 6;
+        const int32_t c = (i % 34) + 6;
+        const int32_t sy = rowbase + r;
+        const int32_t sx = colbase + c;
+        s0[r * 46 + c] = (sx >= 0 && sx < w && sy >= 0 && sy < h)
+                       ? jfa_tile_step(s1, r, c, 2, rowbase, colbase) : kNoSeed;
+    }
+    __syncthreads();
+    /* pass 3: step = 1 -> writes tile [7..22] x [7..38] straight to the global seed buffer */
+    for (int32_t i = tid; i < 16 * 32; i += 256) {
+        const int32_t r = (i / 32) + 7;
+        const int32_t c = (i % 32) + 7;
+        const int32_t sy = rowbase + r;
+        const int32_t sx = colbase + c;
+        if (sx >= 0 && sx < w && sy >= 0 && sy < h) {
+            out_s[static_cast<int64_t>(sy) * w + sx] = jfa_tile_step(s0, r, c, 1, rowbase, colbase);
+        }
+    }
+}
+
+/* ===================================================================================================================
+ * F. Packed checkerboard 100%-active multigrid RB-GS sweep (bit-exact 0-ULP vs legacy).
+ * =========================================================================================== */
+
+template <int kColor>
+static __global__ void edit_mg_rbgs_sol_kernel(
+    float* __restrict__ v,
+    const float* __restrict__ rhs,
+    const float* __restrict__ omega,
+    const float* __restrict__ gam_h2,
+    int32_t w, int32_t h, float sor_w)
+{
+    const int32_t hx = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);
+    const int32_t y  = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(blockDim.y) + static_cast<int32_t>(threadIdx.y);
+    const int32_t x = hx * 2 + ((y ^ kColor) & 1);
+    if (x >= w || y >= h) return;
+    const int64_t idx = static_cast<int64_t>(y) * w + x;
+    if (!(__ldg(omega + idx) > 0.5f)) return;
+
+    const int32_t xm = (x > 0) ? (x - 1) : x;
+    const int32_t xp = (x + 1 < w) ? (x + 1) : x;
+    const int32_t ym = (y > 0) ? (y - 1) : y;
+    const int32_t yp = (y + 1 < h) ? (y + 1) : y;
+    const float g = gam_h2 ? __ldg(gam_h2 + idx) : 0.0f;
+    const float inv_diag = 1.0f / (4.0f + g);
+
+    const int64_t o   = idx * 3LL;
+    const int64_t ol  = (static_cast<int64_t>(y) * w + xm) * 3LL;
+    const int64_t or_ = (static_cast<int64_t>(y) * w + xp) * 3LL;
+    const int64_t ot  = (static_cast<int64_t>(ym) * w + x) * 3LL;
+    const int64_t ob  = (static_cast<int64_t>(yp) * w + x) * 3LL;
+
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const float r = rhs ? __ldg(rhs + o + c) : 0.0f;
+        const float nb = v[ol + c] + v[or_ + c] + v[ot + c] + v[ob + c];
+        const float gs = (nb + r) * inv_diag;
+        const float old_v = v[o + c];
+        v[o + c] = fmaf(sor_w, gs - old_v, old_v);
+    }
+}
+
+/* ===================================================================================================================
+ * G. MUFU Halley OKLab stats / coarse binning / spatially-varying apply.
+ * =========================================================================================== */
+
+static __global__ void edit_oklab_stats_part_sol_kernel(
+    const float* __restrict__ base_lin, const float* __restrict__ edit_lin,
+    const float* __restrict__ sdist, int64_t n_px, float ring_px, float* __restrict__ red_out)
+{
+    __shared__ float smem[8][16];
+    float v0=0,v1=0,v2=0,v3=0,v4=0,v5=0,v6=0,v7=0,v8=0,v9=0,v10=0,v11=0,v12=0,v13=0,v14=0,v15=0;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const float in_ring = fminf(ring_px, 32.0f);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n_px; i += stride) {
+        const float sd = __ldg(sdist + i);
+        if (sd <= 0.0f && sd >= -(ring_px - 1.0f)) {
+            const int64_t o = i * 3LL;
+            const float br = __ldg(base_lin + o), bg = __ldg(base_lin + o + 1), bb = __ldg(base_lin + o + 2);
+            const float er = __ldg(edit_lin + o), eg = __ldg(edit_lin + o + 1), eb = __ldg(edit_lin + o + 2);
+            if (fmaxf(br, fmaxf(bg, bb)) <= 1.5f && fmaxf(er, fmaxf(eg, eb)) <= 1.5f) {
+                float Lb, ab, ob, Le, ae, oe;
+                lin_rgb_to_oklab_sol(br, bg, bb, Lb, ab, ob);
+                lin_rgb_to_oklab_sol(er, eg, eb, Le, ae, oe);
+                v0 += 1.0f;
+                v1 += Lb; v2 += ab; v3 += ob;
+                v4 += Le; v5 += ae; v6 += oe;
+                v7 += Lb * Lb; v8 += Le * Le;
+                v9 += fabsf(Lb - Le) + fabsf(ab - ae) + fabsf(ob - oe);
+            }
+        } else if (sd >= 1.0f && sd <= in_ring) {
+            const int64_t o = i * 3LL;
+            const float br = __ldg(base_lin + o), bg = __ldg(base_lin + o + 1), bb = __ldg(base_lin + o + 2);
+            const float er = __ldg(edit_lin + o), eg = __ldg(edit_lin + o + 1), eb = __ldg(edit_lin + o + 2);
+            if (fmaxf(er, fmaxf(eg, eb)) <= 1.5f) {
+                float Lb, ab, ob, Le, ae, oe;
+                lin_rgb_to_oklab_sol(br, bg, bb, Lb, ab, ob);
+                lin_rgb_to_oklab_sol(er, eg, eb, Le, ae, oe);
+                v10 += 1.0f;
+                v11 += Le; v12 += ae; v13 += oe;
+                v14 += Le * Le;
+                v15 += fabsf(Lb - Le) + fabsf(ab - ae) + fabsf(ob - oe);
+            }
+        }
+    }
+    const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+    const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
+    #define FDIT_WRED(SLOT, VAL) do { \
+        float t_ = (VAL); \
+        t_ += __shfl_down_sync(0xFFFFFFFFu, t_, 16); \
+        t_ += __shfl_down_sync(0xFFFFFFFFu, t_, 8); \
+        t_ += __shfl_down_sync(0xFFFFFFFFu, t_, 4); \
+        t_ += __shfl_down_sync(0xFFFFFFFFu, t_, 2); \
+        t_ += __shfl_down_sync(0xFFFFFFFFu, t_, 1); \
+        if (lane == 0) smem[warp][SLOT] = t_; \
+    } while (0)
+    FDIT_WRED(0, v0);   FDIT_WRED(1, v1);   FDIT_WRED(2, v2);   FDIT_WRED(3, v3);
+    FDIT_WRED(4, v4);   FDIT_WRED(5, v5);   FDIT_WRED(6, v6);   FDIT_WRED(7, v7);
+    FDIT_WRED(8, v8);   FDIT_WRED(9, v9);   FDIT_WRED(10, v10); FDIT_WRED(11, v11);
+    FDIT_WRED(12, v12); FDIT_WRED(13, v13); FDIT_WRED(14, v14); FDIT_WRED(15, v15);
+    #undef FDIT_WRED
+    __syncthreads();
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    if (tid < 16) {
+        float s = smem[0][tid] + smem[1][tid] + smem[2][tid] + smem[3][tid]
+                + smem[4][tid] + smem[5][tid] + smem[6][tid] + smem[7][tid];
+        red_out[static_cast<int32_t>(blockIdx.x) * 16 + tid] = s;
+    }
+}
+
+static __global__ void edit_oklab_coarse_bin_sol_kernel(
+    const float* __restrict__ base_lin, const float* __restrict__ edit_lin,
+    const float* __restrict__ sdist, const float* __restrict__ stats,
+    int32_t w, int32_t h, int32_t cw8, int32_t ch8, float ring_px,
+    float* __restrict__ cmom)
+{
+    const int32_t gx = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);
+    const int32_t gy = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(blockDim.y) + static_cast<int32_t>(threadIdx.y);
+    if (gx >= cw8 || gy >= ch8) return;
+    const int mode = static_cast<int>(__ldg(stats) + 0.5f);
+    const size_t plane = static_cast<size_t>(cw8) * static_cast<size_t>(ch8);
+    const size_t cidx = static_cast<size_t>(gy) * static_cast<size_t>(cw8) + static_cast<size_t>(gx);
+    if (mode == 0) {
+        #pragma unroll
+        for (int p = 0; p < 10; ++p) cmom[p * plane + cidx] = 0.0f;
+        return;
+    }
+    const int32_t x0 = gx * 8, y0 = gy * 8;
+    const int32_t x1 = min(w, x0 + 8), y1 = min(h, y0 + 8);
+    const float in_ring = fminf(ring_px, 32.0f);
+    float wb=0,sLb=0,sab=0,sbb=0,sLb2=0;
+    float we=0,sLe=0,sae=0,sbe=0,sLe2=0;
+    for (int32_t y = y0; y < y1; ++y) {
+        const int64_t row = static_cast<int64_t>(y) * w;
+        for (int32_t x = x0; x < x1; ++x) {
+            const float sd = __ldg(sdist + row + x);
+            const int64_t o = (row + x) * 3LL;
+            if (sd <= 0.0f && sd >= -(ring_px - 1.0f)) {
+                const float br = __ldg(base_lin + o), bg = __ldg(base_lin + o + 1), bb = __ldg(base_lin + o + 2);
+                if (fmaxf(br, fmaxf(bg, bb)) <= 1.5f) {
+                    float Lb, ab, ob;
+                    lin_rgb_to_oklab_sol(br, bg, bb, Lb, ab, ob);
+                    wb += 1.0f; sLb += Lb; sab += ab; sbb += ob; sLb2 += Lb * Lb;
+                    if (mode == 1) {
+                        const float er = __ldg(edit_lin + o), eg = __ldg(edit_lin + o + 1), eb = __ldg(edit_lin + o + 2);
+                        if (fmaxf(er, fmaxf(eg, eb)) <= 1.5f) {
+                            float Le, ae, oe;
+                            lin_rgb_to_oklab_sol(er, eg, eb, Le, ae, oe);
+                            we += 1.0f; sLe += Le; sae += ae; sbe += oe; sLe2 += Le * Le;
+                        }
+                    }
+                }
+            } else if (mode == 2 && sd >= 1.0f && sd <= in_ring) {
+                const float er = __ldg(edit_lin + o), eg = __ldg(edit_lin + o + 1), eb = __ldg(edit_lin + o + 2);
+                if (fmaxf(er, fmaxf(eg, eb)) <= 1.5f) {
+                    float Le, ae, oe;
+                    lin_rgb_to_oklab_sol(er, eg, eb, Le, ae, oe);
+                    we += 1.0f; sLe += Le; sae += ae; sbe += oe; sLe2 += Le * Le;
+                }
+            }
+        }
+    }
+    cmom[0 * plane + cidx] = wb;
+    cmom[1 * plane + cidx] = sLb;
+    cmom[2 * plane + cidx] = sab;
+    cmom[3 * plane + cidx] = sbb;
+    cmom[4 * plane + cidx] = sLb2;
+    cmom[5 * plane + cidx] = we;
+    cmom[6 * plane + cidx] = sLe;
+    cmom[7 * plane + cidx] = sae;
+    cmom[8 * plane + cidx] = sbe;
+    cmom[9 * plane + cidx] = sLe2;
+}
+
+static __global__ void edit_oklab_apply_match_sol_kernel(
+    float* __restrict__ edit_lin,
+    const float* __restrict__ sdist,
+    const uint32_t* __restrict__ seeds,
+    const float* __restrict__ cmom,
+    const float* __restrict__ stats,
+    int32_t w, int32_t h, int32_t cw8, int32_t ch8,
+    float decay_px, float gain_min, float gain_max)
+{
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);
+    const int32_t y = static_cast<int32_t>(blockIdx.y) * static_cast<int32_t>(blockDim.y) + static_cast<int32_t>(threadIdx.y);
+    if (x >= w || y >= h) return;
+    const int mode = static_cast<int>(__ldg(stats) + 0.5f);
+    if (mode == 0) return;
+
+    const int64_t idx = static_cast<int64_t>(y) * w + x;
+    const float sd = __ldg(sdist + idx);
+    const float g_gain = __ldg(stats + 1);
+    const float g_mLb = __ldg(stats + 2), g_mab = __ldg(stats + 3), g_mbb = __ldg(stats + 4);
+    const float g_mLe = __ldg(stats + 5), g_mae = __ldg(stats + 6), g_mbe = __ldg(stats + 7);
+    const float damp  = __ldg(stats + 8);
+
+    float decay_w = 1.0f;
+    if (sd > 0.0f && decay_px > 0.0f) {
+        decay_w = __expf(-sd / decay_px);
+    } else if (sd < 0.0f && mode == 2) {
+        return; /* In adjacent-strip fallback do NOT alter edit outside mask! */
+    }
+
+    const uint32_t bseed = __ldg(seeds + idx);
+    const int32_t bx = (bseed != kNoSeed) ? unpack_x(bseed) : x;
+    const int32_t by = (bseed != kNoSeed) ? unpack_y(bseed) : y;
+    const float fx = fminf(fmaxf((static_cast<float>(bx) + 0.5f) * 0.125f - 0.5f, 0.0f), static_cast<float>(cw8 - 1));
+    const float fy = fminf(fmaxf((static_cast<float>(by) + 0.5f) * 0.125f - 0.5f, 0.0f), static_cast<float>(ch8 - 1));
+    const int32_t gx0 = static_cast<int32_t>(floorf(fx));
+    const int32_t gy0 = static_cast<int32_t>(floorf(fy));
+    const int32_t gx1 = min(cw8 - 1, gx0 + 1);
+    const int32_t gy1 = min(ch8 - 1, gy0 + 1);
+    const float tx = fx - static_cast<float>(gx0);
+    const float ty = fy - static_cast<float>(gy0);
+    const size_t plane = static_cast<size_t>(cw8) * static_cast<size_t>(ch8);
+    /* Hoist bilinear weights + the four corner offsets ONCE for every moment plane. */
+    const size_t o00 = static_cast<size_t>(gy0) * cw8 + gx0;
+    const size_t o10 = static_cast<size_t>(gy0) * cw8 + gx1;
+    const size_t o01 = static_cast<size_t>(gy1) * cw8 + gx0;
+    const size_t o11 = static_cast<size_t>(gy1) * cw8 + gx1;
+    const float w00 = (1.0f - ty) * (1.0f - tx);
+    const float w10 = tx * (1.0f - ty);
+    const float w01 = (1.0f - tx) * ty;
+    const float w11 = tx * ty;
+    auto samp = [&](int p) -> float {
+        const float* sp = cmom + static_cast<size_t>(p) * plane;
+        return w00 * __ldg(sp + o00) + w10 * __ldg(sp + o10)
+             + w01 * __ldg(sp + o01) + w11 * __ldg(sp + o11);
+    };
+
+    const float prior = (mode == 1) ? 120.0f : 220.0f;
+    const float s0_ = samp(0);
+    const float s5_ = samp(5);
+    const float s1_ = samp(1);
+    const float s6_ = samp(6);
+    const float wb = s0_;
+    const float we = s5_;
+    const float ib = 1.0f / (wb + prior);
+    const float ie = 1.0f / (we + prior);
+    const float mLb = (s1_ + prior * g_mLb) * ib;
+    const float mab = (samp(2) + prior * g_mab) * ib;
+    const float mbb = (samp(3) + prior * g_mbb) * ib;
+    const float mLe = (s6_ + prior * g_mLe) * ie;
+    const float mae = (samp(7) + prior * g_mae) * ie;
+    const float mbe = (samp(8) + prior * g_mbe) * ie;
+
+    float loc_gain = g_gain;
+    if (wb > 64.0f && we > 64.0f) {
+        const float mean_lb_raw = s1_ / wb;
+        const float mean_le_raw = s6_ / we;
+        const float sb = sqrtf(fmaxf(samp(4) / wb - mean_lb_raw * mean_lb_raw, 0.0f));
+        const float se = sqrtf(fmaxf(samp(9) / we - mean_le_raw * mean_le_raw, 0.0f));
+        if (sb > 0.02f && se > 0.02f) {
+            const float alpha_g = fminf(fminf(wb, we) / (fminf(wb, we) + prior * 2.0f), 0.75f);
+            const float hi_g = (mode == 2) ? fminf(gain_max, 1.25f) : gain_max;
+            const float lo_g = (mode == 2) ? fminf(fmaxf(gain_min, 0.80f), hi_g) : gain_min;
+            const float raw_g = fminf(fmaxf(sb / se, lo_g), hi_g);
+            loc_gain = fmaf(alpha_g, raw_g - g_gain, g_gain);
+        }
+    }
+
+    const int64_t o = idx * 3LL;
+    const float er = edit_lin[o + 0], eg = edit_lin[o + 1], eb = edit_lin[o + 2];
+    const float mx = fmaxf(er, fmaxf(eg, eb));
+    const float mn = fminf(er, fminf(eg, eb));
+    if (mx > 2.0f || mn < -0.25f) return; /* Leave extreme HDR highlights untouched */
+    const float hdr_fade = (mx > 1.1f) ? clamp01_safe((2.0f - mx) / 0.9f) : 1.0f;
+    const float w_eff = decay_w * hdr_fade * damp;
+
+    float Le, ae, oe;
+    lin_rgb_to_oklab_sol(fmaxf(er, 0.0f), fmaxf(eg, 0.0f), fmaxf(eb, 0.0f), Le, ae, oe);
+    const float dL = (loc_gain - 1.0f) * (Le - mLe) + (mLb - mLe);
+    const float da = (mab - mae);
+    const float db = (mbb - mbe);
+    const float nL = fminf(fmaxf(Le + w_eff * dL, 0.0f), 1.5f);
+    const float na = ae + w_eff * da;
+    const float nb = oe + w_eff * db;
+
+    float nr, ng, nb_rgb;
+    oklab_to_lin_rgb_sol(nL, na, nb, nr, ng, nb_rgb);
+    edit_lin[o + 0] = clamp_f16_safe(fmaxf(nr, 0.0f), er);
+    edit_lin[o + 1] = clamp_f16_safe(fmaxf(ng, 0.0f), eg);
+    edit_lin[o + 2] = clamp_f16_safe(fmaxf(nb_rgb, 0.0f), eb);
+}
+
+/* ===================================================================================================================
+ * H. Specialized crop/resize with all kCh channels accumulated in registers.
+ * =========================================================================================== */
+
+template <int kCh>
+static __global__ void edit_crop_resize_f16_sol_kernel(
+    const uint16_t* __restrict__ src,
+    int32_t src_w, int32_t src_h,
+    int32_t crop_x, int32_t crop_y, int32_t crop_w, int32_t crop_h,
+    uint16_t* __restrict__ dst,
+    int32_t dst_w, int32_t dst_h)
+{
+    const int32_t dx = static_cast<int32_t>(blockIdx.x) * 32 + static_cast<int32_t>(threadIdx.x);
+    const int32_t dy = static_cast<int32_t>(blockIdx.y) * 8 + static_cast<int32_t>(threadIdx.y);
+    if (dx >= dst_w || dy >= dst_h) return;
+
+    const float sx_scale = static_cast<float>(crop_w) / static_cast<float>(dst_w);
+    const float sy_scale = static_cast<float>(crop_h) / static_cast<float>(dst_h);
+    const int64_t doff = (static_cast<int64_t>(dy) * dst_w + dx) * kCh;
+
+    if (crop_w == dst_w && crop_h == dst_h) {
+        const int32_t ix = max(0, min(src_w - 1, crop_x + dx));
+        const int32_t iy = max(0, min(src_h - 1, crop_y + dy));
+        const int64_t soff = (static_cast<int64_t>(iy) * src_w + ix) * kCh;
+        #pragma unroll
+        for (int32_t c = 0; c < kCh; ++c) dst[doff + c] = __ldg(src + soff + c);
+        return;
+    }
+
+    if (sx_scale > 1.5f || sy_scale > 1.5f) {
+        const int32_t x0 = max(0, min(src_w - 1, static_cast<int32_t>(floorf(static_cast<float>(crop_x) + static_cast<float>(dx) * sx_scale))));
+        const int32_t x1 = max(x0 + 1, min(src_w, static_cast<int32_t>(ceilf(static_cast<float>(crop_x) + static_cast<float>(dx + 1) * sx_scale))));
+        const int32_t y0 = max(0, min(src_h - 1, static_cast<int32_t>(floorf(static_cast<float>(crop_y) + static_cast<float>(dy) * sy_scale))));
+        const int32_t y1 = max(y0 + 1, min(src_h, static_cast<int32_t>(ceilf(static_cast<float>(crop_y) + static_cast<float>(dy + 1) * sy_scale))));
+        const float inv = 1.0f / static_cast<float>((x1 - x0) * (y1 - y0));
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int32_t y = y0; y < y1; ++y) {
+            const int64_t row = static_cast<int64_t>(y) * src_w;
+            for (int32_t x = x0; x < x1; ++x) {
+                const int64_t so = (row + x) * kCh;
+                a0 += f16_u16_to_f32_safe(__ldg(src + so));
+                if (kCh > 1) a1 += f16_u16_to_f32_safe(__ldg(src + so + 1));
+                if (kCh > 2) a2 += f16_u16_to_f32_safe(__ldg(src + so + 2));
+                if (kCh > 3) a3 += f16_u16_to_f32_safe(__ldg(src + so + 3));
+            }
+        }
+        dst[doff] = store_f16_bits(a0 * inv);
+        if (kCh > 1) dst[doff + 1] = store_f16_bits(a1 * inv);
+        if (kCh > 2) dst[doff + 2] = store_f16_bits(a2 * inv);
+        if (kCh > 3) dst[doff + 3] = store_f16_bits(a3 * inv);
+        return;
+    }
+
+    const float fx = static_cast<float>(crop_x) + (static_cast<float>(dx) + 0.5f) * sx_scale - 0.5f;
+    const float fy = static_cast<float>(crop_y) + (static_cast<float>(dy) + 0.5f) * sy_scale - 0.5f;
+    const int32_t x0 = static_cast<int32_t>(floorf(fx));
+    const int32_t y0 = static_cast<int32_t>(floorf(fy));
+    const float tx = fx - static_cast<float>(x0);
+    const float ty = fy - static_cast<float>(y0);
+    const int32_t ix0 = max(0, min(src_w - 1, x0));
+    const int32_t ix1 = max(0, min(src_w - 1, x0 + 1));
+    const int32_t iy0 = max(0, min(src_h - 1, y0));
+    const int32_t iy1 = max(0, min(src_h - 1, y0 + 1));
+    const float w00 = (1.0f - tx) * (1.0f - ty);
+    const float w10 = tx * (1.0f - ty);
+    const float w01 = (1.0f - tx) * ty;
+    const float w11 = tx * ty;
+    const int64_t b00 = (static_cast<int64_t>(iy0) * src_w + ix0) * kCh;
+    const int64_t b10 = (static_cast<int64_t>(iy0) * src_w + ix1) * kCh;
+    const int64_t b01 = (static_cast<int64_t>(iy1) * src_w + ix0) * kCh;
+    const int64_t b11 = (static_cast<int64_t>(iy1) * src_w + ix1) * kCh;
+    float a0=0,f_a1=0,a2=0,a3=0;
+    #pragma unroll
+    for (int32_t c = 0; c < kCh; ++c) {
+        const float v = w00 * f16_u16_to_f32_safe(__ldg(src + b00 + c))
+                      + w10 * f16_u16_to_f32_safe(__ldg(src + b10 + c))
+                      + w01 * f16_u16_to_f32_safe(__ldg(src + b01 + c))
+                      + w11 * f16_u16_to_f32_safe(__ldg(src + b11 + c));
+        if (c == 0) a0 = v; else if (c == 1) f_a1 = v; else if (c == 2) a2 = v; else a3 = v;
+    }
+    dst[doff] = store_f16_bits(a0);
+    if (kCh > 1) dst[doff + 1] = store_f16_bits(f_a1);
+    if (kCh > 2) dst[doff + 2] = store_f16_bits(a2);
+    if (kCh > 3) dst[doff + 3] = store_f16_bits(a3);
+}
+
 extern "C" {
 
 FDIT_API int32_t fdit_edit_plan_inpaint_roi(
@@ -2703,6 +3877,27 @@ FDIT_API int32_t fdit_edit_crop_resize_f16(
     const size_t db = static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * static_cast<size_t>(channels) * 2u;
     if (ptr_ranges_overlap(src_f16, sb, dst_f16, db)) return -2;
     try {
+        if (!fdit_edit_ops_use_legacy()) {
+            const dim3 gs(static_cast<uint32_t>((dst_w + 31) / 32), static_cast<uint32_t>((dst_h + 7) / 8));
+            const dim3 bs(32, 8);
+            if (channels == 1) {
+                edit_crop_resize_f16_sol_kernel<1><<<gs, bs, 0, stream>>>(
+                    static_cast<const uint16_t*>(src_f16), src_w, src_h,
+                    crop_x, crop_y, crop_w, crop_h,
+                    static_cast<uint16_t*>(dst_f16), dst_w, dst_h);
+            } else if (channels == 3) {
+                edit_crop_resize_f16_sol_kernel<3><<<gs, bs, 0, stream>>>(
+                    static_cast<const uint16_t*>(src_f16), src_w, src_h,
+                    crop_x, crop_y, crop_w, crop_h,
+                    static_cast<uint16_t*>(dst_f16), dst_w, dst_h);
+            } else {
+                edit_crop_resize_f16_sol_kernel<4><<<gs, bs, 0, stream>>>(
+                    static_cast<const uint16_t*>(src_f16), src_w, src_h,
+                    crop_x, crop_y, crop_w, crop_h,
+                    static_cast<uint16_t*>(dst_f16), dst_w, dst_h);
+            }
+            return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+        }
         edit_crop_resize_f16_kernel<<<grid2d(dst_w, dst_h), dim3(16, 16), 0, stream>>>(
             static_cast<const uint16_t*>(src_f16), src_w, src_h, channels,
             crop_x, crop_y, crop_w, crop_h,
@@ -2746,15 +3941,36 @@ FDIT_API int32_t fdit_edit_feather_mask_f32(
         guard.armed = true;
 
         if (dilate_px > 0) {
-            edit_mask_dilate_sep_kernel<false><<<g2, b2, 0, stream>>>(cur_src, tp, width, height, dilate_px);
-            edit_mask_dilate_sep_kernel<true><<<g2, b2, 0, stream>>>(tp, mask_out_f32, width, height, dilate_px);
+            if (!fdit_edit_ops_use_legacy()) {
+                const dim3 gh(static_cast<uint32_t>((width + 255) / 256), static_cast<uint32_t>(height));
+                const dim3 bh(256, 1);
+                const dim3 gv(static_cast<uint32_t>((width + 31) / 32), static_cast<uint32_t>((height + 31) / 32));
+                const dim3 bv(32, 8);
+                edit_mask_dilate_h_sol_kernel<<<gh, bh, 0, stream>>>(cur_src, tp, width, height, dilate_px);
+                const size_t dsm = (dilate_px <= 128)
+                    ? static_cast<size_t>(32) * static_cast<size_t>(32 + 2 * dilate_px) * sizeof(float) : 0u;
+                edit_mask_dilate_v_sol_kernel<<<gv, bv, dsm, stream>>>(tp, mask_out_f32, width, height, dilate_px);
+            } else {
+                edit_mask_dilate_sep_kernel<false><<<g2, b2, 0, stream>>>(cur_src, tp, width, height, dilate_px);
+                edit_mask_dilate_sep_kernel<true><<<g2, b2, 0, stream>>>(tp, mask_out_f32, width, height, dilate_px);
+            }
             cur_src = mask_out_f32;
         }
         if (g_rad > 0) {
             const float sig = fmaxf(feather_px / 2.5f, 0.35f);
             const float inv_2s2 = 1.0f / (2.0f * sig * sig);
-            edit_mask_gauss_sep_kernel<false><<<g2, b2, 0, stream>>>(cur_src, tp, width, height, g_rad, inv_2s2);
-            edit_mask_gauss_sep_kernel<true><<<g2, b2, 0, stream>>>(tp, mask_out_f32, width, height, g_rad, inv_2s2);
+            if (!fdit_edit_ops_use_legacy()) {
+                const dim3 gh(static_cast<uint32_t>((width + 255) / 256), static_cast<uint32_t>(height));
+                const dim3 bh(256, 1);
+                const dim3 gv(static_cast<uint32_t>((width + 31) / 32), static_cast<uint32_t>((height + 31) / 32));
+                const dim3 bv(32, 8);
+                const size_t dsm = static_cast<size_t>(32) * static_cast<size_t>(32 + 2 * g_rad) * sizeof(float);
+                edit_mask_gauss_h_sol_kernel<<<gh, bh, 0, stream>>>(cur_src, tp, width, height, g_rad, inv_2s2);
+                edit_mask_gauss_v_sol_kernel<<<gv, bv, dsm, stream>>>(tp, mask_out_f32, width, height, g_rad, inv_2s2);
+            } else {
+                edit_mask_gauss_sep_kernel<false><<<g2, b2, 0, stream>>>(cur_src, tp, width, height, g_rad, inv_2s2);
+                edit_mask_gauss_sep_kernel<true><<<g2, b2, 0, stream>>>(tp, mask_out_f32, width, height, g_rad, inv_2s2);
+            }
         }
         cudaError_t el = cudaGetLastError();
         cudaError_t es = cudaStreamSynchronize(stream);
@@ -2838,8 +4054,13 @@ FDIT_API int32_t fdit_edit_prepare_outpaint_f16(
                 om_arr[l]  = reinterpret_cast<float*>(bp + p.off_gm[l]);
             }
             guard.armed = true;
-            edit_f16_to_f32_rgb_kernel<<<g1, 256, 0, stream>>>(
-                static_cast<const uint16_t*>(dst_rgb_f16), v_arr[0], n_px, 0);
+            if (!fdit_edit_ops_use_legacy()) {
+                edit_f16_to_f32_rgb_sol_kernel<false><<<g1, 256, 0, stream>>>(
+                    static_cast<const uint16_t*>(dst_rgb_f16), v_arr[0], n_px);
+            } else {
+                edit_f16_to_f32_rgb_kernel<<<g1, 256, 0, stream>>>(
+                    static_cast<const uint16_t*>(dst_rgb_f16), v_arr[0], n_px, 0);
+            }
             edit_outpaint_harmonic_omega_kernel<<<g2, b2, 0, stream>>>(
                 om_arr[0], out_w, out_h, pad_l, pad_t, src_w, src_h);
             run_mg_vcycles(v_arr, rhs_arr, om_arr, nullptr, p.lw, p.lh, mg_L, 2, 2, 24, false, stream);
@@ -2863,9 +4084,22 @@ FDIT_API int32_t fdit_edit_prepare_outpaint_f16(
         float* fa = static_cast<float*>(buf_a.ptr);
         float* fb = static_cast<float*>(buf_b.ptr);
         guard.armed = true;
-        edit_f16_to_f32_rgb_kernel<<<g1, 256, 0, stream>>>(static_cast<const uint16_t*>(dst_rgb_f16), fa, n_px, 0);
-        edit_outpaint_blur_outside_kernel<false><<<g2, b2, 0, stream>>>(fa, fb, out_w, out_h, rad, inv_2s2);
-        edit_outpaint_blur_outside_kernel<true><<<g2, b2, 0, stream>>>(fb, fa, out_w, out_h, rad, inv_2s2);
+        if (!fdit_edit_ops_use_legacy()) {
+            edit_f16_to_f32_rgb_sol_kernel<false><<<g1, 256, 0, stream>>>(
+                static_cast<const uint16_t*>(dst_rgb_f16), fa, n_px);
+            const dim3 gh(static_cast<uint32_t>((out_w + 127) / 128), static_cast<uint32_t>(out_h));
+            const dim3 bh(128, 1);
+            const dim3 gv(static_cast<uint32_t>((out_w + 15) / 16), static_cast<uint32_t>((out_h + 31) / 32));
+            const dim3 bv(16, 8);
+            const size_t dsm = static_cast<size_t>(3) * static_cast<size_t>(16) *
+                               static_cast<size_t>(32 + 2 * rad) * sizeof(float);
+            edit_outpaint_blur_outside_h_sol_kernel<<<gh, bh, 0, stream>>>(fa, fb, out_w, out_h, rad, inv_2s2);
+            edit_outpaint_blur_outside_v_sol_kernel<<<gv, bv, dsm, stream>>>(fb, fa, out_w, out_h, rad, inv_2s2);
+        } else {
+            edit_f16_to_f32_rgb_kernel<<<g1, 256, 0, stream>>>(static_cast<const uint16_t*>(dst_rgb_f16), fa, n_px, 0);
+            edit_outpaint_blur_outside_kernel<false><<<g2, b2, 0, stream>>>(fa, fb, out_w, out_h, rad, inv_2s2);
+            edit_outpaint_blur_outside_kernel<true><<<g2, b2, 0, stream>>>(fb, fa, out_w, out_h, rad, inv_2s2);
+        }
         const float ramp_px = fmaxf(24.0f, br * 1.5f);
         edit_outpaint_write_ramped_pad_kernel<<<g2, b2, 0, stream>>>(
             fa, static_cast<uint16_t*>(dst_rgb_f16), out_w, out_h, pad_l, pad_t, src_w, src_h, ramp_px);
@@ -2927,8 +4161,14 @@ FDIT_API int32_t fdit_edit_laplacian_blend_f16(
         const uint32_t g1_rgb = static_cast<uint32_t>(std::min<int64_t>((px0 * 3LL + 255) / 256, 65535));
         const uint32_t g1_px  = static_cast<uint32_t>(std::min<int64_t>((px0 + 255) / 256, 65535));
 
-        edit_f16_to_f32_rgb_kernel<<<g1_rgb, 256, 0, stream>>>(static_cast<const uint16_t*>(base_rgb_f16), pf(p.off_gb[0]), px0, 0);
-        edit_f16_to_f32_rgb_kernel<<<g1_rgb, 256, 0, stream>>>(static_cast<const uint16_t*>(edit_rgb_f16), pf(p.off_ge[0]), px0, 0);
+        const bool sol = !fdit_edit_ops_use_legacy();
+        if (sol) {
+            edit_f16_to_f32_rgb_sol_kernel<false><<<g1_rgb, 256, 0, stream>>>(static_cast<const uint16_t*>(base_rgb_f16), pf(p.off_gb[0]), px0);
+            edit_f16_to_f32_rgb_sol_kernel<false><<<g1_rgb, 256, 0, stream>>>(static_cast<const uint16_t*>(edit_rgb_f16), pf(p.off_ge[0]), px0);
+        } else {
+            edit_f16_to_f32_rgb_kernel<<<g1_rgb, 256, 0, stream>>>(static_cast<const uint16_t*>(base_rgb_f16), pf(p.off_gb[0]), px0, 0);
+            edit_f16_to_f32_rgb_kernel<<<g1_rgb, 256, 0, stream>>>(static_cast<const uint16_t*>(edit_rgb_f16), pf(p.off_ge[0]), px0, 0);
+        }
         edit_mask_sanitize_kernel<<<g1_px, 256, 0, stream>>>(mask_f32, pf(p.off_gm[0]), px0);
 
         float* tmp_r0 = pf(p.off_tmp_rgb[0]);
@@ -2941,12 +4181,20 @@ FDIT_API int32_t fdit_edit_laplacian_blend_f16(
             const int32_t dw = p.lw[l + 1], dh = p.lh[l + 1];
             const dim3 gs = grid2d(sw, sh);
             const dim3 gd = grid2d(dw, dh);
-            edit_pyr_blur_h_rgb_kernel<<<gs, b2, 0, stream>>>(pf(p.off_gb[l]), tmp_r0, sw, sh);
-            edit_pyr_down_v_rgb_kernel<<<gd, b2, 0, stream>>>(tmp_r0, pf(p.off_gb[l + 1]), sw, sh, dw, dh);
-            edit_pyr_blur_h_rgb_kernel<<<gs, b2, 0, stream>>>(pf(p.off_ge[l]), tmp_r0, sw, sh);
-            edit_pyr_down_v_rgb_kernel<<<gd, b2, 0, stream>>>(tmp_r0, pf(p.off_ge[l + 1]), sw, sh, dw, dh);
-            edit_pyr_blur_h_f32_kernel<<<gs, b2, 0, stream>>>(pf(p.off_gm[l]), tmp_m, sw, sh);
-            edit_pyr_down_v_f32_kernel<<<gd, b2, 0, stream>>>(tmp_m, pf(p.off_gm[l + 1]), sw, sh, dw, dh);
+            if (sol) {
+                const dim3 gdd(static_cast<uint32_t>((dw + 15) / 16), static_cast<uint32_t>((dh + 7) / 8));
+                const dim3 bsd(16, 8);
+                edit_pyr_downsample_rgb_sol_kernel<<<gdd, bsd, 0, stream>>>(pf(p.off_gb[l]), pf(p.off_gb[l + 1]), sw, sh, dw, dh);
+                edit_pyr_downsample_rgb_sol_kernel<<<gdd, bsd, 0, stream>>>(pf(p.off_ge[l]), pf(p.off_ge[l + 1]), sw, sh, dw, dh);
+                edit_pyr_downsample_f32_sol_kernel<<<gdd, bsd, 0, stream>>>(pf(p.off_gm[l]), pf(p.off_gm[l + 1]), sw, sh, dw, dh);
+            } else {
+                edit_pyr_blur_h_rgb_kernel<<<gs, b2, 0, stream>>>(pf(p.off_gb[l]), tmp_r0, sw, sh);
+                edit_pyr_down_v_rgb_kernel<<<gd, b2, 0, stream>>>(tmp_r0, pf(p.off_gb[l + 1]), sw, sh, dw, dh);
+                edit_pyr_blur_h_rgb_kernel<<<gs, b2, 0, stream>>>(pf(p.off_ge[l]), tmp_r0, sw, sh);
+                edit_pyr_down_v_rgb_kernel<<<gd, b2, 0, stream>>>(tmp_r0, pf(p.off_ge[l + 1]), sw, sh, dw, dh);
+                edit_pyr_blur_h_f32_kernel<<<gs, b2, 0, stream>>>(pf(p.off_gm[l]), tmp_m, sw, sh);
+                edit_pyr_down_v_f32_kernel<<<gd, b2, 0, stream>>>(tmp_m, pf(p.off_gm[l + 1]), sw, sh, dw, dh);
+            }
         }
 
         const int32_t top = p.L - 1;
@@ -2959,11 +4207,20 @@ FDIT_API int32_t fdit_edit_laplacian_blend_f16(
         for (int32_t l = top - 1; l >= 0; --l) {
             float* rc = (cur_slot == 0) ? tmp_r0 : tmp_r1;
             float* rf = (cur_slot == 0) ? tmp_r1 : tmp_r0;
-            edit_pyr_collapse_step_kernel<<<grid2d(p.lw[l], p.lh[l]), b2, 0, stream>>>(
-                pf(p.off_gb[l]), pf(p.off_ge[l]),
-                pf(p.off_gb[l + 1]), pf(p.off_ge[l + 1]),
-                rc, pf(p.off_gm[l]), rf,
-                p.lw[l], p.lh[l], p.lw[l + 1], p.lh[l + 1]);
+            if (sol) {
+                const dim3 gcs(static_cast<uint32_t>((p.lw[l] + 15) / 16), static_cast<uint32_t>((p.lh[l] + 7) / 8));
+                edit_pyr_collapse_step_sol_kernel<<<gcs, dim3(16, 8), 0, stream>>>(
+                    pf(p.off_gb[l]), pf(p.off_ge[l]),
+                    pf(p.off_gb[l + 1]), pf(p.off_ge[l + 1]),
+                    rc, pf(p.off_gm[l]), rf,
+                    p.lw[l], p.lh[l], p.lw[l + 1], p.lh[l + 1]);
+            } else {
+                edit_pyr_collapse_step_kernel<<<grid2d(p.lw[l], p.lh[l]), b2, 0, stream>>>(
+                    pf(p.off_gb[l]), pf(p.off_ge[l]),
+                    pf(p.off_gb[l + 1]), pf(p.off_ge[l + 1]),
+                    rc, pf(p.off_gm[l]), rf,
+                    p.lw[l], p.lh[l], p.lw[l + 1], p.lh[l + 1]);
+            }
             cur_slot ^= 1;
         }
 
@@ -2986,9 +4243,15 @@ FDIT_API int32_t fdit_edit_laplacian_blend_f16(
             run_mg_vcycles(v_arr, rhs_arr, om_arr, nullptr, p.lw, p.lh, c0_L, 1, 2, 16, false, stream);
             edit_add_inplace_masked_kernel<<<g1_px, 256, 0, stream>>>(final_rec, v_arr[0], om_arr[0], px0);
         }
-        edit_pyr_finalize_f16_kernel<<<g1_px, 256, 0, stream>>>(
-            static_cast<const uint16_t*>(base_rgb_f16), final_rec, mask_f32,
-            static_cast<uint16_t*>(out_rgb_f16), px0, 0);
+        if (sol) {
+            edit_pyr_finalize_f16_sol_kernel<false><<<g1_px, 256, 0, stream>>>(
+                static_cast<const uint16_t*>(base_rgb_f16), final_rec, mask_f32,
+                static_cast<uint16_t*>(out_rgb_f16), px0);
+        } else {
+            edit_pyr_finalize_f16_kernel<<<g1_px, 256, 0, stream>>>(
+                static_cast<const uint16_t*>(base_rgb_f16), final_rec, mask_f32,
+                static_cast<uint16_t*>(out_rgb_f16), px0, 0);
+        }
 
         cudaError_t el = cudaGetLastError();
         if (own_ws) {
@@ -3194,10 +4457,25 @@ FDIT_API int32_t fdit_edit_compose_seamless_f16(
         float* stats = pf(cp.off_stats);
 
         /* Step 0: FP16 -> Linear FP32 RGB + Single-Pass JFA Distance / Nearest Boundary */
-        edit_f16_to_f32_rgb_kernel<<<g1_rgb, 256, 0, stream>>>(
-            static_cast<const uint16_t*>(base_rgb_f16), base_lin, px0, cfg.input_is_srgb);
-        edit_f16_to_f32_rgb_kernel<<<g1_rgb, 256, 0, stream>>>(
-            static_cast<const uint16_t*>(edit_rgb_f16), edit_lin, px0, cfg.input_is_srgb);
+        const bool sol = !fdit_edit_ops_use_legacy();
+        if (sol) {
+            if (cfg.input_is_srgb != 0) {
+                edit_f16_to_f32_rgb_sol_kernel<true><<<g1_rgb, 256, 0, stream>>>(
+                    static_cast<const uint16_t*>(base_rgb_f16), base_lin, px0);
+                edit_f16_to_f32_rgb_sol_kernel<true><<<g1_rgb, 256, 0, stream>>>(
+                    static_cast<const uint16_t*>(edit_rgb_f16), edit_lin, px0);
+            } else {
+                edit_f16_to_f32_rgb_sol_kernel<false><<<g1_rgb, 256, 0, stream>>>(
+                    static_cast<const uint16_t*>(base_rgb_f16), base_lin, px0);
+                edit_f16_to_f32_rgb_sol_kernel<false><<<g1_rgb, 256, 0, stream>>>(
+                    static_cast<const uint16_t*>(edit_rgb_f16), edit_lin, px0);
+            }
+        } else {
+            edit_f16_to_f32_rgb_kernel<<<g1_rgb, 256, 0, stream>>>(
+                static_cast<const uint16_t*>(base_rgb_f16), base_lin, px0, cfg.input_is_srgb);
+            edit_f16_to_f32_rgb_kernel<<<g1_rgb, 256, 0, stream>>>(
+                static_cast<const uint16_t*>(edit_rgb_f16), edit_lin, px0, cfg.input_is_srgb);
+        }
 
         edit_jfa_seed_bdry_kernel<<<g2, b2, 0, stream>>>(mask_f32, seed_a, width, height);
         /* Full-frame JFA reach: smallest power-of-two step with (2*step - 1) >= max(W, H) - 1,
@@ -3207,18 +4485,43 @@ FDIT_API int32_t fdit_edit_compose_seamless_f16(
         while (step * 2 < max_dim) step <<= 1;
         int cur_seed = 0;
         for (; step >= 1; step >>= 1) {
-            edit_jfa_step_kernel<<<g2, b2, 0, stream>>>(
-                cur_seed == 0 ? seed_a : seed_b,
-                cur_seed == 0 ? seed_b : seed_a,
-                width, height, step);
+            if (sol) {
+                const dim3 gjs(static_cast<uint32_t>((width + 31) / 32), static_cast<uint32_t>((height + 7) / 8));
+                const dim3 bjs(32, 8);
+                if (step == 4) {
+                    /* Fused single-launch steps 4 -> 2 -> 1 (bit-exact vs the sequential triple).
+                     * The fused kernel tiles 32 x 16 output pixels per CTA. */
+                    const dim3 gjs421(static_cast<uint32_t>((width + 31) / 32), static_cast<uint32_t>((height + 15) / 16));
+                    edit_jfa_step421_fused_sol_kernel<<<gjs421, bjs, 0, stream>>>(
+                        cur_seed == 0 ? seed_a : seed_b,
+                        cur_seed == 0 ? seed_b : seed_a,
+                        width, height);
+                    cur_seed ^= 1;
+                    break;
+                }
+                edit_jfa_step_sol_kernel<<<gjs, bjs, 0, stream>>>(
+                    cur_seed == 0 ? seed_a : seed_b,
+                    cur_seed == 0 ? seed_b : seed_a,
+                    width, height, step);
+            } else {
+                edit_jfa_step_kernel<<<g2, b2, 0, stream>>>(
+                    cur_seed == 0 ? seed_a : seed_b,
+                    cur_seed == 0 ? seed_b : seed_a,
+                    width, height, step);
+            }
             cur_seed ^= 1;
         }
         const uint32_t* final_seeds = (cur_seed == 0) ? seed_a : seed_b;
         edit_jfa_to_sdist_kernel<<<g2, b2, 0, stream>>>(mask_f32, final_seeds, sdist, width, height);
 
         /* Stage 1: Spatially-Varying Oklab Outer-Ring Color/Exposure Match (zero atomicAdd!) */
-        edit_oklab_stats_part_kernel<<<kRedBlocks, 256, 0, stream>>>(
-            base_lin, edit_lin, sdist, px0, static_cast<float>(cfg.color_ring_px), pf(cp.off_red));
+        if (sol) {
+            edit_oklab_stats_part_sol_kernel<<<kRedBlocks, 256, 0, stream>>>(
+                base_lin, edit_lin, sdist, px0, static_cast<float>(cfg.color_ring_px), pf(cp.off_red));
+        } else {
+            edit_oklab_stats_part_kernel<<<kRedBlocks, 256, 0, stream>>>(
+                base_lin, edit_lin, sdist, px0, static_cast<float>(cfg.color_ring_px), pf(cp.off_red));
+        }
         edit_oklab_stats_finalize_kernel<<<1, 1, 0, stream>>>(
             pf(cp.off_red), kRedBlocks, cfg.enable_color_match,
             cfg.color_gain_min, cfg.color_gain_max, stats);
@@ -3226,9 +4529,15 @@ FDIT_API int32_t fdit_edit_compose_seamless_f16(
         if (cfg.enable_color_match != 0) {
             const dim3 gc = grid2d(cp.cw8, cp.ch8);
             const dim3 gcb(gc.x, gc.y, 10u);
-            edit_oklab_coarse_bin_kernel<<<gc, b2, 0, stream>>>(
-                base_lin, edit_lin, sdist, stats, width, height, cp.cw8, cp.ch8,
-                static_cast<float>(cfg.color_ring_px), pf(cp.off_cmom_a));
+            if (sol) {
+                edit_oklab_coarse_bin_sol_kernel<<<gc, b2, 0, stream>>>(
+                    base_lin, edit_lin, sdist, stats, width, height, cp.cw8, cp.ch8,
+                    static_cast<float>(cfg.color_ring_px), pf(cp.off_cmom_a));
+            } else {
+                edit_oklab_coarse_bin_kernel<<<gc, b2, 0, stream>>>(
+                    base_lin, edit_lin, sdist, stats, width, height, cp.cw8, cp.ch8,
+                    static_cast<float>(cfg.color_ring_px), pf(cp.off_cmom_a));
+            }
             const int32_t crad = std::min(12, std::max(4, std::max(cp.cw8, cp.ch8) / 14));
             const float csig = fmaxf(static_cast<float>(crad) * 0.45f, 1.5f);
             const float inv_2cs2 = 1.0f / (2.0f * csig * csig);
@@ -3236,10 +4545,17 @@ FDIT_API int32_t fdit_edit_compose_seamless_f16(
                 pf(cp.off_cmom_a), pf(cp.off_cmom_b), cp.cw8, cp.ch8, crad, inv_2cs2);
             edit_oklab_coarse_blur_kernel<true><<<gcb, b2, 0, stream>>>(
                 pf(cp.off_cmom_b), pf(cp.off_cmom_a), cp.cw8, cp.ch8, crad, inv_2cs2);
-            edit_oklab_apply_match_kernel<<<g2, b2, 0, stream>>>(
-                edit_lin, sdist, final_seeds, pf(cp.off_cmom_a), stats,
-                width, height, cp.cw8, cp.ch8,
-                cfg.color_decay_px, cfg.color_gain_min, cfg.color_gain_max);
+            if (sol) {
+                edit_oklab_apply_match_sol_kernel<<<g2, b2, 0, stream>>>(
+                    edit_lin, sdist, final_seeds, pf(cp.off_cmom_a), stats,
+                    width, height, cp.cw8, cp.ch8,
+                    cfg.color_decay_px, cfg.color_gain_min, cfg.color_gain_max);
+            } else {
+                edit_oklab_apply_match_kernel<<<g2, b2, 0, stream>>>(
+                    edit_lin, sdist, final_seeds, pf(cp.off_cmom_a), stats,
+                    width, height, cp.cw8, cp.ch8,
+                    cfg.color_decay_px, cfg.color_gain_min, cfg.color_gain_max);
+            }
         }
 
         /* Stage 2: Rectangular Pad Auto-Detect + GPU Viterbi DP Optimal Seam Path */
@@ -3312,12 +4628,19 @@ FDIT_API int32_t fdit_edit_compose_seamless_f16(
             for (int32_t l = 0; l + 1 < p.L; ++l) {
                 const int32_t sw = p.lw[l], sh = p.lh[l];
                 const int32_t dw = p.lw[l + 1], dh = p.lh[l + 1];
-                const dim3 gs = grid2d(sw, sh);
-                const dim3 gd = grid2d(dw, dh);
-                edit_pyr_blur_h_rgb_kernel<<<gs, b2, 0, stream>>>(pf(p.off_gb[l]), tmp_r0, sw, sh);
-                edit_pyr_down_v_rgb_kernel<<<gd, b2, 0, stream>>>(tmp_r0, pf(p.off_gb[l + 1]), sw, sh, dw, dh);
-                edit_pyr_blur_h_rgb_kernel<<<gs, b2, 0, stream>>>(pf(p.off_ge[l]), tmp_r0, sw, sh);
-                edit_pyr_down_v_rgb_kernel<<<gd, b2, 0, stream>>>(tmp_r0, pf(p.off_ge[l + 1]), sw, sh, dw, dh);
+                if (sol) {
+                    const dim3 gdd(static_cast<uint32_t>((dw + 15) / 16), static_cast<uint32_t>((dh + 7) / 8));
+                    const dim3 bsd(16, 8);
+                    edit_pyr_downsample_rgb_sol_kernel<<<gdd, bsd, 0, stream>>>(pf(p.off_gb[l]), pf(p.off_gb[l + 1]), sw, sh, dw, dh);
+                    edit_pyr_downsample_rgb_sol_kernel<<<gdd, bsd, 0, stream>>>(pf(p.off_ge[l]), pf(p.off_ge[l + 1]), sw, sh, dw, dh);
+                } else {
+                    const dim3 gs = grid2d(sw, sh);
+                    const dim3 gd = grid2d(dw, dh);
+                    edit_pyr_blur_h_rgb_kernel<<<gs, b2, 0, stream>>>(pf(p.off_gb[l]), tmp_r0, sw, sh);
+                    edit_pyr_down_v_rgb_kernel<<<gd, b2, 0, stream>>>(tmp_r0, pf(p.off_gb[l + 1]), sw, sh, dw, dh);
+                    edit_pyr_blur_h_rgb_kernel<<<gs, b2, 0, stream>>>(pf(p.off_ge[l]), tmp_r0, sw, sh);
+                    edit_pyr_down_v_rgb_kernel<<<gd, b2, 0, stream>>>(tmp_r0, pf(p.off_ge[l + 1]), sw, sh, dw, dh);
+                }
             }
 
             const int32_t top = p.L - 1;
@@ -3329,11 +4652,20 @@ FDIT_API int32_t fdit_edit_compose_seamless_f16(
             for (int32_t l = top - 1; l >= 0; --l) {
                 float* rc = (cur_slot == 0) ? tmp_r0 : tmp_r1;
                 float* rf = (cur_slot == 0) ? tmp_r1 : tmp_r0;
-                edit_pyr_collapse_step_kernel<<<grid2d(p.lw[l], p.lh[l]), b2, 0, stream>>>(
-                    pf(p.off_gb[l]), pf(p.off_ge[l]),
-                    pf(p.off_gb[l + 1]), pf(p.off_ge[l + 1]),
-                    rc, pf(p.off_gm[l]), rf,
-                    p.lw[l], p.lh[l], p.lw[l + 1], p.lh[l + 1]);
+                if (sol) {
+                    const dim3 gcs(static_cast<uint32_t>((p.lw[l] + 15) / 16), static_cast<uint32_t>((p.lh[l] + 7) / 8));
+                    edit_pyr_collapse_step_sol_kernel<<<gcs, dim3(16, 8), 0, stream>>>(
+                        pf(p.off_gb[l]), pf(p.off_ge[l]),
+                        pf(p.off_gb[l + 1]), pf(p.off_ge[l + 1]),
+                        rc, pf(p.off_gm[l]), rf,
+                        p.lw[l], p.lh[l], p.lw[l + 1], p.lh[l + 1]);
+                } else {
+                    edit_pyr_collapse_step_kernel<<<grid2d(p.lw[l], p.lh[l]), b2, 0, stream>>>(
+                        pf(p.off_gb[l]), pf(p.off_ge[l]),
+                        pf(p.off_gb[l + 1]), pf(p.off_ge[l + 1]),
+                        rc, pf(p.off_gm[l]), rf,
+                        p.lw[l], p.lh[l], p.lw[l + 1], p.lh[l + 1]);
+                }
                 cur_slot ^= 1;
             }
             rec_lin = (cur_slot == 0) ? tmp_r0 : tmp_r1;
@@ -3360,9 +4692,21 @@ FDIT_API int32_t fdit_edit_compose_seamless_f16(
         }
 
         /* Stage 5: Linear -> sRGB (if enabled) + STRICT 0-ULP bit-exact lock where mask <= 0.0f! */
-        edit_pyr_finalize_f16_kernel<<<g1_px, 256, 0, stream>>>(
-            static_cast<const uint16_t*>(base_rgb_f16), rec_lin, mask_f32,
-            static_cast<uint16_t*>(out_rgb_f16), px0, cfg.input_is_srgb);
+        if (sol) {
+            if (cfg.input_is_srgb != 0) {
+                edit_pyr_finalize_f16_sol_kernel<true><<<g1_px, 256, 0, stream>>>(
+                    static_cast<const uint16_t*>(base_rgb_f16), rec_lin, mask_f32,
+                    static_cast<uint16_t*>(out_rgb_f16), px0);
+            } else {
+                edit_pyr_finalize_f16_sol_kernel<false><<<g1_px, 256, 0, stream>>>(
+                    static_cast<const uint16_t*>(base_rgb_f16), rec_lin, mask_f32,
+                    static_cast<uint16_t*>(out_rgb_f16), px0);
+            }
+        } else {
+            edit_pyr_finalize_f16_kernel<<<g1_px, 256, 0, stream>>>(
+                static_cast<const uint16_t*>(base_rgb_f16), rec_lin, mask_f32,
+                static_cast<uint16_t*>(out_rgb_f16), px0, cfg.input_is_srgb);
+        }
 
         cudaError_t el = cudaGetLastError();
         if (out_metrics != nullptr) {
