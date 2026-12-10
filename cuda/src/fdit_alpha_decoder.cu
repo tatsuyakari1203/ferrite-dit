@@ -50,6 +50,22 @@
 #include <unordered_map>
 #include <vector>
 
+/* FD-W30f fused overlapped-halo SMEM MLFE level kernel: defined at file scope OUTSIDE the
+ * anonymous namespace below (static => zero new T symbols in nm -g --defined-only). */
+template <bool kOverhang, bool kFinalize, int32_t kIters>
+static __global__ void __launch_bounds__(256, 2) ad_mlfe_level_fused_kernel(
+    const uint2* __restrict__ I_cur,
+    const uint2* __restrict__ F_prev,
+    const uint2* __restrict__ B_prev,
+    uint2* F_cur,
+    uint2* B_cur,
+    const uint16_t* orig_rgba,
+    uint16_t* out_rgba,
+    uint16_t* __restrict__ out_bg_rgb,
+    int32_t w, int32_t h, int32_t pw, int32_t ph,
+    float reg_eps, float grad_w, float solid_thresh, float omega,
+    int32_t out_is_srgb);
+
 namespace {
 
 constexpr int32_t kMaxImgDim     = 32768;
@@ -329,9 +345,13 @@ static __device__ __forceinline__ float ad_clamp01(float x) {
     return fminf(fmaxf(x, 0.0f), 1.0f);
 }
 
-static __device__ __forceinline__ float ad_load_f16(const uint16_t* p) {
-    __half h; memcpy(&h, p, 2);
+static __device__ __forceinline__ float ad_load_f16_u(uint16_t u) {
+    __half h; memcpy(&h, &u, 2);
     return ad_clamp_f16(__half2float(h));
+}
+
+static __device__ __forceinline__ float ad_load_f16(const uint16_t* p) {
+    return ad_load_f16_u(*p);
 }
 
 static __device__ __forceinline__ uint16_t ad_store_f16(float x) {
@@ -1011,10 +1031,22 @@ __global__ void ad_mlfe_ingest_kernel(
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n_px; i += stride) {
         const int64_t o = i * 4LL;
-        float r = ad_clamp01(ad_load_f16(in_rgba + o + 0));
-        float g = ad_clamp01(ad_load_f16(in_rgba + o + 1));
-        float b = ad_clamp01(ad_load_f16(in_rgba + o + 2));
-        float a = ad_clamp01(ad_load_f16(in_rgba + o + 3));
+        /* FD-W30f: single LDG.64 fast path when the caller buffer is 8-byte aligned (the public
+         * API only guarantees 2-byte alignment, so guard with a 4x uint16_t fallback). */
+        uint16_t q0, q1, q2, q3;
+        if ((((uintptr_t)in_rgba & 7u) == 0u)) {
+            const uint2 raw = reinterpret_cast<const uint2*>(in_rgba)[i];
+            q0 = static_cast<uint16_t>(raw.x & 0xFFFFu);
+            q1 = static_cast<uint16_t>(raw.x >> 16);
+            q2 = static_cast<uint16_t>(raw.y & 0xFFFFu);
+            q3 = static_cast<uint16_t>(raw.y >> 16);
+        } else {
+            q0 = in_rgba[o + 0]; q1 = in_rgba[o + 1]; q2 = in_rgba[o + 2]; q3 = in_rgba[o + 3];
+        }
+        float r = ad_clamp01(ad_load_f16_u(q0));
+        float g = ad_clamp01(ad_load_f16_u(q1));
+        float b = ad_clamp01(ad_load_f16_u(q2));
+        float a = ad_clamp01(ad_load_f16_u(q3));
         if (in_is_srgb) {
             r = ad_srgb_to_linear(r);
             g = ad_srgb_to_linear(g);
@@ -1327,10 +1359,18 @@ __global__ void ad_mlfe_finalize_kernel(
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n_px; i += stride) {
         const int64_t o4 = i * 4LL;
-        const uint16_t u0 = orig_rgba[o4 + 0];
-        const uint16_t u1 = orig_rgba[o4 + 1];
-        const uint16_t u2 = orig_rgba[o4 + 2];
-        const uint16_t ua = orig_rgba[o4 + 3];
+        /* FD-W30f: single LDG.64 fast path when the caller buffer is 8-byte aligned (the public
+         * API only guarantees 2-byte alignment, so guard with a 4x uint16_t fallback). */
+        uint16_t u0, u1, u2, ua;
+        if ((((uintptr_t)orig_rgba & 7u) == 0u)) {
+            const uint2 raw = reinterpret_cast<const uint2*>(orig_rgba)[i];
+            u0 = static_cast<uint16_t>(raw.x & 0xFFFFu);
+            u1 = static_cast<uint16_t>(raw.x >> 16);
+            u2 = static_cast<uint16_t>(raw.y & 0xFFFFu);
+            ua = static_cast<uint16_t>(raw.y >> 16);
+        } else {
+            u0 = orig_rgba[o4 + 0]; u1 = orig_rgba[o4 + 1]; u2 = orig_rgba[o4 + 2]; ua = orig_rgba[o4 + 3];
+        }
         __half ha; memcpy(&ha, &ua, 2);
         const float a = ad_clamp01(__half2float(ha));
 
@@ -1374,6 +1414,7 @@ __global__ void ad_mlfe_finalize_kernel(
         }
     }
 }
+
 
 /* ============================================================================
  * Part 3: Exact Color Guided Filter (He et al. 2013, 3x3 RGB covariance)
@@ -2155,6 +2196,40 @@ static int32_t run_mlfe_impl(
             ptr_ranges_overlap(out_bg_rgb_f16_opt, bg_b, rgba_out_f16, rgba_b)) return -2;
     }
 
+    /* FD-W30f runtime opt-out: FDIT_ALPHA_MLFE_LEGACY=1 runs the untouched verbatim legacy
+     * upsample + per-parity RB-GS + finalize ladder. Pure host-side, never cached in a static
+     * bool so a single test process can switch via setenv/unsetenv (CUDA Graph safe). */
+    const char* mlfe_env = std::getenv("FDIT_ALPHA_MLFE_LEGACY");
+    const bool legacy = (mlfe_env != nullptr && mlfe_env[0] == '1');
+
+    /* Level-0 fused-finalize eligibility. IMPORTANT: level 0 uses
+     * n_it_0 = (max(width,height) <= cfg.small_size) ? cfg.n_small_iters : cfg.n_big_iters —
+     * cfg.small_size can be up to 256, so NEVER assume small_size == 32! */
+    bool fused_l0_finalize = false;
+    if (!legacy && nlv >= 2 && (width > kMlfeSmemCap || height > kMlfeSmemCap)) {
+        const int32_t n_it_0 = (std::max(width, height) <= cfg.small_size) ? cfg.n_small_iters : cfg.n_big_iters;
+        fused_l0_finalize = (n_it_0 == 1 || n_it_0 == 2);
+    }
+
+    /* Compact owned-workspace sizing: when level 0 fuses its finalize it NEVER touches F0/B0,
+     * so even levels k >= 2 only need F0/B0 sized for lv[2] (or 1x1 when nlv == 2). */
+    size_t alloc_need = need;
+    if (d_ws_opt == nullptr && fused_l0_finalize) {
+        size_t b0_raw = 0u, b0_full = 0u;
+        if (!safe_mul_sz(npx, sizeof(uint2), b0_raw) || !safe_align256_sz(b0_raw, b0_full)) return -2;
+        const int32_t cw = (nlv >= 3) ? lv[2].w : 1;
+        const int32_t ch = (nlv >= 3) ? lv[2].h : 1;
+        size_t bc_raw = 0u, b0_compact = 0u;
+        if (!safe_mul_sz(static_cast<size_t>(cw), static_cast<size_t>(ch), bc_raw) ||
+            !safe_mul_sz(bc_raw, sizeof(uint2), bc_raw) ||
+            !safe_align256_sz(bc_raw, b0_compact)) return -2;
+        const size_t delta = b0_full - b0_compact;
+        off_B0 -= delta;          /* F0 region shrinks by delta */
+        off_F1 -= 2u * delta;     /* B0 region also shrinks by delta -> F1/B1 shift by 2*delta */
+        off_B1 -= 2u * delta;
+        alloc_need = need - 2u * delta;
+    }
+
     DevBuf owned_ws;
     uint8_t* base = nullptr;
     if (d_ws_opt != nullptr) {
@@ -2166,7 +2241,7 @@ static int32_t run_mlfe_impl(
         }
         base = static_cast<uint8_t*>(d_ws_opt);
     } else {
-        if (owned_ws.alloc(need) != cudaSuccess) return -3;
+        if (owned_ws.alloc(alloc_need) != cudaSuccess) return -3;
         base = static_cast<uint8_t*>(owned_ws.ptr);
     }
     StreamSyncGuard sync_guard(stream);
@@ -2212,6 +2287,55 @@ static int32_t run_mlfe_impl(
             ad_mlfe_small_smem_kernel<kOverhang><<<1u, 256u, 0, stream>>>(
                 I_at(k), Fp, Bp, Fc, Bc, pw, ph, w, h, is_coarsest ? 0 : 1,
                 n_it, cfg.reg_eps, cfg.grad_weight, cfg.solid_thresh, cfg.sor_omega);
+        } else if (!legacy && !is_coarsest) {
+            /* FD-W30f fused overlapped-halo SMEM kernel: bilinear upsample + first
+             * min(n_it, 2) RB-GS iterations (+ inline finalize at level 0 when eligible)
+             * in ONE launch -> EXACT 0-BIT-DIFF vs the legacy ladder. */
+            const dim3 gf(static_cast<uint32_t>((w + 31) / 32), static_cast<uint32_t>((h + 15) / 16));
+            const bool do_fin = (k == 0 && fused_l0_finalize);
+            if (n_it >= 2) {
+                if (do_fin) {
+                    ad_mlfe_level_fused_kernel<kOverhang, true, 2><<<gf, 256, 0, stream>>>(
+                        I_at(k), Fp, Bp, Fc, Bc,
+                        static_cast<const uint16_t*>(rgba_in_f16),
+                        static_cast<uint16_t*>(rgba_out_f16),
+                        static_cast<uint16_t*>(out_bg_rgb_f16_opt),
+                        w, h, pw, ph,
+                        cfg.reg_eps, cfg.grad_weight, cfg.solid_thresh, cfg.sor_omega,
+                        cfg.input_is_srgb ? 1 : 0);
+                } else {
+                    ad_mlfe_level_fused_kernel<kOverhang, false, 2><<<gf, 256, 0, stream>>>(
+                        I_at(k), Fp, Bp, Fc, Bc,
+                        nullptr, nullptr, nullptr,
+                        w, h, pw, ph,
+                        cfg.reg_eps, cfg.grad_weight, cfg.solid_thresh, cfg.sor_omega, 0);
+                    const int32_t hw_half = (w + 1) / 2;
+                    const dim3 grb(static_cast<uint32_t>((hw_half + 31) / 32), static_cast<uint32_t>((h + 7) / 8));
+                    for (int32_t it = 2; it < n_it; ++it) {
+                        ad_mlfe_rb_step_kernel<0, kOverhang><<<grb, b32x8, 0, stream>>>(
+                            I_at(k), Fc, Bc, w, h, cfg.reg_eps, cfg.grad_weight, cfg.solid_thresh, cfg.sor_omega);
+                        ad_mlfe_rb_step_kernel<1, kOverhang><<<grb, b32x8, 0, stream>>>(
+                            I_at(k), Fc, Bc, w, h, cfg.reg_eps, cfg.grad_weight, cfg.solid_thresh, cfg.sor_omega);
+                    }
+                }
+            } else {
+                if (do_fin) {
+                    ad_mlfe_level_fused_kernel<kOverhang, true, 1><<<gf, 256, 0, stream>>>(
+                        I_at(k), Fp, Bp, Fc, Bc,
+                        static_cast<const uint16_t*>(rgba_in_f16),
+                        static_cast<uint16_t*>(rgba_out_f16),
+                        static_cast<uint16_t*>(out_bg_rgb_f16_opt),
+                        w, h, pw, ph,
+                        cfg.reg_eps, cfg.grad_weight, cfg.solid_thresh, cfg.sor_omega,
+                        cfg.input_is_srgb ? 1 : 0);
+                } else {
+                    ad_mlfe_level_fused_kernel<kOverhang, false, 1><<<gf, 256, 0, stream>>>(
+                        I_at(k), Fp, Bp, Fc, Bc,
+                        nullptr, nullptr, nullptr,
+                        w, h, pw, ph,
+                        cfg.reg_eps, cfg.grad_weight, cfg.solid_thresh, cfg.sor_omega, 0);
+                }
+            }
         } else {
             if (!is_coarsest) {
                 const dim3 gu(static_cast<uint32_t>((w + 31) / 32), static_cast<uint32_t>((h + 7) / 8));
@@ -2232,12 +2356,15 @@ static int32_t run_mlfe_impl(
         }
     }
 
-    /* 4. Finalize straight RGBA (0-ULP interior & alpha) + optional background B */
-    ad_mlfe_finalize_kernel<<<g1, 256, 0, stream>>>(
-        static_cast<const uint16_t*>(rgba_in_f16), F0, B0,
-        static_cast<uint16_t*>(rgba_out_f16),
-        static_cast<uint16_t*>(out_bg_rgb_f16_opt),
-        static_cast<int64_t>(npx), cfg.solid_thresh, cfg.input_is_srgb ? 1 : 0);
+    /* 4. Finalize straight RGBA (0-ULP interior & alpha) + optional background B
+     * (skipped when level 0 already fused its finalize into the SMEM kernel). */
+    if (!fused_l0_finalize) {
+        ad_mlfe_finalize_kernel<<<g1, 256, 0, stream>>>(
+            static_cast<const uint16_t*>(rgba_in_f16), F0, B0,
+            static_cast<uint16_t*>(rgba_out_f16),
+            static_cast<uint16_t*>(out_bg_rgb_f16_opt),
+            static_cast<int64_t>(npx), cfg.solid_thresh, cfg.input_is_srgb ? 1 : 0);
+    }
 
     if (cudaGetLastError() != cudaSuccess) return -10;
     if (d_ws_opt == nullptr) {
@@ -2249,6 +2376,220 @@ static int32_t run_mlfe_impl(
 }
 
 } /* anonymous namespace */
+
+/* ============================================================================
+ * FD-W30f: Exact 0-BIT-DIFF overlapped-halo SMEM multi-step fused MLFE level kernel.
+ * One CTA fuses bilinear upsample + 2*kIters red-black Gauss-Seidel half-steps +
+ * (optionally kFinalize) the full finalize ladder for a TX x TY core tile. Static
+ * SMEM holds packed half4 uint2 tiles so intermediate FP16 rounding is bit-for-bit
+ * identical to the legacy global F_cur/B_cur write-back ladder. The H_RAD = 2*kIters
+ * halo keeps the dependence cone of every core pixel inside the tile, and the
+ * onion-peel shrinking active box (margin m = step + 1) reproduces the exact legacy
+ * update order -> EXACT 0-BIT-DIFF vs the verbatim legacy ladder.
+ * ============================================================================ */
+template <bool kOverhang, bool kFinalize, int32_t kIters>
+static __global__ void __launch_bounds__(256, 2) ad_mlfe_level_fused_kernel(
+    const uint2* __restrict__ I_cur,
+    const uint2* __restrict__ F_prev,
+    const uint2* __restrict__ B_prev,
+    uint2* F_cur,
+    uint2* B_cur,
+    const uint16_t* orig_rgba,
+    uint16_t* out_rgba,
+    uint16_t* __restrict__ out_bg_rgb,
+    int32_t w, int32_t h, int32_t pw, int32_t ph,
+    float reg_eps, float grad_w, float solid_thresh, float omega,
+    int32_t out_is_srgb)
+{
+    constexpr int32_t H_RAD  = (kIters == 1) ? 2 : 4;
+    constexpr int32_t TX     = 32;
+    constexpr int32_t TY     = 16;
+    constexpr int32_t SW     = TX + 2 * H_RAD;   /* 36 (kIters=1) / 40 (kIters=2) */
+    constexpr int32_t SH     = TY + 2 * H_RAD;   /* 20 / 24 */
+    constexpr int32_t SW_PAD = SW + 1;           /* 37 / 41 padded stride */
+
+    __shared__ uint2 s_I[SH][SW_PAD];            /* 17,760 B total (kIters=1) */
+    __shared__ uint2 s_F[SH][SW_PAD];            /* 23,616 B total (kIters=2) */
+    __shared__ uint2 s_B[SH][SW_PAD];
+
+    const int32_t x0 = static_cast<int32_t>(blockIdx.x) * TX;
+    const int32_t y0 = static_cast<int32_t>(blockIdx.y) * TY;
+
+    /* Cooperative overlapped-halo tile load (all 256 threads). */
+    for (int32_t idx = static_cast<int32_t>(threadIdx.x); idx < SW * SH; idx += 256) {
+        const int32_t ly = idx / SW;
+        const int32_t lx = idx - ly * SW;
+        const int32_t gx = x0 - H_RAD + lx;
+        const int32_t gy = y0 - H_RAD + ly;
+        if (gx >= 0 && gx < w && gy >= 0 && gy < h) {
+            s_I[ly][lx] = __ldg(&I_cur[static_cast<int64_t>(gy) * w + gx]);
+            const float fx = ((static_cast<float>(gx) + 0.5f) * 0.5f) - 0.5f;
+            const float fy = ((static_cast<float>(gy) + 0.5f) * 0.5f) - 0.5f;
+            const float4 fv = ad_sample_bilinear_h4(F_prev, pw, ph, fx, fy);
+            const float4 bv = ad_sample_bilinear_h4(B_prev, pw, ph, fx, fy);
+            s_F[ly][lx] = ad_pack_h4(fv.x, fv.y, fv.z, 0.0f);
+            s_B[ly][lx] = ad_pack_h4(bv.x, bv.y, bv.z, 0.0f);
+        } else {
+            const uint2 z = make_uint2(0u, 0u);
+            s_I[ly][lx] = z; s_F[ly][lx] = z; s_B[ly][lx] = z;
+        }
+    }
+    __syncthreads();
+
+    /* 2*kIters red-black Gauss-Seidel half-steps with onion-peel shrinking active box:
+     * at half-step `step` the active box excludes `m = step + 1` pixels from every edge,
+     * so the core tile is updated last with fully-converged halo neighbors. Neighbor order
+     * (left, right, up, down) and global bounds checks mirror ad_mlfe_rb_step_kernel exactly. */
+    #pragma unroll
+    for (int32_t step = 0; step < 2 * kIters; ++step) {
+        const int32_t par = step & 1;
+        const int32_t m   = step + 1;
+        const int32_t aw  = SW - 2 * m;   /* always even: SW is even and 2*m is even */
+        const int32_t ah  = SH - 2 * m;
+        const int32_t ahw = aw >> 1;      /* exactly aw/2 active columns per row -> zero idle lanes */
+        for (int32_t idx = static_cast<int32_t>(threadIdx.x); idx < ah * ahw; idx += 256) {
+            const int32_t ly = m + idx / ahw;
+            const int32_t k  = idx - (idx / ahw) * ahw;
+            const int32_t gy = y0 - H_RAD + ly;
+            /* First active lx >= m: parity of lx so that ((x0 - H_RAD + lx) + gy) & 1 == par,
+             * then stride 2 across the row (RB half-steps update independent same-parity
+             * pixels, so iteration order within a step never changes the bits). */
+            const int32_t req = (par ^ ((x0 - H_RAD) & 1) ^ (gy & 1)) & 1;
+            int32_t lx = m + ((req ^ (m & 1)) & 1);
+            lx += 2 * k;
+            const int32_t gx = x0 - H_RAD + lx;
+            if (gx >= 0 && gx < w && gy >= 0 && gy < h) {
+                const float4 iv = ad_unpack_h4(s_I[ly][lx]);
+                const float a = iv.w;
+                float s = 0.f, sFr = 0.f, sFg = 0.f, sFb = 0.f, sBr = 0.f, sBg = 0.f, sBb = 0.f;
+                auto add_nb = [&](int32_t nlx, int32_t nly) {
+                    const float an = ad_unpack_h4(s_I[nly][nlx]).w;
+                    const float da = fmaf(grad_w, fabsf(a - an), reg_eps);
+                    const float4 fn = ad_unpack_h4(s_F[nly][nlx]);
+                    const float4 bn = ad_unpack_h4(s_B[nly][nlx]);
+                    s += da;
+                    sFr = fmaf(da, fn.x, sFr);
+                    sFg = fmaf(da, fn.y, sFg);
+                    sFb = fmaf(da, fn.z, sFb);
+                    sBr = fmaf(da, bn.x, sBr);
+                    sBg = fmaf(da, bn.y, sBg);
+                    sBb = fmaf(da, bn.z, sBb);
+                };
+                if (gx > 0)     add_nb(lx - 1, ly);
+                if (gx + 1 < w) add_nb(lx + 1, ly);
+                if (gy > 0)     add_nb(lx, ly - 1);
+                if (gy + 1 < h) add_nb(lx, ly + 1);
+                float cFr = 0.f, cFg = 0.f, cFb = 0.f, cBr = 0.f, cBg = 0.f, cBb = 0.f;
+                if (omega != 1.0f) {
+                    const float4 cf = ad_unpack_h4(s_F[ly][lx]);
+                    const float4 cb = ad_unpack_h4(s_B[ly][lx]);
+                    cFr = cf.x; cFg = cf.y; cFb = cf.z;
+                    cBr = cb.x; cBg = cb.y; cBb = cb.z;
+                }
+                float oFr, oFg, oFb, oBr, oBg, oBb;
+                ad_mlfe_solve_pixel<kOverhang>(
+                    iv.x, iv.y, iv.z, a,
+                    s, sFr, sFg, sFb, sBr, sBg, sBb,
+                    cFr, cFg, cFb, cBr, cBg, cBb,
+                    solid_thresh, omega, oFr, oFg, oFb, oBr, oBg, oBb);
+                s_F[ly][lx] = ad_pack_h4(oFr, oFg, oFb, 0.0f);
+                s_B[ly][lx] = ad_pack_h4(oBr, oBg, oBb, 0.0f);
+            }
+        }
+        __syncthreads();
+    }
+
+    /* Write-out of the TX x TY core tile (all 256 threads). */
+    for (int32_t idx = static_cast<int32_t>(threadIdx.x); idx < TX * TY; idx += 256) {
+        const int32_t cy = idx >> 5;
+        const int32_t cx = idx & 31;
+        const int32_t gx = x0 + cx;
+        const int32_t gy = y0 + cy;
+        if (gx < w && gy < h) {
+            const int32_t lx = cx + H_RAD;
+            const int32_t ly = cy + H_RAD;
+            const int64_t i  = static_cast<int64_t>(gy) * w + gx;
+            if constexpr (!kFinalize) {
+                /* 100% coalesced contiguous writes (identical bits to legacy F_cur/B_cur). */
+                F_cur[i] = s_F[ly][lx];
+                B_cur[i] = s_B[ly][lx];
+            } else {
+                /* Inline EXACT ad_mlfe_finalize_kernel logic for pixel i straight from SMEM.
+                 * NO __restrict__ on orig_rgba/out_rgba so in-place orig_rgba == out_rgba is
+                 * 100% safe and 0-bit-diff. */
+                const uint2 fu = s_F[ly][lx];
+                const uint2 bu = s_B[ly][lx];
+                const int64_t o4 = i * 4LL;
+                uint16_t u0, u1, u2, ua;
+                if ((((uintptr_t)orig_rgba & 7u) == 0u)) {
+                    const uint2 raw = reinterpret_cast<const uint2*>(orig_rgba)[i];
+                    u0 = static_cast<uint16_t>(raw.x & 0xFFFFu);
+                    u1 = static_cast<uint16_t>(raw.x >> 16);
+                    u2 = static_cast<uint16_t>(raw.y & 0xFFFFu);
+                    ua = static_cast<uint16_t>(raw.y >> 16);
+                } else {
+                    u0 = orig_rgba[o4 + 0]; u1 = orig_rgba[o4 + 1];
+                    u2 = orig_rgba[o4 + 2]; ua = orig_rgba[o4 + 3];
+                }
+                __half ha; memcpy(&ha, &ua, 2);
+                const float a = ad_clamp01(__half2float(ha));
+                if (a >= solid_thresh) {
+                    /* 0-ULP lossless solid interior passthrough. */
+                    if ((((uintptr_t)out_rgba & 7u) == 0u)) {
+                        uint2 raw;
+                        raw.x = static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16);
+                        raw.y = static_cast<uint32_t>(u2) | (static_cast<uint32_t>(ua) << 16);
+                        reinterpret_cast<uint2*>(out_rgba)[i] = raw;
+                    } else {
+                        out_rgba[o4 + 0] = u0; out_rgba[o4 + 1] = u1;
+                        out_rgba[o4 + 2] = u2; out_rgba[o4 + 3] = ua;
+                    }
+                } else {
+                    const float4 fv = ad_unpack_h4(fu);
+                    float r = ad_clamp01(fv.x), g = ad_clamp01(fv.y), b = ad_clamp01(fv.z);
+                    if (out_is_srgb) {
+                        r = ad_linear_to_srgb(r);
+                        g = ad_linear_to_srgb(g);
+                        b = ad_linear_to_srgb(b);
+                    }
+                    const uint16_t v0 = ad_store_f16(r);
+                    const uint16_t v1 = ad_store_f16(g);
+                    const uint16_t v2 = ad_store_f16(b);
+                    if ((((uintptr_t)out_rgba & 7u) == 0u)) {
+                        uint2 raw;
+                        raw.x = static_cast<uint32_t>(v0) | (static_cast<uint32_t>(v1) << 16);
+                        raw.y = static_cast<uint32_t>(v2) | (static_cast<uint32_t>(ua) << 16);
+                        reinterpret_cast<uint2*>(out_rgba)[i] = raw;
+                    } else {
+                        out_rgba[o4 + 0] = v0; out_rgba[o4 + 1] = v1;
+                        out_rgba[o4 + 2] = v2; out_rgba[o4 + 3] = ua;
+                    }
+                }
+                if (out_bg_rgb != nullptr) {
+                    const int64_t o3 = i * 3LL;
+                    if (a <= 1e-4f) {
+                        out_bg_rgb[o3 + 0] = u0;
+                        out_bg_rgb[o3 + 1] = u1;
+                        out_bg_rgb[o3 + 2] = u2;
+                    } else {
+                        const float4 bv = ad_unpack_h4(bu);
+                        float r = ad_clamp01(bv.x), g = ad_clamp01(bv.y), b = ad_clamp01(bv.z);
+                        if (out_is_srgb) {
+                            r = ad_linear_to_srgb(r);
+                            g = ad_linear_to_srgb(g);
+                            b = ad_linear_to_srgb(b);
+                        }
+                        out_bg_rgb[o3 + 0] = ad_store_f16(r);
+                        out_bg_rgb[o3 + 1] = ad_store_f16(g);
+                        out_bg_rgb[o3 + 2] = ad_store_f16(b);
+                    }
+                }
+            }
+        }
+    }
+    (void)F_cur; (void)B_cur;      /* unused when kFinalize */
+    (void)orig_rgba; (void)out_rgba; (void)out_bg_rgb; (void)out_is_srgb; /* unused when !kFinalize */
+}
 
 struct fdit_alpha_decoder {
     FditAlphaDecoderInfo info{};
