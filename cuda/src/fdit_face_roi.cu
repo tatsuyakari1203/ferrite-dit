@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <new>
 #include <string>
@@ -555,7 +556,27 @@ __global__ void bf_warp_norm_kernel(const float* __restrict__ rgb, int32_t W, in
 }
 
 /* ---- Oriented super-ellipse skin mask (constant-memory detections) ---- */
-__constant__ FditFaceDetection c_mask_dets[kMaxMaskDets];
+/* Host-precomputed compact per-face record for the tile-culled speed-of-light
+ * kernel (Wave FD-W32f). Legacy dets and SoL prep NEVER execute concurrently in
+ * one call, so ONE constant-memory union holds both layouts: max(68 B, 96 B) *
+ * 512 = 49,152 B <= 64 KiB, zero extra cmem, zero device alloc, CUDA-Graph
+ * capture safe (cudaMemcpyToSymbolAsync takes c_mask_mem at offset 0). */
+struct alignas(16) MaskFacePrep {
+    float cx, cy;                 /* face box center */
+    float cr, sr;                 /* roll cos/sin from the eye line */
+    float rx, ry;                 /* super-ellipse semi-axes (0.62*w, 0.78*h) */
+    float bx0, by0, bx1, by1;     /* conservative rotated AABB (1.10x semi-axes) */
+    float e0x, e0y, e1x, e1y;     /* eye landmark centers (kp0/kp1, kp2/kp3) */
+    float mx, my;                 /* mouth landmark center (kp6/kp7) */
+    float e_rx, e_ry;             /* eye cutout radii (0.20*w, 0.14*h) */
+    float m_rx, m_ry;             /* mouth cutout radii (0.24*w, 0.16*h) */
+    uint32_t cut_flags;           /* bit0 kp0/1 finite, bit1 kp2/3, bit2 kp6/7 */
+};
+
+static __constant__ union CMaskMem {
+    FditFaceDetection dets[kMaxMaskDets]; /* legacy layout */
+    MaskFacePrep prep[kMaxMaskDets];      /* speed-of-light layout */
+} c_mask_mem;
 
 constexpr float kFeather  = 0.25f;  /* smoothstep feather around the boundary */
 
@@ -576,7 +597,7 @@ __global__ void bf_mask_kernel(int32_t width, int32_t height, int32_t protect,
     const float fx = (float)x + 0.5f, fy = (float)y + 0.5f;
     float best = 0.0f;
     for (int32_t i = 0; i < count; ++i) {
-        const FditFaceDetection& d = c_mask_dets[i]; /* reference: no struct copy */
+        const FditFaceDetection& d = c_mask_mem.dets[i]; /* reference: no struct copy */
         const float w = d.x1 - d.x0, h = d.y1 - d.y0;
         if (!(w > 0.0f) || !(h > 0.0f)) continue;
         if (!isfinite(d.x0) || !isfinite(d.y0) || !isfinite(d.x1) || !isfinite(d.y1)) continue;
@@ -1073,6 +1094,84 @@ static cudaError_t launch_trunk_legacy(const FditFaceRoiDetector& det, float* cl
 
 } /* anonymous namespace */
 
+/* ---- Wave FD-W32f: dynamic per-call legacy opt-out (ZERO static caching:
+ * getenv is re-read on EVERY fdit_face_roi_render_mask_f32 call). ---- */
+static inline bool bf_mask_use_legacy() {
+    const char* e = std::getenv("FDIT_FACE_ROI_MASK_LEGACY");
+    return (e != nullptr && e[0] == '1' && e[1] == '\0');
+}
+
+/* Tile-culled speed-of-light super-ellipse mask kernel: 32x8 pixel tiles,
+ * Stage 0 global union-AABB early-out, Stage 1 cooperative shared-memory face
+ * culling, Stage 2 exact super-ellipse eval over the culled face list only.
+ * File-scope static __global__ OUTSIDE any anonymous namespace so nm -g keeps
+ * the exact same fdit_face_roi_* exported symbols. */
+static __global__ void bf_mask_sol_kernel(int32_t width, int32_t height, int32_t protect,
+                                          int32_t count, float u_x0, float u_y0,
+                                          float u_x1, float u_y1, float* __restrict__ mask) {
+    const int32_t x = blockIdx.x * 32 + threadIdx.x;
+    const int32_t y = blockIdx.y * 8 + threadIdx.y;
+    const bool inb = (x < width) && (y < height);
+    const size_t idx = (size_t)y * (size_t)width + (size_t)x; /* zero % / divisions */
+    const float tx0 = (float)(blockIdx.x * 32) + 0.5f;
+    const float tx1 = tx0 + 31.0f;
+    const float ty0 = (float)(blockIdx.y * 8) + 0.5f;
+    const float ty1 = ty0 + 7.0f;
+    /* Stage 0: global union AABB early-out (uniform per block: 0 barriers). */
+    if (tx1 < u_x0 || tx0 > u_x1 || ty1 < u_y0 || ty0 > u_y1) {
+        if (inb) mask[idx] = 0.0f;
+        return;
+    }
+    /* Stage 1: cooperative tile face culling into shared memory. */
+    __shared__ int16_t s_idx[kMaxMaskDets];
+    __shared__ int32_t s_cnt;
+    const int32_t tid = threadIdx.y * 32 + threadIdx.x; /* 0..255 */
+    if (tid == 0) s_cnt = 0;
+    __syncthreads();
+    for (int32_t i = tid; i < count; i += 256) {
+        const MaskFacePrep& d = c_mask_mem.prep[i];
+        if (!(d.bx1 < tx0 || d.bx0 > tx1 || d.by1 < ty0 || d.by0 > ty1)) {
+            s_idx[atomicAdd(&s_cnt, 1)] = static_cast<int16_t>(i);
+        }
+    }
+    __syncthreads();
+    const int32_t cnt = s_cnt;
+    if (cnt == 0) {
+        if (inb) mask[idx] = 0.0f;
+        return;
+    }
+    if (!inb) return;
+    /* Stage 2: exact super-ellipse eval over culled faces only. */
+    const float fx = (float)x + 0.5f, fy = (float)y + 0.5f;
+    float best = 0.0f;
+    for (int32_t k = 0; k < cnt; ++k) {
+        const MaskFacePrep& d = c_mask_mem.prep[s_idx[k]];
+        if (fx < d.bx0 || fx > d.bx1 || fy < d.by0 || fy > d.by1) continue;
+        const float dx = fx - d.cx, dy = fy - d.cy;
+        const float u = dx * d.cr + dy * d.sr;
+        const float v = -dx * d.sr + dy * d.cr;
+        const float un = fabsf(u / d.rx), vn = fabsf(v / d.ry);
+        const float m = un * un * sqrtf(un) + vn * vn * sqrtf(vn); /* x^2.5 without powf */
+        float alpha = bf_smoothstep(1.0f + kFeather, 1.0f - kFeather, m);
+        if (protect) {
+            /* Cutouts centered on the eye/mouth landmarks: pixel=(fx,fy), center=prep. */
+            float cut = 0.0f;
+            if (d.cut_flags & 1u)
+                cut = fmaxf(cut, bf_ellipse_cut(fx, fy, d.e0x, d.e0y, d.cr, d.sr,
+                                                d.e_rx, d.e_ry));
+            if (d.cut_flags & 2u)
+                cut = fmaxf(cut, bf_ellipse_cut(fx, fy, d.e1x, d.e1y, d.cr, d.sr,
+                                                d.e_rx, d.e_ry));
+            if (d.cut_flags & 4u)
+                cut = fmaxf(cut, bf_ellipse_cut(fx, fy, d.mx, d.my, d.cr, d.sr,
+                                                d.m_rx, d.m_ry));
+            alpha *= (1.0f - cut);
+        }
+        best = fmaxf(best, alpha);
+    }
+    mask[idx] = best;
+}
+
 extern "C" {
 
 FDIT_API int32_t fdit_face_roi_create(const char* safetensors_path,
@@ -1496,18 +1595,87 @@ FDIT_API int32_t fdit_face_roi_render_mask_f32(
     if (!d_mask_hw || width <= 0 || height <= 0 || count < 0) return FDIT_FACE_ROI_ERR_ARG;
     if (count > kMaxMaskDets) return FDIT_FACE_ROI_ERR_ARG;
     try {
-        const int32_t total = width * height;
+        const size_t total = (size_t)width * (size_t)height; /* never overflows int32 */
+        const int32_t prot = protect_eyes_lips ? 1 : 0;
+        /* Empty detection list: zero the mask identically for BOTH paths before
+         * any dets check, so (nullptr, 0, ...) never fails with ERR_ARG. */
         if (count == 0) {
-            cudaError_t e = cudaMemsetAsync(d_mask_hw, 0, (size_t)total * sizeof(float), stream);
+            cudaError_t e = cudaMemsetAsync(d_mask_hw, 0, total * sizeof(float), stream);
             return (e == cudaSuccess) ? FDIT_FACE_ROI_OK : FDIT_FACE_ROI_ERR_CUDA;
         }
+        if (bf_mask_use_legacy()) {
+            /* ---- Verbatim legacy path (kept reachable via env opt-out) ---- */
+            if (!dets) return FDIT_FACE_ROI_ERR_ARG;
+            cudaError_t e = cudaMemcpyToSymbolAsync(c_mask_mem, dets,
+                                                    (size_t)count * sizeof(FditFaceDetection), 0,
+                                                    cudaMemcpyHostToDevice, stream);
+            if (e != cudaSuccess) return FDIT_FACE_ROI_ERR_CUDA;
+            bf_mask_kernel<<<(int32_t)((total + 255) / 256), 256, 0, stream>>>(
+                width, height, prot, count, d_mask_hw);
+            e = cudaGetLastError();
+            return (e == cudaSuccess) ? FDIT_FACE_ROI_OK : FDIT_FACE_ROI_ERR_CUDA;
+        }
+        /* ---- Wave FD-W32f: host-precomputed compact prep + tile-culled SoL ---- */
         if (!dets) return FDIT_FACE_ROI_ERR_ARG;
-        cudaError_t e = cudaMemcpyToSymbolAsync(c_mask_dets, dets,
-                                                (size_t)count * sizeof(FditFaceDetection), 0,
+        MaskFacePrep prep[kMaxMaskDets]; /* stack scratch: 512 * 96 B = 48 KiB */
+        int32_t valid_count = 0;
+        float u_x0 = std::numeric_limits<float>::infinity();
+        float u_y0 = std::numeric_limits<float>::infinity();
+        float u_x1 = -std::numeric_limits<float>::infinity();
+        float u_y1 = -std::numeric_limits<float>::infinity();
+        for (int32_t i = 0; i < count; ++i) {
+            const FditFaceDetection& src = dets[i];
+            /* EXACT legacy validity guard. */
+            if (!std::isfinite(src.x0) || !std::isfinite(src.y0) ||
+                !std::isfinite(src.x1) || !std::isfinite(src.y1)) continue;
+            const float w = src.x1 - src.x0, h = src.y1 - src.y0;
+            if (!(w > 0.0f) || !(h > 0.0f)) continue;
+            MaskFacePrep& p = prep[valid_count++];
+            const float cx = 0.5f * (src.x0 + src.x1), cy = 0.5f * (src.y0 + src.y1);
+            p.cx = cx; p.cy = cy;
+            /* Roll from the eye line via normalized direction (no trig). */
+            float cr = 1.0f, sr = 0.0f;
+            if (std::isfinite(src.kp[0]) && std::isfinite(src.kp[1]) &&
+                std::isfinite(src.kp[2]) && std::isfinite(src.kp[3])) {
+                const float ex = src.kp[2] - src.kp[0], ey = src.kp[3] - src.kp[1];
+                if (ex != 0.0f || ey != 0.0f) {
+                    const float inv = 1.0f / std::sqrt(ex * ex + ey * ey);
+                    cr = ex * inv; sr = ey * inv;
+                }
+            }
+            p.cr = cr; p.sr = sr;
+            const float rx = 0.62f * w, ry = 0.78f * h;
+            p.rx = rx; p.ry = ry;
+            /* Conservative rotated AABB: 1.25^0.4 = 1.09336 < 1.10 -> zero false rejects. */
+            const float ex_u = 1.10f * rx, ex_v = 1.10f * ry;
+            const float hx = fabsf(cr) * ex_u + fabsf(sr) * ex_v;
+            const float hy = fabsf(sr) * ex_u + fabsf(cr) * ex_v;
+            p.bx0 = cx - hx; p.bx1 = cx + hx;
+            p.by0 = cy - hy; p.by1 = cy + hy;
+            u_x0 = fminf(u_x0, p.bx0); u_x1 = fmaxf(u_x1, p.bx1);
+            u_y0 = fminf(u_y0, p.by0); u_y1 = fmaxf(u_y1, p.by1);
+            /* Cutout centers/radii mirroring the legacy protect branch exactly. */
+            p.e_rx = 0.20f * w; p.e_ry = 0.14f * h;
+            p.m_rx = 0.24f * w; p.m_ry = 0.16f * h;
+            p.e0x = src.kp[0]; p.e0y = src.kp[1];
+            p.e1x = src.kp[2]; p.e1y = src.kp[3];
+            p.mx = src.kp[6];  p.my = src.kp[7];
+            uint32_t flags = 0;
+            if (std::isfinite(src.kp[0]) && std::isfinite(src.kp[1])) flags |= 1u;
+            if (std::isfinite(src.kp[2]) && std::isfinite(src.kp[3])) flags |= 2u;
+            if (std::isfinite(src.kp[6]) && std::isfinite(src.kp[7])) flags |= 4u;
+            p.cut_flags = flags;
+        }
+        if (valid_count == 0) {
+            cudaError_t e = cudaMemsetAsync(d_mask_hw, 0, total * sizeof(float), stream);
+            return (e == cudaSuccess) ? FDIT_FACE_ROI_OK : FDIT_FACE_ROI_ERR_CUDA;
+        }
+        cudaError_t e = cudaMemcpyToSymbolAsync(c_mask_mem, prep,
+                                                (size_t)valid_count * sizeof(MaskFacePrep), 0,
                                                 cudaMemcpyHostToDevice, stream);
         if (e != cudaSuccess) return FDIT_FACE_ROI_ERR_CUDA;
-        bf_mask_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-            width, height, protect_eyes_lips ? 1 : 0, count, d_mask_hw);
+        bf_mask_sol_kernel<<<dim3((width + 31) / 32, (height + 7) / 8), dim3(32, 8), 0, stream>>>(
+            width, height, prot, valid_count, u_x0, u_y0, u_x1, u_y1, d_mask_hw);
         e = cudaGetLastError();
         return (e == cudaSuccess) ? FDIT_FACE_ROI_OK : FDIT_FACE_ROI_ERR_CUDA;
     } catch (...) {
