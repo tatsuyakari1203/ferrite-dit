@@ -36,6 +36,7 @@
 #define FD_SB_VCHUNK     512                 /* vertical sliding-window chunk length (rows/block-chunk):
                                               * amortizes the O(2R+1) seed taps over far more output rows
                                               * than FD_SB_CHUNK would at the broad radii. */
+#define FD_SB_VSTRIP     64                  /* SoL fast-path Gaussian-V strip height (rows per tile) */
 #define FD_SB_RG_CAP     48                  /* UHF Gaussian radius cap (sig capped at 16 -> rg <= 48) */
 #define FD_SB_NPLANES    24                  /* L0,A0,B0,VAR,LS,GH,HU,HU2,HS,HSP,HS2,HSP2,CA,CB,HA,HB,MAM..MBCB */
 #define FD_SB_PI         3.14159265358979f
@@ -237,6 +238,85 @@ fd_sb_k_gauss_v(const float* __restrict__ in, float* __restrict__ out,
             acc += s_w[d + rg] * in[(size_t)cy * (size_t)W + (size_t)x];
         }
         out[p] = acc * inv_sw;
+    }
+}
+
+/* SMEM-staged Gaussian H pass (Wave FD-W30d SoL fast path): block-cooperative grid-stride over
+ * (row, x0) tiles; the replicate-clamped taps [x0-rg, x0+FD_SB_BLOCK-1+rg] are staged ONCE into
+ * static SMEM with coalesced global loads (each tap staged exactly once), then every column lane
+ * sums its own ascending-order window straight from SMEM — zero p / W or p % W integer division,
+ * zero global re-reads. The FP accumulation order mirrors fd_sb_k_gauss_h tap-for-tap -> 0-BIT-DIFF.
+ * Static SMEM total: s_w[97] + s_row[352] floats = 1,796 B. */
+static __global__ void __launch_bounds__(FD_SB_BLOCK)
+fd_sb_k_gauss_h_smem(const float* __restrict__ in, float* __restrict__ out,
+                     int W, int H, int rg, float sig2inv, float inv_sw) {
+    __shared__ float s_w[2 * FD_SB_RG_CAP + 1];
+    __shared__ float s_row[FD_SB_BLOCK + 2 * FD_SB_RG_CAP];
+    const int n = 2 * rg + 1;
+    for (int i = threadIdx.x; i < n; i += FD_SB_BLOCK) {
+        const float d = (float)(i - rg);
+        s_w[i] = expf(-(d * d) * sig2inv);
+    }
+    const int nchunks = (W + FD_SB_BLOCK - 1) / FD_SB_BLOCK;
+    const size_t total_blocks = (size_t)H * (size_t)nchunks;
+    const int sweep = FD_SB_BLOCK + 2 * rg;
+
+    for (size_t bt = blockIdx.x; bt < total_blocks; bt += gridDim.x) {
+        const int row = (int)(bt / (size_t)nchunks);
+        const int x0  = (int)(bt % (size_t)nchunks) * FD_SB_BLOCK;
+        const float* srow_in = in + (size_t)row * (size_t)W;
+        float* orow = out + (size_t)row * (size_t)W;
+
+        for (int i = threadIdx.x; i < sweep; i += FD_SB_BLOCK) {
+            int g = x0 - rg + i; g = g < 0 ? 0 : (g >= W ? W - 1 : g);
+            s_row[i] = srow_in[g];
+        }
+        __syncthreads();
+
+        const int x = x0 + threadIdx.x;
+        if (x < W) {
+            float acc = 0.0f;
+            for (int d = -rg; d <= rg; ++d) acc += s_w[d + rg] * s_row[threadIdx.x + rg + d];
+            orow[x] = acc * inv_sw;
+        }
+        __syncthreads();                            /* safe before the next tile re-stages SMEM */
+    }
+}
+
+/* Coalesced strip Gaussian V pass (Wave FD-W30d SoL fast path): block-cooperative (cb, rc) tiles of
+ * 256 column lanes x FD_SB_VSTRIP rows; each thread owns ONE column gx so every per-row tap load is
+ * warp-coalesced and there is ZERO p / W or p % W integer division anywhere. The direct ascending-
+ * order per-row window sum mirrors fd_sb_k_gauss_v tap-for-tap -> 0-BIT-DIFF. */
+static __global__ void __launch_bounds__(FD_SB_BLOCK)
+fd_sb_k_gauss_v_fast(const float* __restrict__ in, float* __restrict__ out,
+                     int W, int H, int rg, float sig2inv, float inv_sw) {
+    __shared__ float s_w[2 * FD_SB_RG_CAP + 1];
+    const int n = 2 * rg + 1;
+    for (int i = threadIdx.x; i < n; i += FD_SB_BLOCK) {
+        const float d = (float)(i - rg);
+        s_w[i] = expf(-(d * d) * sig2inv);
+    }
+    __syncthreads();
+
+    const int ncb = (W + FD_SB_BLOCK - 1) / FD_SB_BLOCK;
+    const int nrc = (H + FD_SB_VSTRIP - 1) / FD_SB_VSTRIP;
+    const size_t total_blocks = (size_t)ncb * (size_t)nrc;
+
+    for (size_t bt = blockIdx.x; bt < total_blocks; bt += gridDim.x) {
+        const int cb = (int)(bt / (size_t)nrc);
+        const int rc = (int)(bt % (size_t)nrc);
+        const int gx = cb * FD_SB_BLOCK + threadIdx.x;
+        if (gx >= W) continue;
+        const int y0 = rc * FD_SB_VSTRIP;
+        const int ye = y0 + FD_SB_VSTRIP < H ? y0 + FD_SB_VSTRIP : H;
+        for (int y = y0; y < ye; ++y) {
+            float acc = 0.0f;
+            for (int d = -rg; d <= rg; ++d) {
+                int cy = y + d; cy = cy < 0 ? 0 : (cy >= H ? H - 1 : cy);
+                acc += s_w[d + rg] * in[(size_t)cy * (size_t)W + (size_t)gx];
+            }
+            out[(size_t)y * (size_t)W + (size_t)gx] = acc * inv_sw;
+        }
     }
 }
 
@@ -444,6 +524,38 @@ fd_sb_k_downsample(const float* __restrict__ gi, const float* __restrict__ gp,
         }
         iq[p] = si * inv16;
         ip[p] = sp * inv16;
+    }
+}
+
+/* Single-pass 3-plane 4x4 downsample (Wave FD-W30d SoL fast path): reads pLS/pA0/pB0 ONCE instead
+ * of three separate fd_sb_k_downsample launches, writing qLS/qA0/qB0 with the identical ascending
+ * dy=0..3, dx=0..3 replicate-clamped accumulation order and inv16 scaling as fd_sb_k_downsample
+ * per plane -> 0-BIT-DIFF. */
+static __global__ void __launch_bounds__(FD_SB_BLOCK)
+fd_sb_k_downsample3(const float* __restrict__ pLS, const float* __restrict__ pA0,
+                    const float* __restrict__ pB0, float* __restrict__ qLS,
+                    float* __restrict__ qA0, float* __restrict__ qB0,
+                    int W, int H, int qw, int qh) {
+    const size_t total = (size_t)qw * (size_t)qh;
+    const float inv16 = 1.0f / 16.0f;
+    for (size_t p = (size_t)blockIdx.x * blockDim.x + threadIdx.x; p < total;
+         p += (size_t)gridDim.x * blockDim.x) {
+        const int j = (int)(p % (size_t)qw);
+        const int i = (int)(p / (size_t)qw);
+        float sl = 0.0f, sa = 0.0f, sb = 0.0f;
+        for (int dy = 0; dy < 4; ++dy) {
+            int yy = 4 * i + dy; yy = yy < 0 ? 0 : (yy >= H ? H - 1 : yy);
+            const size_t rowo = (size_t)yy * (size_t)W;
+            for (int dx = 0; dx < 4; ++dx) {
+                int xx = 4 * j + dx; xx = xx < 0 ? 0 : (xx >= W ? W - 1 : xx);
+                sl += pLS[rowo + (size_t)xx];
+                sa += pA0[rowo + (size_t)xx];
+                sb += pB0[rowo + (size_t)xx];
+            }
+        }
+        qLS[p] = sl * inv16;
+        qA0[p] = sa * inv16;
+        qB0[p] = sb * inv16;
     }
 }
 
@@ -663,6 +775,184 @@ fd_sb_k_final(const float* src, const float* __restrict__ var_p, const float* __
     }
 }
 
+/* Bilinear fetch of ONE quarter-res coefficient plane at precomputed tile coordinates — the EXACT
+ * FP expression order of fd_sb_k_upsample lines 474-479 so direct quarter-res sampling inside
+ * fd_sb_k_final_q is 0-BIT-DIFF vs the legacy upsample-then-read chain. */
+static __device__ __forceinline__ float fd_sb_bilerp(const float* __restrict__ q,
+                                                     int qw, int x0, int y0, int x1, int y1,
+                                                     float wx, float wy) {
+    const size_t r0 = (size_t)y0 * (size_t)qw, r1 = (size_t)y1 * (size_t)qw;
+    const float a00 = q[r0 + (size_t)x0], a01 = q[r0 + (size_t)x1];
+    const float a10 = q[r1 + (size_t)x0], a11 = q[r1 + (size_t)x1];
+    return ((a00 * (1.0f - wx) + a01 * wx) * (1.0f - wy) + (a10 * (1.0f - wx) + a11 * wx) * wy);
+}
+
+/* Direct quarter-res reconstruct (Wave FD-W30d SoL fast path): receives the EIGHT quarter-res He
+ * coefficient planes and bilinearly samples them per pixel with the EXACT FP expression order of
+ * fd_sb_k_upsample, eliminating ALL four full-res fd_sb_k_upsample kernels (-1.66 GB DRAM @26MP).
+ * Block-cooperative (row, x-chunk) tiles -> ZERO per-pixel p / W or p % W integer division. NO
+ * __restrict__ on src/dst: in-place d_dst == d_src aliasing is contractually allowed. When
+ * w_skin == 0.0f every quarter-res fetch is skipped bit-exactly (the w_skin*dL_lift term vanishes
+ * and k_even == 0 leaves a_out == A0 / b_out == B0). Everything else mirrors fd_sb_k_final
+ * instruction-for-instruction -> 0-BIT-DIFF. */
+static __global__ void __launch_bounds__(FD_SB_BLOCK)
+fd_sb_k_final_q(const float* src, const float* __restrict__ var_p, const float* __restrict__ ls_p,
+                const float* __restrict__ qmam_p, const float* __restrict__ qmbm_p,
+                const float* __restrict__ qmab_p, const float* __restrict__ qmbb_p,
+                const float* __restrict__ qmaca_p, const float* __restrict__ qmbca_p,
+                const float* __restrict__ qmacb_p, const float* __restrict__ qmbcb_p,
+                const float* __restrict__ prot, const float* __restrict__ chain, float* dst,
+                int W, int H, int qw, int qh,
+                float luma_lift_strength, float chroma_even_strength, float max_dl_lift,
+                float edge_var_lo, float edge_var_hi, float max_lin, float opacity,
+                int is_angel_tan, int is_linear) {
+    const int nchunks = (W + FD_SB_BLOCK - 1) / FD_SB_BLOCK;
+    const size_t total_blocks = (size_t)H * (size_t)nchunks;
+    const float qwf = (float)(qw - 1), qhf = (float)(qh - 1);
+
+    for (size_t bt = blockIdx.x; bt < total_blocks; bt += gridDim.x) {
+        const int row = (int)(bt / (size_t)nchunks);
+        const int x = (int)(bt % (size_t)nchunks) * FD_SB_BLOCK + threadIdx.x;
+        if (x >= W) continue;
+        const size_t p = (size_t)row * (size_t)W + (size_t)x;
+        const size_t b3 = p * 3u;
+
+        /* Sanitized source channels (display domain reference for the opacity blend). Raw bits are
+         * captured NOW so the chain shield can bit-copy them even when dst aliases src in place. */
+        uint32_t raw_r, raw_g, raw_b;
+        memcpy(&raw_r, src + b3 + 0, sizeof(uint32_t));
+        memcpy(&raw_g, src + b3 + 1, sizeof(uint32_t));
+        memcpy(&raw_b, src + b3 + 2, sizeof(uint32_t));
+
+        const float sr = fd_sb_clamp01(src[b3 + 0]);
+        const float sg = fd_sb_clamp01(src[b3 + 1]);
+        const float sb = fd_sb_clamp01(src[b3 + 2]);
+        const float lr = is_linear ? sr : fd_sb_srgb_to_linear(sr);
+        const float lg = is_linear ? sg : fd_sb_srgb_to_linear(sg);
+        const float lb = is_linear ? sb : fd_sb_srgb_to_linear(sb);
+
+        float L0, A0, B0;
+        fd_sb_oklab_fwd(lr, lg, lb, L0, A0, B0);
+
+        const float Ls  = ls_p[p];
+        const float Hu  = L0 - Ls;                        /* exact UHF DSLR pore residual */
+
+        /* Continuous optical skin probability — ZERO hard segmentation mask. */
+        const float C0 = hypotf(A0, B0);
+        const float h_deg = fmodf(atan2f(B0, A0) * (180.0f / FD_SB_PI) + 360.0f, 360.0f);
+        float p_skin;
+        if (is_angel_tan) {
+            p_skin = fd_sb_sstep(20.0f, 32.0f, h_deg) * (1.0f - fd_sb_sstep(68.0f, 82.0f, h_deg))
+                   * fd_sb_sstep(0.024f, 0.044f, C0)   * (1.0f - fd_sb_sstep(0.155f, 0.195f, C0))
+                   * fd_sb_sstep(0.24f, 0.36f, L0)     * (1.0f - fd_sb_sstep(0.83f, 0.91f, L0));
+        } else {
+            p_skin = fd_sb_sstep(16.0f, 28.0f, h_deg) * (1.0f - fd_sb_sstep(66.0f, 80.0f, h_deg))
+                   * fd_sb_sstep(0.015f, 0.032f, C0)   * (1.0f - fd_sb_sstep(0.140f, 0.185f, C0))
+                   * fd_sb_sstep(0.26f, 0.38f, L0)     * (1.0f - fd_sb_sstep(0.86f, 0.94f, L0));
+        }
+
+        /* Edge guard from the local box variance of L0 + protect-mask attenuation. */
+        const float var_L = var_p[p];
+        const float edge_guard = 1.0f - fd_sb_sstep(edge_var_lo, edge_var_hi, var_L);
+        float pc = 0.0f;
+        if (prot != nullptr) {
+            float pv = prot[p];
+            if (!isfinite(pv)) pv = 0.0f; else if (pv < 0.0f) pv = 0.0f; else if (pv > 1.0f) pv = 1.0f;
+            pc = pv;
+        }
+        float w_skin = p_skin * (1.0f - pc) * edge_guard;
+        w_skin = w_skin < 0.0f ? 0.0f : (w_skin > 1.0f ? 1.0f : w_skin);
+
+        float L_out, a_out, b_out;
+        if (w_skin == 0.0f) {
+            /* Bit-exact skip: the w_skin*dL_lift term contributes nothing and k_even == 0 leaves
+             * A0/B0 untouched — all EIGHT quarter-res bilinear fetches are skipped entirely. */
+            L_out = Ls + Hu;
+            L_out = L_out < 0.0f ? 0.0f : (L_out > 1.0f ? 1.0f : L_out);
+            a_out = A0;
+            b_out = B0;
+        } else {
+            /* Bilinear tile coordinates — EXACT FP expression order of fd_sb_k_upsample lines
+             * 465-472; computed ONCE per pixel and shared by all eight plane fetches. */
+            float qxf = ((float)x + 0.5f) * 0.25f - 0.5f;
+            float qyf = ((float)row + 0.5f) * 0.25f - 0.5f;
+            if (!(qxf > 0.0f)) qxf = 0.0f; else if (qxf > qwf) qxf = qwf;   /* NaN-safe clamp */
+            if (!(qyf > 0.0f)) qyf = 0.0f; else if (qyf > qhf) qyf = qhf;
+            const int x0 = (int)qxf, y0 = (int)qyf;
+            const float wx = qxf - (float)x0, wy = qyf - (float)y0;
+            const int x1 = x0 + 1 < qw ? x0 + 1 : qw - 1;
+            const int y1 = y0 + 1 < qh ? y0 + 1 : qh - 1;
+
+            const float mam  = fd_sb_bilerp(qmam_p,  qw, x0, y0, x1, y1, wx, wy);
+            const float mbm  = fd_sb_bilerp(qmbm_p,  qw, x0, y0, x1, y1, wx, wy);
+            const float mab  = fd_sb_bilerp(qmab_p,  qw, x0, y0, x1, y1, wx, wy);
+            const float mbb  = fd_sb_bilerp(qmbb_p,  qw, x0, y0, x1, y1, wx, wy);
+            const float maca = fd_sb_bilerp(qmaca_p, qw, x0, y0, x1, y1, wx, wy);
+            const float mbca = fd_sb_bilerp(qmbca_p, qw, x0, y0, x1, y1, wx, wy);
+            const float macb = fd_sb_bilerp(qmacb_p, qw, x0, y0, x1, y1, wx, wy);
+            const float mbcb = fd_sb_bilerp(qmbcb_p, qw, x0, y0, x1, y1, wx, wy);
+
+            /* Dual-scale macro layer + sunken-blotch-only lift + UHF pore re-addition. */
+            const float L_macro = 0.45f * (mam * Ls + mbm) + 0.55f * (mab * Ls + mbb);
+            const float dip = fmaxf(0.0f, L_macro - Ls);
+            const float dL_lift = fminf(max_dl_lift, luma_lift_strength * dip * fd_sb_sstep(0.002f, 0.016f, dip));
+            L_out = Ls + w_skin * dL_lift + Hu;
+            L_out = L_out < 0.0f ? 0.0f : (L_out > 1.0f ? 1.0f : L_out);
+
+            /* Guided meso-chroma evening (+ angel-tan cool shift). */
+            const float a_mac = maca * Ls + mbca;
+            const float b_mac = macb * Ls + mbcb;
+            const float k_even = chroma_even_strength * w_skin;
+            a_out = A0 + k_even * (a_mac - A0);
+            b_out = B0 + k_even * (b_mac - B0);
+            if (is_angel_tan) {
+                const float C_cur = hypotf(a_out, b_out);
+                const float cool = fd_sb_sstep(0.052f, 0.020f, a_out) * fd_sb_sstep(0.022f, 0.055f, C_cur);
+                a_out += 0.0110f * w_skin * cool;
+                b_out += 0.0125f * w_skin * cool;
+            }
+        }
+
+        /* Hoisted fixed-L chroma bisection: largest chroma scale s in [0,1] keeping every reconstructed
+         * linear channel inside [0, max_lin] (s == 0 degenerates to exact gray, essentially always valid). */
+        float s_chroma;
+        if (fd_sb_gamut_ok(L_out, a_out, b_out, max_lin)) {
+            s_chroma = 1.0f;
+        } else {
+            float lo = 0.0f, hi = 1.0f;
+            for (int i = 0; i < 18; ++i) {                  /* fixed-L: tol == 2^-18 ~ 3.8e-6 */
+                const float mid = 0.5f * (lo + hi);
+                if (fd_sb_gamut_ok(L_out, mid * a_out, mid * b_out, max_lin)) lo = mid; else hi = mid;
+            }
+            s_chroma = lo;
+        }
+
+        float vr, vg, vb;
+        fd_sb_oklab_inv(L_out, s_chroma * a_out, s_chroma * b_out, vr, vg, vb);
+
+        /* Post-bisection safety clamp -> optional sRGB re-encode -> display-domain opacity blend. */
+        vr = vr < 0.0f ? 0.0f : (vr > max_lin ? max_lin : vr);
+        vg = vg < 0.0f ? 0.0f : (vg > max_lin ? max_lin : vg);
+        vb = vb < 0.0f ? 0.0f : (vb > max_lin ? max_lin : vb);
+        if (!is_linear) {
+            vr = fd_sb_linear_to_srgb(vr);
+            vg = fd_sb_linear_to_srgb(vg);
+            vb = fd_sb_linear_to_srgb(vb);
+        }
+        const float inv_op = 1.0f - opacity;
+        dst[b3 + 0] = sr * inv_op + vr * opacity;
+        dst[b3 + 1] = sg * inv_op + vg * opacity;
+        dst[b3 + 2] = sb * inv_op + vb * opacity;
+
+        /* Exact 0-ULP chain shield: raw uint32_t bit copy of the source pixel wherever chain > 0.15f. */
+        if (chain != nullptr && chain[p] > 0.15f) {
+            memcpy(dst + b3 + 0, &raw_r, sizeof(uint32_t));
+            memcpy(dst + b3 + 1, &raw_g, sizeof(uint32_t));
+            memcpy(dst + b3 + 2, &raw_b, sizeof(uint32_t));
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Host side: alloc-once mutex-guarded scratch pool (raw pointers only — no C++ dtors). */
 /* ------------------------------------------------------------------ */
@@ -832,34 +1122,6 @@ FDIT_API int fdit_skin_blotch_v8_apply_rgb_f32(
     std::lock_guard<std::mutex> sb_lock(g_sb_scratch_mu);
 
     const size_t plane_bytes = ((size_t)px * sizeof(float) + 255u) & ~(size_t)255u;
-    float* ws = fd_sb_acquire_scratch((size_t)FD_SB_NPLANES * plane_bytes);   /* realloc sync only here */
-    if (ws == nullptr) return -3;
-
-    const size_t pf = plane_bytes / sizeof(float);        /* floats per plane slot */
-    float* pL0   = ws;                                   /* L0      : decoded OKLab L          */
-    float* pA0   = ws + pf;                              /* A0      : decoded OKLab a          */
-    float* pB0   = ws + 2u * pf;                         /* B0      : decoded OKLab b          */
-    float* pVAR  = ws + 3u * pf;                         /* VAR     : local variance of L0     */
-    float* pLS   = ws + 4u * pf;                         /* LS      : Gaussian-smoothed L0     */
-    float* pGH   = ws + 5u * pf;                         /* GH      : Gaussian h-pass temp     */
-    float* pHU   = ws + 6u * pf;                         /* HU      : horizontal box mean temp */
-    float* pHU2  = ws + 7u * pf;                         /* HU2     : horizontal box mean temp */
-    float* pHS   = ws + 8u * pf;                         /* HS      : r_broad h-mean of a0          */
-    float* pHSP  = ws + 9u * pf;                         /* HSP     : r_broad h-mean of L_smooth*a0  */
-    float* pHS2  = ws + 10u * pf;                        /* HS2     : r_broad h-mean of b0          */
-    float* pHSP2 = ws + 11u * pf;                        /* HSP2    : r_broad h-mean of L_smooth*b0  */
-    float* pCA   = ws + 12u * pf;                        /* CA/CB   : He coefficient planes (temp)   */
-    float* pCB   = ws + 13u * pf;
-    float* pHA   = ws + 14u * pf;                        /* HA/HB   : box_h of coefficient planes   */
-    float* pHB   = ws + 15u * pf;
-    float* pMAM  = ws + 16u * pf;                        /* MAM/MBM : mid guided coeff means   */
-    float* pMBM  = ws + 17u * pf;
-    float* pMAB  = ws + 18u * pf;                        /* MAB/MBB : broad guided coeff means */
-    float* pMBB  = ws + 19u * pf;
-    float* pMACA = ws + 20u * pf;                        /* MACA/MBCA/MACB/MBCB : chroma coeff means */
-    float* pMBCA = ws + 21u * pf;
-    float* pMACB = ws + 22u * pf;
-    float* pMBCB = ws + 23u * pf;
 
     /* ---- derived radii / Gaussian parameters (contract formulas, FP32 on host) ---- */
     const int mn = width < height ? width : height;
@@ -886,14 +1148,100 @@ FDIT_API int fdit_skin_blotch_v8_apply_rgb_f32(
     int r_mid   = (int)lroundf(cfg->r_mid_4k * s_res);   if (r_mid   < 4) r_mid   = 4;
     int r_broad = (int)lroundf(cfg->r_broad_4k * s_res); if (r_broad < 8) r_broad = 8;
 
+    /* ---- Wave FD-W30d SoL fast-path gate: runtime opt-out env OR small-frame/small-radius fallback
+     * keeps the EXACT legacy 24-plane path untouched; otherwise the compact 7-full + 19-quarter
+     * layout runs the 5-pillar speed-of-light pipeline (bitwise identical to legacy). ---- */
+    const char* sb_legacy_env = getenv("FDIT_SKIN_BLOTCH_LEGACY");
+    const bool sb_legacy_on = sb_legacy_env != nullptr && strcmp(sb_legacy_env, "1") == 0;
+    const bool sb_sol_fast = !sb_legacy_on && mn >= 256 && r_mid >= 16 && r_broad >= 16;
+
+    const int qw = width / 4, qh = height / 4;          /* quarter-res grid dims (fast path only) */
+    const int rq_mid = r_mid / 4, rq_broad = r_broad / 4;
+    const size_t qplane_bytes = ((size_t)qw * (size_t)qh * sizeof(float) + 255u) & ~(size_t)255u;
+
     const size_t tiles_hx = (size_t)((width + FD_SB_CHUNK - 1) / FD_SB_CHUNK) * (size_t)height;
     const size_t tiles_vx = (size_t)((width + FD_SB_BLOCK - 1) / FD_SB_BLOCK)
                                * (size_t)((height + FD_SB_VCHUNK - 1) / FD_SB_VCHUNK);
+    const size_t tiles_hx_q = (size_t)((qw + FD_SB_CHUNK - 1) / FD_SB_CHUNK) * (size_t)qh;
+    const size_t tiles_vx_q = (size_t)((qw + FD_SB_BLOCK - 1) / FD_SB_BLOCK)
+                                 * (size_t)((qh + FD_SB_VCHUNK - 1) / FD_SB_VCHUNK);
 
     /* Dynamic SMEM for the block-cooperative horizontal kernels: [2][FD_SB_BLOCK + 2R] staged taps. */
     const size_t smem_varh   = 2u * ((size_t)FD_SB_BLOCK + 2u * (size_t)r_var)   * sizeof(float);
     const size_t smem_midh   = 2u * ((size_t)FD_SB_BLOCK + 2u * (size_t)r_mid)   * sizeof(float);
     const size_t smem_broadh = 2u * ((size_t)FD_SB_BLOCK + 2u * (size_t)r_broad) * sizeof(float);
+    const size_t smem_q_midh   = 2u * ((size_t)FD_SB_BLOCK + 2u * (size_t)rq_mid)   * sizeof(float);
+    const size_t smem_q_broadh = 2u * ((size_t)FD_SB_BLOCK + 2u * (size_t)rq_broad) * sizeof(float);
+
+    /* Scratch plane pointers — both layouts share the pL0/pA0/pB0/pVAR/pLS/pGH/pHU2 full-res slots;
+     * the legacy layout adds the 17 extra full-res planes, the fast layout adds 19 quarter-res planes. */
+    float *pL0 = nullptr, *pA0 = nullptr, *pB0 = nullptr, *pVAR = nullptr, *pLS = nullptr;
+    float *pGH = nullptr, *pHU = nullptr, *pHU2 = nullptr;
+    float *pHS = nullptr, *pHSP = nullptr, *pHS2 = nullptr, *pHSP2 = nullptr;
+    float *pCA = nullptr, *pCB = nullptr, *pHA = nullptr, *pHB = nullptr;
+    float *pMAM = nullptr, *pMBM = nullptr, *pMAB = nullptr, *pMBB = nullptr;
+    float *pMACA = nullptr, *pMBCA = nullptr, *pMACB = nullptr, *pMBCB = nullptr;
+    float *qLS = nullptr, *qA0 = nullptr, *qB0 = nullptr;
+    float *qHU_b = nullptr, *qHU2_b = nullptr, *qHU = nullptr, *qHU2 = nullptr;
+    float *qHP = nullptr, *qHP2 = nullptr, *qCA = nullptr, *qCB = nullptr;
+    float *qMAM = nullptr, *qMBM = nullptr, *qMAB = nullptr, *qMBB = nullptr;
+    float *qMACA = nullptr, *qMBCA = nullptr, *qMACB = nullptr, *qMBCB = nullptr;
+
+    float* ws = nullptr;
+    if (sb_sol_fast) {
+        /* Compact layout: 7 full-res planes + 19 quarter-res planes (-1.64 GiB / -66% peak VRAM at
+         * 26MP). pHU doubles as the Gaussian-H temp pGH after stage b consumed the variance stats. */
+        ws = fd_sb_acquire_scratch((size_t)7u * plane_bytes + (size_t)19u * qplane_bytes);
+        if (ws == nullptr) return -3;
+        const size_t pf = plane_bytes / sizeof(float);
+        const size_t qf = qplane_bytes / sizeof(float);
+        pL0  = ws;              pA0  = ws + pf;          pB0  = ws + 2u * pf;
+        pVAR = ws + 3u * pf;    pLS  = ws + 4u * pf;     pGH  = ws + 5u * pf;
+        pHU  = pGH;             pHU2 = ws + 6u * pf;
+        float* qb = ws + (size_t)7u * pf;
+        qLS   = qb;             qA0   = qb + qf;         qB0   = qb + 2u * qf;
+        qHU_b = qb + 3u * qf;   qHU2_b= qb + 4u * qf;    qHU   = qb + 5u * qf;
+        qHU2  = qb + 6u * qf;   qHP   = qb + 7u * qf;    qHP2  = qb + 8u * qf;
+        qCA   = qb + 9u * qf;   qCB   = qb + 10u * qf;   qMAM  = qb + 11u * qf;
+        qMBM  = qb + 12u * qf;  qMAB  = qb + 13u * qf;   qMBB  = qb + 14u * qf;
+        qMACA = qb + 15u * qf;  qMBCA = qb + 16u * qf;   qMACB = qb + 17u * qf;
+        qMBCB = qb + 18u * qf;
+        /* Legacy-only slots: dead dummies (never read/written on the fast path); pCA/pCB alias the
+         * quarter coefficient/temp planes so the shared stage-b mode-0 launch keeps six DISTINCT
+         * dummy-free pointers without a second code path. */
+        pHS = pHU2; pHSP = pHU2; pHSP2 = pHU2; pHS2 = pHU2;
+        pCA = qMAM; pCB = qCA; pHA = pHU2; pHB = pHU2;
+        pMAM = qMAM; pMBM = qMBM; pMAB = qMAB; pMBB = qMBB;
+        pMACA = qMACA; pMBCA = qMBCA; pMACB = qMACB; pMBCB = qMBCB;
+    } else {
+        ws = fd_sb_acquire_scratch((size_t)FD_SB_NPLANES * plane_bytes);   /* realloc sync only here */
+        if (ws == nullptr) return -3;
+        const size_t pf = plane_bytes / sizeof(float);        /* floats per plane slot */
+        pL0   = ws;                                   /* L0      : decoded OKLab L          */
+        pA0   = ws + pf;                              /* A0      : decoded OKLab a          */
+        pB0   = ws + 2u * pf;                         /* B0      : decoded OKLab b          */
+        pVAR  = ws + 3u * pf;                         /* VAR     : local variance of L0     */
+        pLS   = ws + 4u * pf;                         /* LS      : Gaussian-smoothed L0     */
+        pGH   = ws + 5u * pf;                         /* GH      : Gaussian h-pass temp     */
+        pHU   = ws + 6u * pf;                         /* HU      : horizontal box mean temp */
+        pHU2  = ws + 7u * pf;                         /* HU2     : horizontal box mean temp */
+        pHS   = ws + 8u * pf;                         /* HS      : r_broad h-mean of a0          */
+        pHSP  = ws + 9u * pf;                         /* HSP     : r_broad h-mean of L_smooth*a0  */
+        pHS2  = ws + 10u * pf;                        /* HS2     : r_broad h-mean of b0          */
+        pHSP2 = ws + 11u * pf;                        /* HSP2    : r_broad h-mean of L_smooth*b0  */
+        pCA   = ws + 12u * pf;                        /* CA/CB   : He coefficient planes (temp)   */
+        pCB   = ws + 13u * pf;
+        pHA   = ws + 14u * pf;                        /* HA/HB   : box_h of coefficient planes   */
+        pHB   = ws + 15u * pf;
+        pMAM  = ws + 16u * pf;                        /* MAM/MBM : mid guided coeff means   */
+        pMBM  = ws + 17u * pf;
+        pMAB  = ws + 18u * pf;                        /* MAB/MBB : broad guided coeff means */
+        pMBB  = ws + 19u * pf;
+        pMACA = ws + 20u * pf;                        /* MACA/MBCA/MACB/MBCB : chroma coeff means */
+        pMBCA = ws + 21u * pf;
+        pMACB = ws + 22u * pf;
+        pMBCB = ws + 23u * pf;
+    }
 
     /* a) fused decode + variance horizontal box */
     fd_sb_k_decode_varh<<<fd_sb_grid_blocks(tiles_hx), FD_SB_BLOCK, smem_varh, stream>>>(
@@ -901,17 +1249,115 @@ FDIT_API int fdit_skin_blotch_v8_apply_rgb_f32(
     if (cudaGetLastError() != cudaSuccess) return -3;
 
     /* b) vertical variance composition -> VAR plane */
-    fd_sb_k_boxv<<<fd_sb_grid_blocks(tiles_vx), FD_SB_BLOCK, 0, stream>>>(
-        pHU, pHU2, pGH, pCB, pVAR, pCA, width, height, r_var, cfg->eps_mid, 0);   /* mode 0 never reads in2/in3 or o1: all six pointers are DISTINCT planes (pGH/pCB/pCA are dead dummy slots here; pGH is rewritten by stage c on the same stream before any read) -> zero -Wrestrict aliasing */
+    if (sb_sol_fast) {
+        fd_sb_k_boxv<<<fd_sb_grid_blocks(tiles_vx), FD_SB_BLOCK, 0, stream>>>(
+            pHU, pHU2, pL0, qCA, pVAR, qMAM, width, height, r_var, cfg->eps_mid, 0);   /* mode 0 never reads in2/in3 or o1: all six pointers are DISTINCT planes on the compact layout too -> zero -Wrestrict aliasing */
+    } else {
+        fd_sb_k_boxv<<<fd_sb_grid_blocks(tiles_vx), FD_SB_BLOCK, 0, stream>>>(
+            pHU, pHU2, pGH, pCB, pVAR, pCA, width, height, r_var, cfg->eps_mid, 0);   /* mode 0 never reads in2/in3 or o1: all six pointers are DISTINCT planes (pGH/pCB/pCA are dead dummy slots here; pGH is rewritten by stage c on the same stream before any read) -> zero -Wrestrict aliasing */
+    }
     if (cudaGetLastError() != cudaSuccess) return -3;
 
     /* c) separable Gaussian blur of L0 -> L_smooth */
-    fd_sb_k_gauss_h<<<fd_sb_grid_threads(px, FD_SB_BLOCK), FD_SB_BLOCK, 0, stream>>>(
-        pL0, pGH, width, height, rg, sig2inv, inv_sw);
-    if (cudaGetLastError() != cudaSuccess) return -3;
-    fd_sb_k_gauss_v<<<fd_sb_grid_threads(px, FD_SB_BLOCK), FD_SB_BLOCK, 0, stream>>>(
-        pGH, pLS, width, height, rg, sig2inv, inv_sw);
-    if (cudaGetLastError() != cudaSuccess) return -3;
+    if (sb_sol_fast) {
+        fd_sb_k_gauss_h_smem<<<fd_sb_grid_blocks((size_t)height * (((size_t)width + FD_SB_BLOCK - 1) / FD_SB_BLOCK)), FD_SB_BLOCK, 0, stream>>>(
+            pL0, pGH, width, height, rg, sig2inv, inv_sw);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_gauss_v_fast<<<fd_sb_grid_blocks((((size_t)width + FD_SB_BLOCK - 1) / FD_SB_BLOCK)
+                                                 * (((size_t)height + FD_SB_VSTRIP - 1) / FD_SB_VSTRIP)), FD_SB_BLOCK, 0, stream>>>(
+            pGH, pLS, width, height, rg, sig2inv, inv_sw);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+    } else {
+        fd_sb_k_gauss_h<<<fd_sb_grid_threads(px, FD_SB_BLOCK), FD_SB_BLOCK, 0, stream>>>(
+            pL0, pGH, width, height, rg, sig2inv, inv_sw);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_gauss_v<<<fd_sb_grid_threads(px, FD_SB_BLOCK), FD_SB_BLOCK, 0, stream>>>(
+            pGH, pLS, width, height, rg, sig2inv, inv_sw);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+    }
+
+    /* ---- Wave FD-W30d SoL fast path: compact 7-full + 19-quarter scratch, single-pass downsample,
+     * SMEM-staged Gaussian H + coalesced strip Gaussian V, quarter-res He filters with shared r_broad
+     * guide stats (3 -> 1), and direct quarter-res bilinear sampling in fd_sb_k_final_q (zero
+     * full-res upsample kernels). Bitwise identical to the legacy path below; that path stays
+     * verbatim for FDIT_SKIN_BLOTCH_LEGACY=1 and every small-frame/small-radius fallback. ---- */
+    if (sb_sol_fast) {
+        /* d0) SINGLE-PASS 3-plane 4x4 downsample: pLS/pA0/pB0 read ONCE -> qLS/qA0/qB0. */
+        fd_sb_k_downsample3<<<fd_sb_grid_threads((size_t)qw * (size_t)qh, FD_SB_BLOCK), FD_SB_BLOCK, 0, stream>>>(
+            pLS, pA0, pB0, qLS, qA0, qB0, width, height, qw, qh);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+
+        /* d1) mid-scale TRUE 2D He self-guided filter at QUARTER resolution -> qMAM/qMBM (NO upsample;
+         * identical kernel sequence/FP order as the legacy fd_sb_he_fast mid call with rq = r_mid/4). */
+        fd_sb_k_boxh<<<fd_sb_grid_blocks(tiles_hx_q), FD_SB_BLOCK, smem_q_midh, stream>>>(
+            qLS, qLS, qHU, qHU2, qw, qh, rq_mid, 0);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_boxv_coeff<<<fd_sb_grid_blocks(tiles_vx_q), FD_SB_BLOCK, 0, stream>>>(
+            qHU, qHU2, qHU, qHU2, qCA, qCB, qw, qh, rq_mid, cfg->eps_mid, 0);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_boxh<<<fd_sb_grid_blocks(tiles_hx_q), FD_SB_BLOCK, smem_q_midh, stream>>>(
+            qCA, qCB, qHU, qHU2, qw, qh, rq_mid, 1);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_boxv<<<fd_sb_grid_blocks(tiles_vx_q), FD_SB_BLOCK, 0, stream>>>(
+            qHU, qHU2, qCA, qCB, qMAM, qMBM, qw, qh, rq_mid, cfg->eps_mid, 2);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+
+        /* d2) broad-scale TRUE 2D He self-guided filter at QUARTER resolution -> qMAB/qMBB. The guide
+         * stats (qHU_b,qHU2_b) are computed ONCE here and REUSED by BOTH chroma filters below (3 -> 1). */
+        fd_sb_k_boxh<<<fd_sb_grid_blocks(tiles_hx_q), FD_SB_BLOCK, smem_q_broadh, stream>>>(
+            qLS, qLS, qHU_b, qHU2_b, qw, qh, rq_broad, 0);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_boxv_coeff<<<fd_sb_grid_blocks(tiles_vx_q), FD_SB_BLOCK, 0, stream>>>(
+            qHU_b, qHU2_b, qHU_b, qHU2_b, qCA, qCB, qw, qh, rq_broad, cfg->eps_broad, 0);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_boxh<<<fd_sb_grid_blocks(tiles_hx_q), FD_SB_BLOCK, smem_q_broadh, stream>>>(
+            qCA, qCB, qHU, qHU2, qw, qh, rq_broad, 1);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_boxv<<<fd_sb_grid_blocks(tiles_vx_q), FD_SB_BLOCK, 0, stream>>>(
+            qHU, qHU2, qCA, qCB, qMAB, qMBB, qw, qh, rq_broad, cfg->eps_broad, 2);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+
+        /* e) chroma evening at QUARTER resolution: guided filters on (guide=qLS, src=qA0) and
+         * (guide=qLS, src=qB0) sharing the r_broad guide stats (qHU_b,qHU2_b) — NO upsamples. */
+        fd_sb_k_boxh<<<fd_sb_grid_blocks(tiles_hx_q), FD_SB_BLOCK, smem_q_broadh, stream>>>(
+            qA0, qLS, qHP, qHP2, qw, qh, rq_broad, 2);          /* a-channel src pair */
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_boxv_coeff<<<fd_sb_grid_blocks(tiles_vx_q), FD_SB_BLOCK, 0, stream>>>(
+            qHU_b, qHU2_b, qHP, qHP2, qCA, qCB, qw, qh, rq_broad, cfg->eps_chroma, 1);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_boxh<<<fd_sb_grid_blocks(tiles_hx_q), FD_SB_BLOCK, smem_q_broadh, stream>>>(
+            qCA, qCB, qHU, qHU2, qw, qh, rq_broad, 1);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_boxv<<<fd_sb_grid_blocks(tiles_vx_q), FD_SB_BLOCK, 0, stream>>>(
+            qHU, qHU2, qCA, qCB, qMACA, qMBCA, qw, qh, rq_broad, cfg->eps_chroma, 2);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_boxh<<<fd_sb_grid_blocks(tiles_hx_q), FD_SB_BLOCK, smem_q_broadh, stream>>>(
+            qB0, qLS, qHP, qHP2, qw, qh, rq_broad, 2);          /* b-channel src pair */
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_boxv_coeff<<<fd_sb_grid_blocks(tiles_vx_q), FD_SB_BLOCK, 0, stream>>>(
+            qHU_b, qHU2_b, qHP, qHP2, qCA, qCB, qw, qh, rq_broad, cfg->eps_chroma, 1);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_boxh<<<fd_sb_grid_blocks(tiles_hx_q), FD_SB_BLOCK, smem_q_broadh, stream>>>(
+            qCA, qCB, qHU, qHU2, qw, qh, rq_broad, 1);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+        fd_sb_k_boxv<<<fd_sb_grid_blocks(tiles_vx_q), FD_SB_BLOCK, 0, stream>>>(
+            qHU, qHU2, qCA, qCB, qMACB, qMBCB, qw, qh, rq_broad, cfg->eps_chroma, 2);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+
+        /* f) fused reconstruct with DIRECT quarter-res bilinear sampling of all eight coefficient
+         * planes — eliminates ALL four full-res fd_sb_k_upsample kernels (-1.66 GB DRAM @26MP). */
+        fd_sb_k_final_q<<<fd_sb_grid_blocks((size_t)height * (((size_t)width + FD_SB_BLOCK - 1) / FD_SB_BLOCK)), FD_SB_BLOCK, 0, stream>>>(
+            d_src, pVAR, pLS,
+            qMAM, qMBM, qMAB, qMBB, qMACA, qMBCA, qMACB, qMBCB,
+            d_protect_mask, d_chain_mask, d_dst,
+            width, height, qw, qh,
+            cfg->luma_lift_strength, cfg->chroma_even_strength, cfg->max_dl_lift,
+            cfg->edge_var_lo, cfg->edge_var_hi, cfg->max_lin, cfg->opacity,
+            cfg->is_angel_tan, cfg->input_is_linear);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+
+        return 0;                                                /* pool lives until process exit */
+    }
 
     /* d1) mid-scale TRUE 2D He self-guided filter -> MAM/MBM. He & Sun FAST path (s=4 downsample,
      * quarter-res He machinery with rq = r_mid/4, bilinear upsample of mean_a/mean_b) whenever
