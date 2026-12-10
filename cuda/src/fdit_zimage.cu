@@ -577,6 +577,431 @@ __global__ void zi_bias_add_qkv_trio_bf16(__nv_bfloat16* __restrict__ out,
     out[idx] = __float2bfloat16_rn(__bfloat162float(out[idx]) + b);
 }
 
+/* ================================================================== */
+/* FD-W32d Speed-of-Light fused uint4 kernels (static __global__ =>     */
+/* internal linkage, zero extra exported symbols). Selected by the      */
+/* dynamic per-call opt-out zi_use_legacy() below.                      */
+/* ================================================================== */
+
+/* Dynamic per-call opt-out: getenv("FDIT_ZIMAGE_LEGACY") == "1" read on EVERY
+ * fdit_zimage_forward_f32 / zi_run_block call (ZERO caching!). */
+static bool zi_use_legacy() {
+    const char* e = ::getenv("FDIT_ZIMAGE_LEGACY");
+    return (e != nullptr) && (e[0] == '1') && (e[1] == '\0');
+}
+
+/* uint32 <-> bf16 pair bit casts (register-local memcpy -> no spills, no struct-member deps). */
+static __device__ __forceinline__ float zi_u16_to_f(unsigned short s) {
+    __nv_bfloat16 h; memcpy(&h, &s, 2); return __bfloat162float(h);
+}
+static __device__ __forceinline__ unsigned short zi_f_to_u16(float f) {
+    __nv_bfloat16 h = __float2bfloat16_rn(f); unsigned short s; memcpy(&s, &h, 2); return s;
+}
+/* uint4 (8x BF16) <-> 8 FP32 registers. */
+static __device__ __forceinline__ void zi_u4_to_f8(const uint4& c, float* v) {
+    v[0] = zi_u16_to_f(static_cast<unsigned short>(c.x & 0xFFFFu));
+    v[1] = zi_u16_to_f(static_cast<unsigned short>(c.x >> 16));
+    v[2] = zi_u16_to_f(static_cast<unsigned short>(c.y & 0xFFFFu));
+    v[3] = zi_u16_to_f(static_cast<unsigned short>(c.y >> 16));
+    v[4] = zi_u16_to_f(static_cast<unsigned short>(c.z & 0xFFFFu));
+    v[5] = zi_u16_to_f(static_cast<unsigned short>(c.z >> 16));
+    v[6] = zi_u16_to_f(static_cast<unsigned short>(c.w & 0xFFFFu));
+    v[7] = zi_u16_to_f(static_cast<unsigned short>(c.w >> 16));
+}
+static __device__ __forceinline__ uint4 zi_f8_to_u4(const float* v) {
+    uint4 r;
+    r.x = static_cast<uint32_t>(zi_f_to_u16(v[0])) | (static_cast<uint32_t>(zi_f_to_u16(v[1])) << 16);
+    r.y = static_cast<uint32_t>(zi_f_to_u16(v[2])) | (static_cast<uint32_t>(zi_f_to_u16(v[3])) << 16);
+    r.z = static_cast<uint32_t>(zi_f_to_u16(v[4])) | (static_cast<uint32_t>(zi_f_to_u16(v[5])) << 16);
+    r.w = static_cast<uint32_t>(zi_f_to_u16(v[6])) | (static_cast<uint32_t>(zi_f_to_u16(v[7])) << 16);
+    return r;
+}
+/* Block-wide sum reduction over blockDim.x == 256 threads (8 warps). */
+static __device__ __forceinline__ float zi_block_sum_256(float ss, int32_t tid, float* red) {
+    for (int32_t off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float t = (tid < 8) ? red[tid] : 0.0f;
+        for (int32_t off = 16; off > 0; off >>= 1) t += __shfl_down_sync(0xffffffffu, t, off);
+        if (tid == 0) red[0] = t;
+    }
+    __syncthreads();
+    return red[0];
+}
+
+/* (a) 1-pass register-cached uint4 RMSNorm + optional weight + optional *(1+mod_scale).
+ * D % 8 == 0 && D <= 4096, blockDim.x == 256: at most 2 uint4 loads/thread held in
+ * registers -> ZERO second DRAM read of x. Replaces zi_rmsnorm_mod_bf16 AND
+ * zi_rmsnorm_rows_bf16 (mod_scale == nullptr). */
+static __global__ void zi_rmsnorm_mod_u4_sol_kernel(
+    const uint4* __restrict__ x, uint4* __restrict__ y,
+    const uint4* __restrict__ w, const uint4* __restrict__ mod_scale,
+    int32_t M, int32_t D8, float eps)
+{
+    const int32_t row = blockIdx.x;
+    if (row >= M) return;
+    const int32_t tid = threadIdx.x;
+    const bool has0 = tid < D8;
+    const bool has1 = (tid + 256) < D8;
+    const uint4* xr = x + static_cast<size_t>(row) * D8;
+    float v0[8], v1[8];
+    float ss = 0.0f;
+    if (has0) { const uint4 c = xr[tid]; zi_u4_to_f8(c, v0);
+        for (int32_t j = 0; j < 8; ++j) ss += v0[j] * v0[j]; }
+    if (has1) { const uint4 c = xr[tid + 256]; zi_u4_to_f8(c, v1);
+        for (int32_t j = 0; j < 8; ++j) ss += v1[j] * v1[j]; }
+    __shared__ float red[32];
+    const float total = zi_block_sum_256(ss, tid, red);
+    const float inv = rsqrtf(total / static_cast<float>(D8 * 8) + eps);
+    uint4* yr = y + static_cast<size_t>(row) * D8;
+    if (has0) {
+        float wf[8], mf[8];
+        if (w != nullptr)         zi_u4_to_f8(w[tid], wf);
+        if (mod_scale != nullptr) zi_u4_to_f8(mod_scale[tid], mf);
+        float o[8];
+        for (int32_t j = 0; j < 8; ++j) {
+            float v = v0[j] * inv;
+            if (w != nullptr)         v *= wf[j];
+            if (mod_scale != nullptr) v *= (1.0f + mf[j]);
+            o[j] = v;
+        }
+        yr[tid] = zi_f8_to_u4(o);
+    }
+    if (has1) {
+        float wf[8], mf[8];
+        if (w != nullptr)         zi_u4_to_f8(w[tid + 256], wf);
+        if (mod_scale != nullptr) zi_u4_to_f8(mod_scale[tid + 256], mf);
+        float o[8];
+        for (int32_t j = 0; j < 8; ++j) {
+            float v = v1[j] * inv;
+            if (w != nullptr)         v *= wf[j];
+            if (mod_scale != nullptr) v *= (1.0f + mf[j]);
+            o[j] = v;
+        }
+        yr[tid + 256] = zi_f8_to_u4(o);
+    }
+}
+
+/* (b) FUSED 1-pass register-cached uint4 sandwich post-RMSNorm +
+ * seq += (gate ? tanh(gate) : 1.0f) * norm(y). Loads y[row] ONCE via uint4,
+ * block-reduces sum_sq -> inv = rsqrtf(sum_sq/D + eps), applies inv*w, loads
+ * seq[row] via uint4, adds the gated norm and stores seq[row] via uint4.
+ * Replaces BOTH (zi_rmsnorm_mod_bf16 + zi_tanh_gate_add_bf16) pairs in
+ * zi_run_block AND BOTH (zi_rmsnorm_mod_bf16 + fdit_add_bf16) pairs in the
+ * context_refiner (gate == nullptr) — eliminates the scratch write+read and
+ * the 64-bit idx % D modulo. */
+static __global__ void zi_sandwich_rmsnorm_gate_add_u4_sol_kernel(
+    uint4* __restrict__ seq, const uint4* __restrict__ y,
+    const uint4* __restrict__ w, const uint4* __restrict__ gate,
+    int32_t M, int32_t D8, float eps)
+{
+    const int32_t row = blockIdx.x;
+    if (row >= M) return;
+    const int32_t tid = threadIdx.x;
+    const bool has0 = tid < D8;
+    const bool has1 = (tid + 256) < D8;
+    const uint4* yr = y + static_cast<size_t>(row) * D8;
+    float v0[8], v1[8];
+    float ss = 0.0f;
+    if (has0) { const uint4 c = yr[tid]; zi_u4_to_f8(c, v0);
+        for (int32_t j = 0; j < 8; ++j) ss += v0[j] * v0[j]; }
+    if (has1) { const uint4 c = yr[tid + 256]; zi_u4_to_f8(c, v1);
+        for (int32_t j = 0; j < 8; ++j) ss += v1[j] * v1[j]; }
+    __shared__ float red[32];
+    const float total = zi_block_sum_256(ss, tid, red);
+    const float inv = rsqrtf(total / static_cast<float>(D8 * 8) + eps);
+    uint4* sr = seq + static_cast<size_t>(row) * D8;
+    if (has0) {
+        const uint4 sc = sr[tid];
+        float sv[8], nv[8], wv[8], gv[8];
+        zi_u4_to_f8(sc, sv);
+        if (w != nullptr)    zi_u4_to_f8(w[tid], wv);
+        if (gate != nullptr) zi_u4_to_f8(gate[tid], gv);
+        for (int32_t j = 0; j < 8; ++j) {
+            /* Match legacy intermediate BF16 rounding of norm(y) before the gated add
+             * (zero DRAM cost; avoids NVFP4 E2M1 quantization boundary flips). */
+            const float nrm = __bfloat162float(__float2bfloat16_rn(v0[j] * inv * ((w != nullptr) ? wv[j] : 1.0f)));
+            const float g = (gate != nullptr) ? tanhf(gv[j]) : 1.0f;
+            nv[j] = sv[j] + g * nrm;
+        }
+        sr[tid] = zi_f8_to_u4(nv);
+    }
+    if (has1) {
+        const uint4 sc = sr[tid + 256];
+        float sv[8], nv[8], wv[8], gv[8];
+        zi_u4_to_f8(sc, sv);
+        if (w != nullptr)    zi_u4_to_f8(w[tid + 256], wv);
+        if (gate != nullptr) zi_u4_to_f8(gate[tid + 256], gv);
+        for (int32_t j = 0; j < 8; ++j) {
+            /* Match legacy intermediate BF16 rounding of norm(y) before the gated add. */
+            const float nrm = __bfloat162float(__float2bfloat16_rn(v1[j] * inv * ((w != nullptr) ? wv[j] : 1.0f)));
+            const float g = (gate != nullptr) ? tanhf(gv[j]) : 1.0f;
+            nv[j] = sv[j] + g * nrm;
+        }
+        sr[tid + 256] = zi_f8_to_u4(nv);
+    }
+}
+
+/* (c) 1-pass register-cached uint4 LayerNorm + optional affine w/b + optional
+ * *(1+mod_scale). blockDim.x == 256, <= 2 uint4s/thread in registers: reads x
+ * ONCE, block-reduces sum -> mean, computes var IN REGISTERS -> block-reduces
+ * var through the DISJOINT red_var[32] slots (WAR-race free), writes the
+ * normalized+modulated output via uint4. ZERO extra DRAM reads. */
+static __global__ void zi_ln_mod_u4_sol_kernel(
+    const uint4* __restrict__ x, uint4* __restrict__ y,
+    const uint4* __restrict__ w, const uint4* __restrict__ b,
+    const uint4* __restrict__ mod_scale,
+    int32_t M, int32_t D8, float eps)
+{
+    const int32_t row = blockIdx.x;
+    if (row >= M) return;
+    const int32_t tid = threadIdx.x;
+    const bool has0 = tid < D8;
+    const bool has1 = (tid + 256) < D8;
+    const uint4* xr = x + static_cast<size_t>(row) * D8;
+    float v0[8], v1[8];
+    float ss = 0.0f;
+    if (has0) { const uint4 c = xr[tid]; zi_u4_to_f8(c, v0);
+        for (int32_t j = 0; j < 8; ++j) ss += v0[j]; }
+    if (has1) { const uint4 c = xr[tid + 256]; zi_u4_to_f8(c, v1);
+        for (int32_t j = 0; j < 8; ++j) ss += v1[j]; }
+    __shared__ float red[32];
+    __shared__ float red_var[32]; /* disjoint slots: no WAR race on red[0] */
+    const float mean = zi_block_sum_256(ss, tid, red) / static_cast<float>(D8 * 8);
+    float vs = 0.0f;
+    if (has0) { for (int32_t j = 0; j < 8; ++j) { const float d = v0[j] - mean; vs += d * d; } }
+    if (has1) { for (int32_t j = 0; j < 8; ++j) { const float d = v1[j] - mean; vs += d * d; } }
+    const float var = zi_block_sum_256(vs, tid, red_var);
+    const float inv = rsqrtf(var / static_cast<float>(D8 * 8) + eps);
+    uint4* yr = y + static_cast<size_t>(row) * D8;
+    if (has0) {
+        float wf[8], bf[8], mf[8];
+        if (w != nullptr)         zi_u4_to_f8(w[tid], wf);
+        if (b != nullptr)         zi_u4_to_f8(b[tid], bf);
+        if (mod_scale != nullptr) zi_u4_to_f8(mod_scale[tid], mf);
+        float o[8];
+        for (int32_t j = 0; j < 8; ++j) {
+            float v = (v0[j] - mean) * inv;
+            if (w != nullptr)         v = v * wf[j];
+            if (b != nullptr)         v = v + bf[j];
+            if (mod_scale != nullptr) v *= (1.0f + mf[j]);
+            o[j] = v;
+        }
+        yr[tid] = zi_f8_to_u4(o);
+    }
+    if (has1) {
+        float wf[8], bf[8], mf[8];
+        if (w != nullptr)         zi_u4_to_f8(w[tid + 256], wf);
+        if (b != nullptr)         zi_u4_to_f8(b[tid + 256], bf);
+        if (mod_scale != nullptr) zi_u4_to_f8(mod_scale[tid + 256], mf);
+        float o[8];
+        for (int32_t j = 0; j < 8; ++j) {
+            float v = (v1[j] - mean) * inv;
+            if (w != nullptr)         v = v * wf[j];
+            if (b != nullptr)         v = v + bf[j];
+            if (mod_scale != nullptr) v *= (1.0f + mf[j]);
+            o[j] = v;
+        }
+        yr[tid + 256] = zi_f8_to_u4(o);
+    }
+}
+
+/* 3D RoPE rotation of ONE pair (x0 at element rem, x1 at rem+1) within the
+ * axes_dims=[32,48,48] segment layout, theta=256 (exp2f + __sincosf forms). */
+static __device__ __forceinline__ void zi_rope_pair(float& x0, float& x1, int32_t rem,
+                                                    float p0, float p1, float p2, float log2_theta) {
+    const int32_t axis = (rem < zi_axis_off(1)) ? 0 : ((rem < zi_axis_off(2)) ? 1 : 2);
+    const int32_t off = zi_axis_off(axis);
+    const int32_t dim = zi_axis_dim(axis);
+    const int32_t li = rem - off;
+    const int32_t fi = li >> 1;
+    const float inv_freq = exp2f((-2.0f * static_cast<float>(fi) / static_cast<float>(dim)) * log2_theta);
+    const float pos = (axis == 0) ? p0 : ((axis == 1) ? p1 : p2);
+    const float ang = pos * inv_freq;
+    float s = 0.0f, c = 0.0f;
+    __sincosf(ang, &s, &c);
+    const float nx0 = x0 * c - x1 * s;
+    const float nx1 = x0 * s + x1 * c;
+    x0 = nx0; x1 = nx1;
+}
+
+/* (d) Warp-per-head in-register QK-RMSNorm + 3D RoPE. 4 warps = 128 threads
+ * handle 4 heads per CTA: grid = dim3(M, (H + 3) / 4). Each lane owns 4
+ * contiguous elements (col = lane * 4 -> two adjacent rotation pairs) via ONE
+ * 64-bit uint2 load/store; warp-butterfly sum_sq (__shfl_xor_sync, ZERO SMEM,
+ * ZERO __syncthreads()); scale by inv = rsqrtf(sum_sq/128 + eps) * wq/wk;
+ * apply 3D RoPE to both pairs in registers; store uint2 back. 1 load + 1
+ * store instead of 4 DRAM passes. */
+static __global__ void zi_qk_headnorm_rope3d_warp_sol_kernel(
+    __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ wq, const __nv_bfloat16* __restrict__ wk,
+    const float* __restrict__ pos3, int32_t N, int32_t H, float eps, float log2_theta)
+{
+    const int32_t tok = blockIdx.x;
+    if (tok >= N) return;
+    const int32_t warp = threadIdx.x >> 5;   /* 0..3 */
+    const int32_t lane = threadIdx.x & 31;   /* 0..31 */
+    const int32_t head = static_cast<int32_t>(blockIdx.y) * 4 + warp;
+    if (head >= H) return;
+    const size_t base_q = static_cast<size_t>(tok) * (3 * H * kHeadDim) + static_cast<size_t>(head) * kHeadDim;
+    const size_t base_k = base_q + static_cast<size_t>(H) * kHeadDim;
+    const int32_t col = lane * 4;
+    const float p0 = pos3[tok * 3 + 0];
+    const float p1 = pos3[tok * 3 + 1];
+    const float p2 = pos3[tok * 3 + 2];
+
+    /* ---- Q: norm + rope in registers ---- */
+    {
+        const uint2 u = *reinterpret_cast<const uint2*>(qkv + base_q + col);
+        float v[4];
+        v[0] = zi_u16_to_f(static_cast<unsigned short>(u.x & 0xFFFFu));
+        v[1] = zi_u16_to_f(static_cast<unsigned short>(u.x >> 16));
+        v[2] = zi_u16_to_f(static_cast<unsigned short>(u.y & 0xFFFFu));
+        v[3] = zi_u16_to_f(static_cast<unsigned short>(u.y >> 16));
+        float ss = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+        for (int32_t off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+        const float inv = rsqrtf(ss / static_cast<float>(kHeadDim) + eps);
+        float r[4];
+        for (int32_t j = 0; j < 4; ++j) {
+            r[j] = v[j] * inv;
+            if (wq != nullptr) r[j] *= __bfloat162float(wq[col + j]);
+            /* Match legacy intermediate BF16 rounding of norm(q) before 3D RoPE. */
+            r[j] = __bfloat162float(__float2bfloat16_rn(r[j]));
+        }
+        /* Pair pA = 2*lane (elems col+0, col+1); pair pB = 2*lane+1 (elems col+2, col+3).
+         * Axis boundaries (32, 80) are multiples of 4 so pA & pB share an axis —
+         * still verified independently per pair inside zi_rope_pair. */
+        zi_rope_pair(r[0], r[1], col,     p0, p1, p2, log2_theta);
+        zi_rope_pair(r[2], r[3], col + 2, p0, p1, p2, log2_theta);
+        uint2 o;
+        __nv_bfloat16 b0 = __float2bfloat16_rn(r[0]), b1 = __float2bfloat16_rn(r[1]);
+        __nv_bfloat16 b2 = __float2bfloat16_rn(r[2]), b3 = __float2bfloat16_rn(r[3]);
+        unsigned short x0, x1, y0, y1;
+        memcpy(&x0, &b0, 2); memcpy(&x1, &b1, 2); memcpy(&y0, &b2, 2); memcpy(&y1, &b3, 2);
+        o.x = static_cast<unsigned int>(x0) | (static_cast<unsigned int>(x1) << 16);
+        o.y = static_cast<unsigned int>(y0) | (static_cast<unsigned int>(y1) << 16);
+        *reinterpret_cast<uint2*>(qkv + base_q + col) = o;
+    }
+    /* ---- K: norm + rope in registers ---- */
+    {
+        const uint2 u = *reinterpret_cast<const uint2*>(qkv + base_k + col);
+        float v[4];
+        v[0] = zi_u16_to_f(static_cast<unsigned short>(u.x & 0xFFFFu));
+        v[1] = zi_u16_to_f(static_cast<unsigned short>(u.x >> 16));
+        v[2] = zi_u16_to_f(static_cast<unsigned short>(u.y & 0xFFFFu));
+        v[3] = zi_u16_to_f(static_cast<unsigned short>(u.y >> 16));
+        float ss = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+        for (int32_t off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+        const float inv = rsqrtf(ss / static_cast<float>(kHeadDim) + eps);
+        float r[4];
+        for (int32_t j = 0; j < 4; ++j) {
+            r[j] = v[j] * inv;
+            if (wk != nullptr) r[j] *= __bfloat162float(wk[col + j]);
+            /* Match legacy intermediate BF16 rounding of norm(k) before 3D RoPE. */
+            r[j] = __bfloat162float(__float2bfloat16_rn(r[j]));
+        }
+        zi_rope_pair(r[0], r[1], col,     p0, p1, p2, log2_theta);
+        zi_rope_pair(r[2], r[3], col + 2, p0, p1, p2, log2_theta);
+        uint2 o;
+        __nv_bfloat16 b0 = __float2bfloat16_rn(r[0]), b1 = __float2bfloat16_rn(r[1]);
+        __nv_bfloat16 b2 = __float2bfloat16_rn(r[2]), b3 = __float2bfloat16_rn(r[3]);
+        unsigned short x0, x1, y0, y1;
+        memcpy(&x0, &b0, 2); memcpy(&x1, &b1, 2); memcpy(&y0, &b2, 2); memcpy(&y1, &b3, 2);
+        o.x = static_cast<unsigned int>(x0) | (static_cast<unsigned int>(x1) << 16);
+        o.y = static_cast<unsigned int>(y0) | (static_cast<unsigned int>(y1) << 16);
+        *reinterpret_cast<uint2*>(qkv + base_k + col) = o;
+    }
+}
+
+/* (e) uint4 (8x BF16 = 128-bit) vectorized silu(gate) * up for H % 8 == 0
+ * (8x fewer threads, 128-bit coalesced LDG/STG). */
+static __global__ void zi_silu_mul_u4_sol_kernel(
+    uint4* __restrict__ gu, const uint4* __restrict__ up_half, int64_t total8)
+{
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total8) return;
+    const uint4 g4 = gu[idx];
+    const uint4 u4 = up_half[idx];
+    float gv[8], uv[8], ov[8];
+    zi_u4_to_f8(g4, gv);
+    zi_u4_to_f8(u4, uv);
+    for (int32_t j = 0; j < 8; ++j) {
+        const float g = gv[j];
+        ov[j] = g / (1.0f + expf(-g)) * uv[j];
+    }
+    gu[idx] = zi_f8_to_u4(ov);
+}
+
+/* (f) 2D-grid uint4 kernels — ZERO 64-bit integer division/modulo.
+ * Fused QKV concat: three [M, D] BF16 spans -> one row-major [M, 3*D] buffer. */
+static __global__ void zi_concat_qkv_u4_sol_kernel(
+    uint4* __restrict__ dst, const uint4* __restrict__ q,
+    const uint4* __restrict__ k, const uint4* __restrict__ v,
+    int32_t M, int32_t D8)
+{
+    const int32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= D8) return;
+    const int32_t row = blockIdx.y;
+    if (row >= M) return;
+    const size_t dr = static_cast<size_t>(row) * (3 * D8);
+    const size_t sr = static_cast<size_t>(row) * D8;
+    dst[dr + c]             = q[sr + c];
+    dst[dr + D8 + c]        = k[sr + c];
+    dst[dr + 2 * D8 + c]    = v[sr + c];
+}
+
+/* Bias add on a fused [M, 3*D] QKV buffer from three [D] bias spans
+ * (nullable => zero span). */
+static __global__ void zi_bias_add_qkv_trio_u4_sol_kernel(
+    uint4* __restrict__ out, const uint4* __restrict__ bq,
+    const uint4* __restrict__ bk, const uint4* __restrict__ bv,
+    int32_t M, int32_t D8)
+{
+    const int32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= D8) return;
+    const int32_t row = blockIdx.y;
+    if (row >= M) return;
+    const size_t dr = static_cast<size_t>(row) * (3 * D8);
+    /* Q span (null bias span => ZERO unnecessary DRAM reads/writes). */
+    if (bq != nullptr) {
+        float ov[8]; zi_u4_to_f8(out[dr + c], ov);
+        { float bv[8]; zi_u4_to_f8(bq[c], bv);
+          for (int32_t j = 0; j < 8; ++j) ov[j] += bv[j]; }
+        out[dr + c] = zi_f8_to_u4(ov);
+    }
+    /* K span. */
+    if (bk != nullptr) {
+        float ov[8]; zi_u4_to_f8(out[dr + D8 + c], ov);
+        { float bv[8]; zi_u4_to_f8(bk[c], bv);
+          for (int32_t j = 0; j < 8; ++j) ov[j] += bv[j]; }
+        out[dr + D8 + c] = zi_f8_to_u4(ov);
+    }
+    /* V span. */
+    if (bv != nullptr) {
+        float ov[8]; zi_u4_to_f8(out[dr + 2 * D8 + c], ov);
+        { float bvv[8]; zi_u4_to_f8(bv[c], bvv);
+          for (int32_t j = 0; j < 8; ++j) ov[j] += bvv[j]; }
+        out[dr + 2 * D8 + c] = zi_f8_to_u4(ov);
+    }
+}
+
+/* Bias add on a plain [M, N] buffer from an [N] bias span. */
+static __global__ void zi_bias_add_u4_sol_kernel(
+    uint4* __restrict__ out, const uint4* __restrict__ bias, int32_t M, int32_t N8)
+{
+    const int32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= N8) return;
+    const int32_t row = blockIdx.y;
+    if (row >= M) return;
+    const size_t o = static_cast<size_t>(row) * N8 + c;
+    float ov[8], bv[8];
+    zi_u4_to_f8(out[o], ov);
+    zi_u4_to_f8(bias[c], bv);
+    for (int32_t j = 0; j < 8; ++j) ov[j] += bv[j];
+    out[o] = zi_f8_to_u4(ov);
+}
+
 /* W4A8 unpacked INT8 [N,K] * per-row channel scale -> BF16. */
 __global__ void zi_deq_i8_channel_bf16(const int8_t* __restrict__ q, const float* __restrict__ s_ch,
                                        __nv_bfloat16* __restrict__ out, int32_t N, int32_t K) {
@@ -1098,6 +1523,13 @@ __global__ void zi_bias_add_bf16(__nv_bfloat16* __restrict__ out, const __nv_bfl
 int32_t zi_linear_bias(fdit_zimage* z, const ZiLinear& w, void* out, int32_t M, cudaStream_t s) {
     (void)z; /* bias add is engine-agnostic */
     if (w.dev_bias == nullptr) return FDIT_ZI_OK;
+    if (!zi_use_legacy() && (w.N % 8) == 0) {
+        const int32_t N8 = w.N / 8;
+        const dim3 g((N8 + 255) / 256, M);
+        zi_bias_add_u4_sol_kernel<<<g, 256, 0, s>>>(
+            static_cast<uint4*>(out), static_cast<const uint4*>(w.dev_bias), M, N8);
+        return FDIT_ZI_OK;
+    }
     const int64_t total = static_cast<int64_t>(M) * w.N;
     zi_bias_add_bf16<<<(total + 255) / 256, 256, 0, s>>>(
         static_cast<__nv_bfloat16*>(out), static_cast<const __nv_bfloat16*>(w.dev_bias), M, w.N);
@@ -1114,6 +1546,16 @@ int32_t zi_qkv_gemm(fdit_zimage* z, ZiBlock& b, const void* x, int32_t M, cudaSt
     if (zi_gemm(z, x, b.qkv_q, t, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
     if (zi_gemm(z, x, b.qkv_k, t + static_cast<size_t>(M) * kDim, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
     if (zi_gemm(z, x, b.qkv_v, t + static_cast<size_t>(M) * kDim * 2u, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
+    if (!zi_use_legacy()) {
+        const int32_t D8 = kDim / 8;
+        const dim3 g((D8 + 255) / 256, M);
+        zi_concat_qkv_u4_sol_kernel<<<g, 256, 0, s>>>(
+            static_cast<uint4*>(z->d_qkv),
+            reinterpret_cast<const uint4*>(t),
+            reinterpret_cast<const uint4*>(t + static_cast<size_t>(M) * kDim),
+            reinterpret_cast<const uint4*>(t + static_cast<size_t>(M) * kDim * 2u), M, D8);
+        return FDIT_ZI_OK;
+    }
     const int64_t total = static_cast<int64_t>(M) * (3 * kDim);
     zi_concat_qkv_bf16<<<(total + 255) / 256, 256, 0, s>>>(
         static_cast<__nv_bfloat16*>(z->d_qkv), t,
@@ -1125,6 +1567,16 @@ int32_t zi_qkv_gemm(fdit_zimage* z, ZiBlock& b, const void* x, int32_t M, cudaSt
 int32_t zi_qkv_bias(fdit_zimage* z, ZiBlock& b, int32_t M, cudaStream_t s) {
     if (!b.qkv_trio) return zi_linear_bias(z, b.qkv, z->d_qkv, M, s);
     if (b.qkv_q.dev_bias == nullptr && b.qkv_k.dev_bias == nullptr && b.qkv_v.dev_bias == nullptr) return FDIT_ZI_OK;
+    if (!zi_use_legacy()) {
+        const int32_t D8 = kDim / 8;
+        const dim3 g((D8 + 255) / 256, M);
+        zi_bias_add_qkv_trio_u4_sol_kernel<<<g, 256, 0, s>>>(
+            static_cast<uint4*>(z->d_qkv),
+            static_cast<const uint4*>(b.qkv_q.dev_bias),
+            static_cast<const uint4*>(b.qkv_k.dev_bias),
+            static_cast<const uint4*>(b.qkv_v.dev_bias), M, D8);
+        return FDIT_ZI_OK;
+    }
     const int64_t total = static_cast<int64_t>(M) * (3 * kDim);
     zi_bias_add_qkv_trio_bf16<<<(total + 255) / 256, 256, 0, s>>>(
         static_cast<__nv_bfloat16*>(z->d_qkv),
@@ -1163,65 +1615,119 @@ int32_t zi_attn(fdit_zimage* z, int32_t Ntot, cudaStream_t s) {
 int32_t zi_run_block(fdit_zimage* z, ZiBlock& b, void* seq, int32_t M,
                      const __nv_bfloat16* mod /* [15360] or NULL */, void* scratch_a, void* scratch_b,
                      cudaStream_t s) {
+    /* FD-W32d: dynamic per-call opt-out (getenv read on EVERY call, zero caching). */
+    const bool legacy = zi_use_legacy();
+    const int32_t D8 = kDim / 8;
     /* Sandwich norm1 (RMSNorm 3840,1e-5) + (1+scale_msa) -> qkv gemm -> headnorm+rope3d
      * -> attention -> out proj -> SANDWICH norm2 -> tanh-gate add. */
-    zi_rmsnorm_mod_bf16<<<M, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(seq), static_cast<__nv_bfloat16*>(scratch_a),
-                                     static_cast<const __nv_bfloat16*>(b.n1.dev_w),
-                                     (mod != nullptr) ? reinterpret_cast<const __nv_bfloat16*>(mod) : nullptr,
-                                     M, kDim, kNormEps);
+    if (legacy) {
+        zi_rmsnorm_mod_bf16<<<M, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(seq), static_cast<__nv_bfloat16*>(scratch_a),
+                                         static_cast<const __nv_bfloat16*>(b.n1.dev_w),
+                                         (mod != nullptr) ? reinterpret_cast<const __nv_bfloat16*>(mod) : nullptr,
+                                         M, kDim, kNormEps);
+    } else {
+        zi_rmsnorm_mod_u4_sol_kernel<<<M, 256, 0, s>>>(
+            static_cast<const uint4*>(seq), static_cast<uint4*>(scratch_a),
+            static_cast<const uint4*>(b.n1.dev_w),
+            (mod != nullptr) ? reinterpret_cast<const uint4*>(mod) : nullptr,
+            M, D8, kNormEps);
+    }
     if (zi_qkv_gemm(z, b, scratch_a, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
     if (zi_qkv_bias(z, b, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
     /* positions live in d_pos [M, 3]. */
-    zi_qk_headnorm_rope3d_bf16<<<dim3(M, kNHeads), 64, 0, s>>>(
-        static_cast<__nv_bfloat16*>(z->d_qkv),
-        static_cast<const __nv_bfloat16*>(b.norm_q.dev_w), static_cast<const __nv_bfloat16*>(b.norm_k.dev_w),
-        static_cast<const float*>(z->d_pos), M, kNHeads, kNormEps, log2f(kRopeTheta));
+    if (legacy) {
+        zi_qk_headnorm_rope3d_bf16<<<dim3(M, kNHeads), 64, 0, s>>>(
+            static_cast<__nv_bfloat16*>(z->d_qkv),
+            static_cast<const __nv_bfloat16*>(b.norm_q.dev_w), static_cast<const __nv_bfloat16*>(b.norm_k.dev_w),
+            static_cast<const float*>(z->d_pos), M, kNHeads, kNormEps, log2f(kRopeTheta));
+    } else {
+        zi_qk_headnorm_rope3d_warp_sol_kernel<<<dim3(M, (kNHeads + 3) / 4), 128, 0, s>>>(
+            static_cast<__nv_bfloat16*>(z->d_qkv),
+            static_cast<const __nv_bfloat16*>(b.norm_q.dev_w), static_cast<const __nv_bfloat16*>(b.norm_k.dev_w),
+            static_cast<const float*>(z->d_pos), M, kNHeads, kNormEps, log2f(kRopeTheta));
+    }
     if (zi_attn(z, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
     /* out projection. */
     if (zi_gemm(z, z->d_attn_out, b.out, scratch_b, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
     zi_linear_bias(z, b.out, scratch_b, M, s);
     /* SANDWICH norm2 on the attn output (scratch_a is free: norm1 output was consumed). */
-    zi_rmsnorm_mod_bf16<<<M, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(scratch_b), static_cast<__nv_bfloat16*>(scratch_a),
-                                     static_cast<const __nv_bfloat16*>(b.n2.dev_w), nullptr,
-                                     M, kDim, kNormEps);
-    /* x += tanh(gate_msa) * norm2(attn_proj). */
-    {
-        const int64_t total = static_cast<int64_t>(M) * kDim;
+    if (legacy) {
+        zi_rmsnorm_mod_bf16<<<M, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(scratch_b), static_cast<__nv_bfloat16*>(scratch_a),
+                                         static_cast<const __nv_bfloat16*>(b.n2.dev_w), nullptr,
+                                         M, kDim, kNormEps);
+        /* x += tanh(gate_msa) * norm2(attn_proj). */
+        {
+            const int64_t total = static_cast<int64_t>(M) * kDim;
+            const __nv_bfloat16* gate = (mod != nullptr)
+                ? reinterpret_cast<const __nv_bfloat16*>(mod) + kDim : nullptr;
+            zi_tanh_gate_add_bf16<<<(total + 255) / 256, 256, 0, s>>>(
+                static_cast<__nv_bfloat16*>(seq), static_cast<const __nv_bfloat16*>(scratch_a),
+                gate, M, kDim);
+        }
+    } else {
+        /* FUSED: seq += (gate ? tanh(gate) : 1) * rmsnorm(scratch_b) — no scratch round-trip. */
         const __nv_bfloat16* gate = (mod != nullptr)
             ? reinterpret_cast<const __nv_bfloat16*>(mod) + kDim : nullptr;
-        zi_tanh_gate_add_bf16<<<(total + 255) / 256, 256, 0, s>>>(
-            static_cast<__nv_bfloat16*>(seq), static_cast<const __nv_bfloat16*>(scratch_a),
-            gate, M, kDim);
+        zi_sandwich_rmsnorm_gate_add_u4_sol_kernel<<<M, 256, 0, s>>>(
+            static_cast<uint4*>(seq), static_cast<const uint4*>(scratch_b),
+            static_cast<const uint4*>(b.n2.dev_w),
+            (gate != nullptr) ? reinterpret_cast<const uint4*>(gate) : nullptr,
+            M, D8, kNormEps);
     }
     /* ffn: norm1 (RMSNorm) + (1+scale_mlp) -> w1/w3 -> silu*mul -> w2 -> norm2 -> tanh-gate add. */
-    zi_rmsnorm_mod_bf16<<<M, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(seq), static_cast<__nv_bfloat16*>(scratch_a),
-                                     static_cast<const __nv_bfloat16*>(b.f1.dev_w),
-                                     (mod != nullptr) ? reinterpret_cast<const __nv_bfloat16*>(mod) + 2 * kDim : nullptr,
-                                     M, kDim, kNormEps);
+    if (legacy) {
+        zi_rmsnorm_mod_bf16<<<M, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(seq), static_cast<__nv_bfloat16*>(scratch_a),
+                                         static_cast<const __nv_bfloat16*>(b.f1.dev_w),
+                                         (mod != nullptr) ? reinterpret_cast<const __nv_bfloat16*>(mod) + 2 * kDim : nullptr,
+                                         M, kDim, kNormEps);
+    } else {
+        zi_rmsnorm_mod_u4_sol_kernel<<<M, 256, 0, s>>>(
+            static_cast<const uint4*>(seq), static_cast<uint4*>(scratch_a),
+            static_cast<const uint4*>(b.f1.dev_w),
+            (mod != nullptr) ? reinterpret_cast<const uint4*>(mod + 2 * kDim) : nullptr,
+            M, D8, kNormEps);
+    }
     /* w1 (gate) and w3 (up) share the same input: two GEMMs into [M, 2*kMlpH] halves. */
     if (zi_gemm(z, scratch_a, b.w1, static_cast<__nv_bfloat16*>(z->d_gu), M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
     if (zi_gemm(z, scratch_a, b.w3, static_cast<__nv_bfloat16*>(z->d_gu) + static_cast<size_t>(M) * kMlpH, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
     /* silu(gate) * up in-place on the gate half. */
     {
         const int64_t total = static_cast<int64_t>(M) * kMlpH;
-        /* fused kernel: reuse fdit_silu_bf16 on gate half then multiply — single custom kernel below. */
-        zi_silu_mul_kernel<<<(total + 255) / 256, 256, 0, s>>>(
-            static_cast<__nv_bfloat16*>(z->d_gu), static_cast<const __nv_bfloat16*>(z->d_gu) + static_cast<size_t>(M) * kMlpH,
-            M, kMlpH);
+        if (legacy) {
+            /* fused kernel: reuse fdit_silu_bf16 on gate half then multiply — single custom kernel below. */
+            zi_silu_mul_kernel<<<(total + 255) / 256, 256, 0, s>>>(
+                static_cast<__nv_bfloat16*>(z->d_gu), static_cast<const __nv_bfloat16*>(z->d_gu) + static_cast<size_t>(M) * kMlpH,
+                M, kMlpH);
+        } else {
+            zi_silu_mul_u4_sol_kernel<<<static_cast<int32_t>((total / 8 + 255) / 256), 256, 0, s>>>(
+                static_cast<uint4*>(z->d_gu),
+                reinterpret_cast<const uint4*>(static_cast<__nv_bfloat16*>(z->d_gu) + static_cast<size_t>(M) * kMlpH),
+                total / 8);
+        }
     }
     /* w2: [kMlpH -> kDim]. */
     if (zi_gemm(z, z->d_gu, b.w2, scratch_b, M, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
     /* SANDWICH norm2 on the FFN output. */
-    zi_rmsnorm_mod_bf16<<<M, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(scratch_b), static_cast<__nv_bfloat16*>(scratch_a),
-                                     static_cast<const __nv_bfloat16*>(b.f2.dev_w), nullptr,
-                                     M, kDim, kNormEps);
-    {
-        const int64_t total = static_cast<int64_t>(M) * kDim;
+    if (legacy) {
+        zi_rmsnorm_mod_bf16<<<M, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(scratch_b), static_cast<__nv_bfloat16*>(scratch_a),
+                                         static_cast<const __nv_bfloat16*>(b.f2.dev_w), nullptr,
+                                         M, kDim, kNormEps);
+        {
+            const int64_t total = static_cast<int64_t>(M) * kDim;
+            const __nv_bfloat16* gate = (mod != nullptr)
+                ? reinterpret_cast<const __nv_bfloat16*>(mod) + 3 * kDim : nullptr;
+            zi_tanh_gate_add_bf16<<<(total + 255) / 256, 256, 0, s>>>(
+                static_cast<__nv_bfloat16*>(seq), static_cast<const __nv_bfloat16*>(scratch_a),
+                gate, M, kDim);
+        }
+    } else {
         const __nv_bfloat16* gate = (mod != nullptr)
             ? reinterpret_cast<const __nv_bfloat16*>(mod) + 3 * kDim : nullptr;
-        zi_tanh_gate_add_bf16<<<(total + 255) / 256, 256, 0, s>>>(
-            static_cast<__nv_bfloat16*>(seq), static_cast<const __nv_bfloat16*>(scratch_a),
-            gate, M, kDim);
+        zi_sandwich_rmsnorm_gate_add_u4_sol_kernel<<<M, 256, 0, s>>>(
+            static_cast<uint4*>(seq), static_cast<const uint4*>(scratch_b),
+            static_cast<const uint4*>(b.f2.dev_w),
+            (gate != nullptr) ? reinterpret_cast<const uint4*>(gate) : nullptr,
+            M, D8, kNormEps);
     }
     return FDIT_ZI_OK;
 }
@@ -1647,9 +2153,16 @@ int32_t zi_forward_impl(fdit_zimage* z, const void* cap_emb_bf16, int32_t cap_is
     }
 
     /* 2) cap_embedder: RMSNorm(2560, 1e-5) -> Linear(2560->3840, bias). */
-    zi_rmsnorm_rows_bf16<<<cap_len, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(z->d_cap_in),
-        static_cast<__nv_bfloat16*>(z->d_tmp), static_cast<const __nv_bfloat16*>(z->cap_norm.dev_w),
-        cap_len, kCapDim, kNormEps);
+    if (zi_use_legacy()) {
+        zi_rmsnorm_rows_bf16<<<cap_len, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(z->d_cap_in),
+            static_cast<__nv_bfloat16*>(z->d_tmp), static_cast<const __nv_bfloat16*>(z->cap_norm.dev_w),
+            cap_len, kCapDim, kNormEps);
+    } else {
+        zi_rmsnorm_mod_u4_sol_kernel<<<cap_len, 256, 0, s>>>(
+            static_cast<const uint4*>(z->d_cap_in), static_cast<uint4*>(z->d_tmp),
+            static_cast<const uint4*>(z->cap_norm.dev_w), nullptr,
+            cap_len, kCapDim / 8, kNormEps);
+    }
     if (zi_gemm(z, z->d_tmp, z->cap_lin, z->d_cap_ref, cap_len, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
     zi_linear_bias(z, z->cap_lin, z->d_cap_ref, cap_len, s);
 
@@ -1725,37 +2238,78 @@ int32_t zi_forward_impl(fdit_zimage* z, const void* cap_emb_bf16, int32_t cap_is
      * (RMSNorm sandwich: n1/f1 pre-op, n2/f2 post-op). */
     for (int32_t i = 0; i < z->n_refiner; ++i) {
         ZiBlock& b = z->ctx_blocks[i];
-        zi_rmsnorm_mod_bf16<<<cap_len, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(z->d_cap_ref),
-            static_cast<__nv_bfloat16*>(z->d_tmp), static_cast<const __nv_bfloat16*>(b.n1.dev_w), nullptr, cap_len, kDim, kNormEps);
+        const bool legacy = zi_use_legacy();
+        const int32_t D8 = kDim / 8;
+        if (legacy) {
+            zi_rmsnorm_mod_bf16<<<cap_len, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(z->d_cap_ref),
+                static_cast<__nv_bfloat16*>(z->d_tmp), static_cast<const __nv_bfloat16*>(b.n1.dev_w), nullptr, cap_len, kDim, kNormEps);
+        } else {
+            zi_rmsnorm_mod_u4_sol_kernel<<<cap_len, 256, 0, s>>>(
+                static_cast<const uint4*>(z->d_cap_ref), static_cast<uint4*>(z->d_tmp),
+                static_cast<const uint4*>(b.n1.dev_w), nullptr, cap_len, D8, kNormEps);
+        }
         if (zi_qkv_gemm(z, b, z->d_tmp, cap_len, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
         if (zi_qkv_bias(z, b, cap_len, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
-        zi_qk_headnorm_rope3d_bf16<<<dim3(cap_len, kNHeads), 64, 0, s>>>(
-            static_cast<__nv_bfloat16*>(z->d_qkv), static_cast<const __nv_bfloat16*>(b.norm_q.dev_w),
-            static_cast<const __nv_bfloat16*>(b.norm_k.dev_w), static_cast<const float*>(z->d_pos),
-            cap_len, kNHeads, kNormEps, log2f(kRopeTheta));
+        if (legacy) {
+            zi_qk_headnorm_rope3d_bf16<<<dim3(cap_len, kNHeads), 64, 0, s>>>(
+                static_cast<__nv_bfloat16*>(z->d_qkv), static_cast<const __nv_bfloat16*>(b.norm_q.dev_w),
+                static_cast<const __nv_bfloat16*>(b.norm_k.dev_w), static_cast<const float*>(z->d_pos),
+                cap_len, kNHeads, kNormEps, log2f(kRopeTheta));
+        } else {
+            zi_qk_headnorm_rope3d_warp_sol_kernel<<<dim3(cap_len, (kNHeads + 3) / 4), 128, 0, s>>>(
+                static_cast<__nv_bfloat16*>(z->d_qkv), static_cast<const __nv_bfloat16*>(b.norm_q.dev_w),
+                static_cast<const __nv_bfloat16*>(b.norm_k.dev_w), static_cast<const float*>(z->d_pos),
+                cap_len, kNHeads, kNormEps, log2f(kRopeTheta));
+        }
         if (zi_attn(z, cap_len, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
         if (zi_gemm(z, z->d_attn_out, b.out, z->d_tmp2, cap_len, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
         zi_linear_bias(z, b.out, z->d_tmp2, cap_len, s);
         /* SANDWICH norm2 on the attn output (d_tmp free: norm1 output consumed). */
-        zi_rmsnorm_mod_bf16<<<cap_len, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(z->d_tmp2),
-            static_cast<__nv_bfloat16*>(z->d_tmp), static_cast<const __nv_bfloat16*>(b.n2.dev_w), nullptr, cap_len, kDim, kNormEps);
-        fdit_add_bf16(z->d_cap_ref, z->d_tmp, z->d_cap_ref, static_cast<int32_t>(cap_len) * kDim, s);
+        if (legacy) {
+            zi_rmsnorm_mod_bf16<<<cap_len, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(z->d_tmp2),
+                static_cast<__nv_bfloat16*>(z->d_tmp), static_cast<const __nv_bfloat16*>(b.n2.dev_w), nullptr, cap_len, kDim, kNormEps);
+            fdit_add_bf16(z->d_cap_ref, z->d_tmp, z->d_cap_ref, static_cast<int32_t>(cap_len) * kDim, s);
+        } else {
+            /* FUSED: d_cap_ref += rmsnorm(d_tmp2) — no d_tmp round-trip, no 64-bit modulo. */
+            zi_sandwich_rmsnorm_gate_add_u4_sol_kernel<<<cap_len, 256, 0, s>>>(
+                static_cast<uint4*>(z->d_cap_ref), static_cast<const uint4*>(z->d_tmp2),
+                static_cast<const uint4*>(b.n2.dev_w), nullptr, cap_len, D8, kNormEps);
+        }
         /* FFN. */
-        zi_rmsnorm_mod_bf16<<<cap_len, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(z->d_cap_ref),
-            static_cast<__nv_bfloat16*>(z->d_tmp), static_cast<const __nv_bfloat16*>(b.f1.dev_w), nullptr, cap_len, kDim, kNormEps);
+        if (legacy) {
+            zi_rmsnorm_mod_bf16<<<cap_len, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(z->d_cap_ref),
+                static_cast<__nv_bfloat16*>(z->d_tmp), static_cast<const __nv_bfloat16*>(b.f1.dev_w), nullptr, cap_len, kDim, kNormEps);
+        } else {
+            zi_rmsnorm_mod_u4_sol_kernel<<<cap_len, 256, 0, s>>>(
+                static_cast<const uint4*>(z->d_cap_ref), static_cast<uint4*>(z->d_tmp),
+                static_cast<const uint4*>(b.f1.dev_w), nullptr, cap_len, D8, kNormEps);
+        }
         if (zi_gemm(z, z->d_tmp, b.w1, static_cast<__nv_bfloat16*>(z->d_gu), cap_len, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
         if (zi_gemm(z, z->d_tmp, b.w3, static_cast<__nv_bfloat16*>(z->d_gu) + static_cast<size_t>(cap_len) * kMlpH, cap_len, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
         {
             const int64_t total = static_cast<int64_t>(cap_len) * kMlpH;
-            zi_silu_mul_kernel<<<(total + 255) / 256, 256, 0, s>>>(
-                static_cast<__nv_bfloat16*>(z->d_gu),
-                static_cast<const __nv_bfloat16*>(z->d_gu) + static_cast<size_t>(cap_len) * kMlpH, cap_len, kMlpH);
+            if (legacy) {
+                zi_silu_mul_kernel<<<(total + 255) / 256, 256, 0, s>>>(
+                    static_cast<__nv_bfloat16*>(z->d_gu),
+                    static_cast<const __nv_bfloat16*>(z->d_gu) + static_cast<size_t>(cap_len) * kMlpH, cap_len, kMlpH);
+            } else {
+                zi_silu_mul_u4_sol_kernel<<<static_cast<int32_t>((total / 8 + 255) / 256), 256, 0, s>>>(
+                    static_cast<uint4*>(z->d_gu),
+                    reinterpret_cast<const uint4*>(static_cast<__nv_bfloat16*>(z->d_gu) + static_cast<size_t>(cap_len) * kMlpH),
+                    total / 8);
+            }
         }
         if (zi_gemm(z, z->d_gu, b.w2, z->d_tmp2, cap_len, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
         /* SANDWICH norm2 on the FFN output. */
-        zi_rmsnorm_mod_bf16<<<cap_len, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(z->d_tmp2),
-            static_cast<__nv_bfloat16*>(z->d_tmp), static_cast<const __nv_bfloat16*>(b.f2.dev_w), nullptr, cap_len, kDim, kNormEps);
-        fdit_add_bf16(z->d_cap_ref, z->d_tmp, z->d_cap_ref, static_cast<int32_t>(cap_len) * kDim, s);
+        if (legacy) {
+            zi_rmsnorm_mod_bf16<<<cap_len, 256, 0, s>>>(static_cast<const __nv_bfloat16*>(z->d_tmp2),
+                static_cast<__nv_bfloat16*>(z->d_tmp), static_cast<const __nv_bfloat16*>(b.f2.dev_w), nullptr, cap_len, kDim, kNormEps);
+            fdit_add_bf16(z->d_cap_ref, z->d_tmp, z->d_cap_ref, static_cast<int32_t>(cap_len) * kDim, s);
+        } else {
+            zi_sandwich_rmsnorm_gate_add_u4_sol_kernel<<<cap_len, 256, 0, s>>>(
+                static_cast<uint4*>(z->d_cap_ref), static_cast<const uint4*>(z->d_tmp2),
+                static_cast<const uint4*>(b.f2.dev_w), nullptr, cap_len, D8, kNormEps);
+        }
     }
 
     /* 6) Concat [cap_refined | x_refined] (cap FIRST!) + right-pad to multiples of 32. */
@@ -1809,8 +2363,14 @@ int32_t zi_forward_impl(fdit_zimage* z, const void* cap_emb_bf16, int32_t cap_is
         if (zi_gemm(z, z->d_tmp2, z->final_adaLN, z->d_tmp, 1, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
         zi_linear_bias(z, z->final_adaLN, z->d_tmp, 1, s);
         /* LayerNorm(3840, affine=false, eps=1e-6) * (1+scale). */
-        zi_ln_mod_bf16<<<Nx, 256, 0, s>>>(x_span, static_cast<__nv_bfloat16*>(z->d_x_tok),
-            nullptr, nullptr, static_cast<const __nv_bfloat16*>(z->d_tmp), Nx, kDim, 1e-6f);
+        if (zi_use_legacy()) {
+            zi_ln_mod_bf16<<<Nx, 256, 0, s>>>(x_span, static_cast<__nv_bfloat16*>(z->d_x_tok),
+                nullptr, nullptr, static_cast<const __nv_bfloat16*>(z->d_tmp), Nx, kDim, 1e-6f);
+        } else {
+            zi_ln_mod_u4_sol_kernel<<<Nx, 256, 0, s>>>(
+                reinterpret_cast<const uint4*>(x_span), static_cast<uint4*>(z->d_x_tok),
+                nullptr, nullptr, static_cast<const uint4*>(z->d_tmp), Nx, kDim / 8, 1e-6f);
+        }
         /* Linear(3840->64, bias) -> [Nx, 64]. */
         if (zi_gemm(z, z->d_x_tok, z->final_lin, static_cast<__nv_bfloat16*>(z->d_tmp2), Nx, s) != FDIT_ZI_OK) return FDIT_ZI_ERR_CUDA;
         zi_linear_bias(z, z->final_lin, static_cast<__nv_bfloat16*>(z->d_tmp2), Nx, s);
