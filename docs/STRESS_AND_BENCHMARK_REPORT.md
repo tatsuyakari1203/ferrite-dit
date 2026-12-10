@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W30a Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `c960b92`)
+
+MoGe-2 Full-Body CUDA Graph Capture/Replay + Pinned LM Readback (fixed 4-slot LRU `cudaGraphExec_t` cache, zero-alloc captured region, pinned LM readback) — verified with **0 differing bits**:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30a (`c960b92`) | MoGe-2 Full-Body CUDA Graph Capture/Replay + Pinned LM Readback (`cuda/src/fdit_depth_moge2.cu`, `cuda/tests/test_moge2_cuda_graph.cpp`) | Captures the entire MoGe-2 body launch sequence into replayable `cudaGraphExec_t` instances — (1) fixed 4-slot LRU cache keyed on `(h, w, bh, bw, input_is_srgb, want_normal, want_mask, mode_bits, d_rgb_hwc, d_out_normal_f32_opt, d_out_mask_f32_opt, scratch_gen)` where `mode_bits` packs all 10 runtime env-var toggles so dynamic `setenv`/`unsetenv` never replays a stale graph and `scratch_gen` invalidates entries whenever `ensure()` reallocates any scratch slot; (2) hoisted `S_MASK_TMP` allocation before capture (zero `cudaMalloc` inside captured region), local `cur_xa`/`cur_xb` ping-pong pointers inside `launch_body`, lazy non-blocking `graph_stream` + `graph_ev` for legacy `stream == nullptr` callers, clean fail-fast (`FDIT_DEPTH_ERR_CUDA`) when an outer `cudaStreamIsCapturing` capture is active so the caller's outer graph stays valid, and pinned `64x64` LM readback buffers (`cudaHostAlloc` with graceful vector fallback) freed in `destroy_impl()`; (3) runtime opt-out `FDIT_MOGE2_GRAPH_OFF=1` for honest same-binary ABBA benchmarking |
+
+Final state: Public C ABI unchanged by this wave — zero public C ABI changes (**385/385** exact dynamic exports); `-Wall -Wextra -Werror` clean; **`0 B`** stack frame / spill stores / spill loads on BOTH `sm_80` and `sm_120`; live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification **69/69** PASS (`0` failed): 0-bit-diff (`uint32_t` bitwise equality) across depth, normal, and mask at `592x592` for both non-null `cudaStream_t` and legacy `nullptr` (capture + warm replay on `0xFF`-poisoned buffers), dynamic `FDIT_MOGE2_W29E_OFF` cache invalidation, alt-pointer & `want_mask=false` (`S_MASK_TMP`) bit-exactness, outer-capture safety, **0 B** VRAM leak across 3 full `create -> 3x infer -> destroy` cycles; interleaved ABBA (`592x592`, 10 reps each): non-null stream **20.026 → 19.965 ms** (**1.003×**), legacy `nullptr` **19.970 → 19.954 ms** (**1.001×**), eliminating per-frame host `std::string` / `unordered_map` / ~300-kernel launch overhead (especially impactful on high-launch-overhead drivers like Windows WDDM).
+
+---
+
 ## Wave FD-W29f Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `9585292`)
 
 P0 Shared-Memory WAR Reduction Race Elimination (disjoint reduction slots for two-pass warp-block reductions in MoGe-2 LayerNorm/softmax, alpha-decoder row softmax, Z-Image LN-mod, and optical-fingerprint sum) — verified with **0 differing bits**:

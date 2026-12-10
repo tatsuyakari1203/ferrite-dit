@@ -2,6 +2,14 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W30a — MoGe-2 Full-Body CUDA Graph Capture/Replay + Pinned LM Readback (HEAD `c960b92`)
+
+### Added
+- **FD-W30a (`c960b92`) — MoGe-2 Full-Body CUDA Graph Capture/Replay + Pinned LM Readback:** `cuda/src/fdit_depth_moge2.cu` + `cuda/tests/test_moge2_cuda_graph.cpp` — captures the entire MoGe-2 body launch sequence into replayable `cudaGraphExec_t` instances: (1) fixed 4-slot LRU `cudaGraphExec_t` cache in `FditDepthMoge2` keyed on `(h, w, bh, bw, input_is_srgb, want_normal, want_mask, mode_bits, d_rgb_hwc, d_out_normal_f32_opt, d_out_mask_f32_opt, scratch_gen)` where `mode_bits` packs all 10 runtime env-var toggles so dynamic `setenv`/`unsetenv` never replays a stale graph and `scratch_gen` invalidates entries whenever `ensure()` reallocates any scratch slot; (2) hoisted `S_MASK_TMP` allocation before capture (zero `cudaMalloc` inside captured region), local `cur_xa`/`cur_xb` ping-pong pointers inside `launch_body`, lazy non-blocking `graph_stream` + `graph_ev` for legacy `stream == nullptr` callers, clean fail-fast (`FDIT_DEPTH_ERR_CUDA`) when an outer `cudaStreamIsCapturing` capture is active so the caller's outer graph stays valid, and pinned `64x64` LM readback buffers (`cudaHostAlloc` with graceful vector fallback) freed in `destroy_impl()`; (3) runtime opt-out `FDIT_MOGE2_GRAPH_OFF=1` for honest same-binary ABBA benchmarking — `-Wall -Wextra -Werror` clean, **`0 B`** stack frame / spill stores / spill loads on BOTH `sm_80` and `sm_120`, zero public C ABI changes.
+
+### Verified
+- FD-W30a live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): `cuda/tests/test_moge2_cuda_graph.cpp` **69/69** PASS (`0` failed): 0-bit-diff (`uint32_t` bitwise equality) across depth, normal, and mask at `592x592` for both non-null `cudaStream_t` and legacy `nullptr` (capture + warm replay on `0xFF`-poisoned buffers), dynamic `FDIT_MOGE2_W29E_OFF` cache invalidation, alt-pointer & `want_mask=false` (`S_MASK_TMP`) bit-exactness, outer-capture safety, **0 B** VRAM leak across 3 full `create -> 3x infer -> destroy` cycles; interleaved ABBA (`592x592`, 10 reps each): non-null stream **20.026 → 19.965 ms** (**1.003×**), legacy `nullptr` **19.970 → 19.954 ms** (**1.001×**), eliminating per-frame host `std::string` / `unordered_map` / ~300-kernel launch overhead (especially impactful on high-launch-overhead drivers like Windows WDDM); rebuilt `libferrite_dit.so` at exact **385/385** `FDIT_API` exports.
+
 ## Wave FD-W29f — P0 Shared-Memory WAR Reduction Race Elimination (HEAD `9585292`)
 
 ### Added
