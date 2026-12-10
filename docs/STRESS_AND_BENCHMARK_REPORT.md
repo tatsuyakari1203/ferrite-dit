@@ -258,6 +258,42 @@ Final state: Public C ABI unchanged by this wave — exact **3/3** C ABI exports
 
 ---
 
+## Wave FD-W30r Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `e3234b9`)
+
+32x32 Dynamic-SMEM Speed-of-Light Kodak Vision3 Film Grain (single-launch 32x32 dynamic-SMEM kernel, exact ABI preserved with exact **2/2** C exports and **0 B** workspace, dynamic per-call `FDIT_VISION3_GRAIN_LEGACY=1` opt-out) — verified with **960/960** PASS and **0 B** warm 3-cycle VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30r (`e3234b9`) | 32x32 Dynamic-SMEM Speed-of-Light Kodak Vision3 Film Grain (`cuda/src/fdit_vision3_grain.cu`, `cuda/tests/test_vision3_grain_sol.cpp`) | Single-launch 32x32 dynamic-SMEM kernel (**span_max<=72**, default **24.5 KiB**, max **39.7 KiB <= 48 KiB**), `blockDim=(32,8)` with 4 rows/thread held in scalar registers, exact chroma skip when `a_c==0`, interior-tile reflect skip, SFU Box-Muller (`log2f`), symmetric Gaussian pair H+V blur, fused single-`exp2f` H&D Beta envelope, tighter SFU sRGB decode/encode, UB-free in-place (removed `__restrict__`), guarded identity copy; exact ABI preserved — exact **2/2** C exports, **0 B** workspace, CUDA-Graph safe, **385/385** `libferrite_dit.so`, **0 B** stack/spills on `sm_80` & `sm_120` |
+
+Final state: Public C ABI unchanged by this wave — exact **2/2** C ABI exports, **385/385** dynamic exports in rebuilt `libferrite_dit.so`; live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification: **0 B** stack/spills on BOTH `sm_80` and `sm_120`; `cuda/tests/test_vision3_grain`: PASS (golden, **6.62 ms** @ 26MP); `cuda/tests/test_vision3_grain_sol`: ALL PASS (**960 combos**, FP64 ref, CUDA Graph, **0 B** warm leak); interleaved ABBA @ `6240x4160` (26MP): default color (size=1.65 chroma=0.35) **15.72 -> 6.77 ms** (**2.32×**), monochrome **5.18 -> 2.42 ms** (**2.14×**), zero-chroma color (chroma_ratio=0.0) **15.76 -> 2.43 ms** (**6.49×**), heavy large grain (size=4.5 in-place+gray50+mask) **37.67 -> 16.85 ms** (**2.24×**).
+
+---
+
+## Wave FD-W30q Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `4e629cd`)
+
+Zero-Spill SFU Speed-of-Light Helmlab Perceptual Color & Grading (eliminates 32 B stack frames on both SoL kernels, exact ABI preserved with exact **7/7** C exports and **0 B** workspace, dynamic per-call `FDIT_HELMLAB_LEGACY=1` opt-out) — verified with **4,353/4,353** PASS and **0 B** warm 3-cycle VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30q (`4e629cd`) | Zero-Spill SFU Speed-of-Light Helmlab Perceptual Color & Grading (`cuda/src/fdit_helmlab.cu`, `cuda/tests/test_helmlab_sol.cpp`) | Eliminates 32 B stack frames -> **0 B** stack/spills on BOTH `fdit_helmlab_k_delta_e_sol` (**37/38 regs**) and `fdit_helmlab_k_grade_sol` (**34/36 regs**) across `sm_80` & `sm_120`: host-precomputed `cosf`/`sinf(hue_rotate_deg)`, SFU GF2 cubic transfer + 1 Halley step, O(1) uniform pin + 5-step branchless pout search, early GF6/GI2 skip on u in {0,1}, `rintf` wrap, early-exit Halley, tighter SFU sRGB decode/encode, UB-free in-place grade, guarded strength==0 copy; exact ABI preserved — exact **7/7** C exports, **0 B** workspace, CUDA-Graph safe, **385/385** `libferrite_dit.so` |
+
+Final state: Public C ABI unchanged by this wave — exact **7/7** C ABI exports, **385/385** dynamic exports in rebuilt `libferrite_dit.so`; live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification: **0 B** stack/spills on BOTH `sm_80` and `sm_120`; `cuda/tests/test_helmlab`: **316/316** PASS (deltaE **2.999 ms**, grade **3.383 ms**); `cuda/tests/test_helmlab_sol`: **4,353/4,353** PASS (CUDA-Graph memcmp==0, **0 B** warm leak); interleaved ABBA @ `6240x4160` (26MP): delta_e sRGB **5.332 -> 2.907 ms** (**1.834×**), delta_e linear **4.066 -> 2.353 ms** (**1.728×**), grade sRGB full **7.055 -> 3.461 ms** (**2.038×**), grade linear in-place **5.630 -> 2.716 ms** (**2.073×**).
+
+---
+
+## Wave FD-W30p Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `d862433`)
+
+2-Kernel O(1) Dual-Scale Speed-of-Light Output Sharpen & -80% VRAM Pool (collapses the legacy 6 launches + 5 planes into 2 O(1) kernels + 1-2 planes, exact ABI preserved with exact **2/2** C exports, dynamic per-call `FDIT_OUTPUT_SHARPEN_LEGACY=1` opt-out) — verified with **3,596/3,596** PASS and **0 B** warm 3-cycle VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30p (`d862433`) | 2-Kernel O(1) Dual-Scale Speed-of-Light Output Sharpen & -80% VRAM Pool (`cuda/src/fdit_output_sharpen.cu`, `cuda/tests/test_output_sharpen_sol.cpp`) | Collapses the legacy 6 launches + 5 planes (**492 MiB**) into 2 O(1) kernels + 1-2 planes: `fd_os_h_dual_sol` (**2.2 KiB** static SMEM, single Q25 scan emitting both h_micro & h_macro with no Ybuf); `fd_os_v_dual_apply_sol` (32x32 tile, <=**12.3 KiB** SMEM, O(1) +1/-1 slides + inline Yc + SFU sRGB); mutex held across launches + `std::atexit` cleanup cutting VRAM by **-80.5%** for macro=0 (**96 vs 492 MiB** @ 26MP) and **-60.2%** / **-296 MiB** for macro>0 (**196 vs 492 MiB**), **0 B** warm 3-cycle leak; exact ABI preserved — exact **2/2** C exports, **385/385** `libferrite_dit.so`, **0 B** stack/spills on `sm_80` & `sm_120` |
+
+Final state: Public C ABI unchanged by this wave — exact **2/2** C ABI exports, **385/385** dynamic exports in rebuilt `libferrite_dit.so`; live RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2) verification: **0 B** stack/spills on BOTH `sm_80` and `sm_120`; `cuda/tests/test_output_sharpen`: PASS (golden, **6.09 -> 3.77 ms**); `cuda/tests/test_output_sharpen_sol`: **3,596/3,596** PASS (**864 combos**, worst **2.68e-7** vs FP64 ref, **2.42e-7** vs legacy, **0 B** warm leak); interleaved ABBA @ `6240x4160` (26MP): default **6.284 -> 3.977 ms** (**1.58×**), micro-only **4.806 -> 3.434 ms** (**1.40×**), heavy R=4/12 in-place **6.698 -> 3.971 ms** (**1.69×**).
+
+---
+
 ## Wave FD-W30n Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `e1cd922`)
 
 2-Kernel O(1) Cascaded Speed-of-Light Frequency Separation (collapses the legacy 6 launches by exploiting exact replicate-padded separable box associativity `V_Rv(H_Rv(V_Rp(H_Rp))) == V_Rv(V_Rp(H_Rv(H_Rp)))`, exact ABI preserved with exact **3/3** C exports and exact `4*n` caller workspace, dynamic per-call `FDIT_FREQ_SEP_LEGACY=1` opt-out) — verified with **1,373/1,373** PASS and **0 B** warm 3-cycle VRAM leak:
