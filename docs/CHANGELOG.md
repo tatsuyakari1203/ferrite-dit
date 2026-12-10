@@ -2,6 +2,14 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W30l — 4-Kernel O(1) Guided Mask Feather & SMEM Morph (HEAD `3bc7d2a`)
+
+### Added
+- **FD-W30l (`3bc7d2a`) — 4-Kernel O(1) Guided Mask Feather & SMEM Morph:** `cuda/src/fdit_mask_feather.cu` + `cuda/tests/test_mask_feather_sol.cpp` — collapses the legacy 8-launch chain in `fdit_mask_feather_f32` into 4 O(1) kernels when `choke_px==0` (exact ABI preserved, exact **3/3** C ABI exports, exact `8*n*sizeof(float)` caller workspace — **0 B** extra VRAM, **ZERO** `cudaMalloc`, **100%** CUDA-Graph capture/replay bit-exact, 16B-aligned internal plane offsets safe even for 4B-aligned caller workspaces, dynamic per-call `FDIT_MASK_FEATHER_LEGACY=1` opt-out): `fd_mf_h4_sanitize_sol` / `fd_mf_h4_planes_sol` TJ=512 chunk-3 SoA Q25 uint32 warp prefix scans with magic-reciprocal Q25 means (STG.128) & fused Ibuf emit (**-208 MB** DRAM); `fd_mf_vab_sol_t32` 32-col dynamic-SMEM (**40 KiB**) O(1) +1/-1 vertical slide fusing V1a + V1b + ab into 1 launch (float2 STG.64); `fd_mf_h2_sol` TJ=512 chunk-3 int64 Q28 warp prefix scan (`__float2ll_rn`, pure FP32 scaling) & `fd_mf_v2_post_sol` (32x32 <=24 KiB SMEM fusing V2+post); SMEM-tiled separable morph (`fd_mf_morph_h_sol` / `fd_mf_morph_v_sol`, R<=12).
+
+### Verified
+- FD-W30l live-verified on RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2): **0 B** local stack spills on BOTH `sm_80` and `sm_120`, `libferrite_dit.so` rebuilt at exact **385/385** C exports; `cuda/tests/test_mask_feather.cpp`: PASS (26MP worst latency **7.50 ms**); `cuda/tests/test_mask_feather_sol.cpp`: **426/426** PASS (**0 failures**, CUDA Graph bit-exact, **0 B** VRAM leak across 3 cycles); interleaved ABBA @ `6240x4160` (26MP): R=12 choke=0 **11.05 -> 7.46 ms** (**1.481×**), R=12 choke=-6 **12.29 -> 9.36 ms** (**1.313×**), R=32 choke=0 **17.69 -> 10.56 ms** (**1.675×**, O(1) radius invariance).
+
 ## Wave FD-W30m — 2-Kernel O(1) Cascaded Double-Box Halation & -80% VRAM Pool 26MP Lens Optics (HEAD `a861dc9`)
 
 ### Added

@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W30l Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `3bc7d2a`)
+
+4-Kernel O(1) Guided Mask Feather & SMEM Morph (collapses the legacy 8-launch chain in `fdit_mask_feather_f32` into 4 O(1) kernels when `choke_px==0`, exact ABI preserved with exact **3/3** C ABI exports and exact `8*n*sizeof(float)` caller workspace, dynamic per-call `FDIT_MASK_FEATHER_LEGACY=1` opt-out) — verified with **426/426** PASS and **0 B** warm 3-cycle VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30l (`3bc7d2a`) | 4-Kernel O(1) Guided Mask Feather & SMEM Morph (`cuda/src/fdit_mask_feather.cu`, `cuda/tests/test_mask_feather_sol.cpp`) | Collapses the legacy 8-launch chain in `fdit_mask_feather_f32` into 4 O(1) kernels when `choke_px==0`: `fd_mf_h4_sanitize_sol` / `fd_mf_h4_planes_sol` TJ=512 chunk-3 SoA Q25 uint32 warp prefix scans with magic-reciprocal Q25 means (STG.128) & fused Ibuf emit (**-208 MB** DRAM); `fd_mf_vab_sol_t32` 32-col dynamic-SMEM (**40 KiB**) O(1) +1/-1 vertical slide fusing V1a + V1b + ab into 1 launch (float2 STG.64); `fd_mf_h2_sol` TJ=512 chunk-3 int64 Q28 warp prefix scan (`__float2ll_rn`, pure FP32 scaling) & `fd_mf_v2_post_sol` (32x32 <=24 KiB SMEM fusing V2+post); SMEM-tiled separable morph (`fd_mf_morph_h_sol` / `fd_mf_morph_v_sol`, R<=12); exact ABI preserved — exact **3/3** C ABI exports, exact `8*n*sizeof(float)` caller workspace (**0 B** extra VRAM, **ZERO** `cudaMalloc`, **100%** CUDA-Graph capture/replay bit-exact, 16B-aligned internal plane offsets safe even for 4B-aligned caller workspaces), **385/385** `libferrite_dit.so`, **0 B** local stack spills on `sm_80` & `sm_120` |
+
+Final state: Public C ABI unchanged by this wave — exact **3/3** C ABI exports, **385/385** dynamic exports in rebuilt `libferrite_dit.so`; live RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2) verification: **0 B** local stack spills on BOTH `sm_80` and `sm_120`; `cuda/tests/test_mask_feather.cpp`: PASS (26MP worst latency **7.50 ms**); `cuda/tests/test_mask_feather_sol.cpp`: **426/426** PASS (**0 failures**, CUDA Graph bit-exact, **0 B** VRAM leak across 3 cycles); interleaved ABBA @ `6240x4160` (26MP): R=12 choke=0 **11.05 -> 7.46 ms** (**1.481×**), R=12 choke=-6 **12.29 -> 9.36 ms** (**1.313×**), R=32 choke=0 **17.69 -> 10.56 ms** (**1.675×**, O(1) radius invariance).
+
+---
+
 ## Wave FD-W30m Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `a861dc9`)
 
 2-Kernel O(1) Cascaded Double-Box Halation & -80% VRAM Pool 26MP Lens Optics (collapses the legacy 7-launch halation chain in `fdit_lens_optics_apply_f32` into 2 O(1) kernels exploiting exact matrix associativity `V_R(H_R(V_R(H_R(x)))) == V_R(V_R(H_R(H_R(x)))))`, exact ABI preserved with exact **2/2** C exports, runtime per-call `FDIT_LENS_OPTICS_LEGACY=1` opt-out) — verified with **1,238/1,238** PASS and **0 B** warm 3-cycle VRAM leak:
