@@ -34,6 +34,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -95,6 +96,13 @@ static inline double now_ms() {
     return std::chrono::duration<double, std::milli>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+/* FD-W31x dynamic per-call opt-out: FDIT_MINIMAX_VAE_LEGACY="1" selects the legacy kernel set;
+ * read on EVERY decode call so the flag can be toggled between calls without re-creating. */
+static inline bool h3_vae_use_legacy() {
+    const char* e = std::getenv("FDIT_MINIMAX_VAE_LEGACY");
+    return (e != nullptr) && (e[0] == '1') && (e[1] == '\0');
 }
 
 static inline bool safe_mul_size(size_t a, size_t b, size_t& out) {
@@ -417,6 +425,61 @@ __global__ static void h3_vae_rmsnorm1024_kernel(
     *reinterpret_cast<uint2*>(y_out + row * kDim + c0) = out_u;
 }
 
+/* FD-W31x SoL affine RMSNorm(1024, eps=1e-5): 1 CTA of exactly 128 threads per row with uint4
+ * (8-half) coalesced loads & stores (vs the legacy 256-thread / uint2 kernel). */
+__global__ static void h3_vae_rmsnorm1024_sol_kernel(
+    const __half* __restrict__ x_in,
+    const float* __restrict__ w_f32,
+    __half* __restrict__ y_out,
+    float eps)
+{
+    __shared__ float s_sum[4];
+    const size_t row = static_cast<size_t>(blockIdx.x);
+    const int32_t tid  = static_cast<int32_t>(threadIdx.x); /* exactly 128 threads */
+    const int32_t warp = tid >> 5;
+    const int32_t lane = tid & 31;
+    const int32_t c0   = tid * 8;
+
+    const uint4 raw = *reinterpret_cast<const uint4*>(x_in + row * kDim + c0);
+    float2 f[4];
+    {
+        const uint32_t wds[4] = {raw.x, raw.y, raw.z, raw.w};
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            __half2 hh;
+            std::memcpy(&hh, &wds[u], 4u);
+            f[u] = __half22float2(hh);
+        }
+    }
+    float lsq = f[0].x * f[0].x + f[0].y * f[0].y + f[1].x * f[1].x + f[1].y * f[1].y +
+                f[2].x * f[2].x + f[2].y * f[2].y + f[3].x * f[3].x + f[3].y * f[3].y;
+    lsq = vae_warp_sum_f32(lsq);
+    if (lane == 0) s_sum[warp] = lsq;
+    __syncthreads();
+    if (tid == 0) {
+        const float t = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
+        const float ms = t * (1.0f / static_cast<float>(kDim)) + eps;
+        s_sum[0] = (isfinite(ms) && ms > 0.0f) ? rsqrtf(ms) : 0.0f;
+    }
+    __syncthreads();
+    const float irms = s_sum[0];
+
+    const float4 wv0 = *reinterpret_cast<const float4*>(w_f32 + c0);
+    const float4 wv1 = *reinterpret_cast<const float4*>(w_f32 + c0 + 4);
+    uint4 out_u;
+    {
+        const __half2 o0 = __floats2half2_rn(f[0].x * irms * wv0.x, f[0].y * irms * wv0.y);
+        const __half2 o1 = __floats2half2_rn(f[1].x * irms * wv0.z, f[1].y * irms * wv0.w);
+        const __half2 o2 = __floats2half2_rn(f[2].x * irms * wv1.x, f[2].y * irms * wv1.y);
+        const __half2 o3 = __floats2half2_rn(f[3].x * irms * wv1.z, f[3].y * irms * wv1.w);
+        std::memcpy(&out_u.x, &o0, 4u);
+        std::memcpy(&out_u.y, &o1, 4u);
+        std::memcpy(&out_u.z, &o2, 4u);
+        std::memcpy(&out_u.w, &o3, 4u);
+    }
+    *reinterpret_cast<uint4*>(y_out + row * kDim + c0) = out_u;
+}
+
 /* Fused QKV bias + head-interleaved [B,L,16,3,64] de-interleave -> [B*16,L,64] Q,K,V
  * + non-affine per-head RMSNorm(64, eps=1e-5) + 2D partial split-half RoPE (rot_dim=32, scale=2*pi).
  * One 32-lane warp handles one (b, tok, head) across head_dim=64 (lane owns l and l+32). */
@@ -627,6 +690,317 @@ __global__ static void h3_vae_transpose_attn_out_kernel(
     o_bld[idx] = __float2half_rn(v);
 }
 
+/* ============================================================================
+ * FD-W31x Speed-of-Light Pure-PTX FP16 Tensor-Core FlashAttention-2 (unified L)
+ * ============================================================================ */
+
+/* ONE unified kernel for BOTH L <= 512 and L > 512 — replaces Q@K^T + softmax + P@V + transpose
+ * AND the slow scalar L > 512 fallback. grid dim3(div_up(L, 64), B * kHeads) x dim3(128):
+ * 4 warps, Br = 64 query rows, Bc = 32 keys/tile. Reused SMEM sQ[64][72] + sKV[32][72] +
+ * sP[64][40] ~= 18.9 KB. Scores are scaled ONCE after the ks = 0..3 loop by
+ * kAttnScale * log2(e) (base-2 domain), OOB keys k >= L are masked to -1e30f, and the result is
+ * written straight into out_bld[(b*L + row)*kDim + h*kHeadDim + col] in FP16 with a fused
+ * nan_to_num — eliminating the attn_o transpose completely. */
+__global__ static void __launch_bounds__(128, 2)
+h3_vae_attn_fa2_sol_kernel(
+    const __half* __restrict__ q,   /* [B*16, L, 64] */
+    const __half* __restrict__ k,   /* [B*16, L, 64] */
+    const __half* __restrict__ v,   /* [B*16, L, 64] */
+    __half* __restrict__ out_bld,   /* [B*L, 1024] head-interleaved output! */
+    int32_t B,
+    int32_t L)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) __half sQ[64][72];
+    __shared__ __align__(16) __half sKV[32][72];
+    __shared__ __align__(16) __half sP[64][40];
+
+    const int tid     = threadIdx.x;      /* dim3(128): 4 warps linear */
+    const int warp_id = tid >> 5;         /* one warp per 16 query rows */
+    const int lane    = tid & 31;
+    const int g       = lane >> 2;        /* MMA row group 0..7 */
+    const int t4      = lane & 3;         /* MMA column quad 0..3 */
+    const int bh      = static_cast<int>(blockIdx.y);
+    const int b       = bh >> 4;          /* kHeads == 16 */
+    const int h       = bh & 15;
+    const int q_block = static_cast<int>(blockIdx.x) * 64;
+    const int r0l     = warp_id * 16 + g; /* sQ-local row of this lane's MMA row r0 */
+    const int r0      = q_block + r0l;
+    const int r1      = r0 + 8;
+
+    const size_t qkv_base = static_cast<size_t>(static_cast<size_t>(bh) * static_cast<size_t>(L)) *
+                            static_cast<size_t>(kHeadDim);
+
+    /* Phase 1: cooperative Q tile load — ONE uint4 (8 halves) per idx over 64*8 chunks; OOB rows
+     * zero-padded. sQ rows are 144 B apart and every seg*8 offset is 16 B -> uint4 aligned. */
+    for (int idx = tid; idx < 64 * 8; idx += 128) {
+        const int row = idx >> 3;
+        const int seg = idx & 7;
+        uint4 gv = make_uint4(0u, 0u, 0u, 0u);
+        if (q_block + row < L) {
+            gv = *reinterpret_cast<const uint4*>(q + qkv_base +
+                 static_cast<size_t>(q_block + row) * static_cast<size_t>(kHeadDim) + seg * 8);
+        }
+        *reinterpret_cast<uint4*>(&sQ[row][seg * 8]) = gv;
+    }
+    __syncthreads();
+
+    /* O accumulators: o_acc[dt][e], dt = output-dim tile (8 x 8 dims across D = 64). */
+    float o_acc[8][4];
+    #pragma unroll
+    for (int dt = 0; dt < 8; ++dt)
+        o_acc[dt][0] = o_acc[dt][1] = o_acc[dt][2] = o_acc[dt][3] = 0.0f;
+    float m0 = -1e30f, m1 = -1e30f, l0 = 0.0f, l1 = 0.0f;
+    const float scale_log2 = kAttnScale * 1.4426950408889634f;
+
+    /* ---- KV tile loop: Bc = 32 keys/values per tile ---- */
+    for (int kv_start = 0; kv_start < L; kv_start += 32) {
+        /* Cooperative K tile load into sKV: c = tid >> 2 (key row), dc = (tid&3)*16 (dim offset);
+         * two uint4 loads per thread cover the full 64-dim head; OOB rows zero-filled. */
+        const int c  = tid >> 2;
+        const int dc = (tid & 3) * 16;
+        {
+            const int jg = kv_start + c;
+            uint4 g0 = make_uint4(0u, 0u, 0u, 0u), g1 = g0;
+            if (jg < L) {
+                const __half* kp = k + qkv_base + static_cast<size_t>(jg) * static_cast<size_t>(kHeadDim) + dc;
+                g0 = *reinterpret_cast<const uint4*>(kp);
+                g1 = *reinterpret_cast<const uint4*>(kp + 8);
+            }
+            uint4* dst = reinterpret_cast<uint4*>(&sKV[c][dc]);
+            dst[0] = g0; dst[1] = g1;
+        }
+        __syncthreads();
+
+        /* S = Q@K^T via mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32: A frags rebuilt from
+         * sQ ON THE FLY (a0=(g,2*t4), a1=(g+8,2*t4), a2=(g,2*t4+8), a3=(g+8,2*t4+8)), B frags are
+         * adjacent SMEM FP16 pairs along the head dim: K[nt*8+g, kk+2*t4] & [.., kk+2*t4+8].
+         * C layout: s[nt][e] holds keys nt*8 + t4*2 (+1), rows r0 / r0+8. */
+        float s[4][4];
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const int kk = ks * 16;
+            const bool ok0 = (r0 < L), ok1 = (r1 < L);
+            const uint32_t a0 = ok0 ? *reinterpret_cast<const uint32_t*>(&sQ[r0l][kk + t4 * 2]) : 0u;
+            const uint32_t a1 = ok1 ? *reinterpret_cast<const uint32_t*>(&sQ[r0l + 8][kk + t4 * 2]) : 0u;
+            const uint32_t a2 = ok0 ? *reinterpret_cast<const uint32_t*>(&sQ[r0l][kk + t4 * 2 + 8]) : 0u;
+            const uint32_t a3 = ok1 ? *reinterpret_cast<const uint32_t*>(&sQ[r0l + 8][kk + t4 * 2 + 8]) : 0u;
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sKV[nt * 8 + g][kk + t4 * 2]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sKV[nt * 8 + g][kk + t4 * 2 + 8]);
+                float d0 = s[nt][0], d1 = s[nt][1], d2 = s[nt][2], d3 = s[nt][3];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                s[nt][0] = d0; s[nt][1] = d1; s[nt][2] = d2; s[nt][3] = d3;
+            }
+        }
+        /* Base-2 domain: scale the fp32 S accumulator ONCE after the ks loop (raw FP16 operands
+         * never carry the scale). */
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            s[nt][0] *= scale_log2; s[nt][1] *= scale_log2;
+            s[nt][2] *= scale_log2; s[nt][3] *= scale_log2;
+        }
+        /* Mask OOB keys k >= L to -1e30f. */
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int k_even = kv_start + nt * 8 + t4 * 2;
+            const int k_odd  = k_even + 1;
+            if (k_even >= L) { s[nt][0] = -1e30f; s[nt][2] = -1e30f; }
+            if (k_odd  >= L) { s[nt][1] = -1e30f; s[nt][3] = -1e30f; }
+        }
+
+        /* SINGLE-pass online softmax on exp2f — one 4-lane xor-1/xor-2 butterfly max per row pair
+         * (shuffled value bound to a const local BEFORE any ternary; pm updated BEFORE sh2). */
+        float me0 = -1e30f, me1 = -1e30f;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            me0 = fmaxf(me0, fmaxf(s[nt][0], s[nt][1]));
+            me1 = fmaxf(me1, fmaxf(s[nt][2], s[nt][3]));
+        }
+        me0 = fmaxf(me0, __shfl_xor_sync(0xffffffffu, me0, 1));
+        me0 = fmaxf(me0, __shfl_xor_sync(0xffffffffu, me0, 2));
+        me1 = fmaxf(me1, __shfl_xor_sync(0xffffffffu, me1, 1));
+        me1 = fmaxf(me1, __shfl_xor_sync(0xffffffffu, me1, 2));
+        const float m_new0 = fmaxf(m0, me0);
+        const float m_new1 = fmaxf(m1, me1);
+        const float alpha0 = (m0 <= -1e29f) ? 0.0f : exp2f(m0 - m_new0);
+        const float alpha1 = (m1 <= -1e29f) ? 0.0f : exp2f(m1 - m_new1);
+        const bool dead0 = (m_new0 <= -1e29f);
+        const bool dead1 = (m_new1 <= -1e29f);
+        float le0 = 0.0f, le1 = 0.0f;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const float p0 = dead0 ? 0.0f : exp2f(s[nt][0] - m_new0);
+            const float p1 = dead0 ? 0.0f : exp2f(s[nt][1] - m_new0);
+            const float p2 = dead1 ? 0.0f : exp2f(s[nt][2] - m_new1);
+            const float p3 = dead1 ? 0.0f : exp2f(s[nt][3] - m_new1);
+            s[nt][0] = p0; s[nt][1] = p1; s[nt][2] = p2; s[nt][3] = p3;  /* in-place P */
+            le0 += p0 + p1;
+            le1 += p2 + p3;
+        }
+        le0 += __shfl_xor_sync(0xffffffffu, le0, 1);
+        le0 += __shfl_xor_sync(0xffffffffu, le0, 2);
+        le1 += __shfl_xor_sync(0xffffffffu, le1, 1);
+        le1 += __shfl_xor_sync(0xffffffffu, le1, 2);
+        l0 = l0 * alpha0 + le0;
+        l1 = l1 * alpha1 + le1;
+        #pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            o_acc[dt][0] *= alpha0; o_acc[dt][1] *= alpha0;
+            o_acc[dt][2] *= alpha1; o_acc[dt][3] *= alpha1;
+        }
+        m0 = m_new0; m1 = m_new1;
+
+        /* Stage P into sP[64][40] from the C-frag: c0/c1 -> row r0l keys nt*8+2*t4(+1),
+         * c2/c3 -> row r0l+8. One aligned 32-bit half2 word per (row, key pair). */
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const __half2 pc0 = __floats2half2_rn(s[nt][0], s[nt][1]);
+            const __half2 pc2 = __floats2half2_rn(s[nt][2], s[nt][3]);
+            uint32_t w0, w2;
+            std::memcpy(&w0, &pc0, 4u);
+            std::memcpy(&w2, &pc2, 4u);
+            *reinterpret_cast<uint32_t*>(&sP[r0l][nt * 8 + t4 * 2])     = w0;
+            *reinterpret_cast<uint32_t*>(&sP[r0l + 8][nt * 8 + t4 * 2]) = w2;
+        }
+
+        /* Barrier FIRST so every warp has finished reading the K tile from sKV AND all sP writes
+         * are visible before any thread overwrites sKV with V / reads sP across lanes. */
+        __syncthreads();
+
+        /* Cooperative V tile load into the SAME sKV buffer. */
+        {
+            const int jg = kv_start + c;
+            uint4 g0 = make_uint4(0u, 0u, 0u, 0u), g1 = g0;
+            if (jg < L) {
+                const __half* vp = v + qkv_base + static_cast<size_t>(jg) * static_cast<size_t>(kHeadDim) + dc;
+                g0 = *reinterpret_cast<const uint4*>(vp);
+                g1 = *reinterpret_cast<const uint4*>(vp + 8);
+            }
+            uint4* dst = reinterpret_cast<uint4*>(&sKV[c][dc]);
+            dst[0] = g0; dst[1] = g1;
+        }
+        __syncthreads();
+
+        /* O += P @ V via mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32: A frags read from sP
+         * (a0=(r0l, kt*16+2*t4), a1=(r0l+8, ..), a2/a3 at +8), B operand is V^T — key pairs
+         * (V[kt*16+2*t4, dt*8+g], V[kt*16+2*t4+1, dt*8+g]) packed into b0 and +8/+9 into b1. */
+        #pragma unroll
+        for (int kt = 0; kt < 2; ++kt) {
+            const uint32_t pa0 = *reinterpret_cast<const uint32_t*>(&sP[r0l][kt * 16 + t4 * 2]);
+            const uint32_t pa1 = *reinterpret_cast<const uint32_t*>(&sP[r0l + 8][kt * 16 + t4 * 2]);
+            const uint32_t pa2 = *reinterpret_cast<const uint32_t*>(&sP[r0l][kt * 16 + t4 * 2 + 8]);
+            const uint32_t pa3 = *reinterpret_cast<const uint32_t*>(&sP[r0l + 8][kt * 16 + t4 * 2 + 8]);
+            #pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                const uint32_t u_lo0 = static_cast<uint32_t>(__half_as_ushort(sKV[kt * 16 + t4 * 2][dt * 8 + g]));
+                const uint32_t u_hi0 = static_cast<uint32_t>(__half_as_ushort(sKV[kt * 16 + t4 * 2 + 1][dt * 8 + g]));
+                const uint32_t u_lo1 = static_cast<uint32_t>(__half_as_ushort(sKV[kt * 16 + t4 * 2 + 8][dt * 8 + g]));
+                const uint32_t u_hi1 = static_cast<uint32_t>(__half_as_ushort(sKV[kt * 16 + t4 * 2 + 9][dt * 8 + g]));
+                const uint32_t b0 = u_lo0 | (u_hi0 << 16);
+                const uint32_t b1 = u_lo1 | (u_hi1 << 16);
+                float d0 = o_acc[dt][0], d1 = o_acc[dt][1], d2 = o_acc[dt][2], d3 = o_acc[dt][3];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(pa0), "r"(pa1), "r"(pa2), "r"(pa3), "r"(b0), "r"(b1));
+                o_acc[dt][0] = d0; o_acc[dt][1] = d1; o_acc[dt][2] = d2; o_acc[dt][3] = d3;
+            }
+        }
+        __syncthreads();   /* before the next K tile overwrites sKV / next P stage overwrites sP */
+    }
+
+    /* ---- epilogue: lane owns (row r0/r1, col dt*8 + t4*2..+1). Normalize by inv_l, fused
+     * nan_to_num (!isfinite(v) ? 0.0f : v), pack half2 and store as ONE aligned 32-bit word
+     * straight into out_bld[(b*L + row)*kDim + h*kHeadDim + col]. ---- */
+    {
+        const float inv_l0 = (l0 > 0.0f && isfinite(l0)) ? 1.0f / l0 : 0.0f;
+        const float inv_l1 = (l1 > 0.0f && isfinite(l1)) ? 1.0f / l1 : 0.0f;
+        __half* obase0 = out_bld + (static_cast<size_t>(b) * static_cast<size_t>(L) +
+                                    static_cast<size_t>(r0)) * static_cast<size_t>(kDim) +
+                         static_cast<size_t>(h) * static_cast<size_t>(kHeadDim);
+        __half* obase1 = out_bld + (static_cast<size_t>(b) * static_cast<size_t>(L) +
+                                    static_cast<size_t>(r1)) * static_cast<size_t>(kDim) +
+                         static_cast<size_t>(h) * static_cast<size_t>(kHeadDim);
+        #pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            const int col = dt * 8 + t4 * 2;
+            float v0 = o_acc[dt][0] * inv_l0, v1 = o_acc[dt][1] * inv_l0;
+            float v2 = o_acc[dt][2] * inv_l1, v3 = o_acc[dt][3] * inv_l1;
+            if (!isfinite(v0)) v0 = 0.0f;
+            if (!isfinite(v1)) v1 = 0.0f;
+            if (!isfinite(v2)) v2 = 0.0f;
+            if (!isfinite(v3)) v3 = 0.0f;
+            const __half2 ph0 = __floats2half2_rn(v0, v1);
+            const __half2 ph1 = __floats2half2_rn(v2, v3);
+            uint32_t w0, w1;
+            std::memcpy(&w0, &ph0, 4u);
+            std::memcpy(&w1, &ph1, 4u);
+            if (r0 < L) *reinterpret_cast<uint32_t*>(obase0 + col) = w0;
+            if (r1 < L) *reinterpret_cast<uint32_t*>(obase1 + col) = w1;
+        }
+    }
+#else
+    /* ---- exact scalar FP32 CUDA-core fallback for sm < 80: identical grid geometry, warp-per-row
+     * streaming that mirrors h3_vae_attn_online_fallback_kernel verbatim (plus fused nan_to_num and
+     * the direct head-interleaved output layout) so results match on every arch. ---- */
+    (void)B;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int bh = static_cast<int>(blockIdx.y);
+    const int b = bh >> 4;
+    const int h = bh & 15;
+    const size_t qkv_base = static_cast<size_t>(static_cast<size_t>(bh) * static_cast<size_t>(L)) *
+                            static_cast<size_t>(kHeadDim);
+    const float qs = kAttnScale;
+    for (int i = warp_id; i < 64; i += 4) {
+        const int row = static_cast<int>(blockIdx.x) * 64 + i;
+        if (row >= L) continue;
+        const __half* qp = q + qkv_base + static_cast<size_t>(row) * static_cast<size_t>(kHeadDim);
+        const float q0 = __half2float(qp[lane]);
+        const float q1 = __half2float(qp[lane + 32]);
+        float m = -INFINITY;
+        float l = 0.0f;
+        float o0 = 0.0f, o1 = 0.0f;
+        const __half* kb = k + qkv_base;
+        const __half* vb = v + qkv_base;
+        for (int ki = 0; ki < L; ++ki) {
+            const __half* kp = kb + static_cast<size_t>(ki) * static_cast<size_t>(kHeadDim);
+            const float dot = vae_warp_sum_f32(q0 * __half2float(kp[lane]) +
+                                               q1 * __half2float(kp[lane + 32])) * qs;
+            if (!isfinite(dot)) continue;
+            const float nm = isfinite(m) ? fmaxf(m, dot) : dot;
+            const float alpha = (l > 0.0f && isfinite(m) && isfinite(nm)) ? expf(m - nm) : 0.0f;
+            const float p = isfinite(nm) ? expf(dot - nm) : 0.0f;
+            const __half* vp = vb + static_cast<size_t>(ki) * static_cast<size_t>(kHeadDim);
+            o0 = fmaf(o0, alpha, p * __half2float(vp[lane]));
+            o1 = fmaf(o1, alpha, p * __half2float(vp[lane + 32]));
+            l = fmaf(l, alpha, p);
+            m = nm;
+        }
+        const float inv_l = (l > 0.0f && isfinite(l)) ? (1.0f / l) : 0.0f;
+        float r0v = o0 * inv_l;
+        float r1v = o1 * inv_l;
+        if (!isfinite(r0v)) r0v = 0.0f;
+        if (!isfinite(r1v)) r1v = 0.0f;
+        __half* dst = out_bld + (static_cast<size_t>(b) * static_cast<size_t>(L) +
+                                 static_cast<size_t>(row)) * static_cast<size_t>(kDim) +
+                     static_cast<size_t>(h) * static_cast<size_t>(kHeadDim);
+        dst[lane]      = __float2half_rn(r0v);
+        dst[lane + 32] = __float2half_rn(r1v);
+    }
+#endif
+}
+
 /* x[row, c] += (y[row, c] + bias[c]) * scale[c]. */
 __global__ static void h3_vae_bias_scale_res_kernel(
     __half* __restrict__ x,
@@ -682,6 +1056,42 @@ __global__ static void h3_vae_bias_swiglu_kernel(
                                   : ((g < -88.0f) ? 0.0f : (g / (1.0f + expf(-g))));
     const float prod = sg * u;
     act[idx] = __float2half_rn(isfinite(prod) ? prod : 0.0f);
+}
+
+/* FD-W31x SoL fused bias + SwiGLU with half2 / float2 vectorization:
+ * gu[M, 8192] + b[8192] -> act[M, 4096] = silu(gate) * up (one half2 pair per thread). */
+__global__ static void h3_vae_bias_swiglu_sol_kernel(
+    const __half* __restrict__ gu,
+    const float* __restrict__ bias,
+    __half* __restrict__ act,
+    size_t M)
+{
+    constexpr size_t kFfnHalf = static_cast<size_t>(kFfnDim) / 2u; /* 2048 pairs per row */
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; /* pair index */
+    const size_t tot = M * kFfnHalf;
+    if (idx >= tot) return;
+    const size_t row = idx / kFfnHalf;
+    const int32_t c2 = static_cast<int32_t>((idx - row * kFfnHalf) * 2u); /* even column */
+    const size_t base = row * (2u * static_cast<size_t>(kFfnDim));
+
+    const __half2 gh = *reinterpret_cast<const __half2*>(gu + base + c2);
+    const __half2 uh = *reinterpret_cast<const __half2*>(gu + base + static_cast<size_t>(kFfnDim) + c2);
+    const float2 gb = *reinterpret_cast<const float2*>(bias + c2);
+    const float2 ub = *reinterpret_cast<const float2*>(bias + static_cast<size_t>(kFfnDim) + c2);
+    const float2 gf = __half22float2(gh);
+    const float2 uf = __half22float2(uh);
+    const float g0 = gf.x + gb.x, g1 = gf.y + gb.y;
+    const float u0 = uf.x + ub.x, u1 = uf.y + ub.y;
+    auto silu = [](float x) -> float {
+        return !isfinite(x) ? ((x > 0.0f) ? x : 0.0f)
+                            : ((x < -88.0f) ? 0.0f : (x / (1.0f + expf(-x))));
+    };
+    float p0 = silu(g0) * u0;
+    float p1 = silu(g1) * u1;
+    if (!isfinite(p0)) p0 = 0.0f;
+    if (!isfinite(p1)) p1 = 0.0f;
+    const __half2 o = __floats2half2_rn(p0, p1);
+    *reinterpret_cast<__half2*>(act + row * static_cast<size_t>(kFfnDim) + c2) = o;
 }
 
 /* Final affine LayerNorm(1024, eps=1e-5) on first np spatial tokens of each tile:
@@ -913,6 +1323,48 @@ static cudaError_t lt_f16_strided_batched(
 }
 
 /* ============================================================================
+ * FD-W31x cached cuBLASLt GEMM plans (keyed by shape -> zero per-call heuristic cost)
+ * ============================================================================ */
+
+struct LtPlanKey {
+    uint32_t kind;    /* 0 = dense FP16 GEMM; 1 = strided batched notrans; 2 = strided batched trans */
+    uint32_t y_type;  /* CUDA_R_32F / CUDA_R_16F (kinds 1/2 only) */
+    uint32_t batch;   /* kinds 1/2 only */
+    uint32_t M, N, K;
+};
+
+static inline bool operator==(const LtPlanKey& a, const LtPlanKey& b) {
+    return a.kind == b.kind && a.y_type == b.y_type && a.batch == b.batch &&
+           a.M == b.M && a.N == b.N && a.K == b.K;
+}
+
+struct LtPlanKeyHash {
+    size_t operator()(const LtPlanKey& k) const noexcept {
+        size_t h = static_cast<size_t>(k.kind) * 0x9E3779B97F4A7C15ull;
+        h ^= (static_cast<size_t>(k.y_type) << 56) | (static_cast<size_t>(k.batch) << 40);
+        h ^= static_cast<size_t>(k.M) * 0xC2B2AE3D27D4EB4Full;
+        h ^= static_cast<size_t>(k.N) * 0x165667B19E3779F9ull;
+        h ^= static_cast<size_t>(k.K) * 0x27D4EB2F165667C5ull;
+        h ^= h >> 29;
+        return h;
+    }
+};
+
+struct LtPlan {
+    cublasLtMatmulDesc_t   desc = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    cublasLtMatmulAlgo_t   algo{};
+};
+
+static void lt_plan_destroy(LtPlan& pl) {
+    if (pl.lc)   cublasLtMatrixLayoutDestroy(pl.lc);
+    if (pl.lb)   cublasLtMatrixLayoutDestroy(pl.lb);
+    if (pl.la)   cublasLtMatrixLayoutDestroy(pl.la);
+    if (pl.desc) cublasLtMatmulDescDestroy(pl.desc);
+    pl.lc = nullptr; pl.lb = nullptr; pl.la = nullptr; pl.desc = nullptr;
+}
+
+/* ============================================================================
  * Per-Block Slab Layout (identical for RESIDENT & STREAM -> bit-exact 0 diff!)
  * ============================================================================ */
 
@@ -1014,7 +1466,7 @@ struct VaeScratch {
     }
     ~VaeScratch() { release(); }
 
-    cudaError_t init(int32_t B, int32_t th, int32_t tw) {
+    cudaError_t init(int32_t B, int32_t th, int32_t tw, bool use_legacy) {
         release();
         if (B <= 0 || th <= 0 || tw <= 0) return cudaErrorInvalidValue;
         size_t np = 0u, L = 0u, bl = 0u, bnp = 0u;
@@ -1047,7 +1499,7 @@ struct VaeScratch {
             !safe_mul_size(b_tmp, tile_hw, b_to)) {
             return cudaErrorMemoryAllocation;
         }
-        if (fast_attn) {
+        if (use_legacy && fast_attn) {
             size_t bh = 0u, ll = 0u, bhll = 0u;
             if (!safe_mul_size(static_cast<size_t>(B), static_cast<size_t>(kHeads), bh) ||
                 !safe_mul_size(L, L, ll) ||
@@ -1125,10 +1577,69 @@ struct FditMinimaxH3Vae {
     std::vector<std::unique_ptr<fdit::PinnedHostBlock>> streamed_host;
     fdit::DoubleBufBlockStreamer streamer;
 
+    /* FD-W31x cached cuBLASLt GEMM plans keyed by (kind, y_type, batch, M, N, K). */
+    std::unordered_map<LtPlanKey, LtPlan, LtPlanKeyHash> lt_plans;
+
     FditMinimaxH3VaeStats stats{};
 };
 
 namespace {
+
+/* FD-W31x cached dense FP16 GEMM (same math as lt_f16_gemm, but desc/layouts/algo are created
+ * ONCE per (M, N, K) and reused across every tile batch — zero per-call heuristic cost). */
+static cudaError_t lt_f16_gemm_cached(
+    FditMinimaxH3Vae* vae,
+    const __half* x,  /* [M, K] row-major */
+    const __half* w,  /* [N, K] row-major */
+    __half* y,        /* [M, N] row-major */
+    void* ws,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    cudaStream_t stream)
+{
+    const LtPlanKey key{0u, 0u, 0u, static_cast<uint32_t>(M), static_cast<uint32_t>(N), static_cast<uint32_t>(K)};
+    auto it = vae->lt_plans.find(key);
+    if (it == vae->lt_plans.end()) {
+        LtPlan pl;
+        cublasStatus_t st = cublasLtMatmulDescCreate(&pl.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        if (st == CUBLAS_STATUS_SUCCESS) {
+            cublasOperation_t op_t = CUBLAS_OP_T, op_n = CUBLAS_OP_N;
+            st = cublasLtMatmulDescSetAttribute(pl.desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t));
+            if (st == CUBLAS_STATUS_SUCCESS)
+                st = cublasLtMatmulDescSetAttribute(pl.desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n));
+        }
+        if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_16F, K, N, K);
+        if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&pl.lb, CUDA_R_16F, K, M, K);
+        if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&pl.lc, CUDA_R_16F, N, M, N);
+        if (st == CUBLAS_STATUS_SUCCESS) {
+            cublasLtMatmulPreference_t pref = nullptr;
+            st = cublasLtMatmulPreferenceCreate(&pref);
+            if (st == CUBLAS_STATUS_SUCCESS) {
+                size_t mws = kLtWsBytes;
+                st = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &mws, sizeof(mws));
+            }
+            cublasLtMatmulHeuristicResult_t res{};
+            int returned = 0;
+            if (st == CUBLAS_STATUS_SUCCESS)
+                st = cublasLtMatmulAlgoGetHeuristic(vae->lt, pl.desc, pl.la, pl.lb, pl.lc, pl.lc, pref, 1, &res, &returned);
+            if (st == CUBLAS_STATUS_SUCCESS && returned > 0) pl.algo = res.algo;
+            else st = CUBLAS_STATUS_NOT_SUPPORTED;
+            cublasLtMatmulPreferenceDestroy(pref);
+        }
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            lt_plan_destroy(pl);
+            return cudaErrorUnknown;
+        }
+        it = vae->lt_plans.emplace(key, pl).first;
+    }
+    const LtPlan& pl = it->second;
+    const float alpha = 1.0f, beta = 0.0f;
+    const cublasStatus_t st = cublasLtMatmul(vae->lt, pl.desc, &alpha, w, pl.la, x, pl.lb, &beta,
+                                             y, pl.lc, y, pl.lc, &pl.algo, ws, kLtWsBytes, stream);
+    return (st == CUBLAS_STATUS_SUCCESS) ? cudaSuccess : cudaErrorUnknown;
+}
+
 
 static int32_t decode_tile_batch(
     FditMinimaxH3Vae* vae,
@@ -1137,6 +1648,7 @@ static int32_t decode_tile_batch(
     int32_t B,
     int32_t th,
     int32_t tw,
+    bool use_legacy,
     float* h_tiles_out,
     cudaStream_t stream)
 {
@@ -1144,6 +1656,12 @@ static int32_t decode_tile_batch(
     const int32_t L  = np + kNumSuffix;
     const int32_t bnp = B * np;
     const int32_t bl  = B * L;
+
+    /* FD-W31x: SoL path uses cached cuBLASLt plans; legacy path keeps the original helpers. */
+    auto gemm = [&](const __half* x, const __half* w, __half* y, int32_t M, int32_t N, int32_t K) -> cudaError_t {
+        return use_legacy ? lt_f16_gemm(vae->lt, x, w, y, sc.lt_ws, M, N, K, stream)
+                          : lt_f16_gemm_cached(vae, x, w, y, sc.lt_ws, M, N, K, stream);
+    };
 
     /* Caller owns sc, h_lat_batch, and h_tiles_out; sync GPU + drain streamer on any early exit. */
     struct VaeSyncOnErr {
@@ -1171,7 +1689,7 @@ static int32_t decode_tile_batch(
     if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
 
     /* 2. x_embedder (24 -> 1024) + append 4 register tokens + 1 zero token */
-    ce = lt_f16_gemm(vae->lt, sc.lat_pq, vae->d_xemb_w, sc.h_norm, sc.lt_ws, bnp, kDim, kLatCh, stream);
+    ce = gemm(sc.lat_pq, vae->d_xemb_w, sc.h_norm, bnp, kDim, kLatCh);
     if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
     h3_vae_embed_pack_kernel<<<div_up_u32(static_cast<size_t>(bl) * kDim, 256u), 256u, 0, stream>>>(
         sc.h_norm, vae->d_xemb_b, vae->d_reg_toks, sc.h, B, np, L);
@@ -1211,9 +1729,14 @@ static int32_t decode_tile_batch(
         auto pf16 = [&](size_t o) { return reinterpret_cast<const __half*>(bp + o); };
 
         /* norm1 -> to_qkv */
-        h3_vae_rmsnorm1024_kernel<<<static_cast<uint32_t>(bl), 256u, 0, stream>>>(
-            sc.h, pf32(lo.norm1), sc.h_norm, kNormEps);
-        ce = lt_f16_gemm(vae->lt, sc.h_norm, pf16(lo.qkv_w), sc.qkv_or_act, sc.lt_ws, bl, 3 * kDim, kDim, stream);
+        if (use_legacy) {
+            h3_vae_rmsnorm1024_kernel<<<static_cast<uint32_t>(bl), 256u, 0, stream>>>(
+                sc.h, pf32(lo.norm1), sc.h_norm, kNormEps);
+        } else {
+            h3_vae_rmsnorm1024_sol_kernel<<<static_cast<uint32_t>(bl), 128u, 0, stream>>>(
+                sc.h, pf32(lo.norm1), sc.h_norm, kNormEps);
+        }
+        ce = gemm(sc.h_norm, pf16(lo.qkv_w), sc.qkv_or_act, bl, 3 * kDim, kDim);
         if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
 
         /* Fused bias + head-interleaved split + non-affine QK-RMSNorm + 2D split-half RoPE */
@@ -1222,7 +1745,15 @@ static int32_t decode_tile_batch(
             sc.qkv_or_act, pf32(lo.qkv_b), vae->d_inv_freq, sc.q, sc.k, sc.v, B, L, th, tw, kNormEps);
 
         /* Attention */
-        if (sc.fast_attn) {
+        if (!use_legacy) {
+            /* FD-W31x SoL: ONE unified Pure-PTX FP16 FA2 kernel for ALL L (<=512 AND >512),
+             * writing head-interleaved FP16 straight into h_norm — no attn_o transpose. */
+            const uint32_t fa2_grid_x = div_up_u32(static_cast<size_t>(L), 64u);
+            h3_vae_attn_fa2_sol_kernel<<<dim3(fa2_grid_x, static_cast<uint32_t>(B * kHeads)), 128u, 0, stream>>>(
+                sc.q, sc.k, sc.v, sc.h_norm, B, L);
+            ce = cudaGetLastError();
+            if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
+        } else if (sc.fast_attn) {
             const int32_t bh = B * kHeads;
             ce = lt_f16_strided_batched(vae->lt, true, sc.q, sc.k, sc.s_or_ff, CUDA_R_32F,
                                         sc.lt_ws, bh, L, L, kHeadDim, kAttnScale, stream);
@@ -1240,20 +1771,30 @@ static int32_t decode_tile_batch(
         }
 
         /* to_out + bias + scale1 residual */
-        ce = lt_f16_gemm(vae->lt, sc.h_norm, pf16(lo.out_w), sc.qkv_or_act, sc.lt_ws, bl, kDim, kDim, stream);
+        ce = gemm(sc.h_norm, pf16(lo.out_w), sc.qkv_or_act, bl, kDim, kDim);
         if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
         h3_vae_bias_scale_res_kernel<<<div_up_u32(static_cast<size_t>(bl) * (kDim / 4u), 256u), 256u, 0, stream>>>(
             sc.h, sc.qkv_or_act, pf32(lo.out_b), pf32(lo.scale1), static_cast<size_t>(bl));
 
         /* norm2 -> ff.w1 -> bias+SwiGLU -> ff.w2 + bias + scale2 residual */
-        h3_vae_rmsnorm1024_kernel<<<static_cast<uint32_t>(bl), 256u, 0, stream>>>(
-            sc.h, pf32(lo.norm2), sc.h_norm, kNormEps);
+        if (use_legacy) {
+            h3_vae_rmsnorm1024_kernel<<<static_cast<uint32_t>(bl), 256u, 0, stream>>>(
+                sc.h, pf32(lo.norm2), sc.h_norm, kNormEps);
+        } else {
+            h3_vae_rmsnorm1024_sol_kernel<<<static_cast<uint32_t>(bl), 128u, 0, stream>>>(
+                sc.h, pf32(lo.norm2), sc.h_norm, kNormEps);
+        }
         __half* ff_gu = reinterpret_cast<__half*>(sc.s_or_ff);
-        ce = lt_f16_gemm(vae->lt, sc.h_norm, pf16(lo.w1_w), ff_gu, sc.lt_ws, bl, 2 * kFfnDim, kDim, stream);
+        ce = gemm(sc.h_norm, pf16(lo.w1_w), ff_gu, bl, 2 * kFfnDim, kDim);
         if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
-        h3_vae_bias_swiglu_kernel<<<div_up_u32(static_cast<size_t>(bl) * kFfnDim, 256u), 256u, 0, stream>>>(
-            ff_gu, pf32(lo.w1_b), sc.qkv_or_act, static_cast<size_t>(bl));
-        ce = lt_f16_gemm(vae->lt, sc.qkv_or_act, pf16(lo.w2_w), sc.h_norm, sc.lt_ws, bl, kDim, kFfnDim, stream);
+        if (use_legacy) {
+            h3_vae_bias_swiglu_kernel<<<div_up_u32(static_cast<size_t>(bl) * kFfnDim, 256u), 256u, 0, stream>>>(
+                ff_gu, pf32(lo.w1_b), sc.qkv_or_act, static_cast<size_t>(bl));
+        } else {
+            h3_vae_bias_swiglu_sol_kernel<<<div_up_u32(static_cast<size_t>(bl) * (kFfnDim / 2u), 256u), 256u, 0, stream>>>(
+                ff_gu, pf32(lo.w1_b), sc.qkv_or_act, static_cast<size_t>(bl));
+        }
+        ce = gemm(sc.qkv_or_act, pf16(lo.w2_w), sc.h_norm, bl, kDim, kFfnDim);
         if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
         h3_vae_bias_scale_res_kernel<<<div_up_u32(static_cast<size_t>(bl) * (kDim / 4u), 256u), 256u, 0, stream>>>(
             sc.h, sc.h_norm, pf32(lo.w2_b), pf32(lo.scale2), static_cast<size_t>(bl));
@@ -1267,7 +1808,7 @@ static int32_t decode_tile_batch(
     /* 4. Final affine LayerNorm(1024, 1e-5) on spatial tokens only (drop 5 suffix tokens) */
     h3_vae_layernorm_spatial_kernel<<<static_cast<uint32_t>(bnp), 256u, 0, stream>>>(
         sc.h, vae->d_norm_out_w, vae->d_norm_out_b, sc.h_norm, np, L, kNormEps);
-    ce = lt_f16_gemm(vae->lt, sc.h_norm, vae->d_proj_w, sc.attn_o, sc.lt_ws, bnp, kPatchOutDim, kDim, stream);
+    ce = gemm(sc.h_norm, vae->d_proj_w, sc.attn_o, bnp, kPatchOutDim, kDim);
     if (ce != cudaSuccess) return FDIT_H3_ERR_CUDA;
 
     const size_t out_elems = static_cast<size_t>(B) * 3u *
@@ -1319,6 +1860,8 @@ static int32_t decode_internal(
     }
 
     const double t0 = now_ms();
+    /* FD-W31x dynamic per-call opt-out (read on EVERY decode call). */
+    const bool use_legacy = h3_vae_use_legacy();
     const TilePlan yp = split_tiles_exact(H, vae->tile_px, vae->tile_ov_min);
     const TilePlan xp = split_tiles_exact(W, vae->tile_px, vae->tile_ov_min);
     const size_t ny = yp.starts.size();
@@ -1332,7 +1875,7 @@ static int32_t decode_internal(
     const int32_t max_b = std::min(vae->tile_batch, static_cast<int32_t>(nx));
 
     VaeScratch sc;
-    cudaError_t ce = sc.init(max_b, th, tw);
+    cudaError_t ce = sc.init(max_b, th, tw, use_legacy);
     if (ce != cudaSuccess) return FDIT_H3_ERR_OOM;
     vae->stats.peak_scratch_vram_bytes = std::max(vae->stats.peak_scratch_vram_bytes, sc.bytes);
 
@@ -1392,7 +1935,8 @@ static int32_t decode_internal(
                 }
             }
 
-            const int32_t rc = decode_tile_batch(vae, sc, h_lat_batch, nb, th, tw, h_tile_batch.data(), stream);
+            const int32_t rc = decode_tile_batch(vae, sc, h_lat_batch, nb, th, tw, use_legacy,
+                                                 h_tile_batch.data(), stream);
             if (rc != FDIT_H3_OK) return rc;
 
             /* Sequential linear blend matching vae.py:793-814 verbatim! */
@@ -1866,6 +2410,9 @@ FDIT_API void fdit_minimax_h3_vae_destroy(FditMinimaxH3Vae* vae) {
         if (p) cudaFree(p);
     }
     vae->resident_dev.clear();
+    /* FD-W31x: destroy every cached cuBLASLt plan descriptor cleanly (0 B VRAM leak). */
+    for (auto& kv : vae->lt_plans) lt_plan_destroy(kv.second);
+    vae->lt_plans.clear();
     if (vae->small_arena) { cudaFree(vae->small_arena); vae->small_arena = nullptr; }
     if (vae->lt) { cublasLtDestroy(vae->lt); vae->lt = nullptr; }
     delete vae;
