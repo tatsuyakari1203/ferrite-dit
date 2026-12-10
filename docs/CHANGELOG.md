@@ -2,6 +2,22 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W31z — AlphaAnything mid_stage NHWC-direct Pure-PTX FP16 Tensor-Core FlashAttention-2 (HEAD `56adce3`)
+
+### Added
+- **FD-W31z (`56adce3`) — AlphaAnything mid_stage NHWC-direct Pure-PTX FP16 Tensor-Core FlashAttention-2:** `cuda/src/fdit_alpha_decoder.cu` + `cuda/tests/test_alpha_decoder_fa2.cpp` — adds internal static `__global__` SoL kernel `ad_cross_attn_fa2_sol_kernel<32|64>` (Pure-PTX FP16 `mma.sync.aligned.m16n8k16` Tensor-Core FlashAttention-2 for mid_stage cross-attention, `Br=64xBc=32`, NHWC-direct `uint4` loads/stores with zero transposes, zero `s_qh`/`s_kh`/`s_vht`/`s_attn_s`/`s_attn_p` scratch allocations, single launch for all heads, any `N>=1` including odd `N`, exact scalar fallback for `sm<80`, `hd!=32/64` unchanged); compiled `sm_80`+`sm_120` (exact CMake IEEE flags): **0** warnings, **0 B** spills (**hd=32**: **69 regs** sm_120 / **74 regs** sm_80, **12,800 B** SMEM; **hd=64**: **101 regs** sm_120 / **103 regs** sm_80, **18,944 B** SMEM), exact **16/16** exports (**388/388** total `libferrite_dit.so`), dynamic per-call `FDIT_ALPHA_ATTN_LEGACY=1` opt-out.
+
+### Verified
+- FD-W31z live-verified on RTX 5060 Ti: `test_alpha_decoder_fa2` PASS (**0 failures** — `hd=32/64` x `13x17/32x32` alpha cos=**0.99999913–0.99999931**, `max_abs=4.05e-3–6.48e-3`, score_cos=**0.99999560–0.99999656**; **0 B** VRAM leak x3; **0-bit-diff** determinism; `hd=16` fallback clean; E2E ABBA `N0=225` **4.465 -> 4.380 ms = 1.019×**, `N0=1024 hd=32` **15.294 -> 15.152 ms = 1.009×**, `N0=4096` **60.177 -> 58.836 ms = 1.023×** E2E); golden `test_alpha_matting` **157/157** PASS (SoL & LEGACY=1).
+
+## Wave FD-W32a — SeedVR2 color_fix Speed-of-Light Fused 2D SMEM Wavelet, 3-Thread AdaIN & GPU LAB Histogram Match (HEAD `96bf5e6`)
+
+### Added
+- **FD-W32a (`96bf5e6`) — SeedVR2 color_fix Speed-of-Light Fused 2D SMEM Wavelet, 3-Thread AdaIN & GPU LAB Histogram Match:** `cuda/src/fdit_seedvr2.cu` + `cuda/tests/test_seedvr2_colorfix_sol.cpp` — WAVELET: linearity identity `content-F(content)+F(style)=content+F(style-content)` with hoisted uninitialized host diff staging (**-33%** PCIe, **-50%** VRAM via single 2-buffer pool `[d_a|d_b]`) + fused 2D SMEM a-trous `svr2_wavelet_2d_sol_kernel` (**5** launches vs **21** legacy; **32 regs** sm_80 / **38 regs** sm_120, **15,360 B** SMEM, **0 B** spills); ADAIN: exception-safe 3-thread CPU `run_adain_cpu_sol` (exact two-pass FP64 mean + `sum((x-cm)^2)` + NaN/Inf/`3e38f` sanitize -> **0-ULP** bit-exact, **0 B** VRAM, **0** PCIe); LAB: SoL wavelet + pooled GPU sRGB<->D65 CIELAB kernels (`svr2_rgb01_to_lab_sol_kernel` **22/23 regs**, `svr2_lab_to_rgb01_sol_kernel` **20/22 regs**, **0 B** spills) + exception-safe concurrent `std::thread` quantile histogram match on a/b(+L); dynamic per-call `FDIT_SVR2_COLORFIX_LEGACY=1` opt-out; **0** warnings, **0 B** spills on BOTH `sm_80` and `sm_120`, exact **16/16** exports (**388/388** total `libferrite_dit.so`).
+
+### Verified
+- FD-W32a live-verified on RTX 5060 Ti: `test_seedvr2_colorfix_sol` **86/86** PASS (**0 B** VRAM leak x3; 4MP `2048x2048` ABBA WAVELET **24.852 -> 23.914 ms = 1.039×**, ADAIN **22.171 -> 12.484 ms = 1.776×**, LAB **701.773 -> 217.401 ms = 3.228×**); golden `test_seedvr2 --unit` PASS (`fails=0`, in-place bit-exact=**1**, leaks=`[0,0,0]` B, SoL & LEGACY=1).
+
 ## Wave FD-W31x — MiniMax H3 VAE Pure-PTX FP16 Tensor-Core FlashAttention-2 & Fused Norm/SwiGLU (HEAD `ea072bf`)
 
 ### Added
