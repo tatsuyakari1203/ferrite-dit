@@ -12,11 +12,19 @@
 #include <math.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>                         /* getenv — dynamic per-call legacy toggle */
+#include <string.h>                         /* strcmp — dynamic per-call legacy toggle */
 
 #define FD_FS_BLOCK 256
 #define FD_FS_TILE_H FD_FS_BLOCK            /* horizontal box tile: contiguous cols/block */
 #define FD_FS_TILE_X 32                     /* vertical box tile columns */
 #define FD_FS_TILE_Y (FD_FS_BLOCK / FD_FS_TILE_X)  /* vertical box tile rows (TX*TY==block) */
+
+/* Wave FD-W30n Speed-of-Light cascaded path constants. */
+#define FD_FS_SOL_TJ   512                  /* H-cascade tile columns (kernel 1) */
+#define FD_FS_SOL_TX   32                   /* V-cascade tile columns (kernel 2) */
+#define FD_FS_SOL_TY   32                   /* V-cascade tile rows    (kernel 2) */
+#define FD_FS_Q25      33554432.0f          /* Q25 scale; (2*32+1)*2^25 < 2^31 overflow-free */
 
 /* ------------------------------------------------------------------ */
 /* Device helpers (inline scalar floats only — never host constexpr). */
@@ -200,6 +208,262 @@ static __global__ void fd_fs_reconstruct_kernel(const float* src,
 }
 
 /* ------------------------------------------------------------------ */
+/* Wave FD-W30n Speed-of-Light cascaded kernels (SoL path).             */
+/* ------------------------------------------------------------------ */
+
+/* Block-wide inclusive prefix scan over sh[0..N-1] (N <= 768) with 256 threads:
+ * contiguous per-thread chunks of up to 3 elements, FULL Hillis-Steele warp scan
+ * (off=1,2,4,8,16; lane==31 -> wt[warp]), warp-0 off=1,2,4 scan of the 8 warp
+ * totals, trailing __syncthreads(). Every __shfl_up_sync is hoisted BEFORE its
+ * conditional (full-mask deadlock rule); all values are scalar registers. */
+static __device__ __forceinline__ void fd_fs_sol_scan(uint32_t* sh, int N, uint32_t* wt,
+                                                      int tid, int lane, int warp) {
+    const int base = tid * 3;                                  /* fixed 3-element chunks */
+    uint32_t v0 = 0u, v1 = 0u, v2 = 0u;
+    if (base + 0 < N) v0 = sh[base + 0];
+    if (base + 1 < N) v1 = sh[base + 1];
+    if (base + 2 < N) v2 = sh[base + 2];
+    const uint32_t s = v0 + v1 + v2;
+
+    uint32_t w = s;                                           /* full-mask warp scan */
+    #pragma unroll
+    for (int off = 1; off <= 16; off <<= 1) {
+        const uint32_t up = __shfl_up_sync(0xffffffffu, w, off);
+        if (lane >= off) w += up;                             /* shuffle hoisted above conditional */
+    }
+    if (lane == 31) wt[warp] = w;                             /* warp totals -> wt[8] */
+    __syncthreads();
+    if (warp == 0) {                                          /* warp-0 scans the 8 totals */
+        uint32_t t8 = (lane < 8) ? wt[lane] : 0u;
+        #pragma unroll
+        for (int off = 1; off <= 4; off <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xffffffffu, t8, off);
+            if (lane >= off) t8 += up;                        /* shuffle hoisted above conditional */
+        }
+        if (lane < 8) wt[lane] = t8;                          /* inclusive warp-total prefixes */
+    }
+    __syncthreads();
+
+    const uint32_t excl = (w - s) + (warp > 0 ? wt[warp - 1] : 0u);
+    uint32_t run = excl;                                      /* write back INCLUSIVE prefixes */
+    if (base + 0 < N) { run += v0; sh[base + 0] = run; }
+    if (base + 1 < N) { run += v1; sh[base + 1] = run; }
+    if (base + 2 < N) { run += v2; sh[base + 2] = run; }
+    __syncthreads();                                          /* trailing barrier */
+}
+
+/* Kernel 1 — fuses legacy sanitize + box_h(Rp) + box_h(Rv) into ONE O(1) launch.
+ * Per row y and column tile [j0, min(W, j0+TJ)): stages the Rp-halo-replicate-
+ * padded Rec.709 luma row as Q25 into static SMEM sh0[592], block-scans it, then
+ * pass 1 emits H_Rp(L_src) (Q25 into sh1[576], float into h_fine) and pass 2
+ * gathers the Rv halo and block-scans again to emit H_Rv(H_Rp(L_src)) into
+ * h_coarse. In-tile pixels write L_src exactly ONCE (eliminates the legacy
+ * sanitize launch). Static SMEM: sh0[592]+sh1[576]+wt[8] uint32 ~= 4.7 KiB.
+ * Matrix identity: V_Rv(H_Rv(V_Rp(H_Rp(x)))) == V_Rv(V_Rp(H_Rv(H_Rp(x)))). */
+static __global__ void fd_fs_h_cascade_sol(const float* src, float* Lsrc,
+                                           float* hfine, float* hcoarse,
+                                           int W, int H, int Rp, int Rv, int linear) {
+    __shared__ uint32_t sh0[FD_FS_SOL_TJ + 2 * 32 + 2 * 8];   /* [592] */
+    __shared__ uint32_t sh1[FD_FS_SOL_TJ + 2 * 32];           /* [576] */
+    __shared__ uint32_t wt[8];
+    const int TJ = FD_FS_SOL_TJ;
+    const int tid = threadIdx.x;                              /* blockDim.x == 256 */
+    const int lane = tid & 31, warp = tid >> 5;
+    const float invn_p_q25 = (1.0f / (float)(2 * Rp + 1)) * (1.0f / FD_FS_Q25);
+    const float invn_v_q25 = (1.0f / (float)(2 * Rv + 1)) * (1.0f / FD_FS_Q25);
+
+    for (int jb = blockIdx.x; (size_t)jb * TJ < (size_t)W; jb += gridDim.x) {
+        const int j0 = jb * TJ;
+        for (int y = blockIdx.y; y < H; y += gridDim.y) {
+            const int k_lo = j0 - Rv < 0 ? 0 : j0 - Rv;
+            const int k_hi = fd_fs_clampi(j0 + TJ - 1 + Rv, 0, W - 1);
+            const int K = k_hi - k_lo + 1;                    /* <= TJ + 2*Rv <= 576 */
+            const int N0 = K + 2 * Rp;                        /* <= 592 */
+            const size_t rowbase = (size_t)y * (size_t)W;
+
+            for (int t = tid; t < N0; t += FD_FS_BLOCK) {     /* coalesced load stage */
+                const int gx = k_lo - Rp + t;
+                const int col = fd_fs_clampi(gx, 0, W - 1);  /* replicate padding */
+                const size_t g3 = ((size_t)y * (size_t)W + (size_t)col) * 3u;
+                const float r  = fd_fs_chan(src[g3 + 0], linear);
+                const float gg = fd_fs_chan(src[g3 + 1], linear);
+                const float b  = fd_fs_chan(src[g3 + 2], linear);
+                const float L = 0.2126f * r + 0.7152f * gg + 0.0722f * b;
+                sh0[t] = __float2uint_rn(L * FD_FS_Q25);      /* Q25, overflow-free */
+                if (gx >= j0 && gx < W && gx < j0 + TJ)       /* in-tile pixel once */
+                    Lsrc[rowbase + gx] = L;
+            }
+            __syncthreads();
+            fd_fs_sol_scan(sh0, N0, wt, tid, lane, warp);     /* prefix over sh0[0..N0-1] */
+
+            for (int t = tid; t < K; t += FD_FS_BLOCK) {      /* pass 1: H_Rp window */
+                const uint32_t sum1 = sh0[t + 2 * Rp] - (t > 0 ? sh0[t - 1] : 0u);
+                sh1[t] = __float2uint_rn((float)sum1 * (1.0f / (float)(2 * Rp + 1)));
+                const int col = k_lo + t;
+                if (col >= j0 && col < j0 + TJ && col < W)
+                    hfine[rowbase + col] = (float)sum1 * invn_p_q25;
+            }
+            __syncthreads();
+
+            const int outw = W - j0 < TJ ? W - j0 : TJ;       /* min(W-j0, TJ) */
+            const int N1 = outw + 2 * Rv;                     /* <= 576 */
+            for (int t = tid; t < N1; t += FD_FS_BLOCK) {     /* pass 2 gather */
+                const int c = fd_fs_clampi(j0 - Rv + t, 0, W - 1);   /* inside [k_lo,k_hi] */
+                sh0[t] = sh1[c - k_lo];
+            }
+            __syncthreads();
+            fd_fs_sol_scan(sh0, N1, wt, tid, lane, warp);     /* prefix over sh0[0..N1-1] */
+
+            for (int k = 0; k < 2; ++k) {                     /* pass 2 emit: H_Rv(H_Rp) */
+                const int j = j0 + tid + k * FD_FS_BLOCK;
+                if (j < W) {
+                    const int idx = j - j0;
+                    const uint32_t sum2 = sh0[idx + 2 * Rv] - (idx > 0 ? sh0[idx - 1] : 0u);
+                    hcoarse[rowbase + j] = (float)sum2 * invn_v_q25;
+                }
+            }
+            __syncthreads();                                  /* SMEM reuse barrier */
+        }
+    }
+}
+
+/* Kernel 2 — fuses legacy box_v(Rp) + box_v(Rv) + reconstruct into ONE O(1)
+ * launch. Dynamic SMEM (uint32): sh_f[Nfmax*32] stages halo-replicate-padded
+ * h_fine rows, sh0[N0max*32] stages h_coarse rows, sh1[Kmax*32] holds the V_Rp
+ * slide results; total <= (48+112+96)*32*4 == 32 KiB at max Rp=8, Rv=32.
+ * Pass 1 runs an O(1) vertical +1/-1 slide over sh0 (window 2Rp+1, each ty owns
+ * a contiguous sub-strip of K rows, step=(K+7)/8). Pass 2 runs simultaneous
+ * O(1) slides for 4 consecutive rows per thread (cy0 = ty*4 .. ty*4+3): acc_f
+ * over sh_f (window 2Rp+1 -> L_fine), acc_c over sh1 (window 2Rv+1 with
+ * replicate clamp -> L_coarse), then the exact band reconstruction inline
+ * (exact 0-ULP protect/opacity passthrough, skin mask, proportional/additive
+ * RGB rescale, opacity blend, clamp + sRGB encode). No __restrict__ on src/dst:
+ * exact in-place dst==src is valid. */
+static __global__ void fd_fs_v_cascade_recon_sol(const float* src, const float* Lsrc,
+                                                 const float* hfine, const float* hcoarse,
+                                                 const float* skin, const float* prot,
+                                                 float* dst, int W, int H,
+                                                 int Rp, int Rv, FditFreqSepConfig cfg) {
+    const int TX = FD_FS_SOL_TX, TY = FD_FS_SOL_TY;           /* TX==32, TY==32 */
+    const int tx = threadIdx.x, ty = threadIdx.y;             /* blockDim == (32,8) */
+    const int Kmax = fd_fs_clampi(TY + 2 * Rv, 1, H);         /* min(H, TY+2Rv) <= 96 */
+    const int N0max = Kmax + 2 * Rp;                          /* <= 112 */
+    const int Nfmax = TY + 2 * Rp;                            /* <= 48 */
+    extern __shared__ uint32_t dyn[];
+    uint32_t* sh_f = dyn;                                     /* [Nfmax*32] */
+    uint32_t* sh0  = dyn + Nfmax * TX;                        /* [N0max*32] */
+    uint32_t* sh1  = dyn + (Nfmax + N0max) * TX;              /* [Kmax*32] */
+    const float invn_p     = 1.0f / (float)(2 * Rp + 1);      /* Q25-mean divisor (no 2^-25) */
+    const float invn_p_q25 = invn_p * (1.0f / FD_FS_Q25);
+    const float invn_v_q25 = (1.0f / (float)(2 * Rv + 1)) * (1.0f / FD_FS_Q25);
+
+    for (int xb = blockIdx.x; (size_t)xb * TX < (size_t)W; xb += gridDim.x) {   /* grid-stride */
+        const int x0 = xb * TX;
+        for (int yb = blockIdx.y; (size_t)yb * TY < (size_t)H; yb += gridDim.y) {
+            const int i0 = yb * TY;
+            const int k_lo = i0 - Rv < 0 ? 0 : i0 - Rv;
+            const int k_hi = fd_fs_clampi(i0 + TY - 1 + Rv, 0, H - 1);
+            const int K = k_hi - k_lo + 1;
+
+            for (int r = ty; r < Nfmax; r += 8) {             /* stage h_fine halo rows */
+        const int gr = fd_fs_clampi(i0 - Rp + r, 0, H - 1);   /* replicate padding */
+        const int gc = fd_fs_clampi(x0 + tx, 0, W - 1);
+        sh_f[r * TX + tx] = __float2uint_rn(hfine[(size_t)gr * W + gc] * FD_FS_Q25);
+    }
+    for (int r = ty; r < N0max; r += 8) {                     /* stage h_coarse halo rows */
+        const int gr = fd_fs_clampi(k_lo - Rp + r, 0, H - 1);
+        const int gc = fd_fs_clampi(x0 + tx, 0, W - 1);
+        sh0[r * TX + tx] = __float2uint_rn(hcoarse[(size_t)gr * W + gc] * FD_FS_Q25);
+    }
+            __syncthreads();
+
+            /* Pass 1: O(1) vertical +1/-1 slide over sh0 (window 2Rp+1); each ty owns a
+             * contiguous sub-strip of K rows, step=(K+7)/8. sh1 holds Q25 means. */
+            const int step = (K + 7) / 8;
+            const int r_beg = ty * step;
+            const int r_end = (ty + 1) * step < K ? (ty + 1) * step : K;
+            if (r_beg < r_end) {
+                uint32_t acc = 0u;                            /* window rows r_beg..r_beg+2Rp */
+                for (int d = 0; d <= 2 * Rp; ++d) acc += sh0[(r_beg + d) * TX + tx];
+                for (int r = r_beg; r < r_end; ++r) {
+                    sh1[r * TX + tx] = __float2uint_rn((float)acc * invn_p);   /* Q25 mean */
+                    if (r + 1 < r_end) {                      /* O(1) slide to row r+1 */
+                        acc += sh0[(r + 1 + 2 * Rp) * TX + tx];
+                        acc -= sh0[r * TX + tx];
+                    }
+                }
+            }
+            __syncthreads();
+
+            const int cy0 = ty * 4;                           /* pass 2: 4 rows/thread */
+    for (int k = 0; k < 4; ++k) {
+        const int cy = cy0 + k;                               /* tile-local row index */
+        const int gi = i0 + cy, gx = x0 + tx;
+        uint32_t acc_f = 0u;
+        for (int d = -Rp; d <= Rp; ++d) acc_f += sh_f[(cy + d + Rp) * TX + tx];
+        const float Lfine = (float)acc_f * invn_p_q25;
+        uint32_t acc_c = 0u;
+        for (int d = -Rv; d <= Rv; ++d)
+            acc_c += sh1[(fd_fs_clampi(gi + d, 0, H - 1) - k_lo) * TX + tx];
+        const float Lcoarse = (float)acc_c * invn_v_q25;
+
+        if (gi < H && gx < W) {
+            const size_t i = (size_t)gi * W + gx;
+            const size_t g3 = i * 3u;
+
+            /* Exact 0-ULP passthrough: protect lock OR opacity <= 0. Bitwise copy
+             * of the original 3 channels when dst differs from src. */
+            int passthru = cfg.opacity <= 0.0f ? 1 : 0;
+            if (!passthru && prot != NULL) {
+                const float pv = prot[i];
+                if (isfinite(pv) && pv >= cfg.protect_thresh) passthru = 1;
+            }
+            if (passthru) {
+                if (dst != src) {                             /* exact bitwise passthrough */
+                    const uint32_t* su = (const uint32_t*)src;
+                    uint32_t* du = (uint32_t*)dst;
+                    du[g3 + 0] = su[g3 + 0]; du[g3 + 1] = su[g3 + 1]; du[g3 + 2] = su[g3 + 2];
+                }
+                continue;
+            }
+
+            float sm = 0.0f;                                  /* sanitized skin mask value */
+            if (skin != NULL) {
+                const float sv = skin[i];
+                sm = isfinite(sv) ? fd_fs_clamp01(sv) : 0.0f;
+            }
+
+            const float Ls = Lsrc[i];
+            const float High = Ls - Lfine;                    /* natural pores & eyelashes */
+            const float Mid  = Lfine - Lcoarse;               /* contour relief */
+
+            const float eff_mid_gain = cfg.mid_clarity * (1.0f - sm + sm * cfg.skin_mid_scale);
+            float delta_mid = Mid * eff_mid_gain;             /* hard clamp vs edge haloing */
+            delta_mid = fminf(fmaxf(delta_mid, -cfg.halo_clamp), cfg.halo_clamp);
+
+            float Lnew = Lcoarse + Mid + delta_mid            /* Low + Mid (+ clamped boost) */
+                       - cfg.low_smooth * sm * Mid * 0.5f    /* extra-smooth Low blotch blend */
+                       + High * cfg.high_gain;               /* untouched 1.0x pores at gain=1 */
+            Lnew = fd_fs_clamp01(Lnew);
+
+            for (int c = 0; c < 3; ++c) {                     /* proportional RGB rescale */
+                const float cv = fd_fs_chan(src[g3 + c], cfg.input_is_linear);
+                float tgt;
+                if (Ls >= 1e-3f) tgt = cv * (Lnew / fmaxf(Ls, 1e-5f));   /* proportional */
+                else             tgt = cv + (Lnew - Ls);                 /* additive near black */
+                float outv = cv + cfg.opacity * (tgt - cv);              /* opacity blend */
+                outv = fd_fs_clamp01(outv);                              /* clamp [0,1] */
+                if (!cfg.input_is_linear) outv = fd_fs_linear_to_srgb(outv); /* re-encode sRGB output */
+                dst[g3 + c] = fd_fs_clamp01(outv);                        /* clamp [0,1] */
+            }
+        }
+    }
+            __syncthreads();                                  /* SMEM reuse barrier */
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Host helpers (all static).                                          */
 /* ------------------------------------------------------------------ */
 
@@ -352,6 +616,51 @@ FDIT_API int32_t fdit_freq_sep_apply_rgb_f32(const float* d_src_rgb_hwc,
 
     const int Rp = cfg->pore_radius;      /* validated [1,8] */
     const int Rv = cfg->volume_radius;    /* validated (Rp,32] */
+
+    /* Dynamic per-call legacy toggle: getenv on EVERY call, never cached.
+     * FDIT_FREQ_SEP_LEGACY=1 runs the verbatim legacy 6-launch path; anything
+     * else takes the Wave FD-W30n Speed-of-Light 2-kernel cascaded path. */
+    const char* fs_legacy_env = getenv("FDIT_FREQ_SEP_LEGACY");
+    const int legacy_path = (fs_legacy_env != NULL && strcmp(fs_legacy_env, "1") == 0);
+
+    if (!legacy_path) {
+        /* Opacity == 0.0f fast path: exact 0-ULP bitwise passthrough of all
+         * 3n floats (NaN payloads included), 100% CUDA-Graph safe. */
+        if (cfg->opacity == 0.0f) {
+            if (d_dst_rgb_hwc == d_src_rgb_hwc) return 0;     /* in-place no-op */
+            cudaError_t me = cudaMemcpyAsync(d_dst_rgb_hwc, d_src_rgb_hwc,
+                                             n * 3u * sizeof(float),
+                                             cudaMemcpyDeviceToDevice, stream);
+            return me == cudaSuccess ? 0 : -3;
+        }
+
+        /* SoL: TWO O(1) kernel launches replace the legacy six.
+         * Kernel 1 writes L_src, h_fine (=H_Rp(L_src)) and h_coarse
+         * (=H_Rv(H_Rp(L_src))) into workspace planes [0],[2],[3]; kernel 2
+         * runs both vertical cascades and the exact reconstruction. */
+        unsigned gxh = (unsigned)(((size_t)width + FD_FS_SOL_TJ - 1) / FD_FS_SOL_TJ);
+        unsigned gyh = (unsigned)((size_t)height < 65535u ? (size_t)height : 65535u);
+        unsigned gxv = (unsigned)(((size_t)width + FD_FS_SOL_TX - 1) / FD_FS_SOL_TX);
+        unsigned gyv = (unsigned)((size_t)height + FD_FS_SOL_TY - 1) / FD_FS_SOL_TY;
+        if (gxh > 65535u) gxh = 65535u;
+        if (gxv > 65535u) gxv = 65535u;
+        if (gyv > 65535u) gyv = 65535u;
+        const int Kmax_v = height < FD_FS_SOL_TY + 2 * Rv ? height : FD_FS_SOL_TY + 2 * Rv;
+        const int Nfmax_v = FD_FS_SOL_TY + 2 * Rp;
+        const int N0max_v = Kmax_v + 2 * Rp;
+        const size_t smem_v = ((size_t)Nfmax_v + (size_t)N0max_v + (size_t)Kmax_v)
+                              * (size_t)FD_FS_SOL_TX * sizeof(uint32_t);   /* <= 32 KiB */
+        const dim3 gh(gxh, gyh), gv(gxv, gyv), blk_v(FD_FS_SOL_TX, FD_FS_SOL_TY / 4);
+
+        fd_fs_h_cascade_sol<<<gh, FD_FS_BLOCK, 0, stream>>>(
+            d_src_rgb_hwc, L_src, L_fine, L_coarse, width, height, Rp, Rv, cfg->input_is_linear);
+        fd_fs_v_cascade_recon_sol<<<gv, blk_v, smem_v, stream>>>(
+            d_src_rgb_hwc, L_src, L_fine, L_coarse,
+            d_skin_mask_opt, d_protect_mask_opt, d_dst_rgb_hwc, width, height, Rp, Rv, *cfg);
+
+        cudaError_t err = cudaGetLastError();
+        return err == cudaSuccess ? 0 : -3;
+    }
 
     /* int64-safe tile counts; grid dims capped at 65535 — kernels' tile stride
      * loops cover the remainder. */
