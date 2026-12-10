@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W30g Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `7396643`)
+
+4.36× BlazeFaceFullRange Trunk Fusion + Resolution- & Pointer-Independent Full-Trunk CUDA Graph + Pinned Host Readback (replaces the eager BlazeFaceFullRange trunk launch ladder with static specialized 0-bit-diff trunk kernels + a resolution- and pointer-independent full-trunk CUDA Graph + pinned host readback, runtime per-call toggles `FDIT_FACE_ROI_LEGACY=1` / `FDIT_FACE_ROI_GRAPH_OFF=1`) — verified with **0 differing bits**:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30g (`7396643`) | 4.36× BlazeFaceFullRange Trunk Fusion + Resolution- & Pointer-Independent Full-Trunk CUDA Graph + Pinned Host Readback (`cuda/src/fdit_face_roi.cu`, `cuda/tests/test_face_roi_cuda_graph.cpp`) | Replaces the eager BlazeFaceFullRange trunk launch ladder with static specialized 0-bit-diff trunk kernels outside anon ns (`bf_stem3x3_s2`, `bf_dw3x3<1|2>` with 2D zero-div/mod `(16,16,C)`/`(8,8,C)` grids + branchless interior path, `bf_pw1x1_c1`/`bf_pw1x1_c4` with outer-`ci` 4-channel register tiling, fused `bf_pw2_res` FRBlock pointwise+residual+ReLU, and fused `bf_lat_fuse` FPN lateral+ReLU+add), eliminating 23 standalone `bf_add_relu_kernel` launches and DRAM round-trips; resolution- and pointer-independent full-trunk CUDA Graph capture/replay (`trunk_graph_exec` captured once on a lazily created non-blocking `graph_stream` with `cudaStreamCaptureModeThreadLocal`, replayed on any caller stream including legacy `nullptr`; outer-capture fail-fast returning `FDIT_FACE_ROI_ERR_CUDA` without corrupting caller capture); 156 KiB pinned host readback (`cudaHostAlloc` with automatic pageable vector fallback) + zero-copy FPN taps (backbone blocks 4/7/10 write `tap0/tap1/tap2` directly, eliminating 3 D2D `cudaMemcpyAsync` calls); runtime per-call toggles `FDIT_FACE_ROI_LEGACY=1` (verbatim pre-fusion eager reference) and `FDIT_FACE_ROI_GRAPH_OFF=1` (fused eager path), zero public C ABI changes |
+
+Final state: Public C ABI unchanged by this wave — exact 385/385 `FDIT_API` exports (`7/7` `fdit_face_roi_*`), 0 new leaked global kernel symbols; `-Wall -Wextra -Werror` clean; **`0 B`** stack frame / spill stores / spill loads on BOTH `sm_80` and `sm_120`; live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification: `cuda/tests/test_face_roi_cuda_graph.cpp`: **99/99** PASS (exact `uint32_t` 0-bit-diff vs BOTH `LEGACY=1` and `GRAPH_OFF=1` across `{640x480, 1280x720, 1920x1080, 2048x1536}` × `srgb={0,1}` × 2 device ptrs × non-null/null streams with black-image pinned-buffer refresh; outer-capture fail-fast; **0 B** VRAM leak across 3 full `create -> 3x detect -> destroy` cycles); existing golden regression `cuda/tests/test_face_roi.cpp`: **31/31** PASS; interleaved ABBA @ `1920x1080` (5 warmup + 30 timed iters): non-null stream **1.584 -> 0.363 ms** (**4.36×**, fused eager **0.368 ms**), legacy `nullptr` **1.584 -> 0.363 ms** (**4.36×**, fused eager **0.369 ms**).
+
+---
+
 ## Wave FD-W30f Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `e7d2574`)
 
 0-BIT-DIFF Overlapped-Halo SMEM Multi-Step Fused MLFE + Compact Peak VRAM (replaces the legacy per-level upsample + 4 stride-2 RB-GS + finalize ladder in `run_mlfe_impl<kOverhang>`, accelerating BOTH `fdit_alpha_estimate_foreground_ml_f16` and `fdit_alpha_defringe_f16`, runtime per-call `FDIT_ALPHA_MLFE_LEGACY=1` opt-out) — verified with **0 differing bits**:
