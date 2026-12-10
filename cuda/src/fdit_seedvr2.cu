@@ -95,6 +95,13 @@ static inline bool svr2_colorfix_use_legacy() {
     return (e != nullptr && e[0] == '1' && e[1] == '\0');
 }
 
+/* FD-W32c dynamic per-call opt-out: reads the env on EVERY resize call so the
+ * untouched legacy single-threaded path stays selectable at runtime (zero caching!). */
+static inline bool svr2_resize_use_legacy() {
+    const char* e = getenv("FDIT_SVR2_RESIZE_LEGACY");
+    return (e != nullptr && e[0] == '1' && e[1] == '\0');
+}
+
 struct SyncOnErr {
     cudaStream_t stream = nullptr;
     fdit::DoubleBufBlockStreamer* streamer = nullptr;
@@ -1786,6 +1793,247 @@ static inline bool p6_safe_mul(size_t a, size_t b, size_t& out) {
     return true;
 }
 
+/* FD-W32c shared tap-table builder: IDENTICAL arithmetic for the legacy AND the
+ * SoL multi-threaded paths (guarantees 0-ULP bit-exact parity by construction). */
+struct Svr2ResizeTapTable {
+    std::vector<int32_t> start;
+    std::vector<int32_t> count;
+    std::vector<size_t>  offset;
+    std::vector<float>   weights;
+};
+
+static void svr2_resize_build_taps(int32_t n_in, int32_t n_out, Svr2ResizeTapTable& tt) {
+    const float ratio = static_cast<float>(n_in) / static_cast<float>(n_out);
+    const float fscale = std::max(1.0f, ratio);
+    const float inv_fs = 1.0f / fscale;
+    const float radius = 2.0f * fscale;
+    const int32_t max_k = std::min(n_in, static_cast<int32_t>(ceilf(2.0f * radius)) + 2);
+    tt.start.resize(static_cast<size_t>(n_out));
+    tt.count.resize(static_cast<size_t>(n_out));
+    tt.offset.resize(static_cast<size_t>(n_out));
+    tt.weights.reserve(static_cast<size_t>(n_out) * static_cast<size_t>(std::max(1, max_k)));
+    std::vector<float> row_w;
+    for (int32_t i = 0; i < n_out; ++i) {
+        const float center = (static_cast<float>(i) + 0.5f) * ratio - 0.5f;
+        const int32_t k0_raw = static_cast<int32_t>(floorf(center - radius));
+        const int32_t k1_raw = static_cast<int32_t>(ceilf(center + radius));
+        const int32_t c0 = std::min(n_in - 1, std::max(0, k0_raw));
+        const int32_t c1 = std::min(n_in - 1, std::max(0, k1_raw));
+        const int32_t span = c1 - c0 + 1;
+        row_w.assign(static_cast<size_t>(span), 0.0f);
+        float sum = 0.0f;
+        /* Fold OOB clamped border tap weights directly into [0, n_in - 1]. */
+        for (int32_t k = k0_raw; k <= k1_raw; ++k) {
+            const float w = mitchell_netravali((center - static_cast<float>(k)) * inv_fs);
+            if (w == 0.0f) continue;
+            const int32_t ck = std::min(n_in - 1, std::max(0, k));
+            row_w[static_cast<size_t>(ck - c0)] += w;
+            sum += w;
+        }
+        /* Trim leading & trailing exact-zero taps cleanly. */
+        int32_t lo = 0, hi = span - 1;
+        while (lo < hi && row_w[static_cast<size_t>(lo)] == 0.0f) ++lo;
+        while (hi > lo && row_w[static_cast<size_t>(hi)] == 0.0f) --hi;
+        const float inv = (fabsf(sum) > 1e-8f) ? (1.0f / sum) : 1.0f;
+        tt.start[static_cast<size_t>(i)] = c0 + lo;
+        tt.offset[static_cast<size_t>(i)] = tt.weights.size();
+        const int32_t cnt = hi - lo + 1;
+        for (int32_t j = lo; j <= hi; ++j) {
+            tt.weights.push_back(row_w[static_cast<size_t>(j)] * inv);
+        }
+        tt.count[static_cast<size_t>(i)] = cnt;
+    }
+}
+
+/* FD-W32c exception-safe parallel row-stripe runner: splits [0, n_rows) into
+ * min(n_threads, n_rows) contiguous stripes; every worker catches into a
+ * pre-sized std::vector<std::exception_ptr>; ALL threads join even if
+ * emplace_back throws; first worker exception rethrown after join. */
+template <typename StripeFn>
+static void svr2_resize_run_stripes(int32_t n_rows, uint32_t n_threads, StripeFn&& fn) {
+    const uint32_t active = std::min<uint32_t>(n_threads, static_cast<uint32_t>(n_rows));
+    if (active <= 1u) { fn(0, n_rows); return; }
+    std::vector<std::exception_ptr> errs(active);
+    std::vector<std::thread> th;
+    th.reserve(active);
+    try {
+        for (uint32_t t = 0; t < active; ++t) {
+            th.emplace_back([&, t]() {
+                try {
+                    const int64_t base = static_cast<int64_t>(n_rows);
+                    const int64_t act  = static_cast<int64_t>(active);
+                    const int32_t y0 = static_cast<int32_t>((base * static_cast<int64_t>(t)) / act);
+                    const int32_t y1 = static_cast<int32_t>((base * static_cast<int64_t>(t + 1u)) / act);
+                    fn(y0, y1);
+                } catch (...) {
+                    errs[t] = std::current_exception();
+                }
+            });
+        }
+    } catch (...) {
+        const std::exception_ptr launch_err = std::current_exception();
+        for (std::thread& x : th) { if (x.joinable()) x.join(); }
+        for (const std::exception_ptr& e : errs) { if (e) std::rethrow_exception(e); }
+        std::rethrow_exception(launch_err);
+    }
+    for (std::thread& x : th) x.join();
+    for (const std::exception_ptr& e : errs) { if (e) std::rethrow_exception(e); }
+}
+
+/* FD-W32c SoL multi-threaded path (default when !svr2_resize_use_legacy()):
+ * identical loop order / arithmetic / ar clamp / [0,1] clamp / sRGB transfer as
+ * the legacy single-threaded body -> 0-ULP bit-exact (uint32 bit-identical). */
+static void svr2_resize_sol(
+    const uint8_t* src, int32_t sw, int32_t sh,
+    float* dst_nchw_01, int32_t dw, int32_t dh,
+    float ar_strength, bool linear_light)
+{
+    const size_t total_px = std::max(static_cast<size_t>(sw) * static_cast<size_t>(sh),
+                                     static_cast<size_t>(dw) * static_cast<size_t>(dh));
+    uint32_t n_threads = std::min<uint32_t>(8u,
+                            std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+    if (total_px < 32768u || n_threads <= 1u) n_threads = 1u;
+
+    if (sw == dw && sh == dh) {
+        const size_t d_plane = static_cast<size_t>(dw) * static_cast<size_t>(dh);
+        svr2_resize_run_stripes(sh, n_threads, [&](int32_t y0, int32_t y1) {
+            for (int32_t y = y0; y < y1; ++y) {
+                const uint8_t* sr = src + static_cast<size_t>(y) * static_cast<size_t>(sw) * 3u;
+                float* o0 = dst_nchw_01 + static_cast<size_t>(y) * static_cast<size_t>(dw);
+                float* o1 = o0 + d_plane;
+                float* o2 = o1 + d_plane;
+                for (int32_t x = 0; x < dw; ++x) {
+                    const size_t i3 = static_cast<size_t>(x) * 3u;
+                    o0[x] = static_cast<float>(sr[i3 + 0u]) * (1.0f / 255.0f);
+                    o1[x] = static_cast<float>(sr[i3 + 1u]) * (1.0f / 255.0f);
+                    o2[x] = static_cast<float>(sr[i3 + 2u]) * (1.0f / 255.0f);
+                }
+            }
+        });
+        return;
+    }
+
+    const float ar = std::min(1.0f, std::max(0.0f, ar_strength));
+    float lut[256];
+    for (int i = 0; i < 256; ++i) {
+        const float s = static_cast<float>(i) * (1.0f / 255.0f);
+        lut[i] = linear_light ? p6_srgb_to_lin_h(s) : s;
+    }
+
+    Svr2ResizeTapTable tx{}, ty{};
+    svr2_resize_build_taps(sw, dw, tx);
+    svr2_resize_build_taps(sh, dh, ty);
+
+    /* UNINITIALIZED tmp buffer via unique_ptr<float[]> (eliminates the
+     * multi-tens-of-MB zero-fill memset of the legacy std::vector<float>!). */
+    std::unique_ptr<float[]> tmp(new float[static_cast<size_t>(sh) * static_cast<size_t>(dw) * 3u]);
+
+    /* Separable horizontal pass across sh row stripes -> tmp [sh, dw, 3]. */
+    svr2_resize_run_stripes(sh, n_threads, [&](int32_t y0, int32_t y1) {
+        for (int32_t y = y0; y < y1; ++y) {
+            const uint8_t* sr = src + static_cast<size_t>(y) * static_cast<size_t>(sw) * 3u;
+            float* dr = tmp.get() + static_cast<size_t>(y) * static_cast<size_t>(dw) * 3u;
+            for (int32_t x = 0; x < dw; ++x) {
+                const int32_t k0 = tx.start[static_cast<size_t>(x)];
+                const int32_t cnt = tx.count[static_cast<size_t>(x)];
+                const float* w = tx.weights.data() + tx.offset[static_cast<size_t>(x)];
+                float r = 0.f, g = 0.f, bl = 0.f;
+                float r_lo = 1.f, r_hi = 0.f, g_lo = 1.f, g_hi = 0.f, b_lo = 1.f, b_hi = 0.f;
+                bool has_pos = false;
+                for (int32_t j = 0; j < cnt; ++j) {
+                    const float wk = w[j];
+                    if (wk == 0.0f) continue;
+                    const int32_t px = std::min(sw - 1, std::max(0, k0 + j));
+                    const size_t p3 = static_cast<size_t>(px) * 3u;
+                    const float vr = lut[sr[p3 + 0u]];
+                    const float vg = lut[sr[p3 + 1u]];
+                    const float vb = lut[sr[p3 + 2u]];
+                    r  += wk * vr;
+                    g  += wk * vg;
+                    bl += wk * vb;
+                    if (wk > 0.0f) {
+                        if (!has_pos) {
+                            r_lo = r_hi = vr; g_lo = g_hi = vg; b_lo = b_hi = vb;
+                            has_pos = true;
+                        } else {
+                            r_lo = std::min(r_lo, vr); r_hi = std::max(r_hi, vr);
+                            g_lo = std::min(g_lo, vg); g_hi = std::max(g_hi, vg);
+                            b_lo = std::min(b_lo, vb); b_hi = std::max(b_hi, vb);
+                        }
+                    }
+                }
+                if (has_pos && ar > 0.0f) {
+                    const float rc = std::min(r_hi, std::max(r_lo, r));
+                    const float gc = std::min(g_hi, std::max(g_lo, g));
+                    const float bc = std::min(b_hi, std::max(b_lo, bl));
+                    r  += ar * (rc - r);
+                    g  += ar * (gc - g);
+                    bl += ar * (bc - bl);
+                }
+                const size_t x3 = static_cast<size_t>(x) * 3u;
+                dr[x3 + 0u] = std::min(1.0f, std::max(0.0f, r));
+                dr[x3 + 1u] = std::min(1.0f, std::max(0.0f, g));
+                dr[x3 + 2u] = std::min(1.0f, std::max(0.0f, bl));
+            }
+        }
+    });
+
+    /* Separable vertical pass across dh row stripes -> dst_nchw_01 [3, dh, dw]. */
+    const size_t d_plane = static_cast<size_t>(dw) * static_cast<size_t>(dh);
+    svr2_resize_run_stripes(dh, n_threads, [&](int32_t y0, int32_t y1) {
+        for (int32_t y = y0; y < y1; ++y) {
+            const int32_t k0 = ty.start[static_cast<size_t>(y)];
+            const int32_t cnt = ty.count[static_cast<size_t>(y)];
+            const float* wy = ty.weights.data() + ty.offset[static_cast<size_t>(y)];
+            float* o0 = dst_nchw_01 + static_cast<size_t>(y) * static_cast<size_t>(dw);
+            float* o1 = o0 + d_plane;
+            float* o2 = o1 + d_plane;
+            for (int32_t x = 0; x < dw; ++x) {
+                const size_t x3 = static_cast<size_t>(x) * 3u;
+                float r = 0.f, g = 0.f, bl = 0.f;
+                float r_lo = 1.f, r_hi = 0.f, g_lo = 1.f, g_hi = 0.f, b_lo = 1.f, b_hi = 0.f;
+                bool has_pos = false;
+                for (int32_t j = 0; j < cnt; ++j) {
+                    const float wk = wy[j];
+                    if (wk == 0.0f) continue;
+                    const int32_t py = std::min(sh - 1, std::max(0, k0 + j));
+                    const float* row = tmp.get() + static_cast<size_t>(py) * static_cast<size_t>(dw) * 3u;
+                    const float vr = row[x3 + 0u];
+                    const float vg = row[x3 + 1u];
+                    const float vb = row[x3 + 2u];
+                    r  += wk * vr;
+                    g  += wk * vg;
+                    bl += wk * vb;
+                    if (wk > 0.0f) {
+                        if (!has_pos) {
+                            r_lo = r_hi = vr; g_lo = g_hi = vg; b_lo = b_hi = vb;
+                            has_pos = true;
+                        } else {
+                            r_lo = std::min(r_lo, vr); r_hi = std::max(r_hi, vr);
+                            g_lo = std::min(g_lo, vg); g_hi = std::max(g_hi, vg);
+                            b_lo = std::min(b_lo, vb); b_hi = std::max(b_hi, vb);
+                        }
+                    }
+                }
+                if (has_pos && ar > 0.0f) {
+                    const float rc = std::min(r_hi, std::max(r_lo, r));
+                    const float gc = std::min(g_hi, std::max(g_lo, g));
+                    const float bc = std::min(b_hi, std::max(b_lo, bl));
+                    r  += ar * (rc - r);
+                    g  += ar * (gc - g);
+                    bl += ar * (bc - bl);
+                }
+                r  = std::min(1.0f, std::max(0.0f, r));
+                g  = std::min(1.0f, std::max(0.0f, g));
+                bl = std::min(1.0f, std::max(0.0f, bl));
+                o0[x] = linear_light ? p6_lin_to_srgb_h(r)  : r;
+                o1[x] = linear_light ? p6_lin_to_srgb_h(g)  : g;
+                o2[x] = linear_light ? p6_lin_to_srgb_h(bl) : bl;
+            }
+        }
+    });
+}
+
 static void resize_mitchell_rgb8_to_f32_01(
     const uint8_t* src, int32_t sw, int32_t sh,
     float* dst_nchw_01, int32_t dw, int32_t dh,
@@ -1793,6 +2041,12 @@ static void resize_mitchell_rgb8_to_f32_01(
     bool linear_light = true)
 {
     const size_t d_plane = static_cast<size_t>(dw) * static_cast<size_t>(dh);
+    /* FD-W32c: default SoL multi-threaded path; legacy stays fully intact behind
+     * FDIT_SVR2_RESIZE_LEGACY=1 (env read on EVERY call, zero caching). */
+    if (!svr2_resize_use_legacy()) {
+        svr2_resize_sol(src, sw, sh, dst_nchw_01, dw, dh, ar_strength, linear_light);
+        return;
+    }
     if (sw == dw && sh == dh) {
         for (size_t i = 0; i < d_plane; ++i) {
             dst_nchw_01[i]                  = static_cast<float>(src[i * 3u + 0u]) * (1.0f / 255.0f);
@@ -1809,58 +2063,9 @@ static void resize_mitchell_rgb8_to_f32_01(
         lut[i] = linear_light ? p6_srgb_to_lin_h(s) : s;
     }
 
-    struct TapTable {
-        std::vector<int32_t> start;
-        std::vector<int32_t> count;
-        std::vector<size_t>  offset;
-        std::vector<float>   weights;
-    };
-    auto build_taps = [](int32_t n_in, int32_t n_out, TapTable& tt) {
-        const float ratio = static_cast<float>(n_in) / static_cast<float>(n_out);
-        const float fscale = std::max(1.0f, ratio);
-        const float inv_fs = 1.0f / fscale;
-        const float radius = 2.0f * fscale;
-        const int32_t max_k = std::min(n_in, static_cast<int32_t>(ceilf(2.0f * radius)) + 2);
-        tt.start.resize(static_cast<size_t>(n_out));
-        tt.count.resize(static_cast<size_t>(n_out));
-        tt.offset.resize(static_cast<size_t>(n_out));
-        tt.weights.reserve(static_cast<size_t>(n_out) * static_cast<size_t>(std::max(1, max_k)));
-        std::vector<float> row_w;
-        for (int32_t i = 0; i < n_out; ++i) {
-            const float center = (static_cast<float>(i) + 0.5f) * ratio - 0.5f;
-            const int32_t k0_raw = static_cast<int32_t>(floorf(center - radius));
-            const int32_t k1_raw = static_cast<int32_t>(ceilf(center + radius));
-            const int32_t c0 = std::min(n_in - 1, std::max(0, k0_raw));
-            const int32_t c1 = std::min(n_in - 1, std::max(0, k1_raw));
-            const int32_t span = c1 - c0 + 1;
-            row_w.assign(static_cast<size_t>(span), 0.0f);
-            float sum = 0.0f;
-            /* Fold OOB clamped border tap weights directly into [0, n_in - 1]. */
-            for (int32_t k = k0_raw; k <= k1_raw; ++k) {
-                const float w = mitchell_netravali((center - static_cast<float>(k)) * inv_fs);
-                if (w == 0.0f) continue;
-                const int32_t ck = std::min(n_in - 1, std::max(0, k));
-                row_w[static_cast<size_t>(ck - c0)] += w;
-                sum += w;
-            }
-            /* Trim leading & trailing exact-zero taps cleanly. */
-            int32_t lo = 0, hi = span - 1;
-            while (lo < hi && row_w[static_cast<size_t>(lo)] == 0.0f) ++lo;
-            while (hi > lo && row_w[static_cast<size_t>(hi)] == 0.0f) --hi;
-            const float inv = (fabsf(sum) > 1e-8f) ? (1.0f / sum) : 1.0f;
-            tt.start[static_cast<size_t>(i)] = c0 + lo;
-            tt.offset[static_cast<size_t>(i)] = tt.weights.size();
-            const int32_t cnt = hi - lo + 1;
-            for (int32_t j = lo; j <= hi; ++j) {
-                tt.weights.push_back(row_w[static_cast<size_t>(j)] * inv);
-            }
-            tt.count[static_cast<size_t>(i)] = cnt;
-        }
-    };
-
-    TapTable tx{}, ty{};
-    build_taps(sw, dw, tx);
-    build_taps(sh, dh, ty);
+    Svr2ResizeTapTable tx{}, ty{};
+    svr2_resize_build_taps(sw, dw, tx);
+    svr2_resize_build_taps(sh, dh, ty);
 
     /* Separable horizontal pass -> tmp [sh, dw, 3]. */
     std::vector<float> tmp(static_cast<size_t>(sh) * static_cast<size_t>(dw) * 3u);
