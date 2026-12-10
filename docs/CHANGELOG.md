@@ -2,6 +2,62 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W31l — Speed-of-Light FP32-Chunked + MUFU + 512-CTA Vision Metrics (HEAD `0d4121b`)
+
+### Added
+- **FD-W31l (`0d4121b`) — Speed-of-Light FP32-Chunked + MUFU + 512-CTA Vision Metrics:** `cuda/src/fdit_vision_metrics.cu` + `cuda/tests/test_vision_metrics_sol.cpp` — FP32-chunked 64-px -> FP64 flush (bypassing the 1/64-rate Blackwell FP64 pipe) + FP64 skin-hue `rsqrt` preserving < **1e-3** deg constant-hue circular-spread golden precision + MUFU EOTF/OETF/cbrt across **8** template specializations with a **512**-CTA cap, exact ABI preserved (exact **2/2** exports, **388/388** in rebuilt `libferrite_dit.so`), dynamic per-call `FDIT_VISION_METRICS_LEGACY=1` opt-out — **0 B** stack/spills across all **8** templates on BOTH `sm_80` and `sm_120`, **0 B** VRAM leak.
+
+### Verified
+- FD-W31l live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): golden PASS SoL (**2.274 ms**) & legacy (**3.585 ms**); `cuda/tests/test_vision_metrics_sol`: **1,883/1,883** SoL PASS; interleaved ABBA @ `6240x4160` (26MP): sRGB masked **10.104 -> 5.195 ms** (**1.94×**), sRGB nomask **3.589 -> 2.276 ms** (**1.58×**), linear nomask **7.094 -> 4.437 ms** (**1.60×**), linear masked **10.921 -> 9.143 ms** (**1.19×**).
+
+## Wave FD-W31k — Speed-of-Light MUFU + Mask-First + D2D Dodge/Burn (HEAD `1a73ea4`)
+
+### Added
+- **FD-W31k (`1a73ea4`) — Speed-of-Light MUFU + Mask-First + D2D Dodge/Burn:** `cuda/src/fdit_dodge_burn.cu` + `cuda/tests/test_dodge_burn_sol.cpp` — MUFU split-exponent sRGB + Halley cbrt + Horner/FMA gamut bisection + mask-first early bypass + host D2D zero-effect fast path (guarded for in-place), exact ABI preserved (exact **2/2** exports), dynamic per-call `FDIT_DODGE_BURN_LEGACY=1` opt-out — **28–29 regs** sm_120, **0 B** stack/spills on BOTH `sm_80` and `sm_120`, **0 B** VRAM leak.
+
+### Verified
+- FD-W31k live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): full SoL + golden PASS (SoL & legacy); interleaved ABBA @ `6240x4160` (26MP): sparse_15_ip **1.406 -> 0.903 ms** (**1.56×**), dense_srgb_oop **3.494 -> 2.689 ms** (**1.30×**), opacity0_d2d **2.132 -> 1.620 ms** (**1.32×**).
+
+## Wave FD-W31i — Speed-of-Light Constant-Anchor Trig + MUFU 3D Halo Renderer (HEAD `d1f04fc`)
+
+### Added
+- **FD-W31i (`d1f04fc`) — Speed-of-Light Constant-Anchor Trig + MUFU 3D Halo Renderer:** `cuda/src/fdit_halo_3d.cu` + `cuda/tests/test_halo_3d_sol.cpp` — `__constant__` Q1 **17**-anchor cos/sin tables eliminating **17** per-pixel `sincosf` calls + fallback endpoint trig + host-precomputed `Halo3DKParamsSoL` + **8**-way templated `halo3d_roi_kernel_sol<kLinear, kHasDepth, kHasOcc>` with MUFU `__expf`/`__logf`/`__sincosf` + `__ldg` + vectorized 128-bit `uint4` kernel-only `halo3d_copy_kernel_sol`, exact ABI preserved (exact **3/3** exports), dynamic per-call `FDIT_HALO_3D_LEGACY=1` opt-out — eliminated the **32 B** stack frame: **0 B** stack/spills on BOTH `sm_80` (**42–43 regs** vs 56) and `sm_120` (**45 regs** vs 56), **0 B** VRAM leak.
+
+### Verified
+- FD-W31i live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): golden PASS **170/170** (SoL & legacy); `cuda/tests/test_halo_3d_sol`: **524/524** SoL PASS; CUDA Graph PASS; interleaved ABBA @ `6240x4160` (26MP): golden portrait **0.384 -> 0.246 ms** (**1.56×**), in-place render-dominant **0.843 -> 0.601 ms** (**1.40×**), full-frame portrait ROI **4.691 -> 3.765 ms** (**1.25×**), large ROI OOP **2.238 ms** (**1.11×**) / OOP copy **1.651 ms** (**1.02×**).
+
+## Wave FD-W31j — Speed-of-Light Mode-Specialized MUFU Layer Compositor (HEAD `61be711`)
+
+### Added
+- **FD-W31j (`61be711`) — Speed-of-Light Mode-Specialized MUFU Layer Compositor:** `cuda/src/fdit_layer_stack.cu` + `cuda/tests/test_layer_stack_sol.cpp` — `fdit_layer_composite_sol_kernel<kMode, kLinear>` + dedicated `opacity==0` sanitize kernel reading ONLY `base_rgb`; sparse-mask & Blend-If early bypass before reading `top_rgb`, host-precomputed Blend-If flags/inv widths, MUFU sRGB + Halley cbrt + partial OKLab rows (L-only/AB-only), fail-closed sanitization preserved, exact ABI preserved (exact **2/2** exports), dynamic per-call `FDIT_LAYER_STACK_LEGACY=1` opt-out — **0 B** stack/spills on BOTH `sm_80` and `sm_120`, **0 B** VRAM leak.
+
+### Verified
+- FD-W31j live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): golden PASS **268/268** (SoL & legacy); `cuda/tests/test_layer_stack_sol`: **7,131/7,131** SoL PASS; CUDA Graph PASS; interleaved ABBA @ `6240x4160` (26MP): NORMAL/OVERLAY/LUMINOSITY/COLOR **2.347 ms** (**398 GB/s** roofline), sparse-mask 10% LUMINOSITY **2.677 -> 1.997 ms** (**1.34×**), opacity==0 sanitize **2.403 -> 1.613 ms** (**1.49×**).
+
+## Wave FD-W31h — Speed-of-Light FP32-Chunked Key-Light Fit & MUFU Normal Masks (HEAD `41516a6`)
+
+### Added
+- **FD-W31h (`41516a6`) — Speed-of-Light FP32-Chunked Key-Light Fit & MUFU Normal Masks:** `cuda/src/fdit_normal_masks.cu` + `cuda/tests/test_normal_masks_sol.cpp` — `fdit_fit_key_light_sol_kernel` (12 symmetric FP32 accumulators flushed to FP64 every 64 valid px, MUFU split-exponent sRGB, `rsqrtf`, warp-shuffle into **960 B** SMEM down from **30,720 B** = **-96.9%**, 256-CTA cap) + `fdit_light_masks_sol_kernel` (`rsqrtf`, fused MUFU `__powf`, `mask_gamma==1` skip, per-output NULL skip, **28 regs** sm_120 down from 38 = **-26%**), exact ABI preserved (exact **3/3** exports), dynamic per-call `FDIT_NORMAL_MASKS_LEGACY=1` opt-out — **0 B** stack/spills on BOTH `sm_80` and `sm_120`, **0 B** VRAM leak.
+
+### Verified
+- FD-W31h live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): golden PASS (SoL & legacy); `cuda/tests/test_normal_masks_sol`: **2,136/2,136** SoL PASS; CUDA Graph PASS; interleaved ABBA @ `6240x4160` (26MP): fit_key_light linear nomask **3.309 -> 1.592 ms** (**2.08×**, ~**391 GB/s**), light_masks all-4 **2.162 ms** / single **1.025 ms** (**100%** GDDR7 roofline).
+
+## Wave FD-W31g — Speed-of-Light MUFU + Host-Folded Mask Bank (HEAD `a6590ef`)
+
+### Added
+- **FD-W31g (`a6590ef`) — Speed-of-Light MUFU + Host-Folded Mask Bank:** `cuda/src/fdit_mask_bank.cu` + `cuda/tests/test_mask_bank_sol.cpp` — SoL twins for all **4** mask-bank kernels (`__expf`/`__logf`/`__powf`/`rsqrtf` + Halley cbrt + Horner/FMA gamut bisection, host-folded constants, guarded `opacity<=0` D2D fast path, 0-ULP in-place passthrough store skip), exact ABI preserved (exact **5/5** exports), dynamic per-call `FDIT_MASK_BANK_LEGACY=1` rollback — **12–25 regs** sm_120, **0 B** stack/spills on BOTH `sm_80` and `sm_120`, **0 B** VRAM leak.
+
+### Verified
+- FD-W31g live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): **909/909** PASS; CUDA Graph replay PASS; interleaved ABBA @ `6240x4160` (26MP): luma_mask **1.340 -> 1.026 ms** (**1.305×**), color_qualifier **1.173 -> 1.027 ms** (**1.141×**), mask_algebra **0.782 -> 0.783 ms** (**399 GB/s** roofline), masked_grade **1.994 -> 1.616 ms** (**1.234×**).
+
+## Wave FD-W31f — Pure-CUDA Exact IEEE-754 uint8<->float32 Bridge (HEAD `c4ec760`)
+
+### Added
+- **FD-W31f (`c4ec760`) — Pure-CUDA Exact IEEE-754 uint8<->float32 Bridge:** `cuda/include/fdit_u8_f32_bridge.h` + `cuda/src/fdit_u8_f32_bridge.cu` + `cuda/tests/test_u8_f32_bridge.cpp` (+ `CMakeLists.txt`, `scripts/build_windows.ps1` ExpectedExports=388, `studio/crates/ferrite-studio-core/src/ffi.rs` + `tests/w2_full_ffi_parity.rs`) — adds **3** zero-workspace CUDA-Graph-safe `FDIT_API` exports (**385 -> 388** across 56 public headers / 64 pure-CUDA/C++ sources, **388/388** live Rust dlsym parity PASS): `fdit_u8_to_f32_div255` (256-entry `__shared__` `__fdiv_rn` LUT, **0**-bit-diff vs IEEE u/255 for all 256 bytes, vectorized uchar4->float4, **15 regs** sm_120, **1.085 ms** / **359.0 GB/s** @ 26MP RGB), `fdit_f32_to_u8_rint_clip` (round-half-to-even `rintf(f*255)` clamp [0,255], NaN->0, -Inf->0, +Inf->255, **14 regs** sm_120, **0.968 ms** / **402.3 GB/s** @ 26MP RGB), `fdit_u8_mask_gt0_to_f32` ((u>0)?1.0f:0.0f, **14 regs** sm_120, **0.351 ms** / **369.3 GB/s** @ 26MP mask) — strict C11 header clean, **0 B** stack/spills on BOTH `sm_80` and `sm_120`, **0 B** VRAM leak x3.
+
+### Verified
+- FD-W31f live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): CUDA Graph x5 poisoned replays PASS; `cuda/tests/test_u8_f32_bridge`: ALL PASS; **388/388** live Rust dlsym FFI parity PASS.
+
 ## Wave FD-W31e — Speed-of-Light Shared Tetrahedral Simplex Spatial LUT (HEAD `8db62a9`)
 
 ### Added
