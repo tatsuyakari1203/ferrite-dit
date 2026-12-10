@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W30b Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `83cffbe`)
+
+BEN3 Zero-Bubble Stage-1A Trunk CUDA Graph Capture/Replay (fixed 4-slot LRU `cudaGraphExec_t` cache, zero-alloc captured region, zero-bubble `ev_cls` overlap preserved behind the 3 best-independent `mask_head` trunk layers) — verified with **0 differing bits**:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30b (`83cffbe`) | BEN3 Zero-Bubble Stage-1A Trunk CUDA Graph Capture/Replay (`cuda/src/fdit_ben3.cu`, `cuda/tests/test_ben3_cuda_graph.cpp`) | Captures the entire BEN3 Stage-1A trunk (preprocessing + DINOv3 ViT-B/16 encoder + DPT-FPN RefineNet + classifier head + async pinned-logits D2H) into replayable `cudaGraphExec_t` instances while preserving the zero-bubble `ev_cls` overlap behind the 3 best-independent `mask_head` trunk layers (`output_conv1`, `upsample_2x.0`, `upsample_2x.2`) — (1) fixed 4-slot LRU cache in `FditBen3` keyed on `(w, hgt, srgb, mode_bits, d_rgb_hwc, scratch_gen, plans_count, cplans_count)` where `mode_bits` packs all 13 runtime/handle toggles (`use_tf32`, `use_bf16`, `use_fast_decoder`, `fused_vit`, `attn_bf16_io`, `w28g`, `w28h`, `w28i`, `w28j`, `conv3x3_legacy`, `conv3x3_co64_off`, `convt4_ps_legacy`, `w28k_off`) so dynamic `setenv`/`unsetenv` never replays a stale graph, `scratch_gen` invalidates entries whenever `ensure()` reallocates any scratch slot, and a 1-call warm-up runs directly per `mode_bits` so zero `cudaMalloc` or cuBLASLt heuristic queries ever occur inside stream capture; (2) hoisted `S_P4`/`S_P3`/`S_P2`/`S_P1`/`S_VEC`/`h_logits_pinned`/`ev_cls` allocations before `launch_trunk`, lazy non-blocking `graph_stream` + `graph_ev` chaining for legacy `stream == nullptr` callers, clean fail-fast (`FDIT_BEN3_ERR_CUDA`) when an outer `cudaStreamIsCapturing` capture is active, `*out = nullptr` zeroed on early `FDIT_BEN3_ERR_ARG` in `fdit_ben3_create`, and full `cudaGraphExecDestroy`/`graph_stream`/`graph_ev` teardown in `destroy_impl()`; (3) runtime opt-out `FDIT_BEN3_GRAPH_OFF=1` for honest same-binary ABBA benchmarking |
+
+Final state: Public C ABI unchanged by this wave — zero public C ABI changes (**385/385** exact dynamic exports); `-Wall -Wextra -Werror` clean; **`0 B`** stack frame / spill stores / spill loads on BOTH `sm_80` and `sm_120`; live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification **42/42** PASS (`0` failed; **6/6** offline null/arg smoke + clean SKIP exit 0 without weights): 0-bit-diff (`uint32_t` bitwise equality across all `1024x1024` alpha pixels + identical `best` hypothesis) between `FDIT_BEN3_GRAPH_OFF=1` and default `GRAPH=ON` warm replay on `0xFF`-poisoned buffers for BOTH non-null `cudaStream_t` and legacy `nullptr`, dynamic `FDIT_BEN3_ATTN_BC64_OFF` & alt-pointer invalidation 0-bit-diff, **0 B** VRAM leak across 3 full `create -> 3x infer -> destroy` cycles; interleaved ABBA (`1024x1024`, 8 reps each): non-null stream **75.683 → 75.660 ms** (**1.000×**), legacy `nullptr` **75.704 → 75.687 ms** (**1.000×**), collapsing ~150 Stage-1A host kernel/cuBLASLt launches and `std::string`/`unordered_map` lookups into a single `cudaGraphLaunch` (eliminating host-thread launch jitter, especially beneficial on high-launch-overhead drivers like Windows WDDM).
+
+---
+
 ## Wave FD-W30a Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `c960b92`)
 
 MoGe-2 Full-Body CUDA Graph Capture/Replay + Pinned LM Readback (fixed 4-slot LRU `cudaGraphExec_t` cache, zero-alloc captured region, pinned LM readback) — verified with **0 differing bits**:
