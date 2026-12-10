@@ -118,7 +118,13 @@ static __device__ double fp_sum256(double val, double* red) {
         if (lane == 0) red[0] = val;
     }
     __syncthreads();
-    return red[0];
+    /* FD-W29f WAR-race fix: capture red[0] BEFORE the next barrier so a
+     * back-to-back call (fp_sum256(S1, red); fp_sum256(S2, red); in
+     * fp_candidate_k) cannot clobber red[0] before Warps 1..7 have read
+     * the first-pass broadcast value. */
+    const double out = red[0];
+    __syncthreads();
+    return out;
 }
 
 /* Optimal k>=0 and Huber loss for a candidate focus disparity df. */

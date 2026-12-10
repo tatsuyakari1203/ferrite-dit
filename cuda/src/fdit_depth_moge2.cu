@@ -230,11 +230,15 @@ __global__ void k_ln(const float* __restrict__ x, const float* __restrict__ w,
     float d0 = v0 - mean, d1 = v1 - mean, d2 = v2 - mean;
     float var = d0 * d0 + d1 * d1 + d2 * d2;
     var = warp_reduce_sum(var);
-    if ((tid & 31) == 0) red[tid >> 5] = var;
+    /* FD-W29f WAR-race fix: pass-2 variance reduction lives in DISJOINT
+     * slots red[4..7] so Warp 0 never clobbers red[0] (the pass-1 mean
+     * broadcast) while Warps 1..3 are still reading it. Zero extra
+     * barriers, zero SMEM growth, bit-exact FP32 accumulation order. */
+    if ((tid & 31) == 0) red[4 + (tid >> 5)] = var;
     __syncthreads();
-    if (tid < 32) { float t2 = (tid < 4 ? red[tid] : 0.0f); t2 = warp_reduce_sum(t2); if (tid == 0) red[0] = t2; }
+    if (tid < 32) { float t2 = (tid < 4 ? red[4 + tid] : 0.0f); t2 = warp_reduce_sum(t2); if (tid == 0) red[4] = t2; }
     __syncthreads();
-    float rstd = rsqrtf(red[0] / (float)kDim + eps);
+    float rstd = rsqrtf(red[4] / (float)kDim + eps);
     out[row * kDim + tid]         = d0 * rstd * w[tid]         + b[tid];
     out[row * kDim + tid + 128]   = d1 * rstd * w[tid + 128]   + b[tid + 128];
     out[row * kDim + tid + 256]   = d2 * rstd * w[tid + 256]   + b[tid + 256];
@@ -259,6 +263,10 @@ __global__ void k_softmax(const float* __restrict__ scores, float* out,
                           int T, float scale) {
     extern __shared__ float sm[];
     __shared__ float red[8];
+    /* FD-W29f WAR-race fix: the sum reduction gets its OWN disjoint slots
+     * red_sum[0..7] so Warp 0 never clobbers red[0] (the max broadcast)
+     * while Warps 1..7 are still reading mx = red[0]. Zero extra barriers. */
+    __shared__ float red_sum[8];
     int row = blockIdx.x;
     int tid = threadIdx.x;                 /* 256 threads */
     /* Fast path: T <= 6*256 fits in six scalar register slots per thread
@@ -291,11 +299,11 @@ __global__ void k_softmax(const float* __restrict__ scores, float* out,
         if (h4) { a4 = expf(a4 - mx); sum += a4; }
         if (h5) { a5 = expf(a5 - mx); sum += a5; }
         sum = warp_reduce_sum(sum);
-        if ((tid & 31) == 0) red[tid >> 5] = sum;
+        if ((tid & 31) == 0) red_sum[tid >> 5] = sum;
         __syncthreads();
-        if (tid < 32) { float t2 = (tid < 8 ? red[tid] : 0.0f); t2 = warp_reduce_sum(t2); if (tid == 0) red[0] = t2; }
+        if (tid < 32) { float t2 = (tid < 8 ? red_sum[tid] : 0.0f); t2 = warp_reduce_sum(t2); if (tid == 0) red_sum[0] = t2; }
         __syncthreads();
-        float inv = 1.0f / red[0];
+        float inv = 1.0f / red_sum[0];
         float* dstp = out + row * T;
         if (h0) dstp[tid]         = a0 * inv;
         if (h1) dstp[tid + 256]   = a1 * inv;
@@ -325,11 +333,11 @@ __global__ void k_softmax(const float* __restrict__ scores, float* out,
         sum += e;
     }
     sum = warp_reduce_sum(sum);
-    if ((tid & 31) == 0) red[tid >> 5] = sum;
+    if ((tid & 31) == 0) red_sum[tid >> 5] = sum;
     __syncthreads();
-    if (tid < 32) { float t2 = (tid < 8 ? red[tid] : 0.0f); t2 = warp_reduce_sum(t2); if (tid == 0) red[0] = t2; }
+    if (tid < 32) { float t2 = (tid < 8 ? red_sum[tid] : 0.0f); t2 = warp_reduce_sum(t2); if (tid == 0) red_sum[0] = t2; }
     __syncthreads();
-    float inv = 1.0f / red[0];
+    float inv = 1.0f / red_sum[0];
     for (int s = tid; s < T; s += 256) out[row * T + s] = sm[s] * inv;
 }
 
@@ -7390,4 +7398,20 @@ void moge2_w29e_resize_post_out_launch(const float* src, float* dst,
     if (blocks > 65535u) blocks = 65535u;
     (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_resize_post_out),
                            dim3(blocks), dim3(256), const_cast<void**>(args), 0, st);
+}
+
+/* ------------------------------------------------------------------ */
+/* FD-W29f test bridge: hidden-visibility weak extern "C" launcher for */
+/* the LayerNorm kernel k_ln (anonymous namespace). cudaLaunchKernel   */
+/* keeps nm -g clean of the kernel name; zero public C ABI changes.    */
+/* ------------------------------------------------------------------ */
+
+extern "C" FDIT_W25B_HIDDEN FDIT_GEMM_BRIDGE_WEAK
+void moge2_w29f_ln_launch(const float* x, const float* w, const float* b, float* out,
+                          int T, float eps, cudaStream_t st) {
+    if (T <= 0) return;
+    const void* args[] = {&x, &w, &b, &out, &T, &eps};
+    (void)cudaLaunchKernel(reinterpret_cast<const void*>(k_ln),
+                           dim3(static_cast<unsigned>(T)), dim3(128),
+                           const_cast<void**>(args), 0, st);
 }

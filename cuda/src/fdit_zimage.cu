@@ -230,6 +230,11 @@ __global__ void zi_ln_mod_bf16(
         ss += v; /* MEAN pass sums v (NOT v*v!) */
     }
     __shared__ float red[32];
+    /* FD-W29f WAR-race fix: the variance reduction gets its OWN disjoint
+     * slots red_var[0..31] so Warp 0 never clobbers red[0] (the mean
+     * broadcast) while other warps are still reading it. Zero extra
+     * barriers, bit-exact FP32 accumulation order. */
+    __shared__ float red_var[32];
     for (int32_t off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
     __syncthreads();
@@ -247,15 +252,15 @@ __global__ void zi_ln_mod_bf16(
         vs += v * v;
     }
     for (int32_t off = 16; off > 0; off >>= 1) vs += __shfl_down_sync(0xffffffffu, vs, off);
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = vs;
+    if ((threadIdx.x & 31) == 0) red_var[threadIdx.x >> 5] = vs;
     __syncthreads();
     if (threadIdx.x < 32) {
-        float t = (threadIdx.x < (blockDim.x + 31) / 32) ? red[threadIdx.x] : 0.0f;
+        float t = (threadIdx.x < (blockDim.x + 31) / 32) ? red_var[threadIdx.x] : 0.0f;
         for (int32_t off = 16; off > 0; off >>= 1) t += __shfl_down_sync(0xffffffffu, t, off);
-        if (threadIdx.x == 0) red[0] = t;
+        if (threadIdx.x == 0) red_var[0] = t;
     }
     __syncthreads();
-    const float inv = rsqrtf(red[0] / static_cast<float>(D) + eps);
+    const float inv = rsqrtf(red_var[0] / static_cast<float>(D) + eps);
     for (int32_t i = threadIdx.x; i < D; i += blockDim.x) {
         float v = (__bfloat162float(xr[i]) - mean) * inv;
         if (w != nullptr) v = v * __bfloat162float(w[i]) + (b != nullptr ? __bfloat162float(b[i]) : 0.0f);

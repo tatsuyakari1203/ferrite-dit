@@ -963,15 +963,20 @@ __global__ void ad_row_softmax_f32_to_f16_kernel(
         }
     }
     local_sum = ad_warp_sum(local_sum);
-    if (lane == 0) s_buf[warp] = local_sum;
+    /* FD-W29f WAR-race fix: the sum reduction lives in its OWN disjoint
+     * slots s_sum[0..7] so Warp 0 never clobbers s_buf[0] (the max
+     * broadcast) while Warps 1..7 are still reading rmax = s_buf[0].
+     * Zero extra barriers. */
+    __shared__ float s_sum[8];
+    if (lane == 0) s_sum[warp] = local_sum;
     __syncthreads();
     if (warp == 0) {
-        float s = (lane < 8) ? s_buf[lane] : 0.0f;
+        float s = (lane < 8) ? s_sum[lane] : 0.0f;
         s = ad_warp_sum(s);
-        if (lane == 0) s_buf[0] = (s > 0.0f && isfinite(s)) ? (1.0f / s) : 0.0f;
+        if (lane == 0) s_sum[0] = (s > 0.0f && isfinite(s)) ? (1.0f / s) : 0.0f;
     }
     __syncthreads();
-    const float inv_sum = s_buf[0];
+    const float inv_sum = s_sum[0];
 
     for (int32_t c = tid; c < cols; c += 256) {
         const float v = __ldg(&srow[c]);
