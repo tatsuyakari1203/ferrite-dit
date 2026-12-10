@@ -1,4 +1,4 @@
-/* Ferrite-DiT Wave FD-W25d — Pure-CUDA 4-Stage Physically-Grounded Optical Lens Matching engine
+/* Ferrite-DiT Wave FD-W30e — Pure-CUDA Speed-of-Light 3-Kernel 26MP Optical Lens Matching engine
  * (fdit_lens_match): matches wide-angle 13mm f/1.4 character toward a 27mm f/1.2 Pro rendering.
  * See fdit_lens_match.h for the public contract. Hygiene notes honored throughout this TU:
  *   - ALL pointers on the public API are CUDA DEVICE pointers: zero H2D/D2H staging on the compute
@@ -164,6 +164,21 @@ static __device__ __forceinline__ float fd_lm_pearl(float x, float knee, float c
     if (x <= knee) return x;
     const float span = ceil_v - knee;             /* > 0 guaranteed by cfg validation */
     return knee + span * (1.0f - exp2f(-(x - knee) / span * FD_LM_LOG2E));
+}
+
+/* Error-free Knuth TwoSum double-float accumulator for the vertical sliding sums (ZERO FP64):
+ * hi carries the rounded sum, lo the exact residual; __fadd_rn/__fsub_rn keep every step
+ * round-to-nearest so no compiler reassociation can leak into the accumulation chain. */
+struct FdLmDf32 { float hi; float lo; };
+
+static __device__ __forceinline__ FdLmDf32 fd_lm_df_add(FdLmDf32 a, float v) {
+    const float t  = __fadd_rn(a.hi, v);          /* rounded sum            */
+    const float bb = __fsub_rn(t, a.hi);          /* Knuth TwoSum residual   */
+    const float err = __fadd_rn(__fsub_rn(a.hi, __fsub_rn(t, bb)), __fsub_rn(v, bb));
+    FdLmDf32 r;
+    r.hi = t;
+    r.lo = __fadd_rn(a.lo, err);                  /* carry the old residual too */
+    return r;
 }
 
 /* ------------------------------------------------------------------ */
@@ -369,6 +384,217 @@ fd_lm_k_final(const float* S0, const float* __restrict__ S1, const float* __rest
     }
 }
 
+/* ================================================================== */
+/* FD-W30e Speed-of-Light pipeline: 3 kernels replacing the legacy 9   */
+/* launches (~2.6 GB less DRAM traffic @ 26MP). Selected per call by   */
+/* getenv("FDIT_LENS_MATCH_LEGACY") — never cached in a static bool so */
+/* one test process can switch SoL/Legacy via setenv/unsetenv.         */
+/* ================================================================== */
+
+#define FD_LM_NPLANES_LEGACY 6   /* S0,S1,S2 + pH,pLf,pLc (legacy 9-launch path) */
+#define FD_LM_NPLANES_SOL   5   /* S0,S1,S2 + pHf,pHc (pLf/pLc eliminated: -104 MB @ 26MP) */
+
+/* SoL kernel 1/3 — Stage 1 + Stage 2 + Stage 3 fused entirely in registers per pixel.
+ * 2D grid with a y-stride loop: zero 64-bit integer divisions (no p % W / p / W). Stage 3 keeps
+ * the EXACT legacy math (hue recomputed from the rotated A/B planes via the same sqrtf/atan2
+ * chain) so the fusion is operation-for-operation identical to the legacy stage handoff, and the
+ * C == 0.0f branch writes exact +0.0f chroma so a black frame stays bitwise zero. */
+static __global__ void __launch_bounds__(FD_LM_BLOCK, 2)
+fd_lm_k_stage123_fused(const float* __restrict__ src, float* __restrict__ S0,
+                       float* __restrict__ S1, float* __restrict__ S2,
+                       int W, int H, FditLensMatchConfig c) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    if (x >= W) return;
+    const float inv_w = 1.0f / (float)W;
+    const float inv_h = 1.0f / (float)H;
+    const float expo = exp2f(c.tstop_ev);
+    const float w = c.coating_warmth, t = c.coating_tint, s = c.spectral_sep;
+    for (int y = blockIdx.y; y < H; y += gridDim.y) {
+        const size_t p = (size_t)y * (size_t)W + (size_t)x;
+        const size_t b3 = p * 3u;
+
+        /* ---- Stage 1: sanitize + optional sRGB decode -> veiling glare -> vignette -> T-stop ---- */
+        float lr = fd_lm_clamp01(src[b3 + 0]);
+        float lg = fd_lm_clamp01(src[b3 + 1]);
+        float lb = fd_lm_clamp01(src[b3 + 2]);
+        if (c.input_is_linear == 0) {
+            lr = fd_lm_srgb_to_linear(lr); lg = fd_lm_srgb_to_linear(lg); lb = fd_lm_srgb_to_linear(lb);
+        }
+        lr -= fminf(c.deveil_strength * c.veiling_base_r, c.deveil_max_frac * lr);
+        lg -= fminf(c.deveil_strength * c.veiling_base_g, c.deveil_max_frac * lg);
+        lb -= fminf(c.deveil_strength * c.veiling_base_b, c.deveil_max_frac * lb);
+        const float nx = ((float)x + 0.5f) * inv_w - 0.5f;
+        const float ny = ((float)y + 0.5f) * inv_h - 0.5f;
+        const float r2 = nx * nx * 4.0f + ny * ny * 4.0f;
+        const float wgt = fminf(1.0f, r2 * r2);
+        const float gain = (1.0f + c.vignette_lift * wgt) * expo;
+        lr *= gain * (1.0f + c.vignette_warm * wgt);
+        lg *= gain;
+        lb *= gain * (1.0f - c.vignette_warm * wgt);
+
+        /* ---- Stage 2: spectral coating -> pearl shoulder -> OKLab fwd -> skin/cobalt hue ---- */
+        float rr = (1.0f + w + s) * lr - 0.5f * s * lg - 0.5f * s * lb;
+        float gg = -0.5f * s * lr + (1.0f + t + s) * lg - 0.5f * s * lb;
+        float bb = -0.5f * s * lr - 0.5f * s * lg + (1.0f - w - t + s) * lb;
+        lr = rr < 0.0f ? 0.0f : rr;
+        lg = gg < 0.0f ? 0.0f : gg;
+        lb = bb < 0.0f ? 0.0f : bb;
+        lr = fd_lm_pearl(lr, c.pearl_knee, c.pearl_ceil);
+        lg = fd_lm_pearl(lg, c.pearl_knee, c.pearl_ceil);
+        lb = fd_lm_pearl(lb, c.pearl_knee, c.pearl_ceil);
+        float L, A, B;
+        fd_lm_oklab_fwd(lr, lg, lb, L, A, B);
+        const float C = sqrtf(A * A + B * B);
+        const float ha = fd_lm_atan2(B, A);
+        float h_deg = ha * (180.0f / FD_LM_PI);
+        if (h_deg < 0.0f) h_deg += 360.0f;
+        const float dh = (c.skin_hue_restore_deg * fd_lm_w_skin(h_deg, C, L)
+                        + c.cobalt_hue_shift_deg * fd_lm_w_cobalt(h_deg, C)) * (FD_LM_PI / 180.0f);
+        const float ha2 = ha + dh;
+
+        /* ---- Stage 3: skin-protected subtractive density + 18-iter fixed-L gamut bisection.
+         * EXACT legacy math: the hue is recomputed from the rotated A/B planes (A3/B3 below) with
+         * the same sqrtf/atan2 chain as fd_lm_k_stage3, so the fused kernel is operation-for-
+         * operation identical to the legacy Stage-2 -> Stage-3 handoff (the ha2-reuse shortcut was
+         * observed to flip bisection gamut predicates on hostile inputs, amplifying past 5e-6). */
+        const float A3 = C * __cosf(ha2), B3 = C * __sinf(ha2);
+        const float C3 = sqrtf(A3 * A3 + B3 * B3);
+        const float ha3 = fd_lm_atan2(B3, A3);
+        float h_deg3 = ha3 * (180.0f / FD_LM_PI);
+        if (h_deg3 < 0.0f) h_deg3 += 360.0f;        /* ha3 in [-pi,pi] -> one wrap suffices */
+        const float k = 1.0f - c.skin_protect * fd_lm_w_skin(h_deg3, C3, L);
+        const float Cn = C3 * (1.0f + k * c.subtractive_chroma);
+        float Ln = L * (1.0f - k * c.subtractive_density * Cn);
+        Ln = Ln < 0.0f ? 0.0f : (Ln > 1.0f ? 1.0f : Ln);
+        const float c2 = __cosf(ha3), s2 = __sinf(ha3);
+        if (C == 0.0f) {
+            /* exact-zero chroma: keep the black frame bitwise +0.0f (never -0.0f) */
+            S0[p] = Ln; S1[p] = 0.0f; S2[p] = 0.0f;
+        } else {
+            const float sc = fd_lm_bisect_chroma(Ln, Cn * c2, Cn * s2, c.pearl_ceil);
+            S0[p] = Ln; S1[p] = sc * Cn * c2; S2[p] = sc * Cn * s2;
+        }
+    }
+}
+
+/* SoL kernel 2/3 — dual-radius horizontal box blur with a replicate-clamped shared-memory row
+ * window. One CTA covers FD_LM_BLOCK consecutive columns of one row; smem holds
+ * FD_LM_BLOCK + 2*r_coarse elements so BOTH radii are served from the same load. The fine and
+ * coarse sums accumulate in EXACT ascending tap order through three segments, so out_f/out_c are
+ * 0-ULP identical to legacy fd_lm_k_box(axis=0) — including the r_coarse == r_fine degenerate case.
+ * __syncthreads() after the fill AND at the end of every y iteration before smem is overwritten. */
+static __global__ void __launch_bounds__(FD_LM_BLOCK)
+fd_lm_k_boxh_dual_smem(const float* __restrict__ in, float* __restrict__ out_f,
+                       float* __restrict__ out_c, int W, int H,
+                       int r_fine, int r_coarse, float inv_nf, float inv_nc) {
+    extern __shared__ float smem[];
+    const int span = FD_LM_BLOCK + 2 * r_coarse;
+    const int x0 = blockIdx.x * FD_LM_BLOCK;
+    for (int y = blockIdx.y; y < H; y += gridDim.y) {
+        const size_t rowbase = (size_t)y * (size_t)W;
+        for (int i = threadIdx.x; i < span; i += FD_LM_BLOCK) {
+            int cx = x0 - r_coarse + i;
+            cx = cx < 0 ? 0 : (cx >= W ? W - 1 : cx);          /* replicate clamp */
+            smem[i] = in[rowbase + (size_t)cx];
+        }
+        __syncthreads();
+        const int tx = threadIdx.x;
+        const int x = x0 + tx;
+        if (x < W) {
+            const int center = tx + r_coarse;
+            float acc_f = 0.0f, acc_c = 0.0f;
+            for (int d = -r_coarse; d <= -r_fine - 1; ++d) acc_c += smem[center + d];
+            for (int d = -r_fine; d <= r_fine; ++d) { const float v = smem[center + d]; acc_f += v; acc_c += v; }
+            for (int d = r_fine + 1; d <= r_coarse; ++d) acc_c += smem[center + d];
+            out_f[(size_t)y * (size_t)W + (size_t)x] = acc_f * inv_nf;
+            out_c[(size_t)y * (size_t)W + (size_t)x] = acc_c * inv_nc;
+        }
+        __syncthreads();
+    }
+}
+
+/* SoL kernel 3/3 — dual-radius vertical box blur folded into Stage 4 mid-MTF and Stage 5 final
+ * reconstruct, one column strip per thread over a vchunk-row band. NO __restrict__ on src/dst:
+ * exact dst == src in-place aliasing stays valid and 0-bit-diff identical to out-of-place.
+ * Only the five scalar fields needed downstream are passed (not the 96-byte struct). The two
+ * sliding sums use error-free Knuth TwoSum double-float accumulators (ZERO FP64). The
+ * opacity == 1.0f fast path never reads src (-311.5 MB DRAM @ 26MP) and writes v + 0.0f so a
+ * zero/black frame stays bitwise +0.0f. */
+static __global__ void __launch_bounds__(FD_LM_BLOCK)
+fd_lm_k_boxv_dual_mtf_final(const float* __restrict__ pHf, const float* __restrict__ pHc,
+                            const float* __restrict__ pS0, const float* __restrict__ pS1,
+                            const float* __restrict__ pS2, const float* src, float* dst,
+                            int W, int H, int r_fine, int r_coarse, float inv_nf, float inv_nc,
+                            int vchunk, float mtf_micro_contrast, float mtf_halo_tau,
+                            float pearl_ceil, float opacity, int input_is_linear) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    if (x >= W) return;
+    const float inv_op = 1.0f - opacity;
+    for (int y0 = blockIdx.y * vchunk; y0 < H; y0 += gridDim.y * vchunk) {
+    const int y1 = y0 + vchunk < H ? y0 + vchunk : H;
+    FdLmDf32 sf, sc;
+    sf.hi = 0.0f; sf.lo = 0.0f;
+    sc.hi = 0.0f; sc.lo = 0.0f;
+    for (int d = -r_fine; d <= r_fine; ++d) {                 /* replicate-clamped ascending init */
+        int cy = y0 + d; cy = cy < 0 ? 0 : (cy >= H ? H - 1 : cy);
+        sf = fd_lm_df_add(sf, pHf[(size_t)cy * (size_t)W + (size_t)x]);
+    }
+    for (int d = -r_coarse; d <= r_coarse; ++d) {
+        int cy = y0 + d; cy = cy < 0 ? 0 : (cy >= H ? H - 1 : cy);
+        sc = fd_lm_df_add(sc, pHc[(size_t)cy * (size_t)W + (size_t)x]);
+    }
+    for (int y = y0; y < y1; ++y) {
+        const size_t p = (size_t)y * (size_t)W + (size_t)x;
+        const size_t b3 = p * 3u;
+
+        /* Stage 4: mid-band MTF fold into the luminance plane. */
+        const float Lf = (sf.hi + sf.lo) * inv_nf;
+        const float Lc = (sc.hi + sc.lo) * inv_nc;
+        const float M = Lf - Lc;
+        const float M_safe = M / (1.0f + fabsf(M) / mtf_halo_tau);
+        float L4 = pS0[p] + mtf_micro_contrast * M_safe;
+        L4 = L4 < 0.0f ? 0.0f : (L4 > 1.0f ? 1.0f : L4);
+
+        /* Stage 5: gamut-safe reconstruct -> clamp -> optional sRGB re-encode -> opacity blend. */
+        const float scl = fd_lm_bisect_chroma(L4, pS1[p], pS2[p], pearl_ceil);
+        float vr, vg, vb;
+        fd_lm_oklab_inv(L4, scl * pS1[p], scl * pS2[p], vr, vg, vb);
+        vr = vr < 0.0f ? 0.0f : (vr > pearl_ceil ? pearl_ceil : vr);
+        vg = vg < 0.0f ? 0.0f : (vg > pearl_ceil ? pearl_ceil : vg);
+        vb = vb < 0.0f ? 0.0f : (vb > pearl_ceil ? pearl_ceil : vb);
+        if (input_is_linear == 0) {
+            vr = fd_lm_linear_to_srgb(vr);
+            vg = fd_lm_linear_to_srgb(vg);
+            vb = fd_lm_linear_to_srgb(vb);
+        }
+        if (opacity == 1.0f) {
+            dst[b3 + 0] = vr + 0.0f;                          /* exact +0.0f on zero/black frames */
+            dst[b3 + 1] = vg + 0.0f;
+            dst[b3 + 2] = vb + 0.0f;
+        } else {
+            const float sr = fd_lm_clamp01(src[b3 + 0]);
+            const float sg = fd_lm_clamp01(src[b3 + 1]);
+            const float sb = fd_lm_clamp01(src[b3 + 2]);
+            dst[b3 + 0] = sr * inv_op + vr * opacity;
+            dst[b3 + 1] = sg * inv_op + vg * opacity;
+            dst[b3 + 2] = sb * inv_op + vb * opacity;
+        }
+
+        /* Slide both vertical windows one row down (replicate-clamped taps). */
+        if (y + 1 < y1) {
+            int yout_f = y - r_fine;     yout_f = yout_f < 0 ? 0 : (yout_f >= H ? H - 1 : yout_f);
+            int yin_f  = y + 1 + r_fine; yin_f  = yin_f  < 0 ? 0 : (yin_f  >= H ? H - 1 : yin_f);
+            sf = fd_lm_df_add(sf, pHf[(size_t)yin_f * (size_t)W + (size_t)x]);
+            sf = fd_lm_df_add(sf, -pHf[(size_t)yout_f * (size_t)W + (size_t)x]);
+            int yout_c = y - r_coarse;     yout_c = yout_c < 0 ? 0 : (yout_c >= H ? H - 1 : yout_c);
+            int yin_c  = y + 1 + r_coarse; yin_c  = yin_c  < 0 ? 0 : (yin_c  >= H ? H - 1 : yin_c);
+            sc = fd_lm_df_add(sc, pHc[(size_t)yin_c * (size_t)W + (size_t)x]);
+            sc = fd_lm_df_add(sc, -pHc[(size_t)yout_c * (size_t)W + (size_t)x]);
+        }
+    }
+    } /* band-stride loop: covers H beyond the 65535 gridDim.y cap */
+}
+
 /* ------------------------------------------------------------------ */
 /* Host side: alloc-once mutex-guarded scratch pool (raw pointers only — no C++ dtors). */
 /* ------------------------------------------------------------------ */
@@ -531,20 +757,23 @@ FDIT_API int fdit_lens_match_apply_rgb_f32(const float* d_src, float* d_dst,
         return 0;
     }
 
+    /* ---- per-call dynamic legacy toggle: read EVERY call, never cached in a static bool, so one
+     * test process can switch SoL/Legacy via setenv/unsetenv (pure host-side, Graph safe) ---- */
+    const char* legacy_env = getenv("FDIT_LENS_MATCH_LEGACY");
+    const bool use_legacy = (legacy_env != nullptr && legacy_env[0] == '1');
+
     /* ---- compute path: hold the scratch mutex across acquisition AND every launch ---- */
     std::lock_guard<std::mutex> lm_lock(g_lm_scratch_mu);
 
     const size_t plane_bytes = ((size_t)px * sizeof(float) + 255u) & ~(size_t)255u;
-    float* ws = fd_lm_acquire_scratch((size_t)FD_LM_NPLANES * plane_bytes);   /* realloc sync only here */
+    const size_t nplanes = use_legacy ? (size_t)FD_LM_NPLANES_LEGACY : (size_t)FD_LM_NPLANES_SOL;
+    float* ws = fd_lm_acquire_scratch(nplanes * plane_bytes);   /* realloc sync only here */
     if (ws == nullptr) return -3;
 
     const size_t pf = plane_bytes / sizeof(float);        /* floats per plane slot */
     float* pS0 = ws;                                     /* stage-1 linear R -> stage-2/3 L plane   */
     float* pS1 = ws + pf;                                /* stage-1 linear G -> stage-2/3 A plane   */
     float* pS2 = ws + 2u * pf;                           /* stage-1 linear B -> stage-2/3 B plane   */
-    float* pH  = ws + 3u * pf;                           /* horizontal box temp                     */
-    float* pLf = ws + 4u * pf;                           /* L_fine  (r_fine separable box)           */
-    float* pLc = ws + 5u * pf;                           /* L_coarse (r_coarse separable box)        */
 
     const unsigned gthreads = fd_lm_grid_threads(px, FD_LM_BLOCK);
 
@@ -557,6 +786,62 @@ FDIT_API int fdit_lens_match_apply_rgb_f32(const float* d_src, float* d_dst,
     int r_coarse = (int)roundf(cfg->mtf_coarse_px * s_res); if (r_coarse < 2) r_coarse = 2;
     const float inv_nf = 1.0f / (float)(2 * r_fine + 1);
     const float inv_nc = 1.0f / (float)(2 * r_coarse + 1);
+
+    if (!use_legacy) {
+        /* ================= FD-W30e Speed-of-Light path: 3 launches ================= */
+        const unsigned gx = (unsigned)((width + FD_LM_BLOCK - 1) / FD_LM_BLOCK);
+        const unsigned gy = (unsigned)(height < 65535 ? height : 65535);
+        const dim3 g2d(gx, gy);
+
+        /* 1) Stages 1+2+3 fused in registers -> final (Ln, A3, B3) triples in S0/S1/S2 */
+        fd_lm_k_stage123_fused<<<g2d, FD_LM_BLOCK, 0, stream>>>(d_src, pS0, pS1, pS2, width, height, *cfg);
+        if (cudaGetLastError() != cudaSuccess) return -3;
+
+        /* 2) Dual-radius horizontal box blur: smem row window when it fits the 45056 B cap,
+         *    otherwise a clean fallback to the legacy axis-0 box for each radius. */
+        const size_t smem_bytes = (size_t)(FD_LM_BLOCK + 2 * r_coarse) * sizeof(float);
+        if (smem_bytes <= 45056u) {
+            float* pHf = ws + 3u * pf;
+            float* pHc = ws + 4u * pf;
+            fd_lm_k_boxh_dual_smem<<<g2d, FD_LM_BLOCK, smem_bytes, stream>>>(
+                pS0, pHf, pHc, width, height, r_fine, r_coarse, inv_nf, inv_nc);
+            if (cudaGetLastError() != cudaSuccess) return -3;
+
+            /* 3) Vertical dual box + mid-MTF fold + final reconstruct in one launch */
+            const int vchunk = (height >= 1024) ? 128 : 32;
+            unsigned gvy = (unsigned)((height + vchunk - 1) / vchunk);
+            if (gvy > 65535u) gvy = 65535u;                   /* band-stride loop covers the rest */
+            fd_lm_k_boxv_dual_mtf_final<<<dim3(gx, gvy), FD_LM_BLOCK, 0, stream>>>(
+                pHf, pHc, pS0, pS1, pS2, d_src, d_dst,
+                width, height, r_fine, r_coarse, inv_nf, inv_nc, vchunk,
+                cfg->mtf_micro_contrast, cfg->mtf_halo_tau, cfg->pearl_ceil,
+                cfg->opacity, cfg->input_is_linear);
+            if (cudaGetLastError() != cudaSuccess) return -3;
+        } else {
+            /* smem overflow: legacy axis-0 boxes for pHf/pHc, then the fused vertical tail */
+            float* pHf = ws + 3u * pf;
+            float* pHc = ws + 4u * pf;
+            fd_lm_k_box<<<gthreads, FD_LM_BLOCK, 0, stream>>>(pS0, pHf, width, height, r_fine, 0, inv_nf);
+            if (cudaGetLastError() != cudaSuccess) return -3;
+            fd_lm_k_box<<<gthreads, FD_LM_BLOCK, 0, stream>>>(pS0, pHc, width, height, r_coarse, 0, inv_nc);
+            if (cudaGetLastError() != cudaSuccess) return -3;
+            const int vchunk = (height >= 1024) ? 128 : 32;
+            unsigned gvy = (unsigned)((height + vchunk - 1) / vchunk);
+            if (gvy > 65535u) gvy = 65535u;
+            fd_lm_k_boxv_dual_mtf_final<<<dim3(gx, gvy), FD_LM_BLOCK, 0, stream>>>(
+                pHf, pHc, pS0, pS1, pS2, d_src, d_dst,
+                width, height, r_fine, r_coarse, inv_nf, inv_nc, vchunk,
+                cfg->mtf_micro_contrast, cfg->mtf_halo_tau, cfg->pearl_ceil,
+                cfg->opacity, cfg->input_is_linear);
+            if (cudaGetLastError() != cudaSuccess) return -3;
+        }
+        return 0;                                        /* pool lives until process exit (atexit hook) */
+    }
+
+    /* ================= Legacy FD-W25d path: 9 launches (unchanged) ================= */
+    float* pH  = ws + 3u * pf;                           /* horizontal box temp                     */
+    float* pLf = ws + 4u * pf;                           /* L_fine  (r_fine separable box)           */
+    float* pLc = ws + 5u * pf;                           /* L_coarse (r_coarse separable box)        */
 
     /* a) Stage 1: de-veil + vignette lift + T-stop exposure -> linear RGB planes */
     fd_lm_k_stage1<<<gthreads, FD_LM_BLOCK, 0, stream>>>(d_src, pS0, pS1, pS2, width, height, *cfg);
