@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W30f Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `e7d2574`)
+
+0-BIT-DIFF Overlapped-Halo SMEM Multi-Step Fused MLFE + Compact Peak VRAM (replaces the legacy per-level upsample + 4 stride-2 RB-GS + finalize ladder in `run_mlfe_impl<kOverhang>`, accelerating BOTH `fdit_alpha_estimate_foreground_ml_f16` and `fdit_alpha_defringe_f16`, runtime per-call `FDIT_ALPHA_MLFE_LEGACY=1` opt-out) — verified with **0 differing bits**:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30f (`e7d2574`) | 0-BIT-DIFF Overlapped-Halo SMEM Multi-Step Fused MLFE + Compact Peak VRAM (`cuda/src/fdit_alpha_decoder.cu`, `cuda/tests/test_alpha_mlfe_fused.cpp`) | Replaces the legacy per-level upsample + 4 stride-2 RB-GS + finalize ladder in `run_mlfe_impl<kOverhang>` (accelerating BOTH `fdit_alpha_estimate_foreground_ml_f16` and `fdit_alpha_defringe_f16`, runtime per-call `FDIT_ALPHA_MLFE_LEGACY=1` opt-out, `static __global__` outside anon ns, `NM_GLOBAL_CLEAN`, zero public C ABI changes) — (1) `ad_mlfe_level_fused_kernel<kOverhang, kFinalize, kIters={1,2}>` (`40` regs `sm_80` / `47` regs `sm_120`, `17,760–23,616 B` SMEM, **`0 B`** stack/spills) fuses bilinear upsample + `2*kIters` onion-peel RB-GS half-steps using `ahw = aw >> 1` stride-2 100%-active-warp indexing (zero 50%-idle checkerboard divergence) + (at level 0 when `n_it_0 in {1,2}`) inline finalize straight from SMEM, eliminating level-0 `F0`/`B0` DRAM round-trips; (2) vectorized 64-bit `uint2` load/store fast paths (guarded by `((uintptr_t)ptr & 7u) == 0u` with 4x `uint16_t` fallback) in `ad_mlfe_ingest_kernel`, `ad_mlfe_finalize_kernel`, and fused finalize; (3) compact owned-workspace sizing (`d_ws_opt == nullptr`) shrinking BOTH `F0` and `B0` from `lv[0]` to `lv[2]` (`-2*delta`), reducing 26MP (`4160x6240`) peak workspace from **759.2 -> 387.8 MiB** (**-371.3 MiB / -48.9% peak VRAM!**) and `2048x2048` from **122.7 -> 62.7 MiB** (**-60.0 MiB / -48.9%**). |
+
+Final state: Public C ABI unchanged by this wave — zero public C ABI changes (**385/385** exact dynamic exports); `-Wall -Wextra -Werror` clean; **`0 B`** stack frame / spill stores / spill loads on BOTH `sm_80` and `sm_120`; live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification: `NM_GLOBAL_CLEAN`, `libferrite_dit.so` rebuilt at exact **385/385** `FDIT_API` exports; `cuda/tests/test_alpha_mlfe_fused.cpp`: **2,885/2,885** PASS (`528/528` = `480` estimate + `48` defringe **EXACT 0-BIT-DIFF** vs legacy across `{33x16, 17x35, 64x64, 127x93, 513x389, 1024x1024}` × `srgb` × `out_bg_rgb` × `d_ws_opt` × in-place/out-of-place × `{n_big_iters=1/2/3, sor_omega=1.25, small_size=128}`; CUDA Graph capture/replay `0-bit-diff` & `0 B` VRAM delta across 3 cycles; `0 B` owned-ws leak across 3 cycles); existing golden regression `cuda/tests/test_alpha_matting.cu`: **157/157** PASS (`[0, 0, 0] B` leak; standalone medians: `1024x1024` **0.382 ms**, `2048x2048` **1.149 ms**, `3840x2160` 4K **2.158 ms**); interleaved ABBA (2 warmup + 6 timed iters each, `FDIT_ALPHA_MLFE_LEGACY=1` vs fused): `1024x1024` **0.417 -> 0.390 ms** (**1.068×**), `2048x2048` **2.776 -> 1.179 ms** (**2.356×**), `4160x6240` (26MP) **19.425 -> 6.681 ms** (**2.908×** — sub-7ms @ 26MP!).
+
+---
+
 ## Wave FD-W30e Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `7cb384e`)
 
 3-Kernel Speed-of-Light 26MP Lens Match (collapses the 9-launch `fdit_lens_match_apply_rgb_f32` pipeline into 3 Speed-of-Light CUDA kernels, runtime per-call `FDIT_LENS_MATCH_LEGACY=1` opt-out) — verified with **0 differing bits**:
