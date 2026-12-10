@@ -246,6 +246,18 @@ Final state: Public C ABI unchanged by this wave — **385/385** exact dynamic `
 
 ---
 
+## Wave FD-W30i Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `0c529a8`)
+
+4-Kernel O(1) Modular-Q25+tile32 26MP Local Tonemap & 4-Plane Compact Scratch Pool (replaces the legacy local-tonemap ladder with 4 O(1) kernels + a compact dynamic 4-plane scratch pool, runtime per-call `FDIT_LOCAL_TONEMAP_LEGACY=1` opt-out) — verified against CPU golden parity (`max_abs` `4.50e-6..2.31e-5`, worst `4.24e-5` vs legacy):
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30i (`0c529a8`) | 4-Kernel O(1) Modular-Q25+tile32 26MP Local Tonemap & 4-Plane Compact Scratch Pool (`cuda/src/fdit_local_tonemap.cu`, `cuda/tests/test_local_tonemap_sol.cpp`) | Affine-invariant guided filter on `u=(log2(max(Y,1e-4))+14)/14` in `[0,1]` (`var(u)=var(L)/196`, `eps_u=eps/196`) with exact modular `uint32` Q25 (`2^25=33,554,432`; exact mod-2^32 prefix diff since `(2R+1)*2^25 < 2^31`): fused dual-plane in-place Q25 warp prefix scan pair `fd_lt_k_hl_src_sol` & `fd_lt_k_boxh_ab_sol` (eliminating the sanitize kernel & PL plane) + 32x64 SMEM Q25 `uint2` slide-tile pair `fd_lt_k_boxv_ab_sol` & `fd_lt_k_boxv_recon_sol` (`256 thr = 32x8`, 8 rows/thr O(1) slide, <=32 KiB SMEM, inline mask/protect sanitize with zero D2D copy for device masks, `mean_a`/`mean_b_u` in registers); compact dynamic 4-plane scratch pool allocating praw/pout/PM/PP ONLY for host-resident pointers **-892 MiB / -69.2%** peak VRAM @ 26MP device-resident (`1,288 -> 396 MiB`, 318 MiB cold-pool delta); header untouched, exact **2/2** `FDIT_API` exports, **385/385** `libferrite_dit.so`, **0 B** stack/spills on `sm_80` & `sm_120` |
+
+Final state: Public C ABI unchanged by this wave — exact **385/385** `FDIT_API` exports; live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification: `cuda/tests/test_local_tonemap_sol.cpp`: **1,344/1,344** parity combos **0 failures** (worst max_abs **4.24e-5** vs legacy, **0 B** VRAM leak across 3 cycles) + existing golden regression `cuda/tests/test_local_tonemap.cpp`: **0 failures** (default lin=0 **4.50e-6**, r4 lin=1 **2.31e-5**, r32 lin=0 **6.67e-7**, in-place **0.00e+00**, 26MP best **6.007 ms**); interleaved ABBA: `2048x2048` R=16 **1.387 -> 0.974 ms** (**1.42×**), `4160x6240` (26MP) R=16 **8.617 -> 6.045 ms** (**1.43×**), R=32 **12.829 -> 6.230 ms** (**2.06×**, O(1) radius invariance).
+
+---
+
 ## Wave FD-W30h Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `816d097`)
 
 4-Kernel O(1) Q23+tile32 26MP Optical Sculpt & 5-Plane Compact Scratch Pool (replaces the legacy optical-sculpt ladder with 4 O(1) kernels + a compact 5-plane scratch pool, runtime per-call `FDIT_OPTICAL_SCULPT_LEGACY=1` opt-out) — verified against CPU FP64 golden parity (`1.94e-6..6.46e-6`):
