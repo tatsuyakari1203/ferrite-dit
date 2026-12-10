@@ -2,6 +2,30 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W31o — Speed-of-Light Optical Latents Guided Upsample & Vectorized Fuse/x0_hat (HEAD `03d98d8`)
+
+### Added
+- **FD-W31o (`03d98d8`) — Speed-of-Light Optical Latents Guided Upsample & Vectorized Fuse/x0_hat:** `cuda/src/fdit_optical_latents.cu` + `cuda/tests/test_optical_latents_sol.cpp` — fuses the 15-launch ConceptAttention guided filter upsample into **4** pure-FP32 SoL kernels (`guided_prep_h4_sol_kernel`, `guided_v4_ab_sol_kernel`, `guided_h2_ab_sol_kernel`, `guided_v2_apply_sol_kernel`) with zero device FP64 (bypassing Blackwell 1/64-rate FP64) + O(1)-per-pixel running-sum vertical strips with exact hostile-value fallback + host-adaptive `strip_h` (**32** for `out_h<=1024 && rad<=24`, **128** otherwise) + `blockDim(64,1)` for full SM saturation across **512..4K**, plus aligned `float4`/`uint2` vectorized kernels for `fdit_concept_fuse_face_masks_f32` and `fdit_fk_x0_hat_f32` (FP32 + BF16), Public C ABI unchanged (exact **12/12** `FDIT_API` / **55** total global `T` symbols, **388/388** in rebuilt `libferrite_dit.so`), dynamic per-call `FDIT_OPTICAL_LATENTS_LEGACY=1` opt-out — **0 B** stack/spills on BOTH `sm_80` and `sm_120`, **0 B** VRAM leak.
+
+### Verified
+- FD-W31o live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): golden `test_optical_latents` **1,120/1,120** PASS (SoL & legacy), graph(accum+guided512) **0.135 -> 0.102 ms** (**1.32×**); `cuda/tests/test_optical_latents_sol`: **649/649** PASS (0-ULP fuse & x0_hat, CUDA Graph 5x poisoned replay, **0 B** VRAM leak); interleaved ABBA: guided 2048x2048 r=64 **5.787 -> 1.180 ms** (**4.905×**), r=32 **3.347 -> 1.276 ms** (**2.623×**), r=16 **2.171 -> 1.204 ms** (**1.803×**); 4096x2160 r=32 **7.248 -> 2.848 ms** (**2.545×**), r=16 **4.811 -> 2.695 ms** (**1.785×**); fuse 26MP **1.582 -> 1.577 ms** (**1.003×**); x0_hat FP32 16M **0.508 -> 0.504 ms** (**1.009×**); x0_hat BF16 16M **0.429 -> 0.425 ms** (**1.011×**).
+
+## Wave FD-W31m — Speed-of-Light Tile-Culled Host-Precomputed ROI Chain Lock & Protect Mask (HEAD `4b54cf9`)
+
+### Added
+- **FD-W31m (`4b54cf9`) — Speed-of-Light Tile-Culled Host-Precomputed ROI Chain Lock & Protect Mask:** `cuda/src/fdit_roi_chain_lock.cu` + `cuda/tests/test_roi_chain_lock_sol.cpp` — host-precomputed `ShapePackSoL` + 2D `uint16_t tile_mask` shape culling + union-bbox sub-rect launch for `dst==comp` no-mask + zero-read/write skip on `!keep` + 4-px/thread aligned `float4` protect mask + Cody-Waite quadrant-folded Horner legacy sin/cos (eliminating `sm_80` **32 B** trig stack frame), plus latent fixes (`restore_f32` `img_bytes = total_pixels * 3u * sizeof(float)` overlap check, non-restrict aliased pointers, `size_t` RGB indexing), Public C ABI unchanged (exact **3/3** `FDIT_API` exports), dynamic per-call `FDIT_ROI_CHAIN_LOCK_LEGACY=1` opt-out — **0 B** stack/spills on BOTH `sm_80` and `sm_120`, **0 B** VRAM leak.
+
+### Verified
+- FD-W31m live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): golden `test_roi_chain_lock` **76/76** PASS (SoL & legacy); `cuda/tests/test_roi_chain_lock_sol`: **434/434** PASS (CUDA Graph 5x poisoned replay 0-ULP, **0 B** VRAM leak); interleaved ABBA @ 26MP: protect_mask 8 portraits **1.670 -> 0.239 ms** (**6.98×**), 16 full-frame ellipses **4.051 -> 0.661 ms** (**6.13×**), restore_f32 in-place **1.633 -> 0.267 ms** (**6.13×**), restore_u8 in-place **1.254 -> 0.248 ms** (**5.06×**), restore_u8 in-place + 5% mask **2.974 -> 0.794 ms** (**3.74×**), restore_u8 OOP **1.157 -> 0.630 ms** (**1.84×**).
+
+## Wave FD-W31n — Speed-of-Light Separable-SMEM + Warp-Tiled + Compact-IRLS Optical Fingerprint (HEAD `4024fe8`)
+
+### Added
+- **FD-W31n (`4024fe8`) — Speed-of-Light Separable-SMEM + Warp-Tiled + Compact-IRLS Optical Fingerprint:** `cuda/src/fdit_optical_fingerprint.cu` + `cuda/tests/test_optical_fingerprint_sol.cpp` — 2-pass separable G1/D1 SMEM (**10,832 B**) with symmetry folding + MUFU split-exponent sRGB + warp-per-cell 19x19 cooperative load (**12,160 B sY**) + single-load R+B CA bilinear sampling + single-pass compacted SMEM IRLS (**47,440 B**) + fixed-stride double-buffered multi-value reductions (1 barrier/iter vs 33) + 1-eval/iter golden-section (18 vs 48 calls) + 2D 4-px/thread aligned `float4` signed-CoC writer, Public C ABI unchanged (exact **2/2** `FDIT_API` exports), dynamic per-call `FDIT_OPTICAL_FINGERPRINT_LEGACY=1` opt-out — **0 B** stack/spills on BOTH `sm_80` and `sm_120`, **0 B** VRAM leak.
+
+### Verified
+- FD-W31n live-verified on RTX 5060 Ti (`sm_120`, CUDA 13.2): golden `test_optical_fingerprint` PASS (SoL & legacy); `cuda/tests/test_optical_fingerprint_sol`: **300/300** PASS (CUDA Graph 5x poisoned replay 0-ULP, **0 B** VRAM leak); interleaved ABBA @ 26MP (geomean **1.646×**): sRGB result-only **3.157 -> 1.680 ms** (**1.879×**), sRGB+CoC **3.729 -> 2.181 ms** (**1.710×**), linear result-only **2.376 -> 1.512 ms** (**1.571×**), linear+CoC **2.925 -> 2.010 ms** (**1.455×**).
+
 ## Wave FD-W31l — Speed-of-Light FP32-Chunked + MUFU + 512-CTA Vision Metrics (HEAD `0d4121b`)
 
 ### Added
