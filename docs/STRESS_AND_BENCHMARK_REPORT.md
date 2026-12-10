@@ -258,6 +258,54 @@ Final state: Public C ABI unchanged by this wave — exact **3/3** C ABI exports
 
 ---
 
+## Wave FD-W30v Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `a1ab655`)
+
+Speed-of-Light SFU Minkowski Auto Balance (SFU `exp2f`/`log2f` sRGB transfer + integer-p Minkowski multiply chains, exact ABI preserved with exact **3/3** C exports, dynamic per-call `FDIT_AUTO_BALANCE_LEGACY=1` opt-out) — verified with **38,555/38,555** SoL parity PASS and **0 B** warm 3-cycle VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30v (`a1ab655`) | Speed-of-Light SFU Minkowski Auto Balance (`cuda/src/fdit_auto_balance.cu`, `cuda/tests/test_auto_balance_sol.cpp`) | ROI-first measure skip + FP32-chunked 64-px flush + warp-shuffle + deterministic per-block partials (**zero FP64 atomics**) + pinned host staging, coalesced 4-pixel `float4` LDG/STG apply + guarded `opacity<=0` D2D fast path; exact ABI preserved — exact **3/3** C exports, CUDA-Graph safe (**100%**), **0 B** stack/spills on `sm_80` & `sm_120`, **0 B** VRAM leak across 3 cycles |
+
+Final state: Public C ABI unchanged by this wave — exact **3/3** C ABI exports; live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification: golden PASS (SoL + legacy); `cuda/tests/test_auto_balance_sol`: **38,555/38,555** SoL parity PASS (worst **2.98e-7** vs FP64 ref); interleaved ABBA @ `6240x4160` (26MP): solve **0.965 ms** (**1.215×**), masked solve **1.258 ms** (**1.332×**), apply sRGB out-of-place **1.604 ms** (**1.158×**, **389 GB/s** roofline), full pair **2.534 ms** (**1.179×**).
+
+---
+
+## Wave FD-W30u Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `55e95c5`)
+
+Speed-of-Light Shift-Centered OKLab Color Match with **-77.5%** SMEM reduction (exact ABI preserved with exact **3/3** C exports, dynamic per-call `FDIT_COLOR_MATCH_LEGACY=1` opt-out) — verified with **4,211/4,211** SoL PASS and **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30u (`55e95c5`) | Speed-of-Light Shift-Centered OKLab Color Match (`cuda/src/fdit_color_match.cu`, `cuda/tests/test_color_match_sol.cpp`) | Shift-centered FP32-chunked 64-px moment accumulation (exact **0.0** variance on 1x1), SFU sRGB/cbrt OKLab + two-stage warp-shuffle into **512 B** SMEM (**-77.5%** SMEM: **20,480 -> 4,608 B**), coalesced 4-pixel `float4` measure + deterministic per-block partials + pinned staging, hoisted gamut bisection + coalesced `float4` apply + guarded `opacity<=0` D2D fast path; exact ABI preserved — exact **3/3** C exports, **100%** CUDA-Graph safe, **0 B** stack/spills on `sm_80` & `sm_120`, **0 B** VRAM leak |
+
+Final state: Public C ABI unchanged by this wave — exact **3/3** C ABI exports; live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification: golden PASS **206/206** (SoL + legacy); `cuda/tests/test_color_match_sol`: **4,211/4,211** SoL PASS; interleaved ABBA @ `6240x4160` (26MP): measure sRGB **0.937 ms** (**2.452×**), masked measure **1.074 ms** (**2.146×**), measure linear **0.780 ms** (**2.958×**, **400 GB/s** roofline), full pair **2.951 ms** (**1.401×**).
+
+---
+
+## Wave FD-W30t Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `67610e0`)
+
+Speed-of-Light SFU + Hoisted Cubic Horner Gamut Float4 Color Wheels (exact ABI preserved, dynamic per-call `FDIT_COLOR_WHEELS_LEGACY=1` opt-out) — verified with **547/547** PASS and **0 B** spills on both arches:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30t (`67610e0`) | Speed-of-Light SFU + Hoisted Cubic Horner Gamut Float4 Color Wheels (`cuda/src/fdit_color_wheels.cu`, `cuda/tests/test_color_wheels_sol.cpp`) | SFU sRGB/OKLab transfer helpers (`cw_srgb_to_linear_sol` / `cw_linear_to_srgb_sol` / `cw_pow_sol` / `cw_cbrt_sol`), hoisted cubic Horner gamut probes (each bisection probe costs only three Horner terms), vectorized float4 SoL kernel `fdit_color_wheels_kernel_sol` alongside scalar fallback `fdit_color_wheels_kernel_sol_scalar`; exact ABI preserved — **0 B** stack/spills on `sm_80` & `sm_120` |
+
+Final state: Public C ABI unchanged by this wave; live RTX 5060 Ti (`sm_120`, CUDA 13.2) verification: **547/547** PASS; interleaved ABBA @ `6240x4160` (26MP): **1.41×–1.65×** speedup across verified configs.
+
+---
+
+## Wave FD-W30s Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `f70ad2b`)
+
+Fused Planar-SMEM Speed-of-Light Pore Graft & Cofb OKLab (exact ABI preserved with exact **4/4** C exports, dynamic per-call `FDIT_PORE_GRAFT_LEGACY=0/1/2` dispatch) — verified with **1,361/1,361** golden + **2,810/2,810** SoL PASS and **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W30s (`f70ad2b`) | Fused Planar-SMEM Speed-of-Light Pore Graft & Cofb OKLab (`cuda/src/fdit_pore_graft.cu`, `cuda/tests/test_pore_graft_sol.cpp`) | Parallel 4-warp half-LUT fill (`pg_k_fill_luts_sol`) hoisted for gate=0 & gate=1; fused Lab-diff + dual-radius horizontal blur (`pg_k_b1_lab_h_dual_sol`, 1x Lab/px) + TH=64 fused vertical blur & delta combine (`pg_k_b1_v_delta_fused_sol`, **48 regs** sm_120); fused absdiff+meso_h (gate=0), fused vertical meso+delta_eff, fused RGB-diff+sigma_pore_h + fused vertical pore blur+composite (kills intermediate LABD/LFD/D_meso DRAM round-trips); SFU sRGB/cbrt/exp2 + aligned float4 `cf_k_mix_sol`; exact ABI preserved — exact **4/4** C exports, **0 B** stack/spills on ALL **9** `*_sol` kernels on `sm_80` & `sm_120`, **0 B** VRAM leak |
+
+Final state: Public C ABI unchanged by this wave — exact **4/4** C ABI exports; live RTX 5060 Ti (`sm_80`+`sm_120`, CUDA 13.2) verification: golden PASS **1,361/1,361**; `cuda/tests/test_pore_graft_sol`: **2,810/2,810** SoL PASS; interleaved ABBA @ `6240x4160` (26MP): gate=1 prot=1 **42.846/29.184 -> 20.191 ms** (**1.445×** prev / **2.122×** legacy), gate=1 prot=0 **41.870/28.222 -> 19.945 ms** (**1.415×** prev / **2.099×** legacy), gate=0 prot=1 **17.019/12.745 -> 9.388 ms** (**1.358×** prev / **1.813×** legacy).
+
+---
+
 ## Wave FD-W30r Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `e3234b9`)
 
 32x32 Dynamic-SMEM Speed-of-Light Kodak Vision3 Film Grain (single-launch 32x32 dynamic-SMEM kernel, exact ABI preserved with exact **2/2** C exports and **0 B** workspace, dynamic per-call `FDIT_VISION3_GRAIN_LEGACY=1` opt-out) — verified with **960/960** PASS and **0 B** warm 3-cycle VRAM leak:
