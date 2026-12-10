@@ -42,6 +42,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <memory>
 #include <new>
@@ -1553,6 +1554,340 @@ __global__ void ad_gf_apply_kernel(
     }
 }
 
+/* ---- FD-W30c: 4-Kernel L2-Band-Tiled Fused Color Guided Filter ---- */
+
+/* Shared 256-thread warp+block Df32 prefix-sum horizontal box scan (EXACT same arithmetic as
+ * ad_gf_box_h_tile_kernel): writes one plane row mean to dst_row[x] for tx < 128 && x0 + tx < W.
+ * Ends with __syncthreads() so callers can reuse the same 2,112 B SMEM across planes in sequence! */
+static __device__ __forceinline__ void ad_gf_scan_store_h(
+    float val, float* dst_row, int32_t tx, int32_t x0, int32_t W, int32_t r,
+    float* s_whi, float* s_wlo, float* s_hi, float* s_lo)
+{
+    const int32_t warp = tx >> 5;
+    const int32_t lane = tx & 31;
+    Df32 cur{val, 0.0f};
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const float ohi = __shfl_up_sync(0xffffffffu, cur.hi, off);
+        const float olo = __shfl_up_sync(0xffffffffu, cur.lo, off);
+        if (lane >= off) cur = df_merge(Df32{ohi, olo}, cur);
+    }
+    if (lane == 31) { s_whi[warp] = cur.hi; s_wlo[warp] = cur.lo; }
+    __syncthreads();
+    if (warp == 0) {
+        Df32 wv = (lane < 8) ? Df32{s_whi[lane], s_wlo[lane]} : Df32{0.0f, 0.0f};
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const float ohi = __shfl_up_sync(0xffffffffu, wv.hi, off);
+            const float olo = __shfl_up_sync(0xffffffffu, wv.lo, off);
+            if (lane >= off) wv = df_merge(Df32{ohi, olo}, wv);
+        }
+        if (lane < 8) { s_whi[lane] = wv.hi; s_wlo[lane] = wv.lo; }
+    }
+    __syncthreads();
+    if (warp > 0) cur = df_merge(Df32{s_whi[warp - 1], s_wlo[warp - 1]}, cur);
+    s_hi[tx] = cur.hi;
+    s_lo[tx] = cur.lo;
+    __syncthreads();
+
+    if (tx < 128) {
+        const int32_t x = x0 + tx;
+        if (x < W) {
+            const int32_t lo_x = max(0, x - r);
+            const int32_t hi_x = min(W - 1, x + r);
+            const int32_t lo_i = lo_x - (x0 - 64);
+            const int32_t hi_i = hi_x - (x0 - 64);
+            const Df32 hs{s_hi[hi_i], s_lo[hi_i]};
+            const Df32 ls = (lo_i > 0) ? Df32{s_hi[lo_i - 1], s_lo[lo_i - 1]} : Df32{0.0f, 0.0f};
+            const Df32 diff = df_merge(hs, Df32{-ls.hi, -ls.lo});
+            dst_row[x] = (diff.hi + diff.lo) / static_cast<float>(hi_x - lo_x + 1);
+        }
+    }
+    __syncthreads();
+}
+
+/* Band kernel 1/4: load (r, g, b, p) ONCE per thread and emit all 13 horizontal box planes
+ * (r, g, b, p, r*r, r*g, r*b, g*g, g*b, b*b, r*p, g*p, b*p) for band rows [y_h0, y_h0 + H_h).
+ * Row-interleaved layout [H_h][13][row_f] (row_f = align64(W)) kills TLB thrash! */
+static __global__ void __launch_bounds__(256, 2) ad_gf_box_h13_kernel(
+    const uint16_t* __restrict__ guide,
+    const float* __restrict__ alpha,
+    float* __restrict__ h_base,
+    size_t row_f,
+    int32_t W, int32_t H, int32_t gch, int32_t r, int32_t is_srgb,
+    int32_t y_h0, int32_t H_h)
+{
+    __shared__ float s_whi[8], s_wlo[8], s_hi[256], s_lo[256];
+    const int32_t tx = static_cast<int32_t>(threadIdx.x);
+    const int32_t x0 = static_cast<int32_t>(blockIdx.x) * 128;
+    const int32_t ry = static_cast<int32_t>(blockIdx.y);
+    const int32_t gy = y_h0 + ry;
+    if (gy >= H || ry >= H_h) return;
+    const int64_t row = static_cast<int64_t>(gy) * W;
+    const int32_t gx = x0 - 64 + tx;
+
+    float vr = 0.0f, vg = 0.0f, vb = 0.0f, vp = 0.0f;
+    if (gx >= 0 && gx < W) {
+        const int64_t px = row + gx;
+        vr = ad_gf_load_ch(guide, gch, px, 0, is_srgb);
+        vg = ad_gf_load_ch(guide, gch, px, 1, is_srgb);
+        vb = ad_gf_load_ch(guide, gch, px, 2, is_srgb);
+        vp = ad_clamp01(__ldg(&alpha[px]));
+    }
+
+    const size_t roff = static_cast<size_t>(ry) * 13u * row_f;
+    ad_gf_scan_store_h(vr,       h_base + roff + 0u  * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vg,       h_base + roff + 1u  * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vb,       h_base + roff + 2u  * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vp,       h_base + roff + 3u  * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vr * vr,  h_base + roff + 4u  * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vr * vg,  h_base + roff + 5u  * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vr * vb,  h_base + roff + 6u  * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vg * vg,  h_base + roff + 7u  * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vg * vb,  h_base + roff + 8u  * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vb * vb,  h_base + roff + 9u  * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vr * vp,  h_base + roff + 10u * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vg * vp,  h_base + roff + 11u * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vb * vp,  h_base + roff + 12u * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+}
+
+/* Band kernel 2/4: vertical sliding-window box filter over the 13 horizontal planes + exact
+ * symmetric cofactor 3x3 SPD solve (same arithmetic as ad_gf_solve_3x3_kernel), writing
+ * (a_r, a_g, a_b, b) to ab_base planes {0..3} for band rows [y_ab0, y_ab0 + H_ab).
+ * CRITICAL FOR 0 B SPILLS: all 13 accumulators are EXPLICIT named Df32 scalars! */
+static __global__ void __launch_bounds__(256, 2) ad_gf_box_v13_solve_kernel(
+    const float* __restrict__ h_base,
+    size_t row_f,
+    float* __restrict__ ab_base,
+    int32_t W, int32_t H, int32_t r,
+    float eps,
+    int32_t y_h0, int32_t y_ab0, int32_t H_ab)
+{
+    constexpr int32_t kFusedStripLen = 128; /* fused-path vertical strip (128 rows) */
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+    if (x >= W) return;
+    const int32_t ay0 = static_cast<int32_t>(blockIdx.y) * kFusedStripLen;
+    if (ay0 >= H_ab) return;
+    const int32_t ay1 = min(ay0 + kFusedStripLen, H_ab);
+
+    const int32_t gy0 = y_ab0 + ay0;
+    int32_t lo = max(0, gy0 - r);
+    int32_t hi = min(H - 1, gy0 + r);
+
+    Df32 sIr{0.0f, 0.0f}, sIg{0.0f, 0.0f}, sIb{0.0f, 0.0f}, sp{0.0f, 0.0f};
+    Df32 srr{0.0f, 0.0f}, srg{0.0f, 0.0f}, srb{0.0f, 0.0f};
+    Df32 sgg{0.0f, 0.0f}, sgb{0.0f, 0.0f}, sbb{0.0f, 0.0f};
+    Df32 srp{0.0f, 0.0f}, sgp{0.0f, 0.0f}, sbp{0.0f, 0.0f};
+
+    for (int32_t sy = lo; sy <= hi; ++sy) {
+        const float* hr = h_base + static_cast<size_t>(sy - y_h0) * 13u * row_f + x;
+        sIr = df_add(sIr, __ldg(hr));
+        sIg = df_add(sIg, __ldg(hr + row_f));
+        sIb = df_add(sIb, __ldg(hr + 2u * row_f));
+        sp  = df_add(sp,  __ldg(hr + 3u * row_f));
+        srr = df_add(srr, __ldg(hr + 4u * row_f));
+        srg = df_add(srg, __ldg(hr + 5u * row_f));
+        srb = df_add(srb, __ldg(hr + 6u * row_f));
+        sgg = df_add(sgg, __ldg(hr + 7u * row_f));
+        sgb = df_add(sgb, __ldg(hr + 8u * row_f));
+        sbb = df_add(sbb, __ldg(hr + 9u * row_f));
+        srp = df_add(srp, __ldg(hr + 10u * row_f));
+        sgp = df_add(sgp, __ldg(hr + 11u * row_f));
+        sbp = df_add(sbp, __ldg(hr + 12u * row_f));
+    }
+
+    for (int32_t ay = ay0; ay < ay1; ++ay) {
+        /* Exact division by count (matches legacy ad_gf_box_v_strip_kernel bit-for-bit!). */
+        const float cnt = static_cast<float>(hi - lo + 1);
+        const float ir  = (sIr.hi + sIr.lo) / cnt;
+        const float ig  = (sIg.hi + sIg.lo) / cnt;
+        const float ib  = (sIb.hi + sIb.lo) / cnt;
+        const float p   = (sp.hi  + sp.lo)  / cnt;
+        const float mrr = (srr.hi + srr.lo) / cnt;
+        const float mrg = (srg.hi + srg.lo) / cnt;
+        const float mrb = (srb.hi + srb.lo) / cnt;
+        const float mgg = (sgg.hi + sgg.lo) / cnt;
+        const float mgb = (sgb.hi + sgb.lo) / cnt;
+        const float mbb = (sbb.hi + sbb.lo) / cnt;
+        const float mrp = (srp.hi + srp.lo) / cnt;
+        const float mgp = (sgp.hi + sgp.lo) / cnt;
+        const float mbp = (sbp.hi + sbp.lo) / cnt;
+
+        const float s00 = fmaxf(mrr - ir * ir, 0.0f) + eps;
+        const float s01 = mrg - ir * ig;
+        const float s02 = mrb - ir * ib;
+        const float s11 = fmaxf(mgg - ig * ig, 0.0f) + eps;
+        const float s12 = mgb - ig * ib;
+        const float s22 = fmaxf(mbb - ib * ib, 0.0f) + eps;
+        const float cr = mrp - ir * p;
+        const float cg = mgp - ig * p;
+        const float cb = mbp - ib * p;
+
+        /* Symmetric cofactor inverse of 3x3 matrix (identical to ad_gf_solve_3x3_kernel) */
+        const float c00 = s11 * s22 - s12 * s12;
+        const float c01 = s02 * s12 - s01 * s22;
+        const float c02 = s01 * s12 - s02 * s11;
+        const float c11 = s00 * s22 - s02 * s02;
+        const float c12 = s02 * s01 - s00 * s12;
+        const float c22 = s00 * s11 - s01 * s01;
+        const float det = s00 * c00 + s01 * c01 + s02 * c02;
+        float ar = 0.f, ag = 0.f, ab = 0.f;
+        if (isfinite(det) && det > 1e-18f) {
+            const float inv_d = 1.0f / det;
+            ar = (c00 * cr + c01 * cg + c02 * cb) * inv_d;
+            ag = (c01 * cr + c11 * cg + c12 * cb) * inv_d;
+            ab = (c02 * cr + c12 * cg + c22 * cb) * inv_d;
+            if (!isfinite(ar) || !isfinite(ag) || !isfinite(ab)) { ar = ag = ab = 0.f; }
+        }
+
+        float* dst = ab_base + static_cast<size_t>(ay) * 4u * row_f + x;
+        dst[0u]            = ar;
+        dst[row_f]         = ag;
+        dst[2u * row_f]    = ab;
+        dst[3u * row_f]    = p - (ar * ir + ag * ig + ab * ib);
+
+        if (ay + 1 < ay1) {
+            const int32_t nlo = max(0, (y_ab0 + ay + 1) - r);
+            const int32_t nhi = min(H - 1, (y_ab0 + ay + 1) + r);
+            if (nlo > lo) {
+                const float* hr = h_base + static_cast<size_t>(lo - y_h0) * 13u * row_f + x;
+                sIr = df_add(sIr, -__ldg(hr));
+                sIg = df_add(sIg, -__ldg(hr + row_f));
+                sIb = df_add(sIb, -__ldg(hr + 2u * row_f));
+                sp  = df_add(sp,  -__ldg(hr + 3u * row_f));
+                srr = df_add(srr, -__ldg(hr + 4u * row_f));
+                srg = df_add(srg, -__ldg(hr + 5u * row_f));
+                srb = df_add(srb, -__ldg(hr + 6u * row_f));
+                sgg = df_add(sgg, -__ldg(hr + 7u * row_f));
+                sgb = df_add(sgb, -__ldg(hr + 8u * row_f));
+                sbb = df_add(sbb, -__ldg(hr + 9u * row_f));
+                srp = df_add(srp, -__ldg(hr + 10u * row_f));
+                sgp = df_add(sgp, -__ldg(hr + 11u * row_f));
+                sbp = df_add(sbp, -__ldg(hr + 12u * row_f));
+            }
+            if (nhi > hi) {
+                const float* hr = h_base + static_cast<size_t>(nhi - y_h0) * 13u * row_f + x;
+                sIr = df_add(sIr, __ldg(hr));
+                sIg = df_add(sIg, __ldg(hr + row_f));
+                sIb = df_add(sIb, __ldg(hr + 2u * row_f));
+                sp  = df_add(sp,  __ldg(hr + 3u * row_f));
+                srr = df_add(srr, __ldg(hr + 4u * row_f));
+                srg = df_add(srg, __ldg(hr + 5u * row_f));
+                srb = df_add(srb, __ldg(hr + 6u * row_f));
+                sgg = df_add(sgg, __ldg(hr + 7u * row_f));
+                sgb = df_add(sgb, __ldg(hr + 8u * row_f));
+                sbb = df_add(sbb, __ldg(hr + 9u * row_f));
+                srp = df_add(srp, __ldg(hr + 10u * row_f));
+                sgp = df_add(sgp, __ldg(hr + 11u * row_f));
+                sbp = df_add(sbp, __ldg(hr + 12u * row_f));
+            }
+            lo = nlo; hi = nhi;
+        }
+    }
+}
+
+/* Band kernel 3/4: horizontal box filter of the 4 solved planes (a_r, a_g, a_b, b), clamping
+ * non-finite to 0 like legacy mode 4, into dead row-interleaved h_base rows [0, H_ab)
+ * at [H_ab][4][row_f] (reuses the head of the 13-plane region; fully consumed by then). */
+static __global__ void __launch_bounds__(256, 2) ad_gf_box_h4_kernel(
+    const float* __restrict__ ab_base,
+    size_t row_f,
+    float* __restrict__ h_base,
+    int32_t W, int32_t r, int32_t H_ab)
+{
+    __shared__ float s_whi[8], s_wlo[8], s_hi[256], s_lo[256];
+    const int32_t tx = static_cast<int32_t>(threadIdx.x);
+    const int32_t x0 = static_cast<int32_t>(blockIdx.x) * 128;
+    const int32_t ay = static_cast<int32_t>(blockIdx.y);
+    if (ay >= H_ab) return;
+    const int32_t gx = x0 - 64 + tx;
+
+    float va = 0.0f, vg = 0.0f, vb = 0.0f, vbb = 0.0f;
+    if (gx >= 0 && gx < W) {
+        const float* p = ab_base + static_cast<size_t>(ay) * 4u * row_f + gx;
+        const float a_r = p[0u];
+        const float a_g = p[row_f];
+        const float a_b = p[2u * row_f];
+        const float b   = p[3u * row_f];
+        va  = isfinite(a_r) ? a_r : 0.0f;
+        vg  = isfinite(a_g) ? a_g : 0.0f;
+        vb  = isfinite(a_b) ? a_b : 0.0f;
+        vbb = isfinite(b)   ? b   : 0.0f;
+    }
+
+    const size_t roff = static_cast<size_t>(ay) * 4u * row_f;
+    ad_gf_scan_store_h(va,  h_base + roff + 0u * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vg,  h_base + roff + 1u * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vb,  h_base + roff + 2u * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+    ad_gf_scan_store_h(vbb, h_base + roff + 3u * row_f, tx, x0, W, r, s_whi, s_wlo, s_hi, s_lo);
+}
+
+/* Band kernel 4/4: vertical sliding-window box filter over the 4 smoothed planes + final apply.
+ * CRITICAL FOR 0 B SPILLS: all 4 accumulators are EXPLICIT named Df32 scalars! */
+static __global__ void __launch_bounds__(256, 2) ad_gf_box_v4_apply_kernel(
+    const uint16_t* __restrict__ guide,
+    const float* __restrict__ h_base,
+    size_t row_f,
+    float* __restrict__ alpha_out,
+    int32_t W, int32_t H, int32_t gch, int32_t r, int32_t is_srgb,
+    int32_t y_ab0, int32_t y_out0, int32_t H_out)
+{
+    constexpr int32_t kFusedStripLen = 128; /* fused-path vertical strip (128 rows) */
+    const int32_t x = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+    if (x >= W) return;
+    const int32_t oy0 = static_cast<int32_t>(blockIdx.y) * kFusedStripLen;
+    if (oy0 >= H_out) return;
+    const int32_t oy1 = min(oy0 + kFusedStripLen, H_out);
+
+    const int32_t gy0 = y_out0 + oy0;
+    int32_t lo = max(0, gy0 - r);
+    int32_t hi = min(H - 1, gy0 + r);
+
+    Df32 sar{0.0f, 0.0f}, sag{0.0f, 0.0f}, sab{0.0f, 0.0f}, sb{0.0f, 0.0f};
+    for (int32_t sy = lo; sy <= hi; ++sy) {
+        const float* hr = h_base + static_cast<size_t>(sy - y_ab0) * 4u * row_f + x;
+        sar = df_add(sar, __ldg(hr));
+        sag = df_add(sag, __ldg(hr + row_f));
+        sab = df_add(sab, __ldg(hr + 2u * row_f));
+        sb  = df_add(sb,  __ldg(hr + 3u * row_f));
+    }
+
+    for (int32_t oy = oy0; oy < oy1; ++oy) {
+        const int32_t gy = y_out0 + oy;
+        const float cnt = static_cast<float>(hi - lo + 1);
+        const float mar = (sar.hi + sar.lo) / cnt;
+        const float mag = (sag.hi + sag.lo) / cnt;
+        const float mab = (sab.hi + sab.lo) / cnt;
+        const float mb  = (sb.hi  + sb.lo)  / cnt;
+        const int64_t px = static_cast<int64_t>(gy) * W + x;
+        const float rr = ad_gf_load_ch(guide, gch, px, 0, is_srgb);
+        const float gg = ad_gf_load_ch(guide, gch, px, 1, is_srgb);
+        const float bb = ad_gf_load_ch(guide, gch, px, 2, is_srgb);
+        const float q = fmaf(mar, rr, fmaf(mag, gg, fmaf(mab, bb, mb)));
+        alpha_out[px] = ad_clamp01(q);
+
+        if (oy + 1 < oy1) {
+            const int32_t nlo = max(0, gy + 1 - r);
+            const int32_t nhi = min(H - 1, gy + 1 + r);
+            if (nlo > lo) {
+                const float* hr = h_base + static_cast<size_t>(lo - y_ab0) * 4u * row_f + x;
+                sar = df_add(sar, -__ldg(hr));
+                sag = df_add(sag, -__ldg(hr + row_f));
+                sab = df_add(sab, -__ldg(hr + 2u * row_f));
+                sb  = df_add(sb,  -__ldg(hr + 3u * row_f));
+            }
+            if (nhi > hi) {
+                const float* hr = h_base + static_cast<size_t>(nhi - y_ab0) * 4u * row_f + x;
+                sar = df_add(sar, __ldg(hr));
+                sag = df_add(sag, __ldg(hr + row_f));
+                sab = df_add(sab, __ldg(hr + 2u * row_f));
+                sb  = df_add(sb,  __ldg(hr + 3u * row_f));
+            }
+            lo = nlo; hi = nhi;
+        }
+    }
+}
+
 /* ============================================================================
  * Part 4: Standalone GPU RGBA Post-Processing Kernels (STACK:0 LOCAL:0)
  * ============================================================================ */
@@ -2904,6 +3239,46 @@ FDIT_API int32_t fdit_alpha_guided_refine_f32(
     if (alpha_in_f32 != alpha_out_f32 && ptr_ranges_overlap(alpha_in_f32, a_b, alpha_out_f32, a_b)) return -2;
     if (ptr_ranges_overlap(guide_rgb_f16, g_b, alpha_out_f32, a_b)) return -2;
 
+    /* FD-W30c runtime opt-out: FDIT_ALPHA_GF_LEGACY=1 runs the untouched legacy 36-kernel ladder. */
+    const char* gf_env = std::getenv("FDIT_ALPHA_GF_LEGACY");
+    const bool legacy = (gf_env != nullptr && gf_env[0] == '1');
+
+    /* FD-W30c fused band-tile sizing (zero public ABI change; ws_bytes formula untouched).
+     * Row-interleaved band layout: h region [H_h][13][row_f], ab region [H_ab][4][row_f]
+     * with row_f = align64(W) — kills TLB thrash vs plane-major strides. */
+    int32_t band_B = 0;
+    size_t row_f_sz = 0u, h_region_b = 0u, ab_region_b = 0u, pb_copy = 0u, need_band = 0u, need_fused = 0u;
+    bool need_acopy = false;
+    auto fit_band = [&](int32_t b) -> bool {
+        const int32_t max_Hh  = std::min(height, b + 4 * radius);
+        const int32_t max_Hab = std::min(height, b + 2 * radius);
+        const size_t row_f   = (static_cast<size_t>(width) + 63u) & ~size_t(63u); /* align64 floats */
+        const size_t hb      = static_cast<size_t>(max_Hh) * 13u * row_f * sizeof(float);
+        const size_t ab      = static_cast<size_t>(max_Hab) * 4u * row_f * sizeof(float);
+        /* In-place multi-band aliasing guard: band k must never overwrite band k+1's top halo. */
+        need_acopy = (alpha_in_f32 == alpha_out_f32) && (b < height);
+        pb_copy = need_acopy ? ((a_b + 255u) & ~size_t(255u)) : 0u;
+        need_band = hb + ab;
+        need_fused = need_band + pb_copy;
+        band_B = b; row_f_sz = row_f; h_region_b = hb; ab_region_b = ab;
+        return need_fused <= need;
+    };
+
+    bool fused = false;
+    if (!legacy) {
+        const int32_t b0 = std::min(height, 512);
+        if (fit_band(b0)) {
+            fused = true;
+        } else {
+            /* Preferred band does not fit (small H with huge r): shrink B so even tiny images
+             * with large radius still take the fused path instead of the legacy ladder. */
+            const int32_t shrinks[3] = {256, 128, 64};
+            for (int i = 0; i < 3 && !fused; ++i) {
+                if (shrinks[i] < b0 && fit_band(shrinks[i])) fused = true;
+            }
+        }
+    }
+
     try {
         DevBuf owned_ws;
         uint8_t* base = nullptr;
@@ -2914,61 +3289,101 @@ FDIT_API int32_t fdit_alpha_guided_refine_f32(
                 ptr_ranges_overlap(d_ws_opt, need, alpha_out_f32, a_b)) return -2;
             base = static_cast<uint8_t*>(d_ws_opt);
         } else {
-            if (owned_ws.alloc(need) != cudaSuccess) return -3;
+            /* Fused path allocates ONLY need_fused bytes (~1.35 GiB VRAM saved at 26 MP!). */
+            const size_t alloc_b = fused ? need_fused : need;
+            if (owned_ws.alloc(alloc_b) != cudaSuccess) return -3;
             base = static_cast<uint8_t*>(owned_ws.ptr);
         }
         StreamSyncGuard sync_guard(stream);
         if (d_ws_opt != nullptr) sync_guard.disarm();
 
-        size_t pb = 0u;
-        (void)safe_align256_sz(a_b, pb);
-        auto pl = [&](size_t idx) -> float* { return reinterpret_cast<float*>(base + idx * pb); };
-        float* tmp = pl(0u);
-        float* mIr = pl(1u); float* mIg = pl(2u); float* mIb = pl(3u); float* mp  = pl(4u);
-        float* mrr = pl(5u); float* mrg = pl(6u); float* mrb = pl(7u);
-        float* mgg = pl(8u); float* mgb = pl(9u); float* mbb = pl(10u);
-        float* mrp = pl(11u); float* mgp = pl(12u); float* mbp = pl(13u);
-
         const uint16_t* g_ptr = static_cast<const uint16_t*>(guide_rgb_f16);
         const int32_t srgb = input_is_srgb ? 1 : 0;
-        const dim3 gh(static_cast<uint32_t>((width + 127) / 128),
-                      static_cast<uint32_t>(height));
-        const dim3 gv(static_cast<uint32_t>((width + 255) / 256),
-                      static_cast<uint32_t>((height + kGfStripLen - 1) / kGfStripLen));
-        auto box_filter = [&](int32_t mode, int32_t cA, int32_t cB, const float* src_pl, float* dst_pl) {
-            ad_gf_box_h_tile_kernel<<<gh, 256, 0, stream>>>(
-                g_ptr, alpha_in_f32, src_pl, tmp, width, height, guide_channels, radius, srgb, mode, cA, cB);
-            ad_gf_box_v_strip_kernel<<<gv, 256, 0, stream>>>(tmp, dst_pl, width, height, radius);
-        };
 
-        box_filter(0, 0, 0, nullptr, mIr);
-        box_filter(0, 1, 0, nullptr, mIg);
-        box_filter(0, 2, 0, nullptr, mIb);
-        box_filter(1, 0, 0, nullptr, mp);
-        box_filter(2, 0, 0, nullptr, mrr);
-        box_filter(2, 0, 1, nullptr, mrg);
-        box_filter(2, 0, 2, nullptr, mrb);
-        box_filter(2, 1, 1, nullptr, mgg);
-        box_filter(2, 1, 2, nullptr, mgb);
-        box_filter(2, 2, 2, nullptr, mbb);
-        box_filter(3, 0, 0, nullptr, mrp);
-        box_filter(3, 1, 0, nullptr, mgp);
-        box_filter(3, 2, 0, nullptr, mbp);
+        if (fused) {
+            float* h_base  = reinterpret_cast<float*>(base);
+            float* ab_base = reinterpret_cast<float*>(base + h_region_b);
+            const float* alpha_src = alpha_in_f32;
+            if (need_acopy) {
+                /* One-shot D2D snapshot so multi-band in-place never clobbers a future band's halo.
+                 * Reserved tail slot after the h region + ab region (== need_band). */
+                float* alpha_copy = reinterpret_cast<float*>(base + need_band);
+                if (cudaMemcpyAsync(alpha_copy, alpha_in_f32, a_b, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return -10;
+                alpha_src = alpha_copy;
+            }
+            const size_t row_f = row_f_sz;
+            constexpr int32_t kFusedStripLen = 128; /* matches v13_solve / v4_apply strips */
+            for (int32_t y_out0 = 0; y_out0 < height; y_out0 += band_B) {
+                const int32_t H_out = std::min(band_B, height - y_out0);
+                const int32_t y_h0  = std::max(0, y_out0 - 2 * radius);
+                const int32_t H_h   = std::min(height, y_out0 + H_out + 2 * radius) - y_h0;
+                const int32_t y_ab0 = std::max(0, y_out0 - radius);
+                const int32_t H_ab  = std::min(height, y_out0 + H_out + radius) - y_ab0;
+                ad_gf_box_h13_kernel<<<dim3(static_cast<uint32_t>((width + 127) / 128),
+                                            static_cast<uint32_t>(H_h)), 256, 0, stream>>>(
+                    g_ptr, alpha_src, h_base, row_f,
+                    width, height, guide_channels, radius, srgb, y_h0, H_h);
+                ad_gf_box_v13_solve_kernel<<<dim3(static_cast<uint32_t>((width + 255) / 256),
+                                                 static_cast<uint32_t>((H_ab + kFusedStripLen - 1) / kFusedStripLen)), 256, 0, stream>>>(
+                    h_base, row_f, ab_base,
+                    width, height, radius, eps, y_h0, y_ab0, H_ab);
+                ad_gf_box_h4_kernel<<<dim3(static_cast<uint32_t>((width + 127) / 128),
+                                           static_cast<uint32_t>(H_ab)), 256, 0, stream>>>(
+                    ab_base, row_f, h_base, width, radius, H_ab);
+                ad_gf_box_v4_apply_kernel<<<dim3(static_cast<uint32_t>((width + 255) / 256),
+                                                static_cast<uint32_t>((H_out + kFusedStripLen - 1) / kFusedStripLen)), 256, 0, stream>>>(
+                    g_ptr, h_base, row_f, alpha_out_f32,
+                    width, height, guide_channels, radius, srgb, y_ab0, y_out0, H_out);
+            }
+        } else {
+            size_t pb = 0u;
+            (void)safe_align256_sz(a_b, pb);
+            auto pl = [&](size_t idx) -> float* { return reinterpret_cast<float*>(base + idx * pb); };
+            float* tmp = pl(0u);
+            float* mIr = pl(1u); float* mIg = pl(2u); float* mIb = pl(3u); float* mp  = pl(4u);
+            float* mrr = pl(5u); float* mrg = pl(6u); float* mrb = pl(7u);
+            float* mgg = pl(8u); float* mgb = pl(9u); float* mbb = pl(10u);
+            float* mrp = pl(11u); float* mgp = pl(12u); float* mbp = pl(13u);
 
-        const uint32_t g1 = static_cast<uint32_t>(std::min<size_t>((npx + 255u) / 256u, 65535u));
-        ad_gf_solve_3x3_kernel<<<g1, 256, 0, stream>>>(
-            mIr, mIg, mIb, mp, mrr, mrg, mrb, mgg, mgb, mbb, mrp, mgp, mbp,
-            static_cast<int64_t>(npx), eps);
+            const dim3 gh(static_cast<uint32_t>((width + 127) / 128),
+                          static_cast<uint32_t>(height));
+            const dim3 gv(static_cast<uint32_t>((width + 255) / 256),
+                          static_cast<uint32_t>((height + kGfStripLen - 1) / kGfStripLen));
+            auto box_filter = [&](int32_t mode, int32_t cA, int32_t cB, const float* src_pl, float* dst_pl) {
+                ad_gf_box_h_tile_kernel<<<gh, 256, 0, stream>>>(
+                    g_ptr, alpha_in_f32, src_pl, tmp, width, height, guide_channels, radius, srgb, mode, cA, cB);
+                ad_gf_box_v_strip_kernel<<<gv, 256, 0, stream>>>(tmp, dst_pl, width, height, radius);
+            };
 
-        /* Smooth (a_r, a_g, a_b, b) stored in (mIr, mIg, mIb, mp) -> write into dead (mrr, mrg, mrb, mgg) */
-        box_filter(4, 0, 0, mIr, mrr);
-        box_filter(4, 0, 0, mIg, mrg);
-        box_filter(4, 0, 0, mIb, mrb);
-        box_filter(4, 0, 0, mp,  mgg);
+            box_filter(0, 0, 0, nullptr, mIr);
+            box_filter(0, 1, 0, nullptr, mIg);
+            box_filter(0, 2, 0, nullptr, mIb);
+            box_filter(1, 0, 0, nullptr, mp);
+            box_filter(2, 0, 0, nullptr, mrr);
+            box_filter(2, 0, 1, nullptr, mrg);
+            box_filter(2, 0, 2, nullptr, mrb);
+            box_filter(2, 1, 1, nullptr, mgg);
+            box_filter(2, 1, 2, nullptr, mgb);
+            box_filter(2, 2, 2, nullptr, mbb);
+            box_filter(3, 0, 0, nullptr, mrp);
+            box_filter(3, 1, 0, nullptr, mgp);
+            box_filter(3, 2, 0, nullptr, mbp);
 
-        ad_gf_apply_kernel<<<g1, 256, 0, stream>>>(
-            g_ptr, mrr, mrg, mrb, mgg, alpha_out_f32,
-            static_cast<int64_t>(npx), guide_channels, srgb);
+            const uint32_t g1 = static_cast<uint32_t>(std::min<size_t>((npx + 255u) / 256u, 65535u));
+            ad_gf_solve_3x3_kernel<<<g1, 256, 0, stream>>>(
+                mIr, mIg, mIb, mp, mrr, mrg, mrb, mgg, mgb, mbb, mrp, mgp, mbp,
+                static_cast<int64_t>(npx), eps);
+
+            /* Smooth (a_r, a_g, a_b, b) stored in (mIr, mIg, mIb, mp) -> write into dead (mrr, mrg, mrb, mgg) */
+            box_filter(4, 0, 0, mIr, mrr);
+            box_filter(4, 0, 0, mIg, mrg);
+            box_filter(4, 0, 0, mIb, mrb);
+            box_filter(4, 0, 0, mp,  mgg);
+
+            ad_gf_apply_kernel<<<g1, 256, 0, stream>>>(
+                g_ptr, mrr, mrg, mrb, mgg, alpha_out_f32,
+                static_cast<int64_t>(npx), guide_channels, srgb);
+        }
 
         if (cudaGetLastError() != cudaSuccess) return -10;
         if (d_ws_opt == nullptr) {
