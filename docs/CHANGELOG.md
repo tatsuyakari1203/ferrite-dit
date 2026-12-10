@@ -2,6 +2,22 @@
 
 All notable verified milestones for Ferrite-DiT are recorded here. Detailed interleaved A/B logs live in [BENCHMARK_RESULTS_2026-12-06.md](BENCHMARK_RESULTS_2026-12-06.md) and [STRESS_AND_BENCHMARK_REPORT.md](STRESS_AND_BENCHMARK_REPORT.md).
 
+## Wave FD-W31t — Qwen-Image-2.1 64-Ch 16x RGBA WanVAE Pure-PTX TF32 Tensor-Core SGEMM (HEAD `c8a4219`)
+
+### Added
+- **FD-W31t (`c8a4219`) — Qwen-Image-2.1 64-Ch 16x RGBA WanVAE Pure-PTX TF32 Tensor-Core SGEMM:** `cuda/src/fdit_qwen21_vae.cu` + `test_qwen21_vae_tf32` — adds internal static `__global__` TF32 tensor-core SGEMM `qv_sgemm_tf32_sol_kernel<opA,opB>` via inline-PTX `cvt.rna.tf32.f32` + `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` (**64x128** tile, **256 threads / 8 warps**, bank-conflict-free double-buffered `As[2][16][72]` + `Bs[2][16][136]`, **0 B** spills on BOTH `sm_80` and `sm_120`, **91 regs** sm_120, `sm<80` fallback, safe `Cc==resid` aliasing); dynamic per-call `FDIT_QWEN21_VAE_FP32=1` opt-out alongside existing `FDIT_QWEN21_VAE_LEGACY=1`; exact **5-symbol** C ABI preserved.
+
+### Verified
+- FD-W31t live-verified on RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2): golden `test_qwen21_vae` **5/5** PASS; `test_qwen21_vae_sol` **6/6** PASS under `FDIT_QWEN21_VAE_FP32=1`; `test_qwen21_vae_tf32` **6/6** PASS (**5x** poisoned CUDA Graph **0-ULP**, **3-cycle 0 B** leak); 3-way ABBA vs Legacy / FP32 SoL: untiled 256² enc **67.43 -> 42.40 -> 27.90 ms** (**2.42×** / **1.52×**), dec **265.08 -> 201.32 -> 134.86 ms** (**1.97×** / **1.49×**); untiled 512² enc **206.62 -> 157.33 -> 103.70 ms** (**1.99×** / **1.52×**), dec **959.26 -> 801.79 -> 536.49 ms** (**1.79×** / **1.49×**); tiled 512² enc **466.61 -> 287.88 -> 189.09 ms** (**2.47×** / **1.52×**), dec **1748.90 -> 1280.97 -> 852.03 ms** (**2.05×** / **1.50×**); real 512² checkpoint cos=**0.9999995** (enc) / **0.9999991** (dec), **1.99×** enc / **1.79×** dec.
+
+## Wave FD-W31u — Qwen-Image-2.1 7B DiT Pure-PTX BF16 Tensor-Core FlashAttention-2 (HEAD `cbb559d`)
+
+### Added
+- **FD-W31u (`cbb559d`) — Qwen-Image-2.1 7B DiT Pure-PTX BF16 Tensor-Core FlashAttention-2:** `cuda/src/fdit_qwen21_dit.cu` + `test_qwen21_dit_fa2` — replaces scalar 1-warp-per-token attention with `q21_attn_causal_fa2_sol` & `q21_attn_cachehit_fa2_sol` via inline-PTX `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (**Br=64** 4-warp blocks, **Bc=32** KV tiles, reused **26 KB** SMEM, **0 B** spills on BOTH `sm_80` and `sm_120`, **127–136 regs** sm_120, `sm<80` fallback); unified single-loop `[0..prefix_len+Nt)` KV walk in `q21_attn_cachehit_fa2_sol` matching causal tile boundaries identically for **0.000e+00** (0-ULP) HIT==MISS parity across every `prefix_len`; dynamic per-call `FDIT_Q21_DIT_ATTN_LEGACY=1` opt-out; exact **6-symbol** C ABI preserved.
+
+### Verified
+- FD-W31u live-verified on RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2) on real 7B Base & Turbo checkpoints: golden `test_qwen21_dit` ALL PASS (FA2 & Legacy, **0.000e+00** HIT==MISS), `test_qwen21_dit_fa2` ALL PASS Base & Turbo, **0 B** VRAM leak across **3 cycles**; ABBA end-to-end step timing: Base 32x32+512ref+128txt MISS **778.23 -> 221.71 ms** (**3.51×**), HIT **608.78 -> 139.88 ms** (**4.35×**); Base 64x64+256txt MISS **7082.40 -> 757.86 ms** (**9.35×**), HIT **7472.66 -> 727.65 ms** (**10.27×**); Turbo 32x32+512ref+128txt MISS **3.51×** / HIT **4.36×**; Turbo 64x64+256txt MISS **9.32×** / HIT **10.24×**.
+
 ## Wave FD-W31r — Speed-of-Light Optical V4 Fused 2D H+V SMEM & 144-CTA Privatized Histograms (HEAD `21304e4`)
 
 ### Added

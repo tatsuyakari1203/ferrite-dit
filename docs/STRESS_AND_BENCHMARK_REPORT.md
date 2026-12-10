@@ -258,6 +258,30 @@ Final state: Public C ABI unchanged by this wave — exact **3/3** C ABI exports
 
 ---
 
+## Wave FD-W31t Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `c8a4219`)
+
+Qwen-Image-2.1 64-Ch 16x RGBA WanVAE Pure-PTX TF32 Tensor-Core SGEMM (internal static `__global__` `qv_sgemm_tf32_sol_kernel<opA,opB>` via inline-PTX `cvt.rna.tf32.f32` + `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32`, 64x128 tile, 256 threads / 8 warps, bank-conflict-free double-buffered `As[2][16][72]` + `Bs[2][16][136]`, safe `Cc==resid` aliasing; exact **5-symbol** C ABI preserved, dynamic per-call `FDIT_QWEN21_VAE_FP32=1` opt-out alongside `FDIT_QWEN21_VAE_LEGACY=1`) — verified with golden `test_qwen21_vae` **5/5** PASS + `test_qwen21_vae_sol` **6/6** PASS under FP32=1 + `test_qwen21_vae_tf32` **6/6** PASS and **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W31t (`c8a4219`) | Qwen-Image-2.1 64-Ch 16x RGBA WanVAE Pure-PTX TF32 Tensor-Core SGEMM (`cuda/src/fdit_qwen21_vae.cu`, `test_qwen21_vae_tf32`) | Internal static `__global__` `qv_sgemm_tf32_sol_kernel<opA,opB>` via inline-PTX `cvt.rna.tf32.f32` + `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` (**64x128** tile, **256 threads / 8 warps**, bank-conflict-free double-buffered `As[2][16][72]` + `Bs[2][16][136]`, safe `Cc==resid` aliasing); exact **5-symbol** C ABI preserved, dynamic per-call `FDIT_QWEN21_VAE_FP32=1` opt-out alongside `FDIT_QWEN21_VAE_LEGACY=1`; **0 B** spills on BOTH `sm_80` and `sm_120`, **91 regs** sm_120, `sm<80` fallback |
+
+Final state: Public C ABI unchanged by this wave — exact **5-symbol** C ABI preserved; live RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2) verification: golden `test_qwen21_vae` **5/5** PASS; `test_qwen21_vae_sol` **6/6** PASS under `FDIT_QWEN21_VAE_FP32=1`; `test_qwen21_vae_tf32` **6/6** PASS (**5x** poisoned CUDA Graph **0-ULP**, **3-cycle 0 B** leak); 3-way ABBA vs Legacy / FP32 SoL: untiled 256² enc **67.43 -> 42.40 -> 27.90 ms** (**2.42×** / **1.52×**), dec **265.08 -> 201.32 -> 134.86 ms** (**1.97×** / **1.49×**); untiled 512² enc **206.62 -> 157.33 -> 103.70 ms** (**1.99×** / **1.52×**), dec **959.26 -> 801.79 -> 536.49 ms** (**1.79×** / **1.49×**); tiled 512² enc **466.61 -> 287.88 -> 189.09 ms** (**2.47×** / **1.52×**), dec **1748.90 -> 1280.97 -> 852.03 ms** (**2.05×** / **1.50×**); real 512² checkpoint cos=**0.9999995** (enc) / **0.9999991** (dec), **1.99×** enc / **1.79×** dec.
+
+---
+
+## Wave FD-W31u Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `cbb559d`)
+
+Qwen-Image-2.1 7B DiT Pure-PTX BF16 Tensor-Core FlashAttention-2 (`q21_attn_causal_fa2_sol` & `q21_attn_cachehit_fa2_sol` replacing scalar 1-warp-per-token attention via inline-PTX `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`, Br=64 4-warp blocks, Bc=32 KV tiles, reused 26 KB SMEM, unified single-loop `[0..prefix_len+Nt)` KV walk with 0-ULP HIT==MISS parity; exact **6-symbol** C ABI preserved, dynamic per-call `FDIT_Q21_DIT_ATTN_LEGACY=1` opt-out) — verified with golden `test_qwen21_dit` ALL PASS (FA2 & Legacy) + `test_qwen21_dit_fa2` ALL PASS on real 7B Base & Turbo checkpoints and **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W31u (`cbb559d`) | Qwen-Image-2.1 7B DiT Pure-PTX BF16 Tensor-Core FlashAttention-2 (`cuda/src/fdit_qwen21_dit.cu`, `test_qwen21_dit_fa2`) | `q21_attn_causal_fa2_sol` & `q21_attn_cachehit_fa2_sol` replace scalar 1-warp-per-token attention via inline-PTX `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (**Br=64** 4-warp blocks, **Bc=32** KV tiles, reused **26 KB** SMEM); unified single-loop `[0..prefix_len+Nt)` KV walk in `q21_attn_cachehit_fa2_sol` matches causal tile boundaries identically for **0.000e+00** (0-ULP) HIT==MISS parity across every `prefix_len`; exact **6-symbol** C ABI preserved, dynamic per-call `FDIT_Q21_DIT_ATTN_LEGACY=1` opt-out; **0 B** spills on BOTH `sm_80` and `sm_120`, **127–136 regs** sm_120, `sm<80` fallback |
+
+Final state: Public C ABI unchanged by this wave — exact **6-symbol** C ABI preserved; live RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2) verification on real 7B Base & Turbo checkpoints: golden `test_qwen21_dit` ALL PASS (FA2 & Legacy, **0.000e+00** HIT==MISS), `test_qwen21_dit_fa2` ALL PASS Base & Turbo, **0 B** VRAM leak across **3 cycles**; ABBA end-to-end step timing: Base 32x32+512ref+128txt MISS **778.23 -> 221.71 ms** (**3.51×**), HIT **608.78 -> 139.88 ms** (**4.35×**); Base 64x64+256txt MISS **7082.40 -> 757.86 ms** (**9.35×**), HIT **7472.66 -> 727.65 ms** (**10.27×**); Turbo 32x32+512ref+128txt MISS **3.51×** / HIT **4.36×**; Turbo 64x64+256txt MISS **9.32×** / HIT **10.24×**.
+
+---
+
 ## Wave FD-W31r Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `21304e4`)
 
 Speed-of-Light Optical V4 Fused 2D H+V SMEM & 144-CTA Privatized Histograms (internal static `__global__` SoL kernels fusing **28** launches -> **14** across all **5** hot stages of `fdit_darkroom_optical_v4_f32`: input & resize Structure Tensor `v4_gderiv_2d_sol_kernel` & `v4_st_eigen_2d_sol_kernel`, `v4_atrous_2d_sol_kernel<1|2|4>`, grid-stride privatized 256-bin SMEM histograms up to **144 CTAs** (`v4_hist_e_flat_sol_kernel` & `v4_hist_mad_q25_sol_kernel`), guided filter `v4_guided_ab_2d_sol_kernel` & `v4_guided_apply_2d_sol_kernel`, RL ratio/update `v4_rl_ratio_2d_sol_kernel` & `v4_rl_update_2d_sol_kernel`; Public C ABI & workspace unchanged) — verified with golden `test_optical_v4` **114/114** PASS (SoL & Legacy) + golden `test_darkroom_fx` PASS + **4,336/4,336** SoL PASS and **0 B** VRAM leak:
