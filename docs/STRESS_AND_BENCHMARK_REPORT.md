@@ -258,6 +258,30 @@ Final state: Public C ABI unchanged by this wave — exact **3/3** C ABI exports
 
 ---
 
+## Wave FD-W31x Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `ea072bf`)
+
+MiniMax H3 VAE Pure-PTX FP16 Tensor-Core FlashAttention-2 & Fused Norm/SwiGLU (internal static `__global__` SoL kernels: ONE unified Pure-PTX FP16 `mma.sync.aligned.m16n8k16` FlashAttention-2 `h3_vae_attn_fa2_sol_kernel` (`D=64`, `Br=64xBc=32`, **18,944 B** SMEM, **104 regs** sm_120, direct `[B*L,1024]` output with fused `nan_to_num`, `sm<80` scalar fallback) replacing the 4-kernel Q@K^T+softmax+P@V+transpose (`L<=512`) and scalar warp-per-query fallback (`L>512`); skips `O(L^2)` `S`/`P` scratch allocation in SoL + caches cuBLASLt FP16 GEMM plans in `FditMinimaxH3Vae` + adds `uint4` RMSNorm (`h3_vae_rmsnorm1024_sol_kernel`) and `half2` SwiGLU (`h3_vae_bias_swiglu_sol_kernel`); exact **6/6** C ABI exports, dynamic per-call `FDIT_MINIMAX_VAE_LEGACY=1` opt-out) — verified with golden `test_minimax_h3 --unit` PASS (`fails=0`, SoL & LEGACY=1) + `test_minimax_vae_sol` ALL PASS and **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W31x (`ea072bf`) | MiniMax H3 VAE Pure-PTX FP16 Tensor-Core FlashAttention-2 & Fused Norm/SwiGLU (`cuda/src/fdit_minimax_vae.cu`, `cuda/tests/test_minimax_vae_sol.cpp`) | ONE unified Pure-PTX FP16 `mma.sync.aligned.m16n8k16` FlashAttention-2 `h3_vae_attn_fa2_sol_kernel` (`D=64`, `Br=64xBc=32`, **18,944 B** SMEM, **104 regs** sm_120, direct `[B*L,1024]` output with fused `nan_to_num`) replacing the 4-kernel Q@K^T+softmax+P@V+transpose (`L<=512`) and scalar warp-per-query fallback (`L>512`); skips `O(L^2)` `S`/`P` scratch allocation in SoL + caches cuBLASLt FP16 GEMM plans in `FditMinimaxH3Vae` + adds `uint4` RMSNorm (`h3_vae_rmsnorm1024_sol_kernel`) and `half2` SwiGLU (`h3_vae_bias_swiglu_sol_kernel`); exact **6/6** C ABI exports (**388/388** total `libferrite_dit.so`), dynamic per-call `FDIT_MINIMAX_VAE_LEGACY=1` opt-out; **0** compiler warnings, **0 B** spills on BOTH `sm_80` and `sm_120`, `sm<80` scalar fallback |
+
+Final state: Public C ABI unchanged by this wave — exact **6/6** C ABI exports, **388/388** dynamic exports in rebuilt `libferrite_dit.so`; live RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2) verification with MiniMax H3 FP16 VAE: golden `test_minimax_h3 --unit` PASS (`fails=0`) under BOTH SoL (`sc=27.9 MiB`, **24.2 ms**) and LEGACY=1 (`sc=32.2 MiB`, **27.4 ms**); `test_minimax_vae_sol` ALL PASS (`tile_px=256` `512^2 L=261` cos=**1.000000**, `rel_l2=2.261e-4`, `max_abs=8.701e-4`, scratch **46.48 -> 39.69 MB (-14.6%)**, ABBA **59.45 -> 52.68 ms = 1.13×**; `tile_px=512` `512^2 L=1029` cos=**1.000000**, `rel_l2=2.529e-4`, ABBA **118.50 -> 24.90 ms = 4.76×**; **0 B** VRAM leak x3; `MODE_RESIDENT == MODE_STREAM` **0 diff** of **786,432**).
+
+---
+
+## Wave FD-W31y Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `4c14d20`)
+
+Darkroom FX MKS2021 0-ULP Fused 2D Sharpen & SMEM-Cached Vertical/Horizontal Passes (internal static `__global__` SoL kernels upgrading `launch_mks2021_internal`: 0-ULP bit-exact `v4_mks_sharp_2d_ar_sol_kernel` fusing `v4_mks_sharp_h_kernel` + `v4_mks_sharp_v_ar_kernel` into one **32x16** 2D SMEM tile (**25,824 B** SMEM, **37 regs** sm_120), `v4_mks_vert_sol_kernel` (SMEM-cached per-row Magic weights for `nc<=32`), `v4_mks_horiz_sol_kernel` (warp-reduced span SMEM row staging for `<=256 px`), and `v4_copy_clamp01_rgb4_kernel` (`float4` aligned identity copy); unchanged workspace ABI — CUDA Graph 0-alloc compatible, dynamic per-call `FDIT_MKS2021_LEGACY=1` opt-out) — verified with golden `test_optical_v4` **114/114** PASS (SoL & LEGACY=1) + `test_mks2021_sol` **440/440** PASS and **0 B** VRAM leak:
+
+| Wave | Module | Verified Result |
+|---|---|---|
+| FD-W31y (`4c14d20`) | Darkroom FX MKS2021 0-ULP Fused 2D Sharpen & SMEM-Cached Vertical/Horizontal Passes (`cuda/src/fdit_darkroom_fx.cu`, `cuda/tests/test_mks2021_sol.cpp`) | 0-ULP bit-exact `v4_mks_sharp_2d_ar_sol_kernel` (fusing `v4_mks_sharp_h_kernel` + `v4_mks_sharp_v_ar_kernel` into one **32x16** 2D SMEM tile, **25,824 B** SMEM, **37 regs** sm_120, eliminating the `sh_h` DRAM round-trip **-623 MB @ 26MP** and computing `v4_lin_to_oklab` once per pixel into `sLab[18][34][3]` for **~7.5×** fewer `cbrtf` calls), `v4_mks_vert_sol_kernel` (SMEM-cached per-row Magic weights for `nc<=32`), `v4_mks_horiz_sol_kernel` (warp-reduced span SMEM row staging for `<=256 px`), and `v4_copy_clamp01_rgb4_kernel` (`float4` aligned identity copy); unchanged workspace ABI (CUDA Graph 0-alloc compatible), exact **388/388** C ABI exports, dynamic per-call `FDIT_MKS2021_LEGACY=1` opt-out; **0** warnings, **0 B** spills on BOTH `sm_80` and `sm_120` |
+
+Final state: Public C ABI unchanged by this wave — exact **388/388** dynamic exports in rebuilt `libferrite_dit.so`; live RTX 5060 Ti 16GB (`sm_120`, CUDA 13.2, exact CMake IEEE flags) verification: golden `test_optical_v4` **114/114** PASS (SoL & LEGACY=1, `P7 MKS2021 2880x4144->6MP` **2.005 -> 1.506 ms = 1.331×**); `test_mks2021_sol` **440/440** PASS with ALL **19** parity cases `max_abs = 0.000e+00` (**0-ULP** bit-exact!), CUDA Graph **0-bit-diff**, **0 B** VRAM leak x3; interleaved ABBA: `4K->26MP` up **6.177 -> 4.045 ms (1.527×)**, `26MP->4K` down **3.758 -> 3.022 ms (1.244×)**, `26MP->2K` down **1.782 -> 1.600 ms (1.113×)**.
+
+---
+
 ## Wave FD-W31v Verified Milestone — Live RTX 5060 Ti 16GB (`sm_120`) (HEAD `c1c6591`)
 
 Qwen3-VL Text Encoder Pure-PTX BF16 Tensor-Core GEMM + FlashAttention-2 (internal static `__global__` SoL kernels: pure-PTX BF16 `mma.sync.aligned.m16n8k16` GEMM `qv_gemm_bf16_64x128_sol_kernel` + small-M `qv_gemm_bf16_16x128_sol_kernel`, and FlashAttention-2 `qv_attn_fa2_sol_kernel` for both `D=128` LLM GQA and `D=72` ViT bidirectional attention; exact **5/5** C ABI exports, dynamic per-call `FDIT_QWEN3VL_TE_LEGACY=1` opt-out) — verified with golden `test_qwen3vl_te` PASS (SoL & Legacy) + `test_qwen3vl_te_sol` ALL PASS and **0 B** VRAM leak:
