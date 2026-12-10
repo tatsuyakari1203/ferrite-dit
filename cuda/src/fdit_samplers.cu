@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -1437,6 +1438,664 @@ struct fdit_sampler_state {
     int32_t           mid_step    = -1;
 };
 
+/* ======================================================================== */
+/* Wave FD-W31q -- Speed-of-Light sampler kernels. Dynamic per-call opt-out   */
+/* via FDIT_SAMPLERS_LEGACY=1 (getenv read on EVERY call, NO static caching). */
+/* ALL helpers & kernels below are FILE-SCOPE static (internal linkage), so   */
+/* the object keeps EXACTLY 29 FDIT_API exports and EXACTLY 55 global T       */
+/* symbols; every legacy kernel inside the anonymous namespace stays verbatim.*/
+/* ======================================================================== */
+
+static inline bool fdit_samplers_use_legacy() {
+    const char* v = std::getenv("FDIT_SAMPLERS_LEGACY");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+/* ---- A. FCEdit SoL kernels ---- */
+
+/* prep delta_i = x_src - z_edit + t_i*(v_tar_cfg - v_src_cond) in PURE FP32
+ * (eliminates the legacy per-element FP64 pipeline). Aligned float4 fast path
+ * when all five pointers are 16B-aligned + scalar tail. */
+template <bool kAligned>
+__launch_bounds__(256)
+static __global__ void fcedit_prep_sol_kernel(
+    const float* x_src, const float* z_edit,
+    const float* v_tar_cfg, const float* v_src_cond,
+    float* delta_out, int64_t n, float t_i)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    if constexpr (kAligned) {
+        const int64_t n4 = n >> 2;
+        const float4* xs = reinterpret_cast<const float4*>(x_src);
+        const float4* zs = reinterpret_cast<const float4*>(z_edit);
+        const float4* vt = reinterpret_cast<const float4*>(v_tar_cfg);
+        const float4* vs = reinterpret_cast<const float4*>(v_src_cond);
+        float4*       dr = reinterpret_cast<float4*>(delta_out);
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += stride) {
+            const float4 a = xs[i], b = zs[i], c = vt[i], d = vs[i];
+            float4 o;
+            o.x = fmaf(t_i, c.x - d.x, a.x - b.x);
+            o.y = fmaf(t_i, c.y - d.y, a.y - b.y);
+            o.z = fmaf(t_i, c.z - d.z, a.z - b.z);
+            o.w = fmaf(t_i, c.w - d.w, a.w - b.w);
+            dr[i] = o;
+        }
+        const int64_t ti = (n4 << 2) + threadIdx.x;
+        if (blockIdx.x == 0u && ti < n) {
+            delta_out[ti] = fmaf(t_i, v_tar_cfg[ti] - v_src_cond[ti], x_src[ti] - z_edit[ti]);
+        }
+        return;
+    }
+    if constexpr (!kAligned) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        delta_out[i] = fmaf(t_i, v_tar_cfg[i] - v_src_cond[i], x_src[i] - z_edit[i]);
+    }
+    }
+}
+
+/* One axis of the separable orthonormal 2D DCT-II / IDCT-II pair, SoL variant:
+ * up to 4 rows per CTA sharing ONE set of FP64 trig seeds/steps per frequency
+ * (4x fewer fcedit_cos evaluations). Forward folds even/odd symmetry
+ *   e[j] = r[j] + r[W-1-j], o[j] = r[j] - r[W-1-j], j < W/2,
+ *   g[j] = even-k ? e[j] : o[j]   (cos(pi*k - a) == (-1)^k cos(a)),
+ * halving the inner loop to W/2 MACs; odd W adds the middle element r[W/2]
+ * with sign ((k & 2) ? -1 : +1) for even k only (cos(m*pi) at k=2m, and
+ * cos(pi*k/2) == 0 for odd k). Inverse folds the Neumann scale onto the load
+ * and shares wd/ws across all 4 rows in registers (acc0..acc3). */
+template <bool kInverse>
+static __global__ void fcedit_row_dct_sol_kernel(
+    const float* in, float* out, int32_t W, int32_t nrows)
+{
+    extern __shared__ float srow[]; /* 4 * W floats */
+    const int32_t row0 = blockIdx.x * 4;
+    const float Wf = static_cast<float>(W);
+    const double inv2W = 1.0 / (2.0 * static_cast<double>(W));
+    const double stepW = kPiD / static_cast<double>(W);
+    const int32_t half = W >> 1;
+    const bool oddW = (W & 1) != 0;
+    const int32_t mid = oddW ? (W >> 1) : 0;
+
+    /* Load phase (clamped rows keep every accumulator well-defined). */
+    {
+        const int32_t r0 = (row0 + 0 < nrows) ? row0 + 0 : nrows - 1;
+        const int32_t r1 = (row0 + 1 < nrows) ? row0 + 1 : nrows - 1;
+        const int32_t r2 = (row0 + 2 < nrows) ? row0 + 2 : nrows - 1;
+        const int32_t r3 = (row0 + 3 < nrows) ? row0 + 3 : nrows - 1;
+        for (int32_t i = threadIdx.x; i < W; i += blockDim.x) {
+            if (!kInverse) {
+                srow[0 * W + i] = in[static_cast<int64_t>(r0) * W + i];
+                srow[1 * W + i] = in[static_cast<int64_t>(r1) * W + i];
+                srow[2 * W + i] = in[static_cast<int64_t>(r2) * W + i];
+                srow[3 * W + i] = in[static_cast<int64_t>(r3) * W + i];
+            } else {
+                const float sc = (i == 0) ? (1.0f / sqrtf(Wf)) : (sqrtf(2.0f / Wf));
+                srow[0 * W + i] = in[static_cast<int64_t>(r0) * W + i] * sc;
+                srow[1 * W + i] = in[static_cast<int64_t>(r1) * W + i] * sc;
+                srow[2 * W + i] = in[static_cast<int64_t>(r2) * W + i] * sc;
+                srow[3 * W + i] = in[static_cast<int64_t>(r3) * W + i] * sc;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (!kInverse) {
+        for (int32_t k = threadIdx.x; k < W; k += blockDim.x) {
+            const double kd = static_cast<double>(k);
+            const double a_seed = kd * inv2W * kPiD; /* [0, pi/2) */
+            const double a_step = kd * stepW;        /* [0, pi)   */
+            const float cd = static_cast<float>(fcedit_cos(a_seed));
+            const float sd = static_cast<float>(fcedit_cos(0.5 * kPiD - a_seed));
+            const float wd = static_cast<float>(fcedit_cos(a_step));
+            const float ws = static_cast<float>(fcedit_cos(0.5 * kPiD - a_step));
+            const bool k_even = ((k & 1) == 0);
+            const float mid_sign = ((k & 2) ? -1.0f : 1.0f);
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            float c = cd, s = sd;
+            for (int32_t j = 0; j < half; ++j) {
+                const float a0 = srow[j],         b0 = srow[W - 1 - j];
+                const float a1 = srow[W + j],     b1 = srow[W + W - 1 - j];
+                const float a2 = srow[2 * W + j], b2 = srow[3 * W - 1 - j];
+                const float a3 = srow[3 * W + j], b3 = srow[4 * W - 1 - j];
+                acc0 += c * (k_even ? (a0 + b0) : (a0 - b0));
+                acc1 += c * (k_even ? (a1 + b1) : (a1 - b1));
+                acc2 += c * (k_even ? (a2 + b2) : (a2 - b2));
+                acc3 += c * (k_even ? (a3 + b3) : (a3 - b3));
+                const float nc = c * wd - s * ws;
+                s = c * ws + s * wd;
+                c = nc;
+            }
+            if (oddW && k_even) {
+                acc0 += mid_sign * srow[mid];
+                acc1 += mid_sign * srow[W + mid];
+                acc2 += mid_sign * srow[2 * W + mid];
+                acc3 += mid_sign * srow[3 * W + mid];
+            }
+            const float sc = (k == 0) ? (1.0f / sqrtf(Wf)) : (sqrtf(2.0f / Wf));
+            const int64_t b0o = static_cast<int64_t>(row0) * W;
+            out[b0o + k]             = acc0 * sc;
+            if (row0 + 1 < nrows) out[b0o + W + k]     = acc1 * sc;
+            if (row0 + 2 < nrows) out[b0o + 2 * W + k] = acc2 * sc;
+            if (row0 + 3 < nrows) out[b0o + 3 * W + k] = acc3 * sc;
+        }
+    } else {
+        for (int32_t j = threadIdx.x; j < W; j += blockDim.x) {
+            const double jd = static_cast<double>(j);
+            const double a_inv = (2.0 * jd + 1.0) * inv2W * kPiD; /* (0, pi) */
+            const float wd = static_cast<float>(fcedit_cos(a_inv));
+            const float ws = static_cast<float>(fcedit_cos(0.5 * kPiD - a_inv));
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            float c = 1.0f, s = 0.0f; /* exact start at angle 0 */
+            for (int32_t i = 0; i < W; ++i) {
+                acc0 += c * srow[i];
+                acc1 += c * srow[W + i];
+                acc2 += c * srow[2 * W + i];
+                acc3 += c * srow[3 * W + i];
+                const float nc = c * wd - s * ws;
+                s = c * ws + s * wd;
+                c = nc;
+            }
+            const int64_t b0o = static_cast<int64_t>(row0) * W;
+            out[b0o + j]             = acc0;
+            if (row0 + 1 < nrows) out[b0o + W + j]     = acc1;
+            if (row0 + 2 < nrows) out[b0o + 2 * W + j] = acc2;
+            if (row0 + 3 < nrows) out[b0o + 3 * W + j] = acc3;
+        }
+    }
+}
+
+/* Fused Coalesced Tiled Column DCT-II + Wiener + Column IDCT-II, IN-PLACE on
+ * work_b -- replaces THREE legacy launches (col_dct<false> + wiener +
+ * col_dct<true>) and eliminates four full-tensor DRAM passes (including the
+ * two uncoalesced stride-W passes). Each CTA owns an H x kTW tile of one
+ * channel; dynamic SMEM holds both planes at pitch kTW+1 (bank-conflict free).
+ * The forward pass folds even/odd symmetry along y (H/2 inner loop) and every
+ * lane sharing a ky reuses the identical FP64 trig seed/step; the coefficient
+ * is multiplied IN-REGISTER by ((ky==0) ? 1/H : 2/H) * wt(ky,kx)/cw_eff
+ * (forward sc * inverse sc == 1/H or 2/H -- zero sqrtf). Wiener uses the FP32
+ * log-ratio form which never over/underflows even at beta=120:
+ *   log_ratio = log2(n0*tpow/om2) + beta*log2(rcl/r_min) - nu*log2(rcl)
+ *   wt = log_ratio > 80 ? 0 : log_ratio < -80 ? 1 : 1/(1+exp2(log_ratio)),
+ * with exact short-circuits om2==0 -> wt=0 and n0*tpow==0 -> wt=1. */
+template <int kTW>
+__launch_bounds__(256)
+static __global__ void fcedit_col_dct_wiener_idct_sol_kernel(
+    float* work, int32_t H, int32_t W, int32_t tiles_x,
+    float t_i, float beta_, float n0_, float tau_, float nu_, float cw_)
+{
+    extern __shared__ float smem[];
+    const int32_t pitch = kTW + 1;
+    float* s_a = smem;
+    float* s_b = smem + static_cast<size_t>(H) * pitch;
+    const int32_t tx = threadIdx.x;
+    const int32_t ty = threadIdx.y;
+    const int32_t tile = blockIdx.x % tiles_x;
+    const int32_t c    = blockIdx.x / tiles_x;
+    const int64_t cbase = static_cast<int64_t>(c) * static_cast<int64_t>(H) * W;
+    const int32_t x  = tile * kTW + tx;
+    const bool xok = (x < W);
+    /* Row-warp trig broadcast geometry: every lane sharing a ky/y reuses ONE
+     * FP64 fcedit_cos evaluation computed at tx==0 and broadcast via shfl.
+     * kTW=32 -> one row per warp (src lane 0); kTW=16 -> two rows per warp
+     * (src lane = lane & ~15). Per-row masks keep shfl_sync legal even when
+     * H is not a multiple of blockDim.y (rows iterate different counts). */
+    const int32_t lin_lane = ((ty * kTW) + tx) & 31;
+    unsigned row_mask;
+    int32_t src_lane;
+    if (kTW == 32) { row_mask = 0xffffffffu; src_lane = 0; }
+    else           { const int32_t grp = lin_lane & 16; row_mask = 0xffffu << grp; src_lane = lin_lane & ~15; }
+    const float Hf = static_cast<float>(H);
+    const double inv2H = 1.0 / (2.0 * static_cast<double>(H));
+    const double stepH = kPiD / static_cast<double>(H);
+    const int32_t half = H >> 1;
+    const bool oddH = (H & 1) != 0;
+    const int32_t mid = oddH ? (H >> 1) : 0;
+
+    /* Wiener scalars (FP32; log-ratio form below is overflow/underflow free). */
+    const float om2 = (1.0f - t_i) * (1.0f - t_i);
+    const float tpow = (t_i > 0.0f) ? exp2f(tau_ * log2f(t_i)) : 0.0f;
+    const float n0_tpow = n0_ * tpow;
+    const float cw_eff = fmaxf(cw_, 1.0e-6f);
+
+    /* Step 1: coalesced H x kTW load from work_b into s_a (skip cols >= W). */
+    for (int32_t y = ty; y < H; y += blockDim.y) {
+        const int64_t idx = cbase + static_cast<int64_t>(y) * W + x;
+        s_a[y * pitch + tx] = xok ? work[idx] : 0.0f;
+    }
+    __syncthreads();
+
+    /* Step 2: forward column DCT-II (s_a -> s_b), symmetry-folded, fused Wiener. */
+    for (int32_t ky = ty; ky < H; ky += blockDim.y) {
+        const double ky_d = static_cast<double>(ky);
+        const double a_seed = ky_d * inv2H * kPiD; /* [0, pi/2) */
+        const double a_step = ky_d * stepH;        /* [0, pi)   */
+        /* ONE FP64 trig evaluation per ky, broadcast across the row warp. */
+        float cd = (tx == 0) ? static_cast<float>(fcedit_cos(a_seed)) : 0.0f;
+        float sd = (tx == 0) ? static_cast<float>(fcedit_cos(0.5 * kPiD - a_seed)) : 0.0f;
+        float wd = (tx == 0) ? static_cast<float>(fcedit_cos(a_step)) : 0.0f;
+        float ws = (tx == 0) ? static_cast<float>(fcedit_cos(0.5 * kPiD - a_step)) : 0.0f;
+        cd = __shfl_sync(row_mask, cd, src_lane);
+        sd = __shfl_sync(row_mask, sd, src_lane);
+        wd = __shfl_sync(row_mask, wd, src_lane);
+        ws = __shfl_sync(row_mask, ws, src_lane);
+        const bool k_even = ((ky & 1) == 0);
+        const float mid_sign = ((ky & 2) ? -1.0f : 1.0f);
+        float acc = 0.0f;
+        float cc = cd, ss = sd;
+        for (int32_t j = 0; j < half; ++j) {
+            const float rj  = s_a[j * pitch + tx];
+            const float rkj = s_a[(H - 1 - j) * pitch + tx];
+            acc += cc * (k_even ? (rj + rkj) : (rj - rkj));
+            const float nc = cc * wd - ss * ws;
+            ss = cc * ws + ss * wd;
+            cc = nc;
+        }
+        if (oddH && k_even) acc += mid_sign * s_a[mid * pitch + tx];
+        /* Fused Wiener weight (exact short-circuits first). */
+        float wt;
+        if (om2 == 0.0f) {
+            wt = 0.0f;
+        } else if (n0_tpow == 0.0f) {
+            /* Legacy noise == 0 -> wt = (om2*S > 0) ? num/den : 0 with
+             * S = pow(r_min/rcl, beta) evaluated in FP64: at large beta*radial
+             * ratio S underflows to exactly 0 -> legacy den == 0 -> wt = 0.
+             * Reproduce that boundary exactly instead of assuming wt = 1
+             * (beta=120 / n0=0 / t_i=0 parity). om2 > 0 here (checked above). */
+            const double fxd = static_cast<double>(x) / static_cast<double>(W);
+            const double fyd = static_cast<double>(ky) / static_cast<double>(H);
+            const double rd  = hypot(fyd, fxd); /* mirrors legacy fcedit_wiener_kernel */
+            const double rcl = fmax(rd, kFcEditRMin);
+            const double S64 = pow(kFcEditRMin / rcl, static_cast<double>(beta_));
+            wt = (S64 > 0.0) ? 1.0f : 0.0f;
+        } else {
+            const float fx = static_cast<float>(x) / static_cast<float>(W);
+            const float fy = static_cast<float>(ky) / Hf;
+            const float r = sqrtf(fy * fy + fx * fx);
+            const float rcl = fmaxf(r, 1.0e-3f); /* kFcEditRMin radial clamp */
+            const float log_ratio = log2f(n0_tpow / om2)
+                                  + beta_ * log2f(rcl * 1.0e3f) /* rcl / r_min */
+                                  - nu_  * log2f(rcl);
+            wt = (log_ratio > 80.0f) ? 0.0f
+               : (log_ratio < -80.0f) ? 1.0f
+               : (1.0f / (1.0f + exp2f(log_ratio)));
+        }
+        const float nscale = ((ky == 0) ? (1.0f / Hf) : (2.0f / Hf)) * (wt / cw_eff);
+        s_b[ky * pitch + tx] = acc * nscale;
+    }
+    __syncthreads();
+
+    /* Step 4: inverse column DCT-II (s_b -> work_b, coalesced in-place store). */
+    for (int32_t y = ty; y < H; y += blockDim.y) {
+        const double yd = static_cast<double>(y);
+        const double a_inv = (2.0 * yd + 1.0) * inv2H * kPiD; /* (0, pi) */
+        /* ONE FP64 trig evaluation per y, broadcast across the row warp
+         * (before the xok skip so every lane stays converged for shfl). */
+        float wd = (tx == 0) ? static_cast<float>(fcedit_cos(a_inv)) : 0.0f;
+        float ws = (tx == 0) ? static_cast<float>(fcedit_cos(0.5 * kPiD - a_inv)) : 0.0f;
+        wd = __shfl_sync(row_mask, wd, src_lane);
+        ws = __shfl_sync(row_mask, ws, src_lane);
+        if (!xok) continue;
+        float cc = 1.0f, ss = 0.0f, acc = 0.0f; /* exact start at angle 0 */
+        for (int32_t i = 0; i < H; ++i) {
+            acc += cc * s_b[i * pitch + tx];
+            const float nc = cc * wd - ss * ws;
+            ss = cc * ws + ss * wd;
+            cc = nc;
+        }
+        work[cbase + static_cast<int64_t>(y) * W + x] = acc;
+    }
+}
+
+/* Mask-free soft gate decomposition + in-place endpoint update, PURE FP32.
+ * ONE loop over channels accumulates dot, n2, vt2 and e_corr_sq together;
+ * the collinearity fallback pass recomputes e_edit_sq directly ONLY when the
+ * closed form vt2 - 2*proj*dot + proj^2*n2 is near-cancellation-prone
+ * (vt2 > 0 && est <= 1e-4*vt2), so near-parallel v_tar || v_src never loses
+ * precision. Then pure-FP32 z_edit update + optional gate_opt write. */
+template <bool kSgd>
+static __global__ void fcedit_gate_update_sol_kernel(
+    float* z_edit, const float* v_src_cfg, const float* v_tar_cfg,
+    const float* delta_bar, float* gate_opt,
+    int32_t channels, int64_t hw, float dt_i, float alpha, float eps)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t p = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; p < hw; p += stride) {
+        float dot = 0.0f, n2 = 0.0f, vt2 = 0.0f, e_corr_sq = 0.0f;
+        if (kSgd) {
+            for (int32_t c = 0; c < channels; ++c) {
+                const int64_t idx = static_cast<int64_t>(c) * hw + p;
+                const float vt = v_tar_cfg[idx];
+                const float vs = v_src_cfg[idx];
+                dot      = fmaf(vt, vs, dot);
+                n2       = fmaf(vs, vs, n2);
+                vt2      = fmaf(vt, vt, vt2);
+                const float db = delta_bar[idx];
+                e_corr_sq = fmaf(db, db, e_corr_sq);
+            }
+        } else {
+            for (int32_t c = 0; c < channels; ++c) {
+                const float db = delta_bar[static_cast<int64_t>(c) * hw + p];
+                e_corr_sq = fmaf(db, db, e_corr_sq);
+            }
+        }
+        float G;
+        if (kSgd) {
+            const float proj = dot / fmaxf(n2, eps);
+            /* Closed form sum_c (vt - proj*vs)^2 == vt2 - 2*proj*dot + proj^2*n2,
+             * but the legacy e_edit is dt_i*(vt - proj*vs): scale by dt_i^2 AFTER
+             * the cancellation test on the RAW closed form. */
+            const float raw_sq = vt2 - 2.0f * proj * dot + proj * proj * n2;
+            float e_edit_sq;
+            if (vt2 > 0.0f && raw_sq <= 1e-4f * vt2) {
+                /* Near-collinear cancellation guard: direct FP32 recompute. */
+                e_edit_sq = 0.0f;
+                for (int32_t c = 0; c < channels; ++c) {
+                    const int64_t idx = static_cast<int64_t>(c) * hw + p;
+                    const float ue = dt_i * (v_tar_cfg[idx] - proj * v_src_cfg[idx]);
+                    e_edit_sq = fmaf(ue, ue, e_edit_sq);
+                }
+            } else {
+                e_edit_sq = fmaxf(raw_sq, 0.0f) * (dt_i * dt_i);
+            }
+            const float e_edit = sqrtf(e_edit_sq / static_cast<float>(channels));
+            const float e_corr = sqrtf(e_corr_sq / static_cast<float>(channels));
+            G = e_edit / (e_edit + alpha * e_corr + eps);
+        } else {
+            G = 1.0f;
+        }
+        if (gate_opt != nullptr) gate_opt[p] = G;
+        for (int32_t c = 0; c < channels; ++c) {
+            const int64_t idx = static_cast<int64_t>(c) * hw + p;
+            const float ue = dt_i * (v_tar_cfg[idx] - v_src_cfg[idx]);
+            const float db = delta_bar[idx];
+            /* SGD on: gated blend; SGD off (ablation): full u_edit + u_corr. */
+            const float upd = kSgd ? (G * ue + (1.0f - G) * (alpha * db)) : (ue + alpha * db);
+            z_edit[idx] = z_edit[idx] + upd;
+        }
+    }
+}
+
+/* ---- B. Guidance SoL kernels ---- */
+
+/* Scalar __ldg reduction: ONE flat grid-stride loop. Each element rides the
+ * branch-free FP32 FMA path while |c|,|u| <= 1e16 and the FP32 chunk flushes
+ * to FP64 every 64 elements; the FIRST hostile element (NaN/Inf or a
+ * 1e20..1e37 extreme) switches the thread to inline exact-FP64 accumulation
+ * (legacy finite_or_zero + FP64 FMA semantics) for the rest of the sweep --
+ * no while/chunk0/benign flag, no second pass over the data. */
+/* Occupancy hint for the two scalar reduce kernels: pin 6 CTAs/SM (register
+ * cap <= 40) on sm_8x/sm_9x where that fits spill-free; sm_1xx caps tighter
+ * and would spill the !kMom variant, so it takes plain (256) there. */
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#define FDIT_W31Q_REDUCE_LB __launch_bounds__(256)
+#else
+#define FDIT_W31Q_REDUCE_LB __launch_bounds__(256, 6)
+#endif
+
+__launch_bounds__(256, 6)
+static __global__ void gd_cfg_zero_reduce1_sol_kernel(
+    const float* vc,
+    const float* vu,
+    double* partials, /* [2 * gridDim.x]: dot then norm2 -- identical layout */
+    int64_t n)
+{
+    double ldot = 0.0, ln2 = 0.0;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    float fdot = 0.0f, fn2 = 0.0f;
+    int cnt = 0;
+    bool fp64_mode = false;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float c = __ldg(vc + i);
+        const float u = __ldg(vu + i);
+        if (!fp64_mode) {
+            /* NaN-safe hostile test: fabsf(NaN) > 1e16 is FALSE, so use the
+             * negated <= form which catches NaN AND Inf AND extremes. */
+            if (!(fabsf(c) <= 1e16f && fabsf(u) <= 1e16f)) {
+                /* Hostile element: switch to exact FP64 accumulation here and
+                 * keep every remaining element in FP64 too. */
+                fp64_mode = true;
+                ldot += fdot; ln2 += fn2;
+                fdot = 0.0f; fn2 = 0.0f;
+            } else {
+                fdot = fmaf(c, u, fdot);
+                fn2  = fmaf(u, u, fn2);
+                if (++cnt == 64) { ldot += fdot; ln2 += fn2; fdot = 0.0f; fn2 = 0.0f; cnt = 0; }
+                continue;
+            }
+        }
+        const double cd = static_cast<double>(finite_or_zero(c));
+        const double ud = static_cast<double>(finite_or_zero(u));
+        ldot = fma(cd, ud, ldot);
+        ln2  = fma(ud, ud, ln2);
+    }
+    if (!fp64_mode) { ldot += fdot; ln2 += fn2; }
+    ldot = warp_sum_f64(ldot);
+    ln2  = warp_sum_f64(ln2);
+    __shared__ double s_dot[8];
+    __shared__ double s_n2[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        s_dot[warp] = ldot;
+        s_n2[warp]  = ln2;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        double d = (lane < 8) ? s_dot[lane] : 0.0;
+        double q = (lane < 8) ? s_n2[lane]  : 0.0;
+        d = warp_sum_f64(d);
+        q = warp_sum_f64(q);
+        if (lane == 0) {
+            partials[blockIdx.x]              = d;
+            partials[gridDim.x + blockIdx.x]  = q;
+        }
+    }
+}
+
+/* Scalar __ldg reduction: ONE flat grid-stride loop. Each element rides the
+ * branch-free FP32 FMA path while |df|,|c| <= 1e16 and the FP32 chunk flushes
+ * to FP64 every 64 elements; the FIRST hostile element switches the thread to
+ * inline exact-FP64 accumulation (legacy finite_or_zero + FP64 FMA semantics)
+ * for the rest of the sweep. In kMom mode the momentum buffer is updated
+ * exactly ONCE per element by the fast pass (plain load+store -- never __ldg:
+ * mom is written by THIS kernel), so the FP64 tail READS the already-written
+ * mom[i] plainly and NEVER writes it again -- no double update. No
+ * while/chunk0/benign flag, no second pass over the data. */
+template <bool kMom>
+FDIT_W31Q_REDUCE_LB
+static __global__ void gd_apg_reduce1_sol_kernel(
+    const float* vc,
+    const float* vu,
+    float* mom, /* nullable when !kMom; updated in-place m = beta*m + (vc - vu) */
+    float beta,
+    double* partials, /* [3 * gridDim.x]: ||d||^2, <d, vc>, ||vc||^2 */
+    int64_t n)
+{
+    double ld2 = 0.0, ldc = 0.0, lc2 = 0.0;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    float fd2 = 0.0f, fdc = 0.0f, fc2 = 0.0f;
+    int cnt = 0;
+    bool fp64_mode = false;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        /* Raw loads first: the !kMom fast path skips finite_or_zero entirely
+         * (register-lean); sanitization happens only in the kMom update and
+         * in the FP64 fallthrough below. */
+        const float craw = __ldg(vc + i);
+        const float uraw = __ldg(vu + i);
+        float c, u, df;
+        if constexpr (kMom) {
+            c = finite_or_zero(craw);
+            u = finite_or_zero(uraw);
+            df = c - u;
+            /* Plain loads/stores on mom: written by THIS kernel, so no
+             * __ldg caching may be used on either side of the update. */
+            df = fmaf(beta, finite_or_zero(mom[i]), df);
+            mom[i] = finite_or_zero(df); /* single in-place update per element */
+        } else {
+            c = craw; u = uraw; df = c - u;
+        }
+        if (!fp64_mode) {
+            /* NaN-safe hostile test: fabsf(NaN) > 1e16 is FALSE, so use the
+             * negated <= form which catches NaN AND Inf AND extremes. */
+            if (!(fabsf(df) <= 1e16f && fabsf(c) <= 1e16f)) {
+                /* Hostile element: switch to exact FP64 accumulation here and
+                 * keep every remaining element in FP64 too. */
+                fp64_mode = true;
+                ld2 += fd2; ldc += fdc; lc2 += fc2;
+                fd2 = 0.0f; fdc = 0.0f; fc2 = 0.0f;
+            } else {
+                fd2 = fmaf(df, df, fd2);
+                fdc = fmaf(df, c, fdc);
+                fc2 = fmaf(c, c, fc2);
+                if (++cnt == 64) { ld2 += fd2; ldc += fdc; lc2 += fc2; fd2 = 0.0f; fdc = 0.0f; fc2 = 0.0f; cnt = 0; }
+                continue;
+            }
+        }
+        /* FP64 fallthrough: re-sanitize from the RAW values with the exact
+         * legacy semantics (kMom already wrote mom[i], so df there is the
+         * stored value; !kMom recomputes cf - uf from sanitized raws).
+         * Cast to DOUBLE before multiplying: |df| up to ~1e38 would overflow
+         * an FP32 product (legacy accumulates in FP64 FMA). */
+        float cf, df64;
+        if constexpr (kMom) {
+            cf   = finite_or_zero(craw);
+            df64 = finite_or_zero(mom[i]); /* already written above; plain load */
+        } else {
+            cf   = finite_or_zero(craw);
+            df64 = finite_or_zero(cf - finite_or_zero(uraw));
+        }
+        const double dd = static_cast<double>(df64);
+        const double dc = static_cast<double>(cf);
+        ld2 = fma(dd, dd, ld2);
+        ldc = fma(dd, dc, ldc);
+        lc2 = fma(dc, dc, lc2);
+    }
+    if (!fp64_mode) { ld2 += fd2; ldc += fdc; lc2 += fc2; }
+    ld2 = warp_sum_f64(ld2);
+    ldc = warp_sum_f64(ldc);
+    lc2 = warp_sum_f64(lc2);
+    __shared__ double s_d2[8];
+    __shared__ double s_dc[8];
+    __shared__ double s_c2[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) { s_d2[warp] = ld2; s_dc[warp] = ldc; s_c2[warp] = lc2; }
+    __syncthreads();
+    if (warp == 0) {
+        double a = (lane < 8) ? s_d2[lane] : 0.0;
+        double b = (lane < 8) ? s_dc[lane] : 0.0;
+        double cc = (lane < 8) ? s_c2[lane] : 0.0;
+        a = warp_sum_f64(a);
+        b = warp_sum_f64(b);
+        cc = warp_sum_f64(cc);
+        if (lane == 0) {
+            partials[blockIdx.x]                  = a;
+            partials[gridDim.x + blockIdx.x]      = b;
+            partials[2u * gridDim.x + blockIdx.x] = cc;
+        }
+    }
+}
+
+/* Scalar apply templated on momentum presence: when kMom the vu stream is
+ * NEVER loaded (d comes straight from the updated momentum buffer). NON-
+ * restrict on vc/vu/v_out: in-place aliasing (v_out == v_cond) allowed. */
+template <bool kMom>
+__launch_bounds__(256)
+static __global__ void gd_apg_apply_sol_kernel(
+    const float* vc,
+    const float* vu, /* unused when kMom */
+    const float* mom, /* used when kMom */
+    const double* d_coeffs,
+    float cfg_scale,
+    float* v_out,
+    int64_t n)
+{
+    const float g = cfg_scale - 1.0f;
+    const float d_scale  = static_cast<float>(f64_fit_f32_or_zero(d_coeffs[0]));
+    const float vc_coeff = static_cast<float>(f64_fit_f32_or_zero(d_coeffs[1]));
+    const float wc_raw = isfinite(g) ? fmaf(g, vc_coeff, 1.0f) : 0.0f;
+    const float wd_raw = isfinite(g) ? (g * d_scale) : 0.0f;
+    const float wc = isfinite(wc_raw) ? wc_raw : 0.0f;
+    const float wd = isfinite(wd_raw) ? wd_raw : 0.0f;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        /* PLAIN load on vc: v_out may alias vc in place, so no __ldg caching
+         * may be used on the read side of the same element. */
+        const float c = finite_or_zero(vc[i]);
+        float d;
+        if constexpr (kMom) {
+            d = finite_or_zero(__ldg(mom + i)); /* vu stream never touched */
+        } else {
+            d = finite_or_zero(c - finite_or_zero(__ldg(vu + i)));
+        }
+        const float tc = (wc != 0.0f) ? (wc * c) : 0.0f;
+        v_out[i] = (wd != 0.0f) ? fmaf(wd, d, tc) : tc;
+    }
+}
+
+/* ---- C. Vectorized vel_to_x0 SoL kernel ---- */
+
+/* out = x - sigma*v in PURE FP32 with the exact legacy expression
+ * fmaf(-sigma, v, x) -> 0-ULP bit-exact parity. The kAligned fast path
+ * processes TWO elements per iteration: float2 for FP32 / uint32 +
+ * __bfloat1622float2 for BF16; the odd tail element is handled by block 0
+ * thread 0. The scalar fallback (kAligned=false) covers unaligned pointers.
+ * NON-restrict on z_t/vel/out: in-place aliasing (out == z_t) is allowed. */
+template <bool kBf16, bool kAligned>
+__launch_bounds__(256)
+static __global__ void smp_vel_to_x0_sol_kernel(
+    const float* z_t,
+    const void* v_ptr,
+    float sigma,
+    float* out_x0,
+    int64_t n)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    if constexpr (kAligned) {
+        const int64_t npair = n >> 1;
+        const float2* x2p = reinterpret_cast<const float2*>(z_t);
+        float2* o2p = reinterpret_cast<float2*>(out_x0);
+        if (!kBf16) {
+            const float2* v2p = reinterpret_cast<const float2*>(v_ptr);
+            for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < npair; i += stride) {
+                const float2 x = x2p[i], v = v2p[i];
+                float2 o;
+                o.x = (sigma != 0.0f) ? fmaf(-sigma, v.x, x.x) : x.x;
+                o.y = (sigma != 0.0f) ? fmaf(-sigma, v.y, x.y) : x.y;
+                o2p[i] = o;
+            }
+        } else {
+            const uint32_t* v1p = reinterpret_cast<const uint32_t*>(v_ptr);
+            for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < npair; i += stride) {
+                const float2 x = x2p[i];
+                const uint32_t vb = v1p[i];
+                /* Low 16 bits -> even element, high 16 bits -> odd element. */
+                __nv_bfloat162_raw r;
+                r.x = static_cast<unsigned short>(vb & 0xffffu);
+                r.y = static_cast<unsigned short>(vb >> 16);
+                const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r));
+                float2 o;
+                o.x = (sigma != 0.0f) ? fmaf(-sigma, f.x, x.x) : x.x;
+                o.y = (sigma != 0.0f) ? fmaf(-sigma, f.y, x.y) : x.y;
+                o2p[i] = o;
+            }
+        }
+        /* Odd tail element n-1 (single thread). */
+        if ((n & 1) != 0 && blockIdx.x == 0u && threadIdx.x == 0u) {
+            const int64_t ti = n - 1;
+            const float vv = kBf16 ? ld_bf16_f32(static_cast<const uint16_t*>(v_ptr) + ti)
+                                   : static_cast<const float*>(v_ptr)[ti];
+            out_x0[ti] = (sigma != 0.0f) ? fmaf(-sigma, vv, z_t[ti]) : z_t[ti];
+        }
+    } else {
+        const float*    vf = static_cast<const float*>(v_ptr);
+        const uint16_t* vb = static_cast<const uint16_t*>(v_ptr);
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+            const float vv = kBf16 ? ld_bf16_f32(vb + i) : vf[i];
+            out_x0[i] = (sigma != 0.0f) ? fmaf(-sigma, vv, z_t[i]) : z_t[i];
+        }
+    }
+}
+
 extern "C" {
 
 /* ---- 1. Pure-CPU FP64 Schedulers ---- */
@@ -2127,11 +2786,22 @@ FDIT_API int32_t fdit_vel_to_x0_f32(
         if (partial_overlap(v_ptr, out_x0_f32, f32_b)) return -2;
     }
     try {
-        const uint32_t g = grid1d(n);
-        if (v_is_bf16) {
-            smp_vel_to_x0_kernel<true><<<g, 256, 0, stream>>>(x_f32, v_ptr, sigma, out_x0_f32, n);
+        /* Dynamic per-call legacy opt-out (read on EVERY call). BF16 keeps the
+         * winning vec2 SoL kernel (uint32 bf16 pair -> float2, grid sized for
+         * ceil(n/2) work items); FP32 uses the lean scalar smp_vel_to_x0_kernel
+         * at full grid1d(n) sizing -- the vectorized FP32 variant could not beat
+         * it. Aligned/unaligned both take the scalar path for FP32. */
+        const bool legacy_on = fdit_samplers_use_legacy();
+        if (!legacy_on && v_is_bf16) {
+            const bool al = (is_aligned(x_f32, 8u) && is_aligned(out_x0_f32, 8u) &&
+                             is_aligned(v_ptr, 4u));
+            const uint32_t g = grid1d(al ? ((n + 1) >> 1) : n);
+            if (al) smp_vel_to_x0_sol_kernel<true, true><<<g, 256, 0, stream>>>(x_f32, v_ptr, sigma, out_x0_f32, n);
+            else    smp_vel_to_x0_sol_kernel<true, false><<<g, 256, 0, stream>>>(x_f32, v_ptr, sigma, out_x0_f32, n);
+        } else if (v_is_bf16) {
+            smp_vel_to_x0_kernel<true><<<grid1d(n), 256, 0, stream>>>(x_f32, v_ptr, sigma, out_x0_f32, n);
         } else {
-            smp_vel_to_x0_kernel<false><<<g, 256, 0, stream>>>(x_f32, v_ptr, sigma, out_x0_f32, n);
+            smp_vel_to_x0_kernel<false><<<grid1d(n), 256, 0, stream>>>(x_f32, v_ptr, sigma, out_x0_f32, n);
         }
         return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
     } catch (...) {
@@ -2545,11 +3215,19 @@ FDIT_API int32_t fdit_guidance_cfg_zero_star_f32(
         }
         StreamSyncGuard guard(stream, own_ws);
 
-        const uint32_t rb = grid1d(n, kReduceMaxBlocks);
         double* partials = ws;
         double* d_s_star = ws + 2u * kReduceMaxBlocks;
         cudaError_t le = cudaSuccess;
-        gd_cfg_zero_reduce1_kernel<<<rb, 256, 0, stream>>>(v_cond_f32, v_uncond_f32, partials, n);
+        /* Dynamic per-call legacy opt-out (read on EVERY call). The SoL reduce
+         * is a scalar __ldg loop -> full grid1d(n) sizing; the partials layout
+         * stays identical (one partial per launched block). */
+        const bool legacy_on = fdit_samplers_use_legacy();
+        const uint32_t rb = grid1d(n, kReduceMaxBlocks);
+        if (!legacy_on) {
+            gd_cfg_zero_reduce1_sol_kernel<<<rb, 256, 0, stream>>>(v_cond_f32, v_uncond_f32, partials, n);
+        } else {
+            gd_cfg_zero_reduce1_kernel<<<rb, 256, 0, stream>>>(v_cond_f32, v_uncond_f32, partials, n);
+        }
         le = cudaGetLastError();
         if (le == cudaSuccess) {
             gd_cfg_zero_finalize_kernel<<<1, 256, 0, stream>>>(
@@ -2557,6 +3235,9 @@ FDIT_API int32_t fdit_guidance_cfg_zero_star_f32(
             le = cudaGetLastError();
         }
         if (le == cudaSuccess) {
+            /* The legacy apply kernel is already register-lean (24 regs -> 100%
+             * occupancy) and purely memory-bound; the float4 SoL variant could
+             * not beat it, so BOTH paths use it verbatim at grid1d(n). */
             gd_cfg_zero_apply_kernel<<<grid1d(n), 256, 0, stream>>>(
                 v_cond_f32, v_uncond_f32, d_s_star, cfg_scale, v_out_f32, n);
             le = cudaGetLastError();
@@ -2635,12 +3316,28 @@ FDIT_API int32_t fdit_guidance_apg_f32(
         }
         StreamSyncGuard guard(stream, own_ws);
 
-        const uint32_t rb = grid1d(n, kReduceMaxBlocks);
         double* partials = ws;
         double* d_coeffs = ws + 3u * kReduceMaxBlocks;
         cudaError_t le = cudaSuccess;
-        gd_apg_reduce1_kernel<<<rb, 256, 0, stream>>>(
-            v_cond_f32, v_uncond_f32, momentum_f32_opt, momentum_beta, partials, n);
+        /* Dynamic per-call legacy opt-out (read on EVERY call). The SoL reduce
+         * is a scalar __ldg loop -> full grid1d(n) sizing; the partials layout
+         * stays identical (one partial per launched block). */
+        const bool legacy_on = fdit_samplers_use_legacy();
+        const uint32_t rb = grid1d(n, kReduceMaxBlocks);
+        if (!legacy_on) {
+            if (momentum_f32_opt != nullptr) {
+                gd_apg_reduce1_sol_kernel<true><<<rb, 256, 0, stream>>>(
+                    v_cond_f32, v_uncond_f32, momentum_f32_opt, momentum_beta, partials, n);
+            } else {
+                /* No-momentum path: the lean legacy reduce (40r) beats the SoL
+                 * variant -- identical semantics (mom==nullptr branch). */
+                gd_apg_reduce1_kernel<<<rb, 256, 0, stream>>>(
+                    v_cond_f32, v_uncond_f32, momentum_f32_opt, momentum_beta, partials, n);
+            }
+        } else {
+            gd_apg_reduce1_kernel<<<rb, 256, 0, stream>>>(
+                v_cond_f32, v_uncond_f32, momentum_f32_opt, momentum_beta, partials, n);
+        }
         le = cudaGetLastError();
         if (le == cudaSuccess) {
             gd_apg_finalize_kernel<<<1, 256, 0, stream>>>(
@@ -2649,8 +3346,21 @@ FDIT_API int32_t fdit_guidance_apg_f32(
             le = cudaGetLastError();
         }
         if (le == cudaSuccess) {
-            gd_apg_apply_kernel<<<grid1d(n), 256, 0, stream>>>(
-                v_cond_f32, v_uncond_f32, momentum_f32_opt, d_coeffs, cfg_scale, v_out_f32, n);
+            if (!legacy_on) {
+                /* Scalar SoL apply templated on momentum presence: kMom skips
+                 * loading vu entirely; grid1d(n) full sizing. The no-momentum
+                 * path uses the lean legacy apply (24r) -- identical semantics. */
+                if (momentum_f32_opt != nullptr) {
+                    gd_apg_apply_sol_kernel<true><<<grid1d(n), 256, 0, stream>>>(
+                        v_cond_f32, v_uncond_f32, momentum_f32_opt, d_coeffs, cfg_scale, v_out_f32, n);
+                } else {
+                    gd_apg_apply_kernel<<<grid1d(n), 256, 0, stream>>>(
+                        v_cond_f32, v_uncond_f32, momentum_f32_opt, d_coeffs, cfg_scale, v_out_f32, n);
+                }
+            } else {
+                gd_apg_apply_kernel<<<grid1d(n), 256, 0, stream>>>(
+                    v_cond_f32, v_uncond_f32, momentum_f32_opt, d_coeffs, cfg_scale, v_out_f32, n);
+            }
             le = cudaGetLastError();
         }
 
@@ -3256,6 +3966,76 @@ FDIT_API int32_t fdit_fcedit_step_f32(
         }
 
         const int64_t hw = static_cast<int64_t>(height) * width;
+        /* Dynamic per-call legacy opt-out (read on EVERY call): FDIT_SAMPLERS_LEGACY=1
+         * runs the untouched W13 legacy kernel chain; unset or "0" takes the W31q
+         * Speed-of-Light path below (zero ABI / scratch changes). */
+        const bool legacy_on = fdit_samplers_use_legacy();
+        if (!legacy_on) {
+            const bool prep_al = (is_aligned(d_x_src, 16u) && is_aligned(d_z_edit, 16u) &&
+                                  is_aligned(d_v_tar_cfg, 16u) && is_aligned(d_v_src_cond, 16u) &&
+                                  is_aligned(work_a, 16u));
+            if (prep_al) {
+                fcedit_prep_sol_kernel<true><<<grid1d(m), 256, 0, stream>>>(
+                    d_x_src, d_z_edit, d_v_tar_cfg, d_v_src_cond, work_a, m, t_i);
+            } else {
+                fcedit_prep_sol_kernel<false><<<grid1d(m), 256, 0, stream>>>(
+                    d_x_src, d_z_edit, d_v_tar_cfg, d_v_src_cond, work_a, m, t_i);
+            }
+            const int32_t nrows = static_cast<int32_t>(ch64 * height);
+            if (width <= 512) {
+                const uint32_t rgrid = static_cast<uint32_t>((static_cast<int64_t>(nrows) + 3) / 4);
+                const uint32_t rblk  = (width <= 128) ? 128u : 256u;
+                const size_t   rsmem = static_cast<size_t>(4 * width) * sizeof(float);
+                fcedit_row_dct_sol_kernel<false><<<rgrid, rblk, rsmem, stream>>>(work_a, work_b, width, nrows);
+            } else {
+                fcedit_row_dct_kernel<false><<<static_cast<uint32_t>(ch64 * height), 256,
+                                               static_cast<size_t>(width) * sizeof(float), stream>>>(
+                    work_a, work_b, width);
+            }
+            if (height <= 256) {
+                if (height <= 128) {
+                    const int32_t tiles = (width + 31) / 32;
+                    const uint32_t fgrid = static_cast<uint32_t>(ch64) * static_cast<uint32_t>(tiles);
+                    const size_t fsmem = static_cast<size_t>(2 * height * 33) * sizeof(float);
+                    fcedit_col_dct_wiener_idct_sol_kernel<32><<<fgrid, dim3(32, 8), fsmem, stream>>>(
+                        work_b, height, width, tiles, t_i, cfg->beta, cfg->n0, cfg->tau, cfg->nu, c_w);
+                } else {
+                    const int32_t tiles = (width + 15) / 16;
+                    const uint32_t fgrid = static_cast<uint32_t>(ch64) * static_cast<uint32_t>(tiles);
+                    const size_t fsmem = static_cast<size_t>(2 * height * 17) * sizeof(float);
+                    fcedit_col_dct_wiener_idct_sol_kernel<16><<<fgrid, dim3(16, 8), fsmem, stream>>>(
+                        work_b, height, width, tiles, t_i, cfg->beta, cfg->n0, cfg->tau, cfg->nu, c_w);
+                }
+            } else {
+                fcedit_col_dct_kernel<false><<<static_cast<uint32_t>(ch64 * width), 256,
+                                               static_cast<size_t>(height) * sizeof(float), stream>>>(
+                    work_b, work_a, height, width);
+                fcedit_wiener_kernel<<<grid1d(m), 256, 0, stream>>>(
+                    work_a, height, width, m, t_i, cfg->beta, cfg->n0, cfg->tau, cfg->nu, c_w);
+                fcedit_col_dct_kernel<true><<<static_cast<uint32_t>(ch64 * width), 256,
+                                              static_cast<size_t>(height) * sizeof(float), stream>>>(
+                    work_a, work_b, height, width);
+            }
+            if (width <= 512) {
+                const uint32_t rgrid = static_cast<uint32_t>((static_cast<int64_t>(nrows) + 3) / 4);
+                const uint32_t rblk  = (width <= 128) ? 128u : 256u;
+                const size_t   rsmem = static_cast<size_t>(4 * width) * sizeof(float);
+                fcedit_row_dct_sol_kernel<true><<<rgrid, rblk, rsmem, stream>>>(work_b, work_a, width, nrows);
+            } else {
+                fcedit_row_dct_kernel<true><<<static_cast<uint32_t>(ch64 * height), 256,
+                                              static_cast<size_t>(width) * sizeof(float), stream>>>(
+                    work_b, work_a, width);
+            }
+            if (cfg->enable_sgd != 0) {
+                fcedit_gate_update_sol_kernel<true><<<grid1d(hw), 256, 0, stream>>>(
+                    d_z_edit, d_v_src_cfg, d_v_tar_cfg, work_a, d_out_gate_opt,
+                    channels, hw, dt_i, cfg->alpha, cfg->eps);
+            } else {
+                fcedit_gate_update_sol_kernel<false><<<grid1d(hw), 256, 0, stream>>>(
+                    d_z_edit, d_v_src_cfg, d_v_tar_cfg, work_a, d_out_gate_opt,
+                    channels, hw, dt_i, cfg->alpha, cfg->eps);
+            }
+        } else {
         fcedit_prep_kernel<<<grid1d(m), 256, 0, stream>>>(
             d_x_src, d_z_edit, d_v_tar_cfg, d_v_src_cond, work_a, m, t_i);
         fcedit_row_dct_kernel<false><<<static_cast<uint32_t>(ch64 * height), 256,
@@ -3280,6 +4060,7 @@ FDIT_API int32_t fdit_fcedit_step_f32(
             fcedit_gate_update_kernel<false><<<grid1d(hw), 256, 0, stream>>>(
                 d_z_edit, d_v_src_cfg, d_v_tar_cfg, work_a, d_out_gate_opt,
                 channels, hw, dt_i, cfg->alpha, cfg->eps);
+        }
         }
         if (cudaGetLastError() != cudaSuccess) return -4;
         return 0;
