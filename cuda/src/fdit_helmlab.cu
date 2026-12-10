@@ -17,6 +17,7 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 namespace {
@@ -1002,6 +1003,402 @@ static __global__ void fdit_helmlab_k_grade(const float* __restrict__ in,
     }
 }
 
+/* ================================================================== */
+/* Wave FD-W30q — Zero-Stack-Frame, SFU-Accelerated Speed-of-Light     */
+/* kernels. Every SoL device helper is static __device__ __forceinline__ */
+/* and reads g_hl_dev_const DIRECTLY (no pointers/references to local   */
+/* arrays, no non-inlined call boundaries, no pointer-taking device     */
+/* math such as sincosf) so ptxas reports EXACTLY 0 bytes stack frame   */
+/* and 0 bytes spill stores/loads on BOTH sm_80 and sm_120.             */
+/* ================================================================== */
+
+constexpr float kHlLog2eSol   = 1.4426950408889634f;   /* LOG2E */
+constexpr float kHlInv2PiSol  = 0.15915494309189535f;  /* 1 / (2 pi) */
+constexpr float kHlTwoPiSol   = 6.283185307179586f;    /* 2 pi */
+
+/* ---- SFU math primitives (exp2f/log2f = 1-3 SFU insns vs 15-25 insn libm) ---- */
+__device__ __forceinline__ float hl_exp_sol(float x) {
+    return exp2f(x * kHlLog2eSol);
+}
+__device__ __forceinline__ float hl_pow_pos_sol(float v, float e) {
+    return v > 0.0f ? exp2f(e * log2f(v)) : 0.0f;
+}
+__device__ __forceinline__ float hl_sgn_pow_sol(float x, float g) {
+    return x == 0.0f ? 0.0f : copysignf(exp2f(g * log2f(fabsf(x))), x);
+}
+__device__ __forceinline__ float hl_srgb_dec_sol(float v) {
+    /* Exact IEC 61966-2-1 sRGB EOTF; out-of-domain negatives stay finite (0.0f).
+       t^2.4 is evaluated as t*t * exp2f(0.4*log2f(t)): the log2f approximation
+       error enters the exponent with weight 0.4 instead of 2.4, cutting the
+       effective error ~6x versus exp2f(2.4*log2f(t)). */
+    if (v <= 0.04045f) return v * (1.0f / 12.92f);
+    if (!(v > -0.055f)) return 0.0f;
+    const float t = (v + 0.055f) * (1.0f / 1.055f);
+    return t * t * exp2f(0.4f * log2f(t));
+}
+__device__ __forceinline__ float hl_srgb_enc_sol(float v) {
+    /* v^(1/2.4) is evaluated as sqrtf(v) * exp2f((-1/12)*log2f(v)): the log2f
+       approximation error enters the exponent with weight 1/12 instead of
+       1/2.4, cutting the effective error ~5x versus exp2f((1/2.4)*log2f(v)). */
+    return v <= 0.0031308f ? 12.92f * v
+                           : 1.055f * sqrtf(v) * exp2f((-1.0f / 12.0f) * log2f(v)) - 0.055f;
+}
+
+/* GF2 depressed-cubic transfer: real root of y^3 + alpha*y = x via closed form
+   (exp2/log2/sqrt instead of sinhf(asinhf(t)/3)) plus one exact Halley step. */
+static __device__ __forceinline__ float hl_gen_transfer_sol(float x) {
+    const FditHelmlabGpuConst& c = g_hl_dev_const;
+    if (!(x > 0.0f)) return 0.0f;                    /* x <= 0 (and NaN) -> 0 */
+    const float t = x * (1.0f / c.genK);
+    float y;
+    if (t < 1e-3f) {
+        y = x * (1.0f / c.genAlpha);                 /* small-x linear guess */
+    } else {
+        const float u = exp2f((1.0f / 3.0f) * log2f(t + sqrtf(t * t + 1.0f)));
+        y = c.genS * (u - 1.0f / u);
+    }
+    const float f   = y * (y * y + c.genAlpha) - x;
+    const float fp  = 3.0f * y * y + c.genAlpha;
+    const float den = 2.0f * fp * fp - 6.0f * y * f;
+    if (fabsf(den) > 1e-30f) y -= 2.0f * f * fp / den;   /* exact to full FP32 */
+    return y;
+}
+
+/* GF3 / GI5 neutral blend with early guard: for r >= 1e-4 the exponent is
+   <= -100 so exp(-100) ~= 0 and the components are unchanged (skip exp). */
+static __device__ __forceinline__ void hl_neutral_blend_sol(float& c0, float& c1, float& c2) {
+    const float m = (c0 + c1 + c2) / 3.0f;
+    const float mx = c0 > c1 ? (c0 > c2 ? c0 : c2) : (c1 > c2 ? c1 : c2);
+    const float mn = c0 < c1 ? (c0 < c2 ? c0 : c2) : (c1 < c2 ? c1 : c2);
+    const float am = fabsf(m) > 1e-30f ? fabsf(m) : 1e-30f;
+    const float r = (mx - mn) / am;
+    if (!(r < 1e-4f)) return;
+    const float q = r * 1e5f;
+    const float w = hl_exp_sol(-(q * q));
+    c0 += w * (m - c0); c1 += w * (m - c1); c2 += w * (m - c2);
+}
+
+/* GF5 lightness-correction forward: pin knots are uniform (spacing 0.05,
+   i = 0..20) so the segment index is O(1) — ZERO loop. */
+static __device__ __forceinline__ float hl_gen_Lcorr_fwd_sol(float L) {
+    const FditHelmlabGpuConst& c = g_hl_dev_const;
+    if (!(L >= 0.0f && L <= 1.0f)) return L;
+    int j = (int)(L * 20.0f);
+    if (j > 19) j = 19;
+    if (j < 0) j = 0;
+    if (j < 19 && L >= c.pin[j+1]) ++j;
+    if (j > 0 && L < c.pin[j]) --j;
+    float d = c.pin[j+1] - c.pin[j];
+    if (d < 1e-30f) d = 1e-30f;
+    const float t = hl_clipf((L - c.pin[j]) / d, 0.0f, 1.0f);
+    return c.pout[j] + t * (c.pout[j+1] - c.pout[j]);
+}
+
+/* GI3 lightness-correction inverse: 5-step branchless binary search over
+   pout[0..19] — ZERO loop. */
+static __device__ __forceinline__ float hl_gen_Lcorr_inv_sol(float L) {
+    const FditHelmlabGpuConst& c = g_hl_dev_const;
+    if (!(L >= 0.0f && L <= 1.0f)) return L;
+    int lo = 0, hi = 20;
+    #pragma unroll
+    for (int it = 0; it < 5; ++it) {
+        const int mid = (lo + hi) >> 1;
+        if (c.pout[mid] <= L) lo = mid + 1; else hi = mid;
+    }
+    int j = lo - 1;
+    if (j < 0) j = 0;
+    if (j > 19) j = 19;
+    float d = c.pout[j+1] - c.pout[j];
+    if (d < 1e-30f) d = 1e-30f;
+    const float t = hl_clipf((L - c.pout[j]) / d, 0.0f, 1.0f);
+    return c.pin[j] + t * (c.pin[j+1] - c.pin[j]);
+}
+
+/* helmgen forward GF1-GF7 in FP32 (SoL). */
+static __device__ __forceinline__ void hl_gen_fwd_sol(float x, float y_in, float z,
+                                                      float& L, float& a, float& b) {
+    const FditHelmlabGpuConst& c = g_hl_dev_const;
+    float o0, o1, o2;
+    hl_mul3_f(c.genM1, x, y_in, z, o0, o1, o2);
+    o0 = o0 > 0.0f ? o0 : 0.0f; o1 = o1 > 0.0f ? o1 : 0.0f; o2 = o2 > 0.0f ? o2 : 0.0f;
+    float c0 = hl_gen_transfer_sol(o0), c1 = hl_gen_transfer_sol(o1), c2 = hl_gen_transfer_sol(o2);
+    hl_neutral_blend_sol(c0, c1, c2);
+    hl_mul3_f(c.genM2, c0, c1, c2, o0, o1, o2);
+    L = o0; a = o1; b = o2;
+    L = hl_gen_Lcorr_fwd_sol(L);
+    /* GF6 hue gate — early skip when u == 0 || u == 1 (sin(pi*u) == 0 so
+       h2 == h and (a, b) is UNCHANGED). */
+    float C = sqrtf(a*a + b*b);
+    if (!(C < 1e-12f)) {
+        const float u = hl_clipf((L - c.genLlo) / (c.genLhi - c.genLlo), 0.0f, 1.0f);
+        if (u > 0.0f && u < 1.0f) {
+            const float h = atan2f(b, a);
+            const float g = __sinf(3.14159265358979f * u);
+            float d = h - c.genHc;
+            d -= kHlTwoPiSol * rintf(d * kHlInv2PiSol);          /* exact principal value */
+            const float inv_s2 = 1.0f / (c.genSigma * c.genSigma);
+            const float G = hl_exp_sol(-0.5f * inv_s2 * d * d);
+            const float h2 = h + c.genAmp * (g*g) * G;
+            a = C * __cosf(h2); b = C * __sinf(h2);
+        }
+    }
+    /* GF7 chroma compression */
+    C = sqrtf(a*a + b*b + 1e-30f);
+    const float q = hl_pow_pos_sol(C, c.genCpw - 1.0f);
+    a *= q; b *= q;
+}
+
+/* helmgen inverse GI1-GI7 in FP32 (SoL). */
+static __device__ __forceinline__ void hl_gen_inv_sol(float L, float a, float b,
+                                                      float& x_out, float& y_out, float& z_out) {
+    const FditHelmlabGpuConst& c = g_hl_dev_const;
+    const float genInvCpwM1 = 1.0f / c.genCpw - 1.0f;
+    /* GI1: q = C^(1/cpw - 1) scales (a,b) without Cr/C division or sqrt recompute */
+    float C = sqrtf(a*a + b*b + 1e-30f);
+    const float q = hl_pow_pos_sol(C, genInvCpwM1);
+    a *= q; b *= q;
+    C *= q;                                      /* positive scalar: new norm == C*q */
+    /* GI2 hue-gate inverse — early skip when u == 0 || u == 1 ((a,b) unchanged) */
+    if (!(C < 1e-12f)) {
+        const float u = hl_clipf((L - c.genLlo) / (c.genLhi - c.genLlo), 0.0f, 1.0f);
+        if (u > 0.0f && u < 1.0f) {
+            const float ht = atan2f(b, a);
+            const float g = __sinf(3.14159265358979f * u);
+            const float A = c.genAmp * g * g;                 /* A <= 0.058 */
+            const float inv_s2 = 1.0f / (c.genSigma * c.genSigma);
+            float h = ht;
+            #pragma unroll 1
+            for (int it = 0; it < 6; ++it) {                  /* converges in ~2 iters */
+                float d = h - c.genHc;
+                d -= kHlTwoPiSol * rintf(d * kHlInv2PiSol);
+                const float G = hl_exp_sol(-0.5f * inv_s2 * d * d);
+                const float F   = h + A*G - ht;
+                const float Fp  = 1.0f + A*(G*(-d*inv_s2));
+                const float Fpp = A*(G*(-inv_s2 + d*d*inv_s2*inv_s2));
+                float D = 2.0f*Fp*Fp - F*Fpp;
+                if (fabsf(D) < 1e-30f) D = 1.0f;
+                const float step = 2.0f*F*Fp/D;
+                h -= step;
+                if (fabsf(step) <= 1e-7f) break;
+            }
+            a = C * __cosf(h); b = C * __sinf(h);
+        }
+    }
+    L = hl_gen_Lcorr_inv_sol(L);
+    float c0, c1v, c2v;
+    hl_mul3_f(c.genM2Inv, L, a, b, c0, c1v, c2v);
+    hl_neutral_blend_sol(c0, c1v, c2v);
+    const float m0 = c0*c0*c0 + c.genAlpha*c0;
+    const float m1 = c1v*c1v*c1v + c.genAlpha*c1v;
+    const float m2 = c2v*c2v*c2v + c.genAlpha*c2v;
+    hl_mul3_f(c.genM1Inv, m0, m1, m2, c0, c1v, c2v);
+    x_out = c0; y_out = c1v; z_out = c2v;
+}
+
+/* helmlab-metric forward F1-F14 in FP32 (SoL). Hue is invariant across
+   F5-F12 (every chroma op in that span is a positive scalar multiply), so
+   exactly two trig evaluations seed all harmonics via angle-add recurrences.
+   C_after_F4 == C_before_F4 (rotating by H does NOT change the norm) and
+   C_after_F8 == C * S8 (S8 > 0), avoiding redundant sqrtf calls. */
+static __device__ __forceinline__ void hl_met_fwd_sol(float x, float y_in, float z,
+                                                      float& L, float& a, float& b) {
+    const FditHelmlabGpuConst& c = g_hl_dev_const;
+    float o0, o1, o2;
+    hl_mul3_f(c.metM1, x, y_in, z, o0, o1, o2);
+    const float l0 = hl_sgn_pow_sol(o0, c.metGamma[0]);
+    const float l1 = hl_sgn_pow_sol(o1, c.metGamma[1]);
+    const float l2 = hl_sgn_pow_sol(o2, c.metGamma[2]);
+    hl_mul3_f(c.metM2, l0, l1, l2, o0, o1, o2);
+    L = o0; a = o1; b = o2;
+    /* F4 hue shift: harmonic ladder of h via angle-add recurrence (trig #1). */
+    const float h = atan2f(b, a);
+    float hc = __cosf(h), hs = __sinf(h);
+    const float h2c = hc*hc - hs*hs;       const float h2s = 2.0f*hs*hc;
+    const float h3c = h2c*hc - h2s*hs;     const float h3s = h2s*hc + h2c*hs;
+    const float h4c = h3c*hc - h3s*hs;     const float h4s = h3s*hc + h3c*hs;
+    const float delta = c.hueCos1*hc   + c.hueSin1*hs
+                      + c.hueCos2*h2c  + c.hueSin2*h2s
+                      + c.hueCos3*h3c  + c.hueSin3*h3s
+                      + c.hueCos4*h4c  + c.hueSin4*h4s;
+    float C = sqrtf(a*a + b*b);
+    const float H = h + delta;             /* hue invariant across F5-F12 */
+    hc = __cosf(H); hs = __sinf(H);            /* trig #2 */
+    a = C * hc; b = C * hs;
+    const float k2c = hc*hc - hs*hs;       const float k2s = 2.0f*hs*hc;
+    const float k3c = k2c*hc - k2s*hs;     const float k3s = k2s*hc + k2c*hs;
+    const float k4c = k3c*hc - k3s*hs;     const float k4s = k3s*hc + k3c*hs;
+    /* F5 — norm preserved by the F4 rotation: reuse C (no sqrtf). */
+    const float P5 = hl_clipf(c.hkPower, 0.01f, 10.0f);
+    const float F5f = 1.0f + (c.hkHueMod*hc + c.hkSin1*hs
+                            + c.hkCos2*k2c + c.hkSin2*k2s);
+    const float Lhk = L + (c.hkWeight * hl_pow_pos_sol(C, P5)) * F5f;
+    /* F6 */
+    const float t6 = Lhk * (1.0f - Lhk);
+    const float Lhcos = c.lhc1*hc + c.lhs1*hs;
+    const float L1 = Lhk + c.lp1*t6 + c.lp2*t6*(0.5f - Lhk) + c.lp3*t6*t6 + t6*Lhcos;
+    /* F7 */
+    const float kk = c.lpDark + c.lpDarkHcos*hc + c.lpDarkHsin*hs;
+    float mm = 1.0f - L1; if (mm < 0.0f) mm = 0.0f;
+    const float gg = kk * L1 * mm * mm;
+    const float L2 = L1 * hl_exp_sol(hl_clipf(gg, -30.0f, 30.0f));
+    /* F8 — S8 > 0 positive scalar: C_after_F8 == C * S8 (no sqrtf). */
+    const float S8 = hl_exp_sol(c.csCos1*hc   + c.csSin1*hs
+                                + c.csCos2*k2c  + c.csSin2*k2s
+                                + c.csCos3*k3c  + c.csSin3*k3s
+                                + c.csCos4*k4c  + c.csSin4*k4s);
+    a *= S8; b *= S8;
+    /* F9 — positive scaling preserves hue H. */
+    const float C9 = C * S8;
+    const float p9 = 1.0f + (c.cpCos1*hc + c.cpSin1*hs
+                            + c.cpCos2*k2c + c.cpSin2*k2s);
+    const float D9 = hl_pow_pos_sol(C9, p9);
+    a = D9 * hc; b = D9 * hs;
+    /* F10 */
+    const float u10 = L2 - 0.5f;
+    const float T10 = hl_exp_sol(hl_clipf(c.lc1*u10 + c.lc2*u10*u10, -30.0f, 30.0f));
+    a *= T10; b *= T10;
+    /* F11 */
+    const float q11 = c.hlcCos1*hc + c.hlcSin1*hs
+                    + c.hlcCos2*k2c + c.hlcSin2*k2s;
+    const float H11 = hl_exp_sol(hl_clipf((L2 - 0.5f) * q11, -30.0f, 30.0f));
+    a *= H11; b *= H11;
+    /* F12 */
+    const float G12 = hl_exp_sol(c.hlCos1*hc + c.hlSin1*hs
+                                + c.hlCos2*k2c + c.hlSin2*k2s);
+    L = L2 * G12;
+    /* F14 rotation (F13 no-op in base form); phi sincos precomputed host-side */
+    const float na = a*c.phiCos - b*c.phiSin, nb = a*c.phiSin + b*c.phiCos;
+    a = na; b = nb;
+}
+
+/* ΔE helmlab D1-D7 in FP32 (SoL) with SL guard so out-of-domain pixels stay finite. */
+static __device__ __forceinline__ float hl_delta_e_sol(float L1, float a1, float b1,
+                                                       float L2, float a2, float b2) {
+    const FditHelmlabGpuConst& c = g_hl_dev_const;
+    const float dL2 = (L1 - L2) * (L1 - L2);
+    const float da = a1 - a2, db = b1 - b2;
+    const float dab2 = da*da + db*db;
+    const float Lm = (L1 + L2) * 0.5f;
+    const float Cm = (sqrtf(a1*a1 + b1*b1) + sqrtf(a2*a2 + b2*b2)) * 0.5f;
+    float SL = 1.0f + c.distSl * (Lm - 0.5f) * (Lm - 0.5f);
+    if (fabsf(SL) < 1e-6f) SL = 1e-6f;                 /* documented SL guard */
+    float SC = 1.0f + c.distSc * Cm;
+    if (fabsf(SC) < 1e-6f) SC = 1e-6f;
+    const float E0b = dL2/(SL*SL) + c.distWC * dab2/(SC*SC);
+    const float E0 = hl_pow_pos_sol(E0b, c.distPower * 0.5f);
+    const float E1 = E0 / (1.0f + c.distCompress * E0);
+    return hl_pow_pos_sol(E1, c.distPostPower);
+}
+
+/* SoL delta-e kernel: static __global__ at file scope (outside any anonymous
+   namespace); nm -g --defined-only exports ONLY the 7 FDIT_API symbols. */
+static __global__ void fdit_helmlab_k_delta_e_sol(const float* __restrict__ A,
+                                                  const float* __restrict__ B,
+                                                  float* __restrict__ out,
+                                                  int64_t npx, int lin) {
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < npx; i += stride) {
+        const int64_t o = i * 3;
+        float r0 = A[o], r1 = A[o+1], r2 = A[o+2];
+        float g0 = B[o], g1 = B[o+1], g2 = B[o+2];
+        if (!isfinite(r0)) r0 = 0.0f; if (!isfinite(r1)) r1 = 0.0f; if (!isfinite(r2)) r2 = 0.0f;
+        if (!isfinite(g0)) g0 = 0.0f; if (!isfinite(g1)) g1 = 0.0f; if (!isfinite(g2)) g2 = 0.0f;
+        /* ΔE(x,x) ≡ 0 exact identity (signed zero folded) — bit check. */
+        if (hl_znorm_bits(r0) == hl_znorm_bits(g0)
+            && hl_znorm_bits(r1) == hl_znorm_bits(g1)
+            && hl_znorm_bits(r2) == hl_znorm_bits(g2)) {
+            out[i] = 0.0f;
+            continue;
+        }
+        if (!lin) {
+            r0 = hl_srgb_dec_sol(r0); r1 = hl_srgb_dec_sol(r1); r2 = hl_srgb_dec_sol(r2);
+            g0 = hl_srgb_dec_sol(g0); g1 = hl_srgb_dec_sol(g1); g2 = hl_srgb_dec_sol(g2);
+            if (!isfinite(r0)) r0 = 0.0f; if (!isfinite(r1)) r1 = 0.0f; if (!isfinite(r2)) r2 = 0.0f;
+            if (!isfinite(g0)) g0 = 0.0f; if (!isfinite(g1)) g1 = 0.0f; if (!isfinite(g2)) g2 = 0.0f;
+        }
+        float Xa, Ya, Za, Xb, Yb, Zb;
+        hl_mul3_f(g_hl_dev_const.msrgb, r0, r1, r2, Xa, Ya, Za);
+        hl_mul3_f(g_hl_dev_const.msrgb, g0, g1, g2, Xb, Yb, Zb);
+        float La, Aa, Ba, Lb, Ab, Bb;
+        hl_met_fwd_sol(Xa, Ya, Za, La, Aa, Ba);
+        hl_met_fwd_sol(Xb, Yb, Zb, Lb, Ab, Bb);
+        out[i] = hl_delta_e_sol(La, Aa, Ba, Lb, Ab, Bb);
+    }
+}
+
+/* SoL grade kernel: NO __restrict__ on in/out so exact in-place d_in == d_out
+   is 100% UB-free. hue_cr/hue_sr are precomputed host-side cosf/sinf of the
+   rotation angle (eliminating 26M per-pixel cosf+sinf calls). */
+static __global__ void fdit_helmlab_k_grade_sol(const float* in,
+                                                float* out,
+                                                const float* __restrict__ skin,
+                                                int64_t npx,
+                                                FditHelmlabGradeConfig cfg,
+                                                float hue_cr, float hue_sr) {
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < npx; i += stride) {
+        const int64_t o = i * 3;
+        const float raw0 = in[o], raw1 = in[o+1], raw2 = in[o+2];
+        float eff = cfg.strength;
+        if (skin != nullptr) {
+            float s = skin[i];
+            s = s < 0.0f ? 0.0f : (s > 1.0f ? 1.0f : s);
+            eff *= (1.0f - s);
+        }
+        if (!(eff > 0.0f)) {                    /* exact 0-ULP bitwise copy path */
+            out[o] = raw0; out[o+1] = raw1; out[o+2] = raw2;
+            continue;
+        }
+        float r0 = raw0, r1 = raw1, r2 = raw2;
+        if (!isfinite(r0)) r0 = 0.0f; if (!isfinite(r1)) r1 = 0.0f; if (!isfinite(r2)) r2 = 0.0f;
+        if (cfg.input_is_linear == 0) {
+            r0 = hl_srgb_dec_sol(r0); r1 = hl_srgb_dec_sol(r1); r2 = hl_srgb_dec_sol(r2);
+            if (!isfinite(r0)) r0 = 0.0f; if (!isfinite(r1)) r1 = 0.0f; if (!isfinite(r2)) r2 = 0.0f;
+        }
+        float X, Y, Z;
+        hl_mul3_f(g_hl_dev_const.msrgb, r0, r1, r2, X, Y, Z);
+        float L, a, b;
+        hl_gen_fwd_sol(X, Y, Z, L, a, b);
+        /* Grade: shadow lift -> contrast/lightness shift -> highlight knee -> hue/chroma */
+        float cl = hl_clipf(L, 0.0f, 1.0f);
+        float om = 1.0f - cl;
+        float L1v = L + cfg.shadow_lift * (om * om);
+        float L2v = 0.5f + (L1v - 0.5f) * cfg.contrast + cfg.lightness_shift;
+        if (cfg.highlight_roll > 0.0f && L2v > 0.75f) {
+            const float t = (L2v - 0.75f) / 0.25f;
+            L2v = 0.75f + 0.25f * (t / (1.0f + cfg.highlight_roll * t));
+        }
+        if (!(a == 0.0f && b == 0.0f)) {         /* grey axis stays strictly neutral */
+            const float na = a*hue_cr - b*hue_sr, nb = a*hue_sr + b*hue_cr;
+            a = na * cfg.chroma_scale; b = nb * cfg.chroma_scale;
+        }
+        float Xo, Yo, Zo;
+        hl_gen_inv_sol(L2v, a, b, Xo, Yo, Zo);
+        float lr0, lr1, lr2;
+        hl_mul3_f(g_hl_dev_const.msrgbInv, Xo, Yo, Zo, lr0, lr1, lr2);
+        lr0 = hl_clipf(lr0, 0.0f, 1.0f); lr1 = hl_clipf(lr1, 0.0f, 1.0f); lr2 = hl_clipf(lr2, 0.0f, 1.0f);
+        if (cfg.input_is_linear == 0) {
+            lr0 = hl_srgb_enc_sol(lr0); lr1 = hl_srgb_enc_sol(lr1); lr2 = hl_srgb_enc_sol(lr2);
+        }
+        const float w = eff < 1.0f ? eff : 1.0f;
+        if (w >= 1.0f) {                   /* full strength: bypass raw blend so Inf/NaN
+                                              cannot poison the output via *(1-w) = *0 */
+            out[o] = lr0; out[o+1] = lr1; out[o+2] = lr2;
+        } else {                           /* sanitize raw for 0 < w < 1 blends */
+            float s0 = raw0, s1 = raw1, s2 = raw2;
+            if (!isfinite(s0)) s0 = 0.0f; if (!isfinite(s1)) s1 = 0.0f; if (!isfinite(s2)) s2 = 0.0f;
+            out[o]   = s0 * (1.0f - w) + lr0 * w;
+            out[o+1] = s1 * (1.0f - w) + lr1 * w;
+            out[o+2] = s2 * (1.0f - w) + lr2 * w;
+        }
+    }
+}
+
+static inline bool hl_legacy_enabled() {
+    const char* e = getenv("FDIT_HELMLAB_LEGACY");   /* read on EVERY call, never cached */
+    return e != nullptr && strcmp(e, "1") == 0;
+}
+
 static inline bool hl_ptr_aligned4(const void* p) {
     return ((uintptr_t)p & (uintptr_t)3u) == 0u;
 }
@@ -1025,8 +1422,13 @@ FDIT_API int32_t fdit_helmlab_delta_e_rgb_f32(const float* d_rgb_a_hwc, const fl
     if (d_rgb_a_hwc != d_rgb_b_hwc && hl_overlap(d_rgb_a_hwc, rgb_bytes, d_rgb_b_hwc, rgb_bytes)) return -2;
     if (hl_overlap(d_out_de_hw, out_bytes, d_rgb_a_hwc, rgb_bytes)) return -2;
     if (hl_overlap(d_out_de_hw, out_bytes, d_rgb_b_hwc, rgb_bytes)) return -2;
-    fdit_helmlab_k_delta_e<<<(unsigned)hl_launch_grid(npx), 256, 0, stream>>>(
-        d_rgb_a_hwc, d_rgb_b_hwc, d_out_de_hw, npx, (int)input_is_linear);
+    if (hl_legacy_enabled()) {
+        fdit_helmlab_k_delta_e<<<(unsigned)hl_launch_grid(npx), 256, 0, stream>>>(
+            d_rgb_a_hwc, d_rgb_b_hwc, d_out_de_hw, npx, (int)input_is_linear);
+    } else {
+        fdit_helmlab_k_delta_e_sol<<<(unsigned)hl_launch_grid(npx), 256, 0, stream>>>(
+            d_rgb_a_hwc, d_rgb_b_hwc, d_out_de_hw, npx, (int)input_is_linear);
+    }
     return 0;
 }
 
@@ -1058,7 +1460,26 @@ FDIT_API int32_t fdit_helmlab_gen_grade_rgb_f32(const float* d_in_rgb_hwc, float
         if (hl_overlap(d_skin_protect_hw_opt, skin_bytes, d_in_rgb_hwc, rgb_bytes)) return -2;
         if (hl_overlap(d_skin_protect_hw_opt, skin_bytes, d_out_rgb_hwc, rgb_bytes)) return -2;
     }
-    fdit_helmlab_k_grade<<<(unsigned)hl_launch_grid(npx), 256, 0, stream>>>(
-        d_in_rgb_hwc, d_out_rgb_hwc, d_skin_protect_hw_opt, npx, *cfg);
+    if (!hl_legacy_enabled() && st == 0.0f) {
+        /* Neutral fast path: strength == 0 is an exact 0-ULP bitwise copy of the
+           input (identical to the kernel's eff <= 0 passthrough for every input,
+           including NaN/Inf raw pixels). Exact in-place d_out == d_in needs no
+           copy at all (the output already IS the input bits). */
+        if (d_out_rgb_hwc != d_in_rgb_hwc) {
+            cudaMemcpyAsync(d_out_rgb_hwc, d_in_rgb_hwc, rgb_bytes, cudaMemcpyDeviceToDevice, stream);
+        }
+        return 0;
+    }
+    if (hl_legacy_enabled()) {
+        fdit_helmlab_k_grade<<<(unsigned)hl_launch_grid(npx), 256, 0, stream>>>(
+            d_in_rgb_hwc, d_out_rgb_hwc, d_skin_protect_hw_opt, npx, *cfg);
+    } else {
+        /* Precompute hue rotation sincos ONCE per launch (host FP32 cosf/sinf of the
+           exact same expression the legacy kernel evaluates per pixel). */
+        const float ang = cfg->hue_rotate_deg * ((float)(M_PI) / 180.0f);
+        const float hue_cr = cosf(ang), hue_sr = sinf(ang);
+        fdit_helmlab_k_grade_sol<<<(unsigned)hl_launch_grid(npx), 256, 0, stream>>>(
+            d_in_rgb_hwc, d_out_rgb_hwc, d_skin_protect_hw_opt, npx, *cfg, hue_cr, hue_sr);
+    }
     return 0;
 }
