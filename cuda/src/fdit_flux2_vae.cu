@@ -6909,7 +6909,7 @@ FDIT_API int32_t fdit_flux2_vae_decode_hann_rgb8(
 
     if (tile_latent <= 0) tile_latent = 64;
     if (tile_latent < 8) tile_latent = 8;
-    if (tile_latent > 128) tile_latent = 128;
+    if (tile_latent > 256) tile_latent = 256;
     if (overlap_latent < 0) overlap_latent = 12;
     if (overlap_latent >= tile_latent) overlap_latent = tile_latent - 1;
 
@@ -7240,7 +7240,7 @@ FDIT_API int32_t fdit_flux2_vae_decode_raw32_hann_rgb8(
     if (lat_h <= 0 || lat_w <= 0 || lat_h > 1024 || lat_w > 1024) return -1;
     if (tile_latent < 16) return -1;
     if (overlap_latent < 0) return -1;
-    if (tile_latent > 128) tile_latent = 128;
+    if (tile_latent > 256) tile_latent = 256;
     if (overlap_latent >= tile_latent) overlap_latent = tile_latent - 1;
     const float gn_blend_alpha = 0.5f;
 
@@ -7567,7 +7567,7 @@ static int32_t decode_hann_core(
 
     if (tile_latent <= 0) tile_latent = 64;
     if (tile_latent < 8) tile_latent = 8;
-    if (tile_latent > 128) tile_latent = 128;
+    if (tile_latent > 256) tile_latent = 256;
     if (overlap_latent < 0) overlap_latent = 12;
     if (overlap_latent >= tile_latent) overlap_latent = tile_latent - 1;
 
@@ -8094,7 +8094,7 @@ static int32_t encode_hann_core(
 
     if (tile_latent <= 0) tile_latent = 64;
     if (tile_latent < 8) tile_latent = 8;
-    if (tile_latent > 128) tile_latent = 128;
+    if (tile_latent > 256) tile_latent = 256;
     if (overlap_latent < 0) overlap_latent = 12;
     if (overlap_latent >= tile_latent) overlap_latent = tile_latent - 1;
 

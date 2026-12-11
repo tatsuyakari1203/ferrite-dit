@@ -231,6 +231,12 @@ static SynthTensor mk_u8_json(const std::string& key, const std::string& json) {
     return t;
 }
 
+static SynthTensor mk_raw(const std::string& key, const std::string& dtype, std::vector<int64_t> shape, std::vector<uint8_t> bytes) {
+    SynthTensor t;
+    t.key = key; t.dtype = dtype; t.shape = std::move(shape); t.bytes = std::move(bytes);
+    return t;
+}
+
 static bool write_safetensors(const std::vector<SynthTensor>& ts, const std::string& path) {
     std::string json = "{";
     uint64_t off = 0;
@@ -309,7 +315,7 @@ void test_synth_comfy_loader() {
     auto bf16_vals = [](size_t n, uint32_t seed) {
         std::vector<float> v(n);
         uint32_t s = seed;
-        for (size_t i = 0; i < n; ++i) { s = s * 1664525u + 1013904223u; v[i] = 0.01f * static_cast<float>((s >> 8) % 97u - 48u); }
+        for (size_t i = 0; i < n; ++i) { s = s * 1664525u + 1013904223u; v[i] = 0.01f * static_cast<float>(static_cast<int32_t>((s >> 8) % 97u) - 48); }
         return v;
     };
     ts.push_back(mk_bf16(P + "img_in.weight", {H, IC}, bf16_vals(static_cast<size_t>(H) * IC, 1u)));
@@ -412,6 +418,117 @@ void test_synth_comfy_loader() {
     std::remove(path.c_str());
 }
 
+/* ---- Test B1b: synthetic BFL/ComfyUI FLUX.2 [dev] NVFP4-mixed checkpoint (BF16 attn + NVFP4 MLP/single + guidance_in) ---- */
+void test_synth_bfl_nvfp4_mixed() {
+    std::printf("[TEST B1b] Synthetic BFL/ComfyUI FLUX.2 [dev] NVFP4-mixed + guidance_in...\n");
+    if (fdit_nvfp4_is_supported() == 0) {
+        std::printf("  [SKIP] NVFP4 requires sm_120+ (Blackwell)\n");
+        return;
+    }
+
+    constexpr int32_t H = 256, IC = 128, TXTD = 256, MLPH = 256;
+    std::vector<SynthTensor> ts;
+    auto bf16_vals = [](size_t n, uint32_t seed) {
+        std::vector<float> v(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) { s = s * 1664525u + 1013904223u; v[i] = 0.01f * static_cast<float>(static_cast<int32_t>((s >> 8) % 97u) - 48); }
+        return v;
+    };
+    auto add_bfl_nvfp4 = [&](const std::string& stem, int32_t rows, int32_t cols, uint32_t seed) {
+        const size_t n_q = static_cast<size_t>(rows) * static_cast<size_t>(cols / 2);
+        std::vector<uint8_t> q(n_q);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n_q; ++i) { s = s * 1664525u + 1013904223u; q[i] = static_cast<uint8_t>((s >> 16) & 0x77u); }
+        const size_t n_bs = fdit_nvfp4_bscale_bytes(rows, cols);
+        std::vector<uint8_t> bs(n_bs, 0x38u); /* FP8 E4M3 1.0f */
+        ts.push_back(mk_raw(stem + ".weight", "U8", {rows, cols / 2}, std::move(q)));
+        ts.push_back(mk_raw(stem + ".weight_scale", "F8_E4M3", {rows, cols / 16}, std::move(bs)));
+        ts.push_back(mk_f32(stem + ".weight_scale_2", {}, {0.01f}));
+    };
+
+    ts.push_back(mk_bf16("img_in.weight", {H, IC}, bf16_vals(static_cast<size_t>(H) * IC, 1u)));
+    ts.push_back(mk_bf16("txt_in.weight", {H, TXTD}, bf16_vals(static_cast<size_t>(H) * TXTD, 2u)));
+    ts.push_back(mk_bf16("time_in.in_layer.weight", {H, 256}, bf16_vals(static_cast<size_t>(H) * 256u, 3u)));
+    ts.push_back(mk_bf16("time_in.out_layer.weight", {H, H}, bf16_vals(static_cast<size_t>(H) * H, 4u)));
+    ts.push_back(mk_bf16("guidance_in.in_layer.weight", {H, 256}, bf16_vals(static_cast<size_t>(H) * 256u, 5u)));
+    ts.push_back(mk_bf16("guidance_in.out_layer.weight", {H, H}, bf16_vals(static_cast<size_t>(H) * H, 6u)));
+    ts.push_back(mk_bf16("double_stream_modulation_img.lin.weight", {6 * H, H}, bf16_vals(static_cast<size_t>(6 * H) * H, 7u)));
+    ts.push_back(mk_bf16("double_stream_modulation_txt.lin.weight", {6 * H, H}, bf16_vals(static_cast<size_t>(6 * H) * H, 8u)));
+    ts.push_back(mk_bf16("single_stream_modulation.lin.weight", {3 * H, H}, bf16_vals(static_cast<size_t>(3 * H) * H, 9u)));
+    ts.push_back(mk_bf16("final_layer.adaLN_modulation.1.weight", {2 * H, H}, bf16_vals(static_cast<size_t>(2 * H) * H, 10u)));
+    ts.push_back(mk_bf16("final_layer.linear.weight", {IC, H}, bf16_vals(static_cast<size_t>(IC) * H, 11u)));
+
+    /* double_blocks.0: BF16 lossless attention (QuantKind::kBf16) + BFL NVFP4 MLPs */
+    ts.push_back(mk_bf16("double_blocks.0.img_attn.qkv.weight",  {3 * H, H}, bf16_vals(static_cast<size_t>(3 * H) * H, 21u)));
+    ts.push_back(mk_bf16("double_blocks.0.img_attn.proj.weight", {H, H},     bf16_vals(static_cast<size_t>(H) * H, 22u)));
+    add_bfl_nvfp4("double_blocks.0.img_mlp.0", 2 * MLPH, H, 23u);
+    add_bfl_nvfp4("double_blocks.0.img_mlp.2", H, MLPH, 24u);
+    ts.push_back(mk_bf16("double_blocks.0.txt_attn.qkv.weight",  {3 * H, H}, bf16_vals(static_cast<size_t>(3 * H) * H, 25u)));
+    ts.push_back(mk_bf16("double_blocks.0.txt_attn.proj.weight", {H, H},     bf16_vals(static_cast<size_t>(H) * H, 26u)));
+    add_bfl_nvfp4("double_blocks.0.txt_mlp.0", 2 * MLPH, H, 27u);
+    add_bfl_nvfp4("double_blocks.0.txt_mlp.2", H, MLPH, 28u);
+    ts.push_back(mk_bf16("double_blocks.0.img_attn.norm.query_norm.scale", {128}, bf16_vals(128u, 29u)));
+    ts.push_back(mk_bf16("double_blocks.0.img_attn.norm.key_norm.scale",   {128}, bf16_vals(128u, 30u)));
+    ts.push_back(mk_bf16("double_blocks.0.txt_attn.norm.query_norm.scale", {128}, bf16_vals(128u, 31u)));
+    ts.push_back(mk_bf16("double_blocks.0.txt_attn.norm.key_norm.scale",   {128}, bf16_vals(128u, 32u)));
+
+    /* single_blocks.0: BFL NVFP4 linear1 + linear2 */
+    add_bfl_nvfp4("single_blocks.0.linear1", 3 * H + 2 * MLPH, H, 41u);
+    add_bfl_nvfp4("single_blocks.0.linear2", H, H + MLPH, 42u);
+    ts.push_back(mk_bf16("single_blocks.0.norm.query_norm.scale", {128}, bf16_vals(128u, 43u)));
+    ts.push_back(mk_bf16("single_blocks.0.norm.key_norm.scale",   {128}, bf16_vals(128u, 44u)));
+
+    const std::string path = "/tmp/fdit_test_bfl_nvfp4_mixed_synth.safetensors";
+    EXPECT(write_safetensors(ts, path), "write synthetic BFL NVFP4-mixed safetensors failed");
+
+    auto run_forward_check = [&](const char* tag) {
+        FditFlux3Engine* eng = nullptr;
+        int32_t rc = fdit_flux3_create(path.c_str(), &eng);
+        EXPECT(rc == 0 && eng != nullptr, "%s: fdit_flux3_create rc=%d", tag, rc);
+        if (!eng) return;
+        FditFlux3Stats st{};
+        fdit_flux3_get_stats(eng, &st);
+        EXPECT(st.arch == FDIT_ARCH_FLUX2, "%s: arch=%d", tag, st.arch);
+        EXPECT(st.nvfp4_layers == 6, "%s: nvfp4_layers=%d != 6", tag, st.nvfp4_layers);
+        fdit_flux3_set_attn_mode(eng, FDIT_ATTN_BF16_FA2, 0.0f, 1);
+
+        const int32_t lh = 4, lw = 4, tlen = 16;
+        const size_t x_n = static_cast<size_t>(IC) * lh * lw;
+        const size_t t_n = static_cast<size_t>(tlen) * TXTD;
+        void *dx = nullptr, *dt = nullptr, *dout = nullptr;
+        cudaMalloc(&dx, x_n * 2u);
+        cudaMalloc(&dt, t_n * 2u);
+        cudaMalloc(&dout, x_n * 2u);
+        cudaMemset(dx, 0x3C, x_n * 2u);
+        cudaMemset(dt, 0x3C, t_n * 2u);
+        cudaMemset(dout, 0, x_n * 2u);
+        int32_t frc = fdit_flux3_forward(eng, dx, lh, lw, 0.5f, 0.25f, dt, tlen, 0, dout, nullptr);
+        cudaDeviceSynchronize();
+        EXPECT(frc == 0, "%s: fdit_flux3_forward(BF16-FA2) rc=%d", tag, frc);
+        std::vector<uint16_t> ho(x_n);
+        cudaMemcpy(ho.data(), dout, x_n * 2u, cudaMemcpyDeviceToHost);
+        bool all_finite = true;
+        for (uint16_t b : ho) {
+            uint32_t u = static_cast<uint32_t>(b) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &u, 4);
+            if (!std::isfinite(f)) { all_finite = false; break; }
+        }
+        EXPECT(all_finite, "%s: non-finite output in BFL NVFP4-mixed forward", tag);
+        cudaFree(dx); cudaFree(dt); cudaFree(dout);
+        fdit_flux3_destroy(eng);
+    };
+
+    run_forward_check("bfl-nvfp4-mixed-resident");
+#ifndef _WIN32
+    setenv("FDIT_STREAM_BLOCKS", "1", 1);
+    run_forward_check("bfl-nvfp4-mixed-streamed");
+    unsetenv("FDIT_STREAM_BLOCKS");
+#endif
+    vram_delta_gate_3cycles(path, "bfl-nvfp4-mixed");
+    std::remove(path.c_str());
+}
+
 /* ---- Test B2: real ComfyUI checkpoints when present on disk ---- */
 void test_real_checkpoints() {
     std::printf("[TEST B2] Real ComfyUI checkpoints (when present on disk)...\n");
@@ -450,6 +567,7 @@ int main() {
 
     test_fwht_parity();
     test_synth_comfy_loader();
+    test_synth_bfl_nvfp4_mixed();
     test_real_checkpoints();
 
     if (g_fails == 0) {

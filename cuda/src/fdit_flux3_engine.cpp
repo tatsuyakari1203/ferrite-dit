@@ -112,6 +112,7 @@ FDIT_DETAIL_HIDDEN cudaError_t concat_swiglu_nvfp4_quant_spec_bf16(
 FDIT_DETAIL_HIDDEN cudaError_t swiglu_nvfp4_quant_1pass_coloff_bf16(
     const void* mlp_gu, const void* inv_s_full, const float* d_tscale,
     void* q_out, void* bs_out, int32_t M, int32_t H, int32_t mlp_h, cudaStream_t stream);
+FDIT_DETAIL_HIDDEN cudaError_t nvfp4_swap_nibbles_inplace(void* data, size_t nbytes, cudaStream_t stream);
 /* Phase L-1a: Rectangular FLUX.2 multi-reference KV-cache attention & [K,V] extractor. */
 FDIT_DETAIL_HIDDEN cudaError_t flash_attn_qkv_kvcache_bf16(
     const void* qkv_bf16, const void* kv_ref_bf16, void* out_bf16,
@@ -454,6 +455,7 @@ struct WinHostRead {
     uint64_t file_off;
     void* dst;
     size_t len;
+    bool nibble_swap = false;
 };
 struct WinDevUpload {
     uint64_t file_off;
@@ -462,8 +464,31 @@ struct WinDevUpload {
 };
 #endif
 
+struct PendingDevNibbleSwap {
+    void* dst;
+    size_t len;
+};
+
+static inline void copy_swap_nibbles_host(uint8_t* dst, const uint8_t* src, size_t n) {
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        uint64_t v = 0;
+        memcpy(&v, src + i, 8u);
+        v = ((v & 0x0F0F0F0F0F0F0F0FULL) << 4) | ((v >> 4) & 0x0F0F0F0F0F0F0F0FULL);
+        memcpy(dst + i, &v, 8u);
+    }
+    for (; i < n; ++i) {
+        uint8_t b = src[i];
+        dst[i] = static_cast<uint8_t>((b >> 4) | ((b & 0x0Fu) << 4));
+    }
+}
+
+static inline void swap_nibbles_inplace_host(uint8_t* p, size_t n) {
+    copy_swap_nibbles_host(p, p, n);
+}
+
 struct BlockPacker {
-    struct Slice { const void* src; uint64_t file_off; size_t off; size_t len; };
+    struct Slice { const void* src; uint64_t file_off; size_t off; size_t len; bool nibble_swap; };
     std::vector<Slice> slices;
     size_t total = 256u; /* Reserve [0..256) so every valid offset is non-zero (distinct from nullptr). */
 
@@ -471,19 +496,19 @@ struct BlockPacker {
         slices.clear();
         total = 256u;
     }
-    bool add(const void* src, size_t nbytes, size_t& out_off) {
+    bool add(const void* src, size_t nbytes, size_t& out_off, bool nibble_swap = false) {
         if (nbytes > SIZE_MAX - 512u || total > SIZE_MAX - 512u - nbytes) return false;
         size_t off = (total + 255u) & ~size_t(255u);
-        slices.push_back(Slice{src, 0ULL, off, nbytes});
+        slices.push_back(Slice{src, 0ULL, off, nbytes, nibble_swap});
         total = off + nbytes;
         out_off = off;
         return true;
     }
 #ifdef _WIN32
-    bool add_file_off(uint64_t foff, size_t nbytes, size_t& out_off) {
+    bool add_file_off(uint64_t foff, size_t nbytes, size_t& out_off, bool nibble_swap = false) {
         if (nbytes > SIZE_MAX - 512u || total > SIZE_MAX - 512u - nbytes) return false;
         size_t off = (total + 255u) & ~size_t(255u);
-        slices.push_back(Slice{nullptr, foff, off, nbytes});
+        slices.push_back(Slice{nullptr, foff, off, nbytes, nibble_swap});
         total = off + nbytes;
         out_off = off;
         return true;
@@ -513,6 +538,7 @@ enum class QuantKind : uint8_t {
     kW4A8  = 1,
     kW6A8  = 2,
     kNvfp4 = 3,
+    kBf16  = 4,
 };
 
 struct I8Linear {
@@ -583,6 +609,9 @@ static I8Linear slice_i8_rows(const I8Linear& base, int32_t row_off, int32_t out
             /* Caller validates (row_off & 127) == 0 && (k & 63) == 0 -> exact 128x4 (512-B) tile slice! */
             s.w = base.w + ro * (k / 2u);
             s.s_rel = base.s_rel + (ro / 128u) * (k / 64u) * 512u;
+            break;
+        case QuantKind::kBf16:
+            s.w = base.w + ro * k * 2u;
             break;
     }
     return s;
@@ -2365,9 +2394,17 @@ struct FditFlux3Engine {
         const size_t xq_cols = (arch == FDIT_ARCH_FLUX2)
             ? (static_cast<size_t>(H) + static_cast<size_t>(mlp_h))
             : static_cast<size_t>(mlp_h);
+        const bool pure_nvfp4_or_bf16 = (nvfp4_count > 0 && i8_count == 0 && w4a8_count == 0 && w6a8_count == 0);
         const size_t xq_rows = (nvfp4_count > 0) ? (((s_tot + 15u) / 16u) * 16u) : s_tot;
+        const size_t mlp_rows_pad16 = ((s_mlp + 15u) / 16u) * 16u;
+        /* Pure NVFP4 (+ mixed BF16) stores 4-bit packed activations (K/2 B) and chunks MLP/lin2 at kMlpChunkRows,
+         * saving ~540 MiB VRAM at 2K bidir on FLUX.2 [dev] 32B (zero runtime overhead, bit-exact!). */
+        const size_t xq_bytes = pure_nvfp4_or_bf16
+            ? std::max(xq_rows * (static_cast<size_t>(H) / 2u), mlp_rows_pad16 * (xq_cols / 2u))
+            : (xq_rows * xq_cols);
+        const bool need_i32_acc = !pure_nvfp4_or_bf16;
         bool ok =
-            alloc(&d_xq,        xq_rows * xq_cols) &&
+            alloc(&d_xq,        xq_bytes) &&
             alloc(&d_xsc,       s_tot * sizeof(float)) &&
             alloc(&d_qkv,       s_tot * static_cast<size_t>(3 * H) * 2) &&
             alloc(&d_mlp,       s_mlp * static_cast<size_t>(2 * mlp_h) * 2) &&
@@ -2380,19 +2417,26 @@ struct FditFlux3Engine {
             alloc(&d_patch_tmp, s_img * static_cast<size_t>(in_ch) * 2) &&
             alloc(&d_pos_joint, s_tot * 4 * sizeof(float)) &&
             alloc(&d_pos_txt,   s_txt * 4 * sizeof(float)) &&
-            alloc(&d_i32_acc,   static_cast<size_t>(acc_rows) * static_cast<size_t>(2 * mlp_h) * sizeof(int32_t));
+            (!need_i32_acc || alloc(&d_i32_acc, static_cast<size_t>(acc_rows) * static_cast<size_t>(2 * mlp_h) * sizeof(int32_t)));
         /* Chunked-MLP AdaLN helper buffer — allocated ONLY when n_tot > kMlpChunkRows (0 B extra VRAM
          * at 1024^2 where the single-chunk path never touches it!). */
         if (ok && n_tot > kMlpChunkRows) {
             ok = alloc(&d_ada_tmp, static_cast<size_t>(kMlpChunkRows) * static_cast<size_t>(H) * 2);
         }
-        size_t need_sage = fdit_sage_attn_workspace_bytes(n_tot, num_heads, 1);
-        if (ok && need_sage > 0) {
-            ok = alloc(&d_sage_ws, need_sage);
-            if (ok) sage_ws_bytes = need_sage;
+        /* Skip allocating SageAttention workspace (~600 MiB at 2K bidir 48H) when running lossless BF16-FA2;
+         * if caller later switches attn_mode to Sage, fdit_flux3_forward/prefill allocates it via ensure_sage_ws(). */
+        if (ok && attn_mode != FDIT_ATTN_BF16_FA2) {
+            size_t need_sage = fdit_sage_attn_workspace_bytes(n_tot, num_heads, 1);
+            if (need_sage > 0) {
+                ok = alloc(&d_sage_ws, need_sage);
+                if (ok) sage_ws_bytes = need_sage;
+            }
         }
         if (ok && nvfp4_count > 0) {
-            size_t bs_bytes = fdit_nvfp4_bscale_bytes(n_tot, static_cast<int32_t>(xq_cols));
+            size_t bs_bytes = pure_nvfp4_or_bf16
+                ? std::max(fdit_nvfp4_bscale_bytes(n_tot, H),
+                           fdit_nvfp4_bscale_bytes(mlp_cap_rows, static_cast<int32_t>(xq_cols)))
+                : fdit_nvfp4_bscale_bytes(n_tot, static_cast<int32_t>(xq_cols));
             ok = (bs_bytes > 0) &&
                  alloc(&d_nv_bs, bs_bytes) &&
                  alloc(&d_nv_ts, sizeof(float)) &&
@@ -2444,6 +2488,13 @@ struct FditFlux3Engine {
         int32_t M, cudaStream_t stream)
     {
         cudaError_t e;
+        if (lin.kind == QuantKind::kBf16) {
+            e = fdit_bf16_gemm_bf16(lt, x_bf16, lin.w, out_bf16, lt_ws, lt_ws_bytes, M, lin.out_f, lin.in_f, stream);
+            if (e != cudaSuccess || !residual_bf16) return e;
+            int64_t n64 = static_cast<int64_t>(M) * static_cast<int64_t>(lin.out_f);
+            if (n64 > INT32_MAX) return cudaErrorInvalidValue;
+            return fdit_add_bf16(out_bf16, residual_bf16, out_bf16, static_cast<int32_t>(n64), stream);
+        }
         if (lin.kind == QuantKind::kNvfp4) {
             const float* ts_p = d_nv_ts;
             e = quant_nvfp4_slot(x_bf16, lin.smooth_inv, lin.nv_slot, M, lin.in_f, stream, ts_p);
@@ -2455,13 +2506,18 @@ struct FditFlux3Engine {
         return run_i8_linear(d_xq, d_xsc, lin, residual_bf16, out_bf16, M, stream);
     }
 
-    /* AdaLN -> quantize (ConvRot INT8 or SmoothQuant NVFP4 using dead tmp_bf16) + execute linear. */
+    /* AdaLN -> quantize (ConvRot INT8, SmoothQuant NVFP4, or lossless mixed-BF16) + execute linear. */
     cudaError_t run_adaln_linear_bf16(
         const void* x_bf16, const void* scale_bf16, const void* shift_bf16,
         void* tmp_bf16, const I8Linear& lin, const void* residual_bf16, void* out_bf16,
         int32_t M, cudaStream_t stream)
     {
         cudaError_t e;
+        if (lin.kind == QuantKind::kBf16) {
+            e = fdit_adaln_bf16(x_bf16, scale_bf16, shift_bf16, tmp_bf16, M, lin.in_f, 1e-6f, stream);
+            if (e != cudaSuccess) return e;
+            return run_quant_linear_bf16(tmp_bf16, lin, residual_bf16, out_bf16, M, stream);
+        }
         if (lin.kind == QuantKind::kNvfp4) {
             if (nv_1pass_active && d_nv_layer_ts && lin.nv_slot >= 0 && lin.nv_slot < nvfp4_count) {
                 const float* ts_p = d_nv_layer_ts + lin.nv_slot;
@@ -3010,6 +3066,15 @@ struct FditFlux3Engine {
                     e = run_nvfp4_gemm(blk.lin1_mlp, nullptr, d_mlp, n_tot, stream, ts_p);
                     if (e != cudaSuccess) return e;
                 }
+            }
+        } else if (blk.lin1_qkv.kind == QuantKind::kBf16) {
+            e = fdit_adaln_bf16(d_x_joint, sm + hb, sm, d_out, n_tot, H, 1e-6f, stream);
+            if (e != cudaSuccess) return e;
+            e = fdit_bf16_gemm_bf16(lt, d_out, blk.lin1_qkv.w, d_qkv, lt_ws, lt_ws_bytes, n_tot, blk.lin1_qkv.out_f, H, stream);
+            if (e != cudaSuccess) return e;
+            if (!mlp_chunked) {
+                e = fdit_bf16_gemm_bf16(lt, d_out, blk.lin1_mlp.w, d_mlp, lt_ws, lt_ws_bytes, n_tot, blk.lin1_mlp.out_f, H, stream);
+                if (e != cudaSuccess) return e;
             }
         } else {
             e = fdit_adaln_convrot_quant_i8_bf16(d_x_joint, sm + hb, sm, d_xq, d_xsc, n_tot, H, 1e-6f, stream);
@@ -3966,21 +4031,26 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
         };
 
         BlockPacker* cur_packer = nullptr;
-        auto upload_or_stage_span = [&](uint64_t rel_off, size_t nbytes, void** dst_out) -> bool {
+        std::vector<PendingDevNibbleSwap> pending_dev_swaps;
+        auto upload_or_stage_span = [&](uint64_t rel_off, size_t nbytes, void** dst_out, bool nibble_swap = false) -> bool {
             if (cur_packer) {
                 size_t off = 0;
 #ifdef _WIN32
                 if (use_win_pread) {
-                    if (!cur_packer->add_file_off(data_base + rel_off, nbytes, off)) return false;
+                    if (!cur_packer->add_file_off(data_base + rel_off, nbytes, off, nibble_swap)) return false;
                     *dst_out = reinterpret_cast<void*>(static_cast<uintptr_t>(off));
                     return true;
                 }
 #endif
-                if (!cur_packer->add(mf.data + data_base + rel_off, nbytes, off)) return false;
+                if (!cur_packer->add(mf.data + data_base + rel_off, nbytes, off, nibble_swap)) return false;
                 *dst_out = reinterpret_cast<void*>(static_cast<uintptr_t>(off));
                 return true;
             }
-            return arena_upload_span(rel_off, nbytes, dst_out);
+            if (!arena_upload_span(rel_off, nbytes, dst_out)) return false;
+            if (nibble_swap && nbytes > 0u) {
+                pending_dev_swaps.push_back(PendingDevNibbleSwap{*dst_out, nbytes});
+            }
+            return true;
         };
 
         auto load_vec_bf16 = [&](const std::string& key, int32_t expected_len, void** dst) -> bool {
@@ -4062,6 +4132,75 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             if (!valid_dim(s0) || !valid_dim(s1)) return false;
             const int32_t out_f = static_cast<int32_t>(s0);
             if (exp_out > 0 && out_f != exp_out) return false;
+
+            /* Direct BFL / ComfyUI NVFP4 format (flux2-dev-nvfp4[-mixed].safetensors):
+             *   - weight: U8 [N, K/2] packed E2M1 (hi_first -> nibble-swapped to cuBLASLt lo_first on load!)
+             *   - weight_scale: F8_E4M3 [N, K/16] already in cuBLASLt 32x4x4 swizzled layout
+             *   - weight_scale_2: F32 scalar global tensor scale (amax / 2688.0) */
+            auto iws2 = hdr.find(stem + ".weight_scale_2");
+            if (iw->second.dtype == "U8" && iws2 != hdr.end()) {
+                if (fdit_nvfp4_is_supported() == 0) { nvfp4_unsupported = true; return false; }
+                auto iws = hdr.find(stem + ".weight_scale");
+                if (iws == hdr.end()) return false;
+                if ((iws->second.dtype != "U8" && iws->second.dtype != "F8_E4M3") || iws2->second.dtype != "F32")
+                    return false;
+                if ((s0 & 15) != 0) return false;
+                int64_t in_f64 = s1 * 2LL;
+                if (!valid_dim(in_f64) || (in_f64 & 63) != 0) return false;
+                const int32_t in_f = static_cast<int32_t>(in_f64);
+                if (exp_in > 0 && in_f != exp_in) return false;
+                size_t exp_bs = fdit_nvfp4_bscale_bytes(out_f, in_f);
+                if (exp_bs == 0u) return false;
+                uint64_t nbq = iw->second.end - iw->second.begin;
+                uint64_t nbb = iws->second.end - iws->second.begin;
+                uint64_t nbt = iws2->second.end - iws2->second.begin;
+                if (nbq != static_cast<uint64_t>(s0) * static_cast<uint64_t>(s1)) return false;
+                if (nbb != static_cast<uint64_t>(exp_bs)) return false;
+                if (nbt != sizeof(float)) return false;
+                float ts_val = 0.0f;
+                if (!read_span(iws2->second, &ts_val, sizeof(float))) return false;
+                if (!isfinite(ts_val) || ts_val < 0.0f) return false;
+                void *dw = nullptr, *dbs = nullptr;
+                if (!upload_or_stage_span(iw->second.begin, static_cast<size_t>(nbq), &dw, /*nibble_swap=*/true))
+                    return false;
+                if (!upload_or_stage_span(iws->second.begin, static_cast<size_t>(nbb), &dbs, /*nibble_swap=*/false))
+                    return false;
+                dst.kind = QuantKind::kNvfp4;
+                dst.w = static_cast<int8_t*>(dw);
+                dst.s_rel = static_cast<uint8_t*>(dbs);
+                dst.scale = nullptr;
+                dst.codebook = nullptr;
+                dst.smooth_inv = nullptr;
+                dst.tscale = ts_val;
+                dst.out_f = out_f;
+                dst.in_f = in_f;
+                dst.nv_slot = eng->nvfp4_count;
+                eng->nvfp4_count++;
+                return true;
+            }
+
+            /* Lossless Mixed-BF16 projection inside transformer blocks (e.g. flux2-dev-nvfp4-mixed attention). */
+            if (iw->second.dtype == "BF16") {
+                const int32_t in_f = static_cast<int32_t>(s1);
+                if (exp_in > 0 && in_f != exp_in) return false;
+                uint64_t nbw = iw->second.end - iw->second.begin;
+                if (nbw != static_cast<uint64_t>(s0) * static_cast<uint64_t>(s1) * 2ULL) return false;
+                void* dw = nullptr;
+                if (!upload_or_stage_span(iw->second.begin, static_cast<size_t>(nbw), &dw, /*nibble_swap=*/false))
+                    return false;
+                dst.kind = QuantKind::kBf16;
+                dst.w = static_cast<int8_t*>(dw);
+                dst.scale = nullptr;
+                dst.s_rel = nullptr;
+                dst.codebook = nullptr;
+                dst.smooth_inv = nullptr;
+                dst.tscale = 1.0f;
+                dst.out_f = out_f;
+                dst.in_f = in_f;
+                dst.nv_slot = -1;
+                eng->bf16_count++;
+                return true;
+            }
 
             auto is_rel = hdr.find(stem + ".weight_s_rel");
             auto is_ch  = hdr.find(stem + ".weight_s_channel");
@@ -4218,6 +4357,15 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                            add_exact_key_native(stem + ".weight_s_rel") &&
                            add_exact_key_native(stem + ".weight_s_channel") &&
                            add_exact_opt_native(stem + ".weight_codebook");
+                }
+                auto iw_pre = hdr.find(stem + ".weight");
+                if (iw_pre != hdr.end() && iw_pre->second.dtype == "BF16") {
+                    return add_exact_key_native(stem + ".weight");
+                }
+                if (iw_pre != hdr.end() && iw_pre->second.dtype == "U8" &&
+                    hdr.find(stem + ".weight_scale_2") != hdr.end()) {
+                    if (fdit_nvfp4_is_supported() == 0) return false;
+                    return add_exact_key_native(stem + ".weight") && add_exact_key_native(stem + ".weight_scale");
                 }
                 return add_exact_key_native(stem + ".weight") && add_exact_key_native(stem + ".weight_scale");
             };
@@ -4623,13 +4771,16 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
 #ifdef _WIN32
                 if (use_win_pread) {
                     for (const auto& s : pb.slices) {
-                        if (s.len > 0u) win_host_reads.push_back(WinHostRead{s.file_off, dst + s.off, s.len});
+                        if (s.len > 0u) win_host_reads.push_back(WinHostRead{s.file_off, dst + s.off, s.len, s.nibble_swap});
                     }
                     continue;
                 }
 #endif
                 for (const auto& s : pb.slices) {
-                    if (s.len > 0u) memcpy(dst + s.off, s.src, s.len);
+                    if (s.len > 0u) {
+                        if (s.nibble_swap) copy_swap_nibbles_host(dst + s.off, static_cast<const uint8_t*>(s.src), s.len);
+                        else memcpy(dst + s.off, s.src, s.len);
+                    }
                 }
             }
             pending_stream_blocks.clear();
@@ -4726,6 +4877,7 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                             io_ok.store(false);
                             break;
                         }
+                        if (r.nibble_swap) swap_nibbles_inplace_host(static_cast<uint8_t*>(r.dst), r.len);
                     }
                     CloseHandle(wh);
                 };
@@ -4991,6 +5143,19 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
          * caller launches on a cudaStreamNonBlocking stream! */
         if (cudaStreamSynchronize(nullptr) != cudaSuccess) { delete eng; return -11; }
 
+        /* Convert any resident BFL/ComfyUI hi_first NVFP4 weights -> native cuBLASLt lo_first in-place
+         * on upload_stream (stream-ordered after all async H2D copies, < 2 ms total for 32B!). */
+        if (!pending_dev_swaps.empty()) {
+            cudaStream_t sw_st = eng->upload_stream;
+            for (const auto& sw : pending_dev_swaps) {
+                if (fdit_detail::nvfp4_swap_nibbles_inplace(sw.dst, sw.len, sw_st) != cudaSuccess) {
+                    delete eng;
+                    return -11;
+                }
+            }
+            if (!sw_st && cudaStreamSynchronize(nullptr) != cudaSuccess) { delete eng; return -11; }
+        }
+
         /* Phase K-10b fix1: drain the async upload stream before reporting load_ms / returning.
          * Idle engines hold zero extra stream after this point. */
         if (eng->upload_stream) {
@@ -5198,9 +5363,11 @@ FDIT_API int32_t fdit_flux3_forward(
             req_txt_scr = eng->concept_detached_len;
         }
         if (!eng->ensure_scratch(n_img_eff, req_txt_scr, f3_n_ref)) return -3;
-        if (eng->arch == FDIT_ARCH_FLUX2 && eng->ref_n_tok > 0) {
-            if (n_tot + eng->ref_n_tok > 1048576) return -2;
-            if (!eng->ensure_sage_ws(n_tot + eng->ref_n_tok)) return -3;
+        if (eng->attn_mode != FDIT_ATTN_BF16_FA2) {
+            const int32_t sage_tok = (eng->arch == FDIT_ARCH_FLUX2 && eng->ref_n_tok > 0)
+                ? (n_tot + eng->ref_n_tok) : n_tot;
+            if (sage_tok > 1048576) return -2;
+            if (!eng->ensure_sage_ws(sage_tok)) return -3;
         }
         if (concept_step_active) {
             if (!eng->ensure_concept_accum(lat_h, lat_w, stream)) return -3;
@@ -6646,6 +6813,7 @@ FDIT_API int32_t fdit_flux2_set_ref_latents(
         const int32_t req_img = (n_ref > engine->cap_img) ? n_ref : engine->cap_img;
         const int32_t req_txt = (engine->cap_txt > 0) ? engine->cap_txt : 1;
         if (!engine->ensure_scratch(req_img, req_txt)) return -4;
+        if (engine->attn_mode != FDIT_ATTN_BF16_FA2 && !engine->ensure_sage_ws(req_img)) return -4;
 
         const size_t blk_bytes = static_cast<size_t>(n_ref) * static_cast<size_t>(2 * engine->H) * 2u;
         bool use_offload = false;

@@ -2984,4 +2984,39 @@ FDIT_DETAIL_HIDDEN cudaError_t swiglu_nvfp4_quant_1pass_coloff_bf16(
     return cudaGetLastError();
 }
 
+__global__ void nvfp4_swap_nibbles_u4_kernel(uint4* __restrict__ data, size_t n_vec) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_vec) return;
+    uint4 v = data[i];
+    v.x = ((v.x & 0x0F0F0F0Fu) << 4) | ((v.x >> 4) & 0x0F0F0F0Fu);
+    v.y = ((v.y & 0x0F0F0F0Fu) << 4) | ((v.y >> 4) & 0x0F0F0F0Fu);
+    v.z = ((v.z & 0x0F0F0F0Fu) << 4) | ((v.z >> 4) & 0x0F0F0F0Fu);
+    v.w = ((v.w & 0x0F0F0F0Fu) << 4) | ((v.w >> 4) & 0x0F0F0F0Fu);
+    data[i] = v;
+}
+
+__global__ void nvfp4_swap_nibbles_u8_kernel(uint8_t* __restrict__ data, size_t nbytes) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= nbytes) return;
+    uint8_t b = data[i];
+    data[i] = static_cast<uint8_t>((b >> 4) | ((b & 0x0Fu) << 4));
+}
+
+/* Convert ComfyUI/BFL hi_first packed E2M1 nibbles -> native cuBLASLt lo_first in-place on device. */
+FDIT_DETAIL_HIDDEN cudaError_t nvfp4_swap_nibbles_inplace(void* data, size_t nbytes, cudaStream_t stream) {
+    if (!data || nbytes == 0u) return cudaSuccess;
+    constexpr size_t kThreads = 256u;
+    if (((reinterpret_cast<uintptr_t>(data) & 15u) == 0u) && ((nbytes & 15u) == 0u)) {
+        const size_t n_vec = nbytes >> 4;
+        const size_t blocks = (n_vec + kThreads - 1u) / kThreads;
+        nvfp4_swap_nibbles_u4_kernel<<<static_cast<uint32_t>(blocks), static_cast<uint32_t>(kThreads), 0, stream>>>(
+            static_cast<uint4*>(data), n_vec);
+    } else {
+        const size_t blocks = (nbytes + kThreads - 1u) / kThreads;
+        nvfp4_swap_nibbles_u8_kernel<<<static_cast<uint32_t>(blocks), static_cast<uint32_t>(kThreads), 0, stream>>>(
+            static_cast<uint8_t*>(data), nbytes);
+    }
+    return cudaGetLastError();
+}
+
 } /* namespace fdit_detail */
