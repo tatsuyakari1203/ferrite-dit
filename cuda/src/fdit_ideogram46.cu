@@ -26,6 +26,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <random>
 #include <string>
@@ -48,7 +49,17 @@ constexpr float   kCondEps   = 1e-6f;  /* llm_cond_norm + final LayerNorm eps */
 constexpr double  kRopeTheta = 5000000.0;
 constexpr float   kImgPosOff = 65536.0f; /* IMAGE_POSITION_OFFSET */
 constexpr size_t  kLtWsBytes = 32u << 20;
-constexpr int32_t kMChunk    = 2048;    /* INT8 GEMM M-chunk cap (scratch_i32 <= 200 MB) */
+constexpr int32_t kMChunk    = 2048;    /* Legacy INT8 GEMM M-chunk cap (scratch_i32 <= 200 MB) */
+constexpr int32_t kMChunkSol = 8192;    /* SoL (!legacy_sol): single fused Tensor-Core launch for L <= 8192
+                                         * (1024x1024 L <= 4608 and 1440x960 I2I L <= 7200 never split off a
+                                         * slow <256-row unfused d_i32_acc tail). */
+
+/* Dynamic A/B opt-out: FDIT_IDEO46_SOL_LEGACY=1 falls back verbatim to the legacy kernels/paths. */
+static bool ido_sol_legacy() {
+    const char* v = getenv("FDIT_IDEO46_SOL_LEGACY");
+    return (v != nullptr && v[0] == '1');
+}
+static int32_t ido_mchunk() { return ido_sol_legacy() ? kMChunk : kMChunkSol; }
 
 /* Exact 128-element LATENT_SHIFT / LATENT_SCALE tables (ideogram4/latent_norm.py). */
 constexpr float kLatentShift[128] = {
@@ -139,6 +150,70 @@ __device__ __forceinline__ float ido_block_sum_256(float ss, int32_t tid, float*
     }
     __syncthreads();
     return red[0];
+}
+
+/* Scalar BF16 load/store helpers (memcpy bit tricks; never touch sincosf). */
+__device__ __forceinline__ float ido_ld_bf16(const __nv_bfloat16* p) {
+    uint16_t u; memcpy(&u, p, 2); return ido_u16_to_f(u);
+}
+__device__ __forceinline__ void ido_st_bf16(__nv_bfloat16* p, float f) {
+    uint16_t u = ido_f_to_u16(f); memcpy(p, &u, 2);
+}
+
+/* XOR-swizzle for the SoL FA2 smem tiles: permute the 32 sixteen-byte (8-BF16) chunks of a
+ * row by (r & 7) so every ldmatrix.x4 / ldmatrix.x4.trans hits zero bank conflicts. */
+__device__ __forceinline__ int ido_swz_c8(int r, int c8) { return c8 ^ (r & 7); }
+
+/* cp.async.cg.shared.global.L2::128B with predicated src size: pred==0 zero-fills the 16 dst
+ * bytes and MUST still receive a valid 16B-aligned gmem pointer (always pass qkv). */
+__device__ __forceinline__ void ido_cp_async_cg_16_pred(void* smem_dst, const void* gmem_src, int pred) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    int src_sz = pred ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n"
+                 :: "r"(s_addr), "l"(gmem_src), "r"(src_sz) : "memory");
+#else
+    *reinterpret_cast<uint4*>(smem_dst) = pred ? *reinterpret_cast<const uint4*>(gmem_src)
+                                               : make_uint4(0u, 0u, 0u, 0u);
+#endif
+}
+
+__device__ __forceinline__ void ido_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void ido_cp_async_wait0() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void ido_ldmatrix_x4(uint32_t r[4], const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+        : "r"(s_addr));
+#else
+    (void)smem_ptr;
+    r[0] = r[1] = r[2] = r[3] = 0u;
+#endif
+}
+
+__device__ __forceinline__ void ido_ldmatrix_x4_trans(uint32_t r[4], const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+        : "r"(s_addr));
+#else
+    (void)smem_ptr;
+    r[0] = r[1] = r[2] = r[3] = 0u;
+#endif
 }
 
 } /* end anonymous namespace (device helpers) — kernels below live at global scope */
@@ -284,43 +359,35 @@ __global__ static void ido_qknorm_mrope_kernel(
     int32_t L, int32_t H, float eps)
 {
     const int32_t row = blockIdx.x;
-    if (row >= L) return;
     const int32_t warp = threadIdx.x >> 5;
     const int32_t lane = threadIdx.x & 31;
-    const int32_t tid = threadIdx.x;
     const int32_t head = blockIdx.y * 4 + warp;
+
+    /* SINGLE-EXIT control flow (no early returns): grid.x == L and grid.y == ceil(H/4), so the
+     * guard below is true for every thread except the tail warps of the last block row (head >= H).
+     * The guard is warp-uniform (head depends only on warp), so the full-mask warp shuffles in
+     * phase A stay legal. base_q is computed inside the guard so tail warps never touch qkv. */
+    if ((row < L) && (head < H)) {
     const int64_t base_q = static_cast<int64_t>(row) * (3 * H * kHeadDim) + static_cast<int64_t>(head) * kHeadDim;
 
     const float p0 = pos[row * 3 + 0];
     const float p1 = pos[row * 3 + 1];
     const float p2 = pos[row * 3 + 2];
 
-    /* Precomputed FP32 inv_freq[128] = 1/pow(theta, 2k/256) uploaded once by create() into
-     * d_inv_freq (host-computed, 0 B stack on sm_80/sm_120). Never cast to BF16:
-     * IMAGE_POSITION_OFFSET=65536 angles MUST stay FP32-precise. */
-    __shared__ float s_inv[128];
-    if (tid < 128) s_inv[tid] = inv_freq[tid];
-    __syncthreads();
-    if (head >= H) return;
-
-    /* Each lane owns frequency indices idx = lane + rep*32 (rep 0..3 covers 0..127 exactly —
-     * NO out-of-bounds at k=127). Load ALL 8 Q/K elements first (q_lo[r]=q[idx], q_hi[r]=q[idx+128],
-     * same for K), warp-reduce the full 256 Q sum-of-squares SEPARATELY from K, then rotate each
-     * split-half pair (lo, hi). 0 B stack on sm_80/sm_120. */
-    float q_lo[4], q_hi[4], k_lo[4], k_hi[4];
+    /* PHASE A (no trig): each lane owns frequency indices idx = lane + rep*32 (rep 0..3 covers
+     * 0..127 exactly — NO out-of-bounds at k=127). Load ALL 8 Q/K elements, warp-reduce the
+     * full 256 Q sum-of-squares SEPARATELY from K, then derive the RMSNorm inverses. All values
+     * are pure scalar registers (never local arrays). */
     float sq_q = 0.0f, sq_k = 0.0f;
     #pragma unroll
     for (int32_t rep = 0; rep < 4; ++rep) {
         const int32_t idx = lane + rep * 32; /* 0..127 */
-        uint16_t uq_lo, uq_hi, uk_lo, uk_hi;
-        memcpy(&uq_lo, qkv + base_q + idx, 2);
-        memcpy(&uq_hi, qkv + base_q + idx + kHeadDim / 2, 2);
-        memcpy(&uk_lo, qkv + base_q + H * kHeadDim + idx, 2);
-        memcpy(&uk_hi, qkv + base_q + H * kHeadDim + idx + kHeadDim / 2, 2);
-        q_lo[rep] = ido_u16_to_f(uq_lo); q_hi[rep] = ido_u16_to_f(uq_hi);
-        k_lo[rep] = ido_u16_to_f(uk_lo); k_hi[rep] = ido_u16_to_f(uk_hi);
-        sq_q += q_lo[rep] * q_lo[rep] + q_hi[rep] * q_hi[rep];
-        sq_k += k_lo[rep] * k_lo[rep] + k_hi[rep] * k_hi[rep];
+        const float aq = ido_ld_bf16(qkv + base_q + idx);
+        const float bq = ido_ld_bf16(qkv + base_q + idx + kHeadDim / 2);
+        const float ak = ido_ld_bf16(qkv + base_q + H * kHeadDim + idx);
+        const float bk = ido_ld_bf16(qkv + base_q + H * kHeadDim + idx + kHeadDim / 2);
+        sq_q += aq * aq + bq * bq;
+        sq_k += ak * ak + bk * bk;
     }
     for (int32_t off = 16; off > 0; off >>= 1) {
         sq_q += __shfl_xor_sync(0xffffffffu, sq_q, off);
@@ -329,32 +396,43 @@ __global__ static void ido_qknorm_mrope_kernel(
     const float invq = rsqrtf(sq_q / static_cast<float>(kHeadDim) + eps);
     const float invk = rsqrtf(sq_k / static_cast<float>(kHeadDim) + eps);
 
-    #pragma unroll
-    for (int32_t rep = 0; rep < 4; ++rep) {
+    /* PHASE B: fused normalize + weight + interleaved 3D MRoPE + rotate + store in ONE loop with
+     * a RUNTIME-OPAQUE trip count (asm barrier). This mirrors ido_sinusoidal_kernel's exact
+     * profile — a real loop whose body calls the inlined cosf/sinf slow paths and stores results
+     * straight to GLOBAL memory, with ZERO shared arrays and ZERO __syncthreads barriers — so
+     * ptxas register-promotes the slow-path i2opi local depot to a 0 B stack frame on
+     * sm_80/sm_86/sm_89/sm_120 (a fixed trip count would be unrolled into overlapping stagings,
+     * and shared/barrier context blocks promotion entirely). inv_freq[128] is read DIRECTLY from
+     * the device-resident FP32 buffer (L1/L2-cached, identical bits to the old s_inv staging):
+     * IMAGE_POSITION_OFFSET=65536 angles MUST stay FP32-precise and are never cast to BF16. */
+    int32_t nrep = 4;
+    asm volatile("" : "+r"(nrep)); /* opaque trip count — defeats ptxas unrolling of phase B */
+    #pragma unroll 1
+    for (int32_t rep = 0; rep < nrep; ++rep) {
         const int32_t idx = lane + rep * 32; /* frequency index 0..127 */
-        float ql = q_lo[rep] * invq, qh = q_hi[rep] * invq;
-        float kl = k_lo[rep] * invk, kh = k_hi[rep] * invk;
+        float ql = ido_ld_bf16(qkv + base_q + idx) * invq;
+        float qh = ido_ld_bf16(qkv + base_q + idx + kHeadDim / 2) * invq;
+        float kl = ido_ld_bf16(qkv + base_q + H * kHeadDim + idx) * invk;
+        float kh = ido_ld_bf16(qkv + base_q + H * kHeadDim + idx + kHeadDim / 2) * invk;
         if (wq != nullptr) { ql *= __bfloat162float(wq[idx]); qh *= __bfloat162float(wq[idx + kHeadDim / 2]); }
         if (wk != nullptr) { kl *= __bfloat162float(wk[idx]); kh *= __bfloat162float(wk[idx + kHeadDim / 2]); }
         /* Interleave rule mrope_section=(24,20,20): H freqs occupy idx<60 && idx%3==1,
          * W freqs occupy idx<60 && idx%3==2; every other idx keeps the T axis. */
         const int32_t m = idx % 3;
         const float pax = (idx < 60 && m == 1) ? p1 : ((idx < 60 && m == 2) ? p2 : p0);
-        const float ang = pax * s_inv[idx];
+        const float ang = pax * inv_freq[idx];
         const float c = cosf(ang), s = sinf(ang);
         /* Split-half pair (x[idx], x[idx+128]): out[idx]=x[idx]*c-x[idx+128]*s;
          * out[idx+128]=x[idx+128]*c+x[idx]*s. */
-        const float qln = ql * c - qh * s;
-        const float qhn = qh * c + ql * s;
-        const float kln = kl * c - kh * s;
-        const float khn = kh * c + kl * s;
-        const uint16_t oql = ido_f_to_u16(qln), oqh = ido_f_to_u16(qhn);
-        const uint16_t okl = ido_f_to_u16(kln), okh = ido_f_to_u16(khn);
-        memcpy(qkv + base_q + idx, &oql, 2);
-        memcpy(qkv + base_q + idx + kHeadDim / 2, &oqh, 2);
-        memcpy(qkv + base_q + H * kHeadDim + idx, &okl, 2);
-        memcpy(qkv + base_q + H * kHeadDim + idx + kHeadDim / 2, &okh, 2);
+        const float qlt = ql, qht = qh, klt = kl, kht = kh;
+        ql = qlt * c - qht * s; qh = qht * c + qlt * s;
+        kl = klt * c - kht * s; kh = kht * c + klt * s;
+        ido_st_bf16(qkv + base_q + idx, ql);
+        ido_st_bf16(qkv + base_q + idx + kHeadDim / 2, qh);
+        ido_st_bf16(qkv + base_q + H * kHeadDim + idx, kl);
+        ido_st_bf16(qkv + base_q + H * kHeadDim + idx + kHeadDim / 2, kh);
     }
+    } /* end single-exit guard: (row < L) && (head < H) */
 }
 
 /* (f) Pure-PTX BF16 m16n8k16 Split-D FlashAttention-2 for D=256, full bidirectional attention.
@@ -579,6 +657,289 @@ __global__ static void ido_fa2_d256_kernel(
     }
 }
 
+/* (f2) Speed-of-Light D=256 Pure-PTX BF16 Warp-Split-Q FlashAttention-2 (Br=64 x Bc=32).
+ * Grid: ((L+63)/64, H); block: 128 threads = 4 warps. Warp w owns 16 DISTINCT Q rows
+ * [blockIdx.x*64 + w*16, +16) across ALL D=256 output columns: zero s_s score staging,
+ * 100% in-register online softmax, zero redundant QK MMAs / duplicate exp2f, and 4x less
+ * KV DRAM traffic than the Br=16 legacy. Static SMEM is EXACTLY 48 KiB: s_q[64][256]
+ * (32 KiB) + s_kv[32][256] (16 KiB, K then V), both XOR-swizzled so every ldmatrix.x4 /
+ * ldmatrix.x4.trans hits zero bank conflicts. V(kt) cp.async overlaps tile kt's in-register
+ * softmax + O rescale; K(kt+1) is prefetched at the end of each iteration. Arbitrary
+ * non-multiple-of-32 L is tail-masked to -1e30f; only the final global store is row-guarded
+ * (single-exit control flow through every __syncthreads()/cp.async/ldmatrix). */
+__global__ static void __launch_bounds__(128, 2) ido_fa2_d256_sol_kernel(
+    const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* __restrict__ out,
+    int32_t L, int32_t H)
+{
+    constexpr int32_t Br = 64;   /* query rows per CTA (4 warps x 16 distinct rows) */
+    constexpr int32_t Bc = 32;   /* key/value rows per tile */
+    const int32_t head  = blockIdx.y;
+    const int32_t tid   = threadIdx.x;
+    const int32_t warp  = tid >> 5;      /* 0..3 */
+    const int32_t lane  = tid & 31;
+    const int32_t g     = lane >> 2;        /* 0..7 */
+    const int32_t t     = (lane & 3) << 1;  /* 0,2,4,6 */
+
+    const int32_t Hdim = H * kHeadDim;
+    const int32_t stride_qkv = 3 * Hdim;
+    const int32_t q_row0 = blockIdx.x * Br + warp * 16;
+    const float scale_log2 = 0.0625f * 1.4426950408889634f; /* (1/sqrt(256)) * log2(e) */
+
+    __shared__ __align__(16) __nv_bfloat16 s_q[Br][kHeadDim];   /* 32 KiB XOR-swizzled */
+    __shared__ __align__(16) __nv_bfloat16 s_kv[Bc][kHeadDim];  /* 16 KiB XOR-swizzled (K then V) */
+
+    /* Stage Q[64,256] and K(0)[32,256] via cp.async.cg.L2::128B (pred==0 zero-fills dst). */
+    for (int i = tid; i < (Br * kHeadDim) / 8; i += 128) {
+        const int r = i >> 5;                 /* row within the tile */
+        const int c8 = i & 31;                /* 16-byte chunk index */
+        const int gr = blockIdx.x * Br + r;
+        const int pred = (gr < L);
+        const __nv_bfloat16* src = pred ? (qkv + static_cast<int64_t>(gr) * stride_qkv + head * kHeadDim + (c8 << 3)) : qkv;
+        ido_cp_async_cg_16_pred(&s_q[r][(ido_swz_c8(r, c8)) << 3], src, pred);
+    }
+    for (int i = tid; i < (Bc * kHeadDim) / 8; i += 128) {
+        const int r = i >> 5;
+        const int c8 = i & 31;
+        const int pred = (r < L);             /* kt == 0 -> gr == r */
+        const __nv_bfloat16* src = pred ? (qkv + static_cast<int64_t>(r) * stride_qkv + head * kHeadDim + Hdim + (c8 << 3)) : qkv;
+        ido_cp_async_cg_16_pred(&s_kv[r][(ido_swz_c8(r, c8)) << 3], src, pred);
+    }
+    ido_cp_async_commit();
+    ido_cp_async_wait0();
+    __syncthreads();
+
+    /* O accumulator [16, 256] per warp: ALL 32 n8 tiles x 4 floats live in registers. */
+    float o_reg[32][4];
+    #pragma unroll
+    for (int od = 0; od < 32; ++od) { o_reg[od][0] = 0.f; o_reg[od][1] = 0.f; o_reg[od][2] = 0.f; o_reg[od][3] = 0.f; }
+    float m0 = -1e30f, m1 = -1e30f;   /* online softmax max, split per mma row group (g / g+8) */
+    float l0 = 0.0f, l1 = 0.0f;       /* online softmax sum */
+
+    const int32_t num_ktiles = (L + Bc - 1) / Bc;
+    for (int32_t kt = 0; kt < num_ktiles; ++kt) {
+        const int32_t k_row0 = kt * Bc;
+
+        /* Step A: QK^T — every warp computes ALL FOUR n8 tiles of the 32-col score tile for its
+         * own 16 Q rows, fully in-register (zero s_s staging, zero redundant MMAs). */
+        float s_reg[4][4];
+        #pragma unroll
+        for (int jb = 0; jb < 4; ++jb) { s_reg[jb][0] = 0.f; s_reg[jb][1] = 0.f; s_reg[jb][2] = 0.f; s_reg[jb][3] = 0.f; }
+        #pragma unroll
+        for (int kd = 0; kd < 16; ++kd) {   /* 16 k16-chunks over D=256 */
+            uint32_t qa[4];                 /* Q[16,16] A fragment via ONE ldmatrix.x4 */
+            {
+                const int mr = lane & 15;
+                const int mc8 = kd * 2 + (lane >> 4);
+                const int qr = warp * 16 + mr;
+                ido_ldmatrix_x4(qa, &s_q[qr][(ido_swz_c8(qr, mc8)) << 3]);
+            }
+            #pragma unroll
+            for (int jb = 0; jb < 2; ++jb) {   /* two pairs of n8 tiles = four n8 tiles total */
+                uint32_t kb[4];               /* K[16,16] B fragments via ONE ldmatrix.x4 */
+                {
+                    const int kr = jb * 16 + (lane & 7) + ((lane & 16) ? 8 : 0);
+                    const int kc8 = kd * 2 + ((lane >> 3) & 1);
+                    ido_ldmatrix_x4(kb, &s_kv[kr][(ido_swz_c8(kr, kc8)) << 3]);
+                }
+                float d0 = s_reg[jb * 2][0], d1 = s_reg[jb * 2][1], d2 = s_reg[jb * 2][2], d3 = s_reg[jb * 2][3];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                    : "r"(qa[0]), "r"(qa[1]), "r"(qa[2]), "r"(qa[3]),
+                      "r"(kb[0]), "r"(kb[1]),
+                      "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+#endif
+                s_reg[jb * 2][0] = d0; s_reg[jb * 2][1] = d1; s_reg[jb * 2][2] = d2; s_reg[jb * 2][3] = d3;
+                d0 = s_reg[jb * 2 + 1][0]; d1 = s_reg[jb * 2 + 1][1]; d2 = s_reg[jb * 2 + 1][2]; d3 = s_reg[jb * 2 + 1][3];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                    : "r"(qa[0]), "r"(qa[1]), "r"(qa[2]), "r"(qa[3]),
+                      "r"(kb[2]), "r"(kb[3]),
+                      "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+#endif
+                s_reg[jb * 2 + 1][0] = d0; s_reg[jb * 2 + 1][1] = d1; s_reg[jb * 2 + 1][2] = d2; s_reg[jb * 2 + 1][3] = d3;
+            }
+        }
+
+        /* Step B: all warps done reading K(kt) from s_kv before V(kt) overwrites it. */
+        __syncthreads();
+
+        /* Step C: OVERLAPPED V PREFETCH — issue V(kt) cp.async + commit immediately before the
+         * in-register softmax so the transfer runs concurrently with Step D. */
+        for (int i = tid; i < (Bc * kHeadDim) / 8; i += 128) {
+            const int r = i >> 5;
+            const int c8 = i & 31;
+            const int gr = k_row0 + r;
+            const int pred = (gr < L);
+            const __nv_bfloat16* src = pred ? (qkv + static_cast<int64_t>(gr) * stride_qkv + head * kHeadDim + 2 * Hdim + (c8 << 3)) : qkv;
+            ido_cp_async_cg_16_pred(&s_kv[r][(ido_swz_c8(r, c8)) << 3], src, pred);
+        }
+        ido_cp_async_commit();
+
+        /* Step D: 100% IN-REGISTER ONLINE SOFTMAX + O RESCALE (concurrent with V(kt) cp.async). */
+        #pragma unroll
+        for (int jb = 0; jb < 4; ++jb) {
+            const int32_t col_a = k_row0 + jb * 8 + t;   /* key col for elements [0]/[2] */
+            const int32_t col_b = col_a + 1;             /* key col for elements [1]/[3] */
+            s_reg[jb][0] *= scale_log2; s_reg[jb][1] *= scale_log2;
+            s_reg[jb][2] *= scale_log2; s_reg[jb][3] *= scale_log2;
+            if (col_a >= L) { s_reg[jb][0] = -1e30f; s_reg[jb][2] = -1e30f; }
+            if (col_b >= L) { s_reg[jb][1] = -1e30f; s_reg[jb][3] = -1e30f; }
+        }
+        float rm0 = -1e30f, rm1 = -1e30f;
+        #pragma unroll
+        for (int jb = 0; jb < 4; ++jb) {
+            rm0 = fmaxf(rm0, fmaxf(s_reg[jb][0], s_reg[jb][1]));
+            rm1 = fmaxf(rm1, fmaxf(s_reg[jb][2], s_reg[jb][3]));
+        }
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+        const float m0_new = fmaxf(m0, rm0);
+        const float m1_new = fmaxf(m1, rm1);
+        const float a0 = (kt > 0) ? exp2f(m0 - m0_new) : 0.0f;
+        const float a1 = (kt > 0) ? exp2f(m1 - m1_new) : 0.0f;
+        m0 = m0_new; m1 = m1_new;
+        if (kt > 0) {   /* rescale the running O accumulator by the softmax correction */
+            #pragma unroll
+            for (int od = 0; od < 32; ++od) {
+                o_reg[od][0] *= a0; o_reg[od][1] *= a0;
+                o_reg[od][2] *= a1; o_reg[od][3] *= a1;
+            }
+        }
+        /* P = exp2f(s - m) ONLY for in-bounds cols; accumulate row sums and pack directly into
+         * m16n8k16 A fragments. kc=0 uses n8 tiles j0=0,j1=1; kc=1 uses j0=2,j1=3. */
+        uint32_t p_reg[2][4];
+        float ps0 = 0.0f, ps1 = 0.0f;
+        #pragma unroll
+        for (int kc = 0; kc < 2; ++kc) {
+            const int j0 = kc * 2, j1 = kc * 2 + 1;
+            const int32_t ca0 = k_row0 + j0 * 8 + t;   /* == kc*16 + t */
+            const int32_t ca1 = k_row0 + j1 * 8 + t;   /* == kc*16 + 8 + t */
+            const float p00 = (ca0     < L) ? exp2f(s_reg[j0][0] - m0) : 0.0f;
+            const float p01 = (ca0 + 1 < L) ? exp2f(s_reg[j0][1] - m0) : 0.0f;
+            const float p10 = (ca0     < L) ? exp2f(s_reg[j0][2] - m1) : 0.0f;
+            const float p11 = (ca0 + 1 < L) ? exp2f(s_reg[j0][3] - m1) : 0.0f;
+            const float q00 = (ca1     < L) ? exp2f(s_reg[j1][0] - m0) : 0.0f;
+            const float q01 = (ca1 + 1 < L) ? exp2f(s_reg[j1][1] - m0) : 0.0f;
+            const float q10 = (ca1     < L) ? exp2f(s_reg[j1][2] - m1) : 0.0f;
+            const float q11 = (ca1 + 1 < L) ? exp2f(s_reg[j1][3] - m1) : 0.0f;
+            __nv_bfloat162 h;
+            h = __floats2bfloat162_rn(p00, p01); memcpy(&p_reg[kc][0], &h, 4);
+            h = __floats2bfloat162_rn(p10, p11); memcpy(&p_reg[kc][1], &h, 4);
+            h = __floats2bfloat162_rn(q00, q01); memcpy(&p_reg[kc][2], &h, 4);
+            h = __floats2bfloat162_rn(q10, q11); memcpy(&p_reg[kc][3], &h, 4);
+            ps0 += (p00 + p01) + (q00 + q01);
+            ps1 += (p10 + p11) + (q10 + q11);
+        }
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
+        l0 = l0 * a0 + ps0;
+        l1 = l1 * a1 + ps1;
+
+        /* Step E: V(kt) is now resident in s_kv. */
+        ido_cp_async_wait0();
+        __syncthreads();
+
+        /* Step F: PV — O[Br,256] += P[Br,Bc] @ V[Bc,256]; ALL 32 n8 tiles per warp via ONE
+         * ldmatrix.x4.trans per pair of n8 tiles (transposed B fragments). */
+        #pragma unroll
+        for (int kc = 0; kc < 2; ++kc) {          /* two k16-chunks of Bc=32 */
+            #pragma unroll
+            for (int od2 = 0; od2 < 16; ++od2) {   /* 16 pairs of n8 tiles = 32 n8 tiles */
+                uint32_t vb[4];
+                {
+                    const int vr = kc * 16 + (lane & 15);
+                    const int vc8 = od2 * 2 + (lane >> 4);
+                    ido_ldmatrix_x4_trans(vb, &s_kv[vr][(ido_swz_c8(vr, vc8)) << 3]);
+                }
+                float d0 = o_reg[od2 * 2][0], d1 = o_reg[od2 * 2][1], d2 = o_reg[od2 * 2][2], d3 = o_reg[od2 * 2][3];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                    : "r"(p_reg[kc][0]), "r"(p_reg[kc][1]), "r"(p_reg[kc][2]), "r"(p_reg[kc][3]),
+                      "r"(vb[0]), "r"(vb[1]),
+                      "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+#endif
+                o_reg[od2 * 2][0] = d0; o_reg[od2 * 2][1] = d1; o_reg[od2 * 2][2] = d2; o_reg[od2 * 2][3] = d3;
+                d0 = o_reg[od2 * 2 + 1][0]; d1 = o_reg[od2 * 2 + 1][1]; d2 = o_reg[od2 * 2 + 1][2]; d3 = o_reg[od2 * 2 + 1][3];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                    : "r"(p_reg[kc][0]), "r"(p_reg[kc][1]), "r"(p_reg[kc][2]), "r"(p_reg[kc][3]),
+                      "r"(vb[2]), "r"(vb[3]),
+                      "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+#endif
+                o_reg[od2 * 2 + 1][0] = d0; o_reg[od2 * 2 + 1][1] = d1; o_reg[od2 * 2 + 1][2] = d2; o_reg[od2 * 2 + 1][3] = d3;
+            }
+        }
+
+        /* Step G: all warps done reading V(kt); prefetch K(kt+1) into s_kv. */
+        __syncthreads();
+        if (kt + 1 < num_ktiles) {
+            for (int i = tid; i < (Bc * kHeadDim) / 8; i += 128) {
+                const int r = i >> 5;
+                const int c8 = i & 31;
+                const int gr = (kt + 1) * Bc + r;
+                const int pred = (gr < L);
+                const __nv_bfloat16* src = pred ? (qkv + static_cast<int64_t>(gr) * stride_qkv + head * kHeadDim + Hdim + (c8 << 3)) : qkv;
+                ido_cp_async_cg_16_pred(&s_kv[r][(ido_swz_c8(r, c8)) << 3], src, pred);
+            }
+            ido_cp_async_commit();
+            ido_cp_async_wait0();
+            __syncthreads();
+        }
+    }
+    /* Epilogue: normalize O / l and store ALL 32 n8 tiles as coalesced 4-byte BF16x2 at the
+     * head's columns. Only the final global store is row-guarded (single-exit flow above). */
+    const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    #pragma unroll
+    for (int od = 0; od < 32; ++od) {
+        const int vc = od * 8 + t;   /* accumulator column within each n8 tile is t (+1) */
+        const int32_t r0 = q_row0 + g;
+        const int32_t r1 = q_row0 + g + 8;
+        if (r0 < L) {
+            const int64_t off = static_cast<int64_t>(r0) * Hdim + head * kHeadDim + vc;
+            __nv_bfloat162 h = __floats2bfloat162_rn(o_reg[od][0] * inv_l0, o_reg[od][1] * inv_l0);
+            uint32_t pk; memcpy(&pk, &h, 4);
+            *reinterpret_cast<uint32_t*>(out + off) = pk;
+        }
+        if (r1 < L) {
+            const int64_t off = static_cast<int64_t>(r1) * Hdim + head * kHeadDim + vc;
+            __nv_bfloat162 h = __floats2bfloat162_rn(o_reg[od][2] * inv_l1, o_reg[od][3] * inv_l1);
+            uint32_t pk; memcpy(&pk, &h, 4);
+            *reinterpret_cast<uint32_t*>(out + off) = pk;
+        }
+    }
+}
+
+/* Per-device one-time SMEM carveout: request the max shared-memory carveout so sm_120 hosts
+ * 2 CTAs/SM of the 48 KiB-static SoL FA2 kernel (96 KiB <= 100 KiB per SM). */
+static std::atomic<int> g_ido_fa2_carveout[16];
+
+static void ido_ensure_fa2_sol_carveout() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return;
+    int expected = 0;
+    if (!g_ido_fa2_carveout[dev].compare_exchange_strong(expected, 1)) return; /* one-time */
+    (void)cudaFuncSetAttribute(ido_fa2_d256_sol_kernel,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
+}
+
 /* (g) Scalar FP32 reference attention kernel (FDIT_IDEO46_ATTN_REF=1 parity escape hatch). */
 __global__ static void ido_fa2_ref_kernel(
     const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* __restrict__ out,
@@ -713,6 +1074,12 @@ struct fdit_ideogram46 {
     int32_t ref_grid_h = 0, ref_grid_w = 0, num_ref_images = 0;
     std::vector<int32_t> ref_grid_offs;
 
+    /* d_pos / d_idx geometry cache across Euler steps: rebuilt/uploaded ONLY when geometry or
+     * conditioning changes (set_conditioning invalidates by resetting cached_grid_h to -1). */
+    int32_t cached_grid_h = -1, cached_grid_w = -1;
+    int32_t cached_cond_len = -1, cached_num_txt = -1, cached_ref_count = -1;
+    size_t cached_pos_cap = 0, cached_idx_cap = 0;
+
     cublasLtHandle_t lt = nullptr;
     void* lt_ws = nullptr;
 
@@ -782,8 +1149,9 @@ static void ido_madvise_dontneed_range(const void* mmap_base, uint64_t lo, uint6
 int32_t ido_int8_gemm_chunked(fdit_ideogram46* e, const void* x_bf16, const IdoLinear& w, void* out,
                               int32_t M, cudaStream_t s) {
     if (w.dev_w == nullptr || w.N <= 0 || w.K <= 0) return FDIT_IDO46_ERR_FORMAT;
-    for (int32_t m0 = 0; m0 < M; m0 += kMChunk) {
-        const int32_t mc = std::min(kMChunk, M - m0);
+    const int32_t mchunk = ido_mchunk();
+    for (int32_t m0 = 0; m0 < M; m0 += mchunk) {
+        const int32_t mc = std::min(mchunk, M - m0);
         const __nv_bfloat16* xp = static_cast<const __nv_bfloat16*>(x_bf16) + static_cast<size_t>(m0) * w.K;
         __nv_bfloat16* op = static_cast<__nv_bfloat16*>(out) + static_cast<size_t>(m0) * w.N;
         if (ido_ensure(&e->d_xq_i8, &e->xq_cap, static_cast<size_t>(mc) * w.K) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
@@ -882,6 +1250,8 @@ int32_t ido_bias_add(fdit_ideogram46* e, IdoLinear& l, void* out, int32_t M, cud
 
 struct IdoLoader {
     fdit_ideogram46* e = nullptr;
+    cudaStream_t stream = nullptr; /* temporary zero-copy loader stream (synced ONCE before
+                                    * MADV_DONTNEED + close_file in fdit_ideogram46_create) */
 
     const fdit::StTensorInfo* find(const std::vector<const char*>& keys) const {
         for (const char* k : keys) {
@@ -895,24 +1265,33 @@ struct IdoLoader {
         size_t m = 1; for (int64_t v : ti.shape) m *= static_cast<size_t>(v); return m;
     }
 
-    /* Load BF16/F32 weight tensor -> resident BF16 dev_w. */
+    /* Load BF16/F32 weight tensor -> resident BF16 dev_w. Resident BF16 weights upload
+     * ZERO-COPY: the mmap bytes are already in BF16 layout, so cudaMemcpyAsync streams them
+     * straight from mmap_file.data + data_base_off + wti->begin on the loader stream (no scalar
+     * byte-by-byte host vector copy loop). F32/F16 keep the host conversion path. */
     int32_t load_bf16(const char* key, IdoLinear& lin, int32_t want_bias = 0) {
         const fdit::StTensorInfo* wti = find({key});
         if (wti == nullptr) return FDIT_IDO46_ERR_FORMAT;
         const size_t n = numel(*wti);
         const uint8_t* base = e->mmap_file.data + e->data_base_off;
-        std::vector<__nv_bfloat16> host(n);
         const uint8_t* p = base + wti->begin;
         if (wti->dtype == "BF16") {
-            for (size_t i = 0; i < n; ++i) { uint16_t u; memcpy(&u, p + i * 2, 2); host[i] = *reinterpret_cast<__nv_bfloat16*>(&u); }
-        } else if (wti->dtype == "F32") {
-            for (size_t i = 0; i < n; ++i) { float f; memcpy(&f, p + i * 4, 4); host[i] = __float2bfloat16_rn(f); }
-        } else if (wti->dtype == "F16") {
-            for (size_t i = 0; i < n; ++i) { uint16_t u; memcpy(&u, p + i * 2, 2); host[i] = __float2bfloat16_rn(static_cast<float>(*reinterpret_cast<const __half*>(&u))); }
+            if (lin.dev_w == nullptr) {
+                if (cudaMalloc(&lin.dev_w, n * sizeof(__nv_bfloat16)) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
+            }
+            if (cudaMemcpyAsync(lin.dev_w, p, n * sizeof(__nv_bfloat16),
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
         } else {
-            return FDIT_IDO46_ERR_FORMAT;
+            std::vector<__nv_bfloat16> host(n);
+            if (wti->dtype == "F32") {
+                for (size_t i = 0; i < n; ++i) { float f; memcpy(&f, p + i * 4, 4); host[i] = __float2bfloat16_rn(f); }
+            } else if (wti->dtype == "F16") {
+                for (size_t i = 0; i < n; ++i) { uint16_t u; memcpy(&u, p + i * 2, 2); host[i] = __float2bfloat16_rn(static_cast<float>(*reinterpret_cast<const __half*>(&u))); }
+            } else {
+                return FDIT_IDO46_ERR_FORMAT;
+            }
+            if (ido_alloc_copy(&lin.dev_w, host.data(), n * sizeof(__nv_bfloat16)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_CUDA;
         }
-        if (ido_alloc_copy(&lin.dev_w, host.data(), n * sizeof(__nv_bfloat16)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_CUDA;
         lin.N = static_cast<int32_t>(wti->shape.empty() ? 1 : wti->shape[0]);
         lin.K = static_cast<int32_t>(wti->shape.size() > 1 ? wti->shape[1] : 1);
         lin.fmt = 0; lin.convrot = 0;
@@ -948,11 +1327,16 @@ struct IdoLoader {
         if (sc != nullptr && wti->dtype == "I8" && sc->dtype == "F32") {
             const size_t scn = numel(*sc);
             if (static_cast<size_t>(wti->end - wti->begin) != n) return FDIT_IDO46_ERR_FORMAT; /* I8: 1 B/param */
-            if (ido_alloc_copy(&lin.dev_w, base + wti->begin, n) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_CUDA;
-            /* weight_scale [N, 1] F32 -> flatten to [N]. */
+            /* Zero-copy fast bulk INT8 upload straight from the mmap on the loader stream. */
+            if (lin.dev_w == nullptr) {
+                if (cudaMalloc(&lin.dev_w, n) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
+            }
+            if (cudaMemcpyAsync(lin.dev_w, base + wti->begin, n,
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
+            /* weight_scale [N, 1] F32 -> flatten to [N] (bulk memcpy: F32 bytes are the scale bits). */
             std::vector<float> scales(scn);
             const uint8_t* sp = base + sc->begin;
-            for (size_t i = 0; i < scn; ++i) memcpy(&scales[i], sp + i * 4, 4);
+            memcpy(scales.data(), sp, scn * sizeof(float));
             if (ido_alloc_copy(&lin.dev_scale, scales.data(), scn * sizeof(float)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_CUDA;
             lin.N = static_cast<int32_t>(wti->shape[0]);
             lin.K = static_cast<int32_t>(wti->shape.size() > 1 ? wti->shape[1] : 1);
@@ -1002,12 +1386,15 @@ int32_t ido_free_all(fdit_ideogram46* e) {
     return (err == cudaSuccess) ? FDIT_IDO46_OK : FDIT_IDO46_ERR_CUDA;
 }
 
-/* Forward implementation over the packed sequence. */
+/* Forward implementation over the packed sequence. sync_after=true synchronizes the stream
+ * before returning (fdit_ideogram46_forward_f32); sync_after=false defers the sync to the caller
+ * (fdit_ideogram46_sample_f32 synchronizes ONCE after all Euler steps). */
 int32_t ido_forward_impl(fdit_ideogram46* e, const float* dev_zimg, int32_t grid_h, int32_t grid_w,
-                         float t_val, float* dev_vout, cudaStream_t s) {
+                         float t_val, float* dev_vout, cudaStream_t s, bool sync_after) {
     const int32_t num_img = grid_h * grid_w;
     const int32_t L = e->cond_len + num_img;
     const int32_t D8 = kDim / 8;      /* 576 */
+    const int32_t mchunk = ido_mchunk();
 
     if (ido_ensure(&e->d_seq, &e->seq_cap, static_cast<size_t>(L) * kDim * sizeof(__nv_bfloat16)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
     if (ido_ensure(&e->d_tmp, &e->tmp_cap, static_cast<size_t>(L) * kDim * sizeof(__nv_bfloat16)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
@@ -1023,36 +1410,47 @@ int32_t ido_forward_impl(fdit_ideogram46* e, const float* dev_zimg, int32_t grid
     if (ido_ensure(&e->d_fin, &e->fin_cap, static_cast<size_t>(num_img) * kDim * sizeof(__nv_bfloat16)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
     if (ido_ensure(&e->d_finb, &e->finb_cap, static_cast<size_t>(num_img) * kInCh * sizeof(__nv_bfloat16)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
 
-    /* 1) Positions + indicator indices (host-built, blocking H2D with explicit sizeof). */
-    std::vector<float> pos(static_cast<size_t>(L) * 3, 0.0f);
-    std::vector<int32_t> img_idx(static_cast<size_t>(L), 0), ref_idx(static_cast<size_t>(L), 0);
-    for (int32_t i = 0; i < e->num_txt; ++i) { pos[i*3+0] = (float)i; pos[i*3+1] = (float)i; pos[i*3+2] = (float)i; }
-    {
-        /* Reference tokens: anchored at num_txt, each ref advances next_start by 1+max(gh,gw),
-         * shifted so min == num_txt. Grids and shifted offsets were recorded explicitly by
-         * set_conditioning (ref_grid_h/w + num_ref_images). */
-        int32_t r = e->num_txt;
-        for (size_t gi = 0; gi < e->ref_grid_offs.size(); ++gi) {
-            const int32_t off = e->ref_grid_offs[gi];
-            const int32_t n = e->ref_grid_h * e->ref_grid_w;
-            for (int32_t j = 0; j < n; ++j) {
-                const int32_t row = j / e->ref_grid_w, col = j % e->ref_grid_w;
-                pos[r*3+0] = (float)off; pos[r*3+1] = (float)(off + row); pos[r*3+2] = (float)(off + col);
-                ref_idx[r] = 1; img_idx[r] = 0;
-                ++r;
+    /* 1) Positions + indicator indices: cached across Euler steps — rebuilt/uploaded ONLY when
+     * geometry or conditioning changes (cache key includes grid dims, cond_len, num_txt, ref count
+     * AND the device buffer capacities, so any realloc forces a rebuild). */
+    const bool cache_hit = (e->cached_grid_h == grid_h && e->cached_grid_w == grid_w &&
+                            e->cached_cond_len == e->cond_len && e->cached_num_txt == e->num_txt &&
+                            e->cached_ref_count == e->num_ref &&
+                            e->cached_pos_cap == e->pos_cap && e->cached_idx_cap == e->idx_cap);
+    if (!cache_hit) {
+        std::vector<float> pos(static_cast<size_t>(L) * 3, 0.0f);
+        std::vector<int32_t> img_idx(static_cast<size_t>(L), 0), ref_idx(static_cast<size_t>(L), 0);
+        for (int32_t i = 0; i < e->num_txt; ++i) { pos[i*3+0] = (float)i; pos[i*3+1] = (float)i; pos[i*3+2] = (float)i; }
+        {
+            /* Reference tokens: anchored at num_txt, each ref advances next_start by 1+max(gh,gw),
+             * shifted so min == num_txt. Grids and shifted offsets were recorded explicitly by
+             * set_conditioning (ref_grid_h/w + num_ref_images). */
+            int32_t r = e->num_txt;
+            for (size_t gi = 0; gi < e->ref_grid_offs.size(); ++gi) {
+                const int32_t off = e->ref_grid_offs[gi];
+                const int32_t n = e->ref_grid_h * e->ref_grid_w;
+                for (int32_t j = 0; j < n; ++j) {
+                    const int32_t row = j / e->ref_grid_w, col = j % e->ref_grid_w;
+                    pos[r*3+0] = (float)off; pos[r*3+1] = (float)(off + row); pos[r*3+2] = (float)(off + col);
+                    ref_idx[r] = 1; img_idx[r] = 0;
+                    ++r;
+                }
             }
         }
+        for (int32_t i = 0; i < num_img; ++i) {
+            const int32_t row = i / grid_w, col = i % grid_w;
+            pos[(e->cond_len + i)*3+0] = kImgPosOff;
+            pos[(e->cond_len + i)*3+1] = kImgPosOff + (float)row;
+            pos[(e->cond_len + i)*3+2] = kImgPosOff + (float)col;
+            img_idx[e->cond_len + i] = 1; ref_idx[e->cond_len + i] = 0;
+        }
+        if (cudaMemcpy(e->d_pos, pos.data(), static_cast<size_t>(L) * 3 * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
+        if (cudaMemcpy(e->d_idx, img_idx.data(), static_cast<size_t>(L) * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
+        if (cudaMemcpy(static_cast<int32_t*>(e->d_idx) + L, ref_idx.data(), static_cast<size_t>(L) * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
+        e->cached_grid_h = grid_h; e->cached_grid_w = grid_w;
+        e->cached_cond_len = e->cond_len; e->cached_num_txt = e->num_txt; e->cached_ref_count = e->num_ref;
+        e->cached_pos_cap = e->pos_cap; e->cached_idx_cap = e->idx_cap;
     }
-    for (int32_t i = 0; i < num_img; ++i) {
-        const int32_t row = i / grid_w, col = i % grid_w;
-        pos[(e->cond_len + i)*3+0] = kImgPosOff;
-        pos[(e->cond_len + i)*3+1] = kImgPosOff + (float)row;
-        pos[(e->cond_len + i)*3+2] = kImgPosOff + (float)col;
-        img_idx[e->cond_len + i] = 1; ref_idx[e->cond_len + i] = 0;
-    }
-    if (cudaMemcpy(e->d_pos, pos.data(), static_cast<size_t>(L) * 3 * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
-    if (cudaMemcpy(e->d_idx, img_idx.data(), static_cast<size_t>(L) * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
-    if (cudaMemcpy(static_cast<int32_t*>(e->d_idx) + L, ref_idx.data(), static_cast<size_t>(L) * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
 
     /* 2) Image tokens: convert F32 latent -> BF16 staging (d_tmp head), then input_proj(z)
      * [num_img, 128 -> 4608] + bias into seq rows [cond_len, L). */
@@ -1126,6 +1524,11 @@ int32_t ido_forward_impl(fdit_ideogram46* e, const float* dev_zimg, int32_t grid
             if (use_ref) {
                 ido_fa2_ref_kernel<<<dim3(L, kNHeads), 256, 0, s>>>(
                     static_cast<const __nv_bfloat16*>(e->d_qkv), static_cast<__nv_bfloat16*>(e->d_attn), L, kNHeads);
+            } else if (!ido_sol_legacy()) {
+                ido_ensure_fa2_sol_carveout();
+                dim3 sgrid((L + 63) / 64, kNHeads);
+                ido_fa2_d256_sol_kernel<<<sgrid, 128, 0, s>>>(
+                    static_cast<const __nv_bfloat16*>(e->d_qkv), static_cast<__nv_bfloat16*>(e->d_attn), L, kNHeads);
             } else {
                 ido_fa2_d256_kernel<<<grid, 128, 0, s>>>(
                     static_cast<const __nv_bfloat16*>(e->d_qkv), static_cast<__nv_bfloat16*>(e->d_attn), L, kNHeads);
@@ -1147,9 +1550,9 @@ int32_t ido_forward_impl(fdit_ideogram46* e, const float* dev_zimg, int32_t grid
             L, D8, kNormEps);
         if (ido_bf16_gemm(e, e->d_tmp, b.w13, e->d_gu, L, s) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_CUDA;
         {
-            /* Chunked SwiGLU ConvRot quant + w2 GEMM so d_xq_i8/d_xsc stay <= kMChunk-sized. */
-            for (int32_t m0 = 0; m0 < L; m0 += kMChunk) {
-                const int32_t mc = std::min(kMChunk, L - m0);
+            /* Chunked SwiGLU ConvRot quant + w2 GEMM so d_xq_i8/d_xsc stay <= mchunk-sized. */
+            for (int32_t m0 = 0; m0 < L; m0 += mchunk) {
+                const int32_t mc = std::min(mchunk, L - m0);
                 if (ido_ensure(&e->d_xq_i8, &e->xq_cap, static_cast<size_t>(mc) * kMlpH) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
                 if (ido_ensure(&e->d_xsc, &e->xsc_cap, static_cast<size_t>(mc) * sizeof(float)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
                 if (fdit_swiglu_convrot_quant_i8_bf16(
@@ -1199,7 +1602,9 @@ int32_t ido_forward_impl(fdit_ideogram46* e, const float* dev_zimg, int32_t grid
             static_cast<const __nv_bfloat16*>(e->d_finb), dev_vout, n);
     }
 
-    if (cudaStreamSynchronize(s) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
+    if (sync_after) {
+        if (cudaStreamSynchronize(s) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
+    }
     return FDIT_IDO46_OK;
 }
 
@@ -1348,6 +1753,11 @@ FDIT_API int32_t fdit_ideogram46_create(const char* safetensors_path, const Fdit
 
     /* 1) mmap + header parse. */
     if (!e->mmap_file.open_ro(safetensors_path)) { delete e; return FDIT_IDO46_ERR_IO; }
+#ifdef __linux__
+    /* Zero-Copy Fast Bulk Weight Loader: sequential access hint right after mmap so the kernel
+     * readaheads the full 9.3 GiB weight region in one linear sweep. */
+    ::madvise(const_cast<void*>(static_cast<const void*>(e->mmap_file.data)), e->mmap_file.size, MADV_SEQUENTIAL);
+#endif
     if (!fdit::parse_safetensors_header(e->mmap_file.data, e->mmap_file.size, e->data_base_off, e->st_map)) {
         e->mmap_file.close_file(); delete e; return FDIT_IDO46_ERR_FORMAT;
     }
@@ -1356,9 +1766,16 @@ FDIT_API int32_t fdit_ideogram46_create(const char* safetensors_path, const Fdit
     if (cublasLtCreate(&e->lt) != CUBLAS_STATUS_SUCCESS) { e->mmap_file.close_file(); delete e; return FDIT_IDO46_ERR_CUDA; }
     if (cudaMalloc(&e->lt_ws, kLtWsBytes) != cudaSuccess) { cublasLtDestroy(e->lt); e->mmap_file.close_file(); delete e; return FDIT_IDO46_ERR_CUDA; }
 
-    /* 3) Load weights. */
+    /* 3) Load weights on a temporary zero-copy loader stream (synced ONCE before MADV_DONTNEED
+     * + close_file below). */
     IdoLoader ld; ld.e = e;
-    auto FAIL = [&]() -> int32_t { ido_free_all(e); e->mmap_file.close_file(); delete e; return FDIT_IDO46_ERR_FORMAT; };
+    cudaStream_t loader = nullptr;
+    if (cudaStreamCreate(&loader) != cudaSuccess) { ido_free_all(e); e->mmap_file.close_file(); delete e; return FDIT_IDO46_ERR_CUDA; }
+    ld.stream = loader;
+    auto FAIL = [&]() -> int32_t {
+        if (loader != nullptr) { cudaStreamSynchronize(loader); cudaStreamDestroy(loader); loader = nullptr; }
+        ido_free_all(e); e->mmap_file.close_file(); delete e; return FDIT_IDO46_ERR_FORMAT;
+    };
 
     if (ld.load_maybe_quant("input_proj", e->input_proj, 1) != FDIT_IDO46_OK) return FAIL();
     if (ld.load_maybe_quant("ref_latent_proj", e->ref_proj, 1) != FDIT_IDO46_OK) return FAIL();
@@ -1373,7 +1790,8 @@ FDIT_API int32_t fdit_ideogram46_create(const char* safetensors_path, const Fdit
         std::vector<__nv_bfloat16> host(n);
         const uint8_t* p = base + wti->begin;
         if (wti->dtype == "BF16") {
-            for (size_t i = 0; i < n; ++i) { uint16_t u; memcpy(&u, p + i * 2, 2); host[i] = *reinterpret_cast<__nv_bfloat16*>(&u); }
+            /* BF16 bytes are already the host layout: bulk memcpy instead of the scalar loop. */
+            memcpy(host.data(), p, n * sizeof(__nv_bfloat16));
         } else if (wti->dtype == "F32") {
             for (size_t i = 0; i < n; ++i) { float f; memcpy(&f, p + i * 4, 4); host[i] = __float2bfloat16_rn(f); }
         } else return FAIL();
@@ -1420,14 +1838,17 @@ FDIT_API int32_t fdit_ideogram46_create(const char* safetensors_path, const Fdit
                 const size_t n1 = ld.numel(*w1), n3 = ld.numel(*w3);
                 if (static_cast<size_t>(w1->end - w1->begin) != n1 || static_cast<size_t>(w3->end - w3->begin) != n3)
                     return FAIL();
-                std::vector<int8_t> cat(n1 + n3);
-                memcpy(cat.data(), base + w1->begin, n1);
-                memcpy(cat.data() + n1, base + w3->begin, n3);
-                if (ido_alloc_copy(&b.w13.dev_w, cat.data(), cat.size()) != FDIT_IDO46_OK) return FAIL();
+                /* Zero-copy fused w1|w3 INT8 concatenation: two cudaMemcpyAsync calls straight
+                 * from the mmap into ONE device buffer (no 113 MB host cat vector per layer). */
+                if (cudaMalloc(&b.w13.dev_w, n1 + n3) != cudaSuccess) return FAIL();
+                if (cudaMemcpyAsync(b.w13.dev_w, base + w1->begin, n1,
+                                    cudaMemcpyHostToDevice, loader) != cudaSuccess) return FAIL();
+                if (cudaMemcpyAsync(static_cast<int8_t*>(b.w13.dev_w) + n1, base + w3->begin, n3,
+                                    cudaMemcpyHostToDevice, loader) != cudaSuccess) return FAIL();
                 std::vector<float> sc(ld.numel(*s1) + ld.numel(*s3));
                 const size_t c1 = ld.numel(*s1), c3 = ld.numel(*s3);
-                for (size_t i = 0; i < c1; ++i) memcpy(&sc[i], base + s1->begin + i * 4, 4);
-                for (size_t i = 0; i < c3; ++i) memcpy(&sc[c1 + i], base + s3->begin + i * 4, 4);
+                memcpy(sc.data(), base + s1->begin, c1 * sizeof(float));
+                memcpy(sc.data() + c1, base + s3->begin, c3 * sizeof(float));
                 if (ido_alloc_copy(&b.w13.dev_scale, sc.data(), sc.size() * sizeof(float)) != FDIT_IDO46_OK) return FAIL();
                 b.w13.N = static_cast<int32_t>(w1->shape[0] + w3->shape[0]);
                 b.w13.K = static_cast<int32_t>(w1->shape[1]);
@@ -1472,9 +1893,13 @@ FDIT_API int32_t fdit_ideogram46_create(const char* safetensors_path, const Fdit
             return FAIL();
     }
 
-    /* 4) Linux page-cache release of the FULL mmap'd weight region and close the mapping:
-     * every tensor has already been copied to device/host staging, so the pages can be
-     * discarded immediately (llm_cond_proj lives in llm_proj_host, not in the mapping). */
+    /* 4) Sync the zero-copy loader stream ONCE, then Linux page-cache release of the FULL mmap'd
+     * weight region and close the mapping: every tensor has already been copied to device/host
+     * staging, so the pages can be discarded immediately (llm_cond_proj lives in llm_proj_host,
+     * not in the mapping). */
+    const bool loader_sync_ok = (cudaStreamSynchronize(loader) == cudaSuccess);
+    cudaStreamDestroy(loader); loader = nullptr; /* destroy on BOTH success and error paths */
+    if (!loader_sync_ok) return FAIL();
 #ifdef __linux__
     ido_madvise_dontneed_range(e->mmap_file.data, 0, e->mmap_file.size);
 #endif
@@ -1620,6 +2045,9 @@ FDIT_API int32_t fdit_ideogram46_set_conditioning(
     if (e->llm_proj.dev_w != nullptr) { cudaFree(e->llm_proj.dev_w); e->llm_proj.dev_w = nullptr; e->llm_w_cap = 0; }
 
     e->num_txt = num_txt; e->num_ref = num_ref; e->cond_len = cond_len;
+    /* Invalidate the d_pos / d_idx geometry cache: conditioning changed. */
+    e->cached_grid_h = -1; e->cached_grid_w = -1; e->cached_cond_len = -1;
+    e->cached_num_txt = -1; e->cached_ref_count = -1;
     if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
     const auto t1 = std::chrono::steady_clock::now();
     e->cond_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1648,7 +2076,7 @@ FDIT_API int32_t fdit_ideogram46_forward_f32(
                    cudaMemcpyHostToDevice) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
 
     const int32_t rc = ido_forward_impl(e, static_cast<const float*>(e->d_zimg), grid_h, grid_w,
-                                        t, static_cast<float*>(e->d_vout), stream);
+                                        t, static_cast<float*>(e->d_vout), stream, true);
     if (rc == FDIT_IDO46_OK) {
         if (cudaMemcpy(out_v_f32, e->d_vout, static_cast<size_t>(num_img) * kInCh * sizeof(float),
                        cudaMemcpyDeviceToHost) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
@@ -1701,13 +2129,15 @@ FDIT_API int32_t fdit_ideogram46_sample_f32(
         const float t_val = t_steps[static_cast<size_t>(k)];
         const float s_val = t_steps[static_cast<size_t>(k) - 1];
         rc = ido_forward_impl(e, static_cast<const float*>(e->d_zimg), grid_h, grid_w,
-                              t_val, static_cast<float*>(e->d_vout), stream);
+                              t_val, static_cast<float*>(e->d_vout), stream, false);
         if (rc != FDIT_IDO46_OK) return rc;
         const float delta = s_val - t_val;
         ido_euler_step_kernel<<<static_cast<uint32_t>((n + 255) / 256), 256, 0, stream>>>(
             static_cast<float*>(e->d_zimg), static_cast<const float*>(e->d_vout), delta, n);
-        if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
     }
+
+    /* ONE synchronization after all Euler steps (forward_impl no longer syncs per step). */
+    if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
 
     if (cudaMemcpy(out_z_f32, e->d_zimg, static_cast<size_t>(n) * sizeof(float),
                    cudaMemcpyDeviceToHost) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
@@ -1878,9 +2308,16 @@ FDIT_API int32_t fdit_ideogram46_attn_d256_bf16(
     if (qkv_bf16 == nullptr || out_bf16 == nullptr) return FDIT_IDO46_ERR_ARG;
     if (L <= 0 || H <= 0 || H > 65535) return FDIT_IDO46_ERR_ARG;
     if ((reinterpret_cast<uintptr_t>(qkv_bf16) & 15u) != 0u) return FDIT_IDO46_ERR_ARG;
-    dim3 grid((L + 15) / 16, static_cast<uint32_t>(H));
-    ido_fa2_d256_kernel<<<grid, 128, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(qkv_bf16), static_cast<__nv_bfloat16*>(out_bf16), L, H);
+    if (!ido_sol_legacy()) {
+        ido_ensure_fa2_sol_carveout();
+        dim3 sgrid((L + 63) / 64, static_cast<uint32_t>(H));
+        ido_fa2_d256_sol_kernel<<<sgrid, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(qkv_bf16), static_cast<__nv_bfloat16*>(out_bf16), L, H);
+    } else {
+        dim3 grid((L + 15) / 16, static_cast<uint32_t>(H));
+        ido_fa2_d256_kernel<<<grid, 128, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(qkv_bf16), static_cast<__nv_bfloat16*>(out_bf16), L, H);
+    }
     return (cudaGetLastError() == cudaSuccess) ? FDIT_IDO46_OK : FDIT_IDO46_ERR_CUDA;
 }
 

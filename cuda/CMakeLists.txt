@@ -355,6 +355,8 @@ fdit_add_cuda_test(test_u8_f32_bridge      tests/test_u8_f32_bridge.cpp)
 # Wave FD-W33a/b/c: Ideogram 4.6 Dev engine suite + Qwen3-VL TE 13-tap multilayer extraction.
 fdit_add_cuda_test(test_ideogram46         tests/test_ideogram46.cu)
 fdit_add_cuda_test(test_qwen3vl_te_13tap   tests/test_qwen3vl_te_13tap.cu)
+# Wave FD-W34a: Ideogram 4.6 SoL verification + ABBA benchmark suite.
+fdit_add_cuda_test(test_ideogram46_sol     tests/test_ideogram46_sol.cu)
 # Mirror the tokenizer unit test at the top level of the build tree so runtime gates can
 # execute <build>/test_qwen21_tokenizer directly; libferrite_dit.so is mirrored there too,
 # so BUILD_RPATH "$ORIGIN" keeps resolving the shared library (FD-Q21-W5d).
@@ -373,6 +375,13 @@ add_custom_command(TARGET test_qwen3vl_te_13tap POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
           $<TARGET_FILE:test_qwen3vl_te_13tap>
           ${CMAKE_BINARY_DIR}/$<TARGET_FILE_NAME:test_qwen3vl_te_13tap>)
+# Mirror the Wave FD-W34a SoL suite at the top level of the build tree so runtime gates can
+# execute <build>/test_ideogram46_sol directly; libferrite_dit.so is mirrored there too, so
+# BUILD_RPATH "$ORIGIN" keeps resolving the shared library.
+add_custom_command(TARGET test_ideogram46_sol POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          $<TARGET_FILE:test_ideogram46_sol>
+          ${CMAKE_BINARY_DIR}/$<TARGET_FILE_NAME:test_ideogram46_sol>)
 
 if(UNIX)
   set(FDIT_TEST_TARGETS
@@ -389,7 +398,9 @@ if(UNIX)
     test_qwen21_vae test_qwen21_dit test_qwen21_fun_ctrl test_qwen3vl_te
     test_qwen21_pipeline test_qwen21_tokenizer test_u8_f32_bridge
     # Wave FD-W33a/b/c Ideogram 4.6 + Qwen3-VL TE 13-tap tests
-    test_ideogram46 test_qwen3vl_te_13tap)
+    test_ideogram46 test_qwen3vl_te_13tap
+    # Wave FD-W34a Ideogram 4.6 SoL verification + ABBA suite
+    test_ideogram46_sol)
   set_target_properties(${FDIT_TEST_TARGETS} PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()
 
