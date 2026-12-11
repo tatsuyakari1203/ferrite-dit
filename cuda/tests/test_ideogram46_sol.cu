@@ -272,6 +272,50 @@ void test_sol_abba_microbench() {
     check(speedup >= 1.5, sp_msg);
 
     cudaFree(d_qkv); cudaFree(d_out);
+
+    /* High-res ABBA line: L=16384, H=18 (2K/3K/4K attention regime). qkv ~453 MB + out ~151 MB;
+     * allocated/freed cleanly with zero VRAM leak so the later cudaMemGetInfo delta test stays 0 B. */
+    const int32_t Lh = 16384;
+    const int64_t qkv_nh = static_cast<int64_t>(Lh) * 3 * H * 256;
+    const int64_t out_nh = static_cast<int64_t>(Lh) * H * 256;
+    std::vector<__nv_bfloat16> qkv_hh(static_cast<size_t>(qkv_nh));
+    uint32_t sth = 0x9E3779B9u;
+    for (auto& v : qkv_hh) {
+        sth ^= sth << 13; sth ^= sth >> 17; sth ^= sth << 5;
+        v = __float2bfloat16_rn((static_cast<float>(sth & 0xFFFFu) / 32768.0f) - 1.0f);
+    }
+    __nv_bfloat16* d_qkv_h = nullptr; __nv_bfloat16* d_out_h = nullptr;
+    if (cudaMalloc(&d_qkv_h, static_cast<size_t>(qkv_nh) * sizeof(__nv_bfloat16)) != cudaSuccess ||
+        cudaMalloc(&d_out_h, static_cast<size_t>(out_nh) * sizeof(__nv_bfloat16)) != cudaSuccess) {
+        check(false, "ABBA-hires cudaMalloc"); if (d_qkv_h) cudaFree(d_qkv_h); if (d_out_h) cudaFree(d_out_h); return;
+    }
+    if (cudaMemcpy(d_qkv_h, qkv_hh.data(), static_cast<size_t>(qkv_nh) * sizeof(__nv_bfloat16),
+                   cudaMemcpyHostToDevice) != cudaSuccess) {
+        check(false, "ABBA-hires H2D"); cudaFree(d_qkv_h); cudaFree(d_out_h); return;
+    }
+    auto time_one_h = [&](bool legacy) -> double {
+        set_legacy_env(legacy);
+        cudaMemset(d_out_h, 0xFF, static_cast<size_t>(out_nh) * sizeof(__nv_bfloat16)); /* poison */
+        const auto t0 = std::chrono::steady_clock::now();
+        const int32_t lrc = fdit_ideogram46_attn_d256_bf16(d_qkv_h, d_out_h, Lh, H, nullptr);
+        (void)cudaDeviceSynchronize();
+        const auto t1 = std::chrono::steady_clock::now();
+        if (lrc != FDIT_IDO46_OK) { check(false, "ABBA-hires launch OK"); return -1.0; }
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+    const double warm_h = time_one_h(false);      /* warm up once before asserting timings */
+    check(warm_h > 0.0, "ABBA-hires warm-up launch OK");
+    const double ah1 = time_one_h(false);         /* A: SoL     */
+    const double bh1 = time_one_h(true);          /* B: legacy  */
+    const double bh2 = time_one_h(true);          /* B: legacy  */
+    const double ah2 = time_one_h(false);         /* A: SoL     */
+    check(ah1 > 0.0 && bh1 > 0.0 && bh2 > 0.0 && ah2 > 0.0, "ABBA-hires all four launches OK");
+    const double mean_ah = 0.5 * (ah1 + ah2), mean_bh = 0.5 * (bh1 + bh2);
+    std::printf("    ABBA-hires ms: A(SoL)=%.3f/%.3f  B(legacy)=%.3f/%.3f  meanA=%.3f meanB=%.3f speedup=%.2fx\n",
+                ah1, ah2, bh1, bh2, mean_ah, mean_bh, (mean_ah > 0.0) ? (mean_bh / mean_ah) : 0.0);
+    check(mean_ah > 0.0 && mean_bh > 0.0, "ABBA-hires SoL vs legacy timings recorded");
+
+    cudaFree(d_qkv_h); cudaFree(d_out_h);
 }
 
 /* ------------------------------------------------------------------ */
@@ -329,6 +373,8 @@ void test_sol_live_ckpt() {
         check(frc == FDIT_IDO46_OK, "Phase A forward_f32 OK");
         fdit_ideogram46_get_stats(eA, &st);
         fwdA = st.fwd_ms;
+        check(st.scratch_vram_bytes < 500ull * 1024ull * 1024ull,
+              "Phase A scratch_vram_bytes < 500 MB at 1024x1024 (dead d_tmp2/d_gu removed)");
         bool finite = true;
         for (float v : v_sol) if (!std::isfinite(v)) { finite = false; break; }
         check(finite, "Phase A velocity all finite");

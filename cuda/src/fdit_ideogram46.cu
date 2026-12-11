@@ -216,6 +216,17 @@ __device__ __forceinline__ void ido_ldmatrix_x4_trans(uint32_t r[4], const void*
 #endif
 }
 
+/* Fast hardware SFU exp2: ex2.approx.ftz.f32 on sm_80+; scalar exp2f fallback elsewhere. */
+__device__ __forceinline__ float ido_fast_exp2f(float x) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
+    return exp2f(x);
+#endif
+}
+
 } /* end anonymous namespace (device helpers) — kernels below live at global scope */
 
 /* ------------------------------------------------------------------ */
@@ -733,37 +744,63 @@ __global__ static void __launch_bounds__(128, 2) ido_fa2_d256_sol_kernel(
                 const int qr = warp * 16 + mr;
                 ido_ldmatrix_x4(qa, &s_q[qr][(ido_swz_c8(qr, mc8)) << 3]);
             }
-            #pragma unroll
-            for (int jb = 0; jb < 2; ++jb) {   /* two pairs of n8 tiles = four n8 tiles total */
-                uint32_t kb[4];               /* K[16,16] B fragments via ONE ldmatrix.x4 */
-                {
-                    const int kr = jb * 16 + (lane & 7) + ((lane & 16) ? 8 : 0);
-                    const int kc8 = kd * 2 + ((lane >> 3) & 1);
-                    ido_ldmatrix_x4(kb, &s_kv[kr][(ido_swz_c8(kr, kc8)) << 3]);
-                }
-                float d0 = s_reg[jb * 2][0], d1 = s_reg[jb * 2][1], d2 = s_reg[jb * 2][2], d3 = s_reg[jb * 2][3];
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-                    : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
-                    : "r"(qa[0]), "r"(qa[1]), "r"(qa[2]), "r"(qa[3]),
-                      "r"(kb[0]), "r"(kb[1]),
-                      "f"(d0), "f"(d1), "f"(d2), "f"(d3));
-#endif
-                s_reg[jb * 2][0] = d0; s_reg[jb * 2][1] = d1; s_reg[jb * 2][2] = d2; s_reg[jb * 2][3] = d3;
-                d0 = s_reg[jb * 2 + 1][0]; d1 = s_reg[jb * 2 + 1][1]; d2 = s_reg[jb * 2 + 1][2]; d3 = s_reg[jb * 2 + 1][3];
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-                    : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
-                    : "r"(qa[0]), "r"(qa[1]), "r"(qa[2]), "r"(qa[3]),
-                      "r"(kb[2]), "r"(kb[3]),
-                      "f"(d0), "f"(d1), "f"(d2), "f"(d3));
-#endif
-                s_reg[jb * 2 + 1][0] = d0; s_reg[jb * 2 + 1][1] = d1; s_reg[jb * 2 + 1][2] = d2; s_reg[jb * 2 + 1][3] = d3;
+            /* Register-pipelined K prefetch: kb (jb=0) loads first, then kb_nxt (jb=1) is issued
+             * BEFORE the two jb=0 MMAs so its SMEM latency hides behind Tensor Core execution. */
+            uint32_t kb[4], kb_nxt[4];      /* K[16,16] B fragments via ONE ldmatrix.x4 each */
+            {
+                const int kr = (lane & 7) + ((lane & 16) ? 8 : 0);
+                const int kc8 = kd * 2 + ((lane >> 3) & 1);
+                ido_ldmatrix_x4(kb, &s_kv[kr][(ido_swz_c8(kr, kc8)) << 3]);
             }
+            {
+                const int kr = 16 + (lane & 7) + ((lane & 16) ? 8 : 0);
+                const int kc8 = kd * 2 + ((lane >> 3) & 1);
+                ido_ldmatrix_x4(kb_nxt, &s_kv[kr][(ido_swz_c8(kr, kc8)) << 3]);
+            }
+            float d0 = s_reg[0][0], d1 = s_reg[0][1], d2 = s_reg[0][2], d3 = s_reg[0][3];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                : "r"(qa[0]), "r"(qa[1]), "r"(qa[2]), "r"(qa[3]),
+                  "r"(kb[0]), "r"(kb[1]),
+                  "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+#endif
+            s_reg[0][0] = d0; s_reg[0][1] = d1; s_reg[0][2] = d2; s_reg[0][3] = d3;
+            d0 = s_reg[1][0]; d1 = s_reg[1][1]; d2 = s_reg[1][2]; d3 = s_reg[1][3];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                : "r"(qa[0]), "r"(qa[1]), "r"(qa[2]), "r"(qa[3]),
+                  "r"(kb[2]), "r"(kb[3]),
+                  "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+#endif
+            s_reg[1][0] = d0; s_reg[1][1] = d1; s_reg[1][2] = d2; s_reg[1][3] = d3;
+            d0 = s_reg[2][0]; d1 = s_reg[2][1]; d2 = s_reg[2][2]; d3 = s_reg[2][3];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                : "r"(qa[0]), "r"(qa[1]), "r"(qa[2]), "r"(qa[3]),
+                  "r"(kb_nxt[0]), "r"(kb_nxt[1]),
+                  "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+#endif
+            s_reg[2][0] = d0; s_reg[2][1] = d1; s_reg[2][2] = d2; s_reg[2][3] = d3;
+            d0 = s_reg[3][0]; d1 = s_reg[3][1]; d2 = s_reg[3][2]; d3 = s_reg[3][3];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                : "r"(qa[0]), "r"(qa[1]), "r"(qa[2]), "r"(qa[3]),
+                  "r"(kb_nxt[2]), "r"(kb_nxt[3]),
+                  "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+#endif
+            s_reg[3][0] = d0; s_reg[3][1] = d1; s_reg[3][2] = d2; s_reg[3][3] = d3;
         }
 
         /* Step B: all warps done reading K(kt) from s_kv before V(kt) overwrites it. */
@@ -803,10 +840,15 @@ __global__ static void __launch_bounds__(128, 2) ido_fa2_d256_sol_kernel(
         rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
         const float m0_new = fmaxf(m0, rm0);
         const float m1_new = fmaxf(m1, rm1);
-        const float a0 = (kt > 0) ? exp2f(m0 - m0_new) : 0.0f;
-        const float a1 = (kt > 0) ? exp2f(m1 - m1_new) : 0.0f;
+        /* FA3 lazy o_reg rescale: skip the 128-FMUL rescale whenever NO lane in the warp updated
+         * its running max — a0/a1 then stay exactly 1.0f so l0/l1 remain 100% bit-exact. */
+        const bool any_inc = __any_sync(0xffffffffu, (m0_new > m0) || (m1_new > m1));
+        float a0, a1;
+        if (kt == 0)      { a0 = 0.0f; a1 = 0.0f; }
+        else if (any_inc) { a0 = ido_fast_exp2f(m0 - m0_new); a1 = ido_fast_exp2f(m1 - m1_new); }
+        else              { a0 = 1.0f; a1 = 1.0f; }
         m0 = m0_new; m1 = m1_new;
-        if (kt > 0) {   /* rescale the running O accumulator by the softmax correction */
+        if (kt > 0 && any_inc) {   /* rescale the running O accumulator by the softmax correction */
             #pragma unroll
             for (int od = 0; od < 32; ++od) {
                 o_reg[od][0] *= a0; o_reg[od][1] *= a0;
@@ -822,14 +864,14 @@ __global__ static void __launch_bounds__(128, 2) ido_fa2_d256_sol_kernel(
             const int j0 = kc * 2, j1 = kc * 2 + 1;
             const int32_t ca0 = k_row0 + j0 * 8 + t;   /* == kc*16 + t */
             const int32_t ca1 = k_row0 + j1 * 8 + t;   /* == kc*16 + 8 + t */
-            const float p00 = (ca0     < L) ? exp2f(s_reg[j0][0] - m0) : 0.0f;
-            const float p01 = (ca0 + 1 < L) ? exp2f(s_reg[j0][1] - m0) : 0.0f;
-            const float p10 = (ca0     < L) ? exp2f(s_reg[j0][2] - m1) : 0.0f;
-            const float p11 = (ca0 + 1 < L) ? exp2f(s_reg[j0][3] - m1) : 0.0f;
-            const float q00 = (ca1     < L) ? exp2f(s_reg[j1][0] - m0) : 0.0f;
-            const float q01 = (ca1 + 1 < L) ? exp2f(s_reg[j1][1] - m0) : 0.0f;
-            const float q10 = (ca1     < L) ? exp2f(s_reg[j1][2] - m1) : 0.0f;
-            const float q11 = (ca1 + 1 < L) ? exp2f(s_reg[j1][3] - m1) : 0.0f;
+            const float p00 = (ca0     < L) ? ido_fast_exp2f(s_reg[j0][0] - m0) : 0.0f;
+            const float p01 = (ca0 + 1 < L) ? ido_fast_exp2f(s_reg[j0][1] - m0) : 0.0f;
+            const float p10 = (ca0     < L) ? ido_fast_exp2f(s_reg[j0][2] - m1) : 0.0f;
+            const float p11 = (ca0 + 1 < L) ? ido_fast_exp2f(s_reg[j0][3] - m1) : 0.0f;
+            const float q00 = (ca1     < L) ? ido_fast_exp2f(s_reg[j1][0] - m0) : 0.0f;
+            const float q01 = (ca1 + 1 < L) ? ido_fast_exp2f(s_reg[j1][1] - m0) : 0.0f;
+            const float q10 = (ca1     < L) ? ido_fast_exp2f(s_reg[j1][2] - m1) : 0.0f;
+            const float q11 = (ca1 + 1 < L) ? ido_fast_exp2f(s_reg[j1][3] - m1) : 0.0f;
             __nv_bfloat162 h;
             h = __floats2bfloat162_rn(p00, p01); memcpy(&p_reg[kc][0], &h, 4);
             h = __floats2bfloat162_rn(p10, p11); memcpy(&p_reg[kc][1], &h, 4);
@@ -853,13 +895,21 @@ __global__ static void __launch_bounds__(128, 2) ido_fa2_d256_sol_kernel(
          * ldmatrix.x4.trans per pair of n8 tiles (transposed B fragments). */
         #pragma unroll
         for (int kc = 0; kc < 2; ++kc) {          /* two k16-chunks of Bc=32 */
+            /* Register-pipelined V prefetch: vb_cur (od2=0) preloaded, then each iteration issues
+             * the NEXT V-tile ldmatrix.x4.trans BEFORE its two MMAs so SMEM latency hides behind
+             * Tensor Core execution. */
+            uint32_t vb_cur[4], vb_nxt[4];
+            {
+                const int vr = kc * 16 + (lane & 15);
+                const int vc8 = (lane >> 4);      /* od2 == 0 */
+                ido_ldmatrix_x4_trans(vb_cur, &s_kv[vr][(ido_swz_c8(vr, vc8)) << 3]);
+            }
             #pragma unroll
             for (int od2 = 0; od2 < 16; ++od2) {   /* 16 pairs of n8 tiles = 32 n8 tiles */
-                uint32_t vb[4];
-                {
+                if (od2 + 1 < 16) {
                     const int vr = kc * 16 + (lane & 15);
-                    const int vc8 = od2 * 2 + (lane >> 4);
-                    ido_ldmatrix_x4_trans(vb, &s_kv[vr][(ido_swz_c8(vr, vc8)) << 3]);
+                    const int vc8 = (od2 + 1) * 2 + (lane >> 4);
+                    ido_ldmatrix_x4_trans(vb_nxt, &s_kv[vr][(ido_swz_c8(vr, vc8)) << 3]);
                 }
                 float d0 = o_reg[od2 * 2][0], d1 = o_reg[od2 * 2][1], d2 = o_reg[od2 * 2][2], d3 = o_reg[od2 * 2][3];
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -868,7 +918,7 @@ __global__ static void __launch_bounds__(128, 2) ido_fa2_d256_sol_kernel(
                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
                     : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
                     : "r"(p_reg[kc][0]), "r"(p_reg[kc][1]), "r"(p_reg[kc][2]), "r"(p_reg[kc][3]),
-                      "r"(vb[0]), "r"(vb[1]),
+                      "r"(vb_cur[0]), "r"(vb_cur[1]),
                       "f"(d0), "f"(d1), "f"(d2), "f"(d3));
 #endif
                 o_reg[od2 * 2][0] = d0; o_reg[od2 * 2][1] = d1; o_reg[od2 * 2][2] = d2; o_reg[od2 * 2][3] = d3;
@@ -879,10 +929,14 @@ __global__ static void __launch_bounds__(128, 2) ido_fa2_d256_sol_kernel(
                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
                     : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
                     : "r"(p_reg[kc][0]), "r"(p_reg[kc][1]), "r"(p_reg[kc][2]), "r"(p_reg[kc][3]),
-                      "r"(vb[2]), "r"(vb[3]),
+                      "r"(vb_cur[2]), "r"(vb_cur[3]),
                       "f"(d0), "f"(d1), "f"(d2), "f"(d3));
 #endif
                 o_reg[od2 * 2 + 1][0] = d0; o_reg[od2 * 2 + 1][1] = d1; o_reg[od2 * 2 + 1][2] = d2; o_reg[od2 * 2 + 1][3] = d3;
+                if (od2 + 1 < 16) {
+                    #pragma unroll
+                    for (int vi = 0; vi < 4; ++vi) vb_cur[vi] = vb_nxt[vi];
+                }
             }
         }
 
@@ -1090,9 +1144,7 @@ struct fdit_ideogram46 {
     /* Activation scratch. */
     void* d_seq = nullptr; size_t seq_cap = 0;      /* [L, 4608] BF16 */
     void* d_tmp = nullptr; size_t tmp_cap = 0;      /* [L, 4608] BF16 */
-    void* d_tmp2 = nullptr; size_t tmp2_cap = 0;    /* [L, 12288] BF16 (SwiGLU gu is [L,24576]) */
-    void* d_gu = nullptr; size_t gu_cap = 0;        /* [L, 24576] BF16 */
-    void* d_qkv = nullptr; size_t qkv_cap = 0;     /* [L, 13824] BF16 */
+    void* d_qkv = nullptr; size_t qkv_cap = 0;     /* [L, 13824] BF16; ALIASED as chunked FFN gate|up [mchunk, 24576] after attention */
     void* d_attn = nullptr; size_t attn_cap = 0;   /* [L, 4608] BF16 */
     void* d_pos = nullptr; size_t pos_cap = 0;     /* [L, 3] F32 */
     float* d_inv_freq = nullptr;                   /* [128] F32 MRoPE inv_freq = 1/pow(theta, 2k/256) */
@@ -1367,7 +1419,7 @@ struct IdoLoader {
 int32_t ido_free_all(fdit_ideogram46* e) {
     cudaError_t err = cudaSuccess;
     auto FREE = [&err](void*& p) { if (p != nullptr) { cudaError_t r = cudaFree(p); if (r != cudaSuccess) err = r; p = nullptr; } };
-    FREE(e->d_cond); FREE(e->d_seq); FREE(e->d_tmp); FREE(e->d_tmp2); FREE(e->d_gu); FREE(e->d_qkv);
+    FREE(e->d_cond); FREE(e->d_seq); FREE(e->d_tmp); FREE(e->d_qkv);
     FREE(e->d_attn); FREE(e->d_pos); FREE(e->d_idx); FREE(e->d_mod); FREE(e->d_adaln_in); FREE(e->d_temb);
     if (e->d_inv_freq != nullptr) { cudaError_t r = cudaFree(e->d_inv_freq); if (r != cudaSuccess) err = r; e->d_inv_freq = nullptr; }
     FREE(e->d_xq_i8); FREE(e->d_xsc); FREE(e->d_i32_acc); FREE(e->d_zimg); FREE(e->d_vout); FREE(e->d_fin); FREE(e->d_finb);
@@ -1398,9 +1450,11 @@ int32_t ido_forward_impl(fdit_ideogram46* e, const float* dev_zimg, int32_t grid
 
     if (ido_ensure(&e->d_seq, &e->seq_cap, static_cast<size_t>(L) * kDim * sizeof(__nv_bfloat16)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
     if (ido_ensure(&e->d_tmp, &e->tmp_cap, static_cast<size_t>(L) * kDim * sizeof(__nv_bfloat16)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
-    if (ido_ensure(&e->d_tmp2, &e->tmp2_cap, static_cast<size_t>(L) * kMlpH * sizeof(__nv_bfloat16)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
-    if (ido_ensure(&e->d_gu, &e->gu_cap, static_cast<size_t>(L) * 2 * kMlpH * sizeof(__nv_bfloat16)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
-    if (ido_ensure(&e->d_qkv, &e->qkv_cap, static_cast<size_t>(L) * 3 * kDim * sizeof(__nv_bfloat16)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
+    /* d_qkv doubles as the chunked FFN gate|up scratch: it is 100% dead after attention finishes
+     * in each block, so the FFN w13 output aliases it (saves the separate d_gu/d_tmp2 buffers). */
+    const size_t qkv_elems = std::max(static_cast<size_t>(L) * 3 * kDim,
+                                      static_cast<size_t>(std::min(L, mchunk)) * 2 * kMlpH);
+    if (ido_ensure(&e->d_qkv, &e->qkv_cap, qkv_elems * sizeof(__nv_bfloat16)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
     if (ido_ensure(&e->d_attn, &e->attn_cap, static_cast<size_t>(L) * kDim * sizeof(__nv_bfloat16)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
     if (ido_ensure(&e->d_pos, &e->pos_cap, static_cast<size_t>(L) * 3 * sizeof(float)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
     if (ido_ensure(&e->d_idx, &e->idx_cap, static_cast<size_t>(L) * 2 * sizeof(int32_t)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
@@ -1548,31 +1602,32 @@ int32_t ido_forward_impl(fdit_ideogram46* e, const float* dev_zimg, int32_t grid
             static_cast<const uint4*>(e->d_seq), static_cast<uint4*>(e->d_tmp),
             static_cast<const uint4*>(b.f1.dev_w), reinterpret_cast<const uint4*>(mod + 2 * kDim),
             L, D8, kNormEps);
-        if (ido_bf16_gemm(e, e->d_tmp, b.w13, e->d_gu, L, s) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_CUDA;
-        {
-            /* Chunked SwiGLU ConvRot quant + w2 GEMM so d_xq_i8/d_xsc stay <= mchunk-sized. */
-            for (int32_t m0 = 0; m0 < L; m0 += mchunk) {
-                const int32_t mc = std::min(mchunk, L - m0);
-                if (ido_ensure(&e->d_xq_i8, &e->xq_cap, static_cast<size_t>(mc) * kMlpH) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
-                if (ido_ensure(&e->d_xsc, &e->xsc_cap, static_cast<size_t>(mc) * sizeof(float)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
-                if (fdit_swiglu_convrot_quant_i8_bf16(
-                        static_cast<const __nv_bfloat16*>(e->d_gu) + static_cast<size_t>(m0) * (2 * kMlpH),
-                        static_cast<int8_t*>(e->d_xq_i8), static_cast<float*>(e->d_xsc),
-                        mc, kMlpH, s) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
-                int32_t* acc = nullptr;
-                const bool fused = (mc >= 256) && ((b.w2.N & 127) == 0) && ((b.w2.K & 63) == 0);
-                if (!fused) {
-                    if (ido_ensure(&e->d_i32_acc, &e->i32_cap, static_cast<size_t>(mc) * b.w2.N * sizeof(int32_t)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
-                    acc = static_cast<int32_t*>(e->d_i32_acc);
-                }
-                if (fdit_int8_gemm_bf16(e->lt, static_cast<const int8_t*>(e->d_xq_i8),
-                                        static_cast<const int8_t*>(b.w2.dev_w),
-                                        static_cast<const float*>(e->d_xsc),
-                                        static_cast<const float*>(b.w2.dev_scale), nullptr,
-                                        static_cast<__nv_bfloat16*>(e->d_tmp) + static_cast<size_t>(m0) * kDim, acc,
-                                        e->lt_ws, kLtWsBytes, mc, b.w2.N, b.w2.K, s) != cudaSuccess)
-                    return FDIT_IDO46_ERR_CUDA;
+        /* Chunked FFN: fuse w13 -> SwiGLU -> w2 inside ONE mchunk loop so the chunked gate|up
+         * buffer aliases dead d_qkv storage (attention is fully done in this block). x_chunk rows
+         * of d_tmp are read by the w13 GEMM before the w2 GEMM overwrites them on stream s. */
+        for (int32_t m0 = 0; m0 < L; m0 += mchunk) {
+            const int32_t mc = std::min(mchunk, L - m0);
+            const __nv_bfloat16* x_chunk = static_cast<const __nv_bfloat16*>(e->d_tmp) + static_cast<size_t>(m0) * kDim;
+            if (ido_bf16_gemm(e, x_chunk, b.w13, e->d_qkv, mc, s) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_CUDA;
+            if (ido_ensure(&e->d_xq_i8, &e->xq_cap, static_cast<size_t>(mc) * kMlpH) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
+            if (ido_ensure(&e->d_xsc, &e->xsc_cap, static_cast<size_t>(mc) * sizeof(float)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
+            if (fdit_swiglu_convrot_quant_i8_bf16(
+                    static_cast<const __nv_bfloat16*>(e->d_qkv),
+                    static_cast<int8_t*>(e->d_xq_i8), static_cast<float*>(e->d_xsc),
+                    mc, kMlpH, s) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
+            int32_t* acc = nullptr;
+            const bool fused = (mc >= 256) && ((b.w2.N & 127) == 0) && ((b.w2.K & 63) == 0);
+            if (!fused) {
+                if (ido_ensure(&e->d_i32_acc, &e->i32_cap, static_cast<size_t>(mc) * b.w2.N * sizeof(int32_t)) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
+                acc = static_cast<int32_t*>(e->d_i32_acc);
             }
+            if (fdit_int8_gemm_bf16(e->lt, static_cast<const int8_t*>(e->d_xq_i8),
+                                    static_cast<const int8_t*>(b.w2.dev_w),
+                                    static_cast<const float*>(e->d_xsc),
+                                    static_cast<const float*>(b.w2.dev_scale), nullptr,
+                                    static_cast<__nv_bfloat16*>(e->d_tmp) + static_cast<size_t>(m0) * kDim, acc,
+                                    e->lt_ws, kLtWsBytes, mc, b.w2.N, b.w2.K, s) != cudaSuccess)
+                return FDIT_IDO46_ERR_CUDA;
         }
         ido_rmsnorm_gate_add_kernel<<<L, 256, 0, s>>>(
             static_cast<uint4*>(e->d_seq), static_cast<const uint4*>(e->d_tmp),
@@ -2172,7 +2227,7 @@ FDIT_API int32_t fdit_ideogram46_get_stats(const fdit_ideogram46_t* e, FditIdeog
               lin_bytes(b.f1) + lin_bytes(b.f2);
     }
     out_stats->weights_vram_bytes = wb;
-    out_stats->scratch_vram_bytes = e->cond_cap + e->seq_cap + e->tmp_cap + e->tmp2_cap + e->gu_cap +
+    out_stats->scratch_vram_bytes = e->cond_cap + e->seq_cap + e->tmp_cap +
         e->qkv_cap + e->attn_cap + e->pos_cap + e->idx_cap + e->mod_cap + e->adaln_cap + e->temb_cap +
         e->xq_cap + e->xsc_cap + e->i32_cap + e->zimg_cap + e->vout_cap + e->fin_cap + e->finb_cap + kLtWsBytes;
     out_stats->num_layers = kNLayers;
