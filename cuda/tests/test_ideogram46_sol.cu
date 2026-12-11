@@ -51,6 +51,25 @@ void set_legacy_env(bool legacy) {
 #endif
 }
 
+/* Wave FD-W34c switches mirroring the engine's FDIT_IDEO46_ATTN_SAGE / FDIT_IDEO46_ATTN_BF16
+ * getenv dispatch in fdit_ideogram46_attn_d256_bf16 / ido_forward_impl. */
+void set_sage_env(bool on) {
+#ifdef _WIN32
+    _putenv_s("FDIT_IDEO46_ATTN_SAGE", on ? "1" : "0");
+#else
+    if (on) setenv("FDIT_IDEO46_ATTN_SAGE", "1", 1);
+    else    unsetenv("FDIT_IDEO46_ATTN_SAGE");
+#endif
+}
+void set_bf16_env(bool on) {
+#ifdef _WIN32
+    _putenv_s("FDIT_IDEO46_ATTN_BF16", on ? "1" : "0");
+#else
+    if (on) setenv("FDIT_IDEO46_ATTN_BF16", "1", 1);
+    else    unsetenv("FDIT_IDEO46_ATTN_BF16");
+#endif
+}
+
 /* ------------------------------------------------------------------ */
 /* Hygiene helpers: every host vector goes through cudaMalloc +        */
 /* cudaMemcpyHostToDevice with explicit sizeof; device output buffers   */
@@ -319,6 +338,115 @@ void test_sol_abba_microbench() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Wave FD-W34c: Hybrid SageAttention-2 parity + high-res ABBA bench.   */
+/* ------------------------------------------------------------------ */
+
+void test_sage_d256_parity_and_bench() {
+    std::printf("[test_ideogram46_sol] Hybrid SageAttention-2 parity vs FP32 ref + high-res ABBA bench\n");
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        check(true, "no CUDA device — Sage parity/bench skipped");
+        return;
+    }
+
+    /* ---- Parity of Hybrid Sage (FDIT_IDEO46_ATTN_SAGE=1) vs FP32 reference ---- */
+    const int32_t H = 2;
+    const int32_t Ls[] = {1, 33, 64, 65, 129, 513, 4136};
+    set_legacy_env(false);
+    set_bf16_env(false);
+    set_sage_env(true);
+    for (const int32_t L : Ls) {
+        const int64_t qkv_n = static_cast<int64_t>(L) * 3 * H * 256;
+        std::vector<__nv_bfloat16> qkv_h(static_cast<size_t>(qkv_n));
+        std::mt19937 rng(7700u + static_cast<uint32_t>(L));
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (auto& v : qkv_h) v = __float2bfloat16_rn(nd(rng));
+
+        const std::vector<__nv_bfloat16> sage  = run_attn(qkv_h, L, H, false);
+        const std::vector<__nv_bfloat16> sage2 = run_attn(qkv_h, L, H, false);
+        if (sage.empty() || sage2.empty()) continue;
+
+        /* vs FP32 reference on rows 0 and L-1 (tail-tile masking). */
+        bool cos_ok = true;
+        for (int32_t row : {0, L - 1}) {
+            const std::vector<float> ref = host_ref_row(qkv_h, L, H, row);
+            std::vector<float> got(256);
+            const int64_t obase = static_cast<int64_t>(row) * H * 256;
+            for (int32_t d = 0; d < 256; ++d) got[d] = __bfloat162float(sage[obase + d]);
+            const double cosv = cos_f32(got.data(), ref.data(), 256);
+            if (!(cosv >= 0.999)) { cos_ok = false; std::printf("    L=%d row %d cos=%.6f\n", L, row, cosv); }
+        }
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), "Hybrid Sage vs FP32 reference cos >= 0.999 (L=%d, rows 0 and L-1)", L);
+        check(cos_ok, msg);
+
+        /* Zero NaN/Inf in the Sage output (std::isnan + uint32_t bit compare). */
+        check(finite_bf16_vec(sage), "Sage attention output finite (std::isnan + uint32_t bit check)");
+
+        /* 0-bit-diff determinism across repeated Sage launches (uint32_t bit compare). */
+        bool det = (sage.size() == sage2.size());
+        for (size_t i = 0; i < sage.size() && det; ++i) {
+            uint32_t b1 = 0, b2 = 0;
+            memcpy(&b1, &sage[i], 2); memcpy(&b2, &sage2[i], 2);
+            if (b1 != b2) det = false;
+        }
+        std::snprintf(msg, sizeof(msg), "0-bit-diff determinism across repeated Sage launches (L=%d)", L);
+        check(det, msg);
+    }
+
+    /* ---- High-res ABBA microbench: L=16384, H=18 — Hybrid Sage vs pure BF16 SoL ---- */
+    const int32_t Lh = 16384;
+    const int32_t Hh = 18;
+    const int64_t qkv_nh = static_cast<int64_t>(Lh) * 3 * Hh * 256;
+    const int64_t out_nh = static_cast<int64_t>(Lh) * Hh * 256;
+    std::vector<__nv_bfloat16> qkv_hh(static_cast<size_t>(qkv_nh));
+    uint32_t sth = 0x9E3779B9u;
+    for (auto& v : qkv_hh) {
+        sth ^= sth << 13; sth ^= sth >> 17; sth ^= sth << 5;
+        v = __float2bfloat16_rn((static_cast<float>(sth & 0xFFFFu) / 32768.0f) - 1.0f);
+    }
+    __nv_bfloat16* d_qkv_h = nullptr; __nv_bfloat16* d_out_h = nullptr;
+    if (cudaMalloc(&d_qkv_h, static_cast<size_t>(qkv_nh) * sizeof(__nv_bfloat16)) != cudaSuccess ||
+        cudaMalloc(&d_out_h, static_cast<size_t>(out_nh) * sizeof(__nv_bfloat16)) != cudaSuccess) {
+        check(false, "Sage-bench cudaMalloc"); if (d_qkv_h) cudaFree(d_qkv_h); if (d_out_h) cudaFree(d_out_h); return;
+    }
+    if (cudaMemcpy(d_qkv_h, qkv_hh.data(), static_cast<size_t>(qkv_nh) * sizeof(__nv_bfloat16),
+                   cudaMemcpyHostToDevice) != cudaSuccess) {
+        check(false, "Sage-bench H2D"); cudaFree(d_qkv_h); cudaFree(d_out_h); return;
+    }
+    auto time_one_h = [&](bool use_sage) -> double {
+        set_sage_env(use_sage);
+        set_bf16_env(!use_sage);
+        cudaMemset(d_out_h, 0xFF, static_cast<size_t>(out_nh) * sizeof(__nv_bfloat16)); /* poison */
+        const auto t0 = std::chrono::steady_clock::now();
+        const int32_t lrc = fdit_ideogram46_attn_d256_bf16(d_qkv_h, d_out_h, Lh, Hh, nullptr);
+        (void)cudaDeviceSynchronize();
+        const auto t1 = std::chrono::steady_clock::now();
+        if (lrc != FDIT_IDO46_OK) { check(false, "Sage-bench launch OK"); return -1.0; }
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+    const double warm_h = time_one_h(true);         /* warm up once before asserting timings */
+    check(warm_h > 0.0, "Sage-bench warm-up launch OK");
+    const double ah1 = time_one_h(true);            /* A: Hybrid Sage */
+    const double bh1 = time_one_h(false);           /* B: pure BF16 SoL */
+    const double bh2 = time_one_h(false);           /* B: pure BF16 SoL */
+    const double ah2 = time_one_h(true);            /* A: Hybrid Sage */
+    check(ah1 > 0.0 && bh1 > 0.0 && bh2 > 0.0 && ah2 > 0.0, "Sage-bench all four launches OK");
+    const double mean_sage = 0.5 * (ah1 + ah2), mean_bf16 = 0.5 * (bh1 + bh2);
+    std::printf("    Sage-bench ms: A(Sage)=%.3f/%.3f  B(BF16)=%.3f/%.3f  meanSage=%.3f meanBF16=%.3f speedup=%.2fx\n",
+                ah1, ah2, bh1, bh2, mean_sage, mean_bf16,
+                (mean_sage > 0.0) ? (mean_bf16 / mean_sage) : 0.0);
+    check(mean_sage > 0.0 && mean_bf16 > 0.0, "Sage-bench Hybrid Sage vs pure BF16 timings recorded");
+
+    cudaFree(d_qkv_h); cudaFree(d_out_h);
+
+    /* Restore env cleanly so test_sol_live_ckpt runs unmodified. */
+    set_sage_env(false);
+    set_bf16_env(false);
+    set_legacy_env(false);
+}
+
+/* ------------------------------------------------------------------ */
 /* Live real-checkpoint E2E ABBA (FDIT_IDEO46_CKPT).                   */
 /* ------------------------------------------------------------------ */
 
@@ -459,6 +587,7 @@ int main() {
 
     test_sol_parity();
     test_sol_abba_microbench();
+    test_sage_d256_parity_and_bench();
 
     /* NULL guards on the engine C ABI (no CUDA context required). */
     fdit_ideogram46_t* e = nullptr;

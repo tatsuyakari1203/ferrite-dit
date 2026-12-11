@@ -61,6 +61,17 @@ static bool ido_sol_legacy() {
 }
 static int32_t ido_mchunk() { return ido_sol_legacy() ? kMChunk : kMChunkSol; }
 
+/* Wave FD-W34c Hybrid SageAttention-2 switches: FDIT_IDEO46_ATTN_BF16=1 forces the pure BF16
+ * SoL path even at high res; FDIT_IDEO46_ATTN_SAGE=1 forces the Hybrid Sage path at any L. */
+static bool ido_force_bf16_attn() {
+    const char* v = getenv("FDIT_IDEO46_ATTN_BF16");
+    return (v != nullptr && v[0] == '1');
+}
+static bool ido_force_sage_attn() {
+    const char* v = getenv("FDIT_IDEO46_ATTN_SAGE");
+    return (v != nullptr && v[0] == '1');
+}
+
 /* Exact 128-element LATENT_SHIFT / LATENT_SCALE tables (ideogram4/latent_norm.py). */
 constexpr float kLatentShift[128] = {
   0.01984364f, 0.10149707f, 0.29689495f, 0.27188619f, -0.21445648f, -0.15979549f,
@@ -152,6 +163,21 @@ __device__ __forceinline__ float ido_block_sum_256(float ss, int32_t tid, float*
     return red[0];
 }
 
+/* Block-wide max reduction over 256 threads (warp shfl + red[8] staging), same shape as
+ * ido_block_sum_256 but with fmaxf and a -1e30f fill for the unused second-stage lanes. */
+__device__ __forceinline__ float ido_block_max_256(float v, int32_t tid, float* red) {
+    for (int32_t off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+    if ((tid & 31) == 0) red[tid >> 5] = v;
+    __syncthreads();
+    if (tid < 32) {
+        float t = (tid < 8) ? red[tid] : -1e30f;
+        for (int32_t off = 16; off > 0; off >>= 1) t = fmaxf(t, __shfl_down_sync(0xffffffffu, t, off));
+        if (tid == 0) red[0] = t;
+    }
+    __syncthreads();
+    return red[0];
+}
+
 /* Scalar BF16 load/store helpers (memcpy bit tricks; never touch sincosf). */
 __device__ __forceinline__ float ido_ld_bf16(const __nv_bfloat16* p) {
     uint16_t u; memcpy(&u, p, 2); return ido_u16_to_f(u);
@@ -163,6 +189,10 @@ __device__ __forceinline__ void ido_st_bf16(__nv_bfloat16* p, float f) {
 /* XOR-swizzle for the SoL FA2 smem tiles: permute the 32 sixteen-byte (8-BF16) chunks of a
  * row by (r & 7) so every ldmatrix.x4 / ldmatrix.x4.trans hits zero bank conflicts. */
 __device__ __forceinline__ int ido_swz_c8(int r, int c8) { return c8 ^ (r & 7); }
+
+/* XOR-swizzle for the Sage INT8 smem tiles: permute the 16 sixteen-byte chunks of a 256-byte
+ * row by (r & 7) so every ldmatrix.x4 hits zero bank conflicts. */
+__device__ __forceinline__ int ido_swz_c16(int r, int c16) { return c16 ^ (r & 7); }
 
 /* cp.async.cg.shared.global.L2::128B with predicated src size: pred==0 zero-fills the 16 dst
  * bytes and MUST still receive a valid 16B-aligned gmem pointer (always pass qkv). */
@@ -994,6 +1024,468 @@ static void ido_ensure_fa2_sol_carveout() {
                                cudaSharedmemCarveoutMaxShared);
 }
 
+/* ------------------------------------------------------------------ */
+/* Wave FD-W34c — Hybrid SageAttention-2 D=256 kernels.                 */
+/* ------------------------------------------------------------------ */
+
+/* (f3a) Smooth-K K-mean accumulation: grid=(H, 16), block=256 (tid = d in 0..255). Each block
+ * strides rows r = blockIdx.y; r += 16 accumulating the head's K column sum and stores its OWN
+ * deterministic partial into k_part[(h*16 + blockIdx.y)*256 + d] (no atomicAdd — every slot is
+ * written exactly once, so no zeroing is needed and the reduction order in the consumer is fixed). */
+__global__ static void ido_sage_kmean_accum_kernel(
+    const __nv_bfloat16* __restrict__ qkv, float* __restrict__ k_part,
+    int32_t L, int32_t H)
+{
+    const int32_t h = blockIdx.x;
+    const int32_t d = threadIdx.x;
+    const int32_t Hdim = H * kHeadDim;
+    const int32_t stride_qkv = 3 * Hdim;
+    float sum = 0.0f;
+    for (int32_t r = static_cast<int32_t>(blockIdx.y); r < L; r += 16) {
+        sum += __bfloat162float(qkv[static_cast<int64_t>(r) * stride_qkv + Hdim + h * kHeadDim + d]);
+    }
+    k_part[(static_cast<int64_t>(h) * 16 + blockIdx.y) * kHeadDim + d] = sum / static_cast<float>(L);
+}
+
+/* (f3b) Head-contiguous per-block INT8 Smooth-K quantization: grid=((L+63)/64, H), block=256.
+ * Each CTA owns rows [blk*64, blk*64+64) of one head: Phase Q computes the block-wide max-abs
+ * over all 64x256 Q elements and writes head-contiguous q_i8 + per-block scale_q; Phase K does
+ * the same over (K - k_mean). Tail rows r >= L are zero-filled so no garbage ever reaches the
+ * QK MMAs. Clamped rounding: qv = clamp(__float2int_rn(v * inv_s), -127, 127). */
+__global__ static void ido_sage_quant_qk_kernel(
+    const __nv_bfloat16* __restrict__ qkv, const float* __restrict__ k_part,
+    int8_t* __restrict__ q_i8, int8_t* __restrict__ k_i8,
+    float* __restrict__ q_scale, float* __restrict__ k_scale,
+    int32_t L, int32_t H)
+{
+    const int32_t blk = blockIdx.x;
+    const int32_t h   = blockIdx.y;
+    const int32_t tid = threadIdx.x;          /* column d in 0..255 */
+    const int32_t r0  = blk * 64;
+    const int32_t num_blk = (L + 63) / 64;
+    const int32_t L_pad = num_blk * 64;
+    const int32_t Hdim = H * kHeadDim;
+    const int32_t stride_qkv = 3 * Hdim;
+
+    __shared__ float s_km[256];
+    __shared__ float red[8];
+
+    /* Deterministic K-mean: fixed-order sum of the 16 per-block partials (bit-exact across
+     * repeated launches — no atomicAdd ordering variance). */
+    {
+        float km = 0.0f;
+        for (int32_t i = 0; i < 16; ++i)
+            km += k_part[(static_cast<int64_t>(h) * 16 + i) * kHeadDim + tid];
+        s_km[tid] = km;
+    }
+    __syncthreads();
+
+    /* Phase Q: block-wide max-abs over Q[r0..r0+63, h, 0..255] (r < L only). */
+    float q_max = 0.0f;
+    for (int32_t lr = 0; lr < 64; ++lr) {
+        const int32_t r = r0 + lr;
+        if (r < L) {
+            const float v = __bfloat162float(qkv[static_cast<int64_t>(r) * stride_qkv + h * kHeadDim + tid]);
+            q_max = fmaxf(q_max, fabsf(v));
+        }
+    }
+    const float scale_q = fmaxf(ido_block_max_256(q_max, tid, red) / 127.0f, 1e-8f);
+    const float inv_q = 1.0f / scale_q;
+    if (tid == 0) q_scale[h * num_blk + blk] = scale_q;
+    for (int32_t lr = 0; lr < 64; ++lr) {
+        const int32_t r = r0 + lr;
+        int qv = 0;
+        if (r < L) {
+            const float v = __bfloat162float(qkv[static_cast<int64_t>(r) * stride_qkv + h * kHeadDim + tid]);
+            qv = __float2int_rn(v * inv_q);
+            qv = qv > 127 ? 127 : (qv < -127 ? -127 : qv);
+        }
+        q_i8[static_cast<int64_t>(h) * L_pad * 256 + static_cast<int64_t>(r) * 256 + tid] = static_cast<int8_t>(qv);
+    }
+
+    /* Phase K: block-wide max-abs over (K[r0..r0+63, h, d] - k_mean[h*256 + d]). */
+    float k_max = 0.0f;
+    for (int32_t lr = 0; lr < 64; ++lr) {
+        const int32_t r = r0 + lr;
+        if (r < L) {
+            const float v = __bfloat162float(qkv[static_cast<int64_t>(r) * stride_qkv + Hdim + h * kHeadDim + tid]) - s_km[tid];
+            k_max = fmaxf(k_max, fabsf(v));
+        }
+    }
+    const float scale_k = fmaxf(ido_block_max_256(k_max, tid, red) / 127.0f, 1e-8f);
+    const float inv_k = 1.0f / scale_k;
+    if (tid == 0) k_scale[h * num_blk + blk] = scale_k;
+    for (int32_t lr = 0; lr < 64; ++lr) {
+        const int32_t r = r0 + lr;
+        int qv = 0;
+        if (r < L) {
+            const float v = __bfloat162float(qkv[static_cast<int64_t>(r) * stride_qkv + Hdim + h * kHeadDim + tid]) - s_km[tid];
+            qv = __float2int_rn(v * inv_k);
+            qv = qv > 127 ? 127 : (qv < -127 ? -127 : qv);
+        }
+        k_i8[static_cast<int64_t>(h) * L_pad * 256 + static_cast<int64_t>(r) * 256 + tid] = static_cast<int8_t>(qv);
+    }
+}
+
+/* (f3c) Hybrid SageAttention-2 D=256 kernel: Br=64 x Bc=64, 4 warps = 128 threads,
+ * __launch_bounds__(128, 2), EXACTLY 48 KiB static SMEM (2 CTAs/SM): s_q[64][256] i8 +
+ * s_k[64][256] i8 + s_v[32][256] bf16 (V streamed in two 32-row halves). INT8 Smooth-K QK^T
+ * via m16n8k32.s8 Tensor Core MMAs; FULL LOSSLESS BF16 PV via m16n8k16.bf16 MMAs. V_half0
+ * cp.async overlaps the QK/softmax; K(kt+1) cp.async overlaps PV_half0; wait0 at Step 7 drains
+ * BOTH K(kt+1) and V_half1. Arbitrary non-multiple-of-64 L is tail-masked to -1e30f. */
+__global__ static void __launch_bounds__(128, 2) ido_fa2_d256_sage_kernel(
+    const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* __restrict__ out,
+    const int8_t* __restrict__ q_i8, const int8_t* __restrict__ k_i8,
+    const float* __restrict__ q_scale, const float* __restrict__ k_scale,
+    int32_t L, int32_t H)
+{
+    constexpr int32_t Br = 64;   /* query rows per CTA (4 warps x 16 distinct rows) */
+    constexpr int32_t Bc = 64;   /* key/value rows per tile */
+    const int32_t head  = blockIdx.y;
+    const int32_t tid   = threadIdx.x;
+    const int32_t warp  = tid >> 5;      /* 0..3 */
+    const int32_t lane  = tid & 31;
+    const int32_t g     = lane >> 2;        /* 0..7 */
+    const int32_t t     = (lane & 3) << 1;  /* 0,2,4,6 */
+
+    const int32_t Hdim = H * kHeadDim;
+    const int32_t stride_qkv = 3 * Hdim;
+    const int32_t q_row0 = blockIdx.x * Br + warp * 16;
+    const int32_t num_ktiles = (L + Bc - 1) / Bc;
+    const int64_t L_pad = static_cast<int64_t>(num_ktiles) * 64;
+
+    __shared__ __align__(16) int8_t s_q[Br][kHeadDim];        /* 16 KiB XOR-swizzled c16 */
+    __shared__ __align__(16) int8_t s_k[Bc][kHeadDim];        /* 16 KiB XOR-swizzled c16 */
+    __shared__ __align__(16) __nv_bfloat16 s_v[32][kHeadDim]; /* 16 KiB XOR-swizzled c8 */
+
+    /* Stage Q[64,256] i8 and K(0)[64,256] i8 via cp.async.cg.L2::128B (pred==0 zero-fills dst). */
+    for (int i = tid; i < (Br * kHeadDim) / 16; i += 128) {
+        const int r = i >> 4;
+        const int c16 = i & 15;
+        const int gr = blockIdx.x * Br + r;
+        const int pred = (gr < L);
+        const int8_t* src = pred ? (q_i8 + static_cast<int64_t>(head) * L_pad * 256 + static_cast<int64_t>(gr) * 256 + (c16 << 4)) : q_i8;
+        ido_cp_async_cg_16_pred(&s_q[r][(ido_swz_c16(r, c16)) << 4], src, pred);
+    }
+    for (int i = tid; i < (Bc * kHeadDim) / 16; i += 128) {
+        const int r = i >> 4;
+        const int c16 = i & 15;
+        const int pred = (r < L);             /* kt == 0 -> gr == r */
+        const int8_t* src = pred ? (k_i8 + static_cast<int64_t>(head) * L_pad * 256 + static_cast<int64_t>(r) * 256 + (c16 << 4)) : k_i8;
+        ido_cp_async_cg_16_pred(&s_k[r][(ido_swz_c16(r, c16)) << 4], src, pred);
+    }
+    ido_cp_async_commit();
+    ido_cp_async_wait0();
+    __syncthreads();
+
+    const float sq = q_scale[head * num_ktiles + blockIdx.x];
+
+    /* O accumulator [16, 256] per warp: ALL 32 n8 tiles x 4 floats live in registers. */
+    float o_reg[32][4];
+    #pragma unroll
+    for (int od = 0; od < 32; ++od) { o_reg[od][0] = 0.f; o_reg[od][1] = 0.f; o_reg[od][2] = 0.f; o_reg[od][3] = 0.f; }
+    float m0 = -1e30f, m1 = -1e30f;   /* online softmax max, split per mma row group (g / g+8) */
+    float l0 = 0.0f, l1 = 0.0f;       /* online softmax sum */
+
+    for (int32_t kt = 0; kt < num_ktiles; ++kt) {
+        const int32_t k_row0 = kt * Bc;
+
+        /* Step 1: OVERLAP V_half0 — issue cp.async for V rows k_row0+0..31 from qkv into s_v. */
+        for (int i = tid; i < (32 * kHeadDim) / 8; i += 128) {
+            const int r = i >> 5;
+            const int c8 = i & 31;
+            const int gr = k_row0 + r;
+            const int pred = (gr < L);
+            const __nv_bfloat16* src = pred ? (qkv + static_cast<int64_t>(gr) * stride_qkv + head * kHeadDim + 2 * Hdim + (c8 << 3)) : qkv;
+            ido_cp_async_cg_16_pred(&s_v[r][(ido_swz_c8(r, c8)) << 3], src, pred);
+        }
+        ido_cp_async_commit();
+
+        /* Step 2: INT8 QK^T — 64 m16n8k32.s8 MMAs (8 n8-tiles over all 64 K cols). */
+        int32_t s_i32[8][4];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) { s_i32[j][0] = 0; s_i32[j][1] = 0; s_i32[j][2] = 0; s_i32[j][3] = 0; }
+        #pragma unroll
+        for (int kd = 0; kd < 8; ++kd) {   /* 8 k32-chunks over D=256 */
+            uint32_t qa[4];                /* Q[16,32] A fragment via ONE ldmatrix.x4 */
+            {
+                const int mr = lane & 15;
+                const int mc16 = kd * 2 + (lane >> 4);
+                const int qr = warp * 16 + mr;
+                ido_ldmatrix_x4(qa, &s_q[qr][(ido_swz_c16(qr, mc16)) << 4]);
+            }
+            #pragma unroll
+            for (int jb = 0; jb < 4; ++jb) {   /* 4 pairs = 8 n8-tiles of K rows */
+                uint32_t kb[4];               /* K[16,32] B fragments via ONE ldmatrix.x4 */
+                {
+                    const int kr = jb * 16 + (lane & 7) + ((lane & 16) ? 8 : 0);
+                    const int kc16 = kd * 2 + ((lane >> 3) & 1);
+                    ido_ldmatrix_x4(kb, &s_k[kr][(ido_swz_c16(kr, kc16)) << 4]);
+                }
+                int32_t d0 = s_i32[jb * 2][0], d1 = s_i32[jb * 2][1], d2 = s_i32[jb * 2][2], d3 = s_i32[jb * 2][3];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                    : "r"(qa[0]), "r"(qa[1]), "r"(qa[2]), "r"(qa[3]),
+                      "r"(kb[0]), "r"(kb[1]),
+                      "r"(d0), "r"(d1), "r"(d2), "r"(d3));
+#endif
+                s_i32[jb * 2][0] = d0; s_i32[jb * 2][1] = d1; s_i32[jb * 2][2] = d2; s_i32[jb * 2][3] = d3;
+                d0 = s_i32[jb * 2 + 1][0]; d1 = s_i32[jb * 2 + 1][1]; d2 = s_i32[jb * 2 + 1][2]; d3 = s_i32[jb * 2 + 1][3];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                    : "r"(qa[0]), "r"(qa[1]), "r"(qa[2]), "r"(qa[3]),
+                      "r"(kb[2]), "r"(kb[3]),
+                      "r"(d0), "r"(d1), "r"(d2), "r"(d3));
+#endif
+                s_i32[jb * 2 + 1][0] = d0; s_i32[jb * 2 + 1][1] = d1; s_i32[jb * 2 + 1][2] = d2; s_i32[jb * 2 + 1][3] = d3;
+            }
+        }
+
+        /* Step 3: in-register online softmax + FA3 lazy o_reg rescale + pack p_reg[4][4]. */
+        const float qk_scale = sq * k_scale[head * num_ktiles + kt] * (0.0625f * 1.4426950408889634f);
+        float s_f[8][4];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int32_t col_a = k_row0 + j * 8 + t;   /* key col for elements [0]/[2] */
+            const int32_t col_b = col_a + 1;             /* key col for elements [1]/[3] */
+            float v0 = static_cast<float>(s_i32[j][0]) * qk_scale;
+            float v1 = static_cast<float>(s_i32[j][1]) * qk_scale;
+            float v2 = static_cast<float>(s_i32[j][2]) * qk_scale;
+            float v3 = static_cast<float>(s_i32[j][3]) * qk_scale;
+            if (col_a >= L) { v0 = -1e30f; v2 = -1e30f; }
+            if (col_b >= L) { v1 = -1e30f; v3 = -1e30f; }
+            s_f[j][0] = v0; s_f[j][1] = v1; s_f[j][2] = v2; s_f[j][3] = v3;
+        }
+        float rm0 = -1e30f, rm1 = -1e30f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            rm0 = fmaxf(rm0, fmaxf(s_f[j][0], s_f[j][1]));
+            rm1 = fmaxf(rm1, fmaxf(s_f[j][2], s_f[j][3]));
+        }
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+        const float m0_new = fmaxf(m0, rm0);
+        const float m1_new = fmaxf(m1, rm1);
+        /* FA3 lazy o_reg rescale: skip the 128-FMUL rescale whenever NO lane in the warp updated
+         * its running max — a0/a1 then stay exactly 1.0f so l0/l1 remain 100% bit-exact. */
+        const bool any_inc = __any_sync(0xffffffffu, (m0_new > m0) || (m1_new > m1));
+        float a0, a1;
+        if (kt == 0)      { a0 = 0.0f; a1 = 0.0f; }
+        else if (any_inc) { a0 = ido_fast_exp2f(m0 - m0_new); a1 = ido_fast_exp2f(m1 - m1_new); }
+        else              { a0 = 1.0f; a1 = 1.0f; }
+        m0 = m0_new; m1 = m1_new;
+        if (kt > 0 && any_inc) {   /* rescale the running O accumulator by the softmax correction */
+            #pragma unroll
+            for (int od = 0; od < 32; ++od) {
+                o_reg[od][0] *= a0; o_reg[od][1] *= a0;
+                o_reg[od][2] *= a1; o_reg[od][3] *= a1;
+            }
+        }
+        /* P = exp2f(s - m) ONLY for in-bounds cols; rows g use m0 (elements [0]/[1]), rows g+8
+         * use m1 (elements [2]/[3]). kc=0..3 cover the four k16 chunks of Bc=64. */
+        uint32_t p_reg[4][4];
+        float ps0 = 0.0f, ps1 = 0.0f;
+        #pragma unroll
+        for (int kc = 0; kc < 4; ++kc) {
+            const int j0 = kc * 2, j1 = kc * 2 + 1;
+            const int32_t ca0 = k_row0 + j0 * 8 + t;   /* == kc*16 + t */
+            const int32_t ca1 = k_row0 + j1 * 8 + t;   /* == kc*16 + 8 + t */
+            const float p00 = (ca0     < L) ? ido_fast_exp2f(s_f[j0][0] - m0) : 0.0f;
+            const float p01 = (ca0 + 1 < L) ? ido_fast_exp2f(s_f[j0][1] - m0) : 0.0f;
+            const float p10 = (ca0     < L) ? ido_fast_exp2f(s_f[j0][2] - m1) : 0.0f;
+            const float p11 = (ca0 + 1 < L) ? ido_fast_exp2f(s_f[j0][3] - m1) : 0.0f;
+            const float q00 = (ca1     < L) ? ido_fast_exp2f(s_f[j1][0] - m0) : 0.0f;
+            const float q01 = (ca1 + 1 < L) ? ido_fast_exp2f(s_f[j1][1] - m0) : 0.0f;
+            const float q10 = (ca1     < L) ? ido_fast_exp2f(s_f[j1][2] - m1) : 0.0f;
+            const float q11 = (ca1 + 1 < L) ? ido_fast_exp2f(s_f[j1][3] - m1) : 0.0f;
+            __nv_bfloat162 h;
+            h = __floats2bfloat162_rn(p00, p01); memcpy(&p_reg[kc][0], &h, 4);
+            h = __floats2bfloat162_rn(p10, p11); memcpy(&p_reg[kc][1], &h, 4);
+            h = __floats2bfloat162_rn(q00, q01); memcpy(&p_reg[kc][2], &h, 4);
+            h = __floats2bfloat162_rn(q10, q11); memcpy(&p_reg[kc][3], &h, 4);
+            ps0 += (p00 + p01) + (q00 + q01);
+            ps1 += (p10 + p11) + (q10 + q11);
+        }
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
+        l0 = l0 * a0 + ps0;
+        l1 = l1 * a1 + ps1;
+
+        /* Step 4: V_half0 is now resident in s_v AND all warps are done reading s_k. */
+        ido_cp_async_wait0();
+        __syncthreads();
+
+        /* Step 5: OVERLAP K(kt+1) — runs 100% in parallel with PV_half0 below. */
+        if (kt + 1 < num_ktiles) {
+            for (int i = tid; i < (Bc * kHeadDim) / 16; i += 128) {
+                const int r = i >> 4;
+                const int c16 = i & 15;
+                const int gr = (kt + 1) * Bc + r;
+                const int pred = (gr < L);
+                const int8_t* src = pred ? (k_i8 + static_cast<int64_t>(head) * L_pad * 256 + static_cast<int64_t>(gr) * 256 + (c16 << 4)) : k_i8;
+                ido_cp_async_cg_16_pred(&s_k[r][(ido_swz_c16(r, c16)) << 4], src, pred);
+            }
+            ido_cp_async_commit();
+        }
+
+        /* Step 6: PV_half0 — FULL LOSSLESS BF16. O[Br,256] += P[Br,32] @ V_half0[32,256];
+         * ALL 32 n8 tiles per warp via ONE ldmatrix.x4.trans per pair of n8 tiles with
+         * vb_cur/vb_nxt register prefetch (proven 0-spill pattern from the SoL kernel). */
+        #pragma unroll
+        for (int kc = 0; kc < 2; ++kc) {
+            uint32_t vb_cur[4], vb_nxt[4];
+            {
+                const int vr = kc * 16 + (lane & 15);
+                const int vc8 = (lane >> 4);      /* od2 == 0 */
+                ido_ldmatrix_x4_trans(vb_cur, &s_v[vr][(ido_swz_c8(vr, vc8)) << 3]);
+            }
+            #pragma unroll
+            for (int od2 = 0; od2 < 16; ++od2) {   /* 16 pairs of n8 tiles = 32 n8 tiles */
+                if (od2 + 1 < 16) {
+                    const int vr = kc * 16 + (lane & 15);
+                    const int vc8 = (od2 + 1) * 2 + (lane >> 4);
+                    ido_ldmatrix_x4_trans(vb_nxt, &s_v[vr][(ido_swz_c8(vr, vc8)) << 3]);
+                }
+                float d0 = o_reg[od2 * 2][0], d1 = o_reg[od2 * 2][1], d2 = o_reg[od2 * 2][2], d3 = o_reg[od2 * 2][3];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                    : "r"(p_reg[kc][0]), "r"(p_reg[kc][1]), "r"(p_reg[kc][2]), "r"(p_reg[kc][3]),
+                      "r"(vb_cur[0]), "r"(vb_cur[1]),
+                      "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+#endif
+                o_reg[od2 * 2][0] = d0; o_reg[od2 * 2][1] = d1; o_reg[od2 * 2][2] = d2; o_reg[od2 * 2][3] = d3;
+                d0 = o_reg[od2 * 2 + 1][0]; d1 = o_reg[od2 * 2 + 1][1]; d2 = o_reg[od2 * 2 + 1][2]; d3 = o_reg[od2 * 2 + 1][3];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                    : "r"(p_reg[kc][0]), "r"(p_reg[kc][1]), "r"(p_reg[kc][2]), "r"(p_reg[kc][3]),
+                      "r"(vb_cur[2]), "r"(vb_cur[3]),
+                      "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+#endif
+                o_reg[od2 * 2 + 1][0] = d0; o_reg[od2 * 2 + 1][1] = d1; o_reg[od2 * 2 + 1][2] = d2; o_reg[od2 * 2 + 1][3] = d3;
+                if (od2 + 1 < 16) {
+                    #pragma unroll
+                    for (int vi = 0; vi < 4; ++vi) vb_cur[vi] = vb_nxt[vi];
+                }
+            }
+        }
+
+        /* Step 7: all warps done reading V_half0; prefetch V_half1 (rows k_row0+32..63).
+         * wait0 below drains BOTH the K(kt+1) group and the V_half1 group. */
+        __syncthreads();
+        for (int i = tid; i < (32 * kHeadDim) / 8; i += 128) {
+            const int r = i >> 5;
+            const int c8 = i & 31;
+            const int gr = k_row0 + 32 + r;
+            const int pred = (gr < L);
+            const __nv_bfloat16* src = pred ? (qkv + static_cast<int64_t>(gr) * stride_qkv + head * kHeadDim + 2 * Hdim + (c8 << 3)) : qkv;
+            ido_cp_async_cg_16_pred(&s_v[r][(ido_swz_c8(r, c8)) << 3], src, pred);
+        }
+        ido_cp_async_commit();
+        ido_cp_async_wait0();
+        __syncthreads();
+
+        /* Step 8: PV_half1 — FULL LOSSLESS BF16 (p_reg[2 + kc]). */
+        #pragma unroll
+        for (int kc = 0; kc < 2; ++kc) {
+            uint32_t vb_cur[4], vb_nxt[4];
+            {
+                const int vr = kc * 16 + (lane & 15);
+                const int vc8 = (lane >> 4);      /* od2 == 0 */
+                ido_ldmatrix_x4_trans(vb_cur, &s_v[vr][(ido_swz_c8(vr, vc8)) << 3]);
+            }
+            #pragma unroll
+            for (int od2 = 0; od2 < 16; ++od2) {   /* 16 pairs of n8 tiles = 32 n8 tiles */
+                if (od2 + 1 < 16) {
+                    const int vr = kc * 16 + (lane & 15);
+                    const int vc8 = (od2 + 1) * 2 + (lane >> 4);
+                    ido_ldmatrix_x4_trans(vb_nxt, &s_v[vr][(ido_swz_c8(vr, vc8)) << 3]);
+                }
+                float d0 = o_reg[od2 * 2][0], d1 = o_reg[od2 * 2][1], d2 = o_reg[od2 * 2][2], d3 = o_reg[od2 * 2][3];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                    : "r"(p_reg[2 + kc][0]), "r"(p_reg[2 + kc][1]), "r"(p_reg[2 + kc][2]), "r"(p_reg[2 + kc][3]),
+                      "r"(vb_cur[0]), "r"(vb_cur[1]),
+                      "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+#endif
+                o_reg[od2 * 2][0] = d0; o_reg[od2 * 2][1] = d1; o_reg[od2 * 2][2] = d2; o_reg[od2 * 2][3] = d3;
+                d0 = o_reg[od2 * 2 + 1][0]; d1 = o_reg[od2 * 2 + 1][1]; d2 = o_reg[od2 * 2 + 1][2]; d3 = o_reg[od2 * 2 + 1][3];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                    : "r"(p_reg[2 + kc][0]), "r"(p_reg[2 + kc][1]), "r"(p_reg[2 + kc][2]), "r"(p_reg[2 + kc][3]),
+                      "r"(vb_cur[2]), "r"(vb_cur[3]),
+                      "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+#endif
+                o_reg[od2 * 2 + 1][0] = d0; o_reg[od2 * 2 + 1][1] = d1; o_reg[od2 * 2 + 1][2] = d2; o_reg[od2 * 2 + 1][3] = d3;
+                if (od2 + 1 < 16) {
+                    #pragma unroll
+                    for (int vi = 0; vi < 4; ++vi) vb_cur[vi] = vb_nxt[vi];
+                }
+            }
+        }
+
+        /* Step 9: all warps done reading V_half1 before the next tile writes V_half0. */
+        __syncthreads();
+    }
+    /* Epilogue: normalize O / l and store ALL 32 n8 tiles as coalesced 4-byte BF16x2 at the
+     * head's columns. Only the final global store is row-guarded (single-exit flow above). */
+    const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    #pragma unroll
+    for (int od = 0; od < 32; ++od) {
+        const int vc = od * 8 + t;   /* accumulator column within each n8 tile is t (+1) */
+        const int32_t r0 = q_row0 + g;
+        const int32_t r1 = q_row0 + g + 8;
+        if (r0 < L) {
+            const int64_t off = static_cast<int64_t>(r0) * Hdim + head * kHeadDim + vc;
+            __nv_bfloat162 h = __floats2bfloat162_rn(o_reg[od][0] * inv_l0, o_reg[od][1] * inv_l0);
+            uint32_t pk; memcpy(&pk, &h, 4);
+            *reinterpret_cast<uint32_t*>(out + off) = pk;
+        }
+        if (r1 < L) {
+            const int64_t off = static_cast<int64_t>(r1) * Hdim + head * kHeadDim + vc;
+            __nv_bfloat162 h = __floats2bfloat162_rn(o_reg[od][2] * inv_l1, o_reg[od][3] * inv_l1);
+            uint32_t pk; memcpy(&pk, &h, 4);
+            *reinterpret_cast<uint32_t*>(out + off) = pk;
+        }
+    }
+}
+
+/* Per-device one-time SMEM carveout for the Sage kernel: request the max shared-memory carveout
+ * so sm_120 hosts 2 CTAs/SM of the 48 KiB-static Hybrid Sage kernel (96 KiB <= 100 KiB per SM). */
+static std::atomic<int> g_ido_fa2_sage_carveout[16];
+
+static void ido_ensure_fa2_sage_carveout() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return;
+    int expected = 0;
+    if (!g_ido_fa2_sage_carveout[dev].compare_exchange_strong(expected, 1)) return; /* one-time */
+    (void)cudaFuncSetAttribute(ido_fa2_d256_sage_kernel,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
+}
+
 /* (g) Scalar FP32 reference attention kernel (FDIT_IDEO46_ATTN_REF=1 parity escape hatch). */
 __global__ static void ido_fa2_ref_kernel(
     const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* __restrict__ out,
@@ -1159,6 +1651,8 @@ struct fdit_ideogram46 {
     void* d_vout = nullptr; size_t vout_cap = 0;   /* [num_img, 128] F32 velocity */
     void* d_fin = nullptr; size_t fin_cap = 0;     /* [num_img, 4608] BF16 final-layer scratch */
     void* d_finb = nullptr; size_t finb_cap = 0;   /* [num_img, 128] BF16 final linear out */
+    void* d_sage_qk = nullptr; size_t sage_qk_cap = 0;   /* [2][H][L_pad][256] INT8 Smooth-K Q/K */
+    void* d_sage_meta = nullptr; size_t sage_meta_cap = 0; /* F32 k_mean[H*256] + per-block q/k scales */
 
     double load_ms = 0.0, fwd_ms = 0.0, sample_ms = 0.0, cond_ms = 0.0;
     int32_t is_loaded = 0;
@@ -1423,6 +1917,7 @@ int32_t ido_free_all(fdit_ideogram46* e) {
     FREE(e->d_attn); FREE(e->d_pos); FREE(e->d_idx); FREE(e->d_mod); FREE(e->d_adaln_in); FREE(e->d_temb);
     if (e->d_inv_freq != nullptr) { cudaError_t r = cudaFree(e->d_inv_freq); if (r != cudaSuccess) err = r; e->d_inv_freq = nullptr; }
     FREE(e->d_xq_i8); FREE(e->d_xsc); FREE(e->d_i32_acc); FREE(e->d_zimg); FREE(e->d_vout); FREE(e->d_fin); FREE(e->d_finb);
+    FREE(e->d_sage_qk); FREE(e->d_sage_meta);
     auto free_lin = [&err](IdoLinear& l) {
         if (l.dev_w != nullptr) { cudaError_t r = cudaFree(l.dev_w); if (r != cudaSuccess) err = r; l.dev_w = nullptr; }
         if (l.dev_bias != nullptr) { cudaError_t r = cudaFree(l.dev_bias); if (r != cudaSuccess) err = r; l.dev_bias = nullptr; }
@@ -1436,6 +1931,40 @@ int32_t ido_free_all(fdit_ideogram46* e) {
     if (e->lt_ws != nullptr) { cudaError_t r = cudaFree(e->lt_ws); if (r != cudaSuccess) err = r; e->lt_ws = nullptr; }
     if (e->lt != nullptr) { cublasLtDestroy(e->lt); e->lt = nullptr; }
     return (err == cudaSuccess) ? FDIT_IDO46_OK : FDIT_IDO46_ERR_CUDA;
+}
+
+/* Hybrid SageAttention-2 pipeline over one D=256 attention call: Smooth-K K-mean -> head-
+ * contiguous per-block INT8 Q/K quantization -> INT8 QK^T + lossless BF16 PV FA kernel.
+ * Scratch buffers are engine-owned (pqk/pmeta/qk_cap/meta_cap grow via ido_ensure) or temporary
+ * (caller passes fresh locals and frees them — 0 B leak). */
+int32_t ido_sage_attention(const void* qkv_dev, void* out_dev, int32_t L, int32_t H, cudaStream_t s,
+                           void** pqk, size_t* qk_cap, void** pmeta, size_t* meta_cap) {
+    const int32_t num_blk = (L + 63) / 64;
+    const int64_t L_pad = static_cast<int64_t>(num_blk) * 64;
+    const size_t qk_bytes = static_cast<size_t>(2) * static_cast<size_t>(H)
+                          * static_cast<size_t>(L_pad) * static_cast<size_t>(kHeadDim);
+    const size_t meta_bytes = static_cast<size_t>(H)
+                            * (static_cast<size_t>(16) * static_cast<size_t>(kHeadDim)
+                               + static_cast<size_t>(2) * static_cast<size_t>(num_blk))
+                            * sizeof(float);
+    if (ido_ensure(pqk, qk_cap, qk_bytes) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
+    if (ido_ensure(pmeta, meta_cap, meta_bytes) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
+    int8_t* q_i8 = static_cast<int8_t*>(*pqk);
+    int8_t* k_i8 = q_i8 + static_cast<size_t>(H) * static_cast<size_t>(L_pad) * static_cast<size_t>(kHeadDim);
+    float* meta = static_cast<float*>(*pmeta);
+    float* k_part = meta;   /* [H][16][256] deterministic per-block partial sums */
+    float* q_scale = meta + static_cast<size_t>(H) * static_cast<size_t>(16) * static_cast<size_t>(kHeadDim);
+    float* k_scale = q_scale + static_cast<size_t>(H) * static_cast<size_t>(num_blk);
+    const __nv_bfloat16* qkv = static_cast<const __nv_bfloat16*>(qkv_dev);
+    __nv_bfloat16* out = static_cast<__nv_bfloat16*>(out_dev);
+
+    ido_sage_kmean_accum_kernel<<<dim3(static_cast<uint32_t>(H), 16), 256, 0, s>>>(qkv, k_part, L, H);
+    ido_sage_quant_qk_kernel<<<dim3(static_cast<uint32_t>(num_blk), static_cast<uint32_t>(H)), 256, 0, s>>>(
+        qkv, k_part, q_i8, k_i8, q_scale, k_scale, L, H);
+    ido_ensure_fa2_sage_carveout();
+    ido_fa2_d256_sage_kernel<<<dim3(static_cast<uint32_t>(num_blk), static_cast<uint32_t>(H)), 128, 0, s>>>(
+        qkv, out, q_i8, k_i8, q_scale, k_scale, L, H);
+    return (cudaGetLastError() == cudaSuccess) ? FDIT_IDO46_OK : FDIT_IDO46_ERR_CUDA;
 }
 
 /* Forward implementation over the packed sequence. sync_after=true synchronizes the stream
@@ -1570,7 +2099,9 @@ int32_t ido_forward_impl(fdit_ideogram46* e, const float* dev_zimg, int32_t grid
                 static_cast<const float*>(e->d_pos), static_cast<const float*>(e->d_inv_freq), L, kNHeads, kNormEps);
         }
 
-        /* D=256 Pure-PTX BF16 FA2 (or scalar FP32 reference when FDIT_IDEO46_ATTN_REF=1). */
+        /* D=256 Pure-PTX BF16 FA2 (or scalar FP32 reference when FDIT_IDEO46_ATTN_REF=1).
+         * High-res (L >= 8192) or FDIT_IDEO46_ATTN_SAGE=1 runs the Hybrid SageAttention-2 path
+         * unless FDIT_IDEO46_ATTN_BF16=1 forces the pure BF16 SoL kernel. */
         {
             const char* ref_env = getenv("FDIT_IDEO46_ATTN_REF");
             const bool use_ref = (ref_env != nullptr && ref_env[0] == '1');
@@ -1578,6 +2109,11 @@ int32_t ido_forward_impl(fdit_ideogram46* e, const float* dev_zimg, int32_t grid
             if (use_ref) {
                 ido_fa2_ref_kernel<<<dim3(L, kNHeads), 256, 0, s>>>(
                     static_cast<const __nv_bfloat16*>(e->d_qkv), static_cast<__nv_bfloat16*>(e->d_attn), L, kNHeads);
+            } else if (!ido_sol_legacy() && !ido_force_bf16_attn() && (L >= 8192 || ido_force_sage_attn())) {
+                if (ido_sage_attention(e->d_qkv, e->d_attn, L, kNHeads, s,
+                                       &e->d_sage_qk, &e->sage_qk_cap,
+                                       &e->d_sage_meta, &e->sage_meta_cap) != FDIT_IDO46_OK)
+                    return FDIT_IDO46_ERR_CUDA;
             } else if (!ido_sol_legacy()) {
                 ido_ensure_fa2_sol_carveout();
                 dim3 sgrid((L + 63) / 64, kNHeads);
@@ -2229,7 +2765,8 @@ FDIT_API int32_t fdit_ideogram46_get_stats(const fdit_ideogram46_t* e, FditIdeog
     out_stats->weights_vram_bytes = wb;
     out_stats->scratch_vram_bytes = e->cond_cap + e->seq_cap + e->tmp_cap +
         e->qkv_cap + e->attn_cap + e->pos_cap + e->idx_cap + e->mod_cap + e->adaln_cap + e->temb_cap +
-        e->xq_cap + e->xsc_cap + e->i32_cap + e->zimg_cap + e->vout_cap + e->fin_cap + e->finb_cap + kLtWsBytes;
+        e->xq_cap + e->xsc_cap + e->i32_cap + e->zimg_cap + e->vout_cap + e->fin_cap + e->finb_cap +
+        e->sage_qk_cap + e->sage_meta_cap + kLtWsBytes;
     out_stats->num_layers = kNLayers;
     out_stats->num_heads = kNHeads;
     out_stats->head_dim = kHeadDim;
@@ -2363,6 +2900,20 @@ FDIT_API int32_t fdit_ideogram46_attn_d256_bf16(
     if (qkv_bf16 == nullptr || out_bf16 == nullptr) return FDIT_IDO46_ERR_ARG;
     if (L <= 0 || H <= 0 || H > 65535) return FDIT_IDO46_ERR_ARG;
     if ((reinterpret_cast<uintptr_t>(qkv_bf16) & 15u) != 0u) return FDIT_IDO46_ERR_ARG;
+    if (!ido_sol_legacy() && !ido_force_bf16_attn() && ido_force_sage_attn()) {
+        /* Hybrid SageAttention-2 path with temporary device buffers — allocated & freed cleanly
+         * before returning (0 B VRAM leak); every alloc error-checked via ido_ensure. */
+        void* tqk = nullptr; size_t tqk_cap = 0;
+        void* tmeta = nullptr; size_t tmeta_cap = 0;
+        const int32_t src = ido_sage_attention(qkv_bf16, out_bf16, L, H, stream,
+                                               &tqk, &tqk_cap, &tmeta, &tmeta_cap);
+        /* Drain the caller's stream BEFORE freeing the temporary sage buffers so no in-flight
+         * kernel can race the cudaFree (async free race). */
+        (void)cudaStreamSynchronize(stream);
+        if (tqk != nullptr) cudaFree(tqk);
+        if (tmeta != nullptr) cudaFree(tmeta);
+        return src;
+    }
     if (!ido_sol_legacy()) {
         ido_ensure_fa2_sol_carveout();
         dim3 sgrid((L + 63) / 64, static_cast<uint32_t>(H));
