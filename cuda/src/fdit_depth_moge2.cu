@@ -655,9 +655,10 @@ static bool validate_shape(const std::string& name, const std::vector<int64_t>& 
     /* ConvStack stems: neck / points_head / normal_head / mask_head. */
     size_t sp = name.find('.');
     std::string stem = name.substr(0, sp);
+    static constexpr const char* kStems[4] = {"neck", "points_head", "normal_head", "mask_head"};
     int si = -1;
     for (int i = 0; i < 4; ++i)
-        if (stem == (const char* const[]){"neck", "points_head", "normal_head", "mask_head"}[i]) si = i;
+        if (stem == kStems[i]) si = i;
     if (si < 0) return false;
     bool is_neck = (si == 0);
     const char* rest = name.c_str() + sp + 1;

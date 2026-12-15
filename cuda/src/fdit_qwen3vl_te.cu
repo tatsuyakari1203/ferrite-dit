@@ -2402,13 +2402,9 @@ static __global__ void __launch_bounds__(128, 2) qv_attn_fa2_sol_kernel(
 #endif
 }
 
-/* Explicit instantiations: LLM D=128 causal GQA and ViT D=72 bidirectional. */
-template __global__ void qv_attn_fa2_sol_kernel<128, 128, 8>(
-    const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
-    int, int, int, int, int, int, int);
-template __global__ void qv_attn_fa2_sol_kernel<72, 80, 5>(
-    const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
-    int, int, int, int, int, int, int);
+/* Instantiated implicitly at launch sites above for <128, 128, 8> and <72, 80, 5>
+ * (internal static __global__ linkage; omitting redundant explicit instantiation avoids
+ * MSVC top-level __restrict signature mismatch). */
 
 /* ViT 2D split-half RoPE on fused qkv [S, 3*1152] (q|k|v). Per head (72 dims) NeoX split-half:
  * pair (t, t+36), t in [0,36); inv_freq[k] = 10000^(-2k/36), k in [0,18) per axis -- pairs t<18

@@ -4823,9 +4823,9 @@ __global__ static __launch_bounds__(256, 1) void v4_hist_e_flat_sol_kernel(
     uint32_t* __restrict__ h_e, uint32_t* __restrict__ h_e_all,
     int32_t W, int32_t H, float edge_e_lo, float edge_e_hi)
 {
-    extern __shared__ uint smem[];
-    uint* sh_all = smem;
-    uint* sh_flat = smem + kV4HistBins;
+    extern __shared__ uint32_t smem[];
+    uint32_t* sh_all = smem;
+    uint32_t* sh_flat = smem + kV4HistBins;
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < kV4HistBins) { sh_all[tid] = 0u; sh_flat[tid] = 0u; }
     __syncthreads();
@@ -4864,13 +4864,13 @@ __global__ static __launch_bounds__(256, 1) void v4_hist_mad_q25_sol_kernel(
     uint32_t* __restrict__ hd1_bk, uint32_t* __restrict__ hd3_bk,
     int32_t W, int32_t H, int32_t cw, int32_t ch, float edge_e_lo, float edge_e_hi)
 {
-    extern __shared__ uint smem[];
-    uint* sh1 = smem;
-    uint* sh2 = smem + kV4HistBins;
-    uint* sh3 = smem + 2 * kV4HistBins;
-    uint* sh2bk = smem + 3 * kV4HistBins;
-    uint* sh1bk = smem + 4 * kV4HistBins;
-    uint* sh3bk = smem + 5 * kV4HistBins;
+    extern __shared__ uint32_t smem[];
+    uint32_t* sh1 = smem;
+    uint32_t* sh2 = smem + kV4HistBins;
+    uint32_t* sh3 = smem + 2 * kV4HistBins;
+    uint32_t* sh2bk = smem + 3 * kV4HistBins;
+    uint32_t* sh1bk = smem + 4 * kV4HistBins;
+    uint32_t* sh3bk = smem + 5 * kV4HistBins;
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < kV4HistBins) {
         sh1[tid] = 0u; sh2[tid] = 0u; sh3[tid] = 0u;

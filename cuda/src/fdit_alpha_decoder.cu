@@ -2700,12 +2700,9 @@ static __global__ void __launch_bounds__(128, 2) ad_cross_attn_fa2_sol_kernel(
     }
 }
 
-/* Explicit instantiations: kHD == 32 (attention_heads=8 @ sc0=256) AND kHD == 64
- * (attention_heads=4 @ sc0=256). Any other hd falls through to the legacy path. */
-template __global__ void ad_cross_attn_fa2_sol_kernel<32>(
-    const __half*, const __half*, const __half*, __half*, int32_t, int32_t);
-template __global__ void ad_cross_attn_fa2_sol_kernel<64>(
-    const __half*, const __half*, const __half*, __half*, int32_t, int32_t);
+/* Instantiated implicitly at launch sites below for kHD == 32 and kHD == 64
+ * (internal static __global__ linkage; omitting redundant explicit instantiation avoids
+ * MSVC top-level __restrict signature mismatch). */
 
 /* ============================================================================
  * FD-W30f: Exact 0-BIT-DIFF overlapped-halo SMEM multi-step fused MLFE level kernel.

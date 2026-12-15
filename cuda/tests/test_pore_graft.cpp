@@ -25,6 +25,9 @@
 #include "fdit_pore_graft.h"
 
 #include <cmath>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -387,8 +390,11 @@ static void run_pore_case(cudaStream_t stream, int W, int H, const FditPoreGraft
     void* dWs = nullptr;
     CHECK(ws_need > 0 && cudaMalloc(&dWs, (size_t)ws_need) == cudaSuccess, "pore case workspace alloc");
     if (!dO || !dA || !dOut || (with_protect && !dProt) || !dWs) {
-        if (dO) cudaFree(dO); if (dA) cudaFree(dA); if (dOut) cudaFree(dOut);
-        if (dProt) cudaFree(dProt); if (dWs) cudaFree(dWs);
+        if (dO) cudaFree(dO);
+        if (dA) cudaFree(dA);
+        if (dOut) cudaFree(dOut);
+        if (dProt) cudaFree(dProt);
+        if (dWs) cudaFree(dWs);
         return;
     }
     upload_f32(dO, hOrig); upload_f32(dA, hAi);
