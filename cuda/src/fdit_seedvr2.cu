@@ -2707,10 +2707,10 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
     } else if (cfg.residency_mode == FDIT_SVR2_MODE_HYBRID) {
         res_n = std::max(0, std::min(dit->num_layers, cfg.hybrid_resident_blocks));
     } else {
-        /* AUTO: keep all resident if free VRAM >= total + 2.0 GiB headroom; else pack hybrid. */
+        /* AUTO: keep all resident if free VRAM >= total + 1.375 GiB headroom; else pack hybrid. */
         size_t free_b = 0u, total_b = 0u;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            const size_t reserve = 2048ULL * 1024ULL * 1024ULL;
+            const size_t reserve = 1408ULL * 1024ULL * 1024ULL;
             if (free_b >= reserve && free_b - reserve >= total_blk_bytes) {
                 res_n = dit->num_layers;
             } else {
@@ -2735,7 +2735,13 @@ FDIT_API int32_t fdit_seedvr2_dit_create(
     dit->resident_dev.resize(static_cast<size_t>(res_n), nullptr);
     dit->streamed_host.resize(static_cast<size_t>(dit->num_layers - res_n));
 
+    if (dit->num_layers > 0) {
+        fdit::prefetch_tensors_by_prefix(mf, db, tm, "blocks.0.");
+    }
     for (int32_t i = 0; i < dit->num_layers; ++i) {
+        if (i + 1 < dit->num_layers) {
+            fdit::prefetch_tensors_by_prefix(mf, db, tm, "blocks." + std::to_string(i + 1) + ".");
+        }
         const auto& bl = dit->layouts[i];
         uint8_t* dst = nullptr;
         if (i < res_n) {
@@ -3155,12 +3161,15 @@ FDIT_API int32_t fdit_seedvr2_dit_forward_f32(
             return cudaGetLastError();
         };
 
-        /* Token-chunked vid MLP (S = 4096 / 8192). */
-        for (int32_t off = 0; off < L; off += s_mlp) {
-            const int32_t cm = std::min(s_mlp, L - off);
+        /* Token-chunked vid MLP (S = 4096 / 8192; balance tail so cm >= 256 for fused IMMA). */
+        for (int32_t off = 0; off < L; ) {
+            const int32_t rem = L - off;
+            const int32_t cm = (rem > s_mlp && (rem - s_mlp) < 256 && rem >= 512)
+                                   ? (rem - 256) : std::min(s_mlp, rem);
             ce = run_mlp_span(sc.vid + static_cast<size_t>(off) * D, cm, bl.vid,
                               dit->d_mod_scale, dit->d_mod_shift, dit->d_mod_gate);
             if (ce != cudaSuccess) return FDIT_SVR2_ERR_CUDA;
+            off += cm;
         }
         /* txt MLP (skipped on 3B last layer; also skippable on 7B last layer since txt isn't used after!). */
         if (!last_vid_only && i + 1 < dit->num_layers) {

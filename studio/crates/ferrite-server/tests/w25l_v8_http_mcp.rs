@@ -78,7 +78,9 @@ impl TestEnv {
         let mut state = ServerState::new(service, assets, config);
         // Force the offline engine so every live path answers a deterministic clean 503 on this
         // CPU-only host (never panics), while dry_run paths stay fully offline regardless.
-        state.engine = Arc::new(DynamicEngine::offline("w25l test host has no ferrite_dit library"));
+        state.engine = Arc::new(DynamicEngine::offline(
+            "w25l test host has no ferrite_dit library",
+        ));
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -102,9 +104,18 @@ impl TestEnv {
     /// Store a solid-color PNG fixture at explicit dimensions.
     fn store_fixture_wh(&self, r: u8, g: u8, b: u8, w: u32, h: u32) -> String {
         let rgb8 = [r, g, b];
-        let buf: Vec<u8> = rgb8.iter().copied().cycle().take((w * h * 3) as usize).collect();
+        let buf: Vec<u8> = rgb8
+            .iter()
+            .copied()
+            .cycle()
+            .take((w * h * 3) as usize)
+            .collect();
         let png = encode_png_rgb8(&buf, w, h).expect("encode fixture png");
-        self.state.assets.put(&png, "image/png").expect("put fixture").sha256
+        self.state
+            .assets
+            .put(&png, "image/png")
+            .expect("put fixture")
+            .sha256
     }
 
     /// A valid-format but unknown 64-hex SHA key (guaranteed absent from the fresh store).
@@ -196,7 +207,9 @@ fn mcp_text(result: &Value) -> Value {
 /// Assert a numeric JSON field within `tol` of `expected` (f32 preset scalings like the bit-exact
 /// halving of 0.64 serialize as 0.31999999…, so exact equality is not representable).
 fn assert_close(field: &Value, expected: f64, tol: f64) {
-    let got = field.as_f64().unwrap_or_else(|| panic!("{field} is not a number"));
+    let got = field
+        .as_f64()
+        .unwrap_or_else(|| panic!("{field} is not a number"));
     assert!(
         (got - expected).abs() <= tol,
         "{field} must be within {tol} of {expected}"
@@ -215,8 +228,15 @@ async fn v8_routes_registered_and_dry_run_happy_paths() {
     // Health advertises the three new protected paths.
     let health = get(&env, "/v1/health");
     assert_eq!(health.status, 200);
-    let paths = health.json()["paths"].as_array().cloned().unwrap_or_default();
-    for p in ["/v1/v8/skin-blotch", "/v1/v8/lens-match", "/v1/v8/roi-chain-lock"] {
+    let paths = health.json()["paths"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for p in [
+        "/v1/v8/skin-blotch",
+        "/v1/v8/lens-match",
+        "/v1/v8/roi-chain-lock",
+    ] {
         assert!(paths.iter().any(|v| v == p), "health paths missing {p}");
     }
 
@@ -461,13 +481,23 @@ async fn v8_mcp_tools_list_and_dry_run_calls() {
         &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
     );
     assert_eq!(r.status, 200);
-    let tools = r.json()["result"]["tools"].as_array().cloned().expect("tools array");
-    for name in ["ferrite_skin_blotch_v8", "ferrite_lens_match", "ferrite_roi_chain_lock"] {
+    let tools = r.json()["result"]["tools"]
+        .as_array()
+        .cloned()
+        .expect("tools array");
+    for name in [
+        "ferrite_skin_blotch_v8",
+        "ferrite_lens_match",
+        "ferrite_roi_chain_lock",
+    ] {
         let t = tools
             .iter()
             .find(|t| t["name"] == name)
             .unwrap_or_else(|| panic!("tool {name} missing from tools/list"));
-        assert!(t["inputSchema"].is_object(), "tool {name} lacks inputSchema");
+        assert!(
+            t["inputSchema"].is_object(),
+            "tool {name} lacks inputSchema"
+        );
     }
 
     // Skin blotch dry run through MCP: offline config summary, isError false.

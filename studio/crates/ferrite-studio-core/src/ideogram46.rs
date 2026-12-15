@@ -18,7 +18,8 @@ use std::path::Path;
 
 use crate::cuda_rt::{DeviceBuf, global_cuda_runtime};
 use crate::ffi::{
-    CoreDitSymbols, DynamicEngine, FditFlux2Vae, FditIdeogram46, FditIdeogram46Config, FditQwen3VlTe,
+    CoreDitSymbols, DynamicEngine, FDIT_IDO46_SAMPLER_AB2, FDIT_IDO46_SAMPLER_AUTO,
+    FDIT_IDO46_SAMPLER_EULER, FditFlux2Vae, FditIdeogram46, FditIdeogram46Config, FditQwen3VlTe,
     FditQwen3VlTeConfig, Ideogram46Symbols, Qwen21StackSymbols,
 };
 use crate::qwen21_sculpt::Qwen21Tokenizer;
@@ -225,6 +226,39 @@ pub fn run_ideogram46_pipeline_rgb_f32(
     seed: u64,
     prompt_utf8: &str,
 ) -> Result<Vec<f32>, String> {
+    run_ideogram46_pipeline_ex_rgb_f32(
+        engine,
+        paths,
+        width,
+        height,
+        steps,
+        seed,
+        FDIT_IDO46_SAMPLER_AUTO,
+        prompt_utf8,
+    )
+}
+
+/// Extended Ideogram 4.6 Dev pipeline entry point with explicit sampler selection
+/// (`FDIT_IDO46_SAMPLER_AUTO`, `FDIT_IDO46_SAMPLER_EULER`, or `FDIT_IDO46_SAMPLER_AB2`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_ideogram46_pipeline_ex_rgb_f32(
+    engine: &DynamicEngine,
+    paths: &Ideogram46ModelPaths,
+    width: u32,
+    height: u32,
+    steps: i32,
+    seed: u64,
+    sampler_mode: i32,
+    prompt_utf8: &str,
+) -> Result<Vec<f32>, String> {
+    if !matches!(
+        sampler_mode,
+        FDIT_IDO46_SAMPLER_AUTO | FDIT_IDO46_SAMPLER_EULER | FDIT_IDO46_SAMPLER_AB2
+    ) {
+        return Err(format!(
+            "ideogram-4.6-dev invalid sampler_mode={sampler_mode} (expected -1, 0, or 1)"
+        ));
+    }
     // ---- Upfront validation (before ANY engine / CUDA acquisition) ----
     validate_args(width, height, steps, paths)?;
 
@@ -244,8 +278,10 @@ pub fn run_ideogram46_pipeline_rgb_f32(
         .ok_or("no CUDA runtime available for the ideogram-4.6-dev pipeline")?;
 
     // ---- Tokenize via the RAII Qwen3-VL tokenizer guard ----
+    // Official Ideogram4_6Pipeline text-only (num_refs == 0) chat template appends the
+    // `<|im_start|>assistant\n` turn header (IDEO-1 parity vs ComfyUI Ideogram4TEModel).
     let tokenizer = Qwen21Tokenizer::load(engine, &paths.tokenizer_dir)?;
-    let formatted = format!("<|im_start|>user\n{prompt_utf8}<|im_end|>\n");
+    let formatted = format!("<|im_start|>user\n{prompt_utf8}<|im_end|>\n<|im_start|>assistant\n");
     let token_ids = tokenizer.encode_raw(&formatted)?;
     if token_ids.is_empty() {
         return Err("ideogram-4.6-dev prompt encoded to zero tokens".to_string());
@@ -272,14 +308,18 @@ pub fn run_ideogram46_pipeline_rgb_f32(
         if rc != 0 || ctx.is_null() {
             return Err(rc_msg("fdit_qwen3vl_te_load", rc));
         }
-        let te = TeGuard { syms: stack, raw: ctx };
+        let te = TeGuard {
+            syms: stack,
+            raw: ctx,
+        };
 
-        let feat_elems = token_ids.len().checked_mul(IDEGRAM46_LLM_FEATURE_DIM).ok_or(
-            "ideogram-4.6-dev feature buffer overflows the element budget",
-        )?;
-        let feat_bytes = feat_elems.checked_mul(4).ok_or(
-            "ideogram-4.6-dev feature buffer overflows this address space",
-        )?;
+        let feat_elems = token_ids
+            .len()
+            .checked_mul(IDEGRAM46_LLM_FEATURE_DIM)
+            .ok_or("ideogram-4.6-dev feature buffer overflows the element budget")?;
+        let feat_bytes = feat_elems
+            .checked_mul(4)
+            .ok_or("ideogram-4.6-dev feature buffer overflows this address space")?;
         let mut d_feat = DeviceBuf::alloc(rt.clone(), feat_bytes)
             .map_err(|e| format!("ideogram-4.6-dev TE feature allocation failed: {e}"))?;
 
@@ -306,9 +346,9 @@ pub fn run_ideogram46_pipeline_rgb_f32(
         }
 
         let mut feats = vec![0.0f32; feat_elems];
-        d_feat.copy_to_host(unsafe { f32_slice_as_u8_mut(&mut feats) }).map_err(|e| {
-            format!("ideogram-4.6-dev TE feature D2H copy failed: {e}")
-        })?;
+        d_feat
+            .copy_to_host(unsafe { f32_slice_as_u8_mut(&mut feats) })
+            .map_err(|e| format!("ideogram-4.6-dev TE feature D2H copy failed: {e}"))?;
         feats // TeGuard drops HERE -> fdit_qwen3vl_te_free reclaims the TE's VRAM before DiT loads.
     };
 
@@ -364,27 +404,49 @@ pub fn run_ideogram46_pipeline_rgb_f32(
             return Err(rc_msg("fdit_ideogram46_set_conditioning", rc));
         }
 
-        // Full V4_6_TURBO_12 Euler sampling loop (CFG-free), seeded Gaussian when z_init == NULL.
-        let mut z = vec![0.0f32; num_img.checked_mul(IDEGRAM46_TOKEN_DIM).ok_or(
-            "ideogram-4.6-dev sample buffer overflows the element budget",
-        )?];
-        // SAFETY: `z` holds exactly num_img * 128 floats; NULL z_init triggers the seeded Gaussian;
-        // NULL stream == default. The loop is stream-async, synchronized below before reading `z`.
-        let rc = unsafe {
-            (ido.sample_f32)(
-                dit.raw,
-                std::ptr::null(),
-                gh,
-                gw,
-                seed as u32,
-                z.as_mut_ptr(),
-                std::ptr::null_mut(),
-            )
+        // Full V4_6_TURBO_12 sampling loop (CFG-free), seeded Gaussian when z_init == NULL.
+        // Uses `sample_ex_f32` when exported (enabling damped 2nd-order AB2 multistep), with
+        // graceful fallback to `sample_f32` on older 12-symbol builds.
+        let mut z = vec![
+            0.0f32;
+            num_img
+                .checked_mul(IDEGRAM46_TOKEN_DIM)
+                .ok_or("ideogram-4.6-dev sample buffer overflows the element budget",)?
+        ];
+        let (sample_fn_name, rc) = if let Some(sample_ex) = ido.sample_ex_f32 {
+            // SAFETY: `z` holds num_img * 128 floats; `sampler_mode` validated above.
+            let rc = unsafe {
+                sample_ex(
+                    dit.raw,
+                    std::ptr::null(),
+                    gh,
+                    gw,
+                    seed as u32,
+                    sampler_mode,
+                    z.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            ("fdit_ideogram46_sample_ex_f32", rc)
+        } else {
+            // SAFETY: `z` holds exactly num_img * 128 floats; NULL z_init triggers seeded Gaussian.
+            let rc = unsafe {
+                (ido.sample_f32)(
+                    dit.raw,
+                    std::ptr::null(),
+                    gh,
+                    gw,
+                    seed as u32,
+                    z.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            ("fdit_ideogram46_sample_f32", rc)
         };
         rt.device_synchronize()
             .map_err(|e| format!("ideogram-4.6-dev sample synchronize failed: {e}"))?;
         if rc != 0 {
-            return Err(rc_msg("fdit_ideogram46_sample_f32", rc));
+            return Err(rc_msg(sample_fn_name, rc));
         }
 
         // Inverse 2x2 output packing: denormalized raw [32, lat_h, lat_w] NCHW host latent.
@@ -531,6 +593,103 @@ pub fn ideogram46_snapback_rgb8(
     Ok(dst)
 }
 
+/// Safe helper wrapping `fdit_ideogram46_snapback_ex_rgb8`: supports optional binary/greyscale
+/// `mask_u8` (`width * height` bytes) and optional `change_ref_rgb8` (`width * height * 3` bytes).
+#[allow(clippy::too_many_arguments)]
+pub fn ideogram46_snapback_ex_rgb8(
+    engine: &DynamicEngine,
+    out_rgb8: &[u8],
+    ref_rgb8: &[u8],
+    mask_u8: Option<&[u8]>,
+    change_ref_rgb8: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    change_thr: f32,
+    blur_sigma: f32,
+    feather_px: f32,
+    shade_match: bool,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("ideogram46_snapback_ex_rgb8: dims must be non-zero".to_string());
+    }
+    let px_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or("ideogram46_snapback_ex_rgb8: dims overflow the element budget")?;
+    let expected_rgb = px_count
+        .checked_mul(3)
+        .ok_or("ideogram46_snapback_ex_rgb8: RGB byte size overflows the element budget")?;
+    if out_rgb8.len() != expected_rgb || ref_rgb8.len() != expected_rgb {
+        return Err(format!(
+            "ideogram46_snapback_ex_rgb8: out/ref len ({}/{}) must equal width*height*3 = {}",
+            out_rgb8.len(),
+            ref_rgb8.len(),
+            expected_rgb
+        ));
+    }
+    if let Some(m) = mask_u8
+        && m.len() != px_count
+    {
+        return Err(format!(
+            "ideogram46_snapback_ex_rgb8: mask_u8 len {} must equal width*height = {}",
+            m.len(),
+            px_count
+        ));
+    }
+    if let Some(cr) = change_ref_rgb8
+        && cr.len() != expected_rgb
+    {
+        return Err(format!(
+            "ideogram46_snapback_ex_rgb8: change_ref_rgb8 len {} must equal width*height*3 = {}",
+            cr.len(),
+            expected_rgb
+        ));
+    }
+    if !change_thr.is_finite() || !(0.0..=255.0).contains(&change_thr) {
+        return Err(format!(
+            "ideogram46_snapback_ex_rgb8: change_thr={change_thr} must be finite and within [0, 255]"
+        ));
+    }
+    if !blur_sigma.is_finite() || blur_sigma < 0.0 {
+        return Err(format!(
+            "ideogram46_snapback_ex_rgb8: blur_sigma={blur_sigma} must be finite and >= 0"
+        ));
+    }
+    if !feather_px.is_finite() || feather_px < 0.0 {
+        return Err(format!(
+            "ideogram46_snapback_ex_rgb8: feather_px={feather_px} must be finite and >= 0"
+        ));
+    }
+
+    let syms = engine
+        .ideogram46()
+        .map_err(|e| format!("ideogram46 symbols unavailable: {e}"))?;
+    let snapback_ex = syms
+        .snapback_ex_rgb8
+        .ok_or_else(|| "fdit_ideogram46_snapback_ex_rgb8 symbol unavailable".to_string())?;
+
+    let mut dst = vec![0u8; expected_rgb];
+    // SAFETY: slice lengths and scalar bounds are validated above.
+    let rc = unsafe {
+        snapback_ex(
+            out_rgb8.as_ptr(),
+            ref_rgb8.as_ptr(),
+            mask_u8.map_or(std::ptr::null(), <[u8]>::as_ptr),
+            change_ref_rgb8.map_or(std::ptr::null(), <[u8]>::as_ptr),
+            width as i32,
+            height as i32,
+            change_thr,
+            blur_sigma,
+            feather_px,
+            i32::from(shade_match),
+            dst.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(rc_msg("fdit_ideogram46_snapback_ex_rgb8", rc));
+    }
+    Ok(dst)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,8 +724,8 @@ mod tests {
     fn snapback_validates_lengths_and_params_upfront() {
         let engine = DynamicEngine::offline("w33d-unit");
         let px = vec![7u8; 16 * 16 * 3];
-        let err = ideogram46_snapback_rgb8(&engine, &px, &px, 0, 16, 0.1, 1.0, 2.0, false)
-            .unwrap_err();
+        let err =
+            ideogram46_snapback_rgb8(&engine, &px, &px, 0, 16, 0.1, 1.0, 2.0, false).unwrap_err();
         assert!(err.contains("non-zero"), "got: {err}");
         let err = ideogram46_snapback_rgb8(&engine, &px, &px[..10], 16, 16, 0.1, 1.0, 2.0, false)
             .unwrap_err();
@@ -574,11 +733,12 @@ mod tests {
         let err = ideogram46_snapback_rgb8(&engine, &px, &px, 16, 16, f32::NAN, 1.0, 2.0, false)
             .unwrap_err();
         assert!(err.contains("change_thr"), "got: {err}");
-        let err = ideogram46_snapback_rgb8(&engine, &px, &px, 16, 16, 0.1, -1.0, 2.0, false)
-            .unwrap_err();
+        let err =
+            ideogram46_snapback_rgb8(&engine, &px, &px, 16, 16, 0.1, -1.0, 2.0, false).unwrap_err();
         assert!(err.contains("blur_sigma"), "got: {err}");
-        let err = ideogram46_snapback_rgb8(&engine, &px, &px, 16, 16, 0.1, 1.0, f32::INFINITY, false)
-            .unwrap_err();
+        let err =
+            ideogram46_snapback_rgb8(&engine, &px, &px, 16, 16, 0.1, 1.0, f32::INFINITY, false)
+                .unwrap_err();
         assert!(err.contains("feather_px"), "got: {err}");
     }
 
@@ -593,8 +753,8 @@ mod tests {
             tokenizer_dir: dir.join("nope_tok"),
         };
         // Bad args error BEFORE any engine acquisition (works on a purely offline host).
-        let err = run_ideogram46_pipeline_rgb_f32(&engine, &paths, 255, 1024, 12, 7, "hi")
-            .unwrap_err();
+        let err =
+            run_ideogram46_pipeline_rgb_f32(&engine, &paths, 255, 1024, 12, 7, "hi").unwrap_err();
         assert!(err.contains("at least"), "got: {err}");
     }
 }

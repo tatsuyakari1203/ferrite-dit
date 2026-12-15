@@ -81,11 +81,59 @@ jobs:
 
       - name: Install CUDA Toolkit
         if: ${{ inputs.build_cuda_dll == true }}
-        uses: Jimver/cuda-toolkit@v0.2.26
-        with:
-          cuda: ${{ env.CUDA_VERSION }}
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "visual_studio_integration"]'
-          method: 'network'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:CUDA_VERSION.Trim()
+          if ($ver -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+            throw "Invalid CUDA_VERSION '$ver' (expected MAJOR.MINOR.PATCH, e.g. 12.8.1)"
+          }
+          $mm = "$($Matches[1]).$($Matches[2])"
+          $mmUnder = "$($Matches[1])_$($Matches[2])"
+          $url = "https://developer.download.nvidia.com/compute/cuda/$ver/network_installers/cuda_${ver}_windows_network.exe"
+          $installer = Join-Path $env:RUNNER_TEMP "cuda_${ver}_windows_network.exe"
+          Write-Host "Downloading CUDA Toolkit $ver network installer from $url ..."
+          & curl.exe -fSL --retry 5 --retry-connrefused -o $installer $url
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $installer)) {
+            throw "Failed to download CUDA installer from $url"
+          }
+          $subPkgs = @(
+            "-s", "-n",
+            "nvcc_$mm",
+            "cudart_$mm",
+            "cublas_$mm",
+            "cublas_dev_$mm",
+            "visual_studio_integration_$mm"
+          )
+          $proc = Start-Process -FilePath $installer -ArgumentList $subPkgs -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "CUDA silent installer failed with exit code $($proc.ExitCode)"
+          }
+          Remove-Item -Force $installer -ErrorAction SilentlyContinue
+
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$mm"
+          if (-not (Test-Path (Join-Path $cudaPath "bin\nvcc.exe"))) {
+            throw "nvcc.exe missing after install at $cudaPath\bin\nvcc.exe"
+          }
+          $msbuildExt = Join-Path $cudaPath "extras\visual_studio_integration\MSBuildExtensions"
+          $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if ((Test-Path $msbuildExt) -and (Test-Path $vsWhere)) {
+            $vsRoot = & $vsWhere -latest -products * -version "[17.0,19.0)" -property installationPath 2>$null
+            if ($vsRoot) {
+              $bcDir = Join-Path $vsRoot "MSBuild\Microsoft\VC\v170\BuildCustomizations"
+              if (Test-Path $bcDir) {
+                Copy-Item -Force (Join-Path $msbuildExt "*") $bcDir
+              }
+            }
+          }
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          "CUDA_PATH_V${mmUnder}=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          "CUDA_PATH_VX_Y=CUDA_PATH_V${mmUnder}" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          $binX64 = Join-Path $cudaPath "bin\x64"
+          if (Test-Path $binX64) {
+            $binX64 | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding ascii
+          }
+          (Join-Path $cudaPath "bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding ascii
 
       - name: Build ferrite_dit.dll (optional CUDA bundle)
         if: ${{ inputs.build_cuda_dll == true }}
@@ -102,7 +150,8 @@ jobs:
             .\scripts\build_windows.ps1 `
               -Archs $env:CUDA_ARCHS `
               -BuildDir "cuda/build-win" `
-              -Config "Release"
+              -Config "Release" `
+              -ExpectedExports 408
           } else {
             cmake -S cuda -B cuda/build-win -G "Visual Studio 17 2022" -A x64 `
               "-DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCHS"

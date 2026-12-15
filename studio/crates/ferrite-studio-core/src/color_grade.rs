@@ -17,11 +17,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::cuda_rt::{DeviceBuf, global_cuda_runtime};
 use crate::ffi::{
-    DynamicEngine, EngineMode, FditColorMatchConfig, FditColorMatchStats, FditColorWheelsConfig,
-    FditCrystalGradeConfig, FditDehazeClarityConfig, FditEditorialGradeConfig,
-    FditFreqSepConfig, FditHslSelectiveConfig, FditHighlightRecoveryConfig, FditLensOpticsConfig,
-    FditLocalTonemapConfig, FditOutputSharpenConfig, FditSkinRetouchConfig, FditToneCurveConfig,
-    FditVision3GrainConfig, FditWhiteBalanceConfig, FDIT_TONE_CURVE_MAX_KNOTS,
+    DynamicEngine, EngineMode, FDIT_TONE_CURVE_MAX_KNOTS, FditColorMatchConfig,
+    FditColorMatchStats, FditColorWheelsConfig, FditCrystalGradeConfig, FditDehazeClarityConfig,
+    FditEditorialGradeConfig, FditFreqSepConfig, FditHighlightRecoveryConfig,
+    FditHslSelectiveConfig, FditLensOpticsConfig, FditLocalTonemapConfig, FditOutputSharpenConfig,
+    FditSkinRetouchConfig, FditToneCurveConfig, FditVision3GrainConfig, FditWhiteBalanceConfig,
 };
 use crate::lens_match::{LensMatchPreset, lens_match_config_for_preset};
 use crate::qwen21_sculpt::{OpticalSculptPreset, optical_sculpt_config_for_preset};
@@ -308,7 +308,12 @@ impl ProColorGrade {
         check_range("dehaze_strength", self.dehaze_strength, -1.0, 1.0)?;
         check_range("clarity_strength", self.clarity_strength, 0.0, 1.0)?;
         check_range("local_shadow_recover", self.local_shadow_recover, 0.0, 1.0)?;
-        check_range("local_highlight_recover", self.local_highlight_recover, 0.0, 1.0)?;
+        check_range(
+            "local_highlight_recover",
+            self.local_highlight_recover,
+            0.0,
+            1.0,
+        )?;
         check_range("local_detail_boost", self.local_detail_boost, 0.0, 1.0)?;
         check_range("curve_opacity", self.curve_opacity, 0.0, 1.0)?;
         for (i, v) in self.hsl_hue_shift_deg.iter().enumerate() {
@@ -347,7 +352,12 @@ impl ProColorGrade {
         check_range("color_match_opacity", self.color_match_opacity, 0.0, 1.0)?;
         check_range("crystal_strength", self.crystal_strength, 0.0, 2.0)?;
         check_range("editorial_strength", self.editorial_strength, 0.0, 1.0)?;
-        check_range("optical_sculpt_opacity", self.optical_sculpt_opacity, 0.0, 1.0)?;
+        check_range(
+            "optical_sculpt_opacity",
+            self.optical_sculpt_opacity,
+            0.0,
+            1.0,
+        )?;
         check_range("freq_sep_smooth", self.freq_sep_smooth, 0.0, 1.0)?;
         check_range("freq_sep_clarity", self.freq_sep_clarity, 0.0, 1.0)?;
         check_range("skin_retouch_smooth", self.skin_retouch_smooth, 0.0, 1.0)?;
@@ -623,7 +633,9 @@ fn validate_image(
         )));
     }
     let rgb_bytes = rgb_elems.checked_mul(4).ok_or_else(|| {
-        crate::ServiceError::InvalidRequest(format!("{tag}: image too large for this address space"))
+        crate::ServiceError::InvalidRequest(format!(
+            "{tag}: image too large for this address space"
+        ))
     })?;
     Ok((px, width as i32, height as i32, rgb_bytes))
 }
@@ -739,7 +751,8 @@ pub fn apply_pro_color_grade_gpu(
     // Optional reference-shot buffer for color match (independent dims; measured with its own w/h).
     let mut d_ref: Option<DeviceBuf> = None;
     let mut ref_dims: Option<(i32, i32)> = None;
-    let color_match_active = grade.color_match_ref_shot_id.is_some() && grade.color_match_opacity > 0.0;
+    let color_match_active =
+        grade.color_match_ref_shot_id.is_some() && grade.color_match_opacity > 0.0;
     if color_match_active {
         let (ref_rgb, ref_w, ref_h) = ref_shot_linear.ok_or_else(|| {
             crate::ServiceError::MissingAsset("color match reference shot linear RGB".into())
@@ -803,7 +816,11 @@ pub fn apply_pro_color_grade_gpu(
     }
 
     // ---- Stage 2: Exposure EV + Contrast + Saturation (+ merged wheels when enabled) ----
-    let ev_gain = if grade.exposure_ev != 0.0 { grade.exposure_ev.exp2() } else { 1.0 };
+    let ev_gain = if grade.exposure_ev != 0.0 {
+        grade.exposure_ev.exp2()
+    } else {
+        1.0
+    };
     let wheels_active = grade.wheels_enabled && grade.wheels_opacity > 0.0;
     let light_active = grade.exposure_ev != 0.0 || grade.contrast != 1.0 || grade.saturation != 1.0;
     if wheels_active || light_active {
@@ -831,17 +848,42 @@ pub fn apply_pro_color_grade_gpu(
         unsafe { (pc.color_wheels_default_config)(&mut cfg) };
         for i in 0..3 {
             // Exposure EV gain multiplies the slope; clamp into the C ABI's [0.1, 4.0] window.
-            cfg.slope[i] = ((if wheels_active { grade.slope[i] } else { 1.0 }) * ev_gain).clamp(0.1, 4.0);
+            cfg.slope[i] =
+                ((if wheels_active { grade.slope[i] } else { 1.0 }) * ev_gain).clamp(0.1, 4.0);
             cfg.power[i] = if wheels_active { grade.power[i] } else { 1.0 };
             cfg.offset[i] = if wheels_active { grade.offset[i] } else { 0.0 };
         }
         // Split-tone tints map the DTO's [-1, 1] window into the C ABI's [-0.15, 0.15] window.
-        cfg.shadow_tint_a = if wheels_active { grade.shadow_tint[0] * 0.15 } else { cfg.shadow_tint_a };
-        cfg.shadow_tint_b = if wheels_active { grade.shadow_tint[1] * 0.15 } else { cfg.shadow_tint_b };
-        cfg.mid_tint_a = if wheels_active { grade.mid_tint[0] * 0.15 } else { cfg.mid_tint_a };
-        cfg.mid_tint_b = if wheels_active { grade.mid_tint[1] * 0.15 } else { cfg.mid_tint_b };
-        cfg.high_tint_a = if wheels_active { grade.high_tint[0] * 0.15 } else { cfg.high_tint_a };
-        cfg.high_tint_b = if wheels_active { grade.high_tint[1] * 0.15 } else { cfg.high_tint_b };
+        cfg.shadow_tint_a = if wheels_active {
+            grade.shadow_tint[0] * 0.15
+        } else {
+            cfg.shadow_tint_a
+        };
+        cfg.shadow_tint_b = if wheels_active {
+            grade.shadow_tint[1] * 0.15
+        } else {
+            cfg.shadow_tint_b
+        };
+        cfg.mid_tint_a = if wheels_active {
+            grade.mid_tint[0] * 0.15
+        } else {
+            cfg.mid_tint_a
+        };
+        cfg.mid_tint_b = if wheels_active {
+            grade.mid_tint[1] * 0.15
+        } else {
+            cfg.mid_tint_b
+        };
+        cfg.high_tint_a = if wheels_active {
+            grade.high_tint[0] * 0.15
+        } else {
+            cfg.high_tint_a
+        };
+        cfg.high_tint_b = if wheels_active {
+            grade.high_tint[1] * 0.15
+        } else {
+            cfg.high_tint_b
+        };
         // split_balance must stay inside the C ABI's [0.15, 0.85] window: keep the default when
         // inactive, else map the DTO's [-1, 1] onto (0.5 +/- 0.35).
         cfg.split_balance = if wheels_active {
@@ -851,7 +893,11 @@ pub fn apply_pro_color_grade_gpu(
         };
         cfg.saturation = grade.saturation;
         cfg.contrast = grade.contrast;
-        cfg.opacity = if wheels_active { grade.wheels_opacity } else { 1.0 };
+        cfg.opacity = if wheels_active {
+            grade.wheels_opacity
+        } else {
+            1.0
+        };
         cfg.input_is_linear = 1;
         let rc = unsafe {
             (pc.color_wheels_apply_rgb_f32)(
@@ -898,7 +944,13 @@ pub fn apply_pro_color_grade_gpu(
         cfg.is_linear = 1;
         let rc = unsafe {
             (pc.highlight_recovery_apply_f32)(
-                pp.src_ptr(), pp.dst_ptr(), std::ptr::null(), w, h, &cfg, std::ptr::null_mut(),
+                pp.src_ptr(),
+                pp.dst_ptr(),
+                std::ptr::null(),
+                w,
+                h,
+                &cfg,
+                std::ptr::null_mut(),
             )
         };
         if rc != 0 {
@@ -931,7 +983,15 @@ pub fn apply_pro_color_grade_gpu(
         cfg.opacity = 1.0;
         cfg.is_linear = 1;
         let rc = unsafe {
-            (pc.dehaze_clarity_apply_f32)(pp.src_ptr(), pp.dst_ptr(), std::ptr::null(), w, h, &cfg, std::ptr::null_mut())
+            (pc.dehaze_clarity_apply_f32)(
+                pp.src_ptr(),
+                pp.dst_ptr(),
+                std::ptr::null(),
+                w,
+                h,
+                &cfg,
+                std::ptr::null_mut(),
+            )
         };
         if rc != 0 {
             return Err(map_rc("fdit_dehaze_clarity_apply_f32", rc));
@@ -941,7 +1001,10 @@ pub fn apply_pro_color_grade_gpu(
     }
 
     // ---- Stage 5: Local tonemap (shadow / highlight recover + detail boost) ----
-    if grade.local_shadow_recover != 0.0 || grade.local_highlight_recover != 0.0 || grade.local_detail_boost != 0.0 {
+    if grade.local_shadow_recover != 0.0
+        || grade.local_highlight_recover != 0.0
+        || grade.local_detail_boost != 0.0
+    {
         let mut cfg = FditLocalTonemapConfig {
             shadow_recover: 0.0,
             highlight_recover: 0.0,
@@ -964,7 +1027,14 @@ pub fn apply_pro_color_grade_gpu(
         cfg.is_linear = 1;
         let rc = unsafe {
             (pc.local_tonemap_apply_f32)(
-                pp.src_ptr(), pp.dst_ptr(), std::ptr::null(), std::ptr::null(), w, h, &cfg, std::ptr::null_mut(),
+                pp.src_ptr(),
+                pp.dst_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                w,
+                h,
+                &cfg,
+                std::ptr::null_mut(),
             )
         };
         if rc != 0 {
@@ -1003,7 +1073,14 @@ pub fn apply_pro_color_grade_gpu(
         cfg.input_is_linear = 1;
         let rc = unsafe {
             (pc.tone_curve_apply_rgb_f32)(
-                pp.src_ptr(), std::ptr::null(), std::ptr::null(), pp.dst_ptr(), w, h, &cfg, std::ptr::null_mut(),
+                pp.src_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                pp.dst_ptr(),
+                w,
+                h,
+                &cfg,
+                std::ptr::null_mut(),
             )
         };
         if rc != 0 {
@@ -1037,7 +1114,14 @@ pub fn apply_pro_color_grade_gpu(
         cfg.input_is_linear = 1;
         let rc = unsafe {
             (pc.hsl_selective_apply_rgb_f32)(
-                pp.src_ptr(), std::ptr::null(), std::ptr::null(), pp.dst_ptr(), w, h, &cfg, std::ptr::null_mut(),
+                pp.src_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                pp.dst_ptr(),
+                w,
+                h,
+                &cfg,
+                std::ptr::null_mut(),
             )
         };
         if rc != 0 {
@@ -1053,26 +1137,62 @@ pub fn apply_pro_color_grade_gpu(
             crate::ServiceError::Engine("color match reference dims missing".into())
         })?;
         let zero_stats = || FditColorMatchStats {
-            mean_l: 0.0, std_l: 0.0, mean_a: 0.0, std_a: 0.0, mean_b: 0.0, std_b: 0.0,
-            p05_l: 0.0, p50_l: 0.0, p95_l: 0.0, valid_pixels: 0, reserved: [0; 2],
+            mean_l: 0.0,
+            std_l: 0.0,
+            mean_a: 0.0,
+            std_a: 0.0,
+            mean_b: 0.0,
+            std_b: 0.0,
+            p05_l: 0.0,
+            p50_l: 0.0,
+            p95_l: 0.0,
+            valid_pixels: 0,
+            reserved: [0; 2],
         };
         let mut src_stats = zero_stats();
         let mut ref_stats = zero_stats();
         let rc_src = unsafe {
-            (pc.color_match_measure_f32)(pp.src_ptr(), std::ptr::null(), w, h, 1, 0, &mut src_stats, std::ptr::null_mut())
+            (pc.color_match_measure_f32)(
+                pp.src_ptr(),
+                std::ptr::null(),
+                w,
+                h,
+                1,
+                0,
+                &mut src_stats,
+                std::ptr::null_mut(),
+            )
         };
         if rc_src != 0 {
             return Err(map_rc("fdit_color_match_measure_f32(src)", rc_src));
         }
         let rc_ref = unsafe {
-            (pc.color_match_measure_f32)(d_ref.as_ref().map_or(std::ptr::null(), |b| b.as_ptr() as *const f32), std::ptr::null(), rw, rh, 1, 0, &mut ref_stats, std::ptr::null_mut())
+            (pc.color_match_measure_f32)(
+                d_ref
+                    .as_ref()
+                    .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32),
+                std::ptr::null(),
+                rw,
+                rh,
+                1,
+                0,
+                &mut ref_stats,
+                std::ptr::null_mut(),
+            )
         };
         if rc_ref != 0 {
             return Err(map_rc("fdit_color_match_measure_f32(ref)", rc_ref));
         }
         let mut cfg = FditColorMatchConfig {
-            luma_strength: 0.0, chroma_strength: 0.0, contrast_strength: 0.0, max_std_ratio: 0.0,
-            preserve_blacks: 0.0, opacity: 0.0, is_linear: 0, invert_mask: 0, reserved: [0; 2],
+            luma_strength: 0.0,
+            chroma_strength: 0.0,
+            contrast_strength: 0.0,
+            max_std_ratio: 0.0,
+            preserve_blacks: 0.0,
+            opacity: 0.0,
+            is_linear: 0,
+            invert_mask: 0,
+            reserved: [0; 2],
         };
         // SAFETY: `default_config` fills every field of a valid out-param; NULL never passed.
         unsafe { (pc.color_match_default_config)(&mut cfg) };
@@ -1083,7 +1203,15 @@ pub fn apply_pro_color_grade_gpu(
         cfg.is_linear = 1;
         let rc = unsafe {
             (pc.color_match_apply_f32)(
-                pp.src_ptr(), pp.dst_ptr(), std::ptr::null(), w, h, &src_stats, &ref_stats, &cfg, std::ptr::null_mut(),
+                pp.src_ptr(),
+                pp.dst_ptr(),
+                std::ptr::null(),
+                w,
+                h,
+                &src_stats,
+                &ref_stats,
+                &cfg,
+                std::ptr::null_mut(),
             )
         };
         if rc != 0 {
@@ -1096,9 +1224,18 @@ pub fn apply_pro_color_grade_gpu(
     // ---- Stage 9: Frequency separation (smooth / clarity) ----
     if grade.freq_sep_smooth != 0.0 || grade.freq_sep_clarity != 0.0 {
         let mut cfg = FditFreqSepConfig {
-            pore_radius: 0, volume_radius: 0, low_smooth: 0.0, mid_clarity: 0.0, high_gain: 0.0,
-            halo_clamp: 0.0, skin_mid_scale: 0.0, opacity: 0.0, protect_thresh: 0.0,
-            input_is_linear: 0, reserved0: 0, reserved1: 0,
+            pore_radius: 0,
+            volume_radius: 0,
+            low_smooth: 0.0,
+            mid_clarity: 0.0,
+            high_gain: 0.0,
+            halo_clamp: 0.0,
+            skin_mid_scale: 0.0,
+            opacity: 0.0,
+            protect_thresh: 0.0,
+            input_is_linear: 0,
+            reserved0: 0,
+            reserved1: 0,
         };
         // SAFETY: `default_config` fills every field of a valid out-param; NULL never passed.
         unsafe { (pc.freq_sep_default_config)(&mut cfg) };
@@ -1108,17 +1245,27 @@ pub fn apply_pro_color_grade_gpu(
         cfg.input_is_linear = 1;
         let ws_bytes = unsafe { (pc.freq_sep_workspace_bytes)(w, h) };
         let mut d_ws: Option<DeviceBuf> = if ws_bytes > 0 {
-            Some(
-                DeviceBuf::alloc(rt.clone(), ws_bytes)
-                    .map_err(|e| crate::ServiceError::Engine(format!("freq sep ws alloc failed: {e}")))?,
-            )
+            Some(DeviceBuf::alloc(rt.clone(), ws_bytes).map_err(|e| {
+                crate::ServiceError::Engine(format!("freq sep ws alloc failed: {e}"))
+            })?)
         } else {
             None
         };
-        let ws_ptr = d_ws.as_mut().map_or(std::ptr::null_mut(), |b| b.as_mut_ptr() as *mut f32);
+        let ws_ptr = d_ws
+            .as_mut()
+            .map_or(std::ptr::null_mut(), |b| b.as_mut_ptr() as *mut f32);
         let rc = unsafe {
             (pc.freq_sep_apply_rgb_f32)(
-                pp.src_ptr(), std::ptr::null(), std::ptr::null(), pp.dst_ptr(), ws_ptr, ws_bytes, w, h, &cfg, std::ptr::null_mut(),
+                pp.src_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                pp.dst_ptr(),
+                ws_ptr,
+                ws_bytes,
+                w,
+                h,
+                &cfg,
+                std::ptr::null_mut(),
             )
         };
         if rc != 0 {
@@ -1133,11 +1280,22 @@ pub fn apply_pro_color_grade_gpu(
     if let Some(name) = &grade.optical_sculpt_preset {
         let preset = optical_sculpt_preset_for(name)?;
         if preset != OpticalSculptPreset::Off && grade.optical_sculpt_opacity > 0.0 {
-            let cfg = optical_sculpt_config_for_preset(engine, preset, grade.optical_sculpt_opacity, true)
-                .map_err(crate::ServiceError::Engine)?;
+            let cfg = optical_sculpt_config_for_preset(
+                engine,
+                preset,
+                grade.optical_sculpt_opacity,
+                true,
+            )
+            .map_err(crate::ServiceError::Engine)?;
             let rc = unsafe {
                 (pc.optical_sculpt_apply_rgb_f32)(
-                    pp.src_ptr(), std::ptr::null(), pp.dst_ptr(), w, h, &cfg, std::ptr::null_mut(),
+                    pp.src_ptr(),
+                    std::ptr::null(),
+                    pp.dst_ptr(),
+                    w,
+                    h,
+                    &cfg,
+                    std::ptr::null_mut(),
                 )
             };
             if rc != 0 {
@@ -1151,9 +1309,17 @@ pub fn apply_pro_color_grade_gpu(
     // ---- Stage 11: Skin retouch (smooth + shine suppress; apply returns void) ----
     if grade.skin_retouch_smooth != 0.0 || grade.skin_retouch_shine != 0.0 {
         let mut cfg = FditSkinRetouchConfig {
-            smooth_strength: 0.0, spatial_radius_px: 0, range_sigma: 0.0, pore_preserve: 0.0,
-            pore_radius_px: 0, shine_suppress: 0.0, shine_threshold: 0.0, opacity: 0.0,
-            is_linear: 0, invert_mask: 0, reserved: [0; 2],
+            smooth_strength: 0.0,
+            spatial_radius_px: 0,
+            range_sigma: 0.0,
+            pore_preserve: 0.0,
+            pore_radius_px: 0,
+            shine_suppress: 0.0,
+            shine_threshold: 0.0,
+            opacity: 0.0,
+            is_linear: 0,
+            invert_mask: 0,
+            reserved: [0; 2],
         };
         // SAFETY: `default_config` fills every field of a valid out-param; NULL never passed.
         unsafe { (pc.skin_retouch_default_config)(&mut cfg) };
@@ -1164,7 +1330,14 @@ pub fn apply_pro_color_grade_gpu(
         // SAFETY: `skin_retouch_apply_f32` returns void (documented in fdit_skin_retouch.h).
         unsafe {
             (pc.skin_retouch_apply_f32)(
-                pp.src_ptr(), pp.dst_ptr(), std::ptr::null(), std::ptr::null(), w, h, &cfg, std::ptr::null_mut(),
+                pp.src_ptr(),
+                pp.dst_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                w,
+                h,
+                &cfg,
+                std::ptr::null_mut(),
             )
         };
         pp.swap();
@@ -1175,11 +1348,19 @@ pub fn apply_pro_color_grade_gpu(
     if let Some(name) = &grade.skin_blotch_preset {
         let preset = skin_blotch_preset_for(name)?;
         if preset != SkinBlotchV8Preset::Off && grade.skin_blotch_opacity > 0.0 {
-            let cfg = skin_blotch_v8_config_for_preset(engine, preset, grade.skin_blotch_opacity, true)
-                .map_err(crate::ServiceError::Engine)?;
+            let cfg =
+                skin_blotch_v8_config_for_preset(engine, preset, grade.skin_blotch_opacity, true)
+                    .map_err(crate::ServiceError::Engine)?;
             let rc = unsafe {
                 (pc.skin_blotch_v8_apply_rgb_f32)(
-                    pp.src_ptr(), pp.dst_ptr(), std::ptr::null(), std::ptr::null(), w, h, &cfg, std::ptr::null_mut(),
+                    pp.src_ptr(),
+                    pp.dst_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    w,
+                    h,
+                    &cfg,
+                    std::ptr::null_mut(),
                 )
             };
             if rc != 0 {
@@ -1196,7 +1377,16 @@ pub fn apply_pro_color_grade_gpu(
         if preset != LensMatchPreset::Off && grade.lens_match_opacity > 0.0 {
             let cfg = lens_match_config_for_preset(engine, preset, grade.lens_match_opacity, true)
                 .map_err(crate::ServiceError::Engine)?;
-            let rc = unsafe { (pc.lens_match_apply_rgb_f32)(pp.src_ptr(), pp.dst_ptr(), w, h, &cfg, std::ptr::null_mut()) };
+            let rc = unsafe {
+                (pc.lens_match_apply_rgb_f32)(
+                    pp.src_ptr(),
+                    pp.dst_ptr(),
+                    w,
+                    h,
+                    &cfg,
+                    std::ptr::null_mut(),
+                )
+            };
             if rc != 0 {
                 return Err(map_rc("fdit_lens_match_apply_rgb_f32", rc));
             }
@@ -1206,12 +1396,28 @@ pub fn apply_pro_color_grade_gpu(
     }
 
     // ---- Stage 14: Lens optics (vignette / CA / halation) ----
-    if grade.vignette_amount != 0.0 || grade.ca_red_cyan != 0.0 || grade.ca_blue_yellow != 0.0 || grade.halation_strength != 0.0 {
+    if grade.vignette_amount != 0.0
+        || grade.ca_red_cyan != 0.0
+        || grade.ca_blue_yellow != 0.0
+        || grade.halation_strength != 0.0
+    {
         let mut cfg = FditLensOpticsConfig {
-            vignette_amount: 0.0, vignette_midpoint: 0.0, vignette_roundness: 0.0, vignette_feather: 0.0,
-            vignette_highlight_protect: 0.0, center_x: 0.0, center_y: 0.0, ca_red_cyan: 0.0,
-            ca_blue_yellow: 0.0, halation_strength: 0.0, halation_threshold: 0.0, halation_radius_px: 0,
-            opacity: 0.0, is_linear: 0, invert_mask: 0, reserved: [0.0; 1],
+            vignette_amount: 0.0,
+            vignette_midpoint: 0.0,
+            vignette_roundness: 0.0,
+            vignette_feather: 0.0,
+            vignette_highlight_protect: 0.0,
+            center_x: 0.0,
+            center_y: 0.0,
+            ca_red_cyan: 0.0,
+            ca_blue_yellow: 0.0,
+            halation_strength: 0.0,
+            halation_threshold: 0.0,
+            halation_radius_px: 0,
+            opacity: 0.0,
+            is_linear: 0,
+            invert_mask: 0,
+            reserved: [0.0; 1],
         };
         // SAFETY: `default_config` fills every field of a valid out-param; NULL never passed.
         unsafe { (pc.lens_optics_default_config)(&mut cfg) };
@@ -1223,7 +1429,15 @@ pub fn apply_pro_color_grade_gpu(
         cfg.opacity = 1.0;
         cfg.is_linear = 1;
         let rc = unsafe {
-            (pc.lens_optics_apply_f32)(pp.src_ptr(), pp.dst_ptr(), std::ptr::null(), w, h, &cfg, std::ptr::null_mut())
+            (pc.lens_optics_apply_f32)(
+                pp.src_ptr(),
+                pp.dst_ptr(),
+                std::ptr::null(),
+                w,
+                h,
+                &cfg,
+                std::ptr::null_mut(),
+            )
         };
         if rc != 0 {
             return Err(map_rc("fdit_lens_optics_apply_f32", rc));
@@ -1233,15 +1447,27 @@ pub fn apply_pro_color_grade_gpu(
     }
 
     // ---- Stages 15-17: Crystal grade / Editorial grade / Vision3 grain (OpticalV4Symbols) ----
-    let needs_ov4 = grade.crystal_strength != 0.0 || grade.editorial_strength != 0.0 || grade.grain_amount != 0.0;
+    let needs_ov4 = grade.crystal_strength != 0.0
+        || grade.editorial_strength != 0.0
+        || grade.grain_amount != 0.0;
     if needs_ov4 {
         let ov4 = engine.optical_v4()?;
         if grade.crystal_strength != 0.0 {
             let mut cfg = FditCrystalGradeConfig {
-                black_veil_rgb: [0.0; 3], black_anchor: 0.0, white_ceiling: 0.0, contrast_s: 0.0,
-                highlight_pop: 0.0, shadow_depth: 0.0, relief_3d_strength: 0.0, chroma_punch: 0.0,
-                skin_chroma_gain: 0.0, skin_luma_ceiling: 0.0, skin_protect: 0.0, opacity: 0.0,
-                relief_radius_px: 0, input_is_linear: 0,
+                black_veil_rgb: [0.0; 3],
+                black_anchor: 0.0,
+                white_ceiling: 0.0,
+                contrast_s: 0.0,
+                highlight_pop: 0.0,
+                shadow_depth: 0.0,
+                relief_3d_strength: 0.0,
+                chroma_punch: 0.0,
+                skin_chroma_gain: 0.0,
+                skin_luma_ceiling: 0.0,
+                skin_protect: 0.0,
+                opacity: 0.0,
+                relief_radius_px: 0,
+                input_is_linear: 0,
             };
             // SAFETY: `default_config` fills every field of a valid out-param; NULL never passed.
             unsafe { (ov4.crystal_grade_default_config)(&mut cfg) };
@@ -1249,7 +1475,14 @@ pub fn apply_pro_color_grade_gpu(
             cfg.input_is_linear = 1;
             let rc = unsafe {
                 (ov4.crystal_grade_rgb_f32)(
-                    pp.src_ptr(), pp.dst_ptr(), std::ptr::null(), std::ptr::null(), w, h, &cfg, std::ptr::null_mut(),
+                    pp.src_ptr(),
+                    pp.dst_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    w,
+                    h,
+                    &cfg,
+                    std::ptr::null_mut(),
                 )
             };
             if rc != 0 {
@@ -1260,10 +1493,22 @@ pub fn apply_pro_color_grade_gpu(
         }
         if grade.editorial_strength != 0.0 {
             let mut cfg = FditEditorialGradeConfig {
-                toe_black_lift: 0.0, toe_knee_l: 0.0, skin_l_ceil: 0.0, skin_l_knee: 0.0,
-                bg_l_gain: 0.0, bg_l_gamma: 0.0, chroma_scale: 0.0, hk_density_k: 0.0,
-                hl_chroma_taper: 0.0, contour_burn: 0.0, crest_dodge: 0.0, skin_hue_shift_deg: 0.0,
-                bg_hue_shift_deg: 0.0, protect_thresh: 0.0, input_is_linear: 0, reserved: 0,
+                toe_black_lift: 0.0,
+                toe_knee_l: 0.0,
+                skin_l_ceil: 0.0,
+                skin_l_knee: 0.0,
+                bg_l_gain: 0.0,
+                bg_l_gamma: 0.0,
+                chroma_scale: 0.0,
+                hk_density_k: 0.0,
+                hl_chroma_taper: 0.0,
+                contour_burn: 0.0,
+                crest_dodge: 0.0,
+                skin_hue_shift_deg: 0.0,
+                bg_hue_shift_deg: 0.0,
+                protect_thresh: 0.0,
+                input_is_linear: 0,
+                reserved: 0,
             };
             // SAFETY: `default_config` fills every field of a valid out-param; NULL never passed.
             unsafe { (ov4.editorial_grade_default_config)(&mut cfg) };
@@ -1280,8 +1525,16 @@ pub fn apply_pro_color_grade_gpu(
             cfg.input_is_linear = 1;
             let rc = unsafe {
                 (ov4.editorial_grade_rgb_f32)(
-                    pp.src_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
-                    pp.dst_ptr(), w, h, &cfg, std::ptr::null_mut(),
+                    pp.src_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    pp.dst_ptr(),
+                    w,
+                    h,
+                    &cfg,
+                    std::ptr::null_mut(),
                 )
             };
             if rc != 0 {
@@ -1292,9 +1545,23 @@ pub fn apply_pro_color_grade_gpu(
         }
         if grade.grain_amount != 0.0 {
             let mut cfg = FditVision3GrainConfig {
-                amount: 0.0, strength: 0.0, size_px: 0.0, roughness: 0.0, chroma_ratio: 0.0,
-                size_scale_rgb: [0.0; 3], mtf_sigma_px: 0.0, env_l0: 0.0, env_alpha: 0.0, env_beta: 0.0,
-                opacity: 0.0, monochrome: 0, seed: 0, tile_y0: 0, tile_x0: 0, full_h: 0, full_w: 0,
+                amount: 0.0,
+                strength: 0.0,
+                size_px: 0.0,
+                roughness: 0.0,
+                chroma_ratio: 0.0,
+                size_scale_rgb: [0.0; 3],
+                mtf_sigma_px: 0.0,
+                env_l0: 0.0,
+                env_alpha: 0.0,
+                env_beta: 0.0,
+                opacity: 0.0,
+                monochrome: 0,
+                seed: 0,
+                tile_y0: 0,
+                tile_x0: 0,
+                full_h: 0,
+                full_w: 0,
                 input_is_linear: 0,
             };
             // SAFETY: `default_config` fills every field of a valid out-param; NULL never passed.
@@ -1304,7 +1571,14 @@ pub fn apply_pro_color_grade_gpu(
             cfg.input_is_linear = 1;
             let rc = unsafe {
                 (ov4.vision3_grain_rgb_f32)(
-                    pp.src_ptr(), pp.dst_ptr(), std::ptr::null_mut(), std::ptr::null(), w, h, &cfg, std::ptr::null_mut(),
+                    pp.src_ptr(),
+                    pp.dst_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    w,
+                    h,
+                    &cfg,
+                    std::ptr::null_mut(),
                 )
             };
             if rc != 0 {
@@ -1318,9 +1592,19 @@ pub fn apply_pro_color_grade_gpu(
     // ---- Stage 18: Output sharpen (micro + macro) ----
     if grade.sharpen_micro != 0.0 || grade.sharpen_macro != 0.0 {
         let mut cfg = FditOutputSharpenConfig {
-            micro_amount: 0.0, micro_radius_px: 0, macro_amount: 0.0, macro_radius_px: 0,
-            noise_threshold: 0.0, halo_clamp_pos: 0.0, halo_clamp_neg: 0.0, highlight_rolloff: 0.0,
-            shadow_rolloff: 0.0, opacity: 0.0, is_linear: 0, invert_mask: 0, reserved: [0; 2],
+            micro_amount: 0.0,
+            micro_radius_px: 0,
+            macro_amount: 0.0,
+            macro_radius_px: 0,
+            noise_threshold: 0.0,
+            halo_clamp_pos: 0.0,
+            halo_clamp_neg: 0.0,
+            highlight_rolloff: 0.0,
+            shadow_rolloff: 0.0,
+            opacity: 0.0,
+            is_linear: 0,
+            invert_mask: 0,
+            reserved: [0; 2],
         };
         // SAFETY: `default_config` fills every field of a valid out-param; NULL never passed.
         unsafe { (pc.output_sharpen_default_config)(&mut cfg) };
@@ -1330,7 +1614,14 @@ pub fn apply_pro_color_grade_gpu(
         cfg.is_linear = 1;
         let rc = unsafe {
             (pc.output_sharpen_apply_f32)(
-                pp.src_ptr(), pp.dst_ptr(), std::ptr::null(), std::ptr::null(), w, h, &cfg, std::ptr::null_mut(),
+                pp.src_ptr(),
+                pp.dst_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                w,
+                h,
+                &cfg,
+                std::ptr::null_mut(),
             )
         };
         if rc != 0 {
@@ -1367,27 +1658,51 @@ pub fn solve_auto_balance_gpu(
     let started = std::time::Instant::now();
     let mut d_src = DeviceBuf::alloc(rt.clone(), rgb_bytes)
         .map_err(|e| crate::ServiceError::Engine(format!("src alloc failed: {e}")))?;
-    d_src.copy_from_host(f32_slice_as_u8(linear_rgb_f32)).map_err(|e| {
-        crate::ServiceError::Engine(format!("src HtoD copy failed: {e}"))
-    })?;
+    d_src
+        .copy_from_host(f32_slice_as_u8(linear_rgb_f32))
+        .map_err(|e| crate::ServiceError::Engine(format!("src HtoD copy failed: {e}")))?;
 
     let mut targets = crate::ffi::FditAutoBalanceTargets {
-        target_p05_luma: 0.0, target_p50_luma: 0.0, target_p95_skin: 0.0, wb_strength: 0.0,
-        wb_p_norm: 0.0, max_ev_shift: 0.0, max_wb_gain: 0.0, protect_thresh: 0.0, opacity: 0.0,
-        input_is_linear: 0, reserved0: 0, reserved1: 0,
+        target_p05_luma: 0.0,
+        target_p50_luma: 0.0,
+        target_p95_skin: 0.0,
+        wb_strength: 0.0,
+        wb_p_norm: 0.0,
+        max_ev_shift: 0.0,
+        max_wb_gain: 0.0,
+        protect_thresh: 0.0,
+        opacity: 0.0,
+        input_is_linear: 0,
+        reserved0: 0,
+        reserved1: 0,
     };
     // SAFETY: `default_targets` fills every field of a valid out-param; NULL never passed.
     unsafe { (pc.auto_balance_default_targets)(&mut targets) };
     targets.input_is_linear = 1;
 
     let mut sol = crate::ffi::FditAutoBalanceSolution {
-        wb_gain: [0.0; 3], exposure_scale: 0.0, toe_offset: 0.0, skin_knee: 0.0, skin_ceil: 0.0,
-        measured_p05: 0.0, measured_p50: 0.0, measured_p95_skin: 0.0, valid_pixels: 0, skin_pixels: 0,
+        wb_gain: [0.0; 3],
+        exposure_scale: 0.0,
+        toe_offset: 0.0,
+        skin_knee: 0.0,
+        skin_ceil: 0.0,
+        measured_p05: 0.0,
+        measured_p50: 0.0,
+        measured_p95_skin: 0.0,
+        valid_pixels: 0,
+        skin_pixels: 0,
     };
     // SAFETY: all pointers are live device/host values of validated sizes; NULL stream == default.
     let rc = unsafe {
         (pc.auto_balance_solve_f32)(
-            d_src.as_ptr() as *const f32, std::ptr::null(), std::ptr::null(), w, h, &targets, &mut sol, std::ptr::null_mut(),
+            d_src.as_ptr() as *const f32,
+            std::ptr::null(),
+            std::ptr::null(),
+            w,
+            h,
+            &targets,
+            &mut sol,
+            std::ptr::null_mut(),
         )
     };
     rt.device_synchronize()
@@ -1441,7 +1756,8 @@ pub fn apply_pro_color_grade_cpu_fallback(
     grade: &ProColorGrade,
 ) -> Result<Vec<f32>, crate::ServiceError> {
     grade.validate()?;
-    let (px, _w, _h, _bytes) = validate_image("pro color grade cpu", linear_rgb_f32, width, height)?;
+    let (px, _w, _h, _bytes) =
+        validate_image("pro color grade cpu", linear_rgb_f32, width, height)?;
 
     let mut out = linear_rgb_f32.to_vec();
 
@@ -1451,7 +1767,11 @@ pub fn apply_pro_color_grade_cpu_fallback(
         let preserve = grade.wb_preserve_luma.clamp(0.0, 1.0);
         for chunk in out.as_chunks_mut::<3>().0 {
             let old_luma = 0.2126 * chunk[0] + 0.7152 * chunk[1] + 0.0722 * chunk[2];
-            let g = [chunk[0] * gains[0], chunk[1] * gains[1], chunk[2] * gains[2]];
+            let g = [
+                chunk[0] * gains[0],
+                chunk[1] * gains[1],
+                chunk[2] * gains[2],
+            ];
             let new_luma = (0.2126 * g[0] + 0.7152 * g[1] + 0.0722 * g[2]).max(1e-6);
             // preserve == 1.0 rescales the graded RGB back to the ORIGINAL luma (never collapses to
             // grayscale); preserve == 0.0 leaves the raw channel gains untouched.
@@ -1506,7 +1826,8 @@ mod tests {
 
     #[test]
     fn partial_json_deserializes_to_defaults() {
-        let g: ProColorGrade = serde_json::from_str(r#"{"exposure_ev": 1.5}"#).expect("partial json");
+        let g: ProColorGrade =
+            serde_json::from_str(r#"{"exposure_ev": 1.5}"#).expect("partial json");
         assert!(!g.is_identity());
         assert_eq!(g.exposure_ev, 1.5);
         assert_eq!(g.src_kelvin, 6500.0);
@@ -1521,14 +1842,26 @@ mod tests {
 
     #[test]
     fn validate_rejects_nan_inf_and_ranges() {
-        let nan = ProColorGrade { exposure_ev: f32::NAN, ..Default::default() };
+        let nan = ProColorGrade {
+            exposure_ev: f32::NAN,
+            ..Default::default()
+        };
         assert!(nan.validate().is_err());
-        let inf = ProColorGrade { exposure_ev: f32::INFINITY, ..Default::default() };
+        let inf = ProColorGrade {
+            exposure_ev: f32::INFINITY,
+            ..Default::default()
+        };
         assert!(inf.validate().is_err());
-        let too_big = ProColorGrade { exposure_ev: 9.0, ..Default::default() }; // outside [-8, 8]
+        let too_big = ProColorGrade {
+            exposure_ev: 9.0,
+            ..Default::default()
+        }; // outside [-8, 8]
         assert!(too_big.validate().is_err());
 
-        let bad_kelvin = ProColorGrade { src_kelvin: f32::NAN, ..Default::default() };
+        let bad_kelvin = ProColorGrade {
+            src_kelvin: f32::NAN,
+            ..Default::default()
+        };
         assert!(bad_kelvin.validate().is_err());
 
         let mut bad_chroma = ProColorGrade::default();
@@ -1536,11 +1869,17 @@ mod tests {
         assert!(bad_chroma.validate().is_err());
 
         // Not strictly increasing x.
-        let bad_curve = ProColorGrade { curve_master: vec![[0.5, 0.5], [0.2, 0.3]], ..Default::default() };
+        let bad_curve = ProColorGrade {
+            curve_master: vec![[0.5, 0.5], [0.2, 0.3]],
+            ..Default::default()
+        };
         assert!(bad_curve.validate().is_err());
 
         // y out of range.
-        let bad_y = ProColorGrade { curve_master: vec![[0.0, 0.0], [1.0, 1.2]], ..Default::default() };
+        let bad_y = ProColorGrade {
+            curve_master: vec![[0.0, 0.0], [1.0, 1.2]],
+            ..Default::default()
+        };
         assert!(bad_y.validate().is_err());
 
         let ok_curve = ProColorGrade {
@@ -1592,7 +1931,10 @@ mod tests {
             &input,
             2,
             1,
-            &ProColorGrade { exposure_ev: 1.0, ..Default::default() },
+            &ProColorGrade {
+                exposure_ev: 1.0,
+                ..Default::default()
+            },
         )
         .expect("exposure");
         assert!((bright[0] - 0.5).abs() < 1e-6);
@@ -1601,7 +1943,10 @@ mod tests {
             &input,
             2,
             1,
-            &ProColorGrade { saturation: 0.0, ..Default::default() },
+            &ProColorGrade {
+                saturation: 0.0,
+                ..Default::default()
+            },
         )
         .expect("desat");
         // Saturation 0 collapses every pixel to its luma (all channels equal).

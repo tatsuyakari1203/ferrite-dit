@@ -27,15 +27,15 @@ use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use ferrite_studio_core::color_grade::{ProColorGrade, compute_rgb_histogram};
+use ferrite_studio_core::ffi::{DynamicEngine, FditLensMatchConfig, FditSkinBlotchV8Config};
 use ferrite_studio_core::pipeline::{
     AuxPathsPatch, Ben3MattingRequest, DepthBokehRequest, DepthEstimateRequest,
     SeedVr2UpscaleOptRequest, depth_stats, normalize_depth_to_rgb8,
 };
-use ferrite_studio_core::color_grade::{ProColorGrade, compute_rgb_histogram};
 use ferrite_studio_core::shot_store::{
     decode_image_rgb8, encode_jpeg_rgb8, encode_png_rgb8, encode_webp_rgb8,
 };
-use ferrite_studio_core::ffi::{DynamicEngine, FditLensMatchConfig, FditSkinBlotchV8Config};
 use ferrite_studio_core::{
     ClassifyRequest, DarkroomPreviewRequest, ExportFormat, ExportImageRequest, LoraDryRunRequest,
     LoraFoldRequest, PreviewFormat, RecipeExportRequest, RecipeImportRequest, ServiceError,
@@ -1954,12 +1954,10 @@ async fn shots_import(
         .unwrap_or("")
         .to_string();
     if content_type.starts_with("multipart/form-data") {
-        let mut mp = <Multipart as FromRequest<()>>::from_request(
-            Request::from_parts(parts, body),
-            &(),
-        )
-        .await
-        .map_err(|e| ApiError::BadRequest(e.body_text()))?;
+        let mut mp =
+            <Multipart as FromRequest<()>>::from_request(Request::from_parts(parts, body), &())
+                .await
+                .map_err(|e| ApiError::BadRequest(e.body_text()))?;
         let mut found: Option<(String, Vec<u8>)> = None;
         while let Some(field) = mp
             .next_field()
@@ -1978,12 +1976,11 @@ async fn shots_import(
         }
         let (filename, bytes) =
             found.ok_or_else(|| ApiError::BadRequest("missing multipart field 'file'".into()))?;
-        let resp = tokio::task::spawn_blocking(move || {
-            st.service.import_photo_bytes(&bytes, &filename)
-        })
-        .await
-        .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?
-        .map_err(map_grade_error)?;
+        let resp =
+            tokio::task::spawn_blocking(move || st.service.import_photo_bytes(&bytes, &filename))
+                .await
+                .map_err(|e| ApiError::Internal(format!("worker join: {e}")))?
+                .map_err(map_grade_error)?;
         Ok(Json(resp))
     } else {
         let raw = axum::body::to_bytes(body, st.config.max_upload_bytes)
@@ -1991,12 +1988,9 @@ async fn shots_import(
             .map_err(|_| ApiError::PayloadTooLarge)?;
         let value: serde_json::Value = serde_json::from_slice(&raw)
             .map_err(|e| ApiError::BadRequest(format!("invalid JSON body: {e}")))?;
-        let path = value
-            .get("path")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                ApiError::BadRequest("JSON import requires a 'path' string".to_string())
-            })?;
+        let path = value.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+            ApiError::BadRequest("JSON import requires a 'path' string".to_string())
+        })?;
         reject_parent_dir("path", path)?;
         let file_path = PathBuf::from(path);
         let resp = tokio::task::spawn_blocking(move || st.service.import_photo_path(&file_path))
@@ -2052,7 +2046,10 @@ async fn darkroom_grade(
         [(header::CONTENT_TYPE, resp.content_type)],
         [
             ("X-Darkroom-Ms", format!("{:.3}", resp.elapsed_ms)),
-            ("X-Engine-Mode", engine_mode_header(resp.engine_mode).to_string()),
+            (
+                "X-Engine-Mode",
+                engine_mode_header(resp.engine_mode).to_string(),
+            ),
             ("X-Stages-Run", stages_run),
         ],
         resp.bytes,
@@ -2106,7 +2103,10 @@ async fn shot_histogram(
 ) -> ApiResult<Json<ferrite_studio_core::color_grade::RgbHistogram256>> {
     let st = Arc::clone(&state);
     let hist = tokio::task::spawn_blocking(move || {
-        let shot = st.service.get_shot(&id).ok_or_else(|| ApiError::NotFound(id.clone()))?;
+        let shot = st
+            .service
+            .get_shot(&id)
+            .ok_or_else(|| ApiError::NotFound(id.clone()))?;
         Ok::<_, ApiError>(compute_rgb_histogram(&shot.preview_rgb8))
     })
     .await

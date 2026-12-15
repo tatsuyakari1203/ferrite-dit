@@ -2133,6 +2133,11 @@ struct FditFlux3Engine {
             const double mu = 0.00016927 * seq_d + 0.45666666;
             const double emu = exp(mu);
             t_eff = t_eff / (t_eff + emu * (1.0 - t_eff));
+        } else if (arch == FDIT_ARCH_FLUX3 && flow_map != 0 && t_eff > 0.0 && t_eff < 1.0) {
+            /* Invert ComfyUI Flux3 constant shift (mu = ln(6.93) = 1.93586 -> emu = 6.93)
+             * so late fine-detail steps drop below dype_reset_t and reset mt -> 0.0 cleanly. */
+            constexpr double kFlux3Emu = 6.93;
+            t_eff = t_eff / (t_eff + kFlux3Emu * (1.0 - t_eff));
         }
         double mt = 0.0;
         if (t_eff > static_cast<double>(dype_reset_t) && (sy > 1.0 || sx > 1.0)) {
@@ -4515,7 +4520,13 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
             eng->f2_single_blocks.resize(static_cast<size_t>(eng->resident_single));
 
             int32_t expected_mlp_h = -1;
+            if (nd > 0) fdit::prefetch_tensors_by_prefix(mf, data_base, hdr, "double_blocks.0.");
             for (int i = 0; i < nd; ++i) {
+                if (i + 1 < nd) {
+                    fdit::prefetch_tensors_by_prefix(mf, data_base, hdr, "double_blocks." + std::to_string(i + 1) + ".");
+                } else if (ns > 0) {
+                    fdit::prefetch_tensors_by_prefix(mf, data_base, hdr, "single_blocks.0.");
+                }
                 std::string p = "double_blocks." + std::to_string(i);
                 const bool do_stream = (i >= eng->resident_early);
                 Flux2DoubleBlockW tmp_db{};
@@ -4562,6 +4573,9 @@ FDIT_API int32_t fdit_flux3_create(const char* safetensors_path, FditFlux3Engine
                 }
             }
             for (int i = 0; i < ns; ++i) {
+                if (i + 1 < ns) {
+                    fdit::prefetch_tensors_by_prefix(mf, data_base, hdr, "single_blocks." + std::to_string(i + 1) + ".");
+                }
                 std::string p = "single_blocks." + std::to_string(i);
                 const bool do_stream = (i >= eng->resident_single);
                 if (do_stream) { packer.reset(); cur_packer = &packer; } else { cur_packer = nullptr; }
@@ -7027,8 +7041,11 @@ FDIT_API void fdit_flux3_set_dype(
         engine->free_dype();
         return;
     }
-    engine->dype_base_h   = (base_lat_h > 0 && base_lat_h <= 1024) ? base_lat_h : 64;
-    engine->dype_base_w   = (base_lat_w > 0 && base_lat_w <= 1024) ? base_lat_w : 64;
+    /* FLUX.3 was natively trained up to 2560px (160x160 latents with image_rope_scale=0.5);
+     * auto-defaulting <=0 to 160 prevents destructive 2.5x RoPE compression blur at <=2560px. */
+    const int32_t default_base = (engine->arch == FDIT_ARCH_FLUX3) ? 160 : 64;
+    engine->dype_base_h   = (base_lat_h > 0 && base_lat_h <= 1024) ? base_lat_h : default_base;
+    engine->dype_base_w   = (base_lat_w > 0 && base_lat_w <= 1024) ? base_lat_w : default_base;
     engine->dype_strength = (isfinite(strength) && strength > 0.0f) ? ((strength > 2.0f) ? 2.0f : strength) : 1.0f;
     engine->dype_exponent = (isfinite(exponent) && exponent > 0.0f) ? ((exponent > 8.0f) ? 8.0f : exponent) : 2.0f;
     engine->dype_reset_t  = (isfinite(reset_t) && reset_t > 0.0f && reset_t < 1.0f) ? reset_t : 0.35f;

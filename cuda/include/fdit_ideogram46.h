@@ -48,6 +48,11 @@ extern "C" {
 #define FDIT_IDO46_ERR_CUDA    -4
 #define FDIT_IDO46_ERR_OOM     -5
 
+/* ---- Sampler modes for fdit_ideogram46_sample_ex_f32 ---- */
+#define FDIT_IDO46_SAMPLER_AUTO  -1 /* default: honors FDIT_IDEO46_SAMPLER_AB2=1 env, else EULER */
+#define FDIT_IDO46_SAMPLER_EULER  0 /* 1st-order Euler (default V4_6_TURBO_12) */
+#define FDIT_IDO46_SAMPLER_AB2    1 /* 1-NFE/step damped 2nd-order Adams-Bashforth multistep */
+
 typedef struct fdit_ideogram46 fdit_ideogram46_t;
 
 typedef struct FditIdeogram46Config {
@@ -140,6 +145,18 @@ FDIT_API int32_t fdit_ideogram46_set_conditioning(
     int32_t ref_grid_h, int32_t ref_grid_w, int32_t num_ref_images,
     cudaStream_t stream);
 
+/* Heterogeneous multi-reference conditioning (official Ideogram4_6Pipeline parity):
+ * ref_grids_hw holds [gh_0, gw_0, gh_1, gw_1, ..., gh_{K-1}, gw_{K-1}] (2 * num_ref_images
+ * int32 entries) so each reference image keeps its native aspect ratio and snapped 32px token
+ * grid without stretching; sum_i (gh_i * gw_i) must equal num_ref. Per-reference Qwen-VL 3D
+ * MRoPE offsets advance by 1 + max(gh_i, gw_i) and anchor min == num_txt. */
+FDIT_API int32_t fdit_ideogram46_set_conditioning_v2(
+    fdit_ideogram46_t* e,
+    const float* llm_features_f32, int32_t num_txt,
+    const float* ref_tokens_f32,   int32_t num_ref,
+    const int32_t* ref_grids_hw,   int32_t num_ref_images,
+    cudaStream_t stream);
+
 /* One velocity forward pass over the packed sequence L = num_txt + num_ref + num_img.
  * z_img_f32: host [num_img, 128] F32 noisy image tokens (row-major patchified latents).
  * out_v_f32: host [num_img, 128] F32 velocity on the OUTPUT IMAGE tokens only.
@@ -162,6 +179,20 @@ FDIT_API int32_t fdit_ideogram46_sample_f32(
     float* out_z_f32,
     cudaStream_t stream);
 
+/* Extended V4_6_TURBO_12 sampling loop with explicit 1-NFE/step sampler selection
+ * (FDIT_IDO46_SAMPLER_AUTO / FDIT_IDO46_SAMPLER_EULER / FDIT_IDO46_SAMPLER_AB2).
+ * When AB2 is active, step k == steps uses exact Euler z += dt_k * v_k, steps 1 < k < steps
+ * apply damped 2nd-order multistep v_eff = (1 + 0.5*damp*r)*v_k - (0.5*damp*r)*v_prev
+ * (damp = 0.65, r = clamp(dt_k / dt_prev, 0.0, 1.5)), and the final tiny step k == 1 resets
+ * to pure Euler so zero ringing ever occurs. */
+FDIT_API int32_t fdit_ideogram46_sample_ex_f32(
+    fdit_ideogram46_t* e,
+    const float* z_init_f32, int32_t grid_h, int32_t grid_w,
+    uint32_t seed,
+    int32_t sampler_mode,
+    float* out_z_f32,
+    cudaStream_t stream);
+
 /* Exact diff_snapback semantics in clean C++17 (zero OpenCV): mean abs diff over RGB ->
  * separable Gaussian blur (sigma=blur_sigma) -> threshold (d >= change_thr) -> smoothstep
  * feather over an exact O(N) Felzenszwalb-Huttenlocher L2 Euclidean distance transform of
@@ -169,6 +200,17 @@ FDIT_API int32_t fdit_ideogram46_sample_f32(
  * All images are width*height*3 bytes RGB8; dst_rgb8 may alias out_rgb8 or ref_rgb8. */
 FDIT_API int32_t fdit_ideogram46_snapback_rgb8(
     const uint8_t* out_rgb8, const uint8_t* ref_rgb8,
+    int32_t width, int32_t height,
+    float change_thr, float blur_sigma, float feather_px, int32_t shade_match,
+    uint8_t* dst_rgb8);
+
+/* Full official diff_snapback semantics including optional binary/greyscale mask_u8 (width*height,
+ * unioned into core via mask_u8[i] > 127, NULL if unused) and optional change_ref_rgb8
+ * (width*height*3 RGB8 reference used for |out - change_ref| diff detection while restoring and
+ * CIE-Lab ring shade-matching against ref_rgb8; NULL defaults to ref_rgb8). */
+FDIT_API int32_t fdit_ideogram46_snapback_ex_rgb8(
+    const uint8_t* out_rgb8, const uint8_t* ref_rgb8,
+    const uint8_t* mask_u8, const uint8_t* change_ref_rgb8,
     int32_t width, int32_t height,
     float change_thr, float blur_sigma, float feather_px, int32_t shade_match,
     uint8_t* dst_rgb8);

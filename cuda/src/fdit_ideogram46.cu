@@ -60,6 +60,11 @@ static bool ido_sol_legacy() {
     return (v != nullptr && v[0] == '1');
 }
 static int32_t ido_mchunk() { return ido_sol_legacy() ? kMChunk : kMChunkSol; }
+static inline int32_t ido_next_chunk(int32_t rem, int32_t mchunk) {
+    if (rem <= mchunk) return rem;
+    if (!ido_sol_legacy() && (rem - mchunk) < 256 && rem >= 512) return rem - 256;
+    return mchunk;
+}
 
 /* Wave FD-W34c Hybrid SageAttention-2 switches: FDIT_IDEO46_ATTN_BF16=1 forces the pure BF16
  * SoL path even at high res; FDIT_IDEO46_ATTN_SAGE=1 forces the Hybrid Sage path at any L. */
@@ -1564,6 +1569,19 @@ __global__ static void ido_euler_step_kernel(float* __restrict__ z, const float*
     z[i] += v[i] * delta;
 }
 
+/* (l2) Damped 2nd-order Adams-Bashforth / Multistep step: z += c_cur * v_cur + c_prev * v_prev (F32 [n]). */
+__global__ static void ido_ab2_step_kernel(
+    float* __restrict__ z,
+    const float* __restrict__ v_cur,
+    const float* __restrict__ v_prev,
+    float c_cur,
+    float c_prev,
+    int64_t n) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    z[i] += c_cur * v_cur[i] + c_prev * v_prev[i];
+}
+
 /* ------------------------------------------------------------------ */
 /* Engine struct + loader helpers. */
 /* ------------------------------------------------------------------ */
@@ -1615,9 +1633,12 @@ struct fdit_ideogram46 {
     IdoLinear final_lin;    /* [128, 4608] + bias */
     std::vector<IdoBlock> blocks;
 
-    /* Reference grid layout recorded at set_conditioning time: uniform gh x gw grids, one per
-     * reference image, with per-ref shifted t/h/w base offsets so the min position == num_txt. */
-    int32_t ref_grid_h = 0, ref_grid_w = 0, num_ref_images = 0;
+    /* Reference grid layout recorded at set_conditioning time: per-reference (gh_i, gw_i) grids
+     * (supporting heterogeneous aspect ratios / resolutions per official Ideogram4_6Pipeline)
+     * with per-ref shifted t/h/w base offsets so the min position == num_txt. */
+    int32_t num_ref_images = 0;
+    std::vector<int32_t> ref_grid_hs;
+    std::vector<int32_t> ref_grid_ws;
     std::vector<int32_t> ref_grid_offs;
 
     /* d_pos / d_idx geometry cache across Euler steps: rebuilt/uploaded ONLY when geometry or
@@ -1649,6 +1670,7 @@ struct fdit_ideogram46 {
     void* d_i32_acc = nullptr; size_t i32_cap = 0;/* [M_chunk, N] INT32 */
     void* d_zimg = nullptr; size_t zimg_cap = 0;   /* [num_img, 128] F32 latent */
     void* d_vout = nullptr; size_t vout_cap = 0;   /* [num_img, 128] F32 velocity */
+    void* d_vprev = nullptr; size_t vprev_cap = 0; /* [num_img, 128] F32 prev velocity (AB2) */
     void* d_fin = nullptr; size_t fin_cap = 0;     /* [num_img, 4608] BF16 final-layer scratch */
     void* d_finb = nullptr; size_t finb_cap = 0;   /* [num_img, 128] BF16 final linear out */
     void* d_sage_qk = nullptr; size_t sage_qk_cap = 0;   /* [2][H][L_pad][256] INT8 Smooth-K Q/K */
@@ -1696,8 +1718,8 @@ int32_t ido_int8_gemm_chunked(fdit_ideogram46* e, const void* x_bf16, const IdoL
                               int32_t M, cudaStream_t s) {
     if (w.dev_w == nullptr || w.N <= 0 || w.K <= 0) return FDIT_IDO46_ERR_FORMAT;
     const int32_t mchunk = ido_mchunk();
-    for (int32_t m0 = 0; m0 < M; m0 += mchunk) {
-        const int32_t mc = std::min(mchunk, M - m0);
+    for (int32_t m0 = 0; m0 < M; ) {
+        const int32_t mc = ido_next_chunk(M - m0, mchunk);
         const __nv_bfloat16* xp = static_cast<const __nv_bfloat16*>(x_bf16) + static_cast<size_t>(m0) * w.K;
         __nv_bfloat16* op = static_cast<__nv_bfloat16*>(out) + static_cast<size_t>(m0) * w.N;
         if (ido_ensure(&e->d_xq_i8, &e->xq_cap, static_cast<size_t>(mc) * w.K) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
@@ -1717,6 +1739,7 @@ int32_t ido_int8_gemm_chunked(fdit_ideogram46* e, const void* x_bf16, const IdoL
                                 static_cast<const float*>(w.dev_scale), nullptr, op, acc,
                                 e->lt_ws, kLtWsBytes, mc, w.N, w.K, s) != cudaSuccess)
             return FDIT_IDO46_ERR_CUDA;
+        m0 += mc;
     }
     return FDIT_IDO46_OK;
 }
@@ -1916,7 +1939,7 @@ int32_t ido_free_all(fdit_ideogram46* e) {
     FREE(e->d_cond); FREE(e->d_seq); FREE(e->d_tmp); FREE(e->d_qkv);
     FREE(e->d_attn); FREE(e->d_pos); FREE(e->d_idx); FREE(e->d_mod); FREE(e->d_adaln_in); FREE(e->d_temb);
     if (e->d_inv_freq != nullptr) { cudaError_t r = cudaFree(e->d_inv_freq); if (r != cudaSuccess) err = r; e->d_inv_freq = nullptr; }
-    FREE(e->d_xq_i8); FREE(e->d_xsc); FREE(e->d_i32_acc); FREE(e->d_zimg); FREE(e->d_vout); FREE(e->d_fin); FREE(e->d_finb);
+    FREE(e->d_xq_i8); FREE(e->d_xsc); FREE(e->d_i32_acc); FREE(e->d_zimg); FREE(e->d_vout); FREE(e->d_vprev); FREE(e->d_fin); FREE(e->d_finb);
     FREE(e->d_sage_qk); FREE(e->d_sage_meta);
     auto free_lin = [&err](IdoLinear& l) {
         if (l.dev_w != nullptr) { cudaError_t r = cudaFree(l.dev_w); if (r != cudaSuccess) err = r; l.dev_w = nullptr; }
@@ -2005,15 +2028,17 @@ int32_t ido_forward_impl(fdit_ideogram46* e, const float* dev_zimg, int32_t grid
         std::vector<int32_t> img_idx(static_cast<size_t>(L), 0), ref_idx(static_cast<size_t>(L), 0);
         for (int32_t i = 0; i < e->num_txt; ++i) { pos[i*3+0] = (float)i; pos[i*3+1] = (float)i; pos[i*3+2] = (float)i; }
         {
-            /* Reference tokens: anchored at num_txt, each ref advances next_start by 1+max(gh,gw),
-             * shifted so min == num_txt. Grids and shifted offsets were recorded explicitly by
-             * set_conditioning (ref_grid_h/w + num_ref_images). */
+            /* Reference tokens: anchored at num_txt, each ref gi advances next_start by
+             * 1 + max(gh_i, gw_i), shifted so min == num_txt. Heterogeneous per-reference
+             * (gh_i, gw_i) grids and shifted offsets were recorded by set_conditioning(_v2). */
             int32_t r = e->num_txt;
             for (size_t gi = 0; gi < e->ref_grid_offs.size(); ++gi) {
                 const int32_t off = e->ref_grid_offs[gi];
-                const int32_t n = e->ref_grid_h * e->ref_grid_w;
+                const int32_t rgh = e->ref_grid_hs[gi];
+                const int32_t rgw = e->ref_grid_ws[gi];
+                const int32_t n = rgh * rgw;
                 for (int32_t j = 0; j < n; ++j) {
-                    const int32_t row = j / e->ref_grid_w, col = j % e->ref_grid_w;
+                    const int32_t row = j / rgw, col = j % rgw;
                     pos[r*3+0] = (float)off; pos[r*3+1] = (float)(off + row); pos[r*3+2] = (float)(off + col);
                     ref_idx[r] = 1; img_idx[r] = 0;
                     ++r;
@@ -2100,7 +2125,7 @@ int32_t ido_forward_impl(fdit_ideogram46* e, const float* dev_zimg, int32_t grid
         }
 
         /* D=256 Pure-PTX BF16 FA2 (or scalar FP32 reference when FDIT_IDEO46_ATTN_REF=1).
-         * High-res (L >= 8192) or FDIT_IDEO46_ATTN_SAGE=1 runs the Hybrid SageAttention-2 path
+         * High-res (L >= 12288) or FDIT_IDEO46_ATTN_SAGE=1 runs the Hybrid SageAttention-2 path
          * unless FDIT_IDEO46_ATTN_BF16=1 forces the pure BF16 SoL kernel. */
         {
             const char* ref_env = getenv("FDIT_IDEO46_ATTN_REF");
@@ -2109,7 +2134,7 @@ int32_t ido_forward_impl(fdit_ideogram46* e, const float* dev_zimg, int32_t grid
             if (use_ref) {
                 ido_fa2_ref_kernel<<<dim3(L, kNHeads), 256, 0, s>>>(
                     static_cast<const __nv_bfloat16*>(e->d_qkv), static_cast<__nv_bfloat16*>(e->d_attn), L, kNHeads);
-            } else if (!ido_sol_legacy() && !ido_force_bf16_attn() && (L >= 8192 || ido_force_sage_attn())) {
+            } else if (!ido_sol_legacy() && !ido_force_bf16_attn() && (L >= 12288 || ido_force_sage_attn())) {
                 if (ido_sage_attention(e->d_qkv, e->d_attn, L, kNHeads, s,
                                        &e->d_sage_qk, &e->sage_qk_cap,
                                        &e->d_sage_meta, &e->sage_meta_cap) != FDIT_IDO46_OK)
@@ -2141,8 +2166,8 @@ int32_t ido_forward_impl(fdit_ideogram46* e, const float* dev_zimg, int32_t grid
         /* Chunked FFN: fuse w13 -> SwiGLU -> w2 inside ONE mchunk loop so the chunked gate|up
          * buffer aliases dead d_qkv storage (attention is fully done in this block). x_chunk rows
          * of d_tmp are read by the w13 GEMM before the w2 GEMM overwrites them on stream s. */
-        for (int32_t m0 = 0; m0 < L; m0 += mchunk) {
-            const int32_t mc = std::min(mchunk, L - m0);
+        for (int32_t m0 = 0; m0 < L; ) {
+            const int32_t mc = ido_next_chunk(L - m0, mchunk);
             const __nv_bfloat16* x_chunk = static_cast<const __nv_bfloat16*>(e->d_tmp) + static_cast<size_t>(m0) * kDim;
             if (ido_bf16_gemm(e, x_chunk, b.w13, e->d_qkv, mc, s) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_CUDA;
             if (ido_ensure(&e->d_xq_i8, &e->xq_cap, static_cast<size_t>(mc) * kMlpH) != FDIT_IDO46_OK) return FDIT_IDO46_ERR_OOM;
@@ -2164,6 +2189,7 @@ int32_t ido_forward_impl(fdit_ideogram46* e, const float* dev_zimg, int32_t grid
                                     static_cast<__nv_bfloat16*>(e->d_tmp) + static_cast<size_t>(m0) * kDim, acc,
                                     e->lt_ws, kLtWsBytes, mc, b.w2.N, b.w2.K, s) != cudaSuccess)
                 return FDIT_IDO46_ERR_CUDA;
+            m0 += mc;
         }
         ido_rmsnorm_gate_add_kernel<<<L, 256, 0, s>>>(
             static_cast<uint4*>(e->d_seq), static_cast<const uint4*>(e->d_tmp),
@@ -2411,7 +2437,12 @@ FDIT_API int32_t fdit_ideogram46_create(const char* safetensors_path, const Fdit
     if (ld.load_maybe_quant("final_layer.linear", e->final_lin, 1) != FDIT_IDO46_OK) return FAIL();
 
     e->blocks.resize(static_cast<size_t>(kNLayers));
+    fdit::prefetch_tensors_by_prefix(e->mmap_file, e->data_base_off, e->st_map, "layers.0.");
     for (int32_t li = 0; li < kNLayers; ++li) {
+        if (li + 1 < kNLayers) {
+            fdit::prefetch_tensors_by_prefix(e->mmap_file, e->data_base_off, e->st_map,
+                                             "layers." + std::to_string(li + 1) + ".");
+        }
         IdoBlock& b = e->blocks[static_cast<size_t>(li)];
         const std::string pre = "layers." + std::to_string(li) + ".";
         if (ld.load_maybe_quant((pre + "attention.qkv").c_str(), b.qkv, 0) != FDIT_IDO46_OK) return FAIL();
@@ -2510,38 +2541,53 @@ FDIT_API void fdit_ideogram46_destroy(fdit_ideogram46_t* e) {
     delete e;
 }
 
-FDIT_API int32_t fdit_ideogram46_set_conditioning(
+FDIT_API int32_t fdit_ideogram46_set_conditioning_v2(
     fdit_ideogram46_t* e,
     const float* llm_features_f32, int32_t num_txt,
     const float* ref_tokens_f32, int32_t num_ref,
-    int32_t ref_grid_h, int32_t ref_grid_w, int32_t num_ref_images,
+    const int32_t* ref_grids_hw, int32_t num_ref_images,
     cudaStream_t stream) {
     if (e == nullptr || !e->is_loaded) return FDIT_IDO46_ERR_ARG;
     if (num_txt < 0 || num_ref < 0 || (num_txt == 0 && llm_features_f32 != nullptr) ||
         (num_ref == 0 && ref_tokens_f32 != nullptr)) return FDIT_IDO46_ERR_ARG;
     if (num_txt > 0 && llm_features_f32 == nullptr) return FDIT_IDO46_ERR_ARG;
-    if (num_ref > 0 && ref_tokens_f32 == nullptr) return FDIT_IDO46_ERR_ARG;
+    if (num_ref > 0 && (ref_tokens_f32 == nullptr || ref_grids_hw == nullptr || num_ref_images <= 0))
+        return FDIT_IDO46_ERR_ARG;
+    if (num_ref == 0 && num_ref_images != 0) return FDIT_IDO46_ERR_ARG;
     const auto t0 = std::chrono::steady_clock::now();
 
     const int32_t cond_len = num_txt + num_ref;
     if (cond_len <= 0) return FDIT_IDO46_ERR_ARG;
 
-    /* Record reference grid layout EXPLICITLY: every reference image is a uniform ref_grid_h x
-     * ref_grid_w grid of 4x4-packed latent tokens; num_ref must equal
-     * num_ref_images * ref_grid_h * ref_grid_w. Per-ref t/h/w base offsets follow the Qwen-VL
-     * mRoPE rule (each ref advances next_start by 1+max(gh,gw)) shifted so the min position
-     * across all refs equals num_txt. */
-    if (num_ref > 0 && (ref_grid_h <= 0 || ref_grid_w <= 0 || num_ref_images <= 0 ||
-                        num_ref != num_ref_images * ref_grid_h * ref_grid_w)) return FDIT_IDO46_ERR_ARG;
-    e->ref_grid_h = ref_grid_h; e->ref_grid_w = ref_grid_w; e->num_ref_images = num_ref_images;
+    /* Validate per-reference (gh_i, gw_i) grids and compute official Qwen-VL 3D MRoPE offsets
+     * (each ref advances next_start by 1 + max(gh_i, gw_i), shifted so min == num_txt). */
+    int64_t sum_ref = 0;
+    for (int32_t gi = 0; gi < num_ref_images; ++gi) {
+        const int32_t gh = ref_grids_hw[gi * 2 + 0];
+        const int32_t gw = ref_grids_hw[gi * 2 + 1];
+        if (gh <= 0 || gw <= 0) return FDIT_IDO46_ERR_ARG;
+        sum_ref += static_cast<int64_t>(gh) * static_cast<int64_t>(gw);
+    }
+    if (sum_ref != static_cast<int64_t>(num_ref)) return FDIT_IDO46_ERR_ARG;
+
+    e->num_ref_images = num_ref_images;
+    e->ref_grid_hs.clear();
+    e->ref_grid_ws.clear();
     e->ref_grid_offs.clear();
     if (num_ref > 0) {
+        e->ref_grid_hs.reserve(static_cast<size_t>(num_ref_images));
+        e->ref_grid_ws.reserve(static_cast<size_t>(num_ref_images));
+        e->ref_grid_offs.reserve(static_cast<size_t>(num_ref_images));
         int32_t next_start = 0;
         for (int32_t gi = 0; gi < num_ref_images; ++gi) {
+            const int32_t gh = ref_grids_hw[gi * 2 + 0];
+            const int32_t gw = ref_grids_hw[gi * 2 + 1];
             const int32_t offset = next_start + 1;
+            e->ref_grid_hs.push_back(gh);
+            e->ref_grid_ws.push_back(gw);
             /* Raw min position across refs is 1 (first ref offset); shift by num_txt - 1. */
             e->ref_grid_offs.push_back(num_txt - 1 + offset);
-            next_start = offset + std::max(ref_grid_h, ref_grid_w);
+            next_start = offset + std::max(gh, gw);
         }
     }
 
@@ -2557,7 +2603,10 @@ FDIT_API int32_t fdit_ideogram46_set_conditioning(
 
     if (ido_ensure(&e->d_cond, &e->cond_cap, static_cast<size_t>(cond_len) * kDim * sizeof(__nv_bfloat16)) != FDIT_IDO46_OK)
         return FDIT_IDO46_ERR_OOM;
-    if (ido_ensure(&e->d_tmp, &e->tmp_cap, static_cast<size_t>(std::max(cond_len, 2 * num_txt)) * kLlmDim * sizeof(float)) != FDIT_IDO46_OK)
+    const size_t tmp_need_bytes = std::max(
+        static_cast<size_t>(std::max(cond_len, 2 * num_txt)) * kLlmDim * sizeof(float),
+        static_cast<size_t>(num_ref) * kRefCh * (sizeof(float) + sizeof(__nv_bfloat16)));
+    if (ido_ensure(&e->d_tmp, &e->tmp_cap, tmp_need_bytes) != FDIT_IDO46_OK)
         return FDIT_IDO46_ERR_OOM;
 
     __nv_bfloat16* d_cond = static_cast<__nv_bfloat16*>(e->d_cond);
@@ -2565,8 +2614,6 @@ FDIT_API int32_t fdit_ideogram46_set_conditioning(
     /* Text tokens: llm_cond_norm(53248, eps=1e-6) -> llm_cond_proj(53248->4608, bias).
      * Indicators are added ONCE in the unified pass below (no duplicate add here). */
     if (num_txt > 0) {
-        /* Host F32 features -> device F32 scratch; dedicated F32->BF16 RMSNorm kernel writes the
-         * normalized BF16 directly (no host round-trip). D = 53248, D8 = 6656. */
         float* d_llm = static_cast<float*>(e->d_tmp);
         if (cudaMemcpyAsync(d_llm, llm_features_f32, static_cast<size_t>(num_txt) * kLlmDim * sizeof(float),
                             cudaMemcpyHostToDevice, stream) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
@@ -2578,7 +2625,6 @@ FDIT_API int32_t fdit_ideogram46_set_conditioning(
         if (fdit_bf16_gemm_bf16(e->lt, d_llm_bf16, e->llm_proj.dev_w, d_cond,
                                 e->lt_ws, kLtWsBytes, num_txt, e->llm_proj.N, e->llm_proj.K,
                                 stream) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
-        /* llm_cond_proj output is BF16; bias add only. */
         {
             const int32_t N8 = kDim / 8;
             dim3 grid((N8 + 255) / 256, num_txt);
@@ -2587,30 +2633,20 @@ FDIT_API int32_t fdit_ideogram46_set_conditioning(
         }
     }
 
-    /* Ref tokens: ref_latent_proj(512->4608, bias); indicators added in the unified pass below. */
+    /* Ref tokens: device F32 -> BF16 conversion into disjoint d_tmp tail -> ref_latent_proj(512->4608, bias). */
     if (num_ref > 0) {
-        float* d_ref = static_cast<float*>(e->d_tmp);
-        if (cudaMemcpyAsync(d_ref, ref_tokens_f32, static_cast<size_t>(num_ref) * kRefCh * sizeof(float),
+        const int64_t rn = static_cast<int64_t>(num_ref) * kRefCh;
+        float* d_ref_f32 = static_cast<float*>(e->d_tmp);
+        __nv_bfloat16* d_ref_bf16 = reinterpret_cast<__nv_bfloat16*>(
+            reinterpret_cast<char*>(e->d_tmp) + static_cast<size_t>(rn) * sizeof(float));
+        if (cudaMemcpyAsync(d_ref_f32, ref_tokens_f32, static_cast<size_t>(rn) * sizeof(float),
                             cudaMemcpyHostToDevice, stream) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
-        /* ref_latent_proj expects BF16 input: stage F32 -> BF16 in place is not possible with one
-         * buffer; convert on host side before upload instead. */
-        std::vector<__nv_bfloat16> ref_bf16(static_cast<size_t>(num_ref) * kRefCh);
-        for (size_t i = 0; i < ref_bf16.size(); ++i) ref_bf16[i] = __float2bfloat16_rn(ref_tokens_f32[i]);
-        void* d_ref_bf16 = nullptr;
-        if (cudaMalloc(&d_ref_bf16, ref_bf16.size() * sizeof(__nv_bfloat16)) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
-        if (cudaMemcpyAsync(d_ref_bf16, ref_bf16.data(), ref_bf16.size() * sizeof(__nv_bfloat16),
-                            cudaMemcpyHostToDevice, stream) != cudaSuccess) { cudaFree(d_ref_bf16); return FDIT_IDO46_ERR_CUDA; }
+        ido_f32_to_bf16_kernel<<<static_cast<uint32_t>((rn + 255) / 256), 256, 0, stream>>>(
+            d_ref_f32, d_ref_bf16, rn);
         __nv_bfloat16* d_ref_out = d_cond + static_cast<size_t>(num_txt) * kDim;
-        if (fdit_bf16_gemm_bf16(e->lt, d_ref_bf16, e->ref_proj.dev_w, d_ref_out,
-                                e->lt_ws, kLtWsBytes, num_ref, e->ref_proj.N, e->ref_proj.K,
-                                stream) != cudaSuccess) { cudaFree(d_ref_bf16); return FDIT_IDO46_ERR_CUDA; }
-        {
-            const int32_t N8 = kDim / 8;
-            dim3 grid((N8 + 255) / 256, num_ref);
-            ido_bias_add_kernel<<<grid, 256, 0, stream>>>(
-                reinterpret_cast<uint4*>(d_ref_out), static_cast<const uint4*>(e->ref_proj.dev_bias), num_ref, N8);
-        }
-        cudaFree(d_ref_bf16);
+        if (ido_bf16_gemm(e, d_ref_bf16, e->ref_proj, d_ref_out, num_ref, stream) != FDIT_IDO46_OK)
+            return FDIT_IDO46_ERR_CUDA;
+        ido_bias_add(e, e->ref_proj, d_ref_out, num_ref, stream);
     }
 
     /* Indicator embeddings: text rows get emb_img[0] + ref_ind[0]; ref rows get emb_img[0] + ref_ind[1]. */
@@ -2645,6 +2681,29 @@ FDIT_API int32_t fdit_ideogram46_set_conditioning(
     return FDIT_IDO46_OK;
 }
 
+FDIT_API int32_t fdit_ideogram46_set_conditioning(
+    fdit_ideogram46_t* e,
+    const float* llm_features_f32, int32_t num_txt,
+    const float* ref_tokens_f32, int32_t num_ref,
+    int32_t ref_grid_h, int32_t ref_grid_w, int32_t num_ref_images,
+    cudaStream_t stream) {
+    if (num_ref > 0) {
+        if (ref_grid_h <= 0 || ref_grid_w <= 0 || num_ref_images <= 0 ||
+            num_ref != num_ref_images * ref_grid_h * ref_grid_w)
+            return FDIT_IDO46_ERR_ARG;
+        std::vector<int32_t> grids_hw(static_cast<size_t>(num_ref_images) * 2);
+        for (int32_t gi = 0; gi < num_ref_images; ++gi) {
+            grids_hw[static_cast<size_t>(gi) * 2 + 0] = ref_grid_h;
+            grids_hw[static_cast<size_t>(gi) * 2 + 1] = ref_grid_w;
+        }
+        return fdit_ideogram46_set_conditioning_v2(
+            e, llm_features_f32, num_txt, ref_tokens_f32, num_ref,
+            grids_hw.data(), num_ref_images, stream);
+    }
+    return fdit_ideogram46_set_conditioning_v2(
+        e, llm_features_f32, num_txt, nullptr, 0, nullptr, 0, stream);
+}
+
 FDIT_API int32_t fdit_ideogram46_forward_f32(
     fdit_ideogram46_t* e,
     const float* z_img_f32, int32_t grid_h, int32_t grid_w,
@@ -2677,16 +2736,30 @@ FDIT_API int32_t fdit_ideogram46_forward_f32(
     return rc;
 }
 
-FDIT_API int32_t fdit_ideogram46_sample_f32(
+FDIT_API int32_t fdit_ideogram46_sample_ex_f32(
     fdit_ideogram46_t* e,
     const float* z_init_f32, int32_t grid_h, int32_t grid_w,
     uint32_t seed,
+    int32_t sampler_mode,
     float* out_z_f32,
     cudaStream_t stream) {
     if (e == nullptr || !e->is_loaded) return FDIT_IDO46_ERR_ARG;
     if (out_z_f32 == nullptr) return FDIT_IDO46_ERR_ARG;
     if (grid_h <= 0 || grid_w <= 0) return FDIT_IDO46_ERR_ARG;
     if (e->cond_len <= 0) return FDIT_IDO46_ERR_ARG;
+
+    bool use_ab2 = false;
+    if (sampler_mode == FDIT_IDO46_SAMPLER_AUTO) {
+        const char* ab2_env = getenv("FDIT_IDEO46_SAMPLER_AB2");
+        use_ab2 = (ab2_env != nullptr && ab2_env[0] == '1');
+    } else if (sampler_mode == FDIT_IDO46_SAMPLER_EULER) {
+        use_ab2 = false;
+    } else if (sampler_mode == FDIT_IDO46_SAMPLER_AB2) {
+        use_ab2 = true;
+    } else {
+        return FDIT_IDO46_ERR_ARG;
+    }
+
     const auto t0 = std::chrono::steady_clock::now();
     const int32_t num_img = grid_h * grid_w;
     const int64_t n = static_cast<int64_t>(num_img) * kInCh;
@@ -2701,6 +2774,10 @@ FDIT_API int32_t fdit_ideogram46_sample_f32(
         return FDIT_IDO46_ERR_OOM;
     if (ido_ensure(&e->d_vout, &e->vout_cap, static_cast<size_t>(n) * sizeof(float)) != FDIT_IDO46_OK)
         return FDIT_IDO46_ERR_OOM;
+    if (use_ab2 && e->steps > 2) {
+        if (ido_ensure(&e->d_vprev, &e->vprev_cap, static_cast<size_t>(n) * sizeof(float)) != FDIT_IDO46_OK)
+            return FDIT_IDO46_ERR_OOM;
+    }
 
     /* Initial latent: caller-provided or seeded Gaussian noise. */
     if (z_init_f32 != nullptr) {
@@ -2715,19 +2792,42 @@ FDIT_API int32_t fdit_ideogram46_sample_f32(
                        cudaMemcpyHostToDevice) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
     }
 
-    /* Euler integrates k = steps down to 1: z += v * (t_raw[k-1] - t_raw[k]). */
+    /* Integrate k = steps down to 1:
+     *   - k == steps (first step) and k == 1 (final tiny step) always run exact Euler z += dt_k * v_k
+     *   - 1 < k < steps runs damped 2nd-order Adams-Bashforth multistep when use_ab2 is true. */
+    float* v_cur = static_cast<float*>(e->d_vout);
+    float* v_prev = static_cast<float*>(e->d_vprev);
+    float dt_prev = 0.0f;
+    bool has_v_prev = false;
+    const uint32_t step_blocks = static_cast<uint32_t>((n + 255) / 256);
+
     for (int32_t k = e->steps; k >= 1; --k) {
         const float t_val = t_steps[static_cast<size_t>(k)];
         const float s_val = t_steps[static_cast<size_t>(k) - 1];
         rc = ido_forward_impl(e, static_cast<const float*>(e->d_zimg), grid_h, grid_w,
-                              t_val, static_cast<float*>(e->d_vout), stream, false);
+                              t_val, v_cur, stream, false);
         if (rc != FDIT_IDO46_OK) return rc;
-        const float delta = s_val - t_val;
-        ido_euler_step_kernel<<<static_cast<uint32_t>((n + 255) / 256), 256, 0, stream>>>(
-            static_cast<float*>(e->d_zimg), static_cast<const float*>(e->d_vout), delta, n);
+        const float dt_k = s_val - t_val;
+        if (use_ab2 && has_v_prev && k < e->steps && k > 1 && std::fabs(dt_prev) >= 1e-12f) {
+            const double r_raw = static_cast<double>(dt_k) / static_cast<double>(dt_prev);
+            const double r = std::min(std::max(r_raw, 0.0), 1.5);
+            const double w = 0.5 * 0.65 * r; /* damp = 0.65 */
+            const float c_cur = static_cast<float>(static_cast<double>(dt_k) * (1.0 + w));
+            const float c_prev = static_cast<float>(static_cast<double>(dt_k) * (-w));
+            ido_ab2_step_kernel<<<step_blocks, 256, 0, stream>>>(
+                static_cast<float*>(e->d_zimg), v_cur, v_prev, c_cur, c_prev, n);
+        } else {
+            ido_euler_step_kernel<<<step_blocks, 256, 0, stream>>>(
+                static_cast<float*>(e->d_zimg), v_cur, dt_k, n);
+        }
+        if (use_ab2 && e->steps > 2 && k > 1) {
+            std::swap(v_cur, v_prev);
+            dt_prev = dt_k;
+            has_v_prev = true;
+        }
     }
 
-    /* ONE synchronization after all Euler steps (forward_impl no longer syncs per step). */
+    /* ONE synchronization after all integration steps (forward_impl no longer syncs per step). */
     if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_IDO46_ERR_CUDA;
 
     if (cudaMemcpy(out_z_f32, e->d_zimg, static_cast<size_t>(n) * sizeof(float),
@@ -2735,6 +2835,16 @@ FDIT_API int32_t fdit_ideogram46_sample_f32(
     const auto t1 = std::chrono::steady_clock::now();
     e->sample_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return FDIT_IDO46_OK;
+}
+
+FDIT_API int32_t fdit_ideogram46_sample_f32(
+    fdit_ideogram46_t* e,
+    const float* z_init_f32, int32_t grid_h, int32_t grid_w,
+    uint32_t seed,
+    float* out_z_f32,
+    cudaStream_t stream) {
+    return fdit_ideogram46_sample_ex_f32(
+        e, z_init_f32, grid_h, grid_w, seed, FDIT_IDO46_SAMPLER_AUTO, out_z_f32, stream);
 }
 
 FDIT_API int32_t fdit_ideogram46_get_stats(const fdit_ideogram46_t* e, FditIdeogram46Stats* out_stats) {
@@ -2765,7 +2875,7 @@ FDIT_API int32_t fdit_ideogram46_get_stats(const fdit_ideogram46_t* e, FditIdeog
     out_stats->weights_vram_bytes = wb;
     out_stats->scratch_vram_bytes = e->cond_cap + e->seq_cap + e->tmp_cap +
         e->qkv_cap + e->attn_cap + e->pos_cap + e->idx_cap + e->mod_cap + e->adaln_cap + e->temb_cap +
-        e->xq_cap + e->xsc_cap + e->i32_cap + e->zimg_cap + e->vout_cap + e->fin_cap + e->finb_cap +
+        e->xq_cap + e->xsc_cap + e->i32_cap + e->zimg_cap + e->vout_cap + e->vprev_cap + e->fin_cap + e->finb_cap +
         e->sage_qk_cap + e->sage_meta_cap + kLtWsBytes;
     out_stats->num_layers = kNLayers;
     out_stats->num_heads = kNHeads;
@@ -2927,27 +3037,35 @@ FDIT_API int32_t fdit_ideogram46_attn_d256_bf16(
     return (cudaGetLastError() == cudaSuccess) ? FDIT_IDO46_OK : FDIT_IDO46_ERR_CUDA;
 }
 
-FDIT_API int32_t fdit_ideogram46_snapback_rgb8(
+FDIT_API int32_t fdit_ideogram46_snapback_ex_rgb8(
     const uint8_t* out_rgb8, const uint8_t* ref_rgb8,
+    const uint8_t* mask_u8, const uint8_t* change_ref_rgb8,
     int32_t width, int32_t height,
     float change_thr, float blur_sigma, float feather_px, int32_t shade_match,
     uint8_t* dst_rgb8) {
     if (out_rgb8 == nullptr || ref_rgb8 == nullptr || dst_rgb8 == nullptr) return FDIT_IDO46_ERR_ARG;
     if (width <= 0 || height <= 0) return FDIT_IDO46_ERR_ARG;
     const int64_t n = static_cast<int64_t>(width) * height;
+    const uint8_t* cref = (change_ref_rgb8 != nullptr) ? change_ref_rgb8 : ref_rgb8;
 
-    /* d = mean abs diff over RGB. */
+    /* Copy ref_rgb8 defensively in case dst_rgb8 aliases out_rgb8 or ref_rgb8. */
+    std::vector<uint8_t> ref_copy(ref_rgb8, ref_rgb8 + n * 3);
+
+    /* d = mean abs diff over RGB against change_reference (defaults to reference). */
     std::vector<float> d(static_cast<size_t>(n));
     for (int64_t i = 0; i < n; ++i) {
         const float o0 = out_rgb8[i*3+0], o1 = out_rgb8[i*3+1], o2 = out_rgb8[i*3+2];
-        const float r0 = ref_rgb8[i*3+0], r1 = ref_rgb8[i*3+1], r2 = ref_rgb8[i*3+2];
+        const float r0 = cref[i*3+0],     r1 = cref[i*3+1],     r2 = cref[i*3+2];
         d[i] = (fabsf(o0-r0) + fabsf(o1-r1) + fabsf(o2-r2)) / 3.0f;
     }
     snapback_gaussian_blur(d, width, height, blur_sigma);
 
-    /* core = d >= change_thr. */
+    /* core = (d >= change_thr) | (mask > 127). */
     std::vector<uint8_t> core(static_cast<size_t>(n), 0u);
-    for (int64_t i = 0; i < n; ++i) core[i] = (d[i] >= change_thr) ? 1u : 0u;
+    for (int64_t i = 0; i < n; ++i) {
+        const bool m_on = (mask_u8 != nullptr) && (mask_u8[i] > 127u);
+        core[i] = (d[i] >= change_thr || m_on) ? 1u : 0u;
+    }
 
     /* Feather alpha via exact O(N) EDT (distance to nearest core pixel) + smoothstep. */
     std::vector<float> a(static_cast<size_t>(n), 0.0f);
@@ -2965,31 +3083,28 @@ FDIT_API int32_t fdit_ideogram46_snapback_rgb8(
         for (int64_t i = 0; i < n; ++i) a[i] = static_cast<float>(core[i]);
     }
 
-    /* Optional ring CIE-Lab mean shade shift. */
+    /* Optional ring CIE-Lab mean shade shift against ref_copy. */
     std::vector<float> out_f(static_cast<size_t>(n) * 3);
     for (int64_t i = 0; i < n * 3; ++i) out_f[i] = static_cast<float>(out_rgb8[i]);
     if (shade_match) {
         int64_t core_count = 0;
         for (int64_t i = 0; i < n; ++i) core_count += core[i];
         if (core_count > 0) {
-            /* Exact O(N) ring from the EDT already computed above:
-             * ring = !core && dist <= feather_px (equivalent to dilating core by the feather
-             * ellipse minus core itself, without the O(N * ksz^2) brute-force dilation). */
+            const float ring_rad = std::max(1.0f, roundf(feather_px));
             std::vector<uint8_t> ring(static_cast<size_t>(n), 0u);
             for (int64_t i = 0; i < n; ++i) {
-                ring[i] = (!core[i] && dist[i] <= feather_px) ? 1u : 0u;
+                ring[i] = (!core[i] && dist[i] <= ring_rad) ? 1u : 0u;
             }
             int64_t ring_count = 0;
             for (int64_t i = 0; i < n; ++i) ring_count += ring[i];
             if (ring_count > 50) {
-                /* Mean Lab of out and ref over the ring, per channel shift. */
                 double mo[3] = {0,0,0}, mr[3] = {0,0,0};
                 for (int64_t i = 0; i < n; ++i) {
                     if (!ring[i]) continue;
                     float L, A, B;
                     snapback_srgb_to_lab(out_f[i*3]/255.0f, out_f[i*3+1]/255.0f, out_f[i*3+2]/255.0f, L, A, B);
                     mo[0] += L; mo[1] += A; mo[2] += B;
-                    snapback_srgb_to_lab(ref_rgb8[i*3]/255.0f, ref_rgb8[i*3+1]/255.0f, ref_rgb8[i*3+2]/255.0f, L, A, B);
+                    snapback_srgb_to_lab(ref_copy[i*3]/255.0f, ref_copy[i*3+1]/255.0f, ref_copy[i*3+2]/255.0f, L, A, B);
                     mr[0] += L; mr[1] += A; mr[2] += B;
                 }
                 const double inv = 1.0 / double(ring_count);
@@ -3010,9 +3125,19 @@ FDIT_API int32_t fdit_ideogram46_snapback_rgb8(
     for (int64_t i = 0; i < n; ++i) {
         const float av = a[i];
         for (int32_t c = 0; c < 3; ++c) {
-            const float v = ref_rgb8[i*3+c] * (1.0f - av) + out_f[i*3+c] * av;
+            const float v = ref_copy[i*3+c] * (1.0f - av) + out_f[i*3+c] * av;
             dst_rgb8[i*3+c] = static_cast<uint8_t>(std::min(255.0f, std::max(0.0f, roundf(v))));
         }
     }
     return FDIT_IDO46_OK;
+}
+
+FDIT_API int32_t fdit_ideogram46_snapback_rgb8(
+    const uint8_t* out_rgb8, const uint8_t* ref_rgb8,
+    int32_t width, int32_t height,
+    float change_thr, float blur_sigma, float feather_px, int32_t shade_match,
+    uint8_t* dst_rgb8) {
+    return fdit_ideogram46_snapback_ex_rgb8(
+        out_rgb8, ref_rgb8, nullptr, nullptr, width, height,
+        change_thr, blur_sigma, feather_px, shade_match, dst_rgb8);
 }

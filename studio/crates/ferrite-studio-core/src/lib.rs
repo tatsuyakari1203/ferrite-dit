@@ -6,8 +6,8 @@
 
 #![deny(clippy::all)]
 
-pub mod cuda_rt;
 pub mod color_grade;
+pub mod cuda_rt;
 pub mod ffi;
 pub mod ideogram46;
 pub mod lens_match;
@@ -28,16 +28,16 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::color_grade::{AutoBalanceResult, ProColorGrade, ProGradeRenderResponse};
 use crate::cuda_rt::{VramInfo, global_cuda_runtime};
 use crate::ffi::{DynamicEngine, EngineCapabilities, EngineMode, FditLoraFoldOptions, FfiError};
-use crate::color_grade::{AutoBalanceResult, ProColorGrade, ProGradeRenderResponse};
 use crate::pipeline::{AuxPaths, AuxPathsPatch, GpuSession, LoadedModelsSummary};
 use crate::prompt_cache::{DEFAULT_PROMPT_CACHE_BYTES, PromptCacheStats, PromptEmbeddingCache};
+use crate::raw_import::ImportPhotoResponse;
 use crate::recipe::{
     BeautyPreset, ClassifiedFile, DarkroomSliders, FerriteRecipe, FilmStock, MINIMAX_H3_MIN_PIXELS,
     OpticalPreset, RecipeError, classify_dropped_file, default_pop_strength,
 };
-use crate::raw_import::ImportPhotoResponse;
 use crate::shot_store::{ShotStore, StoredShot};
 use crate::tokenizer::{PromptTemplate, TokenizerBridge, TokenizerMode};
 
@@ -55,9 +55,9 @@ pub use crate::qwen21_sculpt::{
 /// Wave FD-W33d safe RAII wrappers over the native Zero-Python Ideogram 4.6 Dev stack
 /// (defined in [`crate::ideogram46`]).
 pub use crate::ideogram46::{
-    IDEGRAM46_MIN_DIM, IDEGRAM46_TAP_LAYERS, Ideogram46ModelPaths, ideogram46_snapback_rgb8,
-    resolve_ideogram46_te, resolve_ideogram46_tokenizer, resolve_ideogram46_vae,
-    run_ideogram46_pipeline_rgb_f32,
+    IDEGRAM46_MIN_DIM, IDEGRAM46_TAP_LAYERS, Ideogram46ModelPaths, ideogram46_snapback_ex_rgb8,
+    ideogram46_snapback_rgb8, resolve_ideogram46_te, resolve_ideogram46_tokenizer,
+    resolve_ideogram46_vae, run_ideogram46_pipeline_ex_rgb_f32, run_ideogram46_pipeline_rgb_f32,
 };
 
 /// Wave FD-W25f safe RAII wrappers over the V8 skin-blotch evening & ROI chain-lock / protect-mask
@@ -446,7 +446,11 @@ fn classify_model_asset(path: &Path) -> Option<(&'static str, Option<&'static st
         Some(("moge2", None))
     } else if name.contains("seedvr2") {
         Some((
-            if name.contains("vae") { "seedvr2_vae" } else { "seedvr2" },
+            if name.contains("vae") {
+                "seedvr2_vae"
+            } else {
+                "seedvr2"
+            },
             Some("seedvr2-7b-sharp"),
         ))
     } else if name.contains("ideogram46")
@@ -455,7 +459,11 @@ fn classify_model_asset(path: &Path) -> Option<(&'static str, Option<&'static st
     {
         // Ideogram 4.6 Dev assets split into the dedicated VAE slot vs the DiT checkpoint.
         Some((
-            if name.contains("vae") { "ideogram46_vae" } else { "ideogram46_dit" },
+            if name.contains("vae") {
+                "ideogram46_vae"
+            } else {
+                "ideogram46_dit"
+            },
             Some("ideogram-4.6-dev"),
         ))
     } else if name.contains("fun_ctrl")
@@ -477,7 +485,11 @@ fn classify_model_asset(path: &Path) -> Option<(&'static str, Option<&'static st
             },
             Some("qwen-image-2.1"),
         ))
-    } else if name.contains("text_encoder") || name.contains("_te.") || name.starts_with("te_") || name.contains("qwen3") {
+    } else if name.contains("text_encoder")
+        || name.contains("_te.")
+        || name.starts_with("te_")
+        || name.contains("qwen3")
+    {
         Some(("text_encoder", None))
     } else if name.contains("vae") {
         // Branch-specific VAE checkpoints register onto their dedicated AuxPaths slots.
@@ -518,6 +530,7 @@ fn register_scanned_model(models: &mut Vec<ModelDescriptor>, id: &str, path: Str
         m.registered = true;
     } else {
         let name = crate::recipe::portable_file_name(&path).to_string();
+        let is_flux3 = id.contains("flux3") || name.to_ascii_lowercase().contains("flux3");
         models.push(ModelDescriptor {
             id: id.to_string(),
             label: name,
@@ -527,8 +540,12 @@ fn register_scanned_model(models: &mut Vec<ModelDescriptor>, id: &str, path: Str
             default_width: 1024,
             default_height: 1024,
             min_recommended_px: None,
-            arch: "flux2".into(),
-            supports_kv_ref: true,
+            arch: if is_flux3 {
+                "flux3".into()
+            } else {
+                "flux2".into()
+            },
+            supports_kv_ref: !is_flux3,
             local_path: Some(path),
             registered: true,
         });
@@ -1099,14 +1116,12 @@ impl StudioService {
             // the Qwen-Image-2.1 stack never co-resides on 12-16 GB GPUs.
             gpu_session.unload_all(engine);
             // Fail closed when any required Qwen-Image-2.1 asset is unregistered / unresolvable.
-            let vae_path = aux_paths
-                .resolve_qwen21_vae()
-                .ok_or_else(|| ServiceError::MissingAsset("qwen-image-2.1 VAE checkpoint".to_string()))?;
-            let te_path = aux_paths
-                .resolve_qwen21_te()
-                .ok_or_else(|| {
-                    ServiceError::MissingAsset("qwen-image-2.1 text encoder checkpoint".to_string())
-                })?;
+            let vae_path = aux_paths.resolve_qwen21_vae().ok_or_else(|| {
+                ServiceError::MissingAsset("qwen-image-2.1 VAE checkpoint".to_string())
+            })?;
+            let te_path = aux_paths.resolve_qwen21_te().ok_or_else(|| {
+                ServiceError::MissingAsset("qwen-image-2.1 text encoder checkpoint".to_string())
+            })?;
             let tokenizer_dir = aux_paths.resolve_qwen21_tokenizer().ok_or_else(|| {
                 ServiceError::MissingAsset("qwen-image-2.1 tokenizer directory".to_string())
             })?;
@@ -1143,8 +1158,8 @@ impl StudioService {
                 vae_tile_size_px: 0,
                 is_turbo: true,
             };
-            let uncond_opt = (!recipe.negative_prompt.is_empty())
-                .then_some(recipe.negative_prompt.as_str());
+            let uncond_opt =
+                (!recipe.negative_prompt.is_empty()).then_some(recipe.negative_prompt.as_str());
             let started = Instant::now();
             let linear = run_qwen21_pipeline_rgb_f32(
                 engine,
@@ -1188,7 +1203,7 @@ impl StudioService {
                 width: Some(width),
                 height: Some(height),
                 sha256: Some(sha256),
-            })
+            });
         }
 
         // ---- Ideogram 4.6 Dev routing: native Zero-Python E2E pipeline (Wave FD-W33d) ----------
@@ -1199,15 +1214,20 @@ impl StudioService {
             // Fail closed when any required Ideogram 4.6 asset is unregistered / unresolvable.
             let vae_path = resolve_ideogram46_vae(aux_paths.ideogram46_vae_path.as_deref())
                 .ok_or_else(|| {
-                ServiceError::MissingAsset("ideogram-4.6-dev VAE checkpoint".to_string())
-            })?;
-            let te_path = resolve_ideogram46_te(aux_paths.resolve_qwen21_te().as_deref()).ok_or_else(|| {
-                ServiceError::MissingAsset("ideogram-4.6-dev text encoder checkpoint".to_string())
-            })?;
+                    ServiceError::MissingAsset("ideogram-4.6-dev VAE checkpoint".to_string())
+                })?;
+            let te_path = resolve_ideogram46_te(aux_paths.resolve_qwen21_te().as_deref())
+                .ok_or_else(|| {
+                    ServiceError::MissingAsset(
+                        "ideogram-4.6-dev text encoder checkpoint".to_string(),
+                    )
+                })?;
             let tokenizer_dir =
                 resolve_ideogram46_tokenizer(aux_paths.resolve_qwen21_tokenizer().as_deref())
                     .ok_or_else(|| {
-                        ServiceError::MissingAsset("ideogram-4.6-dev tokenizer directory".to_string())
+                        ServiceError::MissingAsset(
+                            "ideogram-4.6-dev tokenizer directory".to_string(),
+                        )
                     })?;
             // Pipeline dims must be >= 256 and multiples of 16; round down defensively.
             let width = (recipe.width / 16) * 16;
@@ -1228,13 +1248,21 @@ impl StudioService {
                 tokenizer_dir: std::path::PathBuf::from(&tokenizer_dir),
             };
             let started = Instant::now();
-            let linear = run_ideogram46_pipeline_rgb_f32(
+            let ido_sampler_mode = match recipe.advanced.sampler {
+                crate::recipe::SamplerKind::Ab2
+                | crate::recipe::SamplerKind::Res2m
+                | crate::recipe::SamplerKind::Dpmpp2m => crate::ffi::FDIT_IDO46_SAMPLER_AB2,
+                crate::recipe::SamplerKind::Euler => crate::ffi::FDIT_IDO46_SAMPLER_AUTO,
+                _ => crate::ffi::FDIT_IDO46_SAMPLER_EULER,
+            };
+            let linear = run_ideogram46_pipeline_ex_rgb_f32(
                 engine,
                 &paths,
                 width,
                 height,
                 steps,
                 recipe.seed,
+                ido_sampler_mode,
                 &recipe.prompt,
             )
             .map_err(ServiceError::Engine)?;
@@ -1542,7 +1570,11 @@ impl StudioService {
                     // Real JPEG at quality 95 (not the image crate's default 75); `Jpg100` is the
                     // maximum-quality HQ Q=100 path (Wave FD-S2).
                     use image::codecs::jpeg::JpegEncoder;
-                    let quality = if req.format == ExportFormat::Jpg100 { 100 } else { 95 };
+                    let quality = if req.format == ExportFormat::Jpg100 {
+                        100
+                    } else {
+                        95
+                    };
                     let file = std::fs::File::create(Path::new(&req.out_path))
                         .map_err(|e| ServiceError::InvalidRequest(e.to_string()))?;
                     let mut enc = JpegEncoder::new_with_quality(file, quality);
@@ -2042,9 +2074,10 @@ impl StudioService {
         let bytes = std::fs::read(path).map_err(|e| {
             ServiceError::MissingAsset(format!("photo import {}: {e}", path.display()))
         })?;
-        let filename = path
-            .file_name()
-            .map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+        let filename = path.file_name().map_or_else(
+            || path.to_string_lossy().into_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
         self.import_photo_bytes(&bytes, &filename)
     }
 
@@ -2096,15 +2129,14 @@ impl StudioService {
             // Fail closed when the grade requests color match but the reference shot is absent or
             // carries no raw linear RGB; dims travel with the buffer so the ref is measured at its
             // OWN width/height by `color_match_measure_f32`.
-            let ref_linear = match (&grade.color_match_ref_shot_id, grade.color_match_opacity > 0.0) {
+            let ref_linear = match (
+                &grade.color_match_ref_shot_id,
+                grade.color_match_opacity > 0.0,
+            ) {
                 (Some(id), true) => {
-                    let ref_shot = st
-                        .shot_store
-                        .get(id)
-                        .cloned()
-                        .ok_or_else(|| {
-                            ServiceError::MissingAsset(format!("color match reference shot {id}"))
-                        })?;
+                    let ref_shot = st.shot_store.get(id).cloned().ok_or_else(|| {
+                        ServiceError::MissingAsset(format!("color match reference shot {id}"))
+                    })?;
                     let rgb = ref_shot.raw_linear_rgb_f32.clone().ok_or_else(|| {
                         ServiceError::MissingAsset("color match reference raw linear RGB".into())
                     })?;
@@ -2208,7 +2240,7 @@ impl StudioService {
             ExportFormat::Exr16 | ExportFormat::RecipeJson => {
                 return Err(ServiceError::InvalidRequest(format!(
                     "batch export format {format:?} is not an image format"
-                )))
+                )));
             }
         };
         std::fs::write(out_path, &bytes).map_err(|e| {
@@ -2232,7 +2264,8 @@ impl StudioService {
         let mut st = self.state.lock().expect("studio state poisoned");
         if st.engine.capabilities().engine_mode != EngineMode::Cuda {
             return Err(ServiceError::Engine(
-                "auto balance requires the live CUDA engine (offline mode never fakes a solve)".into(),
+                "auto balance requires the live CUDA engine (offline mode never fakes a solve)"
+                    .into(),
             ));
         }
         let shot = st
@@ -2326,8 +2359,10 @@ impl StudioService {
                     // Custom / built-in-mapped DiT checkpoint: prefer the mapped catalog id.
                     let id = builtin_id.map_or_else(
                         || {
-                            path.file_stem()
-                                .map_or_else(|| path_str.clone(), |s| s.to_string_lossy().into_owned())
+                            path.file_stem().map_or_else(
+                                || path_str.clone(),
+                                |s| s.to_string_lossy().into_owned(),
+                            )
                         },
                         String::from,
                     );

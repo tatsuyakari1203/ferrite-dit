@@ -37,8 +37,7 @@ pub fn is_raw_extension(filename_or_path: &str) -> bool {
 /// Exact IEC 61966-2-1 sRGB EOTF applied per channel to interleaved sRGB u8 pixels, producing linear
 /// light f32 in `[0, 1]`. Length-preserving (`len == rgb8.len()`).
 pub fn srgb_u8_to_linear_f32(rgb8: &[u8]) -> Vec<f32> {
-    rgb8
-        .iter()
+    rgb8.iter()
         .map(|&v| {
             let s = f32::from(v) / 255.0;
             if s <= 0.04045 {
@@ -72,10 +71,10 @@ fn scan_jpeg_stream(s: &[u8]) -> Option<usize> {
         let marker = s[idx];
         idx += 1;
         match marker {
-            0x00 => return None, // stuffed byte outside entropy data => malformed
+            0x00 => return None,            // stuffed byte outside entropy data => malformed
             0x01 | 0xD0..=0xD7 => continue, // TEM / RSTn: standalone, no length field
-            0xD8 => continue, // nested SOI: keep scanning
-            0xD9 => return Some(idx), // EOI: stream ends here (exclusive)
+            0xD8 => continue,               // nested SOI: keep scanning
+            0xD9 => return Some(idx),       // EOI: stream ends here (exclusive)
             0xDA => {
                 // SOS: consume the segment header, then walk entropy data until the next real marker.
                 if idx + 2 > len {

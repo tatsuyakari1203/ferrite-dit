@@ -48,7 +48,7 @@ constexpr int32_t kNumGroups = 32;
 constexpr float   kGnEps     = 1e-6f;
 constexpr double  kPiD       = 3.14159265358979323846;
 constexpr size_t  kAlign256  = 256u;
-constexpr size_t  kIm2ColCap = 32u * 1024u * 1024u;
+constexpr size_t  kIm2ColCap = 192u * 1024u * 1024u;
 constexpr size_t  kLtWsBytes = 8u * 1024u * 1024u;
 constexpr int32_t kAttnTile  = 512;
 constexpr int32_t kMaxImgDim = 32768;
@@ -1442,11 +1442,21 @@ static inline uint32_t div_up_u32(int64_t n, int32_t d) {
 
 static std::vector<float> make_hann_ramp(int32_t steps) {
     std::vector<float> r(static_cast<size_t>(steps), 0.0f);
-    if (steps <= 1) return r; /* torch.linspace(0, 1, 1) -> [0.0] -> 0.5 - 0.5*cos(0) = 0.0 */
+    if (steps <= 1) return r; /* torch.linspace(0, 1, 1) -> [0.0] */
     const double denom = static_cast<double>(steps - 1);
+    const bool legacy = svr2_vae_use_legacy();
     for (int32_t i = 0; i < steps; ++i) {
         const double t = static_cast<double>(i) / denom;
-        r[static_cast<size_t>(i)] = static_cast<float>(0.5 - 0.5 * cos(t * kPiD));
+        if (legacy) {
+            r[static_cast<size_t>(i)] = static_cast<float>(0.5 - 0.5 * cos(t * kPiD));
+        } else {
+            /* C^3-continuous septimic partition-of-unity smoothstep s7(t) = t^4*(35 - 84t + 70t^2 - 20t^3):
+             * exact s7(t) + s7(1-t) == 1 AND r'(0)=r''(0)=r'''(0) == 0 == r'(1)=r''(1)=r'''(1),
+             * eliminating the 2nd-derivative endpoint kink that 5-level wavelet color_fix amplified into tile lines! */
+            const double t2 = t * t;
+            const double t4 = t2 * t2;
+            r[static_cast<size_t>(i)] = static_cast<float>(t4 * (35.0 + t * (-84.0 + t * (70.0 - 20.0 * t))));
+        }
     }
     return r;
 }

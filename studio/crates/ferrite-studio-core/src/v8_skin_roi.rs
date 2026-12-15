@@ -262,8 +262,12 @@ pub fn apply_skin_blotch_v8_rgb_f32(
         (syms.skin_blotch_v8_apply_rgb_f32)(
             d_src.as_ptr() as *const f32,
             d_dst.as_mut_ptr() as *mut f32,
-            d_protect.as_ref().map_or(std::ptr::null(), |b| b.as_ptr() as *const f32),
-            d_chain.as_ref().map_or(std::ptr::null(), |b| b.as_ptr() as *const f32),
+            d_protect
+                .as_ref()
+                .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32),
+            d_chain
+                .as_ref()
+                .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32),
             w,
             h,
             cfg,
@@ -484,9 +488,9 @@ pub fn restore_roi_chain_lock_u8(
         .map_err(|e| format!("roi chain lock u8: composited HtoD copy failed: {e}"))?;
     let mut d_orig = DeviceBuf::alloc(rt.clone(), bytes)
         .map_err(|e| format!("roi chain lock u8: orig allocation failed: {e}"))?;
-    d_orig.copy_from_host(orig).map_err(|e| {
-        format!("roi chain lock u8: orig HtoD copy failed: {e}")
-    })?;
+    d_orig
+        .copy_from_host(orig)
+        .map_err(|e| format!("roi chain lock u8: orig HtoD copy failed: {e}"))?;
     let d_chain = match chain_buf {
         Some((plane, buf_bytes)) => {
             let mut buf = DeviceBuf::alloc(rt.clone(), buf_bytes)
@@ -509,7 +513,9 @@ pub fn restore_roi_chain_lock_u8(
             d_comp.as_ptr() as *const u8,
             d_orig.as_ptr() as *const u8,
             d_dst.as_mut_ptr() as *mut u8,
-            d_chain.as_ref().map_or(std::ptr::null(), |b| b.as_ptr() as *const f32),
+            d_chain
+                .as_ref()
+                .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32),
             chain_threshold,
             h_shapes,
             num_shapes,
@@ -525,9 +531,9 @@ pub fn restore_roi_chain_lock_u8(
     }
 
     let mut out = vec![0u8; bytes];
-    d_dst.copy_to_host(&mut out).map_err(|e| {
-        format!("roi chain lock u8: dst D2H copy failed: {e}")
-    })?;
+    d_dst
+        .copy_to_host(&mut out)
+        .map_err(|e| format!("roi chain lock u8: dst D2H copy failed: {e}"))?;
     Ok(out)
 }
 
@@ -573,14 +579,14 @@ pub fn restore_roi_chain_lock_f32(
     // ---- HtoD staging via RAII device buffers (dropped exactly once on every path) ----
     let mut d_comp = DeviceBuf::alloc(rt.clone(), bytes)
         .map_err(|e| format!("roi chain lock f32: composited allocation failed: {e}"))?;
-    d_comp.copy_from_host(f32_slice_as_u8(composited)).map_err(|e| {
-        format!("roi chain lock f32: composited HtoD copy failed: {e}")
-    })?;
+    d_comp
+        .copy_from_host(f32_slice_as_u8(composited))
+        .map_err(|e| format!("roi chain lock f32: composited HtoD copy failed: {e}"))?;
     let mut d_orig = DeviceBuf::alloc(rt.clone(), bytes)
         .map_err(|e| format!("roi chain lock f32: orig allocation failed: {e}"))?;
-    d_orig.copy_from_host(f32_slice_as_u8(orig)).map_err(|e| {
-        format!("roi chain lock f32: orig HtoD copy failed: {e}")
-    })?;
+    d_orig
+        .copy_from_host(f32_slice_as_u8(orig))
+        .map_err(|e| format!("roi chain lock f32: orig HtoD copy failed: {e}"))?;
     let d_chain = match chain_buf {
         Some((plane, buf_bytes)) => {
             let mut buf = DeviceBuf::alloc(rt.clone(), buf_bytes)
@@ -603,7 +609,9 @@ pub fn restore_roi_chain_lock_f32(
             d_comp.as_ptr() as *const f32,
             d_orig.as_ptr() as *const f32,
             d_dst.as_mut_ptr() as *mut f32,
-            d_chain.as_ref().map_or(std::ptr::null(), |b| b.as_ptr() as *const f32),
+            d_chain
+                .as_ref()
+                .map_or(std::ptr::null(), |b| b.as_ptr() as *const f32),
             chain_threshold,
             h_shapes,
             num_shapes,
@@ -619,9 +627,9 @@ pub fn restore_roi_chain_lock_f32(
     }
 
     let mut out = vec![0.0f32; elems];
-    d_dst.copy_to_host(f32_slice_as_u8_mut(&mut out)).map_err(|e| {
-        format!("roi chain lock f32: dst D2H copy failed: {e}")
-    })?;
+    d_dst
+        .copy_to_host(f32_slice_as_u8_mut(&mut out))
+        .map_err(|e| format!("roi chain lock f32: dst D2H copy failed: {e}"))?;
     Ok(out)
 }
 
@@ -669,9 +677,9 @@ pub fn generate_roi_protect_mask_f32(
     }
 
     let mut out = vec![0.0f32; px];
-    d_out.copy_to_host(f32_slice_as_u8_mut(&mut out)).map_err(|e| {
-        format!("roi protect mask: D2H copy failed: {e}")
-    })?;
+    d_out
+        .copy_to_host(f32_slice_as_u8_mut(&mut out))
+        .map_err(|e| format!("roi protect mask: D2H copy failed: {e}"))?;
     Ok(out)
 }
 
@@ -793,7 +801,10 @@ mod tests {
         };
         let ffi = rect.to_ffi().expect("valid rect");
         assert_eq!(ffi.kind, 0);
-        assert_eq!((ffi.p0, ffi.p1, ffi.p2, ffi.p3, ffi.p4, ffi.p5), (1.0, 2.0, 4.0, 6.0, 3.0, 0.0));
+        assert_eq!(
+            (ffi.p0, ffi.p1, ffi.p2, ffi.p3, ffi.p4, ffi.p5),
+            (1.0, 2.0, 4.0, 6.0, 3.0, 0.0)
+        );
         assert_eq!(ffi.flags, 1);
 
         let ellipse = ProtectedShape::RotatedEllipse {
@@ -810,17 +821,45 @@ mod tests {
         assert_eq!(ffi.flags, 0);
 
         // Inverted / degenerate rects rejected.
-        assert!(ProtectedShape::Rect { x0: 4.0, y0: 0.0, x1: 4.0, y1: 2.0, feather_px: 0.0, normalized: false }
+        assert!(
+            ProtectedShape::Rect {
+                x0: 4.0,
+                y0: 0.0,
+                x1: 4.0,
+                y1: 2.0,
+                feather_px: 0.0,
+                normalized: false
+            }
             .to_ffi()
-            .is_err());
+            .is_err()
+        );
         // Non-positive radii rejected.
-        assert!(ProtectedShape::RotatedEllipse { cx: 0.0, cy: 0.0, rx: 0.0, ry: 1.0, angle_rad: 0.0, feather_px: 0.0, normalized: false }
+        assert!(
+            ProtectedShape::RotatedEllipse {
+                cx: 0.0,
+                cy: 0.0,
+                rx: 0.0,
+                ry: 1.0,
+                angle_rad: 0.0,
+                feather_px: 0.0,
+                normalized: false
+            }
             .to_ffi()
-            .is_err());
+            .is_err()
+        );
         // NaN / Inf fields rejected.
-        assert!(ProtectedShape::Rect { x0: f32::NAN, y0: 0.0, x1: 1.0, y1: 1.0, feather_px: 0.0, normalized: false }
+        assert!(
+            ProtectedShape::Rect {
+                x0: f32::NAN,
+                y0: 0.0,
+                x1: 1.0,
+                y1: 1.0,
+                feather_px: 0.0,
+                normalized: false
+            }
             .to_ffi()
-            .is_err());
+            .is_err()
+        );
     }
 
     #[test]
@@ -836,8 +875,10 @@ mod tests {
                 normalized: false,
             })
             .collect();
-        assert!(restore_roi_chain_lock_u8(&eng, &[0u8; 3], &[1u8; 3], 1, 1, None, 0.5, &shapes)
-            .is_err());
+        assert!(
+            restore_roi_chain_lock_u8(&eng, &[0u8; 3], &[1u8; 3], 1, 1, None, 0.5, &shapes)
+                .is_err()
+        );
         assert!(generate_roi_protect_mask_f32(&eng, 1, 1, &shapes).is_err());
     }
 }

@@ -36,7 +36,47 @@ constexpr int kAx0Pairs = 8;        /* axes_dims_rope=(16,56,56) -> pair counts 
 constexpr int kAx1Pairs = 28;       /*   axis0:8 pairs, axis1:28, axis2:28         */
 constexpr int kModRowStride = 4 * kDim; /* modulation row stride (scale1,gate1,scale2,gate2) */
 constexpr size_t kLtWsBytes = 32u << 20;            /* cuBLASLt workspace           */
-constexpr int kGemmChunkRows = 512;                 /* M-chunking bound for i32 scratch */
+constexpr int kGemmChunkRows = 512;                 /* Legacy / <256-row i32 scratch cap */
+constexpr int kGemmChunkRowsSol = 8192;             /* Fused IMMA Tensor-Core chunk (0 B scratch for mc>=256) */
+
+static inline int32_t q21_next_chunk_sol(long rem) {
+    if (rem <= kGemmChunkRowsSol) return static_cast<int32_t>(rem);
+    if ((rem - kGemmChunkRowsSol) < 256L && rem >= 512L) return static_cast<int32_t>(rem - 256L);
+    return kGemmChunkRowsSol;
+}
+
+/* Fast device-side 64-bit content hash (eliminates multi-MB synchronous PCIe D2H per step while
+ * remaining sensitive to ANY single bit change anywhere in ref_lat or txt_dev). */
+static __global__ void q21_dev_hash64_kernel(const uint32_t* __restrict__ words, long n_words,
+                                             unsigned long long* __restrict__ out_hash) {
+    __shared__ unsigned long long s_xor[256];
+    __shared__ unsigned long long s_sum[256];
+    const int tid = threadIdx.x;
+    unsigned long long hx = 0ull, hs = 0ull;
+    for (long i = tid; i < n_words; i += 256) {
+        unsigned long long v = static_cast<unsigned long long>(words[i]);
+        unsigned long long z = (v + 0x9E3779B97F4A7C15ull + (static_cast<unsigned long long>(i) << 6)
+                                + (static_cast<unsigned long long>(i) >> 2));
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z = z ^ (z >> 31);
+        hx ^= z;
+        hs += z;
+    }
+    s_xor[tid] = hx;
+    s_sum[tid] = hs;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            s_xor[tid] ^= s_xor[tid + off];
+            s_sum[tid] += s_sum[tid + off];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_hash[0] = (s_xor[0] * 1099511628211ull) ^ s_sum[0] ^ 1469598103934665603ull;
+    }
+}
 
 /* Round-to-nearest-even f32 -> bf16 -> f32 (host mirror of device conversion). */
 static inline float bf16_round_f32(float f) {
@@ -1433,12 +1473,25 @@ struct FditQwen21Dit {
     float *d_sx = nullptr, *d_rope_cos = nullptr, *d_rope_sin = nullptr;
     int32_t* d_gemm_scratch = nullptr;
 
-    /* prefix KV cache (VRAM), lazily sized to first full pass */
-    int cache_valid = 0;
-    long cache_prefix_len = 0;
-    unsigned long long cache_sig = 0;
-    __nv_bfloat16 *d_kcache = nullptr, *d_vcache = nullptr;   /* [kLayers][cap][4096] */
-    long cache_cap = 0;
+    /* 2-slot Hybrid VRAM + Pinned-Host LRU Prefix-KV Cache (supports True-CFG cond+ref & uncond+ref with 0 thrash!) */
+    static constexpr int kCacheSlots = 2;
+    int cache_valid[kCacheSlots] = {0, 0};
+    long cache_prefix_len[kCacheSlots] = {0, 0};
+    unsigned long long cache_sig[kCacheSlots] = {0, 0};
+    unsigned long long cache_age[kCacheSlots] = {0, 0};
+    unsigned long long cache_tick = 0;
+    long cache_cap[kCacheSlots] = {0, 0};
+    int cache_vram_layers[kCacheSlots] = {0, 0};
+    __nv_bfloat16* d_kcache_blk[kCacheSlots][kLayers] = {};
+    __nv_bfloat16* d_vcache_blk[kCacheSlots][kLayers] = {};
+    __nv_bfloat16* h_kcache_blk[kCacheSlots][kLayers] = {};
+    __nv_bfloat16* h_vcache_blk[kCacheSlots][kLayers] = {};
+    __nv_bfloat16* d_kc_stage[2] = {nullptr, nullptr};
+    __nv_bfloat16* d_vc_stage[2] = {nullptr, nullptr};
+    long stage_cap = 0;
+    cudaStream_t prefetch_stream = nullptr;
+    cudaEvent_t pf_ready[2] = {nullptr, nullptr};
+    cudaEvent_t main_done[2] = {nullptr, nullptr};
 
     /* sequence-segment descriptors for attention masking (fixed cap: 512 segments) */
     int *d_seg_start = nullptr, *d_seg_end = nullptr, *d_seg_kind = nullptr;   /* [512] each */
@@ -1451,8 +1504,12 @@ struct FditQwen21Dit {
     float *d_hook_x_pristine = nullptr, *d_hook_x_inout = nullptr, *d_hook_mod_rows = nullptr,
           *d_hook_pe_rope = nullptr;
     long hook_cap_tok = 0;                        /* monotonic token capacity of the four buffers above */
-    std::vector<float> sig_hash_host;            /* D2H scratch for ref content hashing */
-    std::vector<uint8_t> sig_hash_bytes_host;    /* D2H scratch for txt content hashing */
+    unsigned long long* d_hash_out = nullptr;     /* 8-byte device slot for q21_dev_hash64_kernel */
+    unsigned long long cached_rope_geom_sig[kCacheSlots] = {0, 0};
+    unsigned long long cached_rope_age[kCacheSlots] = {0, 0};
+    std::vector<float> cached_rope_cos[kCacheSlots];
+    std::vector<float> cached_rope_sin[kCacheSlots];
+    unsigned long long uploaded_rope_geom_sig = 0;
 };
 
 namespace {
@@ -1487,12 +1544,30 @@ static void free_engine(FditQwen21Dit* z) {
     cudaFree(z->d_rope_cos); z->d_rope_cos = nullptr;
     cudaFree(z->d_rope_sin); z->d_rope_sin = nullptr;
     cudaFree(z->d_gemm_scratch); z->d_gemm_scratch = nullptr;
-    cudaFree(z->d_kcache); z->d_kcache = nullptr;
-    cudaFree(z->d_vcache); z->d_vcache = nullptr;
+    if (z->prefetch_stream) {
+        cudaStreamSynchronize(z->prefetch_stream);
+        cudaStreamDestroy(z->prefetch_stream);
+        z->prefetch_stream = nullptr;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (z->pf_ready[i])  { cudaEventDestroy(z->pf_ready[i]);  z->pf_ready[i] = nullptr; }
+        if (z->main_done[i]) { cudaEventDestroy(z->main_done[i]); z->main_done[i] = nullptr; }
+        cudaFree(z->d_kc_stage[i]); z->d_kc_stage[i] = nullptr;
+        cudaFree(z->d_vc_stage[i]); z->d_vc_stage[i] = nullptr;
+    }
+    for (int sl = 0; sl < FditQwen21Dit::kCacheSlots; ++sl) {
+        for (int b = 0; b < kLayers; ++b) {
+            if (z->d_kcache_blk[sl][b]) { cudaFree(z->d_kcache_blk[sl][b]); z->d_kcache_blk[sl][b] = nullptr; }
+            if (z->d_vcache_blk[sl][b]) { cudaFree(z->d_vcache_blk[sl][b]); z->d_vcache_blk[sl][b] = nullptr; }
+            if (z->h_kcache_blk[sl][b]) { cudaFreeHost(z->h_kcache_blk[sl][b]); z->h_kcache_blk[sl][b] = nullptr; }
+            if (z->h_vcache_blk[sl][b]) { cudaFreeHost(z->h_vcache_blk[sl][b]); z->h_vcache_blk[sl][b] = nullptr; }
+        }
+    }
     cudaFree(z->d_hook_x_pristine); z->d_hook_x_pristine = nullptr;
     cudaFree(z->d_hook_x_inout);    z->d_hook_x_inout = nullptr;
     cudaFree(z->d_hook_mod_rows);   z->d_hook_mod_rows = nullptr;
     cudaFree(z->d_hook_pe_rope);    z->d_hook_pe_rope = nullptr;
+    cudaFree(z->d_hash_out);        z->d_hash_out = nullptr;
     z->hook_cap_tok = 0;
     delete z;
 }
@@ -1518,7 +1593,9 @@ static cudaError_t ensure_cap(FditQwen21Dit* z, long need) {
     GROW_BF(d_gu, kGU);
     GROW_BF(d_act, kMlpH);
     GROW_BF(d_proj_t, 64);
-    GROW_BF(d_qkv, 3 * kDim);
+    if (z->sage_active) {
+        GROW_BF(d_qkv, 3 * kDim);
+    }
 #undef GROW_BF
     /* fixed-size side buffers: allocate once on first growth */
     if (!z->d_mod) {
@@ -1554,6 +1631,11 @@ static cudaError_t ensure_cap(FditQwen21Dit* z, long need) {
     np = nullptr; e = cudaMalloc(&np, static_cast<size_t>(c) * kRopePairs * sizeof(float));
     if (e != cudaSuccess) return e;
     cudaFree(z->d_rope_sin); z->d_rope_sin = static_cast<float*>(np);
+    z->uploaded_rope_geom_sig = 0;
+    if (!z->d_hash_out) {
+        e = cudaMalloc(&z->d_hash_out, sizeof(unsigned long long));
+        if (e != cudaSuccess) return e;
+    }
     {   /* per-token segment-id map for attention masking */
         int* ip = nullptr;
         e = cudaMalloc(&ip, static_cast<size_t>(c) * sizeof(int));
@@ -1583,19 +1665,109 @@ static cudaError_t ensure_hook_scratch(FditQwen21Dit* z, long need) {
     return cudaSuccess;
 }
 
-/* Grow prefix KV cache to at least `need_prefix` rows per layer. */
-static cudaError_t ensure_cache(FditQwen21Dit* z, long need_prefix) {
-    if (need_prefix <= z->cache_cap) return cudaSuccess;
+/* Free one cache slot's per-layer allocations cleanly before growing. */
+static void release_cache_slot_storage(FditQwen21Dit* z, int sl) {
+    for (int b = 0; b < kLayers; ++b) {
+        if (z->d_kcache_blk[sl][b]) { cudaFree(z->d_kcache_blk[sl][b]); z->d_kcache_blk[sl][b] = nullptr; }
+        if (z->d_vcache_blk[sl][b]) { cudaFree(z->d_vcache_blk[sl][b]); z->d_vcache_blk[sl][b] = nullptr; }
+        if (z->h_kcache_blk[sl][b]) { cudaFreeHost(z->h_kcache_blk[sl][b]); z->h_kcache_blk[sl][b] = nullptr; }
+        if (z->h_vcache_blk[sl][b]) { cudaFreeHost(z->h_vcache_blk[sl][b]); z->h_vcache_blk[sl][b] = nullptr; }
+    }
+    z->cache_cap[sl] = 0;
+    z->cache_vram_layers[sl] = 0;
+    z->cache_valid[sl] = 0;
+}
+
+/* Ensure double-buffered GPU prefetch staging + async stream/events exist when a cache slot spills to pinned RAM. */
+static cudaError_t ensure_prefetch_stage(FditQwen21Dit* z, long need_prefix) {
+    if (!z->prefetch_stream) {
+        cudaError_t e = cudaStreamCreateWithFlags(&z->prefetch_stream, cudaStreamNonBlocking);
+        if (e != cudaSuccess) return e;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (!z->pf_ready[i]) {
+            cudaError_t e = cudaEventCreateWithFlags(&z->pf_ready[i], cudaEventDisableTiming);
+            if (e != cudaSuccess) return e;
+        }
+        if (!z->main_done[i]) {
+            cudaError_t e = cudaEventCreateWithFlags(&z->main_done[i], cudaEventDisableTiming);
+            if (e != cudaSuccess) return e;
+        }
+    }
+    if (need_prefix <= z->stage_cap) return cudaSuccess;
     const long c = std::max(need_prefix, 64L);
-    const size_t bytes = static_cast<size_t>(kLayers) * c * kDim * sizeof(__nv_bfloat16);
-    void* nk = nullptr; void* nv = nullptr;
-    cudaError_t e = cudaMalloc(&nk, bytes);
-    if (e != cudaSuccess) return e;
-    e = cudaMalloc(&nv, bytes);
-    if (e != cudaSuccess) { cudaFree(nk); return e; }
-    cudaFree(z->d_kcache); z->d_kcache = static_cast<__nv_bfloat16*>(nk);
-    cudaFree(z->d_vcache); z->d_vcache = static_cast<__nv_bfloat16*>(nv);
-    z->cache_cap = c;
+    const size_t blk_bytes = static_cast<size_t>(c) * kDim * sizeof(__nv_bfloat16);
+    for (int i = 0; i < 2; ++i) {
+        void *nk = nullptr, *nv = nullptr;
+        cudaError_t e = cudaMalloc(&nk, blk_bytes);
+        if (e != cudaSuccess) return e;
+        e = cudaMalloc(&nv, blk_bytes);
+        if (e != cudaSuccess) { cudaFree(nk); return e; }
+        cudaFree(z->d_kc_stage[i]); z->d_kc_stage[i] = static_cast<__nv_bfloat16*>(nk);
+        cudaFree(z->d_vc_stage[i]); z->d_vc_stage[i] = static_cast<__nv_bfloat16*>(nv);
+    }
+    z->stage_cap = c;
+    return cudaSuccess;
+}
+
+/* Grow prefix KV cache slot `sl` to at least `need_prefix` rows per layer.
+ * Keeps as many layers in fast VRAM as fit inside free VRAM (with a 1.25 GiB safety headroom),
+ * and spills remaining layers losslessly into pinned DDR5 RAM (cudaMallocHost) for async H2D overlap! */
+static cudaError_t ensure_cache_slot(FditQwen21Dit* z, int sl, long need_prefix) {
+    if (need_prefix <= z->cache_cap[sl]) {
+        if (z->cache_vram_layers[sl] < kLayers) return ensure_prefetch_stage(z, z->cache_cap[sl]);
+        return cudaSuccess;
+    }
+    release_cache_slot_storage(z, sl);
+    const long c = std::max(need_prefix, 64L);
+    const size_t blk_bytes = static_cast<size_t>(c) * kDim * sizeof(__nv_bfloat16);
+    const size_t pair_bytes = 2u * blk_bytes;
+
+    size_t free_b = 0, tot_b = 0;
+    int vram_layers = kLayers;
+    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
+        const size_t reserve_b = (1280ull << 20); /* 1.25 GiB safety reserve for stage/VAE/driver */
+        const size_t usable_b = (free_b > reserve_b) ? (free_b - reserve_b) : 0u;
+        const size_t max_l = (pair_bytes > 0) ? (usable_b / pair_bytes) : static_cast<size_t>(kLayers);
+        vram_layers = static_cast<int>(std::min<size_t>(static_cast<size_t>(kLayers), max_l));
+    }
+    if (vram_layers < kLayers) {
+        /* Allocate the tiny 2-tile GPU prefetch ring FIRST so its VRAM is reserved cleanly. */
+        cudaError_t se = ensure_prefetch_stage(z, c);
+        if (se != cudaSuccess) return se;
+        if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
+            const size_t reserve_b = (1024ull << 20);
+            const size_t usable_b = (free_b > reserve_b) ? (free_b - reserve_b) : 0u;
+            const size_t max_l = (pair_bytes > 0) ? (usable_b / pair_bytes) : static_cast<size_t>(kLayers);
+            vram_layers = static_cast<int>(std::min<size_t>(static_cast<size_t>(kLayers), max_l));
+        }
+    }
+
+    for (int b = 0; b < kLayers; ++b) {
+        void *pk = nullptr, *pv = nullptr;
+        if (b < vram_layers) {
+            if (cudaMalloc(&pk, blk_bytes) == cudaSuccess && cudaMalloc(&pv, blk_bytes) == cudaSuccess) {
+                z->d_kcache_blk[sl][b] = static_cast<__nv_bfloat16*>(pk);
+                z->d_vcache_blk[sl][b] = static_cast<__nv_bfloat16*>(pv);
+                continue;
+            }
+            if (pk) { cudaFree(pk); pk = nullptr; }
+            if (pv) { cudaFree(pv); pv = nullptr; }
+            (void)cudaGetLastError();
+            /* Graceful spill fallback from block `b` onward if VRAM fragments. */
+            vram_layers = b;
+            cudaError_t se = ensure_prefetch_stage(z, c);
+            if (se != cudaSuccess) { release_cache_slot_storage(z, sl); return se; }
+        }
+        cudaError_t e = cudaMallocHost(&pk, blk_bytes);
+        if (e != cudaSuccess) { release_cache_slot_storage(z, sl); return e; }
+        e = cudaMallocHost(&pv, blk_bytes);
+        if (e != cudaSuccess) { cudaFreeHost(pk); release_cache_slot_storage(z, sl); return e; }
+        z->h_kcache_blk[sl][b] = static_cast<__nv_bfloat16*>(pk);
+        z->h_vcache_blk[sl][b] = static_cast<__nv_bfloat16*>(pv);
+    }
+    z->cache_vram_layers[sl] = vram_layers;
+    z->cache_cap[sl] = c;
     return cudaSuccess;
 }
 
@@ -1606,8 +1778,13 @@ static cudaError_t lin_i8(FditQwen21Dit* z, const LinI8& w, const __nv_bfloat16*
     if ((w.K % 256) != 0) return cudaErrorInvalidValue;   /* ConvRot requires K % 256 == 0 */
     cudaError_t e = fdit_convrot_quant_i8_bf16(x, z->d_qx, z->d_sx, static_cast<int32_t>(M), w.K, s);
     if (e != cudaSuccess) return e;
-    for (long m0 = 0; m0 < M; m0 += kGemmChunkRows) {
-        const int32_t mc = static_cast<int32_t>(std::min<long>(kGemmChunkRows, M - m0));
+    const bool use_sol_chunk = !q21_ops_use_legacy() && ((w.N & 127) == 0) && ((w.K & 63) == 0);
+    for (long m0 = 0; m0 < M; ) {
+        const long rem = M - m0;
+        const int32_t mc = (use_sol_chunk && rem >= 256L)
+            ? q21_next_chunk_sol(rem)
+            : static_cast<int32_t>(std::min<long>(kGemmChunkRows, rem));
+        int32_t* scratch = (use_sol_chunk && mc >= 256) ? nullptr : z->d_gemm_scratch;
         e = fdit_int8_gemm_bf16(z->lt,
                                 z->d_qx + static_cast<size_t>(m0) * w.K,
                                 w.dev_w,
@@ -1615,10 +1792,11 @@ static cudaError_t lin_i8(FditQwen21Dit* z, const LinI8& w, const __nv_bfloat16*
                                 w.dev_s,
                                 nullptr,
                                 out + static_cast<size_t>(m0) * w.N,
-                                z->d_gemm_scratch,
+                                scratch,
                                 z->lt_ws, kLtWsBytes,
                                 mc, w.N, w.K, s);
         if (e != cudaSuccess) return e;
+        m0 += mc;
     }
     return cudaSuccess;
 }
@@ -1626,8 +1804,13 @@ static cudaError_t lin_i8(FditQwen21Dit* z, const LinI8& w, const __nv_bfloat16*
 /* Chunked IMMA GEMM over activations ALREADY quantized into d_qx/d_sx by a fused kernel. */
 static cudaError_t lin_i8_prequant(FditQwen21Dit* z, const LinI8& w, __nv_bfloat16* out, long M, cudaStream_t s) {
     if (M <= 0) return cudaSuccess;
-    for (long m0 = 0; m0 < M; m0 += kGemmChunkRows) {
-        const int32_t mc = static_cast<int32_t>(std::min<long>(kGemmChunkRows, M - m0));
+    const bool use_sol_chunk = !q21_ops_use_legacy() && ((w.N & 127) == 0) && ((w.K & 63) == 0);
+    for (long m0 = 0; m0 < M; ) {
+        const long rem = M - m0;
+        const int32_t mc = (use_sol_chunk && rem >= 256L)
+            ? q21_next_chunk_sol(rem)
+            : static_cast<int32_t>(std::min<long>(kGemmChunkRows, rem));
+        int32_t* scratch = (use_sol_chunk && mc >= 256) ? nullptr : z->d_gemm_scratch;
         cudaError_t e = fdit_int8_gemm_bf16(z->lt,
                                             z->d_qx + static_cast<size_t>(m0) * w.K,
                                             w.dev_w,
@@ -1635,10 +1818,11 @@ static cudaError_t lin_i8_prequant(FditQwen21Dit* z, const LinI8& w, __nv_bfloat
                                             w.dev_s,
                                             nullptr,
                                             out + static_cast<size_t>(m0) * w.N,
-                                            z->d_gemm_scratch,
+                                            scratch,
                                             z->lt_ws, kLtWsBytes,
                                             mc, w.N, w.K, s);
         if (e != cudaSuccess) return e;
+        m0 += mc;
     }
     return cudaSuccess;
 }
@@ -1700,7 +1884,16 @@ static bool build_layout(Layout& L, int txt_len, const FditQwen21RefLatent* refs
     for (auto& s : L.segs) { s.start = pos_total; pos_total += s.len; }
     L.total_len = pos_total;
     L.prefix_len = L.total_len - static_cast<long>(H) * W;
-    /* rope tables: FP64 omega precompute per contract */
+    /* rope tables: FP64 omega precompute once + geometry cache */
+    double omegas[kRopePairs];
+    int pair_axis[kRopePairs];
+    for (int p = 0; p < kRopePairs; ++p) {
+        int local_pair, axis_dim;
+        if (p < kAx0Pairs) { pair_axis[p] = 0; local_pair = p; axis_dim = 16; }
+        else if (p < kAx0Pairs + kAx1Pairs) { pair_axis[p] = 1; local_pair = p - kAx0Pairs; axis_dim = 56; }
+        else { pair_axis[p] = 2; local_pair = p - kAx0Pairs - kAx1Pairs; axis_dim = 56; }
+        omegas[p] = pow(10000.0, -2.0 * static_cast<double>(local_pair) / static_cast<double>(axis_dim));
+    }
     rope_cos.assign(static_cast<size_t>(L.total_len) * kRopePairs, 0.0f);
     rope_sin.assign(static_cast<size_t>(L.total_len) * kRopePairs, 0.0f);
     long pos = 0;
@@ -1722,12 +1915,7 @@ static bool build_layout(Layout& L, int txt_len, const FditQwen21RefLatent* refs
                 ids[2] = static_cast<double>(ww);
             }
             for (int p = 0; p < kRopePairs; ++p) {
-                int axis, local_pair, axis_dim;
-                if (p < kAx0Pairs) { axis = 0; local_pair = p; axis_dim = 16; }
-                else if (p < kAx0Pairs + kAx1Pairs) { axis = 1; local_pair = p - kAx0Pairs; axis_dim = 56; }
-                else { axis = 2; local_pair = p - kAx0Pairs - kAx1Pairs; axis_dim = 56; }
-                const double omega = pow(10000.0, -2.0 * static_cast<double>(local_pair) / static_cast<double>(axis_dim));
-                const double angle = ids[axis] * omega;
+                const double angle = ids[pair_axis[p]] * omegas[p];
                 rope_cos[static_cast<size_t>(tok) * kRopePairs + p] = static_cast<float>(cos(angle));
                 rope_sin[static_cast<size_t>(tok) * kRopePairs + p] = static_cast<float>(sin(angle));
             }
@@ -1752,42 +1940,44 @@ static void build_sinusoidal(float t_round, std::vector<__nv_bfloat16>& out2x256
     }
 }
 
-/* Sampled D2H content hash of every ref latent so prefix-cache validity tracks latent CONTENT,
- * not just shapes/slots (two steps with identical geometry but different latents must miss). */
-static unsigned long long hash_ref_content(const FditQwen21RefLatent* refs, int num_refs,
-                                           std::vector<float>& scratch) {
+/* Device-side content hash (8 B D2H instead of multi-MB D2H per step). */
+static unsigned long long hash_ref_content(FditQwen21Dit* ctx, const FditQwen21RefLatent* refs,
+                                           int num_refs, cudaStream_t stream) {
     unsigned long long h = 1469598103934665603ull;
     auto mix = [&h](unsigned long long v) { h ^= v; h *= 1099511628211ull; };
     for (int i = 0; i < num_refs; ++i) {
-        /* Hash EVERY float of the ref latent (h*w*64): a single changed pixel anywhere must
-         * invalidate the prefix cache even when geometry/slots are unchanged. */
         const long n = static_cast<long>(refs[i].h_lat) * refs[i].w_lat * 64L;
         if (n <= 0 || !refs[i].latent_64chw_dev) continue;
-        scratch.resize(static_cast<size_t>(n));
-        if (cudaMemcpy(scratch.data(), refs[i].latent_64chw_dev,
-                       static_cast<size_t>(n) * sizeof(float), cudaMemcpyDeviceToHost)
-            != cudaSuccess) { mix(0xDEADBEEFull + static_cast<unsigned long long>(i)); continue; }
-        for (long e = 0; e < n; ++e) {
-            uint32_t bits;
-            std::memcpy(&bits, &scratch[static_cast<size_t>(e)], 4);
-            mix(bits);
+        unsigned long long part = 0ull;
+        q21_dev_hash64_kernel<<<1, 256, 0, stream>>>(
+            reinterpret_cast<const uint32_t*>(refs[i].latent_64chw_dev), n, ctx->d_hash_out);
+        if (cudaMemcpyAsync(&part, ctx->d_hash_out, sizeof(part), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+            cudaStreamSynchronize(stream) == cudaSuccess) {
+            mix(part);
+        } else {
+            mix(0xDEADBEEFull + static_cast<unsigned long long>(i));
         }
     }
     return h;
 }
 
-static unsigned long long hash_txt_content_dev(const void* txt_dev, int txt_len, int is_bf16, int dim,
-                                               std::vector<uint8_t>& scratch) {
+static unsigned long long hash_txt_content_dev(FditQwen21Dit* ctx, const void* txt_dev, int txt_len,
+                                               int is_bf16, int dim, cudaStream_t stream) {
     unsigned long long h = 1469598103934665603ull;
     auto mix = [&h](unsigned long long v) { h ^= v; h *= 1099511628211ull; };
-    /* Hash ALL txt_len*dim elements (not a sampled prefix): mutating any text token — including
-     * token >= 1 — must change the signature so stale CFG cond/uncond KV is never reused. */
     const long total = static_cast<long>(txt_len) * dim;
     if (total <= 0 || !txt_dev) return h;
     const size_t bytes = static_cast<size_t>(total) * (is_bf16 ? 2u : 4u);
-    scratch.resize(bytes);
-    if (cudaMemcpy(scratch.data(), txt_dev, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) { mix(0xC0FFEEull); return h; }
-    for (size_t i = 0; i + 4u <= bytes; i += 4u) { uint32_t bits; memcpy(&bits, scratch.data() + i, 4); mix(bits); }
+    const long n_words = static_cast<long>(bytes / 4u);
+    if (n_words <= 0) return h;
+    unsigned long long part = 0ull;
+    q21_dev_hash64_kernel<<<1, 256, 0, stream>>>(reinterpret_cast<const uint32_t*>(txt_dev), n_words, ctx->d_hash_out);
+    if (cudaMemcpyAsync(&part, ctx->d_hash_out, sizeof(part), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+        cudaStreamSynchronize(stream) == cudaSuccess) {
+        mix(part);
+    } else {
+        mix(0xC0FFEEull);
+    }
     return h;
 }
 
@@ -1929,7 +2119,13 @@ int32_t fdit_qwen21_dit_load(const char* safetensors_path, const FditQwen21DitCo
     if (rc == FDIT_QWEN21_OK && !(p = get("proj_out.weight", "BF16", sh64x4096))) rc = FDIT_QWEN21_ERR_FORMAT;
     else if (rc == FDIT_QWEN21_OK) D(upload_bf(z, z->proj_out, p, 64, 4096));
 
+    fdit::prefetch_tensors_by_prefix(mf, data_base, tmap, "transformer_blocks.0.");
     for (int b = 0; b < kLayers && rc == FDIT_QWEN21_OK; ++b) {
+        if (b + 1 < kLayers) {
+            char next_pfx[64];
+            std::snprintf(next_pfx, sizeof(next_pfx), "transformer_blocks.%d.", b + 1);
+            fdit::prefetch_tensors_by_prefix(mf, data_base, tmap, next_pfx);
+        }
         char nm[160];
         const char* suffixes[3] = {"attn.to_q", "attn.to_k", "attn.to_v"};
         for (int t = 0; t < 3; ++t) {
@@ -1982,7 +2178,7 @@ namespace {
  * FD-Q21-W5c: when hook_fn != nullptr the step FORCES a full-sequence pass (use_hit == false,
  * want_cache == false) so M == L.total_len and every hook invocation sees prefix + target rows. */
 static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, float* out_vel, cudaStream_t s,
-                     const Layout& L, bool hit, FditQwen21BlockHookFn hook_fn, void* hook_ctx) {
+                     const Layout& L, bool hit, int cache_slot, FditQwen21BlockHookFn hook_fn, void* hook_ctx) {
     const long hw = static_cast<long>(in->h_lat) * in->w_lat;
     const bool use_hit = hit && (hook_fn == nullptr);
     const long M = use_hit ? hw : L.total_len;
@@ -2076,13 +2272,17 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
     e = lin_bf(z, z->mod_lin, z->d_temb_mid + 2 * kDim, z->d_mod, 2, s);
     if (e != cudaSuccess) return map_cuda(e);
 
-    /* ---- rope table upload (FP64-precomputed on host; sizeof-scaled byte counts) ---- */
-    e = cudaMemcpyAsync(z->d_rope_cos, L.rope_cos.data(),
-                        L.rope_cos.size() * sizeof(float), cudaMemcpyHostToDevice, s);
-    if (e != cudaSuccess) return map_cuda(e);
-    e = cudaMemcpyAsync(z->d_rope_sin, L.rope_sin.data(),
-                        L.rope_sin.size() * sizeof(float), cudaMemcpyHostToDevice, s);
-    if (e != cudaSuccess) return map_cuda(e);
+    /* ---- rope table upload (cached across steps whenever sequence geometry is unchanged!) ---- */
+    const unsigned long long geom_sig = layout_sig(in->txt_len, in->refs, in->num_refs, in->h_lat, in->w_lat, 0ull, 0ull);
+    if (z->uploaded_rope_geom_sig != geom_sig) {
+        e = cudaMemcpyAsync(z->d_rope_cos, L.rope_cos.data(),
+                            L.rope_cos.size() * sizeof(float), cudaMemcpyHostToDevice, s);
+        if (e != cudaSuccess) return map_cuda(e);
+        e = cudaMemcpyAsync(z->d_rope_sin, L.rope_sin.data(),
+                            L.rope_sin.size() * sizeof(float), cudaMemcpyHostToDevice, s);
+        if (e != cudaSuccess) return map_cuda(e);
+        z->uploaded_rope_geom_sig = geom_sig;
+    }
 
     /* ---- FD-Q21-W5c: snapshot the hook input tensors once per hooked step ----
      * xw is fully assembled at this point (text + refs + target rows all live in d_x because a
@@ -2101,10 +2301,33 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
                                                               z->d_hook_pe_rope, L.total_len);
     }
 
-    /* ---- prefix KV cache store sizing (full pass only; hooked steps bypass the cache entirely) ---- */
-    const bool want_cache = (z->cfg.use_prefix_kv_cache != 0) && (hook_fn == nullptr);
+    /* ---- prefix KV cache store sizing (full pass only; respects per-call in->use_prefix_cache so
+     *      a lightweight text-only CFG uncond call with use_prefix_cache=0 never evicts cond!) ---- */
+    const bool want_cache = (z->cfg.use_prefix_kv_cache != 0) && (in->use_prefix_cache != 0) && (hook_fn == nullptr);
     if (!use_hit && want_cache && L.prefix_len > 0) {
-        e = ensure_cache(z, L.prefix_len);
+        e = ensure_cache_slot(z, cache_slot, L.prefix_len);
+        if (e != cudaSuccess) return map_cuda(e);
+    }
+    const int vram_L = (cache_slot >= 0) ? z->cache_vram_layers[cache_slot] : kLayers;
+    const size_t pfx_bytes = static_cast<size_t>(L.prefix_len) * kDim * sizeof(__nv_bfloat16);
+    auto enqueue_stage_prefetch = [&](int blk_idx, int stage_buf, bool wait_main_done) -> cudaError_t {
+        if (wait_main_done) {
+            cudaError_t pe = cudaStreamWaitEvent(z->prefetch_stream, z->main_done[stage_buf], 0);
+            if (pe != cudaSuccess) return pe;
+        }
+        cudaError_t pe = cudaMemcpyAsync(z->d_kc_stage[stage_buf], z->h_kcache_blk[cache_slot][blk_idx],
+                                         pfx_bytes, cudaMemcpyHostToDevice, z->prefetch_stream);
+        if (pe != cudaSuccess) return pe;
+        pe = cudaMemcpyAsync(z->d_vc_stage[stage_buf], z->h_vcache_blk[cache_slot][blk_idx],
+                             pfx_bytes, cudaMemcpyHostToDevice, z->prefetch_stream);
+        if (pe != cudaSuccess) return pe;
+        return cudaEventRecord(z->pf_ready[stage_buf], z->prefetch_stream);
+    };
+    if (use_hit && vram_L < kLayers) {
+        /* Prime the first spilled block into staging buffer 0 behind VRAM blocks 0..vram_L-1! */
+        e = cudaEventRecord(z->main_done[0], s); if (e != cudaSuccess) return map_cuda(e);
+        e = cudaEventRecord(z->main_done[1], s); if (e != cudaSuccess) return map_cuda(e);
+        e = enqueue_stage_prefetch(vram_L, 0, true);
         if (e != cudaSuccess) return map_cuda(e);
     }
 
@@ -2173,8 +2396,23 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
                     z->d_rope_cos + rope_off * kRopePairs, z->d_rope_sin + rope_off * kRopePairs, rope_total);
         }
         if (use_hit) {
-            const __nv_bfloat16* kc = z->d_kcache + static_cast<long>(b) * z->cache_cap * kDim;
-            const __nv_bfloat16* vc = z->d_vcache + static_cast<long>(b) * z->cache_cap * kDim;
+            const __nv_bfloat16* kc = nullptr;
+            const __nv_bfloat16* vc = nullptr;
+            int used_stage_buf = -1;
+            if (b < vram_L) {
+                kc = z->d_kcache_blk[cache_slot][b];
+                vc = z->d_vcache_blk[cache_slot][b];
+            } else {
+                used_stage_buf = (b - vram_L) & 1;
+                if (b + 1 < kLayers) {
+                    e = enqueue_stage_prefetch(b + 1, used_stage_buf ^ 1, true);
+                    if (e != cudaSuccess) return map_cuda(e);
+                }
+                e = cudaStreamWaitEvent(s, z->pf_ready[used_stage_buf], 0);
+                if (e != cudaSuccess) return map_cuda(e);
+                kc = z->d_kc_stage[used_stage_buf];
+                vc = z->d_vc_stage[used_stage_buf];
+            }
             if (!q21_attn_use_legacy()) {
                 /* FD-W31u: Pure-PTX BF16 Tensor-Core FlashAttention-2 SoL (sm >= 80 path inside). */
                 q21_attn_cachehit_fa2_sol<<<dim3(static_cast<int>((hw + 63) / 64), kHeads), 128, 0, s>>>(
@@ -2182,6 +2420,10 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
             } else {
                 q21_attn_cachehit<<<static_cast<int>(hw * kHeads), 32, 0, s>>>(
                     z->d_q, kc, vc, static_cast<int>(L.prefix_len), z->d_k, z->d_v, z->d_attn, static_cast<int>(hw));
+            }
+            if (used_stage_buf >= 0) {
+                e = cudaEventRecord(z->main_done[used_stage_buf], s);
+                if (e != cudaSuccess) return map_cuda(e);
             }
         } else if (z->sage_active && b >= 1 && L.prefix_len == 0) {
             /* Turbo SageAttention-2 path on blocks 1..31 via the exported fdit_sage_attn kernel:
@@ -2207,18 +2449,18 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
             e = fdit_sage_attn_qkv_bf16(z->d_qkv, z->d_attn, z->d_sage_ws, z->sage_ws_bytes,
                                         static_cast<int32_t>(M), kHeads, 0 /*enable_sol*/, 0.0f, s);
             if (e != cudaSuccess) return map_cuda(e);
-            /* Prefix causality is preserved structurally: cached prefix K/V are produced by THIS
-             * same miss-pass computation (text-prefix rows keep their own segment semantics via
-             * the residual stream), and target-row attention sets [prefix || target] match the
-             * cache-hit kernel exactly -> Turbo HIT == MISS within tolerance. Store the cache. */
             if (want_cache && L.prefix_len > 0) {
-                const size_t cbytes = static_cast<size_t>(L.prefix_len) * kDim * sizeof(__nv_bfloat16);
-                __nv_bfloat16* kd = z->d_kcache + static_cast<long>(b) * z->cache_cap * kDim;
-                __nv_bfloat16* vd = z->d_vcache + static_cast<long>(b) * z->cache_cap * kDim;
-                e = cudaMemcpyAsync(kd, z->d_k, cbytes, cudaMemcpyDeviceToDevice, s);
-                if (e != cudaSuccess) return map_cuda(e);
-                e = cudaMemcpyAsync(vd, z->d_v, cbytes, cudaMemcpyDeviceToDevice, s);
-                if (e != cudaSuccess) return map_cuda(e);
+                if (b < vram_L) {
+                    e = cudaMemcpyAsync(z->d_kcache_blk[cache_slot][b], z->d_k, pfx_bytes, cudaMemcpyDeviceToDevice, s);
+                    if (e != cudaSuccess) return map_cuda(e);
+                    e = cudaMemcpyAsync(z->d_vcache_blk[cache_slot][b], z->d_v, pfx_bytes, cudaMemcpyDeviceToDevice, s);
+                    if (e != cudaSuccess) return map_cuda(e);
+                } else {
+                    e = cudaMemcpyAsync(z->h_kcache_blk[cache_slot][b], z->d_k, pfx_bytes, cudaMemcpyDeviceToHost, s);
+                    if (e != cudaSuccess) return map_cuda(e);
+                    e = cudaMemcpyAsync(z->h_vcache_blk[cache_slot][b], z->d_v, pfx_bytes, cudaMemcpyDeviceToHost, s);
+                    if (e != cudaSuccess) return map_cuda(e);
+                }
             }
         } else {
             if (!q21_attn_use_legacy()) {
@@ -2232,13 +2474,17 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
                     z->d_seg_end, z->d_seg_kind, z->d_seg_of_tok);
             }
             if (want_cache && L.prefix_len > 0) {
-                const size_t cbytes = static_cast<size_t>(L.prefix_len) * kDim * sizeof(__nv_bfloat16);
-                __nv_bfloat16* kd = z->d_kcache + static_cast<long>(b) * z->cache_cap * kDim;
-                __nv_bfloat16* vd = z->d_vcache + static_cast<long>(b) * z->cache_cap * kDim;
-                e = cudaMemcpyAsync(kd, z->d_k, cbytes, cudaMemcpyDeviceToDevice, s);
-                if (e != cudaSuccess) return map_cuda(e);
-                e = cudaMemcpyAsync(vd, z->d_v, cbytes, cudaMemcpyDeviceToDevice, s);
-                if (e != cudaSuccess) return map_cuda(e);
+                if (b < vram_L) {
+                    e = cudaMemcpyAsync(z->d_kcache_blk[cache_slot][b], z->d_k, pfx_bytes, cudaMemcpyDeviceToDevice, s);
+                    if (e != cudaSuccess) return map_cuda(e);
+                    e = cudaMemcpyAsync(z->d_vcache_blk[cache_slot][b], z->d_v, pfx_bytes, cudaMemcpyDeviceToDevice, s);
+                    if (e != cudaSuccess) return map_cuda(e);
+                } else {
+                    e = cudaMemcpyAsync(z->h_kcache_blk[cache_slot][b], z->d_k, pfx_bytes, cudaMemcpyDeviceToHost, s);
+                    if (e != cudaSuccess) return map_cuda(e);
+                    e = cudaMemcpyAsync(z->h_vcache_blk[cache_slot][b], z->d_v, pfx_bytes, cudaMemcpyDeviceToHost, s);
+                    if (e != cudaSuccess) return map_cuda(e);
+                }
             }
         }
         e = lin_i8(z, z->blk[b][3], z->d_attn, z->d_act, M, s); if (e != cudaSuccess) return map_cuda(e);
@@ -2312,13 +2558,21 @@ static int32_t forward_impl(FditQwen21Dit* z, const FditQwen21StepInput* in, flo
     q21_transpose_chw<<<(hw * 64 + 255) / 256, 256, 0, s>>>(z->d_proj_t, out_vel,
                                                              static_cast<int>(hw), static_cast<int>(hw));
 
-    /* ---- cache bookkeeping (hooked steps neither read nor write the prefix cache) ---- */
-    if (!use_hit && want_cache) {
-        z->cache_valid = 1;
-        z->cache_prefix_len = L.prefix_len;
-        z->cache_sig = L.sig;
-    } else if (use_hit == false && !want_cache && hook_fn == nullptr) {
-        z->cache_valid = 0;
+    /* ---- cache bookkeeping (hooked steps & use_prefix_cache==0 calls neither read nor overwrite cache) ---- */
+    if (!use_hit && want_cache && L.prefix_len > 0 && cache_slot >= 0) {
+        if (vram_L < kLayers) {
+            /* Ensure async D2H pinned-RAM writes complete before a subsequent hit pass reads them on prefetch_stream. */
+            e = cudaEventRecord(z->main_done[0], s);
+            if (e != cudaSuccess) return map_cuda(e);
+        }
+        z->cache_valid[cache_slot] = 1;
+        z->cache_prefix_len[cache_slot] = L.prefix_len;
+        z->cache_sig[cache_slot] = L.sig;
+        z->cache_age[cache_slot] = ++z->cache_tick;
+    } else if (use_hit && cache_slot >= 0) {
+        z->cache_age[cache_slot] = ++z->cache_tick;
+    } else if (z->cfg.use_prefix_kv_cache == 0 && hook_fn == nullptr) {
+        for (int sl = 0; sl < FditQwen21Dit::kCacheSlots; ++sl) z->cache_valid[sl] = 0;
     }
     return FDIT_QWEN21_OK;
 }
@@ -2340,9 +2594,12 @@ void fdit_qwen21_dit_free(FditQwen21Dit* ctx) {
 
 void fdit_qwen21_dit_clear_prefix_cache(FditQwen21Dit* ctx) {
     if (!ctx) return;
-    ctx->cache_valid = 0;
-    ctx->cache_prefix_len = 0;
-    ctx->cache_sig = 0;
+    for (int sl = 0; sl < FditQwen21Dit::kCacheSlots; ++sl) {
+        ctx->cache_valid[sl] = 0;
+        ctx->cache_prefix_len[sl] = 0;
+        ctx->cache_sig[sl] = 0;
+        ctx->cache_age[sl] = 0;
+    }
 }
 
 int32_t fdit_qwen21_dit_forward_step_with_hook_f32(FditQwen21Dit* ctx, const FditQwen21StepInput* in,
@@ -2370,24 +2627,85 @@ int32_t fdit_qwen21_dit_forward_step_with_hook_f32(FditQwen21Dit* ctx, const Fdi
     if (e != cudaSuccess) return map_cuda(e);
 
     Layout L;
-    std::vector<float> rcos, rsin;
-    build_layout(L, in->txt_len, in->refs, in->num_refs, in->h_lat, in->w_lat, rcos, rsin);
-    L.rope_cos = std::move(rcos);
-    L.rope_sin = std::move(rsin);
-    const unsigned long long ref_content_hash = hash_ref_content(in->refs, in->num_refs, ctx->sig_hash_host);
-    const unsigned long long txt_content_hash = hash_txt_content_dev(in->txt_bf16_or_f32_dev, in->txt_len,
-                                                                     in->txt_is_bf16, kDim, ctx->sig_hash_bytes_host);
+    const unsigned long long geom_sig = layout_sig(in->txt_len, in->refs, in->num_refs, in->h_lat, in->w_lat, 0ull, 0ull);
+    int rope_hit_slot = -1;
+    for (int sl = 0; sl < FditQwen21Dit::kCacheSlots; ++sl) {
+        if (ctx->cached_rope_geom_sig[sl] == geom_sig && !ctx->cached_rope_cos[sl].empty()) {
+            rope_hit_slot = sl;
+            break;
+        }
+    }
+    if (rope_hit_slot >= 0) {
+        /* Fast 2-slot geometry-hit path: rebuild lightweight segment metadata without recomputing 768K cos/sin! */
+        ctx->cached_rope_age[rope_hit_slot] = ++ctx->cache_tick;
+        L.H = in->h_lat; L.W = in->w_lat;
+        std::vector<int> order(static_cast<size_t>(in->num_refs));
+        for (int i = 0; i < in->num_refs; ++i) order[static_cast<size_t>(i)] = i;
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return in->refs[a].slot_idx < in->refs[b].slot_idx; });
+        long cursor = 0, tcur = 0;
+        for (int oi = 0; oi < in->num_refs; ++oi) {
+            const int ri = order[static_cast<size_t>(oi)];
+            const FditQwen21RefLatent& r = in->refs[ri];
+            int slot = r.slot_idx < 0 ? static_cast<int>(tcur) : (r.slot_idx > in->txt_len ? in->txt_len : r.slot_idx);
+            if (slot < tcur) slot = static_cast<int>(tcur);
+            if (slot > tcur) { const long tl = slot - tcur; L.segs.push_back(SegInfo{0, cursor, tl, 0, 0, tcur, -1}); tcur += tl; cursor += tl; }
+            if (r.h_lat > 0 && r.w_lat > 0) { L.segs.push_back(SegInfo{1, cursor, static_cast<long>(r.h_lat) * r.w_lat, r.h_lat, r.w_lat, 0, ri}); cursor += static_cast<long>(r.h_lat) * r.w_lat; }
+        }
+        if (tcur < in->txt_len) L.segs.push_back(SegInfo{0, cursor, in->txt_len - tcur, 0, 0, tcur, -1});
+        L.segs.push_back(SegInfo{1, cursor, static_cast<long>(in->h_lat) * in->w_lat, in->h_lat, in->w_lat, 0, -1});
+        long pos_total = 0;
+        for (auto& sg : L.segs) { sg.start = pos_total; pos_total += sg.len; }
+        L.total_len = pos_total;
+        L.prefix_len = L.total_len - static_cast<long>(in->h_lat) * in->w_lat;
+        if (ctx->uploaded_rope_geom_sig != geom_sig || hook_fn_opt != nullptr) {
+            L.rope_cos = ctx->cached_rope_cos[rope_hit_slot];
+            L.rope_sin = ctx->cached_rope_sin[rope_hit_slot];
+        }
+    } else {
+        std::vector<float> rcos, rsin;
+        build_layout(L, in->txt_len, in->refs, in->num_refs, in->h_lat, in->w_lat, rcos, rsin);
+        int ev = 0;
+        for (int sl = 1; sl < FditQwen21Dit::kCacheSlots; ++sl) {
+            if (ctx->cached_rope_age[sl] < ctx->cached_rope_age[ev]) ev = sl;
+        }
+        ctx->cached_rope_geom_sig[ev] = geom_sig;
+        ctx->cached_rope_age[ev] = ++ctx->cache_tick;
+        ctx->cached_rope_cos[ev] = rcos;
+        ctx->cached_rope_sin[ev] = rsin;
+        L.rope_cos = std::move(rcos);
+        L.rope_sin = std::move(rsin);
+    }
+    const unsigned long long ref_content_hash = hash_ref_content(ctx, in->refs, in->num_refs, stream);
+    const unsigned long long txt_content_hash = hash_txt_content_dev(ctx, in->txt_bf16_or_f32_dev, in->txt_len,
+                                                                     in->txt_is_bf16, kDim, stream);
     L.sig = layout_sig(in->txt_len, in->refs, in->num_refs, in->h_lat, in->w_lat,
                        ref_content_hash, txt_content_hash);
 
     if (in->reset_prefix_cache) fdit_qwen21_dit_clear_prefix_cache(ctx);
     /* FD-Q21-W5c: a hooked step always forces the full-sequence pass (want_cache/hit == 0 inside
      * forward_impl), so the cache-hit decision below only ever applies to unhooked steps. */
-    const bool want_cache = ctx->cfg.use_prefix_kv_cache != 0;
-    const bool hit = (hook_fn_opt == nullptr) && in->use_prefix_cache != 0 && want_cache && ctx->cache_valid
-                     && ctx->cache_sig == L.sig && ctx->cache_prefix_len == L.prefix_len;
+    const bool want_cache = (ctx->cfg.use_prefix_kv_cache != 0) && (in->use_prefix_cache != 0) && (hook_fn_opt == nullptr);
+    int cache_slot = -1;
+    bool hit = false;
+    if (want_cache && L.prefix_len > 0) {
+        for (int sl = 0; sl < FditQwen21Dit::kCacheSlots; ++sl) {
+            if (ctx->cache_valid[sl] && ctx->cache_sig[sl] == L.sig && ctx->cache_prefix_len[sl] == L.prefix_len) {
+                cache_slot = sl;
+                hit = true;
+                break;
+            }
+        }
+        if (!hit) {
+            /* Pick an empty slot first, otherwise LRU-evict the oldest slot (never evicts the active CFG peer!). */
+            cache_slot = 0;
+            for (int sl = 0; sl < FditQwen21Dit::kCacheSlots; ++sl) {
+                if (!ctx->cache_valid[sl]) { cache_slot = sl; break; }
+                if (ctx->cache_age[sl] < ctx->cache_age[cache_slot]) cache_slot = sl;
+            }
+        }
+    }
 
-    return forward_impl(ctx, in, out_vel_64chw_dev, stream, L, hit, hook_fn_opt, hook_user_ctx);
+    return forward_impl(ctx, in, out_vel_64chw_dev, stream, L, hit, cache_slot, hook_fn_opt, hook_user_ctx);
 }
 
 int32_t fdit_qwen21_dit_forward_step_f32(FditQwen21Dit* ctx, const FditQwen21StepInput* in,

@@ -672,6 +672,12 @@ FDIT_API void fdit_qwen3_te_destroy(fdit_qwen3_te_t* te);
 }
 #endif
 
+/* Ferrite-DiT C++/CUDA Runtime Release Version (v0.2.0). */
+#define FDIT_VERSION_MAJOR  0
+#define FDIT_VERSION_MINOR  2
+#define FDIT_VERSION_PATCH  0
+#define FDIT_VERSION_STRING "0.2.0"
+
 /* Extension public headers (also safe to include standalone in any order). */
 #include "fdit_vae_ext.h"
 #include "fdit_darkroom_fx.h"
@@ -686,5 +692,9 @@ FDIT_API void fdit_qwen3_te_destroy(fdit_qwen3_te_t* te);
 #include "fdit_zimage.h"
 #include "fdit_depth.h"
 #include "fdit_ben3.h"
+#include "fdit_qwen3vl_te.h"
+#include "fdit_qwen21_pipeline.h"
+#include "fdit_ideogram46.h"
+#include "fdit_ntss_relight.h"
 
 #endif /* FERRITE_DIT_API_H */

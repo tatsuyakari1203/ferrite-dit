@@ -185,67 +185,61 @@ fn write_response(stream: &mut TcpStream, status: u16, body: &[u8]) {
 /// receipt pointing at its own output SHA; `GET /v1/assets/{sha}` serves [`PNG_BYTES`] for the three
 /// known output SHAs and 404s otherwise. Lens-match honors `dry_run` from the posted body.
 fn standard_handler() -> Handler {
-    Arc::new(|method, path, _auth, body| {
-        match (method, path) {
-            ("POST", "/v1/assets") => (
-                200,
-                serde_json::to_vec(&json!({
-                    "sha256": INPUT_SHA, "content_type": "image/png", "bytes": body.len(),
-                }))
-                .expect("json"),
-            ),
-            ("POST", "/v1/v8/skin-blotch") => (
-                200,
-                serde_json::to_vec(&json!({
-                    "ok": true, "kind": "v8_skin_blotch", "dry_run": false,
-                    "asset_sha256": OUT_SHA, "width": 4, "height": 4,
-                    "preset": "natural", "elapsed_ms": 1.5,
-                }))
-                .expect("json"),
-            ),
-            ("POST", "/v1/v8/lens-match") => {
-                let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-                if req.get("dry_run").and_then(Value::as_bool).unwrap_or(false) {
-                    (
-                        200,
-                        serde_json::to_vec(&json!({
-                            "ok": true, "kind": "v8_lens_match", "dry_run": true,
-                            "preset": "wide-13to27", "opacity": 1.0, "linear": false,
-                            "config_summary": { "deveil_strength": 0.2 },
-                        }))
-                        .expect("json"),
-                    )
-                } else {
-                    (
-                        200,
-                        serde_json::to_vec(&json!({
-                            "ok": true, "kind": "v8_lens_match", "dry_run": false,
-                            "asset_sha256": LENS_SHA, "width": 4, "height": 4,
-                            "preset": "wide-13to27", "elapsed_ms": 2.5,
-                        }))
-                        .expect("json"),
-                    )
-                }
+    Arc::new(|method, path, _auth, body| match (method, path) {
+        ("POST", "/v1/assets") => (
+            200,
+            serde_json::to_vec(&json!({
+                "sha256": INPUT_SHA, "content_type": "image/png", "bytes": body.len(),
+            }))
+            .expect("json"),
+        ),
+        ("POST", "/v1/v8/skin-blotch") => (
+            200,
+            serde_json::to_vec(&json!({
+                "ok": true, "kind": "v8_skin_blotch", "dry_run": false,
+                "asset_sha256": OUT_SHA, "width": 4, "height": 4,
+                "preset": "natural", "elapsed_ms": 1.5,
+            }))
+            .expect("json"),
+        ),
+        ("POST", "/v1/v8/lens-match") => {
+            let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            if req.get("dry_run").and_then(Value::as_bool).unwrap_or(false) {
+                (
+                    200,
+                    serde_json::to_vec(&json!({
+                        "ok": true, "kind": "v8_lens_match", "dry_run": true,
+                        "preset": "wide-13to27", "opacity": 1.0, "linear": false,
+                        "config_summary": { "deveil_strength": 0.2 },
+                    }))
+                    .expect("json"),
+                )
+            } else {
+                (
+                    200,
+                    serde_json::to_vec(&json!({
+                        "ok": true, "kind": "v8_lens_match", "dry_run": false,
+                        "asset_sha256": LENS_SHA, "width": 4, "height": 4,
+                        "preset": "wide-13to27", "elapsed_ms": 2.5,
+                    }))
+                    .expect("json"),
+                )
             }
-            ("POST", "/v1/v8/roi-chain-lock") => (
-                200,
-                serde_json::to_vec(&json!({
-                    "ok": true, "kind": "roi_chain_lock", "dry_run": false,
-                    "asset_sha256": ROI_SHA, "width": 4, "height": 4,
-                    "num_shapes": 1, "elapsed_ms": 3.5,
-                }))
-                .expect("json"),
-            ),
-            ("GET", p) if p.starts_with("/v1/assets/") => {
-                match &p["/v1/assets/".len()..] {
-                    s if s == OUT_SHA || s == LENS_SHA || s == ROI_SHA => {
-                        (200, PNG_BYTES.to_vec())
-                    }
-                    _ => (404, b"{\"error\":\"asset not found\"}".to_vec()),
-                }
-            }
-            _ => (404, b"{\"error\":\"not found\"}".to_vec()),
         }
+        ("POST", "/v1/v8/roi-chain-lock") => (
+            200,
+            serde_json::to_vec(&json!({
+                "ok": true, "kind": "roi_chain_lock", "dry_run": false,
+                "asset_sha256": ROI_SHA, "width": 4, "height": 4,
+                "num_shapes": 1, "elapsed_ms": 3.5,
+            }))
+            .expect("json"),
+        ),
+        ("GET", p) if p.starts_with("/v1/assets/") => match &p["/v1/assets/".len()..] {
+            s if s == OUT_SHA || s == LENS_SHA || s == ROI_SHA => (200, PNG_BYTES.to_vec()),
+            _ => (404, b"{\"error\":\"asset not found\"}".to_vec()),
+        },
+        _ => (404, b"{\"error\":\"not found\"}".to_vec()),
     })
 }
 
@@ -362,7 +356,9 @@ async fn skin_blotch_remote_uploads_posts_and_writes_output() {
     assert_eq!(up.body, b"input-bytes");
 
     // V8 post payload + auth header.
-    let post = mock.find("POST", "/v1/v8/skin-blotch").expect("skin-blotch post");
+    let post = mock
+        .find("POST", "/v1/v8/skin-blotch")
+        .expect("skin-blotch post");
     assert_eq!(post.authorization.as_deref(), Some("Bearer test-key"));
     let body: Value = serde_json::from_slice(&post.body).expect("post body json");
     assert_eq!(body["image_sha256"], json!(INPUT_SHA));
@@ -443,7 +439,11 @@ async fn roi_chain_lock_remote_posts_shapes_and_writes_output() {
     let mut args = roi_args(composited.clone(), orig.clone(), out.clone());
     args.rect = vec![String::from("0,0,2,2,0.5")];
     args.ellipse = vec![String::from("2,2,1,1,0")];
-    let cli = cli_with(mock.url().to_string(), Some("k".to_string()), Command::RoiChainLock(args));
+    let cli = cli_with(
+        mock.url().to_string(),
+        Some("k".to_string()),
+        Command::RoiChainLock(args),
+    );
     let rec = ferrite_cli::run(cli).await.expect("remote roi chain lock");
 
     assert_eq!(rec["output"], json!(out.display().to_string()));
@@ -458,7 +458,9 @@ async fn roi_chain_lock_remote_posts_shapes_and_writes_output() {
     assert_eq!(uploads[1].body, b"comp-bytes");
 
     // Payload carries both SHAs + tagged shape list.
-    let post = mock.find("POST", "/v1/v8/roi-chain-lock").expect("roi post");
+    let post = mock
+        .find("POST", "/v1/v8/roi-chain-lock")
+        .expect("roi post");
     assert_eq!(post.authorization.as_deref(), Some("Bearer k"));
     let body: Value = serde_json::from_slice(&post.body).expect("roi body json");
     assert_eq!(body["source_sha256"], json!(INPUT_SHA));
@@ -530,11 +532,7 @@ async fn http_errors_propagate_cleanly() {
     let cli = cli_with(
         mock.url().to_string(),
         None,
-        Command::RoiChainLock(roi_args(
-            input.clone(),
-            input.clone(),
-            dir.0.join("o3.png"),
-        )),
+        Command::RoiChainLock(roi_args(input.clone(), input.clone(), dir.0.join("o3.png"))),
     );
     match ferrite_cli::run(cli).await.unwrap_err() {
         ferrite_cli::CliError::Http { status, message } => {

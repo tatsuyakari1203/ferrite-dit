@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(ferrite_dit_cuda LANGUAGES CXX CUDA)
+project(ferrite_dit_cuda VERSION 0.2.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
@@ -87,6 +87,7 @@ add_library(ferrite_dit SHARED
   src/fdit_ideogram46.cu
   src/fdit_qwen21_pipeline.cu
   src/fdit_qwen21_tokenizer.cpp
+  src/fdit_ntss_relight.cu
 )
 target_include_directories(ferrite_dit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(ferrite_dit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -357,6 +358,8 @@ fdit_add_cuda_test(test_ideogram46         tests/test_ideogram46.cu)
 fdit_add_cuda_test(test_qwen3vl_te_13tap   tests/test_qwen3vl_te_13tap.cu)
 # Wave FD-W34a: Ideogram 4.6 SoL verification + ABBA benchmark suite.
 fdit_add_cuda_test(test_ideogram46_sol     tests/test_ideogram46_sol.cu)
+# Wave FD-W35: Pure-CUDA 26MP 3D-NTSS Relight Compositor verification suite.
+fdit_add_cuda_test(test_ntss_relight       tests/test_ntss_relight.cu)
 # Mirror the tokenizer unit test at the top level of the build tree so runtime gates can
 # execute <build>/test_qwen21_tokenizer directly; libferrite_dit.so is mirrored there too,
 # so BUILD_RPATH "$ORIGIN" keeps resolving the shared library (FD-Q21-W5d).
@@ -382,6 +385,10 @@ add_custom_command(TARGET test_ideogram46_sol POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
           $<TARGET_FILE:test_ideogram46_sol>
           ${CMAKE_BINARY_DIR}/$<TARGET_FILE_NAME:test_ideogram46_sol>)
+add_custom_command(TARGET test_ntss_relight POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          $<TARGET_FILE:test_ntss_relight>
+          ${CMAKE_BINARY_DIR}/$<TARGET_FILE_NAME:test_ntss_relight>)
 
 if(UNIX)
   set(FDIT_TEST_TARGETS
@@ -400,7 +407,9 @@ if(UNIX)
     # Wave FD-W33a/b/c Ideogram 4.6 + Qwen3-VL TE 13-tap tests
     test_ideogram46 test_qwen3vl_te_13tap
     # Wave FD-W34a Ideogram 4.6 SoL verification + ABBA suite
-    test_ideogram46_sol)
+    test_ideogram46_sol
+    # Wave FD-W35 26MP 3D-NTSS Relight Compositor test
+    test_ntss_relight)
   set_target_properties(${FDIT_TEST_TARGETS} PROPERTIES BUILD_RPATH "$ORIGIN")
 endif()
 

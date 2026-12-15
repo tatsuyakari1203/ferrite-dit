@@ -742,7 +742,23 @@ fn bind_ref_images(
 ) -> Result<Option<RefImagesGuard>, ServiceError> {
     let core_syms = engine.core_dit()?;
     let edit_syms = engine.edit_ops()?;
-    if recipe.ref_images.is_empty() {
+    let fallback_ref_paths: Vec<String> = if recipe.ref_images.is_empty() && arch != FDIT_ARCH_FLUX2
+    {
+        recipe
+            .refs
+            .iter()
+            .filter(|r| r.kind == crate::recipe::RefKind::Image && !r.path.is_empty())
+            .map(|r| r.path.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let active_ref_paths: &[String] = if !recipe.ref_images.is_empty() {
+        &recipe.ref_images
+    } else {
+        &fallback_ref_paths
+    };
+    if active_ref_paths.is_empty() {
         // Clear sticky FLUX.3 `image_cond` refs from PREVIOUS shots even when this shot binds
         // none (zero leaks). FLUX.2 ref KV is NOT cleared here: `recipe.refs` may have bound it
         // earlier in this same run, so only the FLUX.3 side is safe to reset.
@@ -766,7 +782,7 @@ fn bind_ref_images(
     let mut ref_ptrs: Vec<*const c_void> = Vec::new();
     let mut ref_hs: Vec<i32> = Vec::new();
     let mut ref_ws: Vec<i32> = Vec::new();
-    for path in &recipe.ref_images {
+    for path in active_ref_paths {
         let bytes = std::fs::read(path)
             .map_err(|e| ServiceError::InvalidRequest(format!("read ref image {path}: {e}")))?;
         let (w, h, rgb8) =
@@ -1488,8 +1504,10 @@ pub fn run_flux_pipeline(
     let nag_syms = engine.flux_ref_nag_dype().ok();
     if let Some(rnd) = nag_syms {
         // DyPE: always call (enable flag toggles); zeros select C-side defaults when ON.
-        // Enabled on every arch (FLUX.2 included) when the recipe asks for it.
-        let dype_on = recipe.advanced.dype;
+        // On FLUX.3 (trained natively up to 2560px = 160 latents), keep DyPE OFF at <=160 latents
+        // so image and image_cond keep 100% aligned native RoPE (F3-3 anti-blur rule).
+        let dype_on = recipe.advanced.dype
+            && !(dit_stats.arch == crate::ffi::FDIT_ARCH_FLUX3 && lat_h.max(lat_w) <= 160);
         // SAFETY: `dit` is live.
         unsafe {
             (rnd.flux3_set_dype)(dit, i32::from(dype_on), 0, 0, 0.0, 0.0, 0.0);
@@ -1673,7 +1691,24 @@ pub fn run_flux_pipeline(
     sched_params.lat_h = lat_h;
     sched_params.lat_w = lat_w;
     sched_params.denoise = recipe.denoise as f64;
-    // Leave `apply_flux_shift = -1` (C-side auto-detect from the loaded flow map).
+    // FLUX.3 (`flow_map != 0` / `FDIT_ARCH_FLUX3`) uses official ComfyUI `Flux3` `ModelSamplingFlux`
+    // constant shift `mu = ln(6.93) = 1.9358598118781603` rather than FLUX.2's resolution-growing
+    // `empirical_mu` (`F3-2` postmortem law). Leave `apply_flux_shift = -1` so unshifted schedulers
+    // (`LinearQuadratic`, `KlOptimal`, `Gits`, `BongTangent`) stay raw.
+    if dit_stats.flow_map != 0 || dit_stats.arch == crate::ffi::FDIT_ARCH_FLUX3 {
+        const FLUX3_SHIFT_MU: f64 = 1.9358598118781603;
+        let seq = (lat_h as f64) * (lat_w as f64);
+        let steps_f = recipe.steps as f64;
+        let m200 = 0.00016927 * seq + 0.45666666;
+        let raw_flux2_mu = if seq > 4300.0 {
+            m200
+        } else {
+            let m10 = 8.73809524e-05 * seq + 1.89833333;
+            let sl = (m200 - m10) / 190.0;
+            sl * steps_f + (m200 - 200.0 * sl)
+        };
+        sched_params.mu_delta = FLUX3_SHIFT_MU - raw_flux2_mu;
+    }
     let sigmas = engine
         .build_sigmas_f64(recipe.advanced.scheduler.to_c_enum(), &sched_params)
         .map_err(map_ffi_err)?;

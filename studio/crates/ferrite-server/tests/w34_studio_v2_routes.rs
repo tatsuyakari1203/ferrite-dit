@@ -7,7 +7,7 @@ use super::*;
 
 use ferrite_studio_core::ffi::DynamicEngine;
 use ferrite_studio_core::shot_store::{encode_jpeg_rgb8, encode_png_rgb8};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Deterministic offline test environment (never probes disk for `ferrite_dit`).
 struct S2Env {
@@ -64,7 +64,13 @@ fn multipart_body(boundary: &str, filename: &str, bytes: &[u8]) -> Vec<u8> {
     v
 }
 
-fn post_multipart(env: &S2Env, path: &str, boundary: &str, filename: &str, bytes: &[u8]) -> HttpResp {
+fn post_multipart(
+    env: &S2Env,
+    path: &str,
+    boundary: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> HttpResp {
     let headers = vec![(
         "Content-Type".to_string(),
         format!("multipart/form-data; boundary={boundary}"),
@@ -117,9 +123,11 @@ async fn shots_import_png_multipart_json_path_raf_and_traversal() {
     let r = post_multipart(&env, "/v1/shots/import", "s2b", "photo.png", &png);
     assert_eq!(r.status, 200, "multipart import failed: {:?}", r.json());
     let body = r.json();
-    assert!(body["shot_id"]
-        .as_str()
-        .is_some_and(|s| s.starts_with("import-")));
+    assert!(
+        body["shot_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("import-"))
+    );
     assert_eq!(body["import_mode"], json!("standard_decode"));
     assert_eq!(body["width"], json!(4));
     assert_eq!(body["height"], json!(4));
@@ -128,7 +136,12 @@ async fn shots_import_png_multipart_json_path_raf_and_traversal() {
     // JSON { path } import of the same bytes written to disk.
     let file_path = env._assets.0.join("disk.png");
     std::fs::write(&file_path, &png).expect("write png");
-    let r = post_json(&env, "/v1/shots/import", None, &json!({ "path": file_path.to_string_lossy() }));
+    let r = post_json(
+        &env,
+        "/v1/shots/import",
+        None,
+        &json!({ "path": file_path.to_string_lossy() }),
+    );
     assert_eq!(r.status, 200, "json-path import failed: {:?}", r.json());
     assert_eq!(r.json()["import_mode"], json!("standard_decode"));
 
@@ -143,7 +156,12 @@ async fn shots_import_png_multipart_json_path_raf_and_traversal() {
     assert_eq!(r.json()["width"], json!(8));
 
     // Traversal rejection on the JSON path branch.
-    let r = post_json(&env, "/v1/shots/import", None, &json!({ "path": "../etc/passwd" }));
+    let r = post_json(
+        &env,
+        "/v1/shots/import",
+        None,
+        &json!({ "path": "../etc/passwd" }),
+    );
     assert_eq!(r.status, 400, "traversal must 400: {:?}", r.json());
 
     // /api/* alias works too.
@@ -207,7 +225,11 @@ async fn darkroom_grade_identity_headers_histogram_and_nan_rejection() {
     assert_eq!(body["width"], json!(8));
     assert_eq!(body["height"], json!(8));
     assert_eq!(body["engine_mode"], json!("offline"));
-    assert!(body["histogram"]["r"].as_array().is_some_and(|a| a.len() == 256));
+    assert!(
+        body["histogram"]["r"]
+            .as_array()
+            .is_some_and(|a| a.len() == 256)
+    );
     // Every graded pixel contributes exactly one R-bin count: 8x8 = 64 pixels total.
     let r_sum: u64 = body["histogram"]["r"]
         .as_array()
@@ -219,7 +241,9 @@ async fn darkroom_grade_identity_headers_histogram_and_nan_rejection() {
     assert!(body["stages_run"].as_array().is_some_and(|a| !a.is_empty()));
     let b64 = body["image_b64"].as_str().expect("image_b64");
     use base64::Engine as _;
-    let decoded = base64::engine::general_purpose::STANDARD.decode(b64).expect("b64 decode");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .expect("b64 decode");
     assert!(decoded.starts_with(&[0x89, b'P', b'N', b'G']));
 
     // Non-finite grade value fails closed with 400 (raw-JSON parse path).
@@ -271,7 +295,12 @@ async fn darkroom_auto_balance_offline_503() {
         None,
         &json!({ "shot_id": "ab-shot" }),
     );
-    assert_eq!(r.status, 503, "offline auto balance must 503: {:?}", r.json());
+    assert_eq!(
+        r.status,
+        503,
+        "offline auto balance must 503: {:?}",
+        r.json()
+    );
     // Missing shot also maps to a clean error (never a panic).
     let r = post_json(
         &env,
@@ -323,7 +352,12 @@ async fn models_scan_classifies_assets_and_rejects_traversal() {
     std::fs::write(dir.join("qwen_image_2.1_vae.safetensors"), b"").expect("vae file");
     std::fs::write(dir.join("config.json"), b"{}").expect("non-asset json");
 
-    let r = post_json(&env, "/v1/models/scan", None, &json!({ "dir": dir.to_string_lossy() }));
+    let r = post_json(
+        &env,
+        "/v1/models/scan",
+        None,
+        &json!({ "dir": dir.to_string_lossy() }),
+    );
     assert_eq!(r.status, 200, "scan failed: {:?}", r.json());
     let body = r.json();
     assert_eq!(body["scanned_files"], json!(3));
@@ -334,13 +368,27 @@ async fn models_scan_classifies_assets_and_rejects_traversal() {
     assert!(kinds.contains(&"dit"));
     assert!(kinds.contains(&"qwen21_vae"));
     let models = body["models"].as_array().expect("models");
-    assert!(models.iter().any(|m| m["id"] == json!("flux2-klein-9b") && m["registered"] == json!(true)));
+    assert!(
+        models
+            .iter()
+            .any(|m| m["id"] == json!("flux2-klein-9b") && m["registered"] == json!(true))
+    );
 
     // Traversal rejection.
-    let r = post_json(&env, "/v1/models/scan", None, &json!({ "dir": "../elsewhere" }));
+    let r = post_json(
+        &env,
+        "/v1/models/scan",
+        None,
+        &json!({ "dir": "../elsewhere" }),
+    );
     assert_eq!(r.status, 400, "traversal must 400: {:?}", r.json());
     // /api/* alias.
-    let r = post_json(&env, "/api/models/scan", None, &json!({ "dir": dir.to_string_lossy() }));
+    let r = post_json(
+        &env,
+        "/api/models/scan",
+        None,
+        &json!({ "dir": dir.to_string_lossy() }),
+    );
     assert_eq!(r.status, 200);
 }
 
@@ -464,13 +512,20 @@ async fn qwen21_generation_offline_fail_closed_and_jpg100_serde() {
         None,
         &json!({ "prompt": "a cat", "model": "qwen-image-2.1", "width": 1024, "height": 1024 }),
     );
-    assert_eq!(r.status, 200, "qwen offline generate failed: {:?}", r.json());
+    assert_eq!(
+        r.status,
+        200,
+        "qwen offline generate failed: {:?}",
+        r.json()
+    );
     let body = r.json();
     assert_eq!(body["engine_mode"], json!("offline"));
     assert!(body["elapsed_ms"].is_null());
-    assert!(body["message"]
-        .as_str()
-        .is_some_and(|m| m.contains("attach")));
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("attach"))
+    );
 
     // Service-level fail-closed: with the DiT registered but every aux asset missing, the Qwen branch
     // must resolve to MissingAsset rather than panicking or faking output.

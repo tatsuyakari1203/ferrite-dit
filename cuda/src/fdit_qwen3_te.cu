@@ -2421,7 +2421,15 @@ static int32_t load_gpu_resources(fdit_qwen3_te* te) {
 #endif
             }
         } else {
+            if (te->info.num_layers_active > 0) {
+                fdit::prefetch_tensors_by_prefix(te->mmap_file, te->data_base_off, te->tmap,
+                                                 te->prefix + "layers.0.");
+            }
             for (int32_t i = 0; i < te->info.num_layers_active; ++i) {
+                if (i + 1 < te->info.num_layers_active) {
+                    fdit::prefetch_tensors_by_prefix(te->mmap_file, te->data_base_off, te->tmap,
+                                                     te->prefix + "layers." + std::to_string(i + 1) + ".");
+                }
                 if (!pack_layer_into(te, te->layers[static_cast<size_t>(i)], static_cast<uint8_t*>(stage.ptr))) {
                     fdit_qwen3_te_unload(te);
                     return -14;
@@ -2901,10 +2909,10 @@ FDIT_API int32_t fdit_qwen3_te_create(
         return -5;
     }
 
-    /* Auto-detect key prefix ("model.", "model.language_model.", or ""). */
-    const char* candidates[3] = {"model.", "model.language_model.", ""};
+    /* Auto-detect key prefix ("model.", "model.language_model.", "language_model.model.", or ""). */
+    const char* candidates[4] = {"model.", "model.language_model.", "language_model.model.", ""};
     const fdit::StTensorInfo* emb_i = nullptr;
-    for (int ci = 0; ci < 3; ++ci) {
+    for (int ci = 0; ci < 4; ++ci) {
         std::string k = std::string(candidates[ci]) + "embed_tokens.weight";
         if (const auto* ti = find_tensor(te.get(), k)) {
             te->prefix = candidates[ci];
@@ -3043,8 +3051,10 @@ FDIT_API int32_t fdit_qwen3_te_create(
     const bool is_vl = (find_tensor(te.get(), "visual.patch_embed.proj.weight") != nullptr) ||
                        (find_tensor(te.get(), "model.visual.patch_embed.proj.weight") != nullptr);
     te->is_vl                  = is_vl;
-    te->info.rope_theta        = env_f32_or("FDIT_TE_ROPE_THETA", is_vl ? 5000000.0f : 1000000.0f);
-    te->info.rms_norm_eps      = env_f32_or("FDIT_TE_RMS_EPS", 1e-6f);
+    const bool is_mistral3 = (!has_qk_norm && !is_vl && vocab == 131072 && H == 5120);
+    te->info.rope_theta        = env_f32_or("FDIT_TE_ROPE_THETA",
+                                            is_vl ? 5000000.0f : (is_mistral3 ? 1000000000.0f : 1000000.0f));
+    te->info.rms_norm_eps      = env_f32_or("FDIT_TE_RMS_EPS", is_mistral3 ? 1e-5f : 1e-6f);
 
     /* Early-exit truncation: ONLY parse & lay out layers 0..num_active-1! */
     te->layers.resize(static_cast<size_t>(num_active));

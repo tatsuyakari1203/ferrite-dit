@@ -73,7 +73,10 @@ fn pro_color_grade_default_is_exact_identity() {
     assert!(g.lens_match_preset.is_none());
 
     // Any single deviation breaks identity.
-    let g2 = ProColorGrade { exposure_ev: 0.5, ..Default::default() };
+    let g2 = ProColorGrade {
+        exposure_ev: 0.5,
+        ..Default::default()
+    };
     assert!(!g2.is_identity());
 }
 
@@ -107,32 +110,107 @@ fn pro_color_grade_partial_json_deserializes_cleanly() {
 #[test]
 fn pro_color_grade_validation_fails_closed_on_nan_inf_and_ranges() {
     let cases: Vec<ProColorGrade> = vec![
-        ProColorGrade { exposure_ev: f32::NAN, ..Default::default() },
-        ProColorGrade { exposure_ev: f32::INFINITY, ..Default::default() },
-        ProColorGrade { exposure_ev: f32::NEG_INFINITY, ..Default::default() },
-        ProColorGrade { exposure_ev: 8.5, ..Default::default() }, // outside [-8, 8]
-        ProColorGrade { src_kelvin: f32::NAN, ..Default::default() },
-        ProColorGrade { dst_kelvin: 1999.0, ..Default::default() }, // below [2000, 25000]
-        ProColorGrade { tint_duv: 0.06, ..Default::default() },     // outside [-0.05, 0.05]
-        ProColorGrade { contrast: f32::NAN, ..Default::default() },
-        ProColorGrade { saturation: -1.0, ..Default::default() },   // outside [0, 4]
-        ProColorGrade { wb_opacity: 1.5, ..Default::default() },   // outside [0, 1]
-        ProColorGrade { grain_size_px: f32::NAN, ..Default::default() },
-        ProColorGrade { grain_size_px: 0.0, ..Default::default() }, // outside [0.1, 16]
-        ProColorGrade { hsl_hue_shift_deg: [f32::NAN; 8], ..Default::default() },
-        ProColorGrade { hsl_luma_shift: [2.0; 8], ..Default::default() }, // outside [-1, 1]
-        ProColorGrade { slope: [0.1, 1.0, 1.0], ..Default::default() },   // outside [0.2, 4]
-        ProColorGrade { offset: [0.6; 3], ..Default::default() },         // outside [-0.5, 0.5]
-        ProColorGrade { power: [f32::INFINITY; 3], ..Default::default() },
-        ProColorGrade { split_balance: 1.5, ..Default::default() },       // outside [-1, 1]
-        ProColorGrade { color_match_opacity: f32::NAN, ..Default::default() },
-        ProColorGrade { crystal_strength: -0.1, ..Default::default() },   // outside [0, 2]
-        ProColorGrade { sharpen_micro: 3.5, ..Default::default() },       // outside [0, 3]
+        ProColorGrade {
+            exposure_ev: f32::NAN,
+            ..Default::default()
+        },
+        ProColorGrade {
+            exposure_ev: f32::INFINITY,
+            ..Default::default()
+        },
+        ProColorGrade {
+            exposure_ev: f32::NEG_INFINITY,
+            ..Default::default()
+        },
+        ProColorGrade {
+            exposure_ev: 8.5,
+            ..Default::default()
+        }, // outside [-8, 8]
+        ProColorGrade {
+            src_kelvin: f32::NAN,
+            ..Default::default()
+        },
+        ProColorGrade {
+            dst_kelvin: 1999.0,
+            ..Default::default()
+        }, // below [2000, 25000]
+        ProColorGrade {
+            tint_duv: 0.06,
+            ..Default::default()
+        }, // outside [-0.05, 0.05]
+        ProColorGrade {
+            contrast: f32::NAN,
+            ..Default::default()
+        },
+        ProColorGrade {
+            saturation: -1.0,
+            ..Default::default()
+        }, // outside [0, 4]
+        ProColorGrade {
+            wb_opacity: 1.5,
+            ..Default::default()
+        }, // outside [0, 1]
+        ProColorGrade {
+            grain_size_px: f32::NAN,
+            ..Default::default()
+        },
+        ProColorGrade {
+            grain_size_px: 0.0,
+            ..Default::default()
+        }, // outside [0.1, 16]
+        ProColorGrade {
+            hsl_hue_shift_deg: [f32::NAN; 8],
+            ..Default::default()
+        },
+        ProColorGrade {
+            hsl_luma_shift: [2.0; 8],
+            ..Default::default()
+        }, // outside [-1, 1]
+        ProColorGrade {
+            slope: [0.1, 1.0, 1.0],
+            ..Default::default()
+        }, // outside [0.2, 4]
+        ProColorGrade {
+            offset: [0.6; 3],
+            ..Default::default()
+        }, // outside [-0.5, 0.5]
+        ProColorGrade {
+            power: [f32::INFINITY; 3],
+            ..Default::default()
+        },
+        ProColorGrade {
+            split_balance: 1.5,
+            ..Default::default()
+        }, // outside [-1, 1]
+        ProColorGrade {
+            color_match_opacity: f32::NAN,
+            ..Default::default()
+        },
+        ProColorGrade {
+            crystal_strength: -0.1,
+            ..Default::default()
+        }, // outside [0, 2]
+        ProColorGrade {
+            sharpen_micro: 3.5,
+            ..Default::default()
+        }, // outside [0, 3]
         // Curve contract violations.
-        ProColorGrade { curve_master: vec![[0.5, 0.5], [0.2, 0.3]], ..Default::default() },
-        ProColorGrade { curve_master: vec![[0.0, 0.0], [1.0, 1.2]], ..Default::default() },
-        ProColorGrade { curve_master: vec![[0.1, 0.1], [1.0, 1.0]], ..Default::default() }, // x[0] != 0
-        ProColorGrade { curve_red: vec![[f32::NAN, 0.5], [1.0, 1.0]], ..Default::default() },
+        ProColorGrade {
+            curve_master: vec![[0.5, 0.5], [0.2, 0.3]],
+            ..Default::default()
+        },
+        ProColorGrade {
+            curve_master: vec![[0.0, 0.0], [1.0, 1.2]],
+            ..Default::default()
+        },
+        ProColorGrade {
+            curve_master: vec![[0.1, 0.1], [1.0, 1.0]],
+            ..Default::default()
+        }, // x[0] != 0
+        ProColorGrade {
+            curve_red: vec![[f32::NAN, 0.5], [1.0, 1.0]],
+            ..Default::default()
+        },
     ];
     for (i, g) in cases.iter().enumerate() {
         assert!(g.validate().is_err(), "case {i} must fail closed");
@@ -216,7 +294,9 @@ fn srgb_eotf_roundtrip_max_error_one_u8_step() {
 
 #[test]
 fn raw_extensions_and_classifier_contract() {
-    for ext in ["raf", "dng", "arw", "cr2", "cr3", "nef", "rw2", "orf", "pef", "srw", "iiq"] {
+    for ext in [
+        "raf", "dng", "arw", "cr2", "cr3", "nef", "rw2", "orf", "pef", "srw", "iiq",
+    ] {
         assert!(RAW_EXTENSIONS.contains(&ext), "missing RAW extension {ext}");
         assert!(is_raw_extension(&format!("IMG_0042.{ext}")));
         assert!(is_raw_extension(&format!("/deep/path/shot.{ext}")));
@@ -257,7 +337,9 @@ fn import_photo_bytes_png_jpeg_and_synthetic_raf() {
     // Real PNG.
     let img = gradient_image(8, 8);
     let png = shot_store::encode_png_rgb8(&img, 8, 8).expect("png");
-    let resp = svc.import_photo_bytes(&png, "gradient.png").expect("png import");
+    let resp = svc
+        .import_photo_bytes(&png, "gradient.png")
+        .expect("png import");
     assert_eq!((resp.width, resp.height), (8, 8));
     assert_eq!(resp.import_mode, "standard_decode");
     assert_eq!(resp.sha256.len(), 64);
@@ -265,7 +347,10 @@ fn import_photo_bytes_png_jpeg_and_synthetic_raf() {
     // Stored shot carries raw linear RGB so live GPU stages work immediately.
     let shot = svc.get_shot(&resp.shot_id).expect("stored shot");
     assert!(shot.raw_linear_rgb_f32.is_some());
-    assert_eq!(shot.raw_linear_rgb_f32.as_ref().map_or(0, |v| v.len()), 8 * 8 * 3);
+    assert_eq!(
+        shot.raw_linear_rgb_f32.as_ref().map_or(0, |v| v.len()),
+        8 * 8 * 3
+    );
 
     // Real JPEG via path import.
     let dir = temp_dir("import");
@@ -281,12 +366,17 @@ fn import_photo_bytes_png_jpeg_and_synthetic_raf() {
     raf.extend_from_slice(&[0u8; 64]);
     raf.extend_from_slice(&jpg);
     raf.extend_from_slice(b"EXIF IFD TAIL \xDE\xAD\xBE\xEF");
-    let resp3 = svc.import_photo_bytes(&raf, "X_T5.RAF").expect("raf import");
+    let resp3 = svc
+        .import_photo_bytes(&raf, "X_T5.RAF")
+        .expect("raf import");
     assert_eq!((resp3.width, resp3.height), (8, 8));
     assert_eq!(resp3.import_mode, "raw_embedded_preview");
 
     // Fail-closed: RAW without embedded JPEG, and garbage bytes.
-    assert!(svc.import_photo_bytes(b"no jpeg inside", "bad.dng").is_err());
+    assert!(
+        svc.import_photo_bytes(b"no jpeg inside", "bad.dng")
+            .is_err()
+    );
     assert!(svc.import_photo_bytes(&[1, 2, 3], "junk.png").is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -329,54 +419,147 @@ fn scan_models_dir_classifies_and_registers_assets() {
     let svc = offline_service();
     let dir = temp_dir("models");
     std::fs::create_dir_all(dir.join("dit")).expect("dit dir");
-    std::fs::create_dir_all(dir.join("aux").join("vae")).expect("vae dir");
-    std::fs::create_dir_all(dir.join("a").join("b").join("c")).expect("depth-4 dir (must be skipped)");
+    // NOTE: Never name a directory "aux" — `AUX` is a reserved DOS device name on Windows NTFS!
+    std::fs::create_dir_all(dir.join("auxiliary").join("vae")).expect("vae dir");
+    std::fs::create_dir_all(dir.join("a").join("b").join("c"))
+        .expect("depth-4 dir (must be skipped)");
 
     std::fs::write(dir.join("dit").join("flux2_dit_bf16.safetensors"), b"dit").expect("dit file");
-    std::fs::write(dir.join("aux").join("vae").join("flux2_vae_fp16.safetensors"), b"vae").expect("vae file");
-    std::fs::write(dir.join("aux").join("qwen3_text_encoder.safetensors"), b"te").expect("te file");
-    std::fs::write(dir.join("aux").join("tokenizer.json"), b"{}").expect("tokenizer file");
-    std::fs::write(dir.join("aux").join("ben3_base.safetensors"), b"ben3").expect("ben3 file");
-    std::fs::write(dir.join("aux").join("moge2_vits_fp16.safetensors"), b"moge").expect("moge file");
-    std::fs::write(dir.join("aux").join("seedvr2_7b_sharp.safetensors"), b"seedvr2").expect("seedvr2 file");
-    std::fs::write(dir.join("aux").join("qwen_image_2_1_dit.safetensors"), b"q21").expect("qwen21 dit");
-    std::fs::write(dir.join("aux").join("notes.txt"), b"ignore me").expect("non-model file");
-    std::fs::write(dir.join("aux").join("config.json"), b"{}").expect("non-asset json");
+    std::fs::write(
+        dir.join("auxiliary")
+            .join("vae")
+            .join("flux2_vae_fp16.safetensors"),
+        b"vae",
+    )
+    .expect("vae file");
+    std::fs::write(
+        dir.join("auxiliary").join("qwen3_text_encoder.safetensors"),
+        b"te",
+    )
+    .expect("te file");
+    std::fs::write(dir.join("auxiliary").join("tokenizer.json"), b"{}").expect("tokenizer file");
+    std::fs::write(dir.join("auxiliary").join("ben3_base.safetensors"), b"ben3")
+        .expect("ben3 file");
+    std::fs::write(
+        dir.join("auxiliary").join("moge2_vits_fp16.safetensors"),
+        b"moge",
+    )
+    .expect("moge file");
+    std::fs::write(
+        dir.join("auxiliary").join("seedvr2_7b_sharp.safetensors"),
+        b"seedvr2",
+    )
+    .expect("seedvr2 file");
+    std::fs::write(
+        dir.join("auxiliary").join("qwen_image_2_1_dit.safetensors"),
+        b"q21",
+    )
+    .expect("qwen21 dit");
+    std::fs::write(dir.join("auxiliary").join("notes.txt"), b"ignore me").expect("non-model file");
+    std::fs::write(dir.join("auxiliary").join("config.json"), b"{}").expect("non-asset json");
     // Depth-3 file IS discovered (recursion bounds directory descent, not file collection).
-    std::fs::write(dir.join("a").join("b").join("c").join("deep_extra.safetensors"), b"deep")
-        .expect("depth-3 file");
+    std::fs::write(
+        dir.join("a")
+            .join("b")
+            .join("c")
+            .join("deep_extra.safetensors"),
+        b"deep",
+    )
+    .expect("depth-3 file");
 
     let resp = svc.scan_models_dir(&dir).expect("scan");
     assert!(!resp.truncated);
     assert_eq!(resp.scanned_files, 11); // every regular file under depth <= 3
 
-    let kinds: Vec<(&str, &str)> = resp.assets.iter().map(|a| (a.kind.as_str(), a.path.as_str())).collect();
-    assert!(kinds.iter().any(|(k, p)| *k == "dit" && p.contains("flux2_dit")));
-    assert!(kinds.iter().any(|(k, p)| *k == "vae" && p.contains("flux2_vae")));
-    assert!(kinds.iter().any(|(k, p)| *k == "text_encoder" && p.contains("qwen3")));
-    assert!(kinds.iter().any(|(k, p)| *k == "tokenizer" && p.contains("tokenizer.json")));
-    assert!(kinds.iter().any(|(k, p)| *k == "ben3" && p.contains("ben3_base")));
-    assert!(kinds.iter().any(|(k, p)| *k == "moge2" && p.contains("moge2")));
-    assert!(kinds.iter().any(|(k, p)| *k == "seedvr2" && p.contains("seedvr2_7b")));
-    assert!(kinds.iter().any(|(k, p)| *k == "qwen21_dit" && p.contains("qwen_image_2_1")));
+    let kinds: Vec<(&str, &str)> = resp
+        .assets
+        .iter()
+        .map(|a| (a.kind.as_str(), a.path.as_str()))
+        .collect();
+    assert!(
+        kinds
+            .iter()
+            .any(|(k, p)| *k == "dit" && p.contains("flux2_dit"))
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|(k, p)| *k == "vae" && p.contains("flux2_vae"))
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|(k, p)| *k == "text_encoder" && p.contains("qwen3"))
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|(k, p)| *k == "tokenizer" && p.contains("tokenizer.json"))
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|(k, p)| *k == "ben3" && p.contains("ben3_base"))
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|(k, p)| *k == "moge2" && p.contains("moge2"))
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|(k, p)| *k == "seedvr2" && p.contains("seedvr2_7b"))
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|(k, p)| *k == "qwen21_dit" && p.contains("qwen_image_2_1"))
+    );
     // notes.txt / config.json are not model assets; the depth-3 file IS collected as a custom DiT.
     assert!(!kinds.iter().any(|(_, p)| p.contains("notes.txt")));
     assert!(!kinds.iter().any(|(_, p)| p.contains("config.json")));
-    assert!(kinds.iter().any(|(k, p)| *k == "dit" && p.contains("deep_extra")));
+    assert!(
+        kinds
+            .iter()
+            .any(|(k, p)| *k == "dit" && p.contains("deep_extra"))
+    );
 
     // Aux paths were auto-registered on the service.
     let aux = svc.aux_paths();
-    assert!(aux.vae_path.as_deref().is_some_and(|p| p.contains("flux2_vae")));
-    assert!(aux.te_path.as_deref().is_some_and(|p| p.contains("qwen3_text_encoder")));
-    assert!(aux.ben3_path.as_deref().is_some_and(|p| p.contains("ben3_base")));
-    assert!(aux.moge2_path.as_deref().is_some_and(|p| p.contains("moge2")));
+    assert!(
+        aux.vae_path
+            .as_deref()
+            .is_some_and(|p| p.contains("flux2_vae"))
+    );
+    assert!(
+        aux.te_path
+            .as_deref()
+            .is_some_and(|p| p.contains("qwen3_text_encoder"))
+    );
+    assert!(
+        aux.ben3_path
+            .as_deref()
+            .is_some_and(|p| p.contains("ben3_base"))
+    );
+    assert!(
+        aux.moge2_path
+            .as_deref()
+            .is_some_and(|p| p.contains("moge2"))
+    );
     assert!(aux.qwen21_tokenizer_path.is_some());
 
     // Catalog: seedvr2 + qwen-image-2.1 got registered; qwen-image-2.1 is a built-in preset.
     let models = svc.list_models();
-    let seedvr2 = models.iter().find(|m| m.id == "seedvr2-7b-sharp").expect("seedvr2 entry");
+    let seedvr2 = models
+        .iter()
+        .find(|m| m.id == "seedvr2-7b-sharp")
+        .expect("seedvr2 entry");
     assert!(seedvr2.registered);
-    let q21 = models.iter().find(|m| m.id == "qwen-image-2.1").expect("qwen21 entry");
+    let q21 = models
+        .iter()
+        .find(|m| m.id == "qwen-image-2.1")
+        .expect("qwen21 entry");
     assert_eq!(q21.arch, "qwen21");
     assert_eq!(q21.default_steps, 20);
     assert_eq!((q21.default_width, q21.default_height), (1024, 1024));
@@ -407,17 +590,35 @@ fn aux_paths_patch_registers_qwen21_fields() {
         qwen21_fun_ctrl_path: Some("/models/fun_ctrl.safetensors".into()),
         ..Default::default()
     });
-    assert_eq!(merged.qwen21_te_path.as_deref(), Some("/models/qwen21_te.safetensors"));
-    assert_eq!(merged.qwen21_vae_path.as_deref(), Some("/models/qwen21_vae.safetensors"));
-    assert_eq!(merged.qwen21_tokenizer_path.as_deref(), Some("/models/tokenizer.json"));
-    assert_eq!(merged.qwen21_fun_ctrl_path.as_deref(), Some("/models/fun_ctrl.safetensors"));
+    assert_eq!(
+        merged.qwen21_te_path.as_deref(),
+        Some("/models/qwen21_te.safetensors")
+    );
+    assert_eq!(
+        merged.qwen21_vae_path.as_deref(),
+        Some("/models/qwen21_vae.safetensors")
+    );
+    assert_eq!(
+        merged.qwen21_tokenizer_path.as_deref(),
+        Some("/models/tokenizer.json")
+    );
+    assert_eq!(
+        merged.qwen21_fun_ctrl_path.as_deref(),
+        Some("/models/fun_ctrl.safetensors")
+    );
 
     let snapshot = svc.aux_paths();
     assert_eq!(snapshot.qwen21_te_path, merged.qwen21_te_path);
 
     // Resolvers honor explicit overrides.
-    assert_eq!(merged.resolve_qwen21_te().as_deref(), Some("/models/qwen21_te.safetensors"));
-    assert_eq!(merged.resolve_qwen21_vae().as_deref(), Some("/models/qwen21_vae.safetensors"));
+    assert_eq!(
+        merged.resolve_qwen21_te().as_deref(),
+        Some("/models/qwen21_te.safetensors")
+    );
+    assert_eq!(
+        merged.resolve_qwen21_vae().as_deref(),
+        Some("/models/qwen21_vae.safetensors")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -452,7 +653,11 @@ fn render_pro_grade_offline_fallback_produces_valid_pixels_and_histogram() {
     let webp = svc
         .render_pro_grade_bytes(
             &imported.shot_id,
-            &ProColorGrade { exposure_ev: 0.5, saturation: 1.2, ..Default::default() },
+            &ProColorGrade {
+                exposure_ev: 0.5,
+                saturation: 1.2,
+                ..Default::default()
+            },
             None,
             PreviewFormat::Webp,
         )
@@ -462,17 +667,34 @@ fn render_pro_grade_offline_fallback_produces_valid_pixels_and_histogram() {
 
     // JPEG output works too.
     let jpeg = svc
-        .render_pro_grade_bytes(&imported.shot_id, &ProColorGrade::default(), None, PreviewFormat::Jpeg)
+        .render_pro_grade_bytes(
+            &imported.shot_id,
+            &ProColorGrade::default(),
+            None,
+            PreviewFormat::Jpeg,
+        )
         .expect("jpeg render");
     assert_eq!(jpeg.content_type, "image/jpeg");
     assert_eq!(&jpeg.bytes[..2], &[0xFF, 0xD8]);
 
     // Fail-closed: unknown shot id and invalid grade.
-    assert!(svc
-        .render_pro_grade_bytes("no-such-shot", &ProColorGrade::default(), None, PreviewFormat::Png)
-        .is_err());
-    let bad = ProColorGrade { exposure_ev: f32::NAN, ..Default::default() };
-    assert!(svc.render_pro_grade_bytes(&imported.shot_id, &bad, None, PreviewFormat::Png).is_err());
+    assert!(
+        svc.render_pro_grade_bytes(
+            "no-such-shot",
+            &ProColorGrade::default(),
+            None,
+            PreviewFormat::Png
+        )
+        .is_err()
+    );
+    let bad = ProColorGrade {
+        exposure_ev: f32::NAN,
+        ..Default::default()
+    };
+    assert!(
+        svc.render_pro_grade_bytes(&imported.shot_id, &bad, None, PreviewFormat::Png)
+            .is_err()
+    );
 
     // CPU fallback contract: identity is a no-op; exposure doubles linear light.
     let input = vec![0.25f32; 3 * 4];
@@ -485,13 +707,18 @@ fn render_pro_grade_offline_fallback_produces_valid_pixels_and_histogram() {
         &input,
         2,
         2,
-        &ProColorGrade { exposure_ev: 1.0, ..Default::default() },
+        &ProColorGrade {
+            exposure_ev: 1.0,
+            ..Default::default()
+        },
     )
     .expect("exposure fallback");
     assert!((bright[0] - 0.5).abs() < 1e-6);
 
     // Auto balance is honest offline: typed error, never a faked solve.
-    let err = svc.auto_balance_shot(&imported.shot_id).expect_err("offline auto balance must fail");
+    let err = svc
+        .auto_balance_shot(&imported.shot_id)
+        .expect_err("offline auto balance must fail");
     assert!(err.to_string().contains("CUDA"));
 }
 

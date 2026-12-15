@@ -5,9 +5,14 @@ import ctypes
 import os
 import sys
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
-import torch
+try:
+    import torch
+except ImportError:  # pragma: no cover - headless ctypes / CI environments without PyTorch
+    torch = None  # type: ignore[assignment]
+
+__version__ = "0.2.0"
 
 _LIB: Optional[ctypes.CDLL] = None
 _WIN_DLL_DIRS: list = []
@@ -44,15 +49,17 @@ def _register_win_dll_dirs(dll_path: str) -> None:
     cuda_bins: list[Path] = []
     for k, v in os.environ.items():
         if (k == "CUDA_PATH" or k == "CUDA_HOME" or k.startswith("CUDA_PATH_V")) and v:
-            b = Path(v) / "bin"
-            if b.is_dir():
-                cuda_bins.append(b)
+            for sub in (("bin", "x64"), ("bin",)):
+                b = Path(v).joinpath(*sub)
+                if b.is_dir():
+                    cuda_bins.append(b)
     cuda_root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "NVIDIA GPU Computing Toolkit" / "CUDA"
     if cuda_root.is_dir():
         for child in cuda_root.iterdir():
-            b = child / "bin"
-            if b.is_dir():
-                cuda_bins.append(b)
+            for sub in (("bin", "x64"), ("bin",)):
+                b = child.joinpath(*sub)
+                if b.is_dir():
+                    cuda_bins.append(b)
     cuda_bins.sort(key=_ver_key, reverse=True)
 
     dirs: list[Path] = [dll_p.parent]
@@ -87,6 +94,9 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
         fname = "ferrite_dit.dll" if sys.platform == "win32" else "libferrite_dit.so"
         repo = Path(__file__).resolve().parent.parent
         candidates = [
+            repo / "build" / "bin" / "Release" / fname,
+            repo / "build" / "bin" / fname,
+            repo / "build" / fname,
             repo / "build-win" / "bin" / "Release" / fname,
             repo / "build-win" / "bin" / fname,
             repo / "cuda" / "build" / "bin" / "Release" / fname,
@@ -220,6 +230,77 @@ def load_lib(path: Optional[str] = None) -> ctypes.CDLL:
     lib.fdit_qwen3_te_unload.restype = None
     lib.fdit_qwen3_te_destroy.argtypes = [c_vp]
     lib.fdit_qwen3_te_destroy.restype = None
+
+    # Optional Wave FD-W10..W35 extension bindings (probed gracefully via getattr).
+    c_cp, c_u32 = ctypes.c_char_p, ctypes.c_uint32
+    if hasattr(lib, "fdit_seedvr2_upscale_default_params"):
+        lib.fdit_seedvr2_upscale_default_params.argtypes = [ctypes.POINTER(FditSeedVr2UpscaleParams)]
+        lib.fdit_seedvr2_upscale_default_params.restype = None
+    if hasattr(lib, "fdit_seedvr2_upscale_rgb8"):
+        lib.fdit_seedvr2_upscale_rgb8.argtypes = [
+            c_cp, c_cp, c_vp, c_i32, c_i32,
+            ctypes.POINTER(FditSeedVr2UpscaleParams), c_vp,
+            ctypes.POINTER(FditSeedVr2UpscaleStats), c_vp,
+        ]
+        lib.fdit_seedvr2_upscale_rgb8.restype = c_i32
+    if hasattr(lib, "fdit_qwen3vl_te_encode_multilayer_f32"):
+        lib.fdit_qwen3vl_te_encode_multilayer_f32.argtypes = [
+            c_vp, ctypes.POINTER(c_i32), c_i32, ctypes.POINTER(c_i32),
+            c_i32, c_i32, c_vp, c_i32, c_vp,
+        ]
+        lib.fdit_qwen3vl_te_encode_multilayer_f32.restype = c_i32
+    if hasattr(lib, "fdit_ideogram46_default_config"):
+        lib.fdit_ideogram46_default_config.argtypes = [ctypes.POINTER(FditIdeogram46Config)]
+        lib.fdit_ideogram46_default_config.restype = None
+    if hasattr(lib, "fdit_ideogram46_create"):
+        lib.fdit_ideogram46_create.argtypes = [
+            c_cp, ctypes.POINTER(FditIdeogram46Config), ctypes.POINTER(c_vp),
+        ]
+        lib.fdit_ideogram46_create.restype = c_i32
+    if hasattr(lib, "fdit_ideogram46_destroy"):
+        lib.fdit_ideogram46_destroy.argtypes = [c_vp]
+        lib.fdit_ideogram46_destroy.restype = None
+    if hasattr(lib, "fdit_ideogram46_set_conditioning"):
+        lib.fdit_ideogram46_set_conditioning.argtypes = [
+            c_vp, c_vp, c_i32, c_vp, c_i32, c_i32, c_i32, c_i32, c_vp,
+        ]
+        lib.fdit_ideogram46_set_conditioning.restype = c_i32
+    if hasattr(lib, "fdit_ideogram46_set_conditioning_v2"):
+        lib.fdit_ideogram46_set_conditioning_v2.argtypes = [
+            c_vp, c_vp, c_i32, c_vp, c_i32, ctypes.POINTER(c_i32), c_i32, c_vp,
+        ]
+        lib.fdit_ideogram46_set_conditioning_v2.restype = c_i32
+    if hasattr(lib, "fdit_ideogram46_sample_f32"):
+        lib.fdit_ideogram46_sample_f32.argtypes = [
+            c_vp, c_vp, c_i32, c_i32, c_u32, c_vp, c_vp,
+        ]
+        lib.fdit_ideogram46_sample_f32.restype = c_i32
+    if hasattr(lib, "fdit_ideogram46_sample_ex_f32"):
+        lib.fdit_ideogram46_sample_ex_f32.argtypes = [
+            c_vp, c_vp, c_i32, c_i32, c_u32, c_i32, c_vp, c_vp,
+        ]
+        lib.fdit_ideogram46_sample_ex_f32.restype = c_i32
+    if hasattr(lib, "fdit_ideogram46_snapback_ex_rgb8"):
+        lib.fdit_ideogram46_snapback_ex_rgb8.argtypes = [
+            c_vp, c_vp, c_vp, c_vp, c_i32, c_i32, c_f32, c_f32, c_f32, c_i32, c_vp,
+        ]
+        lib.fdit_ideogram46_snapback_ex_rgb8.restype = c_i32
+    if hasattr(lib, "fdit_ideogram46_get_stats"):
+        lib.fdit_ideogram46_get_stats.argtypes = [c_vp, ctypes.POINTER(FditIdeogram46Stats)]
+        lib.fdit_ideogram46_get_stats.restype = c_i32
+    if hasattr(lib, "fdit_ntss_relight_default_config"):
+        lib.fdit_ntss_relight_default_config.argtypes = [ctypes.POINTER(FditNtssRelightConfig)]
+        lib.fdit_ntss_relight_default_config.restype = None
+    if hasattr(lib, "fdit_ntss_relight_workspace_bytes"):
+        lib.fdit_ntss_relight_workspace_bytes.argtypes = [c_i32, c_i32]
+        lib.fdit_ntss_relight_workspace_bytes.restype = c_sz
+    if hasattr(lib, "fdit_ntss_relight_26mp_f32"):
+        lib.fdit_ntss_relight_26mp_f32.argtypes = [
+            c_vp, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp,
+            c_vp, c_vp, c_sz, c_i32, c_i32,
+            ctypes.POINTER(FditNtssRelightConfig), c_vp,
+        ]
+        lib.fdit_ntss_relight_26mp_f32.restype = c_i32
     _LIB = lib
     return lib
 
@@ -311,6 +392,111 @@ class FditQwen3TeInfo(ctypes.Structure):
         ("pinned_host_bytes", ctypes.c_size_t),
         ("load_ms", ctypes.c_double),
         ("encode_ms", ctypes.c_double),
+    ]
+
+
+FDIT_IDO46_SAMPLER_AUTO = -1
+FDIT_IDO46_SAMPLER_EULER = 0
+FDIT_IDO46_SAMPLER_AB2 = 1
+
+
+class FditSeedVr2UpscaleParams(ctypes.Structure):
+    """Exact 64-byte ABI mirror of `FditSeedVr2UpscaleParams` (`cuda/include/fdit_seedvr2.h`)."""
+
+    _fields_ = [
+        ("target_width", ctypes.c_int32),
+        ("target_height", ctypes.c_int32),
+        ("seed", ctypes.c_uint64),
+        ("noise_scale", ctypes.c_float),
+        ("color_fix", ctypes.c_int32),
+        ("lab_lum_weight", ctypes.c_float),
+        ("residency_mode", ctypes.c_int32),
+        ("hybrid_resident_blocks", ctypes.c_int32),
+        ("attn_mode", ctypes.c_int32),
+        ("vae_enc_tile_px", ctypes.c_int32),
+        ("vae_enc_overlap_px", ctypes.c_int32),
+        ("vae_dec_tile_lat", ctypes.c_int32),
+        ("vae_dec_overlap_lat", ctypes.c_int32),
+        ("mlp_chunk_tokens", ctypes.c_int32),
+        ("attn_chunk_tokens", ctypes.c_int32),
+    ]
+
+
+class FditSeedVr2UpscaleStats(ctypes.Structure):
+    """Exact 136-byte ABI mirror of `FditSeedVr2UpscaleStats` (`cuda/include/fdit_seedvr2.h`)."""
+
+    _fields_ = [
+        ("resize_pad_ms", ctypes.c_double),
+        ("vae_enc_load_ms", ctypes.c_double),
+        ("vae_enc_ms", ctypes.c_double),
+        ("dit_load_ms", ctypes.c_double),
+        ("dit_forward_ms", ctypes.c_double),
+        ("vae_dec_load_ms", ctypes.c_double),
+        ("vae_dec_ms", ctypes.c_double),
+        ("color_fix_ms", ctypes.c_double),
+        ("total_ms", ctypes.c_double),
+        ("peak_vram_enc_bytes", ctypes.c_size_t),
+        ("peak_vram_dit_bytes", ctypes.c_size_t),
+        ("peak_vram_dec_bytes", ctypes.c_size_t),
+        ("peak_vram_overall_bytes", ctypes.c_size_t),
+        ("out_width", ctypes.c_int32),
+        ("out_height", ctypes.c_int32),
+        ("pad_width", ctypes.c_int32),
+        ("pad_height", ctypes.c_int32),
+        ("dit_arch", ctypes.c_int32),
+        ("resident_blocks", ctypes.c_int32),
+        ("streamed_blocks", ctypes.c_int32),
+    ]
+
+
+class FditIdeogram46Config(ctypes.Structure):
+    """Exact 32-byte ABI mirror of `FditIdeogram46Config` (`cuda/include/fdit_ideogram46.h`)."""
+
+    _fields_ = [
+        ("steps", ctypes.c_int32),
+        ("mu", ctypes.c_double),
+        ("std", ctypes.c_double),
+        ("alpha", ctypes.c_double),
+    ]
+
+
+class FditIdeogram46Stats(ctypes.Structure):
+    """Exact 80-byte ABI mirror of `FditIdeogram46Stats` (`cuda/include/fdit_ideogram46.h`)."""
+
+    _fields_ = [
+        ("load_ms", ctypes.c_double),
+        ("fwd_ms", ctypes.c_double),
+        ("sample_ms", ctypes.c_double),
+        ("cond_ms", ctypes.c_double),
+        ("weights_vram_bytes", ctypes.c_size_t),
+        ("scratch_vram_bytes", ctypes.c_size_t),
+        ("num_layers", ctypes.c_int32),
+        ("num_heads", ctypes.c_int32),
+        ("head_dim", ctypes.c_int32),
+        ("emb_dim", ctypes.c_int32),
+        ("int8_linears", ctypes.c_int32),
+        ("bf16_linears", ctypes.c_int32),
+        ("quantized", ctypes.c_int32),
+        ("is_loaded", ctypes.c_int32),
+    ]
+
+
+class FditNtssRelightConfig(ctypes.Structure):
+    """Exact 48-byte ABI mirror of `FditNtssRelightConfig` (`cuda/include/fdit_ntss_relight.h`)."""
+
+    _fields_ = [
+        ("pore_radius_px", ctypes.c_int32),
+        ("irrad_radius_px", ctypes.c_int32),
+        ("irrad_eps", ctypes.c_float),
+        ("ratio_min", ctypes.c_float),
+        ("ratio_max", ctypes.c_float),
+        ("dark_veil_veto", ctypes.c_float),
+        ("rim_boost", ctypes.c_float),
+        ("sss_strength", ctypes.c_float),
+        ("hf_min_gain", ctypes.c_float),
+        ("hf_max_gain", ctypes.c_float),
+        ("input_is_linear", ctypes.c_int32),
+        ("output_is_linear", ctypes.c_int32),
     ]
 
 
@@ -532,6 +718,84 @@ class FditFlux3Runner:
         """Release cached FLUX.2 reference KV buffers."""
         if self._handle.value:
             self._lib.fdit_flux2_clear_ref_kv(self._handle)
+
+    def set_dype(
+        self,
+        enable: bool,
+        base_lat_h: int = 0,
+        base_lat_w: int = 0,
+        strength: float = 1.0,
+        exponent: float = 2.0,
+        reset_t: float = 0.35,
+    ) -> None:
+        """Configure Dynamic Position Extrapolation (0 base selects 160 on FLUX.3, 64 on FLUX.2)."""
+        if not self._handle.value:
+            raise RuntimeError("FditFlux3Runner is closed")
+        self._lib.fdit_flux3_set_dype(
+            self._handle,
+            1 if enable else 0,
+            int(base_lat_h),
+            int(base_lat_w),
+            float(strength),
+            float(exponent),
+            float(reset_t),
+        )
+
+    def set_ref_untwist(self, beta: float, high_freq_frac: float = 1.0) -> None:
+        """Set causal reference KV RoPE untwist factor in [0, 1]."""
+        if not self._handle.value:
+            raise RuntimeError("FditFlux3Runner is closed")
+        self._lib.fdit_flux2_set_ref_untwist(self._handle, float(beta), float(high_freq_frac))
+
+    def save_ref_kv(self, out_path: str) -> None:
+        """Serialize cached FLUX.2 reference KV bank to `.fditkv`."""
+        if not self._handle.value:
+            raise RuntimeError("FditFlux3Runner is closed")
+        rc = self._lib.fdit_flux2_save_ref_kv(self._handle, os.fsencode(str(out_path)))
+        if rc != 0:
+            raise RuntimeError(f"fdit_flux2_save_ref_kv({out_path}) failed with rc={rc}")
+
+    def load_ref_kv(self, in_path: str, stream: Any = 0) -> None:
+        """Load precomputed `.fditkv` reference KV bank onto device."""
+        if not self._handle.value:
+            raise RuntimeError("FditFlux3Runner is closed")
+        rc = self._lib.fdit_flux2_load_ref_kv(self._handle, os.fsencode(str(in_path)), stream)
+        if rc != 0:
+            raise RuntimeError(f"fdit_flux2_load_ref_kv({in_path}) failed with rc={rc}")
+
+    def set_nag(
+        self,
+        neg_txt_bf16: Any,
+        nag_scale: float = 5.0,
+        nag_tau: float = 2.5,
+        nag_alpha: float = 0.20,
+        pos_active_len: int = 0,
+    ) -> None:
+        """Enable 1-pass Normalized Attention Guidance (NAG) on FLUX.2."""
+        if not self._handle.value:
+            raise RuntimeError("FditFlux3Runner is closed")
+        t = neg_txt_bf16.to(dtype=torch.bfloat16).contiguous()
+        seq_len = int(t.shape[-2])
+        is_dev = 1 if t.is_cuda else 0
+        stream = torch.cuda.current_stream(t.device).cuda_stream if t.is_cuda else 0
+        rc = self._lib.fdit_flux2_set_nag(
+            self._handle,
+            t.data_ptr(),
+            seq_len,
+            is_dev,
+            float(nag_scale),
+            float(nag_tau),
+            float(nag_alpha),
+            int(pos_active_len),
+            stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"fdit_flux2_set_nag failed with rc={rc}")
+
+    def clear_nag(self) -> None:
+        """Clear bound FLUX.2 NAG negative conditioning."""
+        if self._handle.value:
+            self._lib.fdit_flux2_clear_nag(self._handle)
 
 
 class FditFlux2VaeRunner:

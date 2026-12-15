@@ -43,6 +43,7 @@
 #include "fdit_qwen21_vae.h"
 #include "fdit_qwen3vl_te.h"
 #include "fdit_lora_fold.h"
+#include "fdit_samplers.h"
 
 #include <math.h>
 
@@ -144,11 +145,74 @@ static __global__ void fdit_q21_w5b_cfg_combine_kernel(unsigned long long n, flo
     }
 }
 
+/* Optional Adaptive Projected Guidance (APG, ICLR 2025) dot-product reduction & orthogonal micro-contrast boost:
+ * stats[0] = <Delta, v_cond>, stats[1] = <v_cond, v_cond> where Delta = v_cond - v_uncond. */
+static __global__ void fdit_q21_apg_dots_kernel(unsigned long long n, const float* __restrict__ v_cond,
+                                                const float* __restrict__ v_uncond, float* __restrict__ stats) {
+    __shared__ float s_dv[32];
+    __shared__ float s_vv[32];
+    const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    float dv = 0.0f, vv = 0.0f;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float vc = v_cond[i];
+        const float d = vc - v_uncond[i];
+        dv = fmaf(d, vc, dv);
+        vv = fmaf(vc, vc, vv);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        dv += __shfl_xor_sync(0xffffffffu, dv, off);
+        vv += __shfl_xor_sync(0xffffffffu, vv, off);
+    }
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    if (lane == 0) { s_dv[wid] = dv; s_vv[wid] = vv; }
+    __syncthreads();
+    if (wid == 0) {
+        dv = (lane < (blockDim.x >> 5)) ? s_dv[lane] : 0.0f;
+        vv = (lane < (blockDim.x >> 5)) ? s_vv[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            dv += __shfl_xor_sync(0xffffffffu, dv, off);
+            vv += __shfl_xor_sync(0xffffffffu, vv, off);
+        }
+        if (lane == 0) {
+            atomicAdd(&stats[0], dv);
+            atomicAdd(&stats[1], vv);
+        }
+    }
+}
+
+static __global__ void fdit_q21_apg_apply_kernel(unsigned long long n, float* __restrict__ v_cond,
+                                                 const float* __restrict__ v_uncond,
+                                                 const float* __restrict__ stats,
+                                                 float cfg_scale, float eta) {
+    const float proj = stats[0] / fmaxf(stats[1], 1e-12f);
+    const float w_m1 = cfg_scale - 1.0f;
+    const float par_c = (eta - 1.0f) * proj;
+    const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        const float vc = v_cond[i];
+        const float d = vc - v_uncond[i];
+        /* d_apg = eta * d_par + d_perp = d + (eta - 1) * proj * vc */
+        v_cond[i] = vc + w_m1 * (d + par_c * vc);
+    }
+}
+
 /* Euler FlowMatch update: x <- x + coef * v  (coef = sigma_{i+1} - sigma_i < 0 since sigma: 1 -> 0). */
 static __global__ void fdit_q21_w5b_euler_update_kernel(unsigned long long n, float* x, const float* v, float coef) {
     const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
         x[i] += coef * v[i];
+    }
+}
+
+/* Rectified-Flow forward re-noising for Distilled->Base late-step Euler detail cascade:
+ * x_t <- (1 - sigma0) * z_init + sigma0 * eps_gauss (in-place over x holding eps_gauss). */
+static __global__ void fdit_q21_rf_renoise_init_kernel(unsigned long long n, float* x_eps,
+                                                       const float* __restrict__ z_init, float sigma0) {
+    const float w0 = 1.0f - sigma0;
+    const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        x_eps[i] = fmaf(w0, z_init[i], sigma0 * x_eps[i]);
     }
 }
 
@@ -214,6 +278,32 @@ static void launch_gauss(unsigned long long seed, float* buf, unsigned long long
  * identical numeric meaning (-1 ARG .. -6/-9 family); propagate verbatim, clamp positives to INTERNAL. */
 static inline int32_t eng_rc(int32_t rc) { return rc < 0 ? rc : FDIT_QWEN21_PIPE_INTERNAL; }
 
+static bool tokens_have_image_pad(const int32_t* ids, int32_t len) {
+    if (!ids || len <= 0) return false;
+    for (int32_t i = 0; i < len; ++i) {
+        if (ids[i] == FDIT_QWEN3VL_TE_IMAGE_TOKEN_ID) return true;
+    }
+    return false;
+}
+
+static float query_apg_eta() {
+    const char* s = std::getenv("FDIT_Q21_APG_ETA");
+    if (!s || !s[0]) return -1.0f;
+    char* endp = nullptr;
+    const float v = std::strtof(s, &endp);
+    if (endp == s || !(v >= 0.0f && v <= 1.5f)) return -1.0f;
+    return v;
+}
+
+static float query_env_float(const char* name, float lo, float hi, float def_val) {
+    const char* s = std::getenv(name);
+    if (!s || !s[0]) return def_val;
+    char* endp = nullptr;
+    const float v = std::strtof(s, &endp);
+    if (endp == s || !(v >= lo && v <= hi)) return def_val;
+    return v;
+}
+
 static bool valid_cfg(const FditQwen21PipelineConfig* cfg) {
     if (!cfg) return false;
     if (cfg->width <= 0 || (cfg->width % 16) != 0) return false;
@@ -265,6 +355,10 @@ struct PipeGuard {
     float* x_dev = nullptr;                /* [64, h_lat, w_lat] running latent                    */
     float* v_cond_dev = nullptr;           /* [64, h_lat, w_lat] conditional velocity              */
     float* v_uncond_dev = nullptr;         /* [64, h_lat, w_lat] unconditional velocity (CFG only) */
+    float* apg_stats_dev = nullptr;        /* [2] optional APG dot-product scratch                 */
+    float* z_init_dev = nullptr;           /* [64, h_lat, w_lat] optional RF cascade init latent   */
+    float* fresca_ws_dev = nullptr;        /* [64, h_lat, w_lat] optional FreSca DoG scratch       */
+    float* fresca_out_dev = nullptr;       /* [64, h_lat, w_lat] distinct out-of-place FreSca out  */
 
     /* FD-Q21-W5c FunControlNet conditioning resources (all NULL unless ctrl_active). */
     float* ctrl_staging[3] = {nullptr};    /* HtoD staging for host inpaint src / mask / control rgb */
@@ -292,6 +386,10 @@ struct PipeGuard {
         if (x_dev)        { cudaFree(x_dev);        x_dev = nullptr; }
         if (v_cond_dev)   { cudaFree(v_cond_dev);   v_cond_dev = nullptr; }
         if (v_uncond_dev) { cudaFree(v_uncond_dev); v_uncond_dev = nullptr; }
+        if (apg_stats_dev){ cudaFree(apg_stats_dev);apg_stats_dev = nullptr; }
+        if (z_init_dev)    { cudaFree(z_init_dev);    z_init_dev = nullptr; }
+        if (fresca_ws_dev) { cudaFree(fresca_ws_dev); fresca_ws_dev = nullptr; }
+        if (fresca_out_dev){ cudaFree(fresca_out_dev);fresca_out_dev = nullptr; }
         for (int i = 0; i < 3; ++i) {
             if (ctrl_staging[i]) { cudaFree(ctrl_staging[i]); ctrl_staging[i] = nullptr; }
         }
@@ -310,6 +408,10 @@ struct PipeGuard {
 static void fill_vae_cfg(FditQwen21VaeConfig* vcfg, const FditQwen21PipelineConfig* cfg) {
     fdit_qwen21_vae_default_config(vcfg);
     vcfg->tile_size_px = cfg->vae_tile_size_px;      /* 0 = untiled; >0 multiple of 16 (validated) */
+    if (vcfg->tile_size_px >= 256) {
+        /* Use 25% tile overlap (e.g. 192px for 768px tiles -> exact 576px stride, 3 tiles cover 1920px with 0 sliver!) */
+        vcfg->tile_overlap_px = ((vcfg->tile_size_px / 4) / 16) * 16;
+    }
     vcfg->normalize_latents = 1;                     /* QwenImage2.1 64-ch latents_mean/std tables */
     vcfg->output_rgba = (cfg->out_channels == 4) ? 1 : 0;
 }
@@ -329,11 +431,21 @@ struct DenoiseJob {
     int cond_out_len = 0;
     float* uncond_dev = nullptr;   /* NULL when cfg_scale <= 1.001f (no CFG branch) */
     int uncond_out_len = 0;
-    const FditQwen21RefLatent* refs = nullptr; /* NULL when num_refs == 0 */
+    const FditQwen21RefLatent* refs = nullptr;        /* NULL when num_refs == 0 */
     int num_refs = 0;
+    const FditQwen21RefLatent* uncond_refs = nullptr; /* non-NULL when uncond carries vision+ref latents (I2I True-CFG) */
+    int num_uncond_refs = 0;
     float* x_dev = nullptr;
     float* v_cond_dev = nullptr;
     float* v_uncond_dev = nullptr; /* NULL when no CFG branch */
+    float* apg_stats_dev = nullptr;/* [2] optional APG scratch when FDIT_Q21_APG_ETA is set */
+    float apg_eta = -1.0f;
+    const float* z_init_dev = nullptr; /* optional encoded init latent for RF late-step cascade */
+    float denoise = 1.0f;
+    int use_beta_sched = 0;
+    float fresca_s_high = -1.0f;
+    float* fresca_ws_dev = nullptr;
+    float* fresca_out_dev = nullptr;
     FditQwen21BlockHookFn hook_fn = nullptr; /* W5c per-block hook (NULL => text-only step) */
     void* hook_ctx = nullptr;
     cudaStream_t stream = nullptr;
@@ -347,13 +459,31 @@ static int32_t denoise_flowmatch_item(const DenoiseJob& j) {
     launch_gauss(cfg->seed, j.x_dev, j.n_lat, j.stream);
     if (cudaGetLastError() != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
 
-    /* Shifted FlowMatch sigma schedule: t_i = 1 - i/N, sigma_i = shift*t/(1+(shift-1)*t). */
+    /* Shifted FlowMatch sigma schedule (supports Beta(0.5,0.7) PPF + denoise slicing for RF cascade!). */
     float sigmas[101]; /* num_steps <= 100 validated by callers => at most 101 entries */
+    const double den = (j.z_init_dev != nullptr && j.denoise > 0.01f && j.denoise < 0.999f)
+                           ? static_cast<double>(j.denoise)
+                           : 1.0;
     for (int i = 0; i <= cfg->num_steps; ++i) {
-        sigmas[i] = fdit_qwen21_pipeline_sigma_at(i, cfg->num_steps, cfg->shift);
+        if (i == cfg->num_steps) {
+            sigmas[i] = 0.0f;
+        } else {
+            double u = 1.0 - static_cast<double>(i) / static_cast<double>(cfg->num_steps);
+            if (j.use_beta_sched && u < 1.0 && u > 0.0) {
+                const double bp = fdit_beta_ppf_f64(u, 0.5, 0.7);
+                if (std::isfinite(bp)) u = bp;
+            }
+            const double t = den * u;
+            const double sh = static_cast<double>(cfg->shift);
+            sigmas[i] = static_cast<float>((sh * t) / (1.0 + (sh - 1.0) * t));
+        }
     }
-
-    const float* last_txt = nullptr; /* prefix-cache reset tracker (context-switch aware) */
+    if (j.z_init_dev != nullptr && den < 0.999) {
+        const unsigned int rblocks =
+            (unsigned int)std::min<unsigned long long>((j.n_lat + 255ull) / 256ull, 65535ull);
+        fdit_q21_rf_renoise_init_kernel<<<rblocks, 256, 0, j.stream>>>(j.n_lat, j.x_dev, j.z_init_dev, sigmas[0]);
+        if (cudaGetLastError() != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
+    }
 
     for (int i = 0; i < cfg->num_steps; ++i) {
         FditQwen21StepInput in;
@@ -367,8 +497,8 @@ static int32_t denoise_flowmatch_item(const DenoiseJob& j) {
         in.txt_is_bf16 = 0;
         in.refs = j.refs;
         in.num_refs = j.num_refs;
-        in.reset_prefix_cache = (last_txt == j.cond_dev) ? 0 : 1; /* rebuild cache on context switch */
-        last_txt = j.cond_dev;
+        /* Keep cond's heavy ref+prompt prefix KV cache resident across ALL steps 0..N-1! */
+        in.reset_prefix_cache = (i == 0) ? 1 : 0;
         in.use_prefix_cache = cfg->use_prefix_cache;
 
         /* Conditional branch carries the W5c hook (NULL when ctrl inactive => bit-identical
@@ -378,21 +508,46 @@ static int32_t denoise_flowmatch_item(const DenoiseJob& j) {
         if (rc != 0) return eng_rc(rc);
 
         if (cfg->cfg_scale > 1.001f) {
-            /* The unconditional branch is a TEXT-ONLY encode: never splice reference latents or
-             * cond-derived slot indices into it (the next loop iteration rebuilds `in` fresh). */
-            in.refs = nullptr;
-            in.num_refs = 0;
+            /* Official Qwen-Image-2.1 I2I CFG (nodes_qwen.py:176-180): when uncond carries vision spans
+             * + reference_latents, cache BOTH cond+ref (Slot 0) and uncond+ref (Slot 1) in FditQwen21Dit's
+             * 2-slot Prefix-KV Cache! When uncond is text-only (0 refs), run with use_prefix_cache=0. */
+            const bool unc_has_refs = (j.num_uncond_refs > 0 && j.uncond_refs != nullptr);
+            in.refs = unc_has_refs ? j.uncond_refs : nullptr;
+            in.num_refs = unc_has_refs ? j.num_uncond_refs : 0;
             in.txt_bf16_or_f32_dev = j.uncond_dev;
             in.txt_len = j.uncond_out_len;
-            in.reset_prefix_cache = (last_txt == j.uncond_dev) ? 0 : 1;
-            last_txt = j.uncond_dev;
+            in.reset_prefix_cache = 0;
+            in.use_prefix_cache = unc_has_refs ? cfg->use_prefix_cache : 0;
             rc = fdit_qwen21_dit_forward_step_f32(j.dit, &in, j.v_uncond_dev, j.stream);
             if (rc != 0) return eng_rc(rc);
 
             const unsigned int blocks =
                 (unsigned int)std::min<unsigned long long>((j.n_lat + 255ull) / 256ull, 65535ull);
-            fdit_q21_w5b_cfg_combine_kernel<<<blocks, 256, 0, j.stream>>>(j.n_lat, j.v_cond_dev,
-                                                                          j.v_uncond_dev, cfg->cfg_scale);
+            if (j.fresca_s_high > 0.0f && j.fresca_ws_dev != nullptr && j.fresca_out_dev != nullptr) {
+                /* Out-of-place v_out -> d2d copy back to v_cond_dev: zero cross-CTA separable-blur race! */
+                int32_t grc = fdit_guidance_fresca_dog_f32(
+                    j.v_cond_dev, j.v_uncond_dev, j.fresca_out_dev,
+                    64, j.h_lat, j.w_lat, cfg->cfg_scale, 1.0f, j.fresca_s_high,
+                    j.fresca_ws_dev, static_cast<size_t>(j.n_lat) * sizeof(float), j.stream);
+                if (grc != 0) return FDIT_QWEN21_PIPE_INTERNAL;
+                if (cudaMemcpyAsync(j.v_cond_dev, j.fresca_out_dev,
+                                    static_cast<size_t>(j.n_lat) * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, j.stream) != cudaSuccess)
+                    return FDIT_QWEN21_PIPE_ERR_CUDA;
+            } else if (j.apg_eta >= 0.0f && j.apg_stats_dev != nullptr) {
+                if (cudaMemsetAsync(j.apg_stats_dev, 0, 2 * sizeof(float), j.stream) != cudaSuccess)
+                    return FDIT_QWEN21_PIPE_ERR_CUDA;
+                const unsigned int rblocks =
+                    (unsigned int)std::min<unsigned long long>((j.n_lat + 255ull) / 256ull, 1024ull);
+                fdit_q21_apg_dots_kernel<<<rblocks, 256, 0, j.stream>>>(j.n_lat, j.v_cond_dev,
+                                                                        j.v_uncond_dev, j.apg_stats_dev);
+                fdit_q21_apg_apply_kernel<<<blocks, 256, 0, j.stream>>>(j.n_lat, j.v_cond_dev,
+                                                                        j.v_uncond_dev, j.apg_stats_dev,
+                                                                        cfg->cfg_scale, j.apg_eta);
+            } else {
+                fdit_q21_w5b_cfg_combine_kernel<<<blocks, 256, 0, j.stream>>>(j.n_lat, j.v_cond_dev,
+                                                                              j.v_uncond_dev, cfg->cfg_scale);
+            }
             if (cudaGetLastError() != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
         }
 
@@ -488,7 +643,9 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_with_ctrl_f32(
 
     int cond_out_len = 0;
     int uncond_out_len = 0;
-    int ref_slot_idx[4] = {0}; /* TE image_slots[] -> DiT ref splice points (filled in stage 1) */
+    int ref_slot_idx[4] = {0};        /* TE image_slots[] -> DiT ref splice points (filled in stage 1) */
+    int uncond_ref_slot_idx[4] = {0}; /* TE image_slots[] for reference-conditioned uncond branch      */
+    const bool uncond_has_vision = do_cfg && (num_refs > 0) && tokens_have_image_pad(uncond_token_ids_opt, uncond_len);
 
     /* --------------------------------------------------------- Stage 1: TE encode -- */
     {
@@ -528,19 +685,24 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_with_ctrl_f32(
         for (int32_t r = 0; r < num_refs; ++r) ref_slot_idx[r] = meta.image_slots[r];
 
         if (do_cfg) {
-            /* The unconditional branch is a TEXT-ONLY encode: never force reference images into it
-             * (the caller's uncond token list carries no image spans), and size the buffer from
-             * uncond_len — NOT from cond_len. */
+            /* Support BOTH official Qwen-Image-2.1 reference-conditioned uncond (when uncond_token_ids_opt
+             * contains <|image_pad|> spans matching num_refs, per nodes_qwen.py:176-180) AND legacy text-only
+             * uncond (0 vision spans). */
             const int cap_u = uncond_len + 64;
             const size_t cap_u_bytes = (size_t)cap_u * (size_t)FDIT_QWEN3VL_TE_HIDDEN_DIM * sizeof(float);
             if (cudaMalloc(&g.uncond_dev, cap_u_bytes) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_OOM;
             memset(&meta, 0, sizeof(meta));
             rc = fdit_qwen3vl_te_encode_tokens_f32(g.te, uncond_token_ids_opt, uncond_len,
-                                                   nullptr, 0,
+                                                   uncond_has_vision ? te_refs : nullptr,
+                                                   uncond_has_vision ? num_refs : 0,
                                                    g.uncond_dev, cap_u, &meta, stream);
             if (rc != 0) return eng_rc(rc);
             uncond_out_len = meta.out_seq_len;
             if (uncond_out_len <= 0 || uncond_out_len > cap_u) return FDIT_QWEN21_PIPE_INTERNAL;
+            if (uncond_has_vision) {
+                if (meta.num_image_slots != num_refs) return FDIT_QWEN21_PIPE_ERR_FORMAT;
+                for (int32_t r = 0; r < num_refs; ++r) uncond_ref_slot_idx[r] = meta.image_slots[r];
+            }
         }
 
         /* Settle the stream before releasing TE-owned buffers that the encode kernels may still read. */
@@ -553,10 +715,15 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_with_ctrl_f32(
 
     /* ------------------------------------------------- Stage 2: ref latent encode -- */
     FditQwen21RefLatent ref_arr[4];
-    if (num_refs > 0 || ctrl_active) {
+    FditQwen21RefLatent uncond_ref_arr[4];
+    const char* init_raw_path = std::getenv("FDIT_Q21_INIT_RAW_F32");
+    const float q21_denoise = query_env_float("FDIT_Q21_DENOISE", 0.02f, 1.0f, 1.0f);
+    const bool want_init_lat = (init_raw_path && init_raw_path[0] && q21_denoise < 0.999f);
+    if (num_refs > 0 || ctrl_active || want_init_lat) {
         const auto t_stage = Clock::now();
         FditQwen21VaeConfig vcfg;
         fill_vae_cfg(&vcfg, cfg);
+        vcfg.tile_size_px = 0; /* Stage 2 ENCODE is <2.2 GB untiled -> zero encoder tile borders in ref/init latents! */
         int32_t rc = fdit_qwen21_vae_load(paths->vae_path, &vcfg, &g.vae);
         if (rc != 0) return eng_rc(rc);
 
@@ -598,6 +765,38 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_with_ctrl_f32(
             ref_arr[r].h_lat = rh;
             ref_arr[r].w_lat = rw;
             ref_arr[r].slot_idx = ref_slot_idx[r]; /* TE-recorded splice point inside the text stream */
+
+            uncond_ref_arr[r].latent_64chw_dev = lat;
+            uncond_ref_arr[r].h_lat = rh;
+            uncond_ref_arr[r].w_lat = rw;
+            uncond_ref_arr[r].slot_idx = uncond_ref_slot_idx[r];
+        }
+
+        if (want_init_lat) {
+            const size_t init_floats = (size_t)cfg->width * (size_t)cfg->height * 3u;
+            std::vector<float> h_init(init_floats);
+            FILE* fp = std::fopen(init_raw_path, "rb");
+            if (!fp || std::fread(h_init.data(), sizeof(float), init_floats, fp) != init_floats) {
+                if (fp) std::fclose(fp);
+                return FDIT_QWEN21_PIPE_ERR_IO;
+            }
+            std::fclose(fp);
+            float* d_init_rgb = nullptr;
+            if (cudaMalloc(&d_init_rgb, init_floats * sizeof(float)) != cudaSuccess)
+                return FDIT_QWEN21_PIPE_ERR_OOM;
+            if (cudaMemcpy(d_init_rgb, h_init.data(), init_floats * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(d_init_rgb);
+                return FDIT_QWEN21_PIPE_ERR_CUDA;
+            }
+            if (cudaMalloc(&g.z_init_dev, n_lat * sizeof(float)) != cudaSuccess) {
+                cudaFree(d_init_rgb);
+                return FDIT_QWEN21_PIPE_ERR_OOM;
+            }
+            launch_poison(g.z_init_dev, n_lat, stream);
+            int32_t irc = fdit_qwen21_vae_encode_f32(g.vae, d_init_rgb, cfg->width, cfg->height, 3, g.z_init_dev, stream);
+            cudaStreamSynchronize(stream);
+            cudaFree(d_init_rgb);
+            if (irc != 0) return eng_rc(irc);
         }
 
         /* ---- FD-Q21-W5c: build the live 129-ch FunControlNet conditioning while VAE resident ---- */
@@ -799,6 +998,16 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_with_ctrl_f32(
             hook_ctx_arg = &w5c_args;
         }
 
+        const float apg_eta = do_cfg ? query_apg_eta() : -1.0f;
+        const float fresca_shigh = do_cfg ? query_env_float("FDIT_Q21_FRESCA_SHIGH", 0.5f, 3.0f, -1.0f) : -1.0f;
+        const int use_beta_sched = (std::getenv("FDIT_Q21_SCHED_BETA") && std::getenv("FDIT_Q21_SCHED_BETA")[0] == '1') ? 1 : 0;
+        if (fresca_shigh > 0.0f) {
+            if (cudaMalloc(&g.fresca_ws_dev, lat_bytes) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_OOM;
+            if (cudaMalloc(&g.fresca_out_dev, lat_bytes) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_OOM;
+        } else if (apg_eta >= 0.0f && cudaMalloc(&g.apg_stats_dev, 2 * sizeof(float)) != cudaSuccess) {
+            return FDIT_QWEN21_PIPE_ERR_OOM;
+        }
+
         /* FD-Q21-W7: ONE shared denoise loop for single AND batch runs (zero code divergence =>
          * a batch item is bit-identical to its standalone run by construction). */
         DenoiseJob job{};
@@ -813,9 +1022,19 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_with_ctrl_f32(
         job.uncond_out_len = uncond_out_len;
         job.refs = (num_refs > 0) ? ref_arr : nullptr;
         job.num_refs = num_refs;
+        job.uncond_refs = uncond_has_vision ? uncond_ref_arr : nullptr;
+        job.num_uncond_refs = uncond_has_vision ? num_refs : 0;
         job.x_dev = g.x_dev;
         job.v_cond_dev = g.v_cond_dev;
         job.v_uncond_dev = g.v_uncond_dev;
+        job.apg_stats_dev = g.apg_stats_dev;
+        job.apg_eta = apg_eta;
+        job.z_init_dev = g.z_init_dev;
+        job.denoise = q21_denoise;
+        job.use_beta_sched = use_beta_sched;
+        job.fresca_s_high = fresca_shigh;
+        job.fresca_ws_dev = g.fresca_ws_dev;
+        job.fresca_out_dev = g.fresca_out_dev;
         job.hook_fn = hook_fn_arg;
         job.hook_ctx = hook_ctx_arg;
         job.stream = stream;
@@ -836,7 +1055,10 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_with_ctrl_f32(
             if (g.c_state_dev)      { cudaFree(g.c_state_dev);      g.c_state_dev = nullptr; }
         }
 
-        /* Free the DiT NOW — its ~7.3 GiB must be released before stage 4 reloads the VAE. */
+        /* Free the DiT + temporary RF cascade scratch NOW before stage 4 reloads the VAE. */
+        if (g.z_init_dev)     { cudaFree(g.z_init_dev);     g.z_init_dev = nullptr; }
+        if (g.fresca_ws_dev)  { cudaFree(g.fresca_ws_dev);  g.fresca_ws_dev = nullptr; }
+        if (g.fresca_out_dev) { cudaFree(g.fresca_out_dev); g.fresca_out_dev = nullptr; }
         fdit_qwen21_dit_free(g.dit);
         g.dit = nullptr;
         std::printf("[fdit-q21-w5b] stage3 denoise: %.2f ms (%d steps%s)\n", ms_since(t_stage), cfg->num_steps,
@@ -931,7 +1153,9 @@ struct BatchItemState {
     int cond_out_len = 0;
     std::vector<float> uncond_host;       /* empty when !do_cfg */
     int uncond_out_len = 0;
-    int ref_slot_idx[4] = {0, 0, 0, 0};   /* TE image_slots[] -> DiT ref splice points */
+    int ref_slot_idx[4] = {0, 0, 0, 0};        /* TE image_slots[] -> DiT ref splice points */
+    int uncond_ref_slot_idx[4] = {0, 0, 0, 0}; /* TE image_slots[] for uncond+vision branch */
+    bool uncond_has_vision = false;
     /* Stage 2 outputs (host compact latents): */
     int ref_rh[4] = {0, 0, 0, 0};
     int ref_rw[4] = {0, 0, 0, 0};
@@ -1074,16 +1298,22 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_batch_f32(
             g.release(cond_dev);   /* device copy is transient: stage 3 re-uploads from host */
 
             if (s.do_cfg) {
-                /* TEXT-ONLY unconditional encode sized from uncond_len — NOT from cond_len. */
+                s.uncond_has_vision = (it.num_refs > 0) && tokens_have_image_pad(it.uncond_token_ids_opt, it.uncond_len);
                 const int cap_u = it.uncond_len + 64;
                 float* uncond_dev = g.alloc((size_t)cap_u * (size_t)FDIT_QWEN3VL_TE_HIDDEN_DIM * sizeof(float));
                 if (!uncond_dev) return FDIT_QWEN21_PIPE_ERR_OOM;
                 memset(&meta, 0, sizeof(meta));
                 rc = fdit_qwen3vl_te_encode_tokens_f32(g.te, it.uncond_token_ids_opt, it.uncond_len,
-                                                       nullptr, 0, uncond_dev, cap_u, &meta, stream);
+                                                       s.uncond_has_vision ? te_refs : nullptr,
+                                                       s.uncond_has_vision ? it.num_refs : 0,
+                                                       uncond_dev, cap_u, &meta, stream);
                 if (rc != 0) return eng_rc(rc);
                 s.uncond_out_len = meta.out_seq_len;
                 if (s.uncond_out_len <= 0 || s.uncond_out_len > cap_u) return FDIT_QWEN21_PIPE_INTERNAL;
+                if (s.uncond_has_vision) {
+                    if (meta.num_image_slots != it.num_refs) return FDIT_QWEN21_PIPE_ERR_FORMAT;
+                    for (int32_t r = 0; r < it.num_refs; ++r) s.uncond_ref_slot_idx[r] = meta.image_slots[r];
+                }
                 if (cudaStreamSynchronize(stream) != cudaSuccess) return FDIT_QWEN21_PIPE_ERR_CUDA;
                 if (!download_floats(s.uncond_host, uncond_dev,
                                      (size_t)s.uncond_out_len * (size_t)FDIT_QWEN3VL_TE_HIDDEN_DIM))
@@ -1340,6 +1570,7 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_batch_f32(
                 if (s.do_cfg && !upload_floats(g, s.uncond_host, &uncond_dev)) return FDIT_QWEN21_PIPE_ERR_OOM;
 
                 FditQwen21RefLatent ref_arr[4];
+                FditQwen21RefLatent uncond_ref_arr[4];
                 float* ref_lat_dev[4] = {nullptr, nullptr, nullptr, nullptr};
                 for (int32_t r = 0; r < it.num_refs; ++r) {
                     float* rl = nullptr;
@@ -1349,6 +1580,11 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_batch_f32(
                     ref_arr[r].h_lat = s.ref_rh[r];
                     ref_arr[r].w_lat = s.ref_rw[r];
                     ref_arr[r].slot_idx = s.ref_slot_idx[r]; /* TE-recorded splice point */
+
+                    uncond_ref_arr[r].latent_64chw_dev = rl;
+                    uncond_ref_arr[r].h_lat = s.ref_rh[r];
+                    uncond_ref_arr[r].w_lat = s.ref_rw[r];
+                    uncond_ref_arr[r].slot_idx = s.uncond_ref_slot_idx[r];
                 }
 
                 /* Allocate + poison (hygiene #3) the running latent and velocity buffers. */
@@ -1416,6 +1652,10 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_batch_f32(
                     hook_ctx_arg = &w5c_args;   /* lives until end of this item iteration */
                 }
 
+                const float apg_eta = s.do_cfg ? query_apg_eta() : -1.0f;
+                float* apg_stats_dev = (apg_eta >= 0.0f) ? g.alloc(2 * sizeof(float)) : nullptr;
+                if (apg_eta >= 0.0f && !apg_stats_dev) return FDIT_QWEN21_PIPE_ERR_OOM;
+
                 /* THE shared denoise loop — bit-identical to standalone by construction. */
                 DenoiseJob job{};
                 job.dit = g.dit;
@@ -1429,9 +1669,13 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_batch_f32(
                 job.uncond_out_len = s.uncond_out_len;
                 job.refs = (it.num_refs > 0) ? ref_arr : nullptr;
                 job.num_refs = it.num_refs;
+                job.uncond_refs = s.uncond_has_vision ? uncond_ref_arr : nullptr;
+                job.num_uncond_refs = s.uncond_has_vision ? it.num_refs : 0;
                 job.x_dev = x_dev;
                 job.v_cond_dev = v_cond_dev;
                 job.v_uncond_dev = v_uncond_dev;
+                job.apg_stats_dev = apg_stats_dev;
+                job.apg_eta = apg_eta;
                 job.hook_fn = hook_fn_arg;
                 job.hook_ctx = hook_ctx_arg;
                 job.stream = stream;
@@ -1449,7 +1693,7 @@ extern "C" FDIT_API int32_t fdit_qwen21_pipeline_run_batch_f32(
                  * cached across equal-parameter items; released after the last group below). */
                 g.release(cond_dev); g.release(uncond_dev);
                 for (int32_t r = 0; r < it.num_refs; ++r) g.release(ref_lat_dev[r]);
-                g.release(x_dev); g.release(v_cond_dev); g.release(v_uncond_dev);
+                g.release(x_dev); g.release(v_cond_dev); g.release(v_uncond_dev); g.release(apg_stats_dev);
                 g.release(ctrl_chw_dev); g.release(ctrl_tok_dev); g.release(ctrl_cstate_dev);
 
                 std::printf("[fdit-q21-w7] stage3 item %d/%d denoised: %d steps%s\n", k + 1, num_items,

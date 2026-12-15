@@ -161,28 +161,32 @@ fn skin_blotch_v8_parses_all_flags() {
 
 #[test]
 fn skin_blotch_v8_rejects_bad_preset_and_opacity() {
-    assert!(parse(&[
-        "ferrite",
-        "skin-blotch-v8",
-        "--input",
-        "in.png",
-        "--out",
-        "out.png",
-        "--preset",
-        "bogus",
-    ])
-    .is_err());
-    assert!(parse(&[
-        "ferrite",
-        "skin-blotch-v8",
-        "--input",
-        "in.png",
-        "--out",
-        "out.png",
-        "--opacity",
-        "abc",
-    ])
-    .is_err());
+    assert!(
+        parse(&[
+            "ferrite",
+            "skin-blotch-v8",
+            "--input",
+            "in.png",
+            "--out",
+            "out.png",
+            "--preset",
+            "bogus",
+        ])
+        .is_err()
+    );
+    assert!(
+        parse(&[
+            "ferrite",
+            "skin-blotch-v8",
+            "--input",
+            "in.png",
+            "--out",
+            "out.png",
+            "--opacity",
+            "abc",
+        ])
+        .is_err()
+    );
     // Required flags are enforced by clap.
     assert!(parse(&["ferrite", "skin-blotch-v8", "--out", "out.png"]).is_err());
     assert!(parse(&["ferrite", "skin-blotch-v8", "--input", "in.png"]).is_err());
@@ -260,19 +264,21 @@ fn roi_chain_lock_parses_shapes_and_flags() {
 
 #[test]
 fn roi_chain_lock_rejects_bad_threshold() {
-    assert!(parse(&[
-        "ferrite",
-        "roi-chain-lock",
-        "--composited",
-        "comp.png",
-        "--orig",
-        "orig.png",
-        "--out",
-        "out.png",
-        "--chain-threshold",
-        "nope",
-    ])
-    .is_err());
+    assert!(
+        parse(&[
+            "ferrite",
+            "roi-chain-lock",
+            "--composited",
+            "comp.png",
+            "--orig",
+            "orig.png",
+            "--out",
+            "out.png",
+            "--chain-threshold",
+            "nope",
+        ])
+        .is_err()
+    );
     // Required flags are enforced by clap.
     assert!(parse(&["ferrite", "roi-chain-lock", "--orig", "o.png"]).is_err());
 }
@@ -284,11 +290,21 @@ fn roi_chain_lock_rejects_bad_threshold() {
 #[test]
 fn parse_shapes_valid_specs() {
     let rects = vec![String::from("10,20,100,200"), String::from("1,2,3,4,8")];
-    let ellipses = vec![String::from("50,60,30,20,0.5"), String::from("7,8,9,10,1.5,4")];
+    let ellipses = vec![
+        String::from("50,60,30,20,0.5"),
+        String::from("7,8,9,10,1.5,4"),
+    ];
     let shapes = local::parse_protected_shapes(&rects, &ellipses, false).expect("valid shapes");
     assert_eq!(shapes.len(), 4);
     match shapes[0] {
-        ferrite_studio_core::ProtectedShape::Rect { x0, y0, x1, y1, feather_px, normalized } => {
+        ferrite_studio_core::ProtectedShape::Rect {
+            x0,
+            y0,
+            x1,
+            y1,
+            feather_px,
+            normalized,
+        } => {
             assert_eq!((x0, y0, x1, y1), (10.0, 20.0, 100.0, 200.0));
             assert_eq!(feather_px, 0.0); // default when the 5th field is absent
             assert!(!normalized);
@@ -302,7 +318,15 @@ fn parse_shapes_valid_specs() {
         other => panic!("expected Rect, got {other:?}"),
     }
     match shapes[2] {
-        ferrite_studio_core::ProtectedShape::RotatedEllipse { cx, cy, rx, ry, angle_rad, feather_px, normalized } => {
+        ferrite_studio_core::ProtectedShape::RotatedEllipse {
+            cx,
+            cy,
+            rx,
+            ry,
+            angle_rad,
+            feather_px,
+            normalized,
+        } => {
             assert_eq!((cx, cy), (50.0, 60.0));
             assert_eq!((rx, ry), (30.0, 20.0));
             assert_eq!(angle_rad, 0.5);

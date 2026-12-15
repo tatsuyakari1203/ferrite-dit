@@ -1,4 +1,4 @@
-# Wave FD-S3: One-Click Windows Ferrite Studio Installer Build Script.
+﻿# Wave FD-S3: One-Click Windows Ferrite Studio Installer Build Script.
 # Builds the native Windows Studio end-to-end:
 #   1) ferrite_dit.dll via scripts/build_windows.ps1 (triple-arch sm_86;89;120 by default)
 #   2) stages ferrite_dit.dll into studio\src-tauri\resources\ AND studio\src-tauri\target\release\
@@ -107,10 +107,17 @@ try {
 # ---------------------------------------------------------------------------
 Write-Host "`n--- Tauri bundle build (cargo tauri build --bundles $Bundles) ---"
 Push-Location $SrcTauriDir
+$OverlayPath = Join-Path $SrcTauriDir "tauri.cuda.conf.json"
 try {
-    cargo tauri build --bundles $Bundles.Split(",")
+    if (Test-Path (Join-Path $ResourcesDir $DllName)) {
+        '{"bundle":{"resources":["resources/ferrite_dit.dll"]}}' | Set-Content -Path $OverlayPath -Encoding utf8
+        cargo tauri build --bundles $Bundles --config $OverlayPath
+    } else {
+        cargo tauri build --bundles $Bundles
+    }
     if ($LASTEXITCODE -ne 0) { throw "cargo tauri build failed with exit code $LASTEXITCODE" }
 } finally {
+    Remove-Item -Path $OverlayPath -ErrorAction SilentlyContinue
     Pop-Location
 }
 

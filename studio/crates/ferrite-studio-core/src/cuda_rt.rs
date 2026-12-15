@@ -124,10 +124,22 @@ impl CudaRuntime {
     /// 4. loader-resolved bare names (`libcudart.so.13`, `.12`, plain; on Windows `cudart64_*.dll`).
     pub fn candidates(explicit_dir: Option<&Path>) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        if let Ok(root) = std::env::var("FDIT_CUDA_ROOT")
-            && !root.is_empty()
-        {
-            out.push(PathBuf::from(root).join("lib64").join("libcudart.so"));
+        for env_key in ["FDIT_CUDA_ROOT", "CUDA_PATH", "CUDA_HOME"] {
+            if let Ok(root) = std::env::var(env_key)
+                && !root.is_empty()
+            {
+                let rp = PathBuf::from(&root);
+                out.push(rp.join("lib64").join("libcudart.so"));
+                #[cfg(windows)]
+                {
+                    for sub in ["bin\\x64", "bin"] {
+                        let bp = rp.join(sub);
+                        out.push(bp.join("cudart64_13.dll"));
+                        out.push(bp.join("cudart64_12.dll"));
+                        out.push(bp.join("cudart64_110.dll"));
+                    }
+                }
+            }
         }
         if let Some(dir) = explicit_dir {
             out.push(dir.join("libcudart.so"));

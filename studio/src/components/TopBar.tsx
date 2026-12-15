@@ -148,7 +148,11 @@ export function TopBar({
             onChange={(e) => {
               const found = RESOLUTION_PRESETS.find((p) => p.id === e.target.value);
               if (found) {
-                const useDype = recipe.model === 'minimax-h3' ? false : found.enableDype;
+                const isFlux3Native =
+                  (recipe.model === 'flux3' || recipe.model.includes('flux3')) &&
+                  Math.max(found.width, found.height) <= 2560;
+                const useDype =
+                  recipe.model === 'minimax-h3' || isFlux3Native ? false : found.enableDype;
                 onResolutionChange(found.width, found.height, useDype);
               }
             }}

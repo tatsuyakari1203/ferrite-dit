@@ -151,6 +151,10 @@ pub enum SamplerKind {
     HeunPp,
     #[serde(rename = "res_3s")]
     Res3s,
+    /// Wave FD-W34: 1-NFE/step damped 2nd-order Adams-Bashforth multistep (`FDIT_IDO46_SAMPLER_AB2`
+    /// on Ideogram 4.6; maps to 2nd-order `FDIT_SAMPLER_DPMPP_2M` on FLUX.2/3).
+    #[serde(rename = "ab2")]
+    Ab2,
 }
 
 impl SamplerKind {
@@ -161,7 +165,7 @@ impl SamplerKind {
             Self::Res2s => FDIT_SAMPLER_RES_2S,
             Self::ErSde => FDIT_SAMPLER_ER_SDE,
             Self::GradEst => FDIT_SAMPLER_GRAD_EST,
-            Self::Dpmpp2m => FDIT_SAMPLER_DPMPP_2M,
+            Self::Dpmpp2m | Self::Ab2 => FDIT_SAMPLER_DPMPP_2M,
             Self::HeunPp => FDIT_SAMPLER_HEUN_PP,
             Self::Res3s => FDIT_SAMPLER_RES_3S,
         }

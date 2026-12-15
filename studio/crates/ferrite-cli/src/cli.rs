@@ -218,6 +218,8 @@ pub enum SamplerArg {
     Res2m,
     #[value(name = "er_sde")]
     ErSde,
+    #[value(name = "grad_est")]
+    GradEst,
     #[value(name = "dpmpp2m")]
     Dpmpp2m,
     /// Wave FD-W6b: 2 NFE/step predictor-corrector Heun++ sampler.
@@ -226,6 +228,9 @@ pub enum SamplerArg {
     /// Wave FD-W6b: 1 NFE/step exponential-integrator RES-3S sampler.
     #[value(name = "res_3s")]
     Res3s,
+    /// Wave FD-W34: 1-NFE/step damped 2nd-order Adams-Bashforth multistep (Ideogram 4.6 AB2).
+    #[value(name = "ab2")]
+    Ab2,
 }
 
 impl SamplerArg {
@@ -235,9 +240,11 @@ impl SamplerArg {
             Self::Res2s => "res_2s",
             Self::Res2m => "res_2m",
             Self::ErSde => "er_sde",
+            Self::GradEst => "grad_est",
             Self::Dpmpp2m => "dpmpp_2m",
             Self::HeunPp => "heun_pp",
             Self::Res3s => "res_3s",
+            Self::Ab2 => "ab2",
         }
     }
 }

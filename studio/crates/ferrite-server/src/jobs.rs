@@ -517,11 +517,22 @@ fn execute_job(
         } => {
             // Resolve uploaded-asset SHA keys to real on-disk paths the pipeline can read.
             let mut recipe = recipe.clone();
+            if !ref_asset_sha256s.is_empty() {
+                // Drop browser-only placeholder filenames whose bytes were uploaded via `ref_asset_sha256s`.
+                recipe
+                    .refs
+                    .retain(|r| std::path::Path::new(&r.path).exists());
+            }
             for sha in ref_asset_sha256s {
                 push_asset_ref(&mut recipe, assets, sha, None)?;
             }
             if let Some(sha) = mask_asset_sha256 {
-                push_asset_ref(&mut recipe, assets, sha, Some("mask"))?;
+                let Some(mask_path) = assets.path_of(sha) else {
+                    return Err(ServiceError::InvalidRequest(format!(
+                        "unknown asset sha256: {sha}"
+                    )));
+                };
+                recipe.mask_path = Some(mask_path.to_string_lossy().into_owned());
             }
             let cancel = Arc::clone(&job.cancel);
             let tx = events_tx.clone();

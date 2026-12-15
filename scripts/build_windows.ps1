@@ -11,14 +11,10 @@ param(
     [string]$Config = "Release",
     [string]$Generator = "",
     [string]$CudaVersion = "",
-    # Verified exact FDIT_API export count from libferrite_dit.so (nm -g --defined-only,
-    # TOTAL_T == FDIT_T == 402 after wiring Wave-19..24 + FD-Q21 W1..W7 engines + Wave FD-W25e
-    # fdit_skin_blotch_v8_* (2) and fdit_roi_chain_lock_* / fdit_roi_protect_mask_f32 (3) plus
-    # Wave FD-W25g fdit_lens_match_default_config / fdit_lens_match_apply_rgb_f32 (2) and
-    # Wave FD-W31f fdit_u8_to_f32_div255 / fdit_f32_to_u8_rint_clip / fdit_u8_mask_gt0_to_f32 (3),
-    # Wave FD-W33a fdit_qwen3vl_te_encode_multilayer_f32 (1), Wave FD-W33b the 12 fdit_ideogram46_*
-    # exports, and Wave FD-W33c fdit_flux2_vae_decode_raw32_hann_rgb8 (1); 0 leaked globals).
-    [int]$ExpectedExports = 402
+    # Verified exact FDIT_API export count from libferrite_dit.so / ferrite_dit.dll (408 exports:
+    # 402 from Wave FD-W33c + 3 Wave FD-W34 Ideogram 4.6 v2/ex exports + 3 Wave FD-W35 26MP
+    # 3D-NTSS Relight exports; 0 leaked globals).
+    [int]$ExpectedExports = 408
 )
 
 $ErrorActionPreference = "Stop"
@@ -92,7 +88,12 @@ if ($CudaVersion) {
 
 if ($selectedCudaDir) {
     $env:CUDA_PATH = $selectedCudaDir
-    $env:PATH = "$(Join-Path $selectedCudaDir 'bin');$env:PATH"
+    $binX64 = Join-Path $selectedCudaDir 'bin\x64'
+    if (Test-Path $binX64) {
+        $env:PATH = "$binX64;$(Join-Path $selectedCudaDir 'bin');$env:PATH"
+    } else {
+        $env:PATH = "$(Join-Path $selectedCudaDir 'bin');$env:PATH"
+    }
     Write-Host "Using CUDA Toolkit v${selectedCudaVer} at ${selectedCudaDir}"
 }
 

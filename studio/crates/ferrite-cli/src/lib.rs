@@ -503,15 +503,14 @@ fn push_local_refs(recipe: &mut Value, refs: &[PathBuf], mask: Option<&Path>) {
     if refs.is_empty() && mask.is_none() {
         return;
     }
-    let mut entries = Vec::new();
-    for p in refs {
-        entries.push(local_ref_entry(p, "input"));
-    }
-    if let Some(m) = mask {
-        entries.push(local_ref_entry(m, "mask"));
-    }
     if let Some(obj) = recipe.as_object_mut() {
-        obj.insert("refs".to_string(), json!(entries));
+        if !refs.is_empty() {
+            let entries: Vec<Value> = refs.iter().map(|p| local_ref_entry(p, "input")).collect();
+            obj.insert("refs".to_string(), json!(entries));
+        }
+        if let Some(m) = mask {
+            obj.insert("mask_path".to_string(), json!(m.display().to_string()));
+        }
     }
 }
 

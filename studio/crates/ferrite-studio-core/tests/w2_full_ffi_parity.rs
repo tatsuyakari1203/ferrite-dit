@@ -1,7 +1,7 @@
 //! Stage B Wave 2A full C ABI parity gate for `ferrite-studio-core::ffi`.
 //!
 //! (a) Scans every `cuda/include/*.h` for `FDIT_API ... (fdit_...)(` declarations and asserts
-//!     100% (402/402, 0 missing) appear verbatim in `src/ffi.rs`.
+//!     100% (408/408, 0 missing) appear verbatim in `src/ffi.rs`.
 //! (b) Verifies `#[repr(C)]` size/align/offset layout rules for every newly added C ABI struct.
 //! (c) Verifies offline default configs, graceful `FfiError` behavior, and `EngineCapabilities`
 //!     serialization (including `#[serde(default)]` back-compat for the four new flags).
@@ -89,13 +89,13 @@ fn all_388_fdit_api_exports_are_bound_in_ffi_rs() {
         }
     }
     assert_eq!(
-        total, 402,
-        "expected exactly 402 FDIT_API fdit_* declarations across headers"
+        total, 408,
+        "expected exactly 408 FDIT_API fdit_* declarations across headers"
     );
     assert!(missing.is_empty(), "unbound symbols: {missing:?}");
 }
 
-/// FD-Q21-W7: every one of the 402 header-declared `FDIT_API` symbols must ALSO resolve live
+/// FD-Q21-W7 / FD-W35: every one of the 408 header-declared `FDIT_API` symbols must ALSO resolve live
 /// against the built `libferrite_dit.so` (skips cleanly when the shared library is absent at
 /// every candidate path, e.g. on CI without a CUDA build).
 #[test]
@@ -113,17 +113,14 @@ fn all_388_fdit_api_exports_resolve_live_against_shared_library() {
     }
     assert_eq!(
         names.len(),
-        402,
-        "header scan must find exactly 402 exports"
+        408,
+        "header scan must find exactly 408 exports"
     );
 
     let candidates = [
         std::env::var_os("FERRITE_DIT_LIB").map(PathBuf::from),
         std::env::var_os("FDIT_DIT_SO").map(PathBuf::from),
-        Some(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../build/libferrite_dit.so"),
-        ),
+        Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../build/libferrite_dit.so")),
     ];
     let so = candidates.into_iter().flatten().find(|p| p.exists());
     let Some(so) = so else {
@@ -1043,14 +1040,20 @@ fn wave_w33c_ideogram46_symbols_bound_exactly_once() {
             duplicated.push(format!("{name} x{hits}"));
         }
     }
-    assert!(missing.is_empty(), "unbound Wave FD-W33c symbols: {missing:?}");
-    assert!(duplicated.is_empty(), "duplicate Wave FD-W33c bindings: {duplicated:?}");
+    assert!(
+        missing.is_empty(),
+        "unbound Wave FD-W33c symbols: {missing:?}"
+    );
+    assert!(
+        duplicated.is_empty(),
+        "duplicate Wave FD-W33c bindings: {duplicated:?}"
+    );
 
     // Header-parsed parity checklist: all symbols are declared behind FDIT_API markers.
-    let ido_header =
-        fs::read_to_string(include_dir().join("fdit_ideogram46.h")).expect("read fdit_ideogram46.h");
-    let q3vl_header =
-        fs::read_to_string(include_dir().join("fdit_qwen3vl_te.h")).expect("read fdit_qwen3vl_te.h");
+    let ido_header = fs::read_to_string(include_dir().join("fdit_ideogram46.h"))
+        .expect("read fdit_ideogram46.h");
+    let q3vl_header = fs::read_to_string(include_dir().join("fdit_qwen3vl_te.h"))
+        .expect("read fdit_qwen3vl_te.h");
     let api_header = fs::read_to_string(include_dir().join("ferrite_dit_api.h"))
         .expect("read ferrite_dit_api.h");
     let declared_ido: Vec<String> = fdit_api_names(&ido_header);
@@ -1080,4 +1083,56 @@ fn wave_w33c_ideogram46_symbols_bound_exactly_once() {
     assert_eq!(offset_of!(FditIdeogram46Stats, scratch_vram_bytes), 40);
     assert_eq!(offset_of!(FditIdeogram46Stats, num_layers), 48);
     assert_eq!(offset_of!(FditIdeogram46Stats, is_loaded), 76);
+}
+
+#[test]
+fn wave_w35_ideogram46_ex_and_ntss_relight_symbols_bound_exactly_once() {
+    // Wave FD-W34/W35: the 6 newly landed exports (+3 Ideogram 4.6 v2/ex, +3 3D-NTSS Relight)
+    // must each appear verbatim once in src/ffi.rs and match their C ABI headers.
+    let src = ffi_source();
+    let expected = [
+        "fdit_ideogram46_set_conditioning_v2",
+        "fdit_ideogram46_sample_ex_f32",
+        "fdit_ideogram46_snapback_ex_rgb8",
+        "fdit_ntss_relight_default_config",
+        "fdit_ntss_relight_workspace_bytes",
+        "fdit_ntss_relight_26mp_f32",
+    ];
+    for name in expected {
+        let needle = format!("b\"{name}\\0\"");
+        let hits = src.matches(&needle).count();
+        assert_eq!(hits, 1, "'{name}' bound {hits} times (expected exactly 1)");
+    }
+
+    let ido_header = fs::read_to_string(include_dir().join("fdit_ideogram46.h"))
+        .expect("read fdit_ideogram46.h");
+    let ntss_header = fs::read_to_string(include_dir().join("fdit_ntss_relight.h"))
+        .expect("read fdit_ntss_relight.h");
+    let declared_ido = fdit_api_names(&ido_header);
+    let declared_ntss = fdit_api_names(&ntss_header);
+    for name in expected {
+        assert!(
+            declared_ido.iter().any(|d| d == name) || declared_ntss.iter().any(|d| d == name),
+            "'{name}' missing from FDIT_API header checklist"
+        );
+    }
+
+    assert_eq!(FDIT_IDO46_SAMPLER_AUTO, -1);
+    assert_eq!(FDIT_IDO46_SAMPLER_EULER, 0);
+    assert_eq!(FDIT_IDO46_SAMPLER_AB2, 1);
+
+    assert_eq!(size_of::<FditNtssRelightConfig>(), 48);
+    assert_eq!(align_of::<FditNtssRelightConfig>(), 4);
+    assert_eq!(offset_of!(FditNtssRelightConfig, pore_radius_px), 0);
+    assert_eq!(offset_of!(FditNtssRelightConfig, irrad_radius_px), 4);
+    assert_eq!(offset_of!(FditNtssRelightConfig, irrad_eps), 8);
+    assert_eq!(offset_of!(FditNtssRelightConfig, ratio_min), 12);
+    assert_eq!(offset_of!(FditNtssRelightConfig, ratio_max), 16);
+    assert_eq!(offset_of!(FditNtssRelightConfig, dark_veil_veto), 20);
+    assert_eq!(offset_of!(FditNtssRelightConfig, rim_boost), 24);
+    assert_eq!(offset_of!(FditNtssRelightConfig, sss_strength), 28);
+    assert_eq!(offset_of!(FditNtssRelightConfig, hf_min_gain), 32);
+    assert_eq!(offset_of!(FditNtssRelightConfig, hf_max_gain), 36);
+    assert_eq!(offset_of!(FditNtssRelightConfig, input_is_linear), 40);
+    assert_eq!(offset_of!(FditNtssRelightConfig, output_is_linear), 44);
 }

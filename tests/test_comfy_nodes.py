@@ -753,6 +753,24 @@ class ComfyNodeSuiteTest(unittest.TestCase):
         self.assertEqual(types, [cm.c_float, cm.c_float, cm.c_float, cm.c_float, cm.c_int32,
                                  cm.c_float, cm.c_float, cm.c_int32, cm.c_int32, cm.c_int32])
 
+    def test_seedvr2_ideogram46_and_ntss_relight_ctypes_structs_match_c_headers(self):
+        import ctypes as cm
+        from src import fdit_cuda_ext as fext
+
+        SvrP = fnodes._fdit_seedvr2_params_type()
+        # Anti-regression law: hybrid_resident_blocks MUST be at field 7 (offset 32), total 64 B!
+        self.assertEqual(cm.sizeof(SvrP), 64)
+        self.assertEqual(SvrP.hybrid_resident_blocks.offset, 32)
+        self.assertEqual(SvrP.attn_chunk_tokens.offset, 60)
+
+        self.assertEqual(cm.sizeof(fext.FditSeedVr2UpscaleParams), 64)
+        self.assertEqual(fext.FditSeedVr2UpscaleParams.hybrid_resident_blocks.offset, 32)
+        self.assertEqual(cm.sizeof(fext.FditSeedVr2UpscaleStats), 136)
+        self.assertEqual(cm.sizeof(fext.FditIdeogram46Config), 32)
+        self.assertEqual(cm.sizeof(fext.FditIdeogram46Stats), 80)
+        self.assertEqual(cm.sizeof(fext.FditNtssRelightConfig), 48)
+        self.assertEqual(fext.FditNtssRelightConfig.output_is_linear.offset, 44)
+
     def test_moge2_remote_estimate_routes_payload_and_assets(self):
         import numpy as np
         host, port = _SERVER.server_address[:2]

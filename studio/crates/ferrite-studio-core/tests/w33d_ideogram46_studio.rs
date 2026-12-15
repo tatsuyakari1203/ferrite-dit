@@ -75,11 +75,15 @@ fn scan_models_dir_recognizes_ideogram46_dit_and_vae() {
         .map(|a| (a.kind.as_str(), a.path.as_str()))
         .collect();
     assert!(
-        kinds.iter().any(|(k, p)| *k == "ideogram46_dit" && p.contains("ideogram46_dev")),
+        kinds
+            .iter()
+            .any(|(k, p)| *k == "ideogram46_dit" && p.contains("ideogram46_dev")),
         "DiT checkpoint must classify as ideogram46_dit: {kinds:?}"
     );
     assert!(
-        kinds.iter().any(|(k, p)| *k == "ideogram46_vae" && p.contains("ideogram46_vae")),
+        kinds
+            .iter()
+            .any(|(k, p)| *k == "ideogram46_vae" && p.contains("ideogram46_vae")),
         "VAE checkpoint must classify as ideogram46_vae: {kinds:?}"
     );
 
@@ -97,7 +101,10 @@ fn scan_models_dir_recognizes_ideogram46_dit_and_vae() {
         .find(|m| m.id == "ideogram-4.6-dev")
         .expect("ideogram-4.6-dev catalog entry after scan");
     assert!(ido.registered);
-    assert_eq!(ido.local_path.as_deref(), Some(dit.to_string_lossy().as_ref()));
+    assert_eq!(
+        ido.local_path.as_deref(),
+        Some(dit.to_string_lossy().as_ref())
+    );
 
     // A second scan of the same folder is idempotent (no duplicate catalog entries).
     let resp2 = svc.scan_models_dir(&dir.path).expect("rescan");
@@ -106,7 +113,10 @@ fn scan_models_dir_recognizes_ideogram46_dit_and_vae() {
         .iter()
         .filter(|m| m.id == "ideogram-4.6-dev")
         .count();
-    assert_eq!(count, 1, "rescan must not duplicate the ideogram-4.6-dev entry");
+    assert_eq!(
+        count, 1,
+        "rescan must not duplicate the ideogram-4.6-dev entry"
+    );
 }
 
 #[test]
@@ -211,7 +221,10 @@ fn ideogram46_vae_registration_and_resolver_fallbacks() {
         resolve_ideogram46_vae(svc.ideogram46_vae_path().as_deref()).as_deref(),
         Some("/models/ideogram46_vae_bf16.safetensors")
     );
-    assert_eq!(resolve_ideogram46_vae(None), std::env::var("FERRITE_DIT_IDEOGRAM46_VAE").ok());
+    assert_eq!(
+        resolve_ideogram46_vae(None),
+        std::env::var("FERRITE_DIT_IDEOGRAM46_VAE").ok()
+    );
 
     // TE + tokenizer fall back to the shared Qwen-Image-2.1 slots (same Qwen3-VL family).
     assert_eq!(
@@ -271,8 +284,7 @@ fn aux_paths_patch_roundtrips_ideogram46_vae_path() {
     assert_eq!(cleared.ideogram46_vae_path, None);
     assert_eq!(svc.ideogram46_vae_path(), None);
 
-    let untouched =
-        svc.register_aux_paths(ferrite_studio_core::pipeline::AuxPathsPatch::default());
+    let untouched = svc.register_aux_paths(ferrite_studio_core::pipeline::AuxPathsPatch::default());
     assert_eq!(untouched.ideogram46_vae_path, None);
 }
 
@@ -296,21 +308,25 @@ fn pipeline_validates_args_upfront_before_any_engine_acquisition() {
     let engine = DynamicEngine::offline("w33d-validation");
 
     // Below the 256 px minimum on either axis.
-    let err = run_ideogram46_pipeline_rgb_f32(&engine, &paths, IDEGRAM46_MIN_DIM - 1, 1024, 12, 7, "hi")
-        .unwrap_err();
+    let err =
+        run_ideogram46_pipeline_rgb_f32(&engine, &paths, IDEGRAM46_MIN_DIM - 1, 1024, 12, 7, "hi")
+            .unwrap_err();
     assert!(err.contains("at least"), "got: {err}");
-    let err = run_ideogram46_pipeline_rgb_f32(&engine, &paths, 1024, IDEGRAM46_MIN_DIM - 1, 12, 7, "hi")
-        .unwrap_err();
+    let err =
+        run_ideogram46_pipeline_rgb_f32(&engine, &paths, 1024, IDEGRAM46_MIN_DIM - 1, 12, 7, "hi")
+            .unwrap_err();
     assert!(err.contains("at least"), "got: {err}");
 
     // Non-multiple-of-16 dims.
-    let err = run_ideogram46_pipeline_rgb_f32(&engine, &paths, 1032, 1024, 12, 7, "hi").unwrap_err();
+    let err =
+        run_ideogram46_pipeline_rgb_f32(&engine, &paths, 1032, 1024, 12, 7, "hi").unwrap_err();
     assert!(err.contains("multiples of 16"), "got: {err}");
 
     // Steps must be >= 1 (and bounded).
     let err = run_ideogram46_pipeline_rgb_f32(&engine, &paths, 1024, 1024, 0, 7, "hi").unwrap_err();
     assert!(err.contains("steps"), "got: {err}");
-    let err = run_ideogram46_pipeline_rgb_f32(&engine, &paths, 1024, 1024, 101, 7, "hi").unwrap_err();
+    let err =
+        run_ideogram46_pipeline_rgb_f32(&engine, &paths, 1024, 1024, 101, 7, "hi").unwrap_err();
     assert!(err.contains("steps"), "got: {err}");
 
     // Missing checkpoint paths fail closed with a clean message.
@@ -320,11 +336,13 @@ fn pipeline_validates_args_upfront_before_any_engine_acquisition() {
         vae: paths.vae.clone(),
         tokenizer_dir: paths.tokenizer_dir.clone(),
     };
-    let err = run_ideogram46_pipeline_rgb_f32(&engine, &missing, 1024, 1024, 12, 7, "hi").unwrap_err();
+    let err =
+        run_ideogram46_pipeline_rgb_f32(&engine, &missing, 1024, 1024, 12, 7, "hi").unwrap_err();
     assert!(err.contains("does not exist"), "got: {err}");
 
     // Valid args but an offline engine: graceful symbol-unavailable error, never a panic.
-    let err = run_ideogram46_pipeline_rgb_f32(&engine, &paths, 1024, 1024, 12, 7, "hi").unwrap_err();
+    let err =
+        run_ideogram46_pipeline_rgb_f32(&engine, &paths, 1024, 1024, 12, 7, "hi").unwrap_err();
     assert!(
         err.contains("symbols unavailable") || err.contains("offline"),
         "graceful offline error expected, got: {err}"
@@ -339,7 +357,10 @@ fn tap_layers_match_the_ideogram46_contract() {
         [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35]
     );
     for &l in IDEGRAM46_TAP_LAYERS.iter() {
-        assert!((0..=35).contains(&l), "tap layer {l} outside the 36-layer trunk");
+        assert!(
+            (0..=35).contains(&l),
+            "tap layer {l} outside the 36-layer trunk"
+        );
     }
 }
 
@@ -360,15 +381,17 @@ fn snapback_validates_inputs_upfront() {
     let err = ideogram46_snapback_rgb8(&engine, &px, &px[..10], 32, 32, 0.1, 1.0, 2.0, false)
         .unwrap_err();
     assert!(err.contains("expected width*height*3"), "got: {err}");
-    let err = ideogram46_snapback_rgb8(&engine, &px, &px, 32, 32, 256.0, 1.0, 2.0, false).unwrap_err();
+    let err =
+        ideogram46_snapback_rgb8(&engine, &px, &px, 32, 32, 256.0, 1.0, 2.0, false).unwrap_err();
     assert!(err.contains("change_thr"), "got: {err}");
-    let err = ideogram46_snapback_rgb8(&engine, &px, &px, 32, 32, -1.0, 1.0, 2.0, false).unwrap_err();
+    let err =
+        ideogram46_snapback_rgb8(&engine, &px, &px, 32, 32, -1.0, 1.0, 2.0, false).unwrap_err();
     assert!(err.contains("change_thr"), "got: {err}");
-    let err = ideogram46_snapback_rgb8(&engine, &px, &px, 32, 32, 0.1, f32::NAN, 2.0, false)
-        .unwrap_err();
+    let err =
+        ideogram46_snapback_rgb8(&engine, &px, &px, 32, 32, 0.1, f32::NAN, 2.0, false).unwrap_err();
     assert!(err.contains("blur_sigma"), "got: {err}");
-    let err = ideogram46_snapback_rgb8(&engine, &px, &px, 32, 32, 0.1, 1.0, -1.0, false)
-        .unwrap_err();
+    let err =
+        ideogram46_snapback_rgb8(&engine, &px, &px, 32, 32, 0.1, 1.0, -1.0, false).unwrap_err();
     assert!(err.contains("feather_px"), "got: {err}");
 
     // Valid inputs but offline engine: graceful error, never a panic.
@@ -407,7 +430,11 @@ fn snapback_live_against_libferrite_dit_when_present() {
     // (mean abs diff == 0 never crosses the threshold -> alpha == 0 -> dst == ref == out).
     let same = ideogram46_snapback_rgb8(&engine, &out, &out, w, h, 128.0, 1.0, 2.0, false)
         .expect("live self-snapback");
-    assert_eq!(&same[..], &out[..], "self-snapback of identical frames must be identity");
+    assert_eq!(
+        &same[..],
+        &out[..],
+        "self-snapback of identical frames must be identity"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -428,7 +455,10 @@ fn generate_routes_ideogram46_arch_and_fails_closed_offline() {
 
     // Offline engine: honest offline telemetry (never fakes CUDA latency), no panic.
     let resp = svc.generate(recipe.clone()).expect("offline generate");
-    assert_eq!(resp.engine_mode, ferrite_studio_core::ffi::EngineMode::Offline);
+    assert_eq!(
+        resp.engine_mode,
+        ferrite_studio_core::ffi::EngineMode::Offline
+    );
     assert!(resp.elapsed_ms.is_none());
 
     // With a live library exporting the Ideogram group but no registered checkpoints, the
@@ -438,7 +468,10 @@ fn generate_routes_ideogram46_arch_and_fails_closed_offline() {
     if engine.capabilities().has_ideogram46 {
         let svc = StudioService::with_engine(engine);
         // Register a fake DiT checkpoint so routing reaches the asset-resolution stage.
-        svc.register_model_path("ideogram-4.6-dev", "/tmp/fake-ideogram46-dit.safetensors".into());
+        svc.register_model_path(
+            "ideogram-4.6-dev",
+            "/tmp/fake-ideogram46-dit.safetensors".into(),
+        );
         let err = svc.generate(recipe).unwrap_err();
         let msg = err.to_string();
         assert!(

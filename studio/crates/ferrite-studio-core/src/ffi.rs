@@ -4282,6 +4282,9 @@ pub struct EngineCapabilities {
     /// Wave FD-W33d: the attached library exports the `fdit_ideogram46_*` engine group.
     #[serde(default)]
     pub has_ideogram46: bool,
+    /// Wave FD-W35: the attached library exports the `fdit_ntss_relight_*` 26MP 3D-NTSS group.
+    #[serde(default)]
+    pub has_ntss_relight: bool,
     #[serde(default)]
     pub has_depth: bool,
     #[serde(default)]
@@ -4314,6 +4317,7 @@ impl EngineCapabilities {
             has_minimax_h3: false,
             has_z_image: false,
             has_ideogram46: false,
+            has_ntss_relight: false,
             has_depth: false,
             has_ben3: false,
             nvfp4_hw_supported: None,
@@ -4377,6 +4381,14 @@ pub fn candidate_library_paths(explicit: Option<&Path>) -> Vec<PathBuf> {
         out.push(dir.join(fname));
         out.push(dir.join("resources").join(fname));
     }
+    out.push(PathBuf::from("../build/bin").join(fname));
+    out.push(PathBuf::from("../build").join(fname));
+    out.push(PathBuf::from("build/bin").join(fname));
+    out.push(PathBuf::from("build").join(fname));
+    out.push(PathBuf::from("../build-win/bin/Release").join(fname));
+    out.push(PathBuf::from("../build-win/bin").join(fname));
+    out.push(PathBuf::from("build-win/bin/Release").join(fname));
+    out.push(PathBuf::from("build-win/bin").join(fname));
     out.push(PathBuf::from("../cuda/build/bin").join(fname));
     out.push(PathBuf::from("../cuda/build").join(fname));
     out.push(PathBuf::from("cuda/build/bin").join(fname));
@@ -5843,6 +5855,11 @@ pub struct FditQwen21Tokenizer {
     _private: [u8; 0],
 }
 
+/// Sampler modes for `fdit_ideogram46_sample_ex_f32` (`fdit_ideogram46.h`).
+pub const FDIT_IDO46_SAMPLER_AUTO: i32 = -1;
+pub const FDIT_IDO46_SAMPLER_EULER: i32 = 0;
+pub const FDIT_IDO46_SAMPLER_AB2: i32 = 1;
+
 /// Wave FD-W33b opaque Ideogram 4.6 Dev engine handle (fdit_ideogram46.h).
 #[repr(C)]
 pub struct FditIdeogram46 {
@@ -5878,6 +5895,24 @@ pub struct FditIdeogram46Stats {
     pub bf16_linears: i32,
     pub quantized: i32,
     pub is_loaded: i32,
+}
+
+/// Exact `FditNtssRelightConfig` (`fdit_ntss_relight.h`, Wave FD-W35): 12 x 4-byte fields == 48 B / align 4.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FditNtssRelightConfig {
+    pub pore_radius_px: i32,
+    pub irrad_radius_px: i32,
+    pub irrad_eps: f32,
+    pub ratio_min: f32,
+    pub ratio_max: f32,
+    pub dark_veil_veto: f32,
+    pub rim_boost: f32,
+    pub sss_strength: f32,
+    pub hf_min_gain: f32,
+    pub hf_max_gain: f32,
+    pub input_is_linear: i32,
+    pub output_is_linear: i32,
 }
 
 /// Wave FD-W19..W24 Photo/Color/Optical-Sculpt symbol group (47 `FDIT_API` exports)
@@ -6215,14 +6250,8 @@ pub struct PhotoColorOpticsSymbols {
         i32,
         CudaStream,
     ) -> i32,
-    pub roi_protect_mask_f32: unsafe extern "C" fn(
-        *mut f32,
-        *const FditProtectedShape,
-        i32,
-        i32,
-        i32,
-        CudaStream,
-    ) -> i32,
+    pub roi_protect_mask_f32:
+        unsafe extern "C" fn(*mut f32, *const FditProtectedShape, i32, i32, i32, CudaStream) -> i32,
     // fdit_lens_match.h (Wave FD-W25g)
     pub lens_match_default_config: unsafe extern "C" fn(*mut FditLensMatchConfig),
     pub lens_match_apply_rgb_f32: unsafe extern "C" fn(
@@ -6301,14 +6330,8 @@ unsafe fn probe_photo_color_optics(lib: &Library) -> Option<PhotoColorOpticsSymb
             white_balance_default_config: load_sym(lib, b"fdit_white_balance_default_config\0")?,
             white_balance_compute_matrix: load_sym(lib, b"fdit_white_balance_compute_matrix\0")?,
             white_balance_apply_f32: load_sym(lib, b"fdit_white_balance_apply_f32\0")?,
-            skin_blotch_v8_default_config: load_sym(
-                lib,
-                b"fdit_skin_blotch_v8_default_config\0",
-            )?,
-            skin_blotch_v8_apply_rgb_f32: load_sym(
-                lib,
-                b"fdit_skin_blotch_v8_apply_rgb_f32\0",
-            )?,
+            skin_blotch_v8_default_config: load_sym(lib, b"fdit_skin_blotch_v8_default_config\0")?,
+            skin_blotch_v8_apply_rgb_f32: load_sym(lib, b"fdit_skin_blotch_v8_apply_rgb_f32\0")?,
             roi_chain_lock_restore_u8: load_sym(lib, b"fdit_roi_chain_lock_restore_u8\0")?,
             roi_chain_lock_restore_f32: load_sym(lib, b"fdit_roi_chain_lock_restore_f32\0")?,
             roi_protect_mask_f32: load_sym(lib, b"fdit_roi_protect_mask_f32\0")?,
@@ -6537,8 +6560,7 @@ unsafe fn probe_qwen21_stack(lib: &Library) -> Option<Qwen21StackSymbols> {
             te_load: load_sym(lib, b"fdit_qwen3vl_te_load\0")?,
             te_free: load_sym(lib, b"fdit_qwen3vl_te_free\0")?,
             te_encode_tokens_f32: load_sym(lib, b"fdit_qwen3vl_te_encode_tokens_f32\0")?,
-            te_encode_multilayer_f32:
-                load_sym(lib, b"fdit_qwen3vl_te_encode_multilayer_f32\0")?,
+            te_encode_multilayer_f32: load_sym(lib, b"fdit_qwen3vl_te_encode_multilayer_f32\0")?,
             te_build_mrope_positions: load_sym(lib, b"fdit_qwen3vl_te_build_mrope_positions\0")?,
             pipeline_default_config: load_sym(lib, b"fdit_qwen21_pipeline_default_config\0")?,
             pipeline_run_f32: load_sym(lib, b"fdit_qwen21_pipeline_run_f32\0")?,
@@ -6573,15 +6595,54 @@ pub struct Qwen21TokenizerSymbols {
     pub tokenizer_compute_vision_grid: unsafe extern "C" fn(i32, i32, *mut i32, *mut i32) -> i32,
 }
 
-/// Wave FD-W33b Ideogram 4.6 Dev engine symbol group (12 `FDIT_API` exports from
+/// Wave FD-W33b..W34 Ideogram 4.6 Dev engine symbol group (15 `FDIT_API` exports from
 /// fdit_ideogram46.h) plus the Wave FD-W33c raw-32ch Hann VAE decode export.
+/// Function-pointer type aliases for Wave FD-W34 Ideogram 4.6 extended exports.
+pub type Ideogram46SetCondV2Fn = unsafe extern "C" fn(
+    *mut FditIdeogram46,
+    *const f32,
+    i32,
+    *const f32,
+    i32,
+    *const i32,
+    i32,
+    CudaStream,
+) -> i32;
+
+pub type Ideogram46SampleExFn = unsafe extern "C" fn(
+    *mut FditIdeogram46,
+    *const f32,
+    i32,
+    i32,
+    u32,
+    i32,
+    *mut f32,
+    CudaStream,
+) -> i32;
+
+pub type Ideogram46SnapbackExFn = unsafe extern "C" fn(
+    *const u8,
+    *const u8,
+    *const u8,
+    *const u8,
+    i32,
+    i32,
+    f32,
+    f32,
+    f32,
+    i32,
+    *mut u8,
+) -> i32;
+
 pub struct Ideogram46Symbols {
     pub default_config: unsafe extern "C" fn(*mut FditIdeogram46Config),
-    pub create:
-        unsafe extern "C" fn(*const c_char, *const FditIdeogram46Config, *mut *mut FditIdeogram46) -> i32,
+    pub create: unsafe extern "C" fn(
+        *const c_char,
+        *const FditIdeogram46Config,
+        *mut *mut FditIdeogram46,
+    ) -> i32,
     pub destroy: unsafe extern "C" fn(*mut FditIdeogram46),
-    pub build_schedule_f32:
-        unsafe extern "C" fn(i32, i32, i32, f64, f64, f64, *mut f32) -> i32,
+    pub build_schedule_f32: unsafe extern "C" fn(i32, i32, i32, f64, f64, f64, *mut f32) -> i32,
     pub pack_ref_latent_f32: unsafe extern "C" fn(*const f32, i32, i32, *mut f32) -> i32,
     pub unpack_out_latent_f32: unsafe extern "C" fn(*const f32, i32, i32, *mut f32) -> i32,
     pub attn_d256_bf16:
@@ -6597,21 +6658,29 @@ pub struct Ideogram46Symbols {
         i32,
         CudaStream,
     ) -> i32,
-    pub forward_f32:
-        unsafe extern "C" fn(*mut FditIdeogram46, *const f32, i32, i32, f32, *mut f32, CudaStream) -> i32,
-    pub sample_f32:
-        unsafe extern "C" fn(*mut FditIdeogram46, *const f32, i32, i32, u32, *mut f32, CudaStream) -> i32,
-    pub snapback_rgb8: unsafe extern "C" fn(
-        *const u8,
-        *const u8,
+    pub set_conditioning_v2: Option<Ideogram46SetCondV2Fn>,
+    pub forward_f32: unsafe extern "C" fn(
+        *mut FditIdeogram46,
+        *const f32,
         i32,
         i32,
         f32,
-        f32,
-        f32,
-        i32,
-        *mut u8,
+        *mut f32,
+        CudaStream,
     ) -> i32,
+    pub sample_f32: unsafe extern "C" fn(
+        *mut FditIdeogram46,
+        *const f32,
+        i32,
+        i32,
+        u32,
+        *mut f32,
+        CudaStream,
+    ) -> i32,
+    pub sample_ex_f32: Option<Ideogram46SampleExFn>,
+    pub snapback_rgb8:
+        unsafe extern "C" fn(*const u8, *const u8, i32, i32, f32, f32, f32, i32, *mut u8) -> i32,
+    pub snapback_ex_rgb8: Option<Ideogram46SnapbackExFn>,
     pub get_stats: unsafe extern "C" fn(*const FditIdeogram46, *mut FditIdeogram46Stats) -> i32,
 }
 
@@ -6626,10 +6695,45 @@ unsafe fn probe_ideogram46(lib: &Library) -> Option<Ideogram46Symbols> {
             unpack_out_latent_f32: load_sym(lib, b"fdit_ideogram46_unpack_out_latent_f32\0")?,
             attn_d256_bf16: load_sym(lib, b"fdit_ideogram46_attn_d256_bf16\0")?,
             set_conditioning: load_sym(lib, b"fdit_ideogram46_set_conditioning\0")?,
+            set_conditioning_v2: load_sym(lib, b"fdit_ideogram46_set_conditioning_v2\0"),
             forward_f32: load_sym(lib, b"fdit_ideogram46_forward_f32\0")?,
             sample_f32: load_sym(lib, b"fdit_ideogram46_sample_f32\0")?,
+            sample_ex_f32: load_sym(lib, b"fdit_ideogram46_sample_ex_f32\0"),
             snapback_rgb8: load_sym(lib, b"fdit_ideogram46_snapback_rgb8\0")?,
+            snapback_ex_rgb8: load_sym(lib, b"fdit_ideogram46_snapback_ex_rgb8\0"),
             get_stats: load_sym(lib, b"fdit_ideogram46_get_stats\0")?,
+        })
+    }
+}
+
+/// Wave FD-W35 Pure-CUDA 26MP 3D-NTSS Relight Compositor symbol group (`fdit_ntss_relight.h`).
+pub struct NtssRelightSymbols {
+    pub default_config: unsafe extern "C" fn(*mut FditNtssRelightConfig),
+    pub workspace_bytes: unsafe extern "C" fn(i32, i32) -> usize,
+    pub relight_26mp_f32: unsafe extern "C" fn(
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut c_void,
+        usize,
+        i32,
+        i32,
+        *const FditNtssRelightConfig,
+        CudaStream,
+    ) -> i32,
+}
+
+unsafe fn probe_ntss_relight(lib: &Library) -> Option<NtssRelightSymbols> {
+    unsafe {
+        Some(NtssRelightSymbols {
+            default_config: load_sym(lib, b"fdit_ntss_relight_default_config\0")?,
+            workspace_bytes: load_sym(lib, b"fdit_ntss_relight_workspace_bytes\0")?,
+            relight_26mp_f32: load_sym(lib, b"fdit_ntss_relight_26mp_f32\0")?,
         })
     }
 }
@@ -6653,8 +6757,7 @@ pub struct Raw32VaeDecodeSymbols {
 unsafe fn probe_raw32_vae_decode(lib: &Library) -> Option<Raw32VaeDecodeSymbols> {
     unsafe {
         Some(Raw32VaeDecodeSymbols {
-            decode_raw32_hann_rgb8:
-                load_sym(lib, b"fdit_flux2_vae_decode_raw32_hann_rgb8\0")?,
+            decode_raw32_hann_rgb8: load_sym(lib, b"fdit_flux2_vae_decode_raw32_hann_rgb8\0")?,
         })
     }
 }
@@ -6707,6 +6810,7 @@ pub struct DynamicEngine {
     qwen21_tokenizer: Option<Qwen21TokenizerSymbols>,
     ideogram46: Option<Ideogram46Symbols>,
     raw32_vae_decode: Option<Raw32VaeDecodeSymbols>,
+    ntss_relight: Option<NtssRelightSymbols>,
     caps: EngineCapabilities,
     _library: Option<Library>,
 }
@@ -6752,6 +6856,7 @@ impl DynamicEngine {
             qwen21_tokenizer: None,
             ideogram46: None,
             raw32_vae_decode: None,
+            ntss_relight: None,
             caps: EngineCapabilities::offline(Vec::new(), Some(reason.into())),
         }
     }
@@ -6805,6 +6910,7 @@ impl DynamicEngine {
                         q21tok,
                         ido46,
                         r32vae,
+                        ntss,
                         resolved_kernels,
                     ) = unsafe {
                         let ck = probe_core_kernels(&lib);
@@ -6832,6 +6938,7 @@ impl DynamicEngine {
                         let q21tok = probe_qwen21_tokenizer(&lib);
                         let ido46 = probe_ideogram46(&lib);
                         let r32vae = probe_raw32_vae_decode(&lib);
+                        let ntss = probe_ntss_relight(&lib);
                         let rk = CORE_KERNEL_EXPORTS
                             .iter()
                             .filter(|sym| {
@@ -6842,7 +6949,7 @@ impl DynamicEngine {
                             .count();
                         (
                             ck, c, te, ve, fx, lf, ov4, smp, eo, am, froi, ca, e1, frnd, sv2, mmh3,
-                            zi, dp, bn3, pco, hca, q21, q21tok, ido46, r32vae, rk,
+                            zi, dp, bn3, pco, hca, q21, q21tok, ido46, r32vae, ntss, rk,
                         )
                     };
                     // Avoid invoking CUDA device queries if core_dit failed to resolve.
@@ -6871,7 +6978,8 @@ impl DynamicEngine {
                         || photo_color_optics.is_some()
                         || halo_cranial_axis.is_some()
                         || qwen21_stack.is_some()
-                        || ido46.is_some();
+                        || ido46.is_some()
+                        || ntss.is_some();
                     let caps = EngineCapabilities {
                         engine_mode: if any_group {
                             EngineMode::Cuda
@@ -6900,6 +7008,7 @@ impl DynamicEngine {
                         has_minimax_h3: minimax_h3.is_some(),
                         has_z_image: zimage.is_some(),
                         has_ideogram46: ido46.is_some(),
+                        has_ntss_relight: ntss.is_some(),
                         has_depth: depth.is_some(),
                         has_ben3: ben3.is_some(),
                         nvfp4_hw_supported: nvfp4_hw,
@@ -6934,6 +7043,7 @@ impl DynamicEngine {
                         qwen21_tokenizer: q21tok,
                         ideogram46: ido46,
                         raw32_vae_decode: r32vae,
+                        ntss_relight: ntss,
                         caps,
                     };
                 }
@@ -6976,6 +7086,7 @@ impl DynamicEngine {
             qwen21_tokenizer: None,
             ideogram46: None,
             raw32_vae_decode: None,
+            ntss_relight: None,
             caps: EngineCapabilities::offline(searched, Some(msg)),
         }
     }
@@ -7035,6 +7146,14 @@ impl DynamicEngine {
     /// `fdit_flux2_vae_decode_raw32_hann_rgb8` export used by the Ideogram 4.6 VAE phase.
     pub fn flux2_vae_decode_raw32(&self) -> Result<&Raw32VaeDecodeSymbols, FfiError> {
         self.raw32_vae_decode()
+    }
+
+    /// Wave FD-W35 Pure-CUDA 26MP 3D-NTSS Relight Compositor symbol group (3 exports).
+    pub fn ntss_relight(&self) -> Result<&NtssRelightSymbols, FfiError> {
+        self.require_lib()?;
+        self.ntss_relight
+            .as_ref()
+            .ok_or(FfiError::MissingCapability("ntss_relight"))
     }
 
     pub fn qwen3_te(&self) -> Result<&Qwen3TeSymbols, FfiError> {
@@ -8149,5 +8268,11 @@ mod tests {
         assert_eq!(offset_of!(FditQwen21BatchItem, out_img_hwc_ptr), 64);
         assert_eq!(offset_of!(FditQwen21BatchItem, out_is_device), 72);
         assert_eq!(offset_of!(FditQwen21BatchItem, reserved0), 76);
+        // fdit_ntss_relight.h (Wave FD-W35)
+        assert_eq!(size_of::<FditNtssRelightConfig>(), 48);
+        assert_eq!(align_of::<FditNtssRelightConfig>(), 4);
+        assert_eq!(offset_of!(FditNtssRelightConfig, pore_radius_px), 0);
+        assert_eq!(offset_of!(FditNtssRelightConfig, sss_strength), 28);
+        assert_eq!(offset_of!(FditNtssRelightConfig, output_is_linear), 44);
     }
 }

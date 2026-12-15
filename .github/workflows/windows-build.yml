@@ -47,7 +47,7 @@ jobs:
       CUDA_VERSION: ${{ inputs.cuda_version || '12.8.1' }}
       CUDA_ARCHS: ${{ inputs.cuda_archs || '86;89;120' }}
       BUILD_CONFIG: ${{ inputs.build_config || 'Release' }}
-      EXPECTED_EXPORTS: '229'
+      EXPECTED_EXPORTS: '408'
 
     steps:
       - name: Checkout repository
@@ -59,13 +59,66 @@ jobs:
           arch: x64
 
       - name: Install CUDA Toolkit (${{ env.CUDA_VERSION }})
-        # CUDA >= 12.8 is required for sm_120 (Blackwell) and cuda_fp4.h (NVFP4).
-        # Minimal sub-packages keep install fast and avoid filling hosted runner disk.
-        uses: Jimver/cuda-toolkit@v0.2.26
-        with:
-          cuda: ${{ env.CUDA_VERSION }}
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "visual_studio_integration"]'
-          method: 'network'
+        # Direct official NVIDIA network installer (avoids broken @actions/cache path validation
+        # and Node 20 deprecation in Jimver/cuda-toolkit@v0.2.26).
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:CUDA_VERSION.Trim()
+          if ($ver -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+            throw "Invalid CUDA_VERSION '$ver' (expected MAJOR.MINOR.PATCH, e.g. 12.8.1)"
+          }
+          $mm = "$($Matches[1]).$($Matches[2])"
+          $mmUnder = "$($Matches[1])_$($Matches[2])"
+          $url = "https://developer.download.nvidia.com/compute/cuda/$ver/network_installers/cuda_${ver}_windows_network.exe"
+          $installer = Join-Path $env:RUNNER_TEMP "cuda_${ver}_windows_network.exe"
+          Write-Host "Downloading CUDA Toolkit $ver network installer from $url ..."
+          & curl.exe -fSL --retry 5 --retry-connrefused -o $installer $url
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $installer)) {
+            throw "Failed to download CUDA installer from $url"
+          }
+          $subPkgs = @(
+            "-s", "-n",
+            "nvcc_$mm",
+            "cudart_$mm",
+            "cublas_$mm",
+            "cublas_dev_$mm",
+            "visual_studio_integration_$mm"
+          )
+          Write-Host "Installing CUDA subpackages: $($subPkgs -join ' ')"
+          $proc = Start-Process -FilePath $installer -ArgumentList $subPkgs -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "CUDA silent installer failed with exit code $($proc.ExitCode)"
+          }
+          Remove-Item -Force $installer -ErrorAction SilentlyContinue
+
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$mm"
+          if (-not (Test-Path (Join-Path $cudaPath "bin\nvcc.exe"))) {
+            throw "nvcc.exe missing after install at $cudaPath\bin\nvcc.exe"
+          }
+
+          # Ensure VS 2022 MSBuild BuildCustomizations has CUDA $mm.props/.targets registered.
+          $msbuildExt = Join-Path $cudaPath "extras\visual_studio_integration\MSBuildExtensions"
+          $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if ((Test-Path $msbuildExt) -and (Test-Path $vsWhere)) {
+            $vsRoot = & $vsWhere -latest -products * -version "[17.0,19.0)" -property installationPath 2>$null
+            if ($vsRoot) {
+              $bcDir = Join-Path $vsRoot "MSBuild\Microsoft\VC\v170\BuildCustomizations"
+              if (Test-Path $bcDir) {
+                Copy-Item -Force (Join-Path $msbuildExt "*") $bcDir
+                Write-Host "Synced CUDA $mm MSBuildExtensions into $bcDir"
+              }
+            }
+          }
+
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          "CUDA_PATH_V${mmUnder}=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          "CUDA_PATH_VX_Y=CUDA_PATH_V${mmUnder}" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          $binX64 = Join-Path $cudaPath "bin\x64"
+          if (Test-Path $binX64) {
+            $binX64 | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding ascii
+          }
+          (Join-Path $cudaPath "bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding ascii
 
       - name: Verify toolchain versions
         shell: pwsh

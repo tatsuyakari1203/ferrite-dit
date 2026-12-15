@@ -100,6 +100,34 @@ struct MappedFile {
     }
 
     ~MappedFile() { close_file(); }
+
+    void prefetch_range(uint64_t off, uint64_t len) const {
+#if !defined(_WIN32) && defined(POSIX_FADV_WILLNEED)
+        if (fd >= 0 && len > 0 && off < size) {
+            const uint64_t cap = (len <= size - off) ? len : (size - off);
+            (void)::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(cap), POSIX_FADV_WILLNEED);
+        }
+#else
+        (void)off; (void)len;
+#endif
+    }
+
+    void evict_range(uint64_t off, uint64_t len) const {
+#if !defined(_WIN32) && defined(POSIX_FADV_DONTNEED)
+        if (fd >= 0 && len > 0 && off < size) {
+            const long ps_raw = ::sysconf(_SC_PAGESIZE);
+            const uint64_t ps = (ps_raw > 0) ? static_cast<uint64_t>(ps_raw) : 4096ULL;
+            const uint64_t hi = (len <= size - off) ? (off + len) : size;
+            const uint64_t a0 = ((off + ps - 1ULL) / ps) * ps;
+            const uint64_t a1 = (hi / ps) * ps;
+            if (a1 > a0) {
+                (void)::posix_fadvise(fd, static_cast<off_t>(a0), static_cast<off_t>(a1 - a0), POSIX_FADV_DONTNEED);
+            }
+        }
+#else
+        (void)off; (void)len;
+#endif
+    }
 };
 
 struct StTensorInfo {
@@ -108,6 +136,34 @@ struct StTensorInfo {
     uint64_t begin = 0;
     uint64_t end = 0;
 };
+
+inline void prefetch_tensors_by_prefix(
+    const MappedFile& mf,
+    uint64_t data_base,
+    const std::unordered_map<std::string, StTensorInfo>& hdr,
+    const std::string& prefix)
+{
+    const size_t plen = prefix.size();
+    for (const auto& kv : hdr) {
+        if (kv.first.size() >= plen && kv.first.compare(0, plen, prefix) == 0 && kv.second.end > kv.second.begin) {
+            mf.prefetch_range(data_base + kv.second.begin, kv.second.end - kv.second.begin);
+        }
+    }
+}
+
+inline void evict_tensors_by_prefix(
+    const MappedFile& mf,
+    uint64_t data_base,
+    const std::unordered_map<std::string, StTensorInfo>& hdr,
+    const std::string& prefix)
+{
+    const size_t plen = prefix.size();
+    for (const auto& kv : hdr) {
+        if (kv.first.size() >= plen && kv.first.compare(0, plen, prefix) == 0 && kv.second.end > kv.second.begin) {
+            mf.evict_range(data_base + kv.second.begin, kv.second.end - kv.second.begin);
+        }
+    }
+}
 
 struct JsonCursor {
     const char* s;

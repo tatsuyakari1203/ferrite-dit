@@ -566,8 +566,8 @@ class FerriteRemoteServerConfig:
 class FerriteLoadModel:
     """Register model paths on the remote server (`/v1/models/load`) or package local config."""
 
-    MODEL_IDS = ["klein-4b", "klein-9b-kv", "flux3", "dev-32b", "seedvr2-7b-sharp",
-                 "minimax-h3", "custom"]
+    MODEL_IDS = ["klein-4b", "klein-9b-kv", "flux3", "dev-32b", "qwen-image-2.1",
+                 "ideogram-4.6-dev", "seedvr2-7b-sharp", "minimax-h3", "custom"]
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -727,7 +727,7 @@ class FerriteGenerate:
     """Full T2I / Ref-KV / NAG / DyPE generator: remote SSE job or local libferrite_dit CUDA."""
 
     SAMPLERS = ["euler", "res_2m", "res_2s", "er_sde", "grad_est", "dpmpp_2m",
-                "heun_pp", "res_3s"]
+                "heun_pp", "res_3s", "ab2"]
     SCHEDULERS = ["flux2", "beta57", "beta", "bong_tangent", "linear_quadratic",
                   "kl_optimal", "gits"]
     # Wave FD-W6b3b guidance operators (match ferrite-studio-core `GuidanceMode` serde names).
@@ -904,11 +904,36 @@ class FerriteGenerate:
             except Exception:
                 txt = None
         n_steps = int(recipe["steps"])
-        sigmas = [1.0 - i / n_steps for i in range(n_steps + 1)]
         x_f32 = x.to(device="cuda", dtype=torch.bfloat16).contiguous()
         adv = recipe.get("advanced") or {}
         sc_mode = str(adv.get("step_cache_mode") or "none")
+        sched_name = str(adv.get("scheduler") or "flux2")
         with FditFlux3Runner(dit_path) as eng:
+            # Resolve model-authentic sigma schedule shift (F3-2: Flux3 constant mu=ln(6.93)=1.93586;
+            # Flux2 empirical mu(seq, steps); unshifted linear for linear_quadratic/kl_optimal/gits).
+            if sched_name in ("linear_quadratic", "kl_optimal", "gits", "bong_tangent"):
+                mu = 0.0
+            else:
+                try:
+                    st = eng.stats()
+                    is_flux3 = (int(getattr(st, "flow_map", 0)) != 0) or (int(getattr(st, "arch", 0)) == 3)
+                except Exception:
+                    is_flux3 = ("flux3" in str(recipe.get("model", "")).lower())
+                if is_flux3:
+                    mu = 1.93586
+                else:
+                    seq = float(lat_h * lat_w)
+                    m200 = 0.00016927 * seq + 0.45666666
+                    m10 = 8.73809524e-05 * seq + 1.89833333
+                    mu = m200 if seq > 4300.0 else (((m200 - m10) / 190.0) * n_steps + (m200 - 200.0 * ((m200 - m10) / 190.0)))
+            if mu > 0.0:
+                emu = math.exp(mu)
+                sigmas = [
+                    1.0 if i == 0 else (0.0 if i == n_steps else emu / (emu + (1.0 / (1.0 - i / n_steps) - 1.0)))
+                    for i in range(n_steps + 1)
+                ]
+            else:
+                sigmas = [1.0 - i / n_steps for i in range(n_steps + 1)]
             # Wave FD-W9 step-cache binding (graceful fallback on older .so without symbols).
             set_step_cache, step_cache_boundary = _bind_step_cache_exports(lib)
             handle = getattr(eng, "_handle", None)

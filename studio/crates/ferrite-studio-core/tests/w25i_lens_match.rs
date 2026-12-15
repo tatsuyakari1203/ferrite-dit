@@ -28,10 +28,7 @@ fn discover_dit_so() -> Option<PathBuf> {
     [
         std::env::var_os("FERRITE_DIT_LIB").map(PathBuf::from),
         std::env::var_os("FDIT_DIT_SO").map(PathBuf::from),
-        Some(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../build/libferrite_dit.so"),
-        ),
+        Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../build/libferrite_dit.so")),
     ]
     .into_iter()
     .flatten()
@@ -54,8 +51,13 @@ fn skip(msg: &str) {
 
 /// Base cfg for offline apply tests (valid dims/slices so ONLY the mutated cfg field can fail).
 fn base_cfg() -> FditLensMatchConfig {
-    lens_match_config_for_preset(&offline_engine(), LensMatchPreset::Wide13To27Pro, 1.0, false)
-        .expect("wide preset builds offline")
+    lens_match_config_for_preset(
+        &offline_engine(),
+        LensMatchPreset::Wide13To27Pro,
+        1.0,
+        false,
+    )
+    .expect("wide preset builds offline")
 }
 
 /// Raw-bit f32 pattern exercising NaN payloads / Inf / subnormal / signed zero.
@@ -187,10 +189,18 @@ fn apply_rejects_every_bad_cfg_field_before_touching_cuda() {
     cases.push(("coating_tint Inf", |c| c.coating_tint = f32::INFINITY));
     cases.push(("spectral_sep low", |c| c.spectral_sep = -0.3));
     cases.push(("spectral_sep high", |c| c.spectral_sep = 0.3));
-    cases.push(("skin_hue_restore_deg low", |c| c.skin_hue_restore_deg = -21.0));
-    cases.push(("skin_hue_restore_deg high", |c| c.skin_hue_restore_deg = 21.0));
-    cases.push(("cobalt_hue_shift_deg low", |c| c.cobalt_hue_shift_deg = -31.0));
-    cases.push(("cobalt_hue_shift_deg high", |c| c.cobalt_hue_shift_deg = 31.0));
+    cases.push(("skin_hue_restore_deg low", |c| {
+        c.skin_hue_restore_deg = -21.0
+    }));
+    cases.push(("skin_hue_restore_deg high", |c| {
+        c.skin_hue_restore_deg = 21.0
+    }));
+    cases.push(("cobalt_hue_shift_deg low", |c| {
+        c.cobalt_hue_shift_deg = -31.0
+    }));
+    cases.push(("cobalt_hue_shift_deg high", |c| {
+        c.cobalt_hue_shift_deg = 31.0
+    }));
     cases.push(("pearl_knee low", |c| c.pearl_knee = 0.4));
     cases.push(("pearl_knee high", |c| c.pearl_knee = 1.0));
     cases.push(("pearl_ceil low", |c| c.pearl_ceil = 0.4));
@@ -215,7 +225,9 @@ fn apply_rejects_every_bad_cfg_field_before_touching_cuda() {
     cases.push(("input_is_linear neg", |c| c.input_is_linear = -1));
     // Cross-field pins: pearl_ceil <= pearl_knee and mtf_coarse_px <= mtf_fine_px.
     cases.push(("pearl_ceil <= pearl_knee", |c| c.pearl_ceil = c.pearl_knee));
-    cases.push(("mtf_coarse_px <= mtf_fine_px", |c| c.mtf_coarse_px = c.mtf_fine_px));
+    cases.push(("mtf_coarse_px <= mtf_fine_px", |c| {
+        c.mtf_coarse_px = c.mtf_fine_px
+    }));
 
     for (name, mutate) in cases {
         let mut cfg = base_cfg();
@@ -262,7 +274,9 @@ fn apply_with_valid_args_offline_engine_is_clean_err() {
 #[test]
 fn apply_opacity_zero_is_bit_exact_passthrough() {
     let Some(engine) = live_engine() else {
-        skip("live library / CUDA runtime absent (checked FERRITE_DIT_LIB, FDIT_DIT_SO, repo build dir)");
+        skip(
+            "live library / CUDA runtime absent (checked FERRITE_DIT_LIB, FDIT_DIT_SO, repo build dir)",
+        );
         return;
     };
     let (w, h) = (16usize, 8usize);
@@ -270,11 +284,16 @@ fn apply_opacity_zero_is_bit_exact_passthrough() {
     let cfg = lens_match_config_for_preset(&engine, LensMatchPreset::Off, 0.7, false)
         .expect("off preset builds live");
     assert_eq!(cfg.opacity, 0.0);
-    let out = apply_lens_match_rgb_f32(&engine, &rgb, w, h, &cfg).expect("opacity-0 apply succeeds");
+    let out =
+        apply_lens_match_rgb_f32(&engine, &rgb, w, h, &cfg).expect("opacity-0 apply succeeds");
     assert_eq!(out.len(), rgb.len());
     for (o, s) in out.iter().zip(rgb.iter()) {
         // Exact raw uint32 bit copy: NaN payloads / Inf / subnormals / signed zero survive untouched.
-        assert_eq!(o.to_bits(), s.to_bits(), "opacity=0 must be a 0-ULP bit copy");
+        assert_eq!(
+            o.to_bits(),
+            s.to_bits(),
+            "opacity=0 must be a 0-ULP bit copy"
+        );
     }
 }
 
@@ -309,7 +328,15 @@ fn lens_match_image(w: usize, h: usize) -> Vec<f32> {
 
 /// Mean absolute difference between two RGB buffers restricted to a rectangular region
 /// `(x0, y0, x1, y1)` (inclusive-exclusive).
-fn mean_abs_diff_region(a: &[f32], b: &[f32], w: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> f32 {
+fn mean_abs_diff_region(
+    a: &[f32],
+    b: &[f32],
+    w: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) -> f32 {
     let mut sum = 0.0f32;
     let mut n = 0usize;
     for y in y0..y1 {
@@ -391,13 +418,19 @@ fn presets_produce_finite_bounded_deterministic_output() {
     let (w, h) = (64usize, 48usize);
     let img = lens_match_image(w, h);
 
-    for preset in [LensMatchPreset::Wide13To27Pro, LensMatchPreset::SubtleNatural] {
-        let cfg = lens_match_config_for_preset(&engine, preset, 1.0, false)
-            .expect("preset builds live");
-        assert!(cfg.opacity > 0.0, "{preset:?} must run the pipeline at opacity > 0");
+    for preset in [
+        LensMatchPreset::Wide13To27Pro,
+        LensMatchPreset::SubtleNatural,
+    ] {
+        let cfg =
+            lens_match_config_for_preset(&engine, preset, 1.0, false).expect("preset builds live");
+        assert!(
+            cfg.opacity > 0.0,
+            "{preset:?} must run the pipeline at opacity > 0"
+        );
 
-        let out_a = apply_lens_match_rgb_f32(&engine, &img, w, h, &cfg)
-            .expect("live apply succeeds");
+        let out_a =
+            apply_lens_match_rgb_f32(&engine, &img, w, h, &cfg).expect("live apply succeeds");
         let out_b = apply_lens_match_rgb_f32(&engine, &img, w, h, &cfg)
             .expect("live repeat apply succeeds");
 
@@ -409,11 +442,17 @@ fn presets_produce_finite_bounded_deterministic_output() {
         // Finite and bounded: sRGB-out pipeline clamps into [0, 1].
         for (i, v) in out_a.iter().enumerate() {
             assert!(v.is_finite(), "output[{i}] = {v} must be finite");
-            assert!(*v >= 0.0 && *v <= 1.0, "output[{i}] = {v} must lie in [0, 1]");
+            assert!(
+                *v >= 0.0 && *v <= 1.0,
+                "output[{i}] = {v} must lie in [0, 1]"
+            );
         }
         // The pipeline actually ran (output differs from the raw input somewhere).
         assert!(
-            out_a.iter().zip(img.iter()).any(|(o, s)| o.to_bits() != s.to_bits()),
+            out_a
+                .iter()
+                .zip(img.iter())
+                .any(|(o, s)| o.to_bits() != s.to_bits()),
             "{preset:?} must measurably alter the image"
         );
     }
@@ -430,13 +469,14 @@ fn wide_preset_deveils_and_richens_non_skin_chroma_vs_off() {
 
     let off_cfg = lens_match_config_for_preset(&engine, LensMatchPreset::Off, 1.0, false)
         .expect("off preset builds live");
-    let wide_cfg = lens_match_config_for_preset(&engine, LensMatchPreset::Wide13To27Pro, 1.0, false)
-        .expect("wide preset builds live");
+    let wide_cfg =
+        lens_match_config_for_preset(&engine, LensMatchPreset::Wide13To27Pro, 1.0, false)
+            .expect("wide preset builds live");
 
-    let off_out = apply_lens_match_rgb_f32(&engine, &img, w, h, &off_cfg)
-        .expect("off apply succeeds");
-    let wide_out = apply_lens_match_rgb_f32(&engine, &img, w, h, &wide_cfg)
-        .expect("wide apply succeeds");
+    let off_out =
+        apply_lens_match_rgb_f32(&engine, &img, w, h, &off_cfg).expect("off apply succeeds");
+    let wide_out =
+        apply_lens_match_rgb_f32(&engine, &img, w, h, &wide_cfg).expect("wide apply succeeds");
 
     // Off is an exact passthrough: its output IS the input bits.
     for (o, s) in off_out.iter().zip(img.iter()) {
@@ -464,8 +504,8 @@ fn wide_preset_deveils_and_richens_non_skin_chroma_vs_off() {
     let subtle_cfg =
         lens_match_config_for_preset(&engine, LensMatchPreset::SubtleNatural, 1.0, false)
             .expect("subtle preset builds live");
-    let subtle_out = apply_lens_match_rgb_f32(&engine, &img, w, h, &subtle_cfg)
-        .expect("subtle apply succeeds");
+    let subtle_out =
+        apply_lens_match_rgb_f32(&engine, &img, w, h, &subtle_cfg).expect("subtle apply succeeds");
     let subtle_dark_diff = mean_abs_diff_region(&subtle_out, &off_out, w, 4, 4, 28, 20);
     assert!(
         subtle_dark_diff > 1e-3,
@@ -501,6 +541,9 @@ fn linear_input_flag_runs_and_stays_bounded() {
     let out = apply_lens_match_rgb_f32(&engine, &img, w, h, &cfg).expect("linear apply succeeds");
     for (i, v) in out.iter().enumerate() {
         assert!(v.is_finite(), "linear output[{i}] = {v} must be finite");
-        assert!(*v >= 0.0 && *v <= 1.0, "linear output[{i}] = {v} must lie in [0, 1]");
+        assert!(
+            *v >= 0.0 && *v <= 1.0,
+            "linear output[{i}] = {v} must lie in [0, 1]"
+        );
     }
 }

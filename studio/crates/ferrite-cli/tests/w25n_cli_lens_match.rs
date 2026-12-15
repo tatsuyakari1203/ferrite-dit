@@ -163,9 +163,18 @@ fn lens_preset_of_maps_names_and_aliases() {
         local::lens_preset_of("wide-13to27").unwrap(),
         LensMatchPreset::Wide13To27Pro
     );
-    assert_eq!(local::lens_preset_of("pro").unwrap(), LensMatchPreset::Wide13To27Pro);
-    assert_eq!(local::lens_preset_of("subtle").unwrap(), LensMatchPreset::SubtleNatural);
-    assert_eq!(local::lens_preset_of("natural").unwrap(), LensMatchPreset::SubtleNatural);
+    assert_eq!(
+        local::lens_preset_of("pro").unwrap(),
+        LensMatchPreset::Wide13To27Pro
+    );
+    assert_eq!(
+        local::lens_preset_of("subtle").unwrap(),
+        LensMatchPreset::SubtleNatural
+    );
+    assert_eq!(
+        local::lens_preset_of("natural").unwrap(),
+        LensMatchPreset::SubtleNatural
+    );
     // Whitespace + case tolerance.
     assert_eq!(
         local::lens_preset_of("  PRO ").unwrap(),
@@ -182,15 +191,24 @@ fn lens_preset_of_rejects_unknown_cleanly() {
     let err = local::lens_preset_of("bogus").unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("unknown lens-match preset"), "{msg}");
-    assert!(msg.contains("wide-13to27") && msg.contains("subtle"), "{msg}");
+    assert!(
+        msg.contains("wide-13to27") && msg.contains("subtle"),
+        "{msg}"
+    );
 }
 
 #[test]
 fn lens_preset_name_is_canonical() {
     use ferrite_studio_core::LensMatchPreset;
     assert_eq!(local::lens_preset_name(LensMatchPreset::Off), "off");
-    assert_eq!(local::lens_preset_name(LensMatchPreset::Wide13To27Pro), "wide-13to27");
-    assert_eq!(local::lens_preset_name(LensMatchPreset::SubtleNatural), "subtle");
+    assert_eq!(
+        local::lens_preset_name(LensMatchPreset::Wide13To27Pro),
+        "wide-13to27"
+    );
+    assert_eq!(
+        local::lens_preset_name(LensMatchPreset::SubtleNatural),
+        "subtle"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -238,7 +256,10 @@ fn unknown_preset_rejected_before_engine_or_file_access() {
     args.preset = String::from("");
     args.dry_run = true;
     let err = local::lens_match(&args).unwrap_err();
-    assert!(err.to_string().contains("unknown lens-match preset"), "{err}");
+    assert!(
+        err.to_string().contains("unknown lens-match preset"),
+        "{err}"
+    );
 }
 
 // ---------------------------------------------------------------------------

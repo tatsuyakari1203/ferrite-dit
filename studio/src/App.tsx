@@ -898,9 +898,16 @@ export function App() {
         height: nextHeight,
         advanced: {
           ...prev.advanced,
-          dype: modelId === 'minimax-h3' ? false : prev.advanced.dype,
+          dype:
+            modelId === 'minimax-h3' ||
+            ((modelId === 'flux3' || modelId.includes('flux3')) &&
+              Math.max(nextWidth, nextHeight) <= 2560)
+              ? false
+              : prev.advanced.dype,
           sampler:
-            distilled && prev.advanced.sampler === 'res_2s' ? 'euler' : prev.advanced.sampler,
+            distilled && (prev.advanced.sampler === 'res_2s' || prev.advanced.sampler === 'heun_pp')
+              ? 'euler'
+              : prev.advanced.sampler,
           guidance: distilled ? 'standard' : prev.advanced.guidance,
         },
       };
@@ -926,11 +933,14 @@ export function App() {
       if (online) {
         try {
           const refShas: string[] = [];
+          const keptRefs: typeof shotRecipe.refs = [];
           for (const r of shotRecipe.refs) {
             if (r.kind === 'image' && r.previewUrl?.startsWith('blob:')) {
               const blob = await fetch(r.previewUrl).then((x) => x.blob());
               const meta = await uploadAssetApi(blob);
               refShas.push(meta.sha256);
+            } else {
+              keptRefs.push(r);
             }
           }
           let maskSha: string | null = null;
@@ -941,10 +951,13 @@ export function App() {
               maskSha = m.sha256;
             }
           }
-          const job = await submitGenerateJobApi(shotRecipe, {
-            refAssetSha256s: refShas,
-            maskAssetSha256: maskSha,
-          });
+          const job = await submitGenerateJobApi(
+            { ...shotRecipe, refs: keptRefs },
+            {
+              refAssetSha256s: refShas,
+              maskAssetSha256: maskSha,
+            },
+          );
           trackJob(job);
           showToast('Queued on server — watch the Queue drawer for progress.');
           return;

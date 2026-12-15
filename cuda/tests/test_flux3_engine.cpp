@@ -573,7 +573,7 @@ int main(int argc, char** argv) {
     float denoise = 1.0f;
     float guidance = -1.0f;
     bool dype_on = false;
-    int32_t dype_base_h = 64, dype_base_w = 64;
+    int32_t dype_base_h = 0, dype_base_w = 0; /* 0 = auto (160 on FLUX.3, 64 on FLUX.2) */
     float dype_strength = 1.0f, dype_exp = 2.0f, dype_reset = 0.35f;
     float untwist_beta = 0.0f, untwist_hf = 1.0f;
     float detail_amount = 0.0f;

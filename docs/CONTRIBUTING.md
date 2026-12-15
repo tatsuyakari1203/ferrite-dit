@@ -10,9 +10,9 @@ Every CUDA or C++ change must satisfy all static invariants before opening a pul
    - Linux (GCC/Clang + `-Wall -Wextra`) and Windows-compatible MSVC C++17 (`/W4 /EHsc`).
    - Do not use GCC-only builtins (`__builtin_*`), VLAs, or unguarded POSIX headers (keep Windows `_WIN32` paths working).
    - Default dual-arch `CMAKE_CUDA_ARCHITECTURES="86;120"` (and verify `"80;86;120"` when touching `.cu` kernels).
-2. **Exact C ABI Hygiene (`11` headers / `229` exports):**
-   - Every new internal helper must live inside `namespace fdit_detail` with `FDIT_DETAIL_HIDDEN`.
-   - Public C ABI changes require updating the owning header in `cuda/include/` (`ferrite_dit_api.h`, `fdit_vae_ext.h`, `fdit_darkroom_fx.h`, `fdit_lora_fold.h`, `fdit_optical_v4.h`, `fdit_optical_latents.h`, `fdit_edit_ops.h`, `fdit_seedvr2.h`, `fdit_minimax_h3.h`, `fdit_alpha_decoder.h`, `fdit_samplers.h`), documenting alignment contracts, and keeping the exact `229/229` symbol count synchronized with `scripts/build_windows.ps1` (`ExpectedExports = 229`) and the Rust FFI bindings (`studio/crates/ferrite-studio-core/src/ffi.rs`).
+2. **Exact C ABI Hygiene (`46` headers / `408` exports):**
+   - Every new internal helper must live inside an anonymous namespace or `namespace fdit_detail` with `FDIT_DETAIL_HIDDEN`.
+   - Public C ABI changes require updating the owning header in `cuda/include/` (`ferrite_dit_api.h`, `fdit_ideogram46.h`, `fdit_ntss_relight.h`, `fdit_qwen21_pipeline.h`, `fdit_qwen3vl_te.h`, `fdit_vae_ext.h`, `fdit_darkroom_fx.h`, `fdit_lora_fold.h`, `fdit_optical_v4.h`, `fdit_optical_latents.h`, `fdit_edit_ops.h`, `fdit_seedvr2.h`, `fdit_minimax_h3.h`, `fdit_alpha_decoder.h`, `fdit_samplers.h`, etc.), documenting alignment contracts, and keeping the exact `408/408` symbol count synchronized with `scripts/build_windows.ps1` (`ExpectedExports = 408`), `.github/workflows/windows-build.yml` (`EXPECTED_EXPORTS: '408'`), and the Rust FFI bindings (`studio/crates/ferrite-studio-core/src/ffi.rs` + `tests/w2_full_ffi_parity.rs`).
    - Check on Linux:
      ```bash
      nm -D --defined-only build/bin/libferrite_dit.so | awk '$2=="T" {print $3}'

@@ -87,8 +87,18 @@ fn validate_lens_match_cfg(cfg: &FditLensMatchConfig) -> Result<(), String> {
         ("coating_warmth", cfg.coating_warmth, -0.3, 0.3),
         ("coating_tint", cfg.coating_tint, -0.3, 0.3),
         ("spectral_sep", cfg.spectral_sep, -0.2, 0.2),
-        ("skin_hue_restore_deg", cfg.skin_hue_restore_deg, -20.0, 20.0),
-        ("cobalt_hue_shift_deg", cfg.cobalt_hue_shift_deg, -30.0, 30.0),
+        (
+            "skin_hue_restore_deg",
+            cfg.skin_hue_restore_deg,
+            -20.0,
+            20.0,
+        ),
+        (
+            "cobalt_hue_shift_deg",
+            cfg.cobalt_hue_shift_deg,
+            -30.0,
+            30.0,
+        ),
         ("pearl_knee", cfg.pearl_knee, 0.5, 0.99),
         ("pearl_ceil", cfg.pearl_ceil, 0.5, 1.0),
         ("subtractive_chroma", cfg.subtractive_chroma, 0.0, 0.8),
@@ -366,43 +376,32 @@ mod tests {
     #[test]
     fn validate_rejects_cross_field_pins_and_flags() {
         let eng = DynamicEngine::offline("unit test");
-        let mut cfg = lens_match_config_for_preset(&eng, LensMatchPreset::Wide13To27Pro, 1.0, false)
-            .expect("wide preset builds offline");
+        let mut cfg =
+            lens_match_config_for_preset(&eng, LensMatchPreset::Wide13To27Pro, 1.0, false)
+                .expect("wide preset builds offline");
 
         // pearl_ceil == pearl_knee violates the strict ordering pin.
         cfg.pearl_ceil = cfg.pearl_knee;
         assert!(validate_lens_match_cfg(&cfg).is_err());
 
         // mtf_coarse_px == mtf_fine_px violates the non-empty mid-band pin.
-        let mut cfg2 = lens_match_config_for_preset(
-            &eng,
-            LensMatchPreset::Wide13To27Pro,
-            1.0,
-            false,
-        )
-        .expect("wide preset builds offline");
+        let mut cfg2 =
+            lens_match_config_for_preset(&eng, LensMatchPreset::Wide13To27Pro, 1.0, false)
+                .expect("wide preset builds offline");
         cfg2.mtf_coarse_px = cfg2.mtf_fine_px;
         assert!(validate_lens_match_cfg(&cfg2).is_err());
 
         // input_is_linear outside {0, 1}.
-        let mut cfg3 = lens_match_config_for_preset(
-            &eng,
-            LensMatchPreset::Wide13To27Pro,
-            1.0,
-            false,
-        )
-        .expect("wide preset builds offline");
+        let mut cfg3 =
+            lens_match_config_for_preset(&eng, LensMatchPreset::Wide13To27Pro, 1.0, false)
+                .expect("wide preset builds offline");
         cfg3.input_is_linear = 2;
         assert!(validate_lens_match_cfg(&cfg3).is_err());
 
         // NaN on any float field is rejected by the finite gate.
-        let mut cfg4 = lens_match_config_for_preset(
-            &eng,
-            LensMatchPreset::Wide13To27Pro,
-            1.0,
-            false,
-        )
-        .expect("wide preset builds offline");
+        let mut cfg4 =
+            lens_match_config_for_preset(&eng, LensMatchPreset::Wide13To27Pro, 1.0, false)
+                .expect("wide preset builds offline");
         cfg4.deveil_strength = f32::NAN;
         assert!(validate_lens_match_cfg(&cfg4).is_err());
     }

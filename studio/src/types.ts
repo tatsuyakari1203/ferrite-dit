@@ -16,7 +16,16 @@ export type ColorFixMode = 'lab' | 'wavelet' | 'adain';
 
 export type OpticalPreset = 'v42_balanced' | 'v42_leica_pop' | 'v41_legacy';
 
-export type SamplerKind = 'euler' | 'res_2m' | 'res_2s' | 'er_sde' | 'grad_est' | 'dpmpp_2m';
+export type SamplerKind =
+  | 'euler'
+  | 'res_2m'
+  | 'res_2s'
+  | 'er_sde'
+  | 'grad_est'
+  | 'dpmpp_2m'
+  | 'heun_pp'
+  | 'res_3s'
+  | 'ab2';
 
 export type SchedulerKind =
   | 'flux2'
@@ -329,6 +338,14 @@ export const SAMPLER_OPTIONS: {
   { id: 'er_sde', label: 'ER-SDE', tip: 'Stochastic 3rd-order solver for richer organic texture' },
   { id: 'grad_est', label: 'GradEst', tip: 'Gradient extrapolation solver with crisp micro-contrast' },
   { id: 'dpmpp_2m', label: 'DPM++ 2M', tip: 'Classic 2nd-order multistep baseline' },
+  { id: 'res_3s', label: 'RES-3S', tip: '1-NFE/step 3rd-order exponential integrator' },
+  {
+    id: 'heun_pp',
+    label: 'Heun++',
+    tip: '2nd-order predictor-corrector solver (2× passes/step; multi-step models only)',
+    requiresMultiStep: true,
+  },
+  { id: 'ab2', label: 'AB2 (Ideogram 4.6)', tip: '1-NFE/step damped 2nd-order Adams-Bashforth multistep' },
 ];
 
 export const SCHEDULER_OPTIONS: { id: SchedulerKind; label: string }[] = [

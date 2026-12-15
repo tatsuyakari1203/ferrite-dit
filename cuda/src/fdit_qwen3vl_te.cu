@@ -1565,6 +1565,7 @@ FDIT_API int32_t fdit_qwen3vl_te_encode_tokens_f32(
     /* ---- ViT stage (runs once per vision encode; offloaded afterwards by default) ---- */
     std::unordered_map<std::string, const __nv_bfloat16*> vit_ptrs;
     if (num_refs > 0) {
+        fdit::prefetch_tensors_by_prefix(ctx->mmap_file, ctx->data_base_off, ctx->tmap, "model.visual.");
         if (qv_upload_vit_arena(ctx, false, vit_ptrs) == 0) return -6;
     }
 
@@ -1755,7 +1756,12 @@ FDIT_API int32_t fdit_qwen3vl_te_encode_tokens_f32(
         }
     }
 
+    fdit::prefetch_tensors_by_prefix(ctx->mmap_file, ctx->data_base_off, ctx->tmap, "model.layers.0.");
     for (int li = 0; li < kLlmLayers; ++li) {
+        if (li + 1 < kLlmLayers) {
+            fdit::prefetch_tensors_by_prefix(ctx->mmap_file, ctx->data_base_off, ctx->tmap,
+                                             "model.layers." + std::to_string(li + 1) + ".");
+        }
         const std::string pre = "model.layers." + std::to_string(li) + ".";
         const int32_t rc2 = qv_llm_layer_stream(ctx, pre, d_x, d_norm, d_q, d_k, d_v, d_attn,
                                                 d_gate, d_up, d_act, d_param, S, stream);
